@@ -3077,7 +3077,7 @@ fn resolve_addresses(dest: &Destination) -> Result<Vec<std::net::SocketAddr>, St
     // D5.2 is observable: a resolver hook that re-resolved at connect time would
     // show up here as a second call.
     #[cfg(test)]
-    if let Some(over) = tests::resolver_override() {
+    if let Some(over) = tests::resolver_override(dest) {
         return Ok(over);
     }
     use std::net::ToSocketAddrs;
@@ -3213,9 +3213,7 @@ pub(crate) struct Prepared {
     pub(crate) principal: Principal,
 }
 
-/// The per-thread resolver pin, for the llm tests' listeners (restact#888). Re-exported rather
-/// than making `tests` itself `pub(crate)`: the ADR-0100 source scans strip only a
-/// `#[cfg(test)]` + `mod` block, so a `pub(crate) mod` would read as production code.
+/// The per-thread resolver pin, for the llm tests' listeners (restact#888).
 #[cfg(test)]
 pub(crate) use tests::set_resolver_override;
 
@@ -3282,10 +3280,14 @@ mod tests {
         static RESOLVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
     /// Every resolve goes through here, so "exactly one lookup per call" is a
-    /// number a test can read.
-    pub(super) fn resolver_override() -> Option<Vec<std::net::SocketAddr>> {
+    /// number a test can read. Without an override, `localhost` on a test listener's port is that
+    /// listener's own address: a real lookup may list the other address family first.
+    pub(super) fn resolver_override(dest: &Destination) -> Option<Vec<std::net::SocketAddr>> {
         RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
-        RESOLVER_OVERRIDE.with(|c| c.borrow().clone())
+        RESOLVER_OVERRIDE.with(|c| c.borrow().clone()).or_else(|| {
+            let port = (dest.host == "localhost").then_some(dest.port)?;
+            crate::tests::test_support::listener_on_port(port).map(|addr| vec![addr])
+        })
     }
     pub(crate) fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
         RESOLVER_OVERRIDE.with(|c| *c.borrow_mut() = Some(addrs));
@@ -4534,7 +4536,57 @@ mod tests {
             assert_rule(&e, "secret-not-mount");
             assert_eq!(backend.resolves(), 0);
         }
+        fn a_list_the_reference_does_not_store_binds_nothing() {
+            let listed = format!("[\"{CONN}\"]");
+            for (what, above, default) in [
+                ("a default", None, Some(listed.as_str())),
+                ("an ancestor's value", Some(listed.as_str()), None),
+                ("both", Some(listed.as_str()), Some(listed.as_str())),
+            ] {
+                let mut folder = BTreeMap::from([("$owner".to_string(), serde_json::Value::from("alice"))]);
+                folder.extend(above.map(|v| ("connectors".to_string(), v.into())));
+                for own in ["", "[]", listed.as_str()] {
+                    let mut reference = secret_obj(&[("connectors", "")]);
+                    if !own.is_empty() {
+                        reference.insert("connectors".into(), own.into());
+                    }
+                    let c = connector(&[
+                        ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                        ("splice", r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#),
+                    ]);
+                    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+                    for (path, attrs) in [(CONN, &c), (SECRET, &reference), ("ws/1/secrets", &folder)] {
+                        store.put_attrs(path, attrs).expect("seed object");
+                    }
+                    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
+                    exec.set_policy_inheritance(true);
+                    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+                    let exec = Arc::new(exec);
+                    crate::tests::test_support::declare_inherited(
+                        &exec,
+                        "ws/1/secrets/{id}:mark",
+                        &["connectors"],
+                        crate::policy::Subject::Public,
+                        default,
+                    );
+                    let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
+                    let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
+                    let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
+                    if own == listed {
+                        // Control: the reference's own list passes every gate up to the send.
+                        let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("loopback is refused at the send");
+                        assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{what}: {e}");
+                        assert_eq!(backend.resolves(), 1, "{what}: the control resolves the value");
+                        continue;
+                    }
+                    let e = refused(&st, &alice(), &req(), SECRET_NOT_BOUND);
+                    assert_rule(&e, "secret-not-bound");
+                    assert_eq!(backend.resolves(), 0, "{what}, own list {own:?}");
+                }
+            }
+        }
         crate::tests::test_support::run_cases!(
+            a_list_the_reference_does_not_store_binds_nothing,
             a_reference_that_does_not_bind_the_connector_back_is_refused,
             a_template_naming_an_undeclared_reference_is_refused,
             a_declared_reference_no_template_references_is_refused,
@@ -5211,6 +5263,17 @@ mod tests {
             assert_eq!(resp.body, br#"{"who":"pinned"}"#, "the pinned address answered");
             assert!(rebind_target.requests().is_empty(), "an address that was not pinned must never be connected");
         }
+        fn a_localhost_destination_resolves_to_the_test_listener_on_its_port() {
+            // `localhost` never resolves to 127.0.0.2, so only the listener's own registration can answer it.
+            let server = crate::tests::test_support::LoopbackServer::start("127.0.0.2:0", |_| {});
+            let dest = Destination { host: "localhost".into(), port: server.port };
+            let addr = server.addr;
+            let before = resolve_calls();
+            assert_eq!(resolve_addresses(&dest), Ok(vec![addr]));
+            assert_eq!(resolve_calls() - before, 1, "the lookup is still counted");
+            drop(server);
+            assert!(!resolve_addresses(&dest).unwrap_or_default().contains(&addr), "a dropped listener is forgotten");
+        }
         fn a_caller_cannot_smuggle_framing_or_rewrite_the_host_header() {
             // I5: the host-owned-header filter was unpinned (`if false && ...`
             // survived every test). A caller that could set `Host` would defeat the
@@ -5259,6 +5322,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             wall_time_covers_the_body_read_not_only_the_headers,
             the_pinned_address_is_the_only_one_connected_and_dns_runs_once,
+            a_localhost_destination_resolves_to_the_test_listener_on_its_port,
             a_caller_cannot_smuggle_framing_or_rewrite_the_host_header,
             a_splice_header_named_a_reserved_restact_budget_field_is_refused,
         );

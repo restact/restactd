@@ -38,6 +38,7 @@ names() { # names VERSION : the expected set, one per line, unsorted on purpose
   local v="$1" t p
   printf 'restactd-runners-v%s.tar.gz\n' "$v"
   printf 'restactd-docs-v%s.tar.gz\nrestactd-docs-v%s.tar.gz.sha256\n' "$v" "$v"
+  for p in wasm-runner py-runner js-runner restact-conformance restact restactd-full restactd; do printf '%s-v%s.cdx.json\n' "$p" "$v"; done
   for t in $TARGETS; do for p in restact-conformance restact restactd-full restactd; do printf '%s-v%s-%s.tar.gz\n' "$p" "$v" "$t"; done; done
 }
 mkset() { # mkset DIR VERSION : a complete asset directory with distinct contents
@@ -60,7 +61,7 @@ A="$TMP/good"; mkset "$A" 0.1.0
 run "$A" 0.1.0
 [ "$RC" -eq 0 ] && [ -z "$OUT" ] && ok "a complete set exits 0 with nothing on stdout" || bad "a complete set exits 0 with nothing on stdout" "rc=$RC stdout=[$OUT] stderr=[$ERR]"
 if [ -f "$A/checksums.txt" ]; then ok "checksums.txt is written into the assets directory"; else bad "checksums.txt is written into the assets directory"; fi
-if [ "$(wc -l < "$A/checksums.txt")" -eq 15 ]; then ok "checksums.txt lists exactly the 15 expected files"; else bad "checksums.txt lists exactly the 15 expected files" "$(wc -l < "$A/checksums.txt") lines"; fi
+if [ "$(wc -l < "$A/checksums.txt")" -eq 22 ]; then ok "checksums.txt lists exactly the 22 expected files"; else bad "checksums.txt lists exactly the 22 expected files" "$(wc -l < "$A/checksums.txt") lines"; fi
 if (cd "$A" && sha256sum -c checksums.txt >/dev/null 2>&1); then ok "every line verifies with sha256sum -c (bare names, sha256sum format)"; else bad "sha256sum -c checksums.txt fails"; fi
 if ! grep -q 'checksums.txt' "$A/checksums.txt"; then ok "checksums.txt does not list itself"; else bad "checksums.txt lists itself"; fi
 if grep -q "restactd-runners-v0.1.0.tar.gz" "$A/checksums.txt"; then ok "the runners tarball is in the assets set"; else bad "the runners tarball is missing from checksums.txt"; fi
@@ -93,6 +94,8 @@ D="$TMP/no-runners"; mkset "$D" 0.1.0; rm "$D/restactd-runners-v0.1.0.tar.gz"
 refused "a missing runners tarball is refused" "$D" 0.1.0 'runners'
 D="$TMP/wrong-ver"; mkset "$D" 0.1.0
 refused "a set built for another version is refused" "$D" 0.2.0 'restactd|missing|extra|v0\.2\.0'
+D="$TMP/no-sbom"; mkset "$D" 0.1.0; rm "$D/restactd-full-v0.1.0.cdx.json"
+refused "a missing SBOM is refused, naming it" "$D" 0.1.0 'restactd-full-v0\.1\.0\.cdx\.json'
 D="$TMP/no-docs"; mkset "$D" 0.1.0; rm "$D/restactd-docs-v0.1.0.tar.gz"
 refused "a missing docs tarball is refused, naming it" "$D" 0.1.0 'restactd-docs-v0\.1\.0\.tar\.gz'
 D="$TMP/no-docs-sha"; mkset "$D" 0.1.0; rm "$D/restactd-docs-v0.1.0.tar.gz.sha256"
@@ -121,14 +124,14 @@ run "$A"
 
 # ---- --x86-only (r2 finding 4): the private repository's dry run ------------------------------------------
 X="$TMP/x86"; mkset "$X" 0.1.0
-find "$X" -type f \( -name '*aarch64*' -o -name 'restactd-docs-*' \) -delete
+find "$X" -type f \( -name '*aarch64*' -o -name 'restactd-docs-*' -o -name '*.cdx.json' \) -delete
 run --x86-only "$X" 0.1.0
 [ "$RC" -eq 0 ] && [ -z "$OUT" ] && [ "$(wc -l < "$X/checksums.txt")" -eq 5 ] && ok "--x86-only: the 4 x86_64 archives and the runners tarball (5 lines) pass" || bad "--x86-only: the x86_64 archives and the runners tarball pass" "rc=$RC err=[$ERR]"
 if awk '{print $2}' "$X/checksums.txt" | grep -qE 'aarch64'; then bad "--x86-only lists no aarch64 archive"; else ok "--x86-only lists no aarch64 archive"; fi
 X2="$TMP/x86-extra"; mkset "$X2" 0.1.0
 run --x86-only "$X2" 0.1.0
 if [ "$RC" -eq 1 ] && [ ! -e "$X2/checksums.txt" ] && printf '%s' "$ERR" | grep -q aarch64; then ok "--x86-only refuses an aarch64 archive as unexpected"; else bad "--x86-only refuses an aarch64 archive as unexpected" "rc=$RC err=[$ERR]"; fi
-X3="$TMP/x86-missing"; mkset "$X3" 0.1.0; find "$X3" \( -name '*aarch64*' -o -name 'restactd-docs-*' \) -delete; rm "$X3/restact-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+X3="$TMP/x86-missing"; mkset "$X3" 0.1.0; find "$X3" \( -name '*aarch64*' -o -name 'restactd-docs-*' -o -name '*.cdx.json' \) -delete; rm "$X3/restact-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
 run --x86-only "$X3" 0.1.0
 if [ "$RC" -eq 1 ] && [ ! -e "$X3/checksums.txt" ] && printf '%s' "$ERR" | grep -q 'restact-v0.1.0-x86_64'; then ok "--x86-only still refuses a missing x86_64 archive"; else bad "--x86-only still refuses a missing x86_64 archive" "rc=$RC err=[$ERR]"; fi
 run "$X" 0.1.0

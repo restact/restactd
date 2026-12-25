@@ -202,13 +202,13 @@ impl Fx {
         find(&doc).unwrap_or_else(|| panic!("{VERB} is not in discovery: {doc}"))
     }
 
-    async fn history(&self) -> Value {
-        let r = self.get(&format!("/act/{VERB}/history")).await;
+    async fn history(&self, route: &str) -> Value {
+        let r = self.get(&format!("/act/{route}/history")).await;
         assert_eq!(r.status, StatusCode::OK, "GET history: {}", r.text());
         r.json()
     }
 
-    async fn rollback(&self, entry: &Value) {
+    async fn rollback(&self, route: &str, entry: &Value) {
         let mut target = serde_json::Map::new();
         for k in ["sha256", "sourceSha256", "sourceMediaType"] {
             if let Some(v) = entry.get(k) {
@@ -216,7 +216,7 @@ impl Fx {
             }
         }
         let body = Value::Object(target).to_string();
-        let uri = format!("/act/{VERB}/rollback");
+        let uri = format!("/act/{route}/rollback");
         let h = [("content-type", "application/json")];
         let r = self.call("POST", &uri, Some(&self.who), &h, body.as_bytes()).await;
         assert!(r.status.is_success(), "rollback to {body}: {} {}", r.status, r.text());
@@ -424,7 +424,7 @@ async fn expect_component(fx: &Fx, c: &mut Check, at: &str) {
     c.that(found["sourceMediaType"] == WASM, || {
         format!("[{at}] discovery sourceMediaType: want {WASM}, got {}", found["sourceMediaType"])
     });
-    let history = fx.history().await;
+    let history = fx.history(VERB).await;
     c.that(history.get("sourceSha256").is_none() && history.get("sourceMediaType").is_none(), || {
         format!("[{at}] history current names a source: {} {}", history["sourceSha256"], history["sourceMediaType"])
     });
@@ -439,7 +439,7 @@ async fn expect_script(fx: &Fx, c: &mut Check, at: &str, answers: &str) {
     });
     let found = fx.discovered().await;
     c.that(found["sourceMediaType"] == JS, || format!("[{at}] discovery: want {JS}, got {}", found["sourceMediaType"]));
-    let history = fx.history().await;
+    let history = fx.history(VERB).await;
     c.that(history["sourceMediaType"] == JS && history.get("sourceSha256").is_some(), || {
         format!("[{at}] history current: want a {JS} source, got {history}")
     });
@@ -482,7 +482,7 @@ async fn code_put_of_a_component_over_a_script_rolls_back_both_ways() {
         let first = fx.code_tag().await;
         fx.must_put(&component(2)).await;
 
-        let history = fx.history().await;
+        let history = fx.history(VERB).await;
         let entries = history["history"].as_array().expect("history entries").clone();
         let script_entry = entries.iter().find(|e| e.get("sourceSha256").is_some()).expect("the script entry").clone();
         let component_entry = entries
@@ -494,9 +494,9 @@ async fn code_put_of_a_component_over_a_script_rolls_back_both_ways() {
             format!("[{n}] the superseded component's history entry says {}", component_entry["sourceMediaType"])
         });
 
-        fx.rollback(&script_entry).await;
+        fx.rollback(VERB, &script_entry).await;
         expect_script(&fx, &mut c, &format!("{n}, rolled back to the script"), "old").await;
-        fx.rollback(&component_entry).await;
+        fx.rollback(VERB, &component_entry).await;
         expect_component(&fx, &mut c, &format!("{n}, rolled back to the component")).await;
         let now = fx.code_tag().await;
         c.that(now == first, || format!("[{n}] the rollback serves {now}, not the first component {first}"));
@@ -658,6 +658,79 @@ async fn code_put_if_match_over_a_lost_source_follows_the_served_tag() {
             c.that(ran == (StatusCode::OK, up.answers.to_string()), || {
                 format!("[{n}] {}: the new code does not run: {ran:?}", up.media)
             });
+        }
+    }
+    c.done();
+}
+
+/// Reads an owner-only object and names the invoker, so one answer shows whose authority ran and which code.
+fn probe(version: &str) -> String {
+    format!(
+        "function invoke(i){{ var x=obj.getAt('codeput/secret','note'), n=x==null?'none':String(x); \
+         return JSON.stringify({{v:'{version}', note:n, inv:caller.invoker()||null}}) }}"
+    )
+}
+
+const OWNER_ONLY: &str = "owner-only-note";
+
+/// Bob's call of `route`: the version that ran, whether it read the owner's note, and whether it saw the invoker.
+async fn bob_sees(fx: &Fx, bob: &str, route: &str) -> (String, bool, bool) {
+    let text = [("content-type", "text/plain")];
+    let r = fx.call("POST", &format!("/act/{route}"), Some(bob), &text, b"").await;
+    assert_eq!(r.status, StatusCode::OK, "{route}: {}", r.text());
+    let v = r.json();
+    (v["v"].as_str().unwrap_or_default().to_string(), v["note"] == OWNER_ONLY, v["inv"].is_string())
+}
+
+/// A code-only write, and a rollback, keep `runs_as=owner` and the invoker grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_put_and_rollback_keep_runs_as_owner_and_invoker() {
+    if !runner_built() {
+        return;
+    }
+    let mut c = Check::default();
+    for backend in Backend::ALL {
+        let n = backend.name();
+        let dir = tempfile::tempdir().unwrap();
+        let fx = Fx::on(backend, dir.path());
+        let bob = token("bob");
+        let note = format!(r#"{{"note":"{OWNER_ONLY}","$policy":{{"read":["owner"],"write":["owner"]}}}}"#);
+        let json = [("content-type", "application/json")];
+        let r = fx.call("PUT", "/act/codeput/secret", Some(&fx.who), &json, note.as_bytes()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] setup: {}", r.text());
+
+        // The second route is the control: the same code with neither option.
+        let cases = [
+            ("codeput/owned:run", "&exec=public&runs_as=owner&invoker=1", true),
+            ("codeput/plain:run", "&exec=public", false),
+        ];
+        for (route, options, elevated) in cases {
+            let v1 = Upload { media: JS, bytes: probe("v1").into_bytes(), answers: "" };
+            let r = fx.post_module(route, &v1, options).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] {route}: setup deploy: {}", r.text());
+            let want = |version: &str| (version.to_string(), elevated, elevated);
+            assert_eq!(bob_sees(&fx, &bob, route).await, want("v1"), "[{n}] {route}: premise");
+
+            let js = [("content-type", JS)];
+            let code = format!("/act/{route}/code");
+            let r = fx.call("PUT", &code, Some(&fx.who), &js, probe("v2").as_bytes()).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {route}: PUT code: {}", r.text());
+
+            for (step, version) in [("a code PUT", "v2"), ("a rollback", "v1")] {
+                if step == "a rollback" {
+                    fx.rollback(route, &fx.history(route).await["history"][0]).await;
+                }
+                let meta = fx.get(&format!("/act/{route}/meta")).await.json();
+                let runs_as = meta["verb"]["runsAs"].as_str();
+                let invoker = meta["verb"]["invoker"].as_bool();
+                c.that(runs_as == elevated.then_some("owner") && invoker == elevated.then_some(true), || {
+                    format!("[{n}] {route} after {step}: runsAs {runs_as:?}, invoker {invoker:?}")
+                });
+                let seen = bob_sees(&fx, &bob, route).await;
+                c.that(seen == want(version), || {
+                    format!("[{n}] {route} after {step}: (version, read the note, saw invoker) = {seen:?}")
+                });
+            }
         }
     }
     c.done();

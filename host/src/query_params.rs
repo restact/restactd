@@ -43,6 +43,13 @@ pub(crate) struct QueryRefusal {
     pub(crate) detail: String,
 }
 
+impl QueryRefusal {
+    /// The name escaped in `parameter` too, the form a refused deploy sends.
+    pub(crate) fn escaped(self) -> Self {
+        Self { parameter: shown(&self.parameter), ..self }
+    }
+}
+
 fn hex(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -165,6 +172,17 @@ pub(crate) fn builtin_refusal(allowed: &[&str], takes: &'static str, q: &ParsedQ
             .find(|p| !allowed.contains(&p.name.as_str()))
             .map(|p| refusal(&p.name, format!("query parameter '{}' is not accepted: {takes}", shown(&p.name))))
     })
+}
+
+/// The refusal of any parameter on a verb property: none of them defines one.
+pub(crate) fn property_refusal(q: &ParsedQuery) -> Option<QueryRefusal> {
+    let mut r = builtin_refusal(&[], "a verb property takes no parameters", q)?;
+    if r.parameter == CASCADE_PARAM {
+        r.detail = format!(
+            "query parameter '{CASCADE_PARAM}' is refused: only the DELETE of an object takes it, and this request addresses a verb property"
+        );
+    }
+    Some(r)
 }
 
 /// Admit `q` for a verb of `kind` with declaration `decl` (`None` for a verb that is not an HTTP verb).

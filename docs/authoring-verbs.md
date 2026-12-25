@@ -16,8 +16,8 @@ and deployment options for all three languages.
 ## Concepts you need first
 
 - Invoke a *function* with `GET`. It can read data but cannot change it. Respect the response's
-  cache headers. Invoke an *action* with `POST` when a call may change state. Set `kind=function`
-  at deploy time for a function. The default is `action`. The host enforces the HTTP method.
+  cache headers. Invoke an *action* with `POST` when a call may change state. Set `kind`
+  to `function` or `action` on every upload. There is no default. The host enforces the HTTP method.
 - For a compiled verb, the component's imports determine which host interfaces the code can use.
   JavaScript and Python share runner components. The host checks each script's own grants,
   declared calls and permissions when it runs.
@@ -299,6 +299,31 @@ object, the default) or `shared` (one value on the definition ancestor). A decla
 set `final` to make a property write-once and restrict reads and writes with an ACL. When another verb declares the
 same name for the same objects, the save can be refused ([Overlapping declarations](http-api.md#overlapping-declarations)).
 
+### A refused write of a declared property ends the call
+
+A write or removal that a declared property's `acl` (`forbidden`) or `final` (`property-final`) refuses ends
+the verb's call, on every tier and also when the verb catches the error:
+
+- The verb still receives the error and may finish, but the call answers with that refusal, whatever the
+  verb returns or throws. The first such refusal is the answer.
+- Every later write, `compose` and `publish` of the call is refused with the same error.
+- The writes the call still held are dropped, with their events and lifecycle hooks.
+- A trap, a timeout or a resource limit after the refusal still decides the answer.
+- Only the verb whose write was refused ends. A verb that composed it receives the refusal as an ordinary error,
+  may catch it and keeps its own writes.
+
+A write to another object that already committed stays. At the default `conditional` level `set-at`, `remove-at`,
+`set-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not
+undone. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
+
+One case is found only when the call commits: another verb set the same `final` property after this verb wrote it, for
+example one that this verb composed. The write is then discarded and the call answers as it would without it
+([Store failures at commit](http-api.md#store-failures-at-commit)).
+
+Other refusals stay the verb's to handle: the object's own policy, a reserved name, the caller's write scope, a size
+limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. To avoid the
+refusal, read a `final` property before you write it.
+
 The [`render-html`](../examples/render-html) example is the reference consumer: it reads
 `this.document` (Markdown) and returns HTML.
 
@@ -371,7 +396,7 @@ let counted = call_verb("docs:wordCount", text.as_bytes())
 ```sh
 # declare the call graph with ?calls=
 curl -X POST --data-binary @summarize.wasm \
-  'localhost:8080/act/modules?verb=docs:summarize&calls=docs:wordCount'
+  'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount'
 ```
 
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
@@ -480,9 +505,10 @@ where to read them.
 
 ### Distinguishing host errors (both scripting tiers)
 
-A host-capability error, such as a write-ACL denial, a `final` property or a failed
-compare-and-swap, is thrown as an ordinary catchable exception (`Error` in JS, `RuntimeError` in
-Python). It has no `.code` property. The structured code travels inside the message, delimited by
+A host-capability error, such as a denied write or a failed compare-and-swap, is thrown as an ordinary
+catchable exception (`Error` in JS, `RuntimeError` in Python). Catching one does not always save the call:
+[a write refused by a declared property's `acl` or `final`](#a-refused-write-of-a-declared-property-ends-the-call)
+ends it anyway. The exception has no `.code` property. The structured code travels inside the message, delimited by
 SOH (`U+0001`), written `\u0001` below:
 
 ```text
@@ -997,7 +1023,14 @@ python3 openapi/scripts/validate.py
   examples and the smoke suite exercise it end to end.
 - JavaScript and Python: host-interpreted tiers that need no toolchain, run by the shared QuickJS
   and monty runners; see the sections above.
-- Other languages (TinyGo, C/C++ with the WASI SDK): any toolchain that produces a
-  `rest-act:plugin@0.1.0` component can upload `application/wasm`.
+- Other languages (TinyGo, C/C++ with the WASI SDK): upload `application/wasm`. It must be a WASI 0.2
+  component for a `rest-act:plugin@0.1.0` world, and at most 10 MiB; a larger one is refused `413`
+  `payload-too-large`. The host refuses a WASI 0.3 component: `400` `invalid-component` when it uses
+  component-model async, which includes importing an interface that has a `stream`, a `future` or an `async func`
+  (`wasi:cli/stdout`, `wasi:http`), and `403` `disallowed-import` when every WASI 0.3 import is synchronous. It
+  also refuses one that needs garbage collection or WebAssembly exceptions, with `400` `invalid-component`
+  ([the refused features](reference/errors.md#an-invalid-component)).
+- Python or JavaScript compiled to a component carries its interpreter with it and can be over the 10 MiB
+  limit. Use the built-in tiers for those languages: upload the source instead.
 
 See [Write verbs in Rust](guides/rust.md) for the SDK.

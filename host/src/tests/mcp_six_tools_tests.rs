@@ -346,9 +346,8 @@ async fn seal_on_the_secrets_mount_is_not_listed() {
     let h = host(false, true);
     let routes = listed_routes(&h.st).await;
     assert!(!routes.iter().any(|r| r == "ws/{id}/secrets/{id}:seal"), "seal is hidden: {routes:?}");
-    // Controls: another verb on the mount, and `seal` off the mount.
+    // Control: another verb on the mount.
     assert!(routes.iter().any(|r| r == "ws/{id}/secrets/{id}:peek"), "{routes:?}");
-    assert!(routes.iter().any(|r| r == "ws/{id}/notes/{id}:seal"), "{routes:?}");
 }
 
 /// Refused `403` through either tool, before the wrong-kind check, and the verb never runs.
@@ -390,18 +389,19 @@ async fn the_pinned_seal_is_neither_listed_nor_callable_at_the_facet() {
     assert_eq!(total(&h.runs.seal_action), 0);
 }
 
+/// Off the mount the name is reserved: `404` by either call tool, before the wrong-kind answer, and nothing runs.
 #[tokio::test]
-async fn seal_off_the_mount_and_other_verbs_on_it_run_as_usual() {
-    let h = host(false, true);
-    ok(&tool(&h.st, None, "call_action", json!({"route": "ws/a/notes/k:seal"})).await, "off mount");
-    assert_eq!(total(&h.runs.off_mount), 1);
+async fn seal_off_the_mount_is_not_found_through_either_call_tool() {
+    let h = host_with(false, true, true);
+    for route in ["ws/a/notes/k:seal", "ws/a/secrets/k/deeper:seal", "ws/a:seal"] {
+        for name in ["call_action", "call_function"] {
+            let v = tool(&h.st, None, name, json!({"route": route, "input": {"value": "s3cr3t"}})).await;
+            problem(&v, 404, "not-found", &format!("{name} {route}"));
+            assert!(!v.to_string().contains("s3cr3t"), "{name} {route}: the input is echoed");
+        }
+    }
+    assert_eq!((total(&h.runs.off_mount), total(&h.runs.seal_action)), (0, 0), "nothing ran");
     ok(&tool(&h.st, None, "call_function", json!({"route": "ws/a/secrets/k:peek"})).await, "peek on mount");
-    // The mount is one depth: below it, `seal` is an ordinary invocation.
-    ok(&tool(&h.st, None, "call_action", json!({"route": "ws/a/secrets/k/deeper:seal"})).await, "below the mount");
-    assert_eq!(total(&h.runs.seal_action), 1);
-    // A `seal` that resolves to nothing keeps the absent-verb answer.
-    let v = tool(&h.st, None, "call_action", json!({"route": "ws/a:seal"})).await;
-    problem(&v, 404, "verb-not-deployed", "unresolved seal");
 }
 
 #[tokio::test]
@@ -700,6 +700,17 @@ async fn every_listed_tool_refuses_an_argument_its_own_schema_does_not_list() {
         }
     }
     assert_eq!((total(&h.runs.function), total(&h.runs.action)), (0, 0));
+}
+
+/// Such an annotation makes a `2026-07-28` client send an `Mcp-Param-*` field, which no CORS preflight allows.
+#[tokio::test]
+async fn no_listed_tool_asks_for_an_argument_as_a_request_field() {
+    let h = host(false, false);
+    let tools = list_tools(&h.st, None).await;
+    assert!(!tools.is_empty());
+    for t in &tools {
+        assert!(!t["inputSchema"].to_string().contains("x-mcp-header"), "{t}");
+    }
 }
 
 /// `list_verbs` is the one tool whose schema lists no property.

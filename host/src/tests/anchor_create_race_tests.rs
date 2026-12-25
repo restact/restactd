@@ -1256,7 +1256,8 @@ fn an_atomic_set_with_a_delete_and_a_create_takes_two_passes_and_commits_once() 
         }
         // The hooks here write nothing, so these are the commit's two acquisitions.
         let asked = fx.tap.asked();
-        let want = vec![vec![c.clone(), b.clone()], vec![c.clone(), b.clone(), a.clone()]];
+        let s = crate::registry::shared_lock_key(&b);
+        let want = vec![vec![s.clone(), c.clone(), b.clone()], vec![s, c.clone(), b.clone(), a.clone()]];
         if asked != want {
             return Err(format!("lock requests: {asked:?}, wanted {want:?}"));
         }
@@ -1335,7 +1336,7 @@ fn an_atomic_set_deleting_an_anchor_and_creating_below_it_is_refused_as_governin
         }
         // Refused on the first pass: the anchor is one of the set's own keys, taken once.
         let asked = fx.tap.asked();
-        if asked != vec![vec![a.clone(), c.clone()]] {
+        if asked != vec![vec![crate::registry::shared_lock_key(&a), a.clone(), c.clone()]] {
             return Err(format!("lock requests: {asked:?}"));
         }
         nothing_happened(fx, &a, &c)
@@ -1358,7 +1359,8 @@ fn an_atomic_set_deleting_an_anchor_above_the_creations_own_anchor_commits() {
             return Err(format!("the set: {out:?}"));
         }
         let asked = fx.tap.asked();
-        let want = vec![vec![a.clone(), c.clone()], vec![a.clone(), c.clone(), n.clone()]];
+        let s = crate::registry::shared_lock_key(&a);
+        let want = vec![vec![s.clone(), a.clone(), c.clone()], vec![s, a.clone(), c.clone(), n.clone()]];
         if asked != want {
             return Err(format!("lock requests: {asked:?}, wanted {want:?}"));
         }

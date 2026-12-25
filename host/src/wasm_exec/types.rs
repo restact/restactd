@@ -636,6 +636,12 @@ pub struct DeployOptions {
     pub stamp: crate::store::StampCtx,
 }
 
+/// The draft §Addressing verb name, `lalpha *( ALPHA / DIGIT )`.
+pub(crate) fn is_verb_name(verb: &str) -> bool {
+    let mut chars = verb.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_alphanumeric())
+}
+
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →
 /// `("demo", "run")`; `docs/1:wordCount` → `("docs/1", "wordCount")`;
 /// `:bulkImport` → `("", "bulkImport")` (unbound, service root).
@@ -836,6 +842,20 @@ pub(crate) fn list_fault_error() -> InvokeError {
     InvokeError::Busy { detail: LIST_FAULT_DETAIL.to_string(), retry_after_secs: 1 }
 }
 
+/// The detail of the 503 a reset causes.
+pub(crate) const RESET_DETAIL: &str = "the host is being reset; retry";
+
+impl From<crate::registry::Unready> for InvokeError {
+    fn from(why: crate::registry::Unready) -> Self {
+        match why {
+            crate::registry::Unready::Rebuilding => {
+                InvokeError::Busy { detail: RESET_DETAIL.to_string(), retry_after_secs: 1 }
+            }
+            crate::registry::Unready::ListUnread => list_fault_error(),
+        }
+    }
+}
+
 /// The refusal a fenced verb answers: a failed read is retryable, a missing blob needs an operator.
 pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError {
     match fault {
@@ -908,6 +928,9 @@ pub enum InvokeError {
     Unauthorized,
     /// The authenticated caller lacks permission for the verb → 403.
     Forbidden(String),
+    /// A declared data property's `acl` refused a write → 403 `forbidden`. Apart from [`Self::Forbidden`] so the
+    /// frame that asked can end with it (restactd#2480).
+    PropertyForbidden(String),
     /// A write to a `final` (write-once) data property that is already set → 409.
     PropertyFinal(String),
     /// An `If-Match` (data plane) or `set-at-if` compare-and-swap (verb tier,
@@ -979,7 +1002,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::ScriptLimit { limit, detail } => write!(f, "{}: {detail}", limit.code()),
             InvokeError::MethodMismatch(k) => write!(f, "method does not match verb kind {k:?}"),
             InvokeError::Unauthorized => write!(f, "authentication required"),
-            InvokeError::Forbidden(m) => write!(f, "forbidden: {m}"),
+            InvokeError::Forbidden(m) | InvokeError::PropertyForbidden(m) => write!(f, "forbidden: {m}"),
             InvokeError::PropertyFinal(m) => write!(f, "property-final: {m}"),
             InvokeError::PreconditionFailed(m) => write!(f, "precondition-failed: {m}"),
             InvokeError::Quota(hit) => write!(f, "{}", hit.detail()),

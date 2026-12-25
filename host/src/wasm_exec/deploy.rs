@@ -60,9 +60,7 @@ fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<()
 /// their KIND is checked separately by `validate_accessor_kind`).
 fn validate_verb_name(route: &str) -> std::result::Result<(), DeployError> {
     let (_object_path, verb) = split_route(route);
-    let mut chars = verb.chars();
-    let ok = matches!(chars.next(), Some(c) if c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_alphanumeric());
-    if !ok {
+    if !is_verb_name(verb) {
         return Err(DeployError::InvalidAccessor(format!(
             "verb name '{verb}' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)"
         )));
@@ -971,6 +969,7 @@ impl WasmtimeExecutor {
         };
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
+            property_refusal: None,
             call_owners: Default::default(),
             wall: WallGuard::default(),
             wasi: super::clocks::verb_wasi_ctx(&self.ctx.wasi_limits),

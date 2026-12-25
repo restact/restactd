@@ -1088,9 +1088,17 @@ fn a_server_folds_the_object_index_log() {
         let d = fresh(&plain_base());
         let bloated = bloat_log(d.path());
         let h = boot(d.path(), &auth_env(backend, &[]));
-        assert_eq!(h.get(Some(&mint("bob")), "/act").0, 200, "[{name}]");
-        let len = std::fs::metadata(d.path().join("store/objects.log")).unwrap().len();
-        assert!(len < bloated / 4, "[{name}] the log was not folded: {bloated} -> {len} bytes");
+        // The sweep at boot lists too: a listing that meets its fold answers without waiting for it.
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert_eq!(h.get(Some(&mint("bob")), "/act").0, 200, "[{name}]");
+            let len = std::fs::metadata(d.path().join("store/objects.log")).unwrap().len();
+            if len < bloated / 4 {
+                break;
+            }
+            assert!(Instant::now() < end, "[{name}] the log was not folded: {bloated} -> {len} bytes");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         h.stop();
     }
 }

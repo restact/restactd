@@ -126,7 +126,12 @@ fn required_from_wire(required: Option<&str>) -> Result<Option<VerbKind>, Invoke
 pub(crate) fn run_with_request_marks<R>(f: impl FnOnce() -> R) -> (R, RequestMarks) {
     let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
     let r = request::with_request(ctx.clone(), f);
-    (r, RequestMarks { unknown_outcome: ctx.unknown_outcome(), store_fault: ctx.store_fault() })
+    let marks = RequestMarks {
+        unknown_outcome: ctx.unknown_outcome(),
+        store_fault: ctx.store_fault(),
+        property_refused: ctx.property_refused(),
+    };
+    (r, marks)
 }
 
 /// [`run_with_request_marks`] reduced to the unknown-outcome flag, for the tests that pin only it.
@@ -141,6 +146,7 @@ pub(crate) struct RequestMarks {
     pub unknown_outcome: bool,
     /// The root route whose stored code the fence check refused, with the fault.
     pub store_fault: Option<(String, crate::registry::CodeFault)>,
+    pub property_refused: bool,
 }
 
 /// The store fault a reply names, from typed, host-set state only: a restore that could not list the deployments,
@@ -292,6 +298,15 @@ fn print_test_probe() {
     }
 }
 
+/// The reply of a worker whose own builder registers site checks: `500 internal`, with nothing run.
+fn refuse_site_checks() -> anyhow::Result<()> {
+    let why = "this server has site checks, which do not run in a worker process";
+    tracing::error!(target: telemetry::facade::TARGET_WORKER, "{why}");
+    let (status, code, detail) = invoke_error_parts(InvokeError::Internal(why.to_string()));
+    let refusal = process_exec::WireResponse::refused(status.as_u16(), code, detail);
+    send_reply(&serde_json::to_vec(&refusal)?)
+}
+
 /// Writes the worker's one reply.
 fn send_reply(json: &[u8]) -> anyhow::Result<()> {
     frames::write_reply(json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))
@@ -377,6 +392,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     {
         let _confine = phase_timing::worker("confine");
         confine_worker(&req)?;
+    }
+    // The request carries no list to compare with this build's, so nothing may run unchecked (ADR-0221 D12).
+    if !builder.site_checks.is_empty() {
+        return refuse_site_checks();
     }
     let store_location = worker_store_location()?;
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
@@ -587,6 +606,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         drop(invoke_phase);
         WasmtimeExecutor::emit_code_check_reads();
         let unknown_outcome = marks.unknown_outcome;
+        let property_refused = marks.property_refused;
         let store_fault = reply_store_fault(restore_fault, marks.store_fault, &req.root, result.is_err());
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
@@ -619,6 +639,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 http,
                 superseded: false,
                 unknown_outcome,
+                property_refused: false,
                 store_fault: None,
                 busy_retry_after: None,
                 failure: None,
@@ -651,6 +672,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     http: None,
                     superseded,
                     unknown_outcome,
+                    property_refused,
                     store_fault,
                     busy_retry_after,
                     failure,

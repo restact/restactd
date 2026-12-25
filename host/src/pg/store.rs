@@ -291,8 +291,7 @@ fn build_select(q: &Query, keys_of: Option<usize>) -> BuiltQuery {
         let parsed = serde_json::from_str::<serde_json::Value>(v)
             .ok()
             .and_then(|p| crate::canonical_json::normalize_value(p).ok())
-            .and_then(|p| crate::canonical_json::canonical_json(&p).ok())
-            .and_then(|b| String::from_utf8(b).ok());
+            .map(|p| crate::canonical_json::canonical_json(&p));
         match parsed {
             Some(pj) => {
                 let pp = ph(&mut binds, BindValue::Text(pj));
@@ -395,6 +394,25 @@ pub(crate) const ROW_CHARGE_SQL: &str = "CASE WHEN jsonb_typeof(attrs->'$owner')
       AND jsonb_typeof(attrs->'$blob') = 'string' \
       AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$' \
      THEN (attrs->>'$blob-size')::bigint ELSE 0 END";
+
+/// Deletes one row and credits its owner. Both changes are CTEs because PostgreSQL locks a prepared statement's
+/// top-level table before those of its CTEs, and the row's table comes first in the reset's `TRUNCATE`.
+/// `ON CONFLICT` also reaches a counts row committed while the delete waited, which an `UPDATE` misses.
+pub(super) fn delete_attrs_sql() -> String {
+    format!(
+        "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
+         RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
+                   ({ROW_CHARGE_SQL}) AS charge), \
+         credit AS (INSERT INTO object_counts AS c (owner, n, bytes) \
+                    SELECT owner, 0, 0 FROM gone WHERE owner IS NOT NULL \
+                    ON CONFLICT (owner) DO UPDATE SET n = GREATEST(c.n - 1, 0), \
+                           bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
+                    RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner) AS n, \
+                              (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner) AS bytes, \
+                              (SELECT charge FROM gone) AS charge) \
+         SELECT n, bytes, charge FROM credit"
+    )
+}
 
 /// A `host_keys.key` value as 32 bytes (the table's CHECK already guarantees the length).
 fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
@@ -535,11 +553,18 @@ impl PgStore {
             // A path with no row yet has nothing to lock, so a racing creator could slip in between the
             // read below and the upsert and hand the trigger an old blob that was not locked here. These
             // transaction locks, in hash order and before anything else, keep creators of a path in turn.
+            // A deleted shared-scope row needs none: it has no owner and no blob to miscount, its writers hold
+            // the anchor's coordinator lock, and one delete can remove many (the lock table is server-wide).
+            let locked: Vec<&String> = rows
+                .iter()
+                .map(|(k, _, _, _)| k)
+                .chain(deletes.iter().filter(|k| !k.starts_with("@shared/")))
+                .collect();
             sqlx::query(
                 "SELECT pg_advisory_xact_lock($2, h) FROM \
                  (SELECT DISTINCT hashtext(k) AS h FROM unnest($1::text[]) k ORDER BY 1) s",
             )
-            .bind(&keys)
+            .bind(&locked)
             .bind(PATH_LOCK_CLASS)
             .fetch_all(&mut *tx)
             .await
@@ -1358,21 +1383,14 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
-            // One statement: the row goes and its owner's count and bytes are credited together.
-            let before: Option<(i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
-                 RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
-                           ({ROW_CHARGE_SQL}) AS charge) \
-                 UPDATE object_counts c SET n = GREATEST(c.n - 1, 0), bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
-                 WHERE c.owner = (SELECT owner FROM gone) \
-                 RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner), \
-                           (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner), (SELECT charge FROM gone)"
-            )))
-            .bind(&key)
-            .fetch_optional(&pool)
-            .await
-            .map_err(to_io)?;
-            if before.is_some_and(|(n, b, c)| n < 1 || b < c) {
+            // The "before" values are absent for a counts row this statement stored or could not see at its start.
+            let before: Option<(Option<i64>, Option<i64>, i64)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(delete_attrs_sql()))
+                    .bind(&key)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            if before.is_some_and(|(n, b, c)| n.is_some_and(|n| n < 1) || b.is_some_and(|b| b < c)) {
                 warn_count_drift();
             }
             Ok(())
@@ -2237,8 +2255,10 @@ impl Store for PgStore {
                 .await
                 .map_err(to_io)?;
             let reset_at = top.max(trimmed_to).max(floor);
+            // TRUNCATE locks the tables in the order listed, so the order is the writers' own: a row before its
+            // counts, and `blob_refs` after both row tables (whose triggers write it) but before the pins and bytes.
             sqlx::query(
-                "TRUNCATE blobs, blob_refs, blob_pins, deployments, object_attrs, object_counts, registrations, grants, \
+                "TRUNCATE object_attrs, object_counts, deployments, blob_refs, blob_pins, blobs, registrations, grants, \
                  idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors",
             )
             .execute(&mut *tx)
@@ -3668,6 +3688,125 @@ mod tests {
         };
         let _nodes = two_nodes();
         ob::s13_stress(vec![ob_store(&url, None, None), ob_store(&url, None, None)], 4, 150, &ancestry_tag("ob13"));
+    }
+
+    /// A delete that waited for an owner change credits the new owner, also when that change stored the
+    /// owner's first counts row: the row is newer than the snapshot the delete's statement began with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_delete_credits_an_owner_whose_first_counts_row_it_waited_for() {
+        let Some(url) = oc_url("pg_ob_delete_credits_an_owner_whose_first_counts_row_it_waited_for") else { return };
+        // A database of its own, so only this test's delete can be the backend seen waiting below.
+        let mut units = crate::pg::test_support::reserve(crate::pg::test_support::POOLS_WEIGHT + 3);
+        let drop_unit = units.split(1);
+        let _units = crate::pg::test_support::scope(units);
+        let (url, _drop) = crate::pg::test_support::scratch_database(&url, "pgob", drop_unit).await;
+        let tag = ancestry_tag("ob16");
+        let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
+        let path = format!("{tag}/a1");
+        let s = ob_store(&url, None, None);
+        ob::put(&*s, &tag, &path, "b1", &alice, 10).unwrap();
+        ob::stage(&*s, &tag, "b2");
+        let moved = serde_json::to_value(ob::brow(&tag, "b2", Some(&bob), 47.into())).unwrap();
+
+        // The other node's owner change, held open with every row it writes already written.
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        sqlx::query("BEGIN").execute(&mut other).await.unwrap();
+        sqlx::query("UPDATE object_counts SET n = 0, bytes = 0 WHERE owner = $1")
+            .bind(&alice)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO object_counts (owner, n, bytes) VALUES ($1, 1, 47)")
+            .bind(&bob)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE object_attrs SET attrs = $2 WHERE object_path = $1")
+            .bind(&path)
+            .bind(&moved)
+            .execute(&mut other)
+            .await
+            .unwrap();
+
+        let (deleter, target) = (s.clone(), path.clone());
+        let delete = std::thread::spawn(move || deleter.delete_attrs(&target));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' \
+                 AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
+            )
+            .fetch_one(&mut other)
+            .await
+            .unwrap();
+            if blocked > 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline && !delete.is_finished(), "the delete never waited");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        sqlx::query("COMMIT").execute(&mut other).await.unwrap();
+        delete.join().expect("the delete thread").expect("the delete");
+
+        assert!(s.get_attrs(&path).unwrap().is_empty(), "the row is gone");
+        for owner in [&alice, &bob] {
+            ob::assert_bytes(&*s, owner, 0, "no row is left");
+            assert_eq!(s.owner_object_count(owner).unwrap(), 0, "no row is left: count of {owner}");
+        }
+        crate::tests::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
+    }
+
+    /// The server's lock table is shared by every node, so a delete must not fill it with one lock for each
+    /// shared-scope row it removes: only the object's own path is locked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_a_batch_takes_no_path_lock_for_the_shared_rows_it_deletes() {
+        let Some(url) = oc_url("pg_ob_a_batch_takes_no_path_lock_for_the_shared_rows_it_deletes") else { return };
+        let _units = with_lockers();
+        let path = format!("{}/o", ancestry_tag("ob15"));
+        let s = ob_store(&url, None, None);
+        let row = crate::store::Attrs::from_iter([("n".to_string(), 1.into())]);
+        let mut rows = vec![(path.clone(), row.clone())];
+        rows.extend((0..40).map(|i| (format!("@shared/{path}/{{id}}/{i}"), row.clone())));
+        s.put_attrs_batch(&rows).unwrap();
+        let paths: Vec<String> = rows.into_iter().map(|(p, _)| p).collect();
+
+        // Hold the object's row, so the batch stops with every path lock it takes already held.
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        sqlx::query("BEGIN").execute(&mut other).await.unwrap();
+        sqlx::query("SELECT 1 FROM object_attrs WHERE object_path = $1 FOR UPDATE")
+            .bind(&path)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        let (deleter, gone) = (s.clone(), paths.clone());
+        let delete = std::thread::spawn(move || deleter.put_delete_batch(&[], &gone));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let held: i64 = loop {
+            // `objsubid = 2` is the two-key form of an advisory lock.
+            let (blocked, held): (i64, i64) = sqlx::query_as(
+                "SELECT count(DISTINCT w.pid), \
+                   (SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2 \
+                    AND l.classid::bigint = $1 AND l.pid = ANY (array_agg(w.pid))) \
+                 FROM pg_locks w WHERE NOT w.granted AND w.locktype = 'transactionid' \
+                 AND pg_backend_pid() = ANY (pg_blocking_pids(w.pid))",
+            )
+            .bind(i64::from(super::PATH_LOCK_CLASS))
+            .fetch_one(&mut other)
+            .await
+            .unwrap();
+            if blocked > 0 {
+                break held;
+            }
+            assert!(std::time::Instant::now() < deadline && !delete.is_finished(), "the batch never waited");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        sqlx::query("COMMIT").execute(&mut other).await.unwrap();
+        delete.join().expect("the delete thread").expect("the batch");
+
+        assert_eq!(held, 1, "the object's path alone is locked");
+        for p in &paths {
+            assert!(s.get_attrs(p).unwrap().is_empty(), "{p} is gone");
+        }
     }
 
     /// A recount rebuilds the bytes from the rows: drift in either direction is repaired.

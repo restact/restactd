@@ -1444,9 +1444,9 @@ async fn d7_embedder_custom_routes_are_refused() {
 /// only the delegation refusal stops a delegated token: `403` `delegation-bound`,
 /// and NOTHING is wiped (the grant is still stored). Kills: the admin-reset guard.
 async fn d7_admin_reset_is_refused() {
-    // The control wipes the store, which on PostgreSQL is database-wide: hold the
-    // backend exclusively so it cannot erase another test's grants mid-flight.
-    for b in crate::tests::grants_tests::backends_exclusive() {
+    // The control wipes the store, which on PostgreSQL is every row of the database, so it
+    // must not be the one other tests share.
+    for b in crate::tests::grants_tests::backends_own_db().await {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { reset: true, ..Cfg::default() });
         let (alice, bob) = (uniq("alice"), uniq("bob"));
@@ -1791,7 +1791,7 @@ async fn deleg_readonly_deployment_is_a_change() {
         let n = b.name;
         let st = st_of(&b.store);
         let (alice, bob) = (uniq("alice"), uniq("bob"));
-        let uri = format!("/act/modules?verb={}:v", uniq("dep"));
+        let uri = format!("/act/modules?verb={}:v&kind=action", uniq("dep"));
         let r = call(&st, "POST", &uri, Some(&token(&alice)), Some(json!({}))).await;
         assert_ne!(code(&r), "delegation-bound", "[{n}] control, ordinary bearer: {}", r.text);
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;

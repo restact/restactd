@@ -95,9 +95,18 @@ pub(crate) mod probe_deadline_tests;
 /// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
 #[cfg(test)]
 pub(crate) mod process_artifact_tests;
+/// Declarations of one property that match at one level apply together.
+#[cfg(test)]
+pub(crate) mod property_addup_tests;
 /// Data-property declarations of two verbs whose patterns overlap.
 #[cfg(test)]
 pub(crate) mod property_overlap_tests;
+/// The work and time declaration resolution takes beside many other verbs.
+#[cfg(test)]
+pub(crate) mod property_resolution_cost_tests;
+/// Requests are refused while a reset clears and wipes.
+#[cfg(test)]
+mod reset_readiness_tests;
 #[cfg(test)]
 pub(crate) mod response_budget_http_tests;
 #[cfg(test)]
@@ -126,6 +135,9 @@ pub(crate) mod typed_values_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
 #[cfg(test)]
 pub(crate) mod unread_body_keepalive_tests;
+/// An upload states its `kind`, and a refused `PUT` on a bare verb address says how to create a verb.
+#[cfg(test)]
+pub(crate) mod upload_kind_tests;
 #[cfg(test)]
 pub(crate) mod wasi_alloc_tests;
 #[cfg(test)]
@@ -290,9 +302,15 @@ pub(crate) mod object_delete_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]
 pub(crate) mod elevated_delete_tests;
+// The order of the steps of an object delete under strict binding.
+#[cfg(test)]
+pub(crate) mod delete_order_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
+// A write refused under a declared `acl` or `final` ends the verb's frame.
+#[cfg(test)]
+mod refused_property_write_tests;
 // `@`-prefixed property names are reserved everywhere, as `$` names are.
 #[cfg(test)]
 pub(crate) mod origin_guard_tests;
@@ -310,6 +328,9 @@ pub(crate) mod anchor_delete_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
+/// restactd#2531: nothing is written below a secrets mount path.
+#[cfg(test)]
+pub(crate) mod below_slot_tests;
 // restactd#2329: a creation holds its missing parents against their creation.
 #[cfg(test)]
 pub(crate) mod creation_parent_lock_tests;
@@ -319,6 +340,8 @@ pub(crate) mod ijson_tests;
 pub(crate) mod secret_seal_authz_tests;
 #[cfg(test)]
 pub(crate) mod secret_seal_registry_tests;
+#[cfg(test)]
+pub(crate) mod secret_seal_reserved_tests;
 #[cfg(test)]
 pub(crate) mod secret_seal_tests;
 #[cfg(test)]
@@ -381,6 +404,7 @@ pub(crate) mod path_cap_tests;
 /// restactd#2334: creating an object deeper than 32 segments is refused, on every channel.
 #[cfg(test)]
 pub(crate) mod path_depth_tests;
+mod refused_write_lock_tests;
 #[cfg(test)]
 pub(crate) mod route_query_prefix_tests;
 // restact#1017: a data-plane PUT that creates answers 201, a replace 204.
@@ -398,6 +422,27 @@ pub(crate) mod sec_principal_tests;
 /// RUSTSEC-2026-0650: nested RawValue members parse without overflowing the stack.
 #[cfg(test)]
 pub(crate) mod serde_json_nesting_tests;
+/// Site checks on results and raised errors, in process.
+#[cfg(test)]
+pub(crate) mod site_checks_error_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_guard_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_http_tests;
+/// Site checks on plain reads of stored objects.
+#[cfg(test)]
+pub(crate) mod site_checks_object_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_prepare_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_read_tests;
+/// ADR-0221: site-check registration, coverage and order.
+#[cfg(test)]
+pub(crate) mod site_checks_registry_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_result_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_support;
 #[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 /// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.

@@ -84,7 +84,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
        --exec public      # a new verb is born owner-only; --exec public lets other callers run it
    restact deploy ./look.js --verb 'rooms/{id}:look' --kind function \
        --lib ./_lib.js
-   restact deploy ./sum.js --verb docs:summarize \
+   restact deploy ./sum.js --verb docs:summarize --kind action \
        --calls docs:wordCount
    restact deploy ./wc2.js --verb docs:wordCount --update   # replace code
    ```
@@ -132,7 +132,8 @@ is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declarati
 
 - `--kind function` = pure, GET-invoked, cacheable, composable freely — and
   **enforced**: a function that writes (`obj.set`) gets `403
-  forbidden-side-effect` at runtime. Default is `action` (POST, side effects).
+  forbidden-side-effect` at runtime. `--kind action` = POST, side effects.
+  State one on every upload; there is no default.
 - Composition edges must be declared at deploy (`--calls a,b`); an undeclared
   `compose()` call is `403` at runtime. A function may only declare calls to
   functions (`400 invalid-call-graph` otherwise). Each edge's kind is recorded when the

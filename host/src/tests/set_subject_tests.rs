@@ -882,13 +882,21 @@ async fn core_differential(fx: &Fx, cfg: Cfg, n: &str, baseline_only: bool) {
                 marks.push(fx.mark(w).await);
             }
             let r = fx.run_raw(None, pl.verb, &format!("{p}home"), &ops(&pl, subject)).await;
-            assert_eq!(r.status, StatusCode::OK, "{label} {variant}: the invocation answers 200: {}", r.text);
             let lines: Vec<&str> = r.text.lines().collect();
-            assert_eq!(lines.len(), pl.prefix.len() + 1, "{label} {variant}: one answer per command: {lines:?}");
-            for l in &lines[..pl.prefix.len()] {
-                assert_eq!(*l, "ok", "{label} {variant}: a prefix command answers ok: {lines:?}");
-            }
-            let (code, msg) = split(lines[lines.len() - 1]);
+            let (code, msg) = if matches!(case, Case::Final) {
+                // A refused `final` write ends the invocation, so the refusal is the response itself.
+                assert_eq!(r.status, StatusCode::CONFLICT, "{label} {variant}: {}", r.text);
+                let problem: Value = serde_json::from_str(&r.text).expect("a problem body");
+                let text = |k: &str| problem[k].as_str().unwrap_or_default().to_string();
+                (text("restact_code"), text("detail"))
+            } else {
+                assert_eq!(r.status, StatusCode::OK, "{label} {variant}: the invocation answers 200: {}", r.text);
+                assert_eq!(lines.len(), pl.prefix.len() + 1, "{label} {variant}: one answer per command: {lines:?}");
+                for l in &lines[..pl.prefix.len()] {
+                    assert_eq!(*l, "ok", "{label} {variant}: a prefix command answers ok: {lines:?}");
+                }
+                split(lines[lines.len() - 1])
+            };
             let after: Vec<Attrs> = pl.watch.iter().map(|w| fx.attrs(w)).collect();
             if !subject {
                 match expect {

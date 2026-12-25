@@ -72,7 +72,9 @@ pub enum Claim {
 /// impl is the PostgreSQL backend (ADR-0050).
 ///
 /// `with_locks` acquires MULTIPLE keys in **sorted order** (deadlock-free, the
-/// `persist_atomic` pattern); any implementation must honor that ordering.
+/// `persist_atomic` pattern); any implementation must honor that ordering. A shared-state lock key
+/// (`registry::shared_lock_key`) is one more key of that one call, or of `lock_set_for`: it is never taken by a
+/// nested call or while another lock is held (ADR-0209).
 pub trait Coordinator: Send + Sync {
     /// The single-key lock (a stripe) guarding `key`'s snapshot read. In-process this is
     /// an `Arc<Mutex<()>>`; the PostgreSQL impl returns a (per-node) one too

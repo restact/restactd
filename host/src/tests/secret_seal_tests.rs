@@ -92,6 +92,11 @@ pub(crate) struct Opts {
     pub(crate) store: Option<Arc<dyn Store>>,
     /// The `atomic-invocation` consistency level.
     pub(crate) atomic: bool,
+    /// No secrets mount at all.
+    pub(crate) no_mount: bool,
+    /// Leave the pin to the test, so it can store verbs first.
+    pub(crate) late_pin: bool,
+    pub(crate) verb_cap: Option<u64>,
 }
 
 pub(crate) struct Rig {
@@ -105,16 +110,21 @@ pub(crate) fn rig_with(opts: Opts, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig
     let store: Arc<dyn Store> = opts.store.unwrap_or_else(|| Arc::new(MemStore::new()));
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let backend = Arc::new(Recorder::default());
-    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-    exec.set_secrets_backend(backend.clone());
+    if !opts.no_mount {
+        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        exec.set_secrets_backend(backend.clone());
+    }
     exec.set_policy_inheritance(opts.governed);
     exec.set_governed_creation(opts.governed);
     if let Some(fuel) = opts.quota_fuel {
         exec.set_quotas(Some(fuel), None);
     }
     exec.set_atomic_invocation(opts.atomic);
+    exec.set_verb_cap(opts.verb_cap);
     setup(&exec);
-    exec.pin_secret_seal(MOUNT);
+    if !opts.no_mount && !opts.late_pin {
+        exec.pin_secret_seal(MOUNT);
+    }
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -123,8 +133,14 @@ pub(crate) fn rig_with(opts: Opts, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig
     st.event_bus = exec.event_bus();
     st.policy_inheritance = opts.governed;
     st.governed_creation = opts.governed;
-    st.secrets_mount = Some(MOUNT.to_string());
-    st.secrets_backend = Some(backend.clone());
+    if !opts.no_mount {
+        st.secrets_mount = Some(MOUNT.to_string());
+        st.secrets_backend = Some(backend.clone());
+    }
+    if opts.no_mount || opts.late_pin {
+        // Root-scope routes are operator-only.
+        st.reset_policy = Some(vec![Subject::Sub("alice".to_string())]);
+    }
     Rig { st: Arc::new(st), exec, store, backend }
 }
 
@@ -764,4 +780,70 @@ async fn a_seal_reaches_no_accessor_at_the_slot() {
     sealed(&r, seal_value(SLOT), "2", "rotate").await;
     assert!(ran.lock().unwrap().is_empty(), "{:?}", ran.lock().unwrap());
     assert_eq!(r.backend.len(), 2);
+}
+
+// ---- shared state of a bound verb on the mount ----------------------------------------------------
+
+/// `put` and `drop` write the verb's own shared member; `note` writes an instance member of the bound object.
+fn shared_member_rig(atomic: bool) -> Rig {
+    use crate::policy::{PropAcl, PropScope, PropertyDef};
+    rig_with(Opts { atomic, ..Default::default() }, |e| {
+        type Body = fn(&mut crate::wasm_exec::NativeCtx) -> Result<(), crate::InvocationError>;
+        let verbs: [(&str, Body); 3] =
+            [("put", |c| c.set("cnt", "1")), ("drop", |c| c.remove("cnt")), ("note", |c| c.set("note", "x"))];
+        for (verb, body) in verbs {
+            let mut spec = NativeVerbSpec::new(VerbKind::Action, public_policy("alice"));
+            spec.granted_data = true;
+            spec.data_properties = vec![PropertyDef {
+                name: "cnt".into(),
+                scope: PropScope::Shared,
+                final_: false,
+                ty: None,
+                default: None,
+                inherit: false,
+                acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+            }];
+            e.register_native_verb(
+                &format!("ws/secrets/{{id}}:{verb}"),
+                spec,
+                Arc::new(move |c: &mut crate::wasm_exec::NativeCtx| {
+                    body(c)?;
+                    Ok(format!("cnt={:?}", c.get("cnt")?).into_bytes())
+                }),
+            );
+        }
+    })
+}
+
+/// Shared state is stored outside the mount object, so the mount's mediated-write rule does not reach it: a
+/// free slot answers as an owned one, and none is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_member_is_set_and_removed_alike_at_a_free_and_an_owned_slot() {
+    const FREE: &str = "ws/secrets/free";
+    for atomic in [false, true] {
+        let r = shared_member_rig(atomic);
+        sealed(&r, seal_value(SLOT), "1", "setup: the owned slot").await;
+        let owned = attrs(&r, SLOT);
+        let shared = || attrs(&r, "@shared/ws/secrets/{id}").get("cnt").cloned();
+        let call = |slot: &str, verb: &str| Req::new("POST", &format!("/act/{slot}:{verb}")).by("alice").json("{}");
+
+        let mut answers = Vec::new();
+        for (case, slot) in [("free", FREE), ("owned", SLOT)] {
+            let set = send(&r, call(slot, "put")).await;
+            assert_eq!(set.status, StatusCode::OK, "atomic={atomic} {case}: set: {}", set.text);
+            assert_eq!(shared(), Some(json!("1")), "atomic={atomic} {case}: the value is stored");
+            let removed = send(&r, call(slot, "drop")).await;
+            assert_eq!(removed.status, StatusCode::OK, "atomic={atomic} {case}: remove: {}", removed.text);
+            assert_eq!(shared(), None, "atomic={atomic} {case}: the value is removed");
+            answers.push([(set.status, set.text), (removed.status, removed.text)]);
+        }
+        assert_eq!(answers[0], answers[1], "atomic={atomic}: the free slot answers as the owned one");
+        assert!(attrs(&r, FREE).is_empty(), "atomic={atomic}: no slot was created");
+        assert_eq!(attrs(&r, SLOT), owned, "atomic={atomic}: the owned slot is unchanged");
+
+        let refused = send(&r, call(FREE, "note")).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "atomic={atomic}: control: {}", refused.text);
+        assert!(refused.text.contains("is born only through"), "atomic={atomic}: control: {}", refused.text);
+        assert!(attrs(&r, FREE).is_empty(), "atomic={atomic}: the control created nothing");
+    }
 }

@@ -516,6 +516,7 @@ impl WasmtimeExecutor {
             ancestry_guard: crate::ancestry_guard::AncestryGuard::Off,
             object_binding: crate::policy::ObjectBinding::Strict,
             object_delete_supported: true,
+            site_checks: None,
             verb_cap: None,
             // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
             // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
@@ -531,12 +532,7 @@ impl WasmtimeExecutor {
             // `serve()`'s boot interlock has produced it.
             egress: None,
         };
-        let exec = Self {
-            ctx,
-            store,
-            restore_fault: std::sync::atomic::AtomicBool::new(false),
-            request_deadline_ms: DEFAULT_REQUEST_TIMEOUT_MS,
-        };
+        let exec = Self { ctx, store, request_deadline_ms: DEFAULT_REQUEST_TIMEOUT_MS };
         let restore = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
             .then(|| crate::phase_timing::worker("registry_restore"));
         exec.load_from_store(role)?;
@@ -551,11 +547,11 @@ impl WasmtimeExecutor {
         BLOB_READ.emit_worker("code_check_read");
     }
 
-    /// The refusal every request gets while the registry may not describe the store: a worker whose restore could
-    /// not list the deployments (the client's retry starts a fresh worker), or a node whose failed reset could not
-    /// list what was left (its next reconcile lifts it).
+    /// The refusal every request gets while the registry may not describe the store: a reset's clear and wipe
+    /// (ADR-0047), on a worker whose restore could not list the deployments (the client's retry starts a fresh worker),
+    /// or on a node whose failed reset could not list what was left (its next reconcile lifts it).
     pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
-        self.restore_fault.load(std::sync::atomic::Ordering::SeqCst).then(list_fault_error)
+        self.ctx.registry.unready().map(InvokeError::from)
     }
 
     /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.
@@ -599,7 +595,7 @@ impl WasmtimeExecutor {
                     target: crate::telemetry::facade::TARGET_WASM,
                     "warning: could not read deployments from store: {e}"
                 );
-                self.restore_fault.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.ctx.registry.set_list_unread(true);
                 return Ok(());
             }
         };
@@ -644,7 +640,7 @@ impl WasmtimeExecutor {
                     target: crate::telemetry::facade::TARGET_WASM,
                     "warning: could not read deployments after a failed store wipe: {e}"
                 );
-                self.restore_fault.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.ctx.registry.set_list_unread(true);
             }
         }
     }
@@ -877,7 +873,7 @@ impl WasmtimeExecutor {
     /// records point at it (a record whose registered code is unchanged reads none).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_all(&self) {
-        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
+        let (reconcile, floor) = self.ctx.registry.begin_reconcile();
         let recs = match self.store.deployments() {
             Ok(r) => r,
             Err(e) => {
@@ -892,6 +888,7 @@ impl WasmtimeExecutor {
         // Drop entries the store no longer carries (a peer removed them during a gap), each
         // re-checked against the store with an indexed single-row read first.
         // Dormant uploads too: their property declarations stay in force until they are dropped.
+        let mut removing = false;
         for route in self.ctx.registry.uploaded_routes() {
             let (object_path, verb) = split_route(&route);
             if want.contains(&route) {
@@ -899,6 +896,10 @@ impl WasmtimeExecutor {
             }
             match self.store.deployment(&crate::registry::canonical_route(&route)) {
                 Ok(None) => {
+                    // A peer's reset removes declarations here: a read that overlaps it is refused (ADR-0047).
+                    if !std::mem::replace(&mut removing, true) {
+                        self.ctx.registry.note_removal(&reconcile);
+                    }
                     let (_, gone) = self.ctx.registry.remove_exact_unless_newer_gone(object_path, verb, floor);
                     self.ctx.drop_unreferenced(gone);
                 }
@@ -917,7 +918,7 @@ impl WasmtimeExecutor {
             self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs, true));
         }
         // Every stored record is indexed again, so this also answers a refusal raised by an unreadable list.
-        self.restore_fault.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.ctx.registry.set_list_unread(false);
     }
 
     /// Record, for a component verb, a stored import naming an interface the host no longer
@@ -1202,6 +1203,11 @@ impl WasmtimeExecutor {
     /// Whether any authentication is configured: the anonymous key's share of the loaded-component bound.
     pub(crate) fn set_loaded_auth(&self, auth: bool) {
         self.ctx.pre_cache.lock_safe().set_auth(auth);
+    }
+
+    /// The embedder's site checks; `serve()` passes the registry it built at boot (ADR-0221).
+    pub(crate) fn set_site_checks(&mut self, site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>) {
+        self.ctx.site_checks = site_checks;
     }
 
     /// The most a loaded component may be charged on this host.

@@ -24,13 +24,13 @@ An object at the mount. Its binding is written with `PUT /act/ws/1/secrets/githu
 {"verifiers": "[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}
 ```
 
-The key (at least 16 bytes) is written by the mount's `seal` verb, from stdin; a `PUT` with a `value` member is `400`. First take the route from discovery and check that its `sourceMediaType` is `application/x-native`; at any other depth `seal` is an ordinary verb someone else may own. See `restact-data-plane`'s `references/objects.md`.
+The key (at least 16 bytes) is written by the mount's `seal` verb, from stdin; a `PUT` with a `value` member is `400`. First take the route from discovery and check that its `sourceMediaType` is `application/x-native`; on a host without `secrets-management` a `seal` is an ordinary verb someone else may own. See `restact-data-plane`'s `references/objects.md`.
 
 ```sh
 jq -Rs '{value: rtrimstr("\n")}' < key.txt | restact call ws/1/secrets/github-acme:seal -
 ```
 
-`verifiers` is a string holding JSON text, a list of `{route, owner}`. The host re-checks the binding and the owner's `read` on every delivery, so removing an entry or the right stops deliveries at once. A key is cached 30 s per node; a write through the mount applies at once on that node, a change made directly in the secrets backend within 30 s. Share a reference across routes only on purpose: a delivery signed with it is accepted once at each.
+`verifiers` is a string holding JSON text, a list of `{route, owner}`. Only a list stored on the reference itself counts, never an inherited value or a declared default. The host re-checks the binding and the owner's `read` on every delivery, so removing an entry or the right stops deliveries at once. A key is cached 30 s per node; a write through the mount applies at once on that node, a change made directly in the secrets backend within 30 s. Share a reference across routes only on purpose: a delivery signed with it is accepted once at each.
 
 ## Schemes (all HMAC-SHA256)
 

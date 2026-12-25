@@ -1,6 +1,6 @@
 //! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
-use crate::query_params::{builtin_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
+use crate::query_params::{builtin_refusal, property_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
 use crate::*;
 
 /// The query names `GET /act` takes.
@@ -148,18 +148,7 @@ pub(crate) async fn handle_act(
     // body, not the extractor's plain-text rejection, for every method alike.
     let path = match path {
         Ok(p) => p,
-        Err(rejection) => {
-            use axum::extract::{path::ErrorKind, rejection::PathRejection};
-            let detail = match &rejection {
-                PathRejection::FailedToDeserializePathParams(e)
-                    if matches!(e.kind(), ErrorKind::InvalidUtf8InPathParam { .. }) =>
-                {
-                    "object path is not valid UTF-8"
-                }
-                _ => "object path could not be read",
-            };
-            return problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), "");
-        }
+        Err(rejection) => return http_util::unreadable_path_problem("object path", &rejection),
     };
     // ADR-0187: a verb-property route has no rule for the field, so it is refused; the other two shapes read it, and
     // from here on their response echoes it (a 401, 403 or 404 included).
@@ -173,13 +162,14 @@ pub(crate) async fn handle_act(
     let write_scope = write_scope.map(|ws| ws.scope);
     let is_head = method == Method::HEAD;
     let eff_method = if is_head { Method::GET } else { method };
+    let covered = state.site_checks.as_deref().is_some_and(|checks| site_covered(checks, &path, &eff_method));
     // ADR-0100 D4: the ONE `restact.auth` span for this request, entered
     // around the whole dispatch (not just the `authenticate_request` call)
     // so it's the ambient parent for whatever `restact.invoke`/`restact.worker`
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    let resp = handle_act_inner(
+    let mut resp = handle_act_inner(
         eff_method,
         is_head,
         state,
@@ -194,6 +184,9 @@ pub(crate) async fn handle_act(
     )
     .instrument(auth_span)
     .await;
+    if covered {
+        keep_from_shared_caches(&mut resp);
+    }
     if is_head {
         use http_body::Body as _;
         let (mut parts, body) = resp.into_parts();
@@ -208,6 +201,26 @@ pub(crate) async fn handle_act(
         Response::from_parts(parts, Body::empty())
     } else {
         resp
+    }
+}
+
+/// Whether a site check covers what `/act/{path}` addresses, whatever the request then gets (ADR-0221 D11).
+fn site_covered(checks: &crate::site_checks::registry::SiteRegistry, path: &str, method: &Method) -> bool {
+    let path = crate::registry::join_verb_alias(path);
+    match act_shape(&path) {
+        ActShape::Invoke => checks.covering(&path, false).is_some(),
+        ActShape::Data => checks.marks_private(&path, accessor_for_method(method).map_or(&[], |(_, names)| names)),
+        ActShape::Property => false,
+    }
+}
+
+/// What a check accepted was accepted for one caller, so a shared cache must not hand it to another.
+fn keep_from_shared_caches(resp: &mut Response) {
+    use axum::http::{header::CACHE_CONTROL, HeaderValue};
+    let mut directives =
+        resp.headers().get_all(CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
+    if !directives.any(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "no-store" | "private")) {
+        resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     }
 }
 
@@ -303,6 +316,9 @@ async fn handle_act_inner(
                 headers.get("traceparent").and_then(|v| v.to_str().ok()),
                 !principal.is_anonymous(),
             );
+            // Below a secrets mount path the path alone refuses a write, so no other reading of the body answers
+            // first (restactd#2531).
+            let below_mount = crate::secrets::is_below_mount_path(&state, &path);
             // A JSON body that repeats a member name is refused after authentication
             // (an anonymous mutation is a 401 first, body unparsed) and before any
             // authority or lookup decision.
@@ -310,7 +326,8 @@ async fn handle_act_inner(
                 if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                     return resp;
                 }
-                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path) {
+                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path).filter(|_| !below_mount)
+                {
                     return resp;
                 }
             }
@@ -481,7 +498,12 @@ async fn handle_act_inner(
             // guest holds a slot's value and the visible surface is the native one,
             // so an accessor deployed at the slot pattern or at an ancestor is not
             // consulted and the data plane serves the request.
-            if state.accessor_dispatch && principal.sub_scope.is_none() && !crate::secrets::is_mount_path(&state, &path)
+            // Nor may an accessor receive a body sent below a slot.
+            let unwritable = below_mount && matches!(method, Method::PUT | Method::PATCH | Method::POST);
+            if state.accessor_dispatch
+                && principal.sub_scope.is_none()
+                && !crate::secrets::is_mount_path(&state, &path)
+                && !unwritable
             {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
@@ -547,6 +569,7 @@ async fn handle_act_inner(
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                         query.clone(),
+                                        true,
                                     )
                                     .await
                                 }
@@ -634,7 +657,7 @@ async fn handle_act_inner(
             // A repeated Content-Type is read first-wins by `HeaderMap::get`, so a filter
             // keyed on the last or joined value would see a different type than the host
             // acts on (#660). Refuse it here, after the same auth/M3/accessor steps.
-            if method == Method::PUT && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
+            if method == Method::PUT && !below_mount && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
                 let resp = problem(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "invalid-input",
@@ -771,16 +794,19 @@ async fn handle_act_inner(
     if let Some(resp) = delegation::deny_change(&deleg, &method, &route) {
         return resp;
     }
+    // The name is reserved and this is not the mount: no input is read and nothing is stored, only the
+    // access log's line is written (ADR-0087).
+    if property.is_none() && registry::is_reserved_name(state.secrets_mount.is_some(), verb) {
+        let resp = problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), &route);
+        log_invocation_access(method.as_str(), &route, principal.label(), resp.status());
+        return resp;
+    }
 
     // The 405 sites below (a wrong-method invocation, a method the property does
     // not support) all get the OPTIONS method set as `Allow`.
     let allow_prop = property.clone();
-    // The query is decoded once, and only an invocation reads it.
-    let query = Arc::new(if property.is_none() {
-        ParsedQuery::parse(raw_query.as_deref().unwrap_or(""))
-    } else {
-        ParsedQuery::default()
-    });
+    // The query is decoded once. A property route reads it only to refuse it.
+    let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
     let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
@@ -790,11 +816,11 @@ async fn handle_act_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
-            // `PUT :verb/code` takes no query parameter, so any is unknown.
-            if prop == "code" && method == Method::PUT {
-                if let Some(name) = params.keys().min() {
-                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
-                }
+            // No property defines a parameter. Ignored, `_cascade` would let a DELETE of the code remove a verb for a
+            // client that asked to keep it (ADR-0219).
+            if let Some(r) = property_refusal(&query) {
+                let r = if prop == "code" && method == Method::PUT { r.escaped() } else { r };
+                return http_util::query_param_problem(&route, &r);
             }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
@@ -939,6 +965,7 @@ async fn handle_act_inner(
                         write_scope.clone(),
                         deadline.map(|d| d.0),
                         query.clone(),
+                        false,
                     )
                     .await
                 };
@@ -1035,6 +1062,17 @@ async fn handle_act_inner(
                 .await;
                 log_invocation_access("POST", &route, &who, resp.status());
                 resp
+            }
+            // The status is the one every method gets here; the detail says nothing of the verb.
+            Method::PUT => {
+                let (status, code) = match state.exec.resolve_kind(&route) {
+                    Some(_) => (StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed"),
+                    None => (StatusCode::NOT_FOUND, "not-found"),
+                };
+                let detail =
+                    "PUT on a verb's address does nothing: create a verb with POST /act/modules, and edit the \
+                              code of one with PUT on its /code";
+                problem(status, code, detail.into(), &route)
             }
             _ => problem(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -1184,5 +1222,38 @@ mod accessor_undeployed_tests {
         let src = include_str!("dispatch.rs");
         // Two occurrences: the call site, and this literal.
         assert_eq!(src.matches("let resp = accessor_undeployed_to_not_found(resp, &route);").count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod shared_cache_tests {
+    use axum::http::{header::CACHE_CONTROL, HeaderValue};
+    use axum::response::Response;
+
+    fn after(values: &[&'static str]) -> Vec<String> {
+        let mut resp = Response::new(axum::body::Body::empty());
+        for v in values {
+            resp.headers_mut().append(CACHE_CONTROL, HeaderValue::from_static(v));
+        }
+        super::keep_from_shared_caches(&mut resp);
+        resp.headers().get_all(CACHE_CONTROL).iter().map(|v| v.to_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn what_a_shared_cache_may_keep_is_replaced() {
+        for values in
+            [&[][..], &["public"][..], &["public, max-age=60"][..], &["max-age=60"][..], &["public", "max-age=1"][..]]
+        {
+            assert_eq!(after(values), ["private, no-cache"], "{values:?}");
+        }
+    }
+
+    #[test]
+    fn private_and_no_store_are_left_alone() {
+        for values in
+            [&["private"][..], &["no-store"][..], &["Private, max-age=60"][..], &["max-age=0", "no-store"][..]]
+        {
+            assert_eq!(after(values), values, "{values:?}");
+        }
     }
 }

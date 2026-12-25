@@ -527,7 +527,7 @@ pub(crate) async fn deploy_at(
 ) -> Reply {
     let mut req = Request::builder()
         .method("POST")
-        .uri(format!("/act/modules?verb={verb}&wall_ms=30000"))
+        .uri(format!("/act/modules?verb={verb}&kind=action&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "application/wasm")
         .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
         .body(Body::from(bytes.to_vec()))
@@ -539,6 +539,27 @@ pub(crate) async fn deploy_at(
     let (status, headers) = (resp.status(), resp.headers().clone());
     let b = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     Reply { status, headers, text: String::from_utf8_lossy(&b).into_owned() }
+}
+
+/// How many 20 ms looks a parked stub takes before it gives up: longer than the 120 s deadline the rigs give a child.
+pub(crate) const PARK_LOOKS: u32 = 8_000;
+
+/// A shell wait for `file` in `dir`, both quoted shell words. It ends the script with exit status 90 when `dir` is gone
+/// or after `looks` looks, because a test that fails or is killed never writes the file.
+pub(crate) fn wait_for_file(file: &str, dir: &str, looks: u32) -> String {
+    format!(
+        r#"looks=0
+while [ ! -e {file} ]; do
+  if [ ! -d {dir} ] || [ "$looks" -ge {looks} ]; then exit 90; fi
+  looks=$((looks + 1))
+  sleep 0.02
+done"#
+    )
+}
+
+/// The stub children's wait: parked while `gate.$n` exists in `$d` and `go.$n` does not (`wait_for_file`).
+pub(crate) fn park(looks: u32) -> String {
+    format!("if [ -e \"$d/gate.$n\" ]; then\n{}\nfi", wait_for_file(r#""$d/go.$n""#, r#""$d""#, looks))
 }
 
 pub(crate) fn pids(dir: &Path) -> Vec<u32> {
@@ -730,8 +751,8 @@ async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
     let r = rig(RigOpts { fuel_cap: Some(50_000_000), ..RigOpts::default() });
     // A malformed precondition, and a malformed verb name (a cheap static check).
     for (uri, extra) in [
-        ("/act/modules?verb=t1b:pre&wall_ms=30000", Some(("if-match", "\"x\""))),
-        ("/act/modules?verb=NOT%20A%20VERB&wall_ms=30000", None),
+        ("/act/modules?verb=t1b:pre&kind=action&wall_ms=30000", Some(("if-match", "\"x\""))),
+        ("/act/modules?verb=NOT%20A%20VERB&kind=action&wall_ms=30000", None),
     ] {
         let mut b = Request::builder()
             .method("POST")
@@ -1105,7 +1126,7 @@ async fn readers_object(r: &Rig, path: &str, read: &str) {
 /// The two requests that replace a verb's code, as `(route name, method, URI)`.
 fn replacing_writes(verb: &str) -> [(&'static str, &'static str, String); 2] {
     [
-        ("deploy", "POST", format!("/act/modules?verb={verb}&wall_ms=30000")),
+        ("deploy", "POST", format!("/act/modules?verb={verb}&kind=action&wall_ms=30000")),
         ("PUT code", "PUT", format!("/act/{verb}/code")),
     ]
 }
@@ -1183,7 +1204,7 @@ async fn a_replacing_deploy_whose_readers_read_failed_compiles_nothing_for_an_an
     let r = Rig { st: Arc::new(st), dir, sched };
 
     for (verb, write) in [("t2352e/a:run", r#"["readers:t2352eacl"]"#), ("t2352e/b:run", r#"["readers:t2352egone"]"#)] {
-        let uri = format!("/act/modules?verb={verb}&wall_ms=30000");
+        let uri = format!("/act/modules?verb={verb}&kind=action&wall_ms=30000");
         let born = anonymous_call(&r.st, "POST", &uri, "application/wasm", wat_unique(94)).await;
         assert_eq!(born.status, StatusCode::CREATED, "setup: {}", born.text);
         let body = format!(r#"{{"write":{write}}}"#).into_bytes();

@@ -11,8 +11,9 @@
 #   process, implicit, atomic-invocation |
 #   PostgreSQL, in process and isolated (when RESTACT_DATABASE_URL, an admin URL, is set; a fresh database per leg).
 # Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
-# consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; governing
-# anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
+# consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; the
+# shared state of a bound verb per binding mode; governing anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
+# Repeated-delete legs: under strict binding, a DELETE at a path with no object removes the verb left there.
 # Blob-ledger legs (ADR-0152 D3, under a 100-byte RESTACT_QUOTA_STORAGE_BYTES, with RESTACT_DEMO_NATIVE=1): a blob the
 # invocation tree committed stays charged to it after a wasm or a native child removes it, and after a child whose
 # delete committed and whose shared write then failed.
@@ -55,7 +56,7 @@ pg_sql() { # one SQL statement against the admin database
   if command -v psql >/dev/null 2>&1; then
     psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   else
-    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   fi
 }
 # pg_fresh_db: drop the previous leg's database, create an empty one, and set PG_URL to it.
@@ -178,6 +179,32 @@ delete_matrix() {
   else
     eq "[$p] implicit: delat succeeds with a bound verb" "ok" "$(probe "$A" "$p/home" "delat $p/sx")"
     code "[$p] implicit: the object is gone" 404 "${AH[@]}" "$B/act/$p/sx"
+  fi
+
+  say "[$p] the shared state of a verb bound to the deleted object ($binding)"
+  shared_verb() { # shared_verb: deploy $p/shd:wrun and declare its shared cnt
+    code "[$p] deploy $p/shd:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+      "$B/act/modules?verb=$p/shd:wrun&kind=action&exec=public&object=allow&$WALL"
+    code "[$p] $p/shd:wrun declares the shared cnt" 204 "${AH[@]}" -X PUT -H "$JA" \
+      -d '{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/shd:wrun/props"
+  }
+  put "$A" "$p/shd" '{"a":"1",'"$OPEN"'}' >/dev/null
+  shared_verb
+  eq "[$p] the verb stores its shared cnt" "ok" "$(probe "$A" "$p/shd" "set cnt 5")"
+  eq "[$p] control: and reads it back" "5" "$(probe "$A" "$p/shd" "get cnt")"
+  code "[$p] the data plane deletes $p/shd" 204 "${AH[@]}" -X DELETE "$B/act/$p/shd"
+  code "[$p] $p/shd is created again" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shd"
+  if [ "$binding" = strict ]; then
+    shared_verb
+    eq "[$p] strict: the verb went with the object, and so did its shared state" "<none>" "$(probe "$A" "$p/shd" "get cnt")"
+  else
+    eq "[$p] implicit: the verb stayed, and so did its shared state" "5" "$(probe "$A" "$p/shd" "get cnt")"
+    eq "[$p] implicit: a verb deletes $p/shd" "ok" "$(probe "$A" "$p/home" "delat $p/shd")"
+    code "[$p] $p/shd is created once more" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shd"
+    eq "[$p] implicit: the shared state outlives a verb's delete too" "5" "$(probe "$A" "$p/shd" "get cnt")"
+    eq "[$p] implicit: a frame deletes its object, then writes the shared cnt" "ok${NL}ok" "$(probe "$A" "$p/shd" "del${NL}set cnt 7")"
+    code "[$p] $p/shd is created a last time" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shd"
+    eq "[$p] implicit: that write is kept" "7" "$(probe "$A" "$p/shd" "get cnt")"
   fi
 
   say "[$p] governing anchor"
@@ -316,6 +343,30 @@ kill_switch_verb_checks() {
   stop_host
 }
 
+# repeated_delete_checks LABEL ENV...: under strict binding a DELETE of a path with no object removes the verbs left
+# there, for a caller who may manage them. An implicit-binding host over the same data leaves the object's verb behind.
+repeated_delete_checks() {
+  local p="$1" A M; shift
+  A="$(mint alice)"; M="$(mint mallory)"
+  local AH=(-H "Authorization: Bearer $A") MH=(-H "Authorization: Bearer $M")
+  local BASE=(RESTACT_CONSISTENCY=conditional)
+  say "[$p] a repeated DELETE at a path with no object"
+  start_host "${BASE[@]}" RESTACT_OBJECT_BINDING=strict "$@" || return 1
+  code "[$p] seed rdel" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/rdel"
+  code "[$p] deploy rdel:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+    "$B/act/modules?verb=rdel:wrun&kind=action&exec=public&object=allow&$WALL"
+  restart_keep "${BASE[@]}" RESTACT_OBJECT_BINDING=implicit "$@" || return 1
+  code "[$p] an implicit-binding delete removes the object" 204 "${AH[@]}" -X DELETE "$B/act/rdel"
+  code "[$p] ...and leaves its verb" 200 "${AH[@]}" "$B/act/rdel:wrun/code"
+  restart_keep "${BASE[@]}" RESTACT_OBJECT_BINDING=strict "$@" || return 1
+  code "[$p] a caller who does not manage the verb gets not-found" 404 "${MH[@]}" -X DELETE "$B/act/rdel"
+  code "[$p] ...and the verb stands" 200 "${AH[@]}" "$B/act/rdel:wrun/code"
+  code "[$p] the manager's DELETE succeeds" 204 "${AH[@]}" -X DELETE "$B/act/rdel"
+  code "[$p] ...and the verb is gone" 404 "${AH[@]}" "$B/act/rdel:wrun/code"
+  code "[$p] a further DELETE is not-found" 404 "${AH[@]}" -X DELETE "$B/act/rdel"
+  stop_host
+}
+
 # ledger_probe TOKEN OBJECT: as probe, with the script on stdin (a script may be larger than one argument).
 ledger_probe() { curl -gs -X POST -H "Authorization: Bearer $1" -H 'Content-Type: text/plain' --data-binary @- "$B/act/$2:wrun"; }
 
@@ -400,6 +451,8 @@ run_leg "iso-strict"       conditional        strict   RESTACT_ISOLATION=process
 run_leg "iso-atomic"       atomic-invocation  implicit RESTACT_ISOLATION=process
 kill_switch_verb_checks "kill-inproc"
 kill_switch_verb_checks "kill-iso" RESTACT_ISOLATION=process
+repeated_delete_checks "repeat-inproc"
+repeated_delete_checks "repeat-iso" RESTACT_ISOLATION=process
 ledger_checks "ledger-inproc"        conditional
 ledger_checks "ledger-inproc-atomic" atomic-invocation
 ledger_checks "ledger-iso"           conditional       RESTACT_ISOLATION=process

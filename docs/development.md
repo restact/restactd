@@ -27,7 +27,7 @@ installed it but your shell cannot see it, the script says so and exits non-zero
 The Python gates (`openapi-validate`, `plugins-check`, and the pin guards `check-toolchain-pin`,
 `check-actions-pinned-test`, `check-image-pins-test`, `check-image-pins-resolve-test` and
 `check-image-pins-resolve`, plus `make sync-image-pins`) need Python 3.11 or newer with PyYAML and jsonschema,
-which the script installs with `pip` when they are absent (hashed, from `scripts/ci/requirements.txt`).
+which the script installs with `pip` when they are absent (hashed wheels, from `scripts/ci/requirements.txt`).
 `plugins-check` also compares your commits with `origin/main`, so a fresh clone or fork needs
 `git fetch origin main` first (it exits 2 without it, or takes `PLUGINS_RANGE=<revision range>`).
 
@@ -227,10 +227,11 @@ curl localhost:8080/healthz          # -> ok
 
 Before you open a pull request, run `make ci` and the suites that cover your change. A draft pull
 request runs only the light CI jobs: the static guards, the plugin lint, the supply-chain scans and the
-final `suites` check (which passes at once when the classifier skipped the heavy jobs).
+final `suites` check. A draft that changes more than the docs skip-list (below) also runs the compile
+gate (`make check-unsafe` and the workspace clippy), and `suites` fails if that gate fails.
 The docs-site build ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the
-change touches its inputs. A pull request that is ready for review also runs the heavy jobs. A compile
-gate (`make check-unsafe` and the workspace clippy) runs first, and `lint-test` (the full clippy and the
+change touches its inputs. A pull request that is ready for review also runs the heavy jobs. The compile
+gate runs first, and `lint-test` (the full clippy and the
 unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-host`), the black-box
 suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
 on `lint-test`. The required check, "spike-smoke + conformance (JS + Python required)", is the final

@@ -65,6 +65,8 @@ pub(crate) type HttpResponse = (u16, Vec<(String, String)>);
 pub struct RequestContext {
     /// The request method (`GET`, `POST`, …).
     pub method: String,
+    /// A `GET` of a bare object path, which an accessor answers: checks of `:get` cover it too (ADR-0221 D3).
+    pub(crate) bare_read: bool,
     /// Request headers (names lowercased). A NATIVE verb is trusted host code, so it
     /// may read any of them — e.g. the federation inbox reading `Signature`/`Digest`/
     /// `Date` to verify an HTTP Signature. (An *uploaded* verb's request-context WIT
@@ -95,6 +97,9 @@ pub struct RequestContext {
     /// truth — a silent under-invalidation, the exact failure ADR-0083 exists to
     /// avoid). See `read_set_headers`.
     read_paths_capped: Mutex<bool>,
+    /// Set once any frame of the request got its input from a site preparation: the read set would then name what
+    /// that input chose (ADR-0221 D9).
+    prepared_input: AtomicBool,
     /// The operator's listed redirect origins (ADR-0161 D11), which every frame of the tree checks a
     /// `Location` against.
     redirect_origins: Vec<String>,
@@ -104,6 +109,9 @@ pub struct RequestContext {
     /// Set only by the host's fence check (ADR-0016), never from a guest, so an isolation worker can report it
     /// as a typed field.
     store_fault: Mutex<Option<(String, crate::registry::CodeFault)>>,
+    /// The root frame answered with a declared property's refusal, which a keyed call stores as its outcome
+    /// (ADR-0020). Set only by the host's frame end.
+    property_refused: AtomicBool,
     /// `readers:<path>` answers, keyed by the whole principal asked about and the path (restactd#206).
     /// Lives and dies with this context, so no request sees another's answers.
     readers_memo: Mutex<ReadersMemo>,
@@ -113,6 +121,7 @@ impl RequestContext {
     pub fn new(method: impl Into<String>, headers: Vec<(String, String)>) -> Self {
         Self {
             method: method.into(),
+            bare_read: false,
             headers,
             accept_read: AtomicBool::new(false),
             response_content_type: Mutex::new(None),
@@ -121,11 +130,21 @@ impl RequestContext {
             ran_produces: Mutex::new(None),
             read_paths: Mutex::new(HashSet::new()),
             read_paths_capped: Mutex::new(false),
+            prepared_input: AtomicBool::new(false),
             redirect_origins: Vec::new(),
             unknown_outcome: AtomicBool::new(false),
             store_fault: Mutex::new(None),
+            property_refused: AtomicBool::new(false),
             readers_memo: Mutex::new(ReadersMemo::default()),
         }
+    }
+
+    pub(crate) fn mark_prepared_input(&self) {
+        self.prepared_input.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn took_prepared_input(&self) -> bool {
+        self.prepared_input.load(Ordering::SeqCst)
     }
 
     /// The origins `redirects=listed-origins` may name.
@@ -144,6 +163,14 @@ impl RequestContext {
 
     pub(crate) fn unknown_outcome(&self) -> bool {
         self.unknown_outcome.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_property_refusal(&self) {
+        self.property_refused.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn property_refused(&self) -> bool {
+        self.property_refused.load(Ordering::SeqCst)
     }
 
     pub(crate) fn mark_store_fault(&self, route: &str, fault: crate::registry::CodeFault) {
@@ -271,6 +298,13 @@ impl RequestContext {
 pub(crate) fn mark_unknown_outcome() {
     if let Some(c) = current() {
         c.mark_unknown_outcome();
+    }
+}
+
+/// Record on the current request that a worker's root frame answered with a declared property's refusal.
+pub(crate) fn mark_property_refusal() {
+    if let Some(c) = current() {
+        c.mark_property_refusal();
     }
 }
 

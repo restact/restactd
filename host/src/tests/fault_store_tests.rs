@@ -54,6 +54,11 @@ pub(crate) struct FaultStore {
     park_get: Mutex<Option<(String, Arc<Park>)>>,
     park_put_attrs: Mutex<Option<(String, Arc<Park>)>>,
     park_delete_attrs: Mutex<Option<(String, Arc<Park>)>>,
+    park_after_delete: Mutex<Option<(String, Arc<Park>)>>,
+    fail_delete_attrs: Mutex<HashSet<String>>,
+    /// `(n, seen)`: the `n`th (1-based) `delete_deployment` from now errors, once.
+    fail_nth_delete_deployment: Mutex<Option<(usize, usize)>>,
+    failed_route: Mutex<Option<String>>,
     fail: Mutex<HashSet<String>>,
     /// `(path, n, seen)`: the `n`th (1-based) `get_attrs(path)` errors, every other read succeeds.
     fail_nth: Mutex<Option<(String, usize, usize)>>,
@@ -65,6 +70,7 @@ pub(crate) struct FaultStore {
     /// Every `probe_foreign_descendant` call.
     probes: AtomicUsize,
     probe_delay: Mutex<Option<std::time::Duration>>,
+    park_probe: Mutex<Option<Arc<Park>>>,
     timeout_query: std::sync::atomic::AtomicBool,
     empty_query: std::sync::atomic::AtomicBool,
     fail_create_registration: std::sync::atomic::AtomicBool,
@@ -81,6 +87,7 @@ pub(crate) struct FaultStore {
     load_log: Mutex<Vec<usize>>,
     fail_page_keys: std::sync::atomic::AtomicBool,
     fail_load: std::sync::atomic::AtomicBool,
+    timeout_load: std::sync::atomic::AtomicBool,
     fail_put_deployment: std::sync::atomic::AtomicBool,
     fail_put_attrs: Mutex<HashSet<String>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
@@ -134,6 +141,10 @@ impl FaultStore {
             park_get: Mutex::new(None),
             park_put_attrs: Mutex::new(None),
             park_delete_attrs: Mutex::new(None),
+            park_after_delete: Mutex::new(None),
+            fail_delete_attrs: Mutex::new(HashSet::new()),
+            fail_nth_delete_deployment: Mutex::new(None),
+            failed_route: Mutex::new(None),
             fail: Mutex::new(HashSet::new()),
             fail_nth: Mutex::new(None),
             injected: AtomicUsize::new(0),
@@ -142,6 +153,7 @@ impl FaultStore {
             count_reads: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
             probe_delay: Mutex::new(None),
+            park_probe: Mutex::new(None),
             timeout_query: std::sync::atomic::AtomicBool::new(false),
             empty_query: std::sync::atomic::AtomicBool::new(false),
             fail_create_registration: std::sync::atomic::AtomicBool::new(false),
@@ -157,6 +169,7 @@ impl FaultStore {
             load_log: Mutex::new(Vec::new()),
             fail_page_keys: std::sync::atomic::AtomicBool::new(false),
             fail_load: std::sync::atomic::AtomicBool::new(false),
+            timeout_load: std::sync::atomic::AtomicBool::new(false),
             fail_put_deployment: std::sync::atomic::AtomicBool::new(false),
             fail_put_attrs: Mutex::new(HashSet::new()),
             force_probe_bound: std::sync::atomic::AtomicBool::new(false),
@@ -300,6 +313,10 @@ impl FaultStore {
     pub(crate) fn fail_page_keys(&self) {
         self.fail_page_keys.store(true, Ordering::SeqCst);
     }
+    /// Arm: `load_rows` returns `Err` of kind `TimedOut`.
+    pub(crate) fn time_out_loads(&self) {
+        self.timeout_load.store(true, Ordering::SeqCst);
+    }
     /// Arm: `load_rows` returns `Err`.
     pub(crate) fn fail_load(&self) {
         self.fail_load.store(true, Ordering::SeqCst);
@@ -323,6 +340,13 @@ impl FaultStore {
     /// Arm: every `probe_foreign_descendant` waits `by` before it reads.
     pub(crate) fn delay_probe(&self, by: std::time::Duration) {
         *self.probe_delay.lock().unwrap() = Some(by);
+    }
+    /// Arm: the NEXT `probe_foreign_descendant` parks before it reads, until the returned handle is released
+    /// (30 s backstop).
+    pub(crate) fn park_next_probe(&self) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_probe.lock().unwrap() = Some(p.clone());
+        p
     }
     /// Arm: `put_deployment` now returns `Err`.
     pub(crate) fn fail_put_deployment(&self) {
@@ -357,6 +381,24 @@ impl FaultStore {
         *self.park_delete_attrs.lock().unwrap() = Some((path.to_string(), p.clone()));
         p
     }
+    /// As [`park_next_delete_attrs`](Self::park_next_delete_attrs), but after the inner store has removed the row.
+    pub(crate) fn park_after_next_delete_attrs(&self, path: &str) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_after_delete.lock().unwrap() = Some((path.to_string(), p.clone()));
+        p
+    }
+    /// Arm: `delete_attrs(path)` now returns `Err` (counted by `injected()`), until `heal()`.
+    pub(crate) fn fail_delete_attrs(&self, path: &str) {
+        self.fail_delete_attrs.lock().unwrap().insert(path.to_string());
+    }
+    /// Arm a ONE-SHOT fault: the `n`th (1-based) `delete_deployment` from now returns `Err` (counted by `injected()`).
+    pub(crate) fn fail_delete_deployment_nth(&self, n: usize) {
+        *self.fail_nth_delete_deployment.lock().unwrap() = Some((n, 0));
+    }
+    /// The route whose removal the armed `delete_deployment` fault refused.
+    pub(crate) fn failed_delete_route(&self) -> Option<String> {
+        self.failed_route.lock().unwrap().clone()
+    }
     /// Arm: the NEXT `object_children` call parks before it reaches the inner store, until the returned
     /// handle is released (30 s backstop).
     pub(crate) fn park_next_object_children(&self) -> Arc<Park> {
@@ -368,8 +410,11 @@ impl FaultStore {
     pub(crate) fn heal(&self) {
         self.fail.lock().unwrap().clear();
         *self.fail_nth.lock().unwrap() = None;
+        self.fail_delete_attrs.lock().unwrap().clear();
+        *self.fail_nth_delete_deployment.lock().unwrap() = None;
         self.fail_query.store(false, Ordering::SeqCst);
         self.timeout_query.store(false, Ordering::SeqCst);
+        self.timeout_load.store(false, Ordering::SeqCst);
         self.fail_list.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
         self.fail_create_registration.store(false, Ordering::SeqCst);
@@ -688,6 +733,22 @@ impl Store for FaultStore {
         self.inner.deployment_routes(prefix, verb)
     }
     fn delete_deployment(&self, r: &str) -> io::Result<()> {
+        let refuse = {
+            let mut g = self.fail_nth_delete_deployment.lock().unwrap();
+            let hit = g.as_mut().is_some_and(|(n, seen)| {
+                *seen += 1;
+                seen == n
+            });
+            if hit {
+                *g = None;
+            }
+            hit
+        };
+        if refuse {
+            *self.failed_route.lock().unwrap() = Some(r.to_string());
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected delete_deployment failure"));
+        }
         self.inner.delete_deployment(r)
     }
     fn label(&self) -> &'static str {
@@ -722,11 +783,27 @@ impl Store for FaultStore {
             return Err(io::Error::other("injected put_delete_batch failure"));
         }
         Self::park_if(&self.park_put_attrs, |path| w.iter().any(|(p, _)| p == path));
-        self.inner.put_delete_batch(w, d)
+        // The `delete_attrs` faults and parks also apply to a batch that deletes the path.
+        Self::park_if(&self.park_delete_attrs, |path| d.iter().any(|p| p == path));
+        if d.iter().any(|p| self.fail_delete_attrs.lock().unwrap().contains(p)) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected put_delete_batch failure"));
+        }
+        let r = self.inner.put_delete_batch(w, d);
+        Self::park_if(&self.park_after_delete, |path| d.iter().any(|p| p == path));
+        r
     }
     fn delete_attrs(&self, p: &str) -> io::Result<()> {
         Self::park_if(&self.park_delete_attrs, |path| path == p);
-        self.inner.delete_attrs(p)
+        if self.fail_delete_attrs.lock().unwrap().contains(p) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected delete_attrs failure"));
+        }
+        let r = self.inner.delete_attrs(p);
+        Self::park_if(&self.park_after_delete, |path| path == p);
+        r
     }
     fn object_cap(&self) -> Option<u64> {
         self.inner.object_cap()
@@ -792,6 +869,13 @@ impl Store for FaultStore {
         bound: usize,
     ) -> std::io::Result<crate::store::Probe> {
         self.probes.fetch_add(1, Ordering::SeqCst);
+        let parked = self.park_probe.lock().unwrap().take();
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
         let delay = *self.probe_delay.lock().unwrap();
         if let Some(by) = delay {
             std::thread::sleep(by);
@@ -850,6 +934,10 @@ impl Store for FaultStore {
             f();
         }
         self.load_log.lock().unwrap().push(paths.len());
+        if self.timeout_load.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected load deadline"));
+        }
         if self.fail_load.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
