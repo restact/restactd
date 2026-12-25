@@ -180,14 +180,6 @@ switch off that the `object` grant does not already gate per verb.
   permanently degraded. The fix is one accessor over a string the host already holds; the cost/benefit
   is not close.
 
-## Testing
-
-Tests are the source of truth: six HTTP tests in `host/src/tests/http_tests.rs` (`self_path_*`, each with
-a positive control where the result is `none`) and `scripts/cas-test.sh` (`make
-cas-test`, part of `make suites`) on both executor backends. There is no conformance case:
-exercising the binding requires deploying a verb, and the conformance suite cannot assume a
-scripting tier.
-
 ## get-at of the bound path layers this call's writes over a fresh read (restactd#1273)
 
 `get-at` of the path `path()` answers a name this invocation wrote or removed (`set`, `set-at`, `set-subject`,

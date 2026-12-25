@@ -155,7 +155,7 @@ The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT
      authenticated host), the route checks (spelling, length, and the root-scope gate for a root-scope code
      write), then this refusal, before the media type, the body (so a malformed or duplicate-member body at
      a native route is `403`), the quota and every store read. The verb-property refusals run in
-     `handle_v1` right after authentication, before the per-principal slot, the plan hop and the wasm
+     `handle_act_inner` right after authentication, before the per-principal slot, the plan hop and the wasm
      permit, so they spend no quota and read no store, and ahead of the multi-node refresh. A sub-token and a
      read-only delegated token keep their own refusals, which are decided first. `POST /act/modules` answers
      its unknown-parameter `400` ahead of the native `403`; `PUT :verb/code` answers the `403` first.

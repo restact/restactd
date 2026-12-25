@@ -306,41 +306,14 @@ No deployed verb's source has to change. The observable changes:
 | 8 | `NativeCtx` (ADR-0052) | Signatures kept, since embedders call `get_at`/`set_at`. A non-string reads as canonical text. Typed siblings are added |
 | 9 | Non-string `dataProperty.default`: refused → admitted (the schema already allows one) | Acceptable |
 
-### D8. Sequencing
+### D8. Stored script verbs, and no stringifying shim
 
-#815's intermediate state is **not acceptable on main**: a data plane storing typed values behind a
-shim that stringifies them at the WIT. That state breaks verbs in three ways:
-
-- A verb reads a stored `5` as `"5"`.
-- Its `set-at-if` with `expected "5"` never matches, so a retry loop spins to its limit.
-- A read-modify-write turns the number into a string.
-
-An embedder can bump to any main revision. The plan avoids that state:
-
-1. **#815: no WIT change and no observable change.** It swaps the type to `serde_json::Value`, and
-   adds D2's canonicalizer and normalization (the ETag is unchanged for strings), D4, and D6's
-   fail-closed readers. The data-plane refusal and the string `default` stay, and the token is not
-   advertised. No path can then store a non-string, so the shim is the identity. Typed cases are
-   unit-tested at store and executor level on Mem, Fs and PostgreSQL.
-2. **#517 (rebind script verbs to the current runner) does not gate #816** (it still
-   needs a design, so it is not small enough to pull forward). #816's release notes require a
-   redeploy of every stored script verb; an embedder's rev bump performs that redeploy.
-3. **#816 is one PR under ADR-0116 D3.** It carries the D1 WIT change and removes the shim. It lifts
-   the refusal and admits typed defaults. It adds the `NativeCtx` siblings and updates both runners,
-   the SDK, examples, conformance, docs and cheat-sheets. It also advertises the token. It brings
-   typed black-box cells on both backends (spike-smoke, `cas-test.sh`, `query-test.sh`,
-   `py-parity-test.sh`, conformance), and the restact#37 PR merges in step.
-
-Tests come first and pin these cases:
-
-- D7 rows 2 and 3;
-- all-string ETag byte-equality;
-- the RFC 8785 vectors;
-- refusal of `json("null")`;
-- the ±2^53 boundary;
-- a `0x01` cursor resuming.
-
-**Alternative.** Ship #815 with the data plane open. Rejected, for the reason above.
+- A stored script verb stays bound to the runner it was deployed with (restactd#517), so a release that
+  carries D1 requires a redeploy of every stored script verb.
+- Typed storage ships only with the D1 carrier. A data plane that stores typed values behind a shim
+  that stringifies them at the WIT breaks verbs: a stored `5` reads as `"5"`, a `set-at-if` with
+  `expected "5"` never matches, so a retry loop spins to its limit, and a read-modify-write turns the
+  number into a string.
 
 ## Channel reach
 

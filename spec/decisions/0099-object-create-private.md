@@ -511,18 +511,6 @@ Nothing in this repo enforces it.
 - **Embedders gain run-time per-user privacy** under an existing anchor discipline, at the price
   of D10's guard and D5's three costs.
 
-## Testing
-
-Acceptance is host in-crate tests plus HS256 HTTP tests and a black-box script over both
-consistency levels and `RESTACT_ISOLATION=process`. The cases that matter: an existing object with
-data and no `$owner` refuses (the falsifying input for an `$owner`-keyed test); an interior path
-with a populated descendant refuses and leaves the outer anchor resolving; an ungoverned path
-refuses with and without `governed-creation`; the B0 matrix (neither grant admitted refuses,
-write-only admits write not read, `public` admits, `role:` never); the four `$`-name refusals stay
-byte-identical; an owner-triggered and a non-owner-triggered call produce identical records. No
-conformance case: exercising the binding requires deploying a verb, and the conformance suite cannot
-assume a scripting tier (the ADR-0061/0071/0080 reasoning).
-
 ## Open design choices
 
 1. **B0's evaluation form (D5)** — this ADR reads "the anchor names the subject" as "the anchor's

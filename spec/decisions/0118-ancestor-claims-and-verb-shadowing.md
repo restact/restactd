@@ -334,7 +334,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     501 path, because a client never asks for the guard.
   - **Conformance.** A two-principal check gated on the token and on `RESTACT_TOKEN_ALICE`/`BOB`,
     which the runner already reads for `authz_checks`, plus the exemption's MUST NOT side with
-    `RESTACT_TOKEN_OPERATOR` (D1). After step 0, the process-isolation leg of
+    `RESTACT_TOKEN_OPERATOR` (D1). The process-isolation leg of
     `scripts/conformance-test.sh` sets `RESTACT_POLICY_INHERITANCE=1` and adds
     `ancestor-creation-guard` to `RESTACT_CONFORMANCE_REQUIRE_FEATURES`, so the check cannot
     silently skip. The in-process leg keeps the baseline posture. There is no third conformance
@@ -360,8 +360,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   anchor is `registry::concrete_ancestor(route)`, the function the coupled deploy gate already uses
   (`management.rs:350`).
   - **Deleting the anchor (amends ADR-0030).** A coupled `DELETE /act/X` also removes every
-    definition anchored at X, store-listed, under ADR-0030's fail-closed precheck (step 1c,
-    restact#373, implemented). The cascade is the plain rule, not gated on a token.
+    definition anchored at X, store-listed, under ADR-0030's fail-closed precheck (restact#373). The cascade is the plain rule, not gated on a token.
   - **Creating above a definition.** The probe counts foreign definitions (D3).
   - **The exemption.** It does not cover an orphan definition (D1).
   - **Reowning the anchor (amends ADR-0111).** A reown without `subtree` also selects stored
@@ -411,20 +410,13 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   - **Overlaps stay legal.** Refusing an overlapping pattern at deploy was rejected: stored pairs
     still need an order, and under coupled modes a lower anchor's owner would gain a veto over a
     higher one's deploys.
-  - **Sequencing.** Step 1a (restact#370) is D8 itself, so operators meet one precedence change
-    and one audit. Its tests cover both deploy orders × {in-process, isolation, after restart},
-    with the same, left-to-right winner in all six cells.
-  - **Conformance.** Step 1a adds CORE/RES-05: a crossed pair deployed in both orders, and after a
-    redeploy, resolves to the same winner, the left-to-right one.
-  - **Parity cell.** For a crossed same-level pair deployed in both orders, the in-process host, a
-    rebuilt node (`reload_all`), a `RESTACT_ISOLATION=process` worker, discovery's `kind` and the
-    facet's `resolve_kind` all name the same verb. It lands with step 1a. The "after restart"
-    cells also run on PostgreSQL, which orders `deployments` under the database collation, and a
-    hook is part of the cell, because data-plane hooks resolve in the parent.
-  - **Corrections in the same change.** ADR-0029's "No genuine ties" paragraph, the
-    `registry.rs:585-592` and `:597-600` comments, and restact-specs `concepts.md:91`. Natives
-    registered through `HostBuilder` are included in the audit. restact-mcp's `kind_for_route` adopts
-    the D8 order.
+  - **Conformance.** CORE/RES-05 deploys crossed pairs in both orders and requires the same,
+    left-to-right winner, also after a redeploy of either side.
+  - **Parity.** For a crossed same-level pair deployed in both orders, the in-process host, a rebuilt
+    node (`reload_all`), a `RESTACT_ISOLATION=process` worker, discovery's `kind` and the facet's
+    `resolve_kind` all name the same verb, on PostgreSQL too, which orders `deployments` under the
+    database collation, and for a hook, because data-plane hooks resolve in the parent.
+  - **Audit.** Natives registered through `HostBuilder` are included (D11).
 
 - **D9 — The shadowing rule (answers #213).** An object's owner may shadow an inherited
   definition on their own object without the ancestor definition's authority. This does not cover a
@@ -810,43 +802,6 @@ This ADR has no authority over an embedder. To adopt a host with the guard, an e
 - restact-mcp: an optional hint only.
 - This repo: `scripts/object-binding-test.sh` encodes a write under an absent anchor as the
   canonical refusal cell.
-
-## Implementation plan (dispatchable briefs; each starts with a failing-tests step)
-
-Each step is its own brief: test-engineer writes the failing tests first, an implementer makes them
-pass, and code-reviewer reviews the diff. Each step runs both executor backends, and every step
-that touches storage runs Mem, Fs and PostgreSQL.
-
-0. **Measure** (test-engineer, host-engineer). A log-only guard prototype run over the guard-active
-   suites, the coupled/inheritance `http_tests`, an embedder's agent end-to-end leg and
-   `scripts/smoke-m15-agents.sh` finds which fixtures create ancestors after their children and
-   decides the conformance leg (D5).
-1. **Step 1a, D8** (registry; restact#370). Tests: both deploy orders on both backends, after a
-   restart and on PG, with the left-to-right winner; CORE/RES-05; a hook parity cell.
-2. **Step 1b-i, the probe** (`store.rs`, `pg/`). `probe_foreign_descendant` with the Mem and Fs
-   overrides and the PG override, and the bench that sets K. No behaviour change.
-3. **Step 1b-ii, the guard** (`wasm_exec/data.rs`, `wasm_exec.rs`, `management.rs`, `server/dispatch.rs`,
-   `discovery.rs`, `openapi_doc.rs`, `http_util.rs`, `process_exec.rs`). The switch, the admission
-   function, the guard at every site, the call-time pre-check and the 409, the token and its
-   conformance check, the exemption and its request signal (after restact#285), the auto-create
-   rollback (closes restact#371), the definition walk, the orphan rule, the boot posture line and
-   the operator-log lines. Tests: unit tests per creating site; `object-binding-test.sh` on both
-   backends (accessors, hooks, declarations on a claimed ancestor, ownerless descendants, `%`/`_`
-   names, D1 to D4 cells); `cas-test.sh` anchor-squat cells; a
-   discovery token test; the conformance check; and `m7-data-blobs.sh`'s assertion.
-4. **Step 1c, the anchored definitions** (D6): the coupled-`DELETE` cascade
-   (store-listed definitions anchored at X) and the plain reown's selection of deployments anchored
-   at its path. Tests: the F2 sequence. Closes restact#373.
-5. **Step 1d, the audit** (D11): the `restactd audit ancestry` command (ADR-0124), exit codes, the
-   three items, the serving boot line. Tests: exit 3 on a seeded claim, exit 0 on a clean store.
-6. **Docs and the standard** (docs-keeper). The configuration, runbook, `host/CLAUDE.md` text and
-   the Channel reach edits. The restact-specs PR and the schema enum carry the approved text, with
-   or after step 1b-ii.
-
-Phase 2 (sealing) belongs to D10's own ADR.
-
-**Follow-up issues:** the embedder-side issue (filed downstream before the phase-1 PR merges), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
-S5, H5). `secret_mount_put` stamps no `$owner` on an ownerless slot (#275). The `object-binding` advertisement is #388.
 
 ## Definitions come from the store (restact#549, restact#592)
 

@@ -214,7 +214,7 @@ There are no deployments, so no migration rewrites them.
   input, so a host-attested-looking member in hook input would be forgeable and misleading.
   ADR-0039's rule stands: the hook payload is information, never a trust signal. Today
   `on_object_write` and `on_object_delete` build one payload value for both the bus and the hook,
-  so the implementation adds `$publisher` to the bus copy only (test 9 pins it).
+  so the implementation adds `$publisher` to the bus copy only.
 - **A subscription target's input is forgeable the same way.** The `data` it receives carries a
   real `$publisher` when the host delivers it, but a caller who may execute the target can invoke
   it with a fabricated `data`. The attestation reaches the target intact only when the target's
@@ -232,9 +232,7 @@ and still interprets nothing else about the event.
 
 Rejected: re-invoking on any event (alternative O), and reusing a lifecycle name (ruled out by D1).
 
-An embedder migrates before the host refuses `onChange` from a verb (Implementation plan, brief 0).
-Its client can add `invalidate` to the names it listens for and its verbs can switch names against
-the current host, which accepts both, so the migration needs no flag day.
+A client adds `invalidate` to the names it listens for, and its verbs publish it on the anchor topic.
 
 What an attacker gains: a verb can make a page holding a subscription to a readable topic re-fetch
 its view, as it can today with `onChange`. The view is re-fetched under the viewer's own authority,
@@ -379,11 +377,8 @@ updated to describe the new contract, and this ADR records the departure.
 ## Consequences
 
 - **Breaking for verbs.** A verb that publishes `onCreate`, `onChange`, `onDelete` or `gap` gets
-  403. A verb that publishes non-JSON, non-object data or a top-level `$` member gets `invalid-input` (422). Known
-  callers: embedders' anchor publishes (brief 0). No shipped verb
-  or example in this repository does either, and the Rust SDK cheat-sheet's example already passes
-  an object. Three host tests publish `onChange` from a JavaScript guest
-  (`host/tests/adr0100_c9_table.rs`, and `adr0100_c9_review1.rs` twice); brief 2 renames them.
+  403. A verb that publishes non-JSON, non-object data or a top-level `$` member gets `invalid-input` (422). An anchor verb publishes
+  `invalidate` instead of `onChange` (D7).
 - **Breaking for SSE clients that parse `gap` data as a number.** It is an object. A client that listens
   for the name and does not parse the data is unaffected.
 - **Breaking for hook authors** whose hooks fire on objects they cannot read. Those hooks stop
@@ -450,97 +445,6 @@ restact/restact#13 carries the exact text. In summary:
   new contract; the `verb-subscriptions-read-gate` row points its deny sentence at §Authorization.
 - The presentation draft and `registries/ui-catalog-nodes.md` `page.subscribe`: `invalidate` (D7).
 - `concepts.md` §6: one sentence on the hook gate and `$publisher`.
-
-## Tests
-
-Every behaviour below runs on both executor backends. Rows marked "stores" also run on Mem, Fs and
-PostgreSQL.
-
-Cargo (host):
-
-1. Each of `onCreate`, `onChange`, `onDelete`, `gap` from an action is refused `forbidden`;
-   `OnChange` and `onEnter` are published.
-2. Refusal order: a function publishing `onChange` gets `forbidden-side-effect`; an ungranted
-   action publishing `onChange` gets `forbidden` from step 1; an unaddressable topic with a
-   reserved name gets `invalid-input`.
-3. Names: empty, `a\nb`, `a\rb`, NUL, DEL and 129 bytes are refused `invalid-input`; 128 bytes is
-   accepted.
-4. Steps 4 to 6 refuse with `RESTACT_DISABLE_EVENTS` set.
-5. Data: `""` and `{}` publish `{"$publisher":…}`; ` {}`, `{ }` and `{\n}` publish exactly one
-   member and no comma; ` {"a":1}` publishes `$publisher` then `"a":1`; `[]`, `"x"`, `1`, `null`,
-   `hi` and `{} x` are
-   refused; `{"$publisher":1}`, `{"$x":1}` and `{"\u0024publisher":1}` are refused;
-   `{"a":{"$publisher":1}}` passes unchanged.
-6. Byte preservation: `{"z":1,"n":12345678901234567890,"a":2}` keeps its member order and the
-   integer's digits after stamping.
-7. A bound verb invoked as `widget/42:notify` stamps `"verb":"widget/{id}:notify"`; a composed
-   callee stamps its own pattern; a `runs_as=owner` verb stamps the same shape. A verb deployed at
-   a pattern whose object path contains `"` and `\` (for example `a\","kind":"host","x":"` with
-   verb `notify`) stamps data that parses with exactly one `kind`, equal to `"verb"`, and a `verb`
-   member equal to the pattern.
-8. A native verb's publish is refused and stamped by the same rules.
-9. Auto-published `onCreate`/`onChange`/`onDelete` data and the checkpoint events carry
-   `{"kind":"host"}` beside their existing members, and the lifecycle hook fired by the same write
-   receives an input with no `$publisher` member (D6).
-10. `event_to_sse` and `event_to_sse_no_id` through the real body encoder: stamped data unchanged;
-    the `gap` frame's data; an unframeable stored name skipped without a panic (restact#408).
-11. A worker-captured event republished by the parent keeps its data byte-for-byte.
-12. Stores: an `event_log` row and the durable `@events/log` round-trip the stamped data across a
-    restart.
-13. Hook gate, `onChange`: object `$policy` read `["sub:alice"]`, hook owner bob: the hook does not
-    run, and one `warn` line has the definition route, `bob` and `reason=not-readable` and contains
-    neither the concrete path nor the writer's subject.
-14. `onCreate` with the same policy is skipped; with no `$policy` it fires.
-15. `onDelete`: a snapshot that denies the registrant skips; one that admits fires; an empty
-    snapshot skips with `reason=not-readable`.
-16. No fall-through: with hooks on `org/{id}` (owner bob, refused) and an ancestor definition
-    owned by alice who can read, nothing runs.
-17. The principal is the registrant: the writer can read and the registrant cannot (skip); the
-    writer is a `runs_as=owner` verb whose owner can read (skip); the registrant reads only through
-    a role carried in its token (skip).
-18. Every write path is gated: bound `object.set`, foreign `set-at`, the atomic commit's Phase C
-    under `RESTACT_CONSISTENCY=atomic-invocation`, and an accessor-mediated write.
-19. A skip debits no quota and leaves the hook depth where it was.
-20. A paused hook on an unreadable object logs the paused line, not the read-gate line.
-
-Black-box:
-
-21. `scripts/lifecycle-test.sh` gains an HS256 leg (alice and bob, both backends): bob's hook on
-    alice's object with `$policy` read `["owner"]` leaves bob's log untouched on create, change and
-    delete; on an object without `$policy` it records all three; the host's stderr has the
-    `not-readable` line and not the object's path. The isolation leg repeats it through a verb's
-    capability write.
-22. `scripts/schedule-test.sh`: a verb publishing `onChange` onto a subscribed topic gets 403 and
-    the target is never invoked; a verb publishing `ping` delivers `data` whose `$publisher` is
-    `{"kind":"verb","verb":<pattern>}`; a data-plane `PUT` delivers `{"kind":"host"}`.
-23. `scripts/spike-smoke.sh`, a new events section: SSE frames carry `$publisher` for a `PUT` and a
-    verb publish; a forged `onDelete` and a name with a newline are refused.
-24. Conformance (needs a frame-reading SSE helper in `conformance/src/client.rs` that returns the
-    first N frames or stops at a deadline): OPT/EVENT-RESERVED-NAMES, OPT/EVENT-NAME-RULE and
-    OPT/EVENT-PAYLOAD-OBJECT, gated on `event-subscriptions` and a script runtime;
-    OPT/EVENT-PUBLISHER-SSE, gated on `event-subscriptions`; REG/SUBSCRIPTION-PUBLISHER, gated on
-    `verb-subscriptions`; OPT/HOOK-READ-GATE, gated on `lifecycle-hooks` and
-    `RESTACT_TOKEN_ALICE`/`BOB`.
-
-## Implementation plan (dispatchable briefs; each starts with a failing-tests step)
-
-Each brief is test-engineer first, then the implementer, then code-reviewer, on both backends.
-
-0. **Embedders, before brief 2 merges.** Add `invalidate` to the event names the client listens
-   for, switch every verb's anchor `publish(…, "onChange", …)` to `invalidate`, and update any docs
-   that teach the old idiom. It works against today's host, so it can land first.
-1. **restact#408** (host-engineer; `wasm_exec.rs`, `lib.rs`). The D2 name rule at publish and the
-   total SSE writers. Tests 3 and 10's unframeable case. Independent of the other briefs.
-2. **Publish integrity** (host-engineer; `wasm_exec.rs`, `wasm_exec/native.rs`, `events.rs`,
-   `lib.rs`, `checkpoint.rs`). D1, D3, D4 and D5: the checks in D3's order, the stamp, the host
-   publishers' `$publisher`, the `gap` frame, and the `wit/event.wit` comment. It also renames the
-   three guest `onChange` publishes in `host/tests/adr0100_c9_table.rs` and
-   `adr0100_c9_review1.rs` to an unreserved name. Tests 1 to 12, 22 and 23. Waits for brief 0.
-3. **Hook read gate** (host-engineer; `wasm_exec.rs`). D8. Tests 13 to 21. Independent of brief 2.
-4. **Conformance** (test-engineer, then host-engineer for `conformance/`). The SSE frame helper
-   and test 24's checks, after briefs 2 and 3.
-5. **Docs and the standard** (docs-keeper). Channel reach edits; the restact-specs PR merges with
-   or before brief 2.
 
 ## Byte bounds on published events (restact#645)
 

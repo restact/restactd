@@ -185,29 +185,6 @@ deployed as a compiled verb) escapes it but gains nothing a compiled verb lacks.
 - An operator-supplied runner that binds `get-bytes` but not the tag shows its scripts the tag as
   a content type. No authority is gained.
 
-## Tests (test-engineer, before any implementer)
-
-- Host unit: the value at exactly the cap; one byte over refused with no `get_blob` call (a counting
-  store wrapper); a missing or understated `$blob-size` refused by length; absent, non-binary and
-  unreadable stay `none` over the cap; a compiled frame reads past it; the exact refusal form; the
-  control-character refusal; the D5 pin; `script_heap` set for script frames only.
-- Runner unit (`make test-runners`): refusal to tagged `memory-limit` error, value to
-  `{contentType, data}` or `BinaryValue`, D7's pass-through, and `get_bytes`/`get_bytes_at` in the
-  Python exposed-names pin.
-- `scripts/binary-test.sh`, both backends, each runner: bound and `-at` reads of 6,291,456 bytes
-  succeed; 6,291,457 uncaught is `507 memory-limit` with the D4 detail, caught is the script's own
-  `200`; absent, a JSON object and an unaddressable path give `undefined`/`None`; under HS256 a blob
-  bob may not read gives `undefined`/`None` at any size; a `function` may read; with
-  `RESTACT_MAX_BLOB_BYTES=16777216` a 12 MiB value is refused while obj-probe reads it whole; a JS
-  verb returns the stored bytes unchanged (D7). Skip cleanly when a runner is not built.
-- `scripts/postgres-test.sh`: the at-cap and over-cap pair for one runner. No conformance change.
-
-## Implementation plan
-
-1. test-engineer: the tests above, failing. 2. host-engineer: D2 to D5 host side and the put-blob
-refusal. 3. host-engineer: the runner side of D1, D3, D5 and D7, after #558's Python runner change
-(same `dispatch`). 4. docs-keeper: the items in Consequences and Channel reach.
-
 ## References
 
 restact#559, #558, #560, #483, #227; ADR-0024, ADR-0025, ADR-0053, ADR-0071 (A5), ADR-0083.

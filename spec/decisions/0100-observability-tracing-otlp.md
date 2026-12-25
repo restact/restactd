@@ -464,7 +464,7 @@ Tail sampling is a collector concern.
 parent-vs-link for the requests it serves, and attachment happens once, there. Four call sites serve
 disjoint populations: `custom_route_handler` (embedder routes; the same resolution is the principal
 `RouteContext::mediated_call` spends, and a credential that fails verification is refused `401` before
-any graft decision, so it neither parents nor links), `list_objects_handler` (`GET /act`), `handle_v1_inner` (the data plane),
+any graft decision, so it neither parents nor links), `list_objects_handler` (`GET /act`), `handle_act_inner` (the data plane),
 and the verb-invocation/management arm. Management routes, sub-token minting, MCP and every other
 authenticating site never call the graft decision; an inbound `traceparent` there is inert.
 

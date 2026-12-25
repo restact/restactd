@@ -37,7 +37,7 @@ no fuel.
 
 The core grammar also allowed recursion past `/obj:verb/<property>` (`/a:b:c/code`), which no
 implementation serves. restactd answers a second `:verb` segment with `501 unsupported-feature`
-(`handle_v1_inner`; `http_tests::unknown_routes_and_nested_addressing`) and a further `/name` after
+(`handle_act_inner`; `http_tests::unknown_routes_and_nested_addressing`) and a further `/name` after
 a verb property with `404 not-found` for every method, from `property_op`'s catch-all arm, once the
 path checks (`400`), `deny_anonymous_mutation` (`401`) and `deny_change` (`403`) have let it through.
 
