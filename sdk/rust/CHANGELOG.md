@@ -21,4 +21,5 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 - The crate is licensed under Apache-2.0 only (`license = "Apache-2.0"`), replacing the provisional dual licence.
 - BREAKING: `object::get`, `set`, `get_at`, `set_at` and `set_at_if` take and return `PropertyValue` instead of `String`/`&str`; query rows carry it too.
+- BREAKING: in the bundled `wit/`, the `llm` interface's `completion` record gains `dropped-content`, true when the host left a non-text block of the provider's response out of `text`. A compiled verb that imports `llm` must be rebuilt and deployed again. The SDK has no wrapper for `llm`, so only verbs that generate their own bindings from this `wit/` are affected.
 - The bindings are generated in `build.rs` with `wit-bindgen-rust` 0.64 instead of `wit_bindgen::generate!` on a pinned 0.44. The built components' imports and exports are unchanged, the public API is unchanged, and `rust-version` is 1.88 (#233).

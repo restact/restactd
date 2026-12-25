@@ -36,8 +36,8 @@ A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours 
 Pin the image by digest so a change to a tag can’t change what you deploy.
 Set `VERSION` to the image tag from
 [GitHub Releases](https://github.com/restact/restactd/releases), omitting the
-leading `v`. For example, `VERSION=0.1.0-rc.1` selects the slim image of release
-`v0.1.0-rc.1`. Inspect your chosen tag.
+leading `v`. For example, `VERSION=0.1.0-rc.2` selects the slim image of release
+`v0.1.0-rc.2`. Inspect your chosen tag.
 
 ```sh
 docker buildx imagetools inspect "ghcr.io/restact/restactd:${VERSION:?Set VERSION to a published image tag}"
