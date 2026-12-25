@@ -24,7 +24,7 @@ An object at the mount. Its binding is written with `PUT /act/ws/1/secrets/githu
 {"verifiers": "[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}
 ```
 
-The key (at least 16 bytes) is written by the mount's `seal` verb, from stdin; a `PUT` with a `value` member is `400`. First take the route from discovery and check that its `sourceMediaType` is `application/x-native`; at any other depth `seal` is an ordinary verb someone else may own. See `restact-data-plane`'s `references/objects.md`.
+The key (at least 16 bytes) is written by the mount's `seal` verb, from stdin; a `PUT` with a `value` member is `400`. First take the route from discovery and check that its `sourceMediaType` is `application/x-native`; on a host without `secrets-management` a `seal` is an ordinary verb someone else may own. See `restact-data-plane`'s `references/objects.md`.
 
 ```sh
 jq -Rs '{value: rtrimstr("\n")}' < key.txt | restact call ws/1/secrets/github-acme:seal -

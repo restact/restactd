@@ -29,6 +29,7 @@ mod engine_detail_names_no_principal;
 mod no_process_exit_in_lib_844;
 mod pg_test_isolation_guards;
 mod public_text_425_scan;
+mod reset_read_sites;
 mod route_check_pin;
 mod shared_compile_cache_selftest;
 mod spawn_owner_2078;
