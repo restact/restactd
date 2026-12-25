@@ -2405,8 +2405,9 @@ pub trait Store: Send + Sync {
     fn repair_code_blob(&self, _sha256: &str, _bytes: &[u8]) -> io::Result<()> {
         Ok(())
     }
-    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if absent. The
-    /// pin keeps a reclaim from deleting them before the row that names them commits.
+    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if they are absent or
+    /// the stored ones are damaged: a write that succeeds means the value can be read. The pin keeps a reclaim
+    /// from deleting them before the row that names them commits.
     /// No trait default: every store and wrapper decides.
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()>;
     /// Drop every pin of `tree` (or, with `tree = None`, of the whole `scope`) and reclaim each blob left
@@ -4294,9 +4295,9 @@ pub(crate) fn read_blob(store: &dyn Store, sha256: &str, class: BlobClass) -> io
     }
 }
 
-/// Whether [`Store::repair_code_blob`] has damaged bytes to replace. `bytes` that do not hash to `sha256` are
-/// refused.
-pub(crate) fn code_blob_is_damaged(store: &dyn Store, sha256: &str, bytes: &[u8]) -> io::Result<bool> {
+/// Whether the bytes stored under `sha256` are damaged, so that `bytes` may replace them. `bytes` that do not hash
+/// to `sha256` never replace damaged ones: they are refused.
+pub(crate) fn blob_is_damaged(store: &dyn Store, sha256: &str, bytes: &[u8]) -> io::Result<bool> {
     // Bounded by the new length: anything longer is not these bytes.
     match store.get_blob_bounded(sha256, bytes.len() as u64) {
         Ok(BlobRead::Found(_) | BlobRead::Missing) => return Ok(false),
@@ -5921,16 +5922,16 @@ impl Store for FsStore {
         write_atomic(&path, bytes)
     }
     fn repair_code_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
-        if code_blob_is_damaged(self, sha256, bytes)? {
+        if blob_is_damaged(self, sha256, bytes)? {
             write_atomic(&self.blob_path(sha256), bytes)?; // a planted link is replaced, not followed
         }
         Ok(())
     }
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> {
         let path = self.blob_path(sha256);
-        {
+        let stored = {
             // Pin before the bytes, under the per-blob lock. From here until the pin is released no
-            // reclaim can delete them, so they may be written after the lock is let go.
+            // reclaim can delete them, so they may be checked and written after the lock is let go.
             let _guard = self.index_lock()?;
             let mut meta = self.read_meta(sha256)?.unwrap_or_default();
             meta.pins.insert((pin.scope.clone(), pin.tree.clone()));
@@ -5944,11 +5945,12 @@ impl Store for FsStore {
                 .insert(sha256.to_string());
             #[cfg(test)]
             self.blob_gc_hooks.fire_after_pin();
-            if path.is_file() {
-                return Ok(()); // content-addressed: identical bytes, write once
-            }
+            path.is_file()
+        };
+        if stored && !blob_is_damaged(self, sha256, bytes)? {
+            return Ok(());
         }
-        write_atomic(&path, bytes)
+        write_atomic(&path, bytes) // a planted link is replaced, not followed
     }
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
         // Only this host's workers write into `blobs/` and the root. If the pid was reused by one that is

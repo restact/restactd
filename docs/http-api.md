@@ -416,7 +416,8 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   attributes or the bytes is `503` (`unavailable`, the fixed message "the object store could not be
   read"). A `$blob` reference whose bytes the store does not have, whose bytes fail the content-hash
   check, or whose stored size is over `RESTACT_MAX_BLOB_BYTES`, is `500` (`internal`, "the stored value is damaged"); the hash or the size and the store error are logged
-  with the escaped path, never sent. A read that loses the race with an overwrite of the same object
+  with the escaped path, never sent. Writing the same bytes again, to any object, replaces a damaged copy, for every
+  object that holds that value. A read that loses the race with an overwrite of the same object
   (the old bytes were reclaimed between reading the attributes and the bytes) reads the object again;
   after three lost races it answers `503` (`unavailable`, with the fixed read message above; a
   verb's `get-bytes` fails with "the object changed while it was being read; retry"). Absent and unreadable objects are `404`; the one exception is a
