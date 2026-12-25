@@ -2819,6 +2819,10 @@ mod tests {
             Some(super::MCP_MAX_BODY_BYTES + 1),
         );
         assert_eq!(send(&state, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        // With no declared length, the read itself finds the body over the cap.
+        let body = Body::from(vec![b' '; super::MCP_MAX_BODY_BYTES + 1]);
+        let req = mcp_post("application/json", &["application/json, text/event-stream"], body, None);
+        assert_eq!(send(&state, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
 
         // Repeated member refused regardless of header casing / Accept layout.
         for (ct, accept) in [
