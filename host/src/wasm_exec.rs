@@ -2867,17 +2867,15 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     }
     pending.sort_by(|a, b| a.key.cmp(&b.key));
     let delete_mode = ctx.verb_delete_mode();
-    // The shared state left at a deleted path goes in the same step: each key with the lock it is written under.
-    let leftovers: Vec<(String, String)> = doomed
-        .iter()
-        .filter_map(|p| Some((ctx.leftover_shared_key(delete_mode, p)?, crate::registry::shared_lock_key(p))))
-        .collect();
+    // The shared state a delete clears is under its object's one shared lock.
+    let cleared_locks: Vec<String> =
+        doomed.iter().filter(|_| delete_mode.cascades()).map(|p| crate::registry::shared_lock_key(p)).collect();
     // A shared row is locked by its anchor's one key, not by its storage key.
     let mut keys: Vec<&str> = pending
         .iter()
         .map(|p| if p.object_path.is_some() { p.key.as_str() } else { shared_lock.as_str() })
         .chain(doomed.iter().copied())
-        .chain(leftovers.iter().map(|(_, lock)| lock.as_str()))
+        .chain(cleared_locks.iter().map(String::as_str))
         .collect();
     keys.sort_unstable();
     keys.dedup();
@@ -3144,6 +3142,17 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         if !held {
             return Ok(());
         }
+        // Listed before any boundary or tombstone, so a failed listing leaves nothing behind.
+        let mut cleared: Vec<String> = Vec::new();
+        for (path, c) in &checked {
+            match ctx.cleared_shared_keys(delete_mode, path, c) {
+                Ok(keys) => cleared.extend(keys),
+                Err(e) => {
+                    delete_failed.set(true);
+                    return Err(e);
+                }
+            }
+        }
         // Every put is admitted, so each delete's boundary is recorded and its tombstone written before the batch
         // (restact#983). A batch that then fails leaves them behind: the boundary also sends a live `onDelete` to
         // the object's readers (limited by its read set; a tombstone fails closed), and both withhold earlier history.
@@ -3166,12 +3175,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             .collect();
         // Shared state goes before the objects. State this frame wrote along with a delete stays, as where the write
         // follows the delete.
-        let mut deletes: Vec<String> = leftovers
-            .iter()
-            .map(|(key, _)| key)
-            .filter(|k| !batch.iter().any(|(written, _)| written == *k))
-            .cloned()
-            .collect();
+        let mut deletes: Vec<String> =
+            cleared.into_iter().filter(|k| !batch.iter().any(|(written, _)| written == k)).collect();
         deletes.extend(checked.iter().map(|(p, _)| (*p).to_string()));
         // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered
         // `object.set`/`set-at` commit — the atomic-invocation write path

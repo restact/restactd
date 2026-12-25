@@ -83,6 +83,89 @@ macro_rules! each_backend {
 
 // ---- 1: the same route -------------------------------------------------------------------------------
 
+/// The item routes `/act/<noun>/{id}` match before the dispatcher does. A `:verb` there is the noun's verb, and
+/// every other id stays the item's, with the grants API mounted and without it.
+async fn va1482_the_alias_reaches_the_verb_of_an_object_whose_items_have_their_own_route() {
+    use tower::ServiceExt as _;
+    each_backend!(n, st, t, {
+        for noun in ["schedules", "subscriptions", "tokens/grants"] {
+            let echo = r#"function invoke(i){ return "ran:" + i; }"#;
+            deploy(&st, "alice", &format!("{noun}:f{t}"), "kind=function&exec=public", echo).await;
+            deploy(&st, "alice", &format!("{noun}:a{t}"), "kind=action&exec=public", echo).await;
+            for live in [true, false] {
+                let send_with = |m: &str, tail: String, who: Option<&str>, body: &str, scope: Option<&str>| {
+                    let mut b = axum::http::Request::builder().method(m).uri(format!("/act/{noun}{tail}"));
+                    if let Some(w) = who {
+                        b = b.header("authorization", format!("Bearer {}", token(w)));
+                    }
+                    if let Some(s) = scope {
+                        b = b.header("restact-write-scope", s);
+                    }
+                    let scope = scope.map(str::to_string);
+                    let app = crate::build_router_assembled(st.clone(), Vec::new(), live);
+                    let request = b.body(axum::body::Body::from(body.to_string())).expect("request");
+                    async move {
+                        let resp = app.oneshot(request).await.expect("response");
+                        let (parts, body) = resp.into_parts();
+                        let bytes = axum::body::to_bytes(body, usize::MAX).await.expect("body");
+                        let allow = parts.headers.get("allow").cloned();
+                        let cache = parts.headers.get("cache-control").cloned();
+                        if let (Some(s), true) = (&scope, parts.status.is_success()) {
+                            assert_eq!(parts.headers.get("restact-write-scope").expect("scope echoed"), s.as_str());
+                        }
+                        let text = String::from_utf8_lossy(&bytes).to_string();
+                        let code = serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|j| j["restact_code"].as_str().map(str::to_string));
+                        (parts.status, code, allow, cache, text)
+                    }
+                };
+                let send = |m: &str, tail: String, who: Option<&str>, body: &str| send_with(m, tail, who, body, None);
+                let what = |s: &str| format!("[{n}] {noun} live={live} {s}");
+                // The write-scope field is taken where a verb is named and refused on an item.
+                let r = send_with("POST", format!("/:a{t}"), Some("bob"), "yo", Some("none")).await;
+                assert_eq!((r.0, r.4.as_str()), (StatusCode::OK, "ran:yo"), "{}", what("POST with a write scope"));
+                let r = send_with("GET", format!("/none{t}"), Some("bob"), "", Some("none")).await;
+                assert_eq!(r.0, StatusCode::BAD_REQUEST, "{}: {r:?}", what("an item id with a write scope"));
+                let canonical = send("GET", ":%FF".into(), Some("bob"), "").await;
+                let alias = send("GET", "/:%FF".into(), Some("bob"), "").await;
+                assert_eq!((alias.0, &alias.4), (canonical.0, &canonical.4), "{}", what("an unreadable name"));
+                let canonical = send("GET", format!(":f{t}/code"), Some("alice"), "").await;
+                let alias = send("GET", format!("/:f{t}%2Fcode"), Some("alice"), "").await;
+                assert_eq!(canonical.0, StatusCode::OK, "{}: {canonical:?}", what("the code"));
+                assert_eq!((alias.0, &alias.4), (canonical.0, &canonical.4), "{}", what("the code"));
+                let r = send("GET", format!("/:f{t}?input=hi"), Some("bob"), "").await;
+                assert_eq!((r.0, r.4.as_str()), (StatusCode::OK, "ran:hi"), "{}", what("GET"));
+                let r = send("GET", format!("/%3Af{t}?input=hi"), Some("bob"), "").await;
+                assert_eq!((r.0, r.4.as_str()), (StatusCode::OK, "ran:hi"), "{}", what("GET, encoded colon"));
+                let r = send("POST", format!("/:a{t}"), Some("bob"), "yo").await;
+                assert_eq!((r.0, r.4.as_str()), (StatusCode::OK, "ran:yo"), "{}", what("POST"));
+                for m in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+                    for verb in [format!("f{t}?input=x"), format!("a{t}"), format!("none{t}")] {
+                        // An allowed DELETE would remove the verb for the cells after it, so bob asks.
+                        for who in [Some("bob"), None] {
+                            let canonical = send(m, format!(":{verb}"), who, "").await;
+                            let alias = send(m, format!("/:{verb}"), who, "").await;
+                            let same = (&alias.0, &alias.1, &alias.2, &alias.3)
+                                == (&canonical.0, &canonical.1, &canonical.2, &canonical.3);
+                            assert!(same, "{}: {alias:?} is not {canonical:?}", what(&format!("{m} {verb} {who:?}")));
+                        }
+                    }
+                }
+                let r = send("GET", format!("/none{t}"), Some("bob"), "").await;
+                assert_eq!(r.0, StatusCode::NOT_FOUND, "{}: {r:?}", what("an item id"));
+                let r = send("POST", format!("/none{t}"), Some("bob"), "").await;
+                let refused = if live || noun != "tokens/grants" {
+                    StatusCode::METHOD_NOT_ALLOWED
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                assert_eq!(r.0, refused, "{}: {r:?}", what("POST to an item id"));
+            }
+        }
+    });
+}
+
 async fn va1482_the_alias_invokes_a_function_and_an_action_like_the_canonical_spelling() {
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:fx"), "kind=function&exec=public", &returns("fn-out")).await;
@@ -725,6 +808,7 @@ async fn va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refus
 fn va1482_invoke_deploy_delete_and_policy_alias_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
+        va1482_the_alias_reaches_the_verb_of_an_object_whose_items_have_their_own_route,
         va1482_the_alias_invokes_a_function_and_an_action_like_the_canonical_spelling,
         va1482_the_alias_on_an_id_bound_route_names_the_same_object,
         va1482_the_management_reads_through_the_alias_equal_the_canonical_ones,
