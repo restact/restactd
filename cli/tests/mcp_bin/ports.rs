@@ -2,25 +2,36 @@
 
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::OnceLock;
 
 const FIRST: u16 = 20_000;
-const COUNT: u16 = 12_000;
+const SLOTS: u16 = 30;
+const SLOT_SIZE: u16 = 400;
 
 /// A port for a bridge this test starts, each handed out once. The range lies below the one the
 /// system draws port 0 binds from, so no mock host can take a port before its bridge binds it.
 pub fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    // Test processes that run side by side start at different places.
-    let start = (std::process::id() % 120) as u16 * 100;
-    for _ in 0..COUNT {
+    static NEXT: AtomicU16 = AtomicU16::new(1);
+    loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        assert!(n < COUNT, "every test port is used");
-        let port = FIRST + (start + n) % COUNT;
+        assert!(n < SLOT_SIZE, "every port of this process's slot is used");
+        let port = slot() + n;
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }
     }
-    panic!("no free test port");
+}
+
+/// The first port of this process's slot. A listener on it, held until the process ends, keeps
+/// another test process out of the slot.
+fn slot() -> u16 {
+    static HELD: OnceLock<TcpListener> = OnceLock::new();
+    let held = HELD.get_or_init(|| {
+        (0..SLOTS)
+            .find_map(|i| TcpListener::bind(("127.0.0.1", FIRST + i * SLOT_SIZE)).ok())
+            .expect("no free slot of test ports")
+    });
+    held.local_addr().unwrap().port()
 }
 
 #[test]

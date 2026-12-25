@@ -552,7 +552,20 @@ async fn a_context_with_a_grant_and_a_stored_token_is_refused_and_sends_nothing(
         assert!(!err.contains(STORED), "{env:?}: the message shows the token");
         no_secret(&err, "stderr");
     }
-    assert!(h.requests().is_empty(), "a refused bridge sent a request: {:?}", h.requests());
+    let get = Command::new(env!("CARGO_BIN_EXE_restact"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &d.0)
+        .env("RESTACT_CONFIG", d.config())
+        .env("RESTACT_TEST_GRANT_STORE", "file")
+        .args(["--context", "agent", "get", "x"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&get.stderr);
+    assert_eq!(get.status.code(), Some(2), "get: {err}");
+    assert!(err.contains("context agent has a grant and a stored token"), "get: {err}");
+    assert!(!err.contains(STORED), "get: the message shows the token");
+    assert!(h.requests().is_empty(), "a refused command sent a request: {:?}", h.requests());
 }
 
 #[tokio::test(flavor = "multi_thread")]
