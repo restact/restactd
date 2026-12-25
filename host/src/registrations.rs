@@ -19,14 +19,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::coordinator::Claim;
-use crate::http_util::problem;
+use crate::http_util::{problem, ItemId};
 use crate::invoke::{random_op_suffix, run_wasm_blocking};
 use crate::store::{now_unix, RegistrationRecord, Store};
 use tracing::instrument::WithSubscriber as _;
@@ -1009,7 +1009,7 @@ pub(crate) async fn list_schedules(State(state): State<Arc<AppState>>, headers: 
 pub(crate) async fn schedule_item(
     method: Method,
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
     headers: HeaderMap,
 ) -> Response {
     registration_item(state, "schedule", method, headers, id).await
@@ -1027,7 +1027,7 @@ pub(crate) async fn list_subscriptions(State(state): State<Arc<AppState>>, heade
 pub(crate) async fn subscription_item(
     method: Method,
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
     headers: HeaderMap,
 ) -> Response {
     registration_item(state, "subscription", method, headers, id).await
@@ -1989,7 +1989,7 @@ mod r3_i1_tests {
 
     async fn call_delete_schedule(state: &Arc<AppState>, id: &str) -> (StatusCode, String) {
         let resp =
-            schedule_item(Method::DELETE, State(Arc::clone(state)), Path(id.to_string()), HeaderMap::new()).await;
+            schedule_item(Method::DELETE, State(Arc::clone(state)), ItemId(id.to_string()), HeaderMap::new()).await;
         response_parts(resp).await
     }
 
@@ -2011,7 +2011,7 @@ mod r3_i1_tests {
     }
 
     async fn delete_answer(state: &Arc<AppState>, id: &str) -> (StatusCode, Option<String>, String) {
-        let id = Path(id.to_string());
+        let id = ItemId(id.to_string());
         retry_after_of(schedule_item(Method::DELETE, State(Arc::clone(state)), id, HeaderMap::new()).await).await
     }
 

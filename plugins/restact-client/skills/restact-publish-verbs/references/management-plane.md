@@ -126,7 +126,8 @@ apply: every read or write list must admit the caller, one `final` is enough, on
 object's own, and `default`, `inherit` and `type` come from the more specific rule of that scope. A pattern with more
 segments replaces them instead. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
 (`name`, `kind`: `same-level`, `instance-over-shared` or `deeper`, and `route` if you may read that verb; at most 256, with
-`propertyOverlapsTruncated: true` when cut).
+`propertyOverlapsTruncated: true` when cut). `restact put` prints the warning as a `warning:` line, and the bridge's
+`set_verb_props` returns it in `warnings`.
 
 ## Idempotent redeploys
 
