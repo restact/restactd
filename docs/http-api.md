@@ -1269,7 +1269,7 @@ OPTIONS /act/<obj>:<verb>/<prop>   # the Allow set for a property
 The discovery document advertises the service `version`, `consistency` level, the optional
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
 declared capabilities, and call graph (each edge with the kind recorded when the caller was written). A verb the server provides itself (a native verb) carries `maxDurationSeconds` but not `maxComputeUnits` or `maxMemoryBytes`, which it is exempt from; the same holds for the `verb` member of its `:verb/meta` and for its `/openapi.json` descriptor. It lists only the verbs the caller may read, invoke or
-manage, so two callers can see different lists; a credential that fails is refused `401`, and no
+manage, without those `RESTACT_TRUSTED_AUTHORS` would refuse to them (an owner still sees their own), so two callers can see different lists; a credential that fails is refused `401`, and no
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
 reads, and every response carries `Cache-Control: no-cache` (`private, no-cache` when computed for a signed-in caller).
 
@@ -1443,6 +1443,8 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `508` | composition cycle / depth / fan-out exceeded |
 
 A `503` `unavailable` or `403` `delegation-bound` can also mean that a verb below a lent frame was not written by its owner with their own credential, or, for the `503`, that it belongs to an owner the lender did not choose; the detail says how long it lasts, and [Lent authority](#lent-authority) says how to find the verb and what to do.
+
+With `RESTACT_TRUSTED_AUTHORS` set, a `403` `forbidden` can also mean that a verb in the request would run with the authority of someone who did not save its code, and that its author is not one the operator trusts. The detail is fixed and names no verb. Nothing of that verb ran, and a repeat gets the same answer until its code is saved by a trusted author or the operator changes the list. An asynchronous start still answers `202`, and the operation ends with this error. See [Trusted authors](concepts/identity-and-authority.md#trusted-authors).
 
 A `403 forbidden` detail names the refused action and path (`may not write 'links/x'`), never a principal: a verb that
 composes or writes sees the same text, so a refusal cannot be used to read the caller's, an owner's or a delegation

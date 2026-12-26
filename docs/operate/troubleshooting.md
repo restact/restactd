@@ -348,6 +348,13 @@ object does not admit it. Read the list with `GET /act/<object>?meta=policy`, as
 | `creating '<path>' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)` | The caller is not on the list and no governing anchor reaches the path. Add an entry that admits the caller, or create below an anchor whose `write` policy admits them. A `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing are admitted only by a `sub:` entry or `public`. |
 | `registering schedules and subscriptions is limited to the accounts the operator allows (RESTACT_REGISTRATION_ALLOW)` | The caller is not on the list. Add an entry that admits them. |
 
+### `403` only for authors its operator trusts
+
+| `detail` | Cause and fix |
+|---|---|
+| `a verb in this request would run with the authority of someone who did not save its code, and this server allows that only for authors its operator trusts` | `RESTACT_TRUSTED_AUTHORS` is set and does not cover the verb that was called, or one that it calls. At start the server logs how many stored verbs this affects and up to 20 of their routes. Add the author as `sub:<id>`, or `seeded` for seeded verbs, and restart. If the author is listed already, someone else or an agent saved the code last, or the verb has a new owner: the owner saves it again with their own credential. |
+| `the target's code was saved neither by you nor by an author this server trusts, so this registration would never fire` | The same, for the target of a schedule or subscription. |
+
 Both lists are read at startup, and each node reads its own environment, so set the same value on every node. See [Configuration](../configuration.md).
 
 ### `409 object-binding` when deleting an object

@@ -86,6 +86,21 @@ policy or properties or transferring ownership cannot clear a refusal.
 See [composing under lent authority](../authoring-verbs.md#composing-under-lent-authority)
 and the [HTTP refusal rules](../http-api.md#lent-authority).
 
+### Trusted authors
+
+A verb that runs as its caller can use the caller's permissions. On a host where several people deploy verbs, an operator can limit whose code gets them. `RESTACT_TRUSTED_AUTHORS=sub:ci,seeded` trusts the account `ci` and the seeded verbs. When Alice calls a verb that would run with her permissions, it runs only if:
+
+- she owns it and saved its current code, herself or through her agent;
+- an account on the list owns it and saved its current code with its own full credential;
+- it is a seeded verb and `seeded` is on the list; or
+- it holds none of `object`, `compose`, `event` and `llm`.
+
+Otherwise the host answers `403` and runs nothing of it, also when another verb calls it. Discovery leaves such a verb out for Alice. Native verbs, verbs that run as their owner, the root of a lifecycle hook and calls without a credential are not affected. Below a verb that runs as its owner, a hook or a firing, the author must be the person whose authority is lent or on the list, and the [lent authority](#lent-authority) checks apply too.
+
+When someone else edits a trusted author's verb, or an operator moves it to a new owner, its owner saves the code again to make it available to others.
+
+The setting limits permissions, not data that callers hand over. A verb from an author you do not trust still receives the input you send it, so do not send it secrets. All code of a listed account is trusted.
+
 ### What a verb can learn
 
 The `identity` interface describes the principal the verb runs as. In an owner-run verb,

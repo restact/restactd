@@ -27,7 +27,8 @@ advertises.
 }
 ```
 
-Discovery lists only the verbs the caller may read or invoke (or owns), so two
+Discovery lists only the verbs the caller may read or invoke (or owns), without
+those the operator's `RESTACT_TRUSTED_AUTHORS` would refuse to them, so two
 callers can see different lists; a bad credential gets `401`. Responses vary on
 the identity headers. With `verb-owned-by-caller`, each entry carries `ownedByCaller`
 (beside `route` and `verb`, never inside `verb`): `true` when the caller owns the

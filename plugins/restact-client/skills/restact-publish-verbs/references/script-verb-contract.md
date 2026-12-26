@@ -110,6 +110,9 @@ for composition and permission under the relevant policies and property ACLs.
 By default the script acts as its caller. With `runs_as=owner`, the host checks
 the caller's execute permission first, then uses the verb owner's subject
 without roles, scopes, groups or claims.
+An operator who sets `RESTACT_TRUSTED_AUTHORS` limits whose code acts as its caller:
+if you are not listed, other signed-in callers get `403` and your deploy warns you.
+Deploy with `runs_as=owner`, or without `object`, `compose`, `event` and `llm`.
 
 | JavaScript | Python | Bridges to | Notes |
 |---|---|---|---|
