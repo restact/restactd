@@ -88,9 +88,9 @@ cargo build --release --target wasm32-wasip2
 
 | features | world | reachable host capabilities |
 |---|---|---|
-| *(none)* | `plugin` | `log` |
-| `compose` | `plugin-compose` | `log`, `compose` (`restact_sdk::compose`) |
-| `object` | `plugin-object` | `log`, `object` (`restact_sdk::object`), `identity` (`restact_sdk::caller`) |
+| *(none)* | `plugin` | `host` (`log`, `api_root`) |
+| `compose` | `plugin-compose` | `host`, `compose` (`restact_sdk::compose`) |
+| `object` | `plugin-object` | `host`, `object` (`restact_sdk::object`), `identity` (`restact_sdk::caller`) |
 | `compose,object` | `plugin-object-compose` | all of the above |
 | `event` (implies `object`) | `plugin-object-event` | the `object` set plus `event` (`restact_sdk::publish`) |
 | `compose,event` | `plugin-object-compose-event` | everything |
@@ -118,8 +118,8 @@ Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (functi
 
 ## Editor types for JavaScript and Python verbs
 
-The script tiers have no import line, so an editor reports `obj`, `caller`, `log`, `compose`, `publish` and `llm` as
-undefined. The type files declare them. They list exactly what the two runners install, and
+The script tiers have no import line, so an editor reports `obj`, `caller`, `log`, `apiRoot` (Python `api_root`), `compose`,
+`publish` and `llm` as undefined. The type files declare them. They list exactly what the two runners install, and
 `make check-verb-types` fails when a runner, the WIT or a type file drifts from
 [`bindings.json`](bindings.json).
 

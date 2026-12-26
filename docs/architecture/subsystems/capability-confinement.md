@@ -87,3 +87,7 @@ authorization matchers above still compare the real subject, and `set-subject`/`
 `object-set-subject`, `object` capability) are how a verb stores the real subject for `prop:` matchers. On a pairwise host they are refused unless the caller's credential carries the `identity:disclose` scope and the frame has no delegation actor; a frame on a chain rooted in its verb's owner (`runs_as=owner`, hooks, a registrant's own verb, and the owner's own verbs composed below those) is exempt, delegated or not, while a third party's verb composing the owner's verb is not. No refusal text
 built in the engine names a principal. The llm budget keys its per-caller entries by the same rule, through
 `IdentityConfig::visible_subject` for the budget's owner (ADR-0174).
+
+**The API root's path is a constant (ADR-0204 D4).** `host.api-root` (feature `host-api-root`) answers `/act` from the
+`host::Host` implementation in `host/src/wasm_exec.rs`, for every verb in every frame. It reads neither the request nor
+a setting, so both executor backends give the same answer and a worker is handed nothing for it.

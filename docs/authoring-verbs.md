@@ -40,7 +40,7 @@ For scripts, the runner chooses the world.
 
 | World | Imports | Use it for |
 |---|---|---|
-| `plugin` | `host` (structured `log`) | The minimal verb. Most business logic. |
+| `plugin` | `host` (structured `log`, `api-root`) | The minimal verb. Most business logic. |
 | `plugin-compose` | `host` + gated `compose` | A verb that invokes other verbs. |
 | `plugin-identity` | `host` + ambient `identity` | A verb that reads its caller. |
 | `plugin-object` | `host` + gated `object` (+ ambient `identity`) | A verb that reads and writes its object's data. |
@@ -389,6 +389,28 @@ access to the property can then read the real value.
 
 A caller can send `Restact-Write-Scope` (feature `invocation-write-scope`) to bound every write of a call to a list of object path prefixes, or to none. A verb sees nothing new: a write outside the scope, in the verb or in any verb it composes, comes back as the ordinary `forbidden` error, decided from the path alone, so an existing and an absent object answer alike. This covers `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, the byte and subject writes, object creation and `event.publish` (the topic is the target). The verb cannot read, widen or drop the scope. Two more refusals follow from it, both `forbidden`: a scoped caller does not enter a `runs_as=owner` verb owned by someone else (a function included), and a typed connector call (`llm`) is refused unless the caller owns the connector. A verb that needs either has to be called without the scope. Lifecycle hooks and scheduled runs are not bound. See [Write scope](http-api.md#write-scope-invocation-write-scope).
 
+## Link to an object or a verb
+
+A verb that writes a link into its output starts it with the path of the API root, which the server tells it:
+
+```js
+function invoke(input) {
+  return { next: apiRoot() + "/orders/17" };   // "/act/orders/17" on restactd
+}
+```
+
+The call is `apiRoot()` in JavaScript, `api_root()` in Python and `restact_sdk::api_root()` in Rust (`host.api-root` in
+the WIT). Every verb may make it: a function or an action, called by a request, composed by another verb, or run by a
+hook or a schedule. All of them read the same value.
+
+The value is the path prefix of the server's base URL, then `/act`, with no `/` at its end. restactd has no prefix, so it
+is always `/act` here. A server mounted at `/restact` gives `/restact/act`, and the same verb then writes links that work
+there. Store an object's path, not the link, because the link changes when the server moves. `obj.getAt`, `compose` and
+the other capabilities take the object's path alone, without the API root.
+
+The feature is `host-api-root`, which restactd always advertises. A verb deployed with `requires=host-api-root` is refused
+`501` by a server that lacks it.
+
 ## Composition
 
 To call another verb, target `plugin-compose` (or `plugin-object-compose`) and declare every edge at
@@ -463,6 +485,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | Global | Maps to | Notes |
 |---|---|---|
 | `log(...)`, `console.log(...)`, `console.info`/`debug`/`warn`/`error` | `host.log` | structured logging at the method's level; any number of values of any type, joined with a space (an object as its JSON, an `Error` with its stack; a value that cannot be formatted, such as a cycle or a BigInt inside an object, throws and writes nothing); a line is cut at 64 KiB, and the host drops one over `RESTACT_GUEST_LOG_MAX_BYTES` (4096 bytes, prefix included) |
+| `apiRoot()` | `host.api-root` | the path of the API root, `/act` here, for the [links a verb writes](#link-to-an-object-or-a-verb) |
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
@@ -648,6 +671,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | Capability | Maps to | Notes |
 |---|---|---|
 | `log(msg)` | `host.log` | structured logging |
+| `api_root()` | `host.api-root` | the path of the API root, `/act` here, for the [links a verb writes](#link-to-an-object-or-a-verb) |
 | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
@@ -772,11 +796,6 @@ The request body is the verb's input, as for any verb. Two more reads exist:
   the call through, it does not let the verb read. A frame that no HTTP request started (a composed call, a hook, a
   registration) sees no query, so `query` returns none and `queryAll` an empty list for a declared name there.
   `input` is not a declared name: a function reads it as its input, an action's input is the body.
-- `request.apiRoot()` (Python `request.api_root()`, Rust `http::request::api_root()`) is the path of the API root as
-  a client reaches it: the base URL's path prefix, then `/act`. It is `/act` on restactd, whose base URL has no
-  prefix, and the same in every frame, the synthetic ones included. Use it to build a `Location` or a
-  link that does not hard-code the root. The host offers it when discovery lists `request-api-root`, which it does
-  with `verb-http-handler`.
 
 **What the host refuses before your verb runs.** A call whose query holds a name that is not `input`, not declared and
 not covered by `*` is `400` and the verb does not run, as is `access_token`, a name that starts with `_`, a declared
@@ -839,8 +858,8 @@ any top-level `handle` is called, and one that cannot be called fails the call w
 
 Any other key (for example `statusCode`, or a JavaScript symbol key) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
 the same as `{}`, so a `handle` that only calls the setters works. A verb deployed without `http=true` never has
-`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header`, `request.query`, `request.queryAll`, `request.apiRoot()` or a setter ends the call `500` `trap`. The globals are `request.method()`,
-`request.header(name)`, `request.query(name)`, `request.queryAll(name)` (Python `query_all`), `request.apiRoot()` (Python `api_root()`), and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
+`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header`, `request.query`, `request.queryAll` or a setter ends the call `500` `trap`. The globals are `request.method()`,
+`request.header(name)`, `request.query(name)`, `request.queryAll(name)` (Python `query_all`), and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
 `sdk/python/restact.pyi` (in a release, under `share/restactd/types/`). In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
 
@@ -890,7 +909,7 @@ Deploy it with `lang=text/x-python`, `kind=function` and the same parameters.
 
 With `restact-sdk` on the `http` feature, `restact_sdk::http` wraps the calls: `request::method()`,
 `request::header(name)` and `request::query(name)` (`Result<Option<String>, Error>`), `request::query_all(name)`
-(`Result<Vec<String>, Error>`), `request::api_root()` (`String`), `response::set_status(u16)`,
+(`Result<Vec<String>, Error>`), `response::set_status(u16)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`. The world is the smallest curated
 HTTP world that holds the rest of your features (`http` alone is `plugin-http-handler`; `http,object` is
 `plugin-object-http-handler`; anything with `compose` or `event` is `plugin-object-compose-event-http-handler`). `examples/http-sdk/` is
@@ -926,8 +945,8 @@ Without the SDK, build against the smallest of the four `*-http-handler` worlds 
 `plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and `plugin-object-compose-event-llm-http-handler`), with generated
 bindings as in [Authoring in Rust without the SDK](#authoring-in-rust-without-the-sdk). The calls are
 `request::method()` (a `String`), `request::header(name)` and `request::query(name)`
-(`Result<Option<String>, InvocationError>`), `request::query_all(name)` (`Result<Vec<String>, InvocationError>`),
-`request::api_root()` (a `String`) and the three setters `response::set_status(status)`,
+(`Result<Option<String>, InvocationError>`), `request::query_all(name)` (`Result<Vec<String>, InvocationError>`)
+and the three setters `response::set_status(status)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`, each returning
 `Result<_, InvocationError>`; the body is the `invoke` return. `examples/http-probe/` is a working component. The descriptor reports the HTTP world that extends `plugin`, `plugin-object` or
 `plugin-object-compose-event`; any other world is reported as built.

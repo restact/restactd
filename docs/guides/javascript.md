@@ -379,7 +379,7 @@ Source is parsed on every invocation, out of the run fuel, so keep hot scripts s
 
 ## Editor completion and type checks
 
-The runner installs `obj`, `caller`, `log`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. A release carries it too: `share/restactd/types/js/restact.d.ts` in the `restactd` archives (and at `/usr/local/share/restactd/types/js/` in the images), `share/restact/types/js/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
+The runner installs `obj`, `caller`, `log`, `apiRoot`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. A release carries it too: `share/restactd/types/js/restact.d.ts` in the `restactd` archives (and at `/usr/local/share/restactd/types/js/` in the images), `share/restact/types/js/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
 
 The file declares what the runner exposes through the host. [`sdk/js/restact-web.d.ts`](../../sdk/js/restact-web.d.ts) declares the web globals above, plus `atob`, `btoa`, `performance` and `DOMException`, and is added the same way. `queueMicrotask` exists in the engine too and its callbacks run inside the call.
 

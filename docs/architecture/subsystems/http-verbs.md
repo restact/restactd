@@ -174,9 +174,6 @@ detail names the rule and the field, never the value the verb supplied.
   percent-encoded, so `?`, `#`, `%` and `\` in an object path cannot start a query, a fragment or an
   escape, and no query. `HttpEntry::frame_target` picks between them for the parent and the engine alike, and
   `invoke.rs` sets the request's target with `with_target`, and `wasm_exec` sets a frame's route target with `with_route` only for an HTTP verb.
-- **The API root.** `request.api-root` (feature `request-api-root`) answers `/act` from `HttpFrame::api_root`, a host constant, in the root frame and every synthetic one, so no frame derives it from the request. The JS
-  and Python runners and the SDK wrap the one import; both tokens are pushed in `discovery.rs` when
-  `http_verbs` is set.
 - **One setter entry.** `validate_header` runs the allowlist, the value characters and the field's
   own rule, and returns the exact value to store. `check_response` returns the stored fields. The
   8192-byte total is checked twice: on the verb's raw values first, before any field is parsed,

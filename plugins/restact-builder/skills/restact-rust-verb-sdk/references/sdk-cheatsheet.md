@@ -11,15 +11,15 @@ restact-sdk = { path = "…/sdk/rust", features = ["compose"] }   # pick the min
 
 | features | world | capabilities |
 |---|---|---|
-| *(none)* | `plugin` | `log` |
-| `compose` | `plugin-compose` | `log`, `compose` |
-| `object` | `plugin-object` | `log`, `object`, `identity` |
+| *(none)* | `plugin` | `host` (`log`, `api_root`) |
+| `compose` | `plugin-compose` | `host`, `compose` |
+| `object` | `plugin-object` | `host`, `object`, `identity` |
 | `compose,object` | `plugin-object-compose` | + `compose` |
-| `event` | `plugin-object-event` | `log`, `object`, `identity`, `event` (`event` implies `object`) |
+| `event` | `plugin-object-event` | `host`, `object`, `identity`, `event` (`event` implies `object`) |
 | `compose,event` | `plugin-object-compose-event` | all |
-| `http` | `plugin-http-handler` | `log`, `request`, `response` |
+| `http` | `plugin-http-handler` | `host`, `request`, `response` |
 | `http` with `object` | `plugin-object-http-handler` | + `object`, `identity` |
-| `http` with `compose` or `event` | `plugin-object-compose-event-http-handler` | `log`, `compose`, `object`, `identity`, `event` + `request`, `response` (no `llm`) |
+| `http` with `compose` or `event` | `plugin-object-compose-event-http-handler` | `host`, `compose`, `object`, `identity`, `event` + `request`, `response` (no `llm`) |
 
 World selection is exact only when the verb crate is a **leaf** in its feature graph. Cargo
 unifies features across a build, so a transitive dep that enables `compose` widens this
@@ -52,8 +52,9 @@ There is **no** `Error::forbidden` / `Error::final_property` helper. For any oth
 
 Always available:
 ```rust
-use restact_sdk::{log, LogLevel};
+use restact_sdk::{api_root, log, LogLevel};
 log(LogLevel::Debug, "msg");           // also Info / Warn / Error / Trace
+let link = format!("{}/orders/17", api_root());   // the API root's path, `/act` on restactd, same in every frame (feature `host-api-root`)
 ```
 
 `compose` feature:
@@ -75,7 +76,6 @@ publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is 
 use restact_sdk::http;
 http::request::method()                  -> String                   // the method of the request that started this frame
 http::request::header("accept-language") -> Result<Option<String>, Error>   // only names declared in `request_headers`; undeclared = invalid-input
-http::request::api_root()                -> String                   // the API root's path, `/act` on restactd, same in every frame (feature `request-api-root`)
 http::request::query("tag")           -> Result<Option<String>, Error>   // first value; only names declared in `request_query` (`verb-http-query`); undeclared = invalid-input
 http::request::query_all("tag")       -> Result<Vec<String>, Error>      // every value in order
 http::response::set_status(201)?;                                    // checked now and again at return; outside the verb's table = 500 invalid-verb-response

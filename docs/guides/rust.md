@@ -108,9 +108,9 @@ The SDK's features decide which world, and so which host capabilities, the compo
 
 | Features | Capabilities the verb can reach |
 |---|---|
-| none | `log` |
-| `compose` | `log`, `restact_sdk::compose` |
-| `object` | `log`, object data (`restact_sdk::object`), caller identity (`restact_sdk::caller`) |
+| none | `log`, `api_root` |
+| `compose` | the above, plus `restact_sdk::compose` |
+| `object` | `log`, `api_root`, object data (`restact_sdk::object`), caller identity (`restact_sdk::caller`) |
 | `compose`, `object` | all of the above |
 | `event` | everything in `object`, plus `restact_sdk::publish`; implies `object` |
 
