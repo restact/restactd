@@ -1220,8 +1220,10 @@ unconditionally. A verb that declares `inputSchema`/`outputSchema` has each emit
 `components.schemas` (named from a hash of the route, so bounded by the schema size, not the
 route length) and referenced as `{"$ref": "#/components/schemas/<name>"}` from the request body,
 the `200` response and, for a function, a `?input=` query parameter; a verb that declares none is
-unchanged. A client (or the MCP bridge, `cli/src/mcp/`) can use it to enrich tool/request
-schemas instead of guessing from the discovery document alone.
+unchanged. A `$ref` inside a schema in `x-restact-verb` points into that schema, not into the OpenAPI
+document, so a tool that resolves references uses the schemas under `components.schemas`. A client
+(or the MCP bridge, `cli/src/mcp/`) can use the document to enrich tool/request schemas instead of
+guessing from the discovery document alone.
 
 An operator MAY additionally set `RESTACT_OPENAPI_SPEC=<path>` to an OpenAPI 3.1 **base document**: the host then MERGES it with the same generated parts on every request instead of serving
 the bare generated document. `info."x-restact"` and each verb's `x-restact-verb` always stay live (a
