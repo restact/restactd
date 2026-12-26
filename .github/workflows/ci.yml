@@ -606,7 +606,7 @@ jobs:
         run: scripts/ci/cpu-probe.sh end
 
   # The whole restactd library suite with a database. Without one, a test that loops over the stores leaves its PostgreSQL part out
-  # and still passes, so there is no filter here to forget a test in. It takes up to an hour, so it runs nightly and on a manual run, not on a
+  # and still passes, so there is no filter here to forget a test in. It is slower than every other job, so it runs nightly and on a manual run, not on a
   # pull request or a push, and is no part of `suites`: a red one makes the nightly run red.
   postgres-lib:
     name: restactd library tests with PostgreSQL
@@ -920,7 +920,7 @@ jobs:
         run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       # The `postgres` feature code is linted in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
-      # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites-host already
+      # SKIP, the steps below that set the URL, postgres-test.sh and the nightly postgres-lib job are the real PG coverage, and suites-host already
       # runs the whole suite without the feature. This step keeps the DB-free tests that exist only
       # under the feature: pg::store::tests (11), pg::tests (4), events::tests::publish_local_fans_out_*
       # spans_tests::export_filter_admits_the_cluster_2_store_pg_target and

@@ -298,8 +298,8 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
 
 The `postgres` job runs the PostgreSQL store's own tests, the other library tests its steps name, and the black-box PostgreSQL suites. A
-library test that uses a database and lives outside `host/src/pg/` needs its name in one of those steps to run on a pull request. The
-`postgres-lib` job runs every library test with a database and both runners required. It takes up to an hour, so it runs in the clean nightly
+library test that uses a database and lives outside `host/src/pg/` needs its name in one of those steps to run with a database on a pull request. The
+`postgres-lib` job runs every library test with a database and both runners required. It is slower than every other job, so it runs in the clean nightly
 and on a manual run only. A failure there makes the nightly red; it is not part of the required check.
 
 The otel job builds with the `otel` and `openbao` features and runs only what they add, not the whole suite a

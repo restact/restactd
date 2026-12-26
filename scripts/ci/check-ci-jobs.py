@@ -31,7 +31,7 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
     with -o/-O; nothing overrides apt's Acquire::Retries (the hosted image sets it);
   * a postgres step with a required database runs every `pg::` lib test, because without the URL they skip and pass;
   * postgres-lib (nightly and manual runs) runs the whole restactd library suite, no filter, with a database URL and every
-    REQUIRE_ variable set, so a database test no filter names still runs every night;
+    REQUIRE_ variable set, so a library test no filter names still runs with a database every night;
   * every job has a timeout, and every needs entry names a job.
 """
 import copy, pathlib, re, sys
