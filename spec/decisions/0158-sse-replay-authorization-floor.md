@@ -200,7 +200,8 @@ there is never addressable as an object, listed or counted, just like `@shared/`
   would get new readers by it (ADR-0226). So a tombstone covers only an object created below the deleted object's
   path after the delete or in a race with it.
 - **A policy without `inherit`** decides nothing below its object, except that it keeps a folder farther up from
-  handing reading down. Where there is no such folder, deleting it changes nobody's authority and leaves nothing.
+  handing reading down. Where there is no such folder, deleting it changes nobody's authority. If the object carries a
+  mark of its own, that mark is left as the tombstone, so a deletion never lifts what the mark withheld.
 
 ### D5. The floor of a topic
 
