@@ -170,6 +170,8 @@ pub(crate) mod test_support;
 
 /// ADR-0108 D7: a `readers:` matcher whose store read failed.
 #[cfg(test)]
+pub(crate) mod object_read_cache_tests;
+#[cfg(test)]
 mod readers_fault_tests;
 #[cfg(test)]
 pub(crate) mod webhook_replay_tests;

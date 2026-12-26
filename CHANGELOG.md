@@ -222,6 +222,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Fixed
 
+- Every answer of an object read, a `304` or a refusal included, carries `Cache-Control: no-cache` (`private, no-cache` for a signed-in caller) and `Vary` over the identity headers the host reads. A binary value and a facet keep the `Cache-Control` they send.
 - `NativeCtx::set_content_type` has no effect in a lifecycle hook. Before, a native hook could change the content type of the answer to the request that fired it.
 - `restact mcp` takes a tool's `outputSchema` from an OpenAPI document only when the document describes an object response. The placeholder that a server's own document gives a verb with no declared schema no longer becomes one, so a client that validates results accepts a list or a string from such a verb.
 - `restact` and `restact mcp` treat an `application/problem+json` body that is not a JSON object as unreadable and make the problem from the HTTP status.

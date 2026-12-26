@@ -55,7 +55,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   hdr  "[$label] GET avatar serves image/png" "image/png" -X GET "$B/act/users/alice/avatar"
   hdr  "[$label] GET avatar carries an ETag" "etag:" -X GET "$B/act/users/alice/avatar"
   hdr  "[$label] GET avatar is private-cacheable" "cache-control: private, max-age=3600" -X GET "$B/act/users/alice/avatar"
-  hdr  "[$label] GET avatar varies on Authorization" "vary: authorization" -X GET "$B/act/users/alice/avatar"
+  hdr  "[$label] GET avatar varies on Authorization" "vary: Authorization" -X GET "$B/act/users/alice/avatar"
   curl -gs "$B/act/users/alice/avatar" -o "$TMP/back.png"
   if cmp -s "$TMP/avatar.png" "$TMP/back.png"; then
     ok "[$label] avatar round-trips byte-identical"

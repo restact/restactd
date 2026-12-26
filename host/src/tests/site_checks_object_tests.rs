@@ -470,8 +470,9 @@ async fn which_scopes_do_not_cover_a_read() {
         let site = seeded(b);
         let r = read(&site, OBJ, &[]).await;
         assert_eq!(r.status, StatusCode::OK, "{control}: {}", r.text);
-        assert_eq!(rest(&r.headers), rest(&read(&unchecked(), OBJ, &[]).await.headers));
-        assert!(!private(&r), "{control}: {:?}", r.headers);
+        let plain = read(&unchecked(), OBJ, &[]).await;
+        assert_eq!(rest(&r.headers), rest(&plain.headers));
+        assert_eq!(field(&r, header::CACHE_CONTROL), field(&plain, header::CACHE_CONTROL), "{control}");
         assert_eq!(log.count(), 0, "{control}");
         assert_refused(&get(&site, control).await);
         assert_eq!(log.count(), 1, "{control}: the control");

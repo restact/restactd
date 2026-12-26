@@ -48,6 +48,40 @@ pub(crate) fn blob_put_quota_hit(
     exec.quota_exceeded(tenant)
 }
 
+/// The caching fields of every answer of an object read, refusals included: what it says depends on who asks. A
+/// `Cache-Control` the answer already has is kept, with `private` added for a signed-in caller where it has neither
+/// that nor `no-store`. `Vary` gains the identity fields the host reads.
+pub(crate) fn mark_object_read(state: &AppState, resp: &mut Response, signed_in: bool) {
+    use axum::http::header::{CACHE_CONTROL, VARY};
+    let headers = resp.headers_mut();
+    let has = headers.get_all(CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(", ");
+    let kept_private = has.split(',').any(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "no-store" | "private"));
+    let cache = match (has.is_empty(), signed_in) {
+        (true, true) => Some("private, no-cache".to_string()),
+        (true, false) => Some("no-cache".to_string()),
+        (false, true) if !kept_private => Some(format!("private, {has}")),
+        (false, _) => None,
+    };
+    if let Some(v) = cache.and_then(|c| HeaderValue::from_str(&c).ok()) {
+        headers.insert(CACHE_CONTROL, v);
+    }
+    let listed: Vec<String> = headers
+        .get_all(VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
+    let identity = crate::discovery::identity_vary(state);
+    let missing: Vec<&str> =
+        identity.split(", ").filter(|name| !listed.iter().any(|l| l == "*" || l.eq_ignore_ascii_case(name))).collect();
+    if !missing.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&missing.join(", ")) {
+            headers.append(VARY, v);
+        }
+    }
+}
+
 /// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
 fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
     match e {
@@ -123,15 +157,11 @@ pub(crate) fn data_plane_op(
                     // (browser) cache may hold them; the ETag revalidates after
                     // max-age. Without this a browser re-downloads every image on
                     // every page view (no Last-Modified → no heuristic caching).
-                    // `Vary: Authorization` keys that private cache on the bearer
-                    // token, so a shared browser can't serve one principal's blob
-                    // to the next login within max-age.
                     // A covered value is revalidated, so its next use is judged again.
                     let cache = HeaderValue::from_static(match judge {
                         Some(_) => "private, no-cache",
                         None => "private, max-age=3600",
                     });
-                    let vary = HeaderValue::from_static("authorization");
                     if let Some(Err(e)) = judge.as_ref().map(|j| j.stored_read(&bytes, &ct)) {
                         return invoke_error_to_problem(object_path, e);
                     }
@@ -145,7 +175,6 @@ pub(crate) fn data_plane_op(
                         Err(ReadPrecondition::NotModified) => {
                             let mut r = empty_response(StatusCode::NOT_MODIFIED);
                             r.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
-                            r.headers_mut().insert(axum::http::header::VARY, vary);
                             if let Ok(hv) = HeaderValue::from_str(&etag) {
                                 r.headers_mut().insert(axum::http::header::ETAG, hv);
                             }
@@ -154,7 +183,6 @@ pub(crate) fn data_plane_op(
                     }
                     let mut resp = octet_response(StatusCode::OK, bytes);
                     resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
-                    resp.headers_mut().insert(axum::http::header::VARY, vary);
                     if let Ok(hv) = HeaderValue::from_str(&ct) {
                         resp.headers_mut().insert(CONTENT_TYPE, hv);
                     }
@@ -178,8 +206,6 @@ pub(crate) fn data_plane_op(
                     resp
                 }
                 ObjectRepr::Json(attrs, etag) => {
-                    // A signed-in caller may have read what others may not, so no shared cache may hold it.
-                    let cache = principal.subject.is_some().then(|| HeaderValue::from_static("private, no-cache"));
                     let map: serde_json::Map<String, serde_json::Value> = attrs.into_iter().collect();
                     let members = serde_json::Value::Object(map);
                     // Serialized once, so the judged bytes are the sent bytes.
@@ -204,9 +230,6 @@ pub(crate) fn data_plane_op(
                         Err(ReadPrecondition::Failed) => return get_precondition_failed(object_path),
                         Err(ReadPrecondition::NotModified) => {
                             let mut r = empty_response(StatusCode::NOT_MODIFIED);
-                            if let Some(cache) = cache {
-                                r.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
-                            }
                             if let Ok(hv) = HeaderValue::from_str(&etag) {
                                 r.headers_mut().insert(axum::http::header::ETAG, hv);
                             }
@@ -217,9 +240,6 @@ pub(crate) fn data_plane_op(
                         Ok(bytes) => json_bytes_response(StatusCode::OK, bytes),
                         Err(members) => json_response(StatusCode::OK, members),
                     };
-                    if let Some(cache) = cache {
-                        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
-                    }
                     if let Ok(hv) = HeaderValue::from_str(&etag) {
                         resp.headers_mut().insert(axum::http::header::ETAG, hv);
                     }

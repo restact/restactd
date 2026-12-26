@@ -175,6 +175,9 @@ pub(crate) async fn handle_act(
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
+    // `Some` for a read of a bare object, holding whether its caller is signed in.
+    let mut object_read = None;
+    let cache_state = state.0.clone();
     let mut resp = handle_act_inner(
         eff_method,
         is_head,
@@ -187,11 +190,15 @@ pub(crate) async fn handle_act(
         deadline.map(|d| d.0),
         write_scope,
         body,
+        &mut object_read,
     )
     .instrument(auth_span)
     .await;
     if covered {
         keep_from_shared_caches(&mut resp);
+    }
+    if let Some(signed_in) = object_read {
+        data_plane::mark_object_read(&cache_state, &mut resp, signed_in);
     }
     if is_head {
         use http_body::Body as _;
@@ -361,6 +368,7 @@ async fn handle_act_inner(
     deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     body: Bytes,
+    object_read: &mut Option<bool>,
 ) -> Response {
     // `/a/:x` is the route `/a:x`: rewritten first, so every later check and log sees one spelling.
     let path = crate::registry::join_verb_alias(&path).into_owned();
@@ -378,10 +386,18 @@ async fn handle_act_inner(
             if method == Method::OPTIONS {
                 return options_data_plane(&state, &path);
             }
+            // An event stream sets its own caching fields.
+            let wants_sse = method == Method::GET && wants_event_stream(&headers) && state.events_enabled;
+            if method == Method::GET && !wants_sse {
+                *object_read = Some(false);
+            }
             let (principal, deleg) = match authenticate_request(&state, &headers).await {
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
+            if let Some(signed_in) = object_read {
+                *signed_in = principal.subject.is_some();
+            }
             // ADR-0100 C.8 (D8 (iii)): the data plane's own deciding
             // resolution.
             telemetry::decide_graft(
@@ -407,7 +423,6 @@ async fn handle_act_inner(
             // them) so ADR-0092 D4 can refuse SSE/`?meta=`
             // reads STRUCTURALLY rather than relying on the branches further
             // down to individually remember to check `sub_scope`.
-            let wants_sse = method == Method::GET && wants_event_stream(&headers) && state.events_enabled;
             let wants_meta_facet = method == Method::GET && params.contains_key("meta");
             // ADR-0092 D4: a path-scoped sub-token's ENTIRE
             // authority is a direct GET/HEAD read of the stored

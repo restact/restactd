@@ -443,7 +443,8 @@ async fn oar_a_caller_who_cannot_read_gets_the_get_404() {
         let ok = seed(&fx, "default").await;
         let (served, plain) = (fx.facet("alice", &ok).await, fx.get("alice", &ok).await);
         assert_eq!(stable_headers(&served).get("cache-control"), Some(&vec!["no-store".to_string()]), "[{n}]");
-        assert_eq!(stable_headers(&plain).get("cache-control"), None, "[{n}] control: a plain GET is cacheable");
+        let own = Some(&vec!["private, no-cache".to_string()]);
+        assert_eq!(stable_headers(&plain).get("cache-control"), own, "[{n}] control: a plain GET may be kept");
         let mut twin = Resp { status: served.status, headers: served.headers.clone(), body: served.body.clone() };
         assert!(same_answer(&served, &twin), "[{n}] control: a copy is the same answer");
         twin.headers.insert("x-probe", "1".parse().expect("header value"));

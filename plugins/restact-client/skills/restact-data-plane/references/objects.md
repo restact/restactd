@@ -124,8 +124,9 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
   use `put_object` for properties. The object `path`
   must be plain ASCII with no `?`, `#`, `:`, `%`, whitespace or dot segment.
 - Responses are **privately cacheable**: `Cache-Control: private, max-age=3600` +
-  `Vary: Authorization` (per-bearer browser caching; the ETag
-  revalidates via `304`, which refreshes both headers).
+  `Vary` over the identity headers the host reads (per-caller browser caching; the ETag
+  revalidates via `304`, which refreshes both headers). A JSON object read
+  carries `Cache-Control: no-cache` (`private, no-cache` for a signed-in caller).
 - Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, `*+xml`) are served
   `Content-Disposition: attachment` (they download, not render) — a stored HTML
   value can't run same-origin script.

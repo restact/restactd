@@ -189,7 +189,7 @@ pub(crate) fn listed_descriptors(
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
 /// OIDC header when it is another one, and each configured trusted identity header.
-fn identity_vary(state: &AppState) -> String {
+pub(crate) fn identity_vary(state: &AppState) -> String {
     let mut names: Vec<String> = vec!["Authorization".to_string()];
     if let Some(o) = &state.oidc {
         let h = o.header_name();
