@@ -394,7 +394,7 @@ pub(crate) fn decode_answer(mut raw: Vec<u8>) -> Result<DecodedAnswer, FrameErro
 
 // ---- the site checks' payloads ----
 
-/// The payloads of `checked request`, `judge` and `prepare`, and the verdicts that answer the last two (ADR-0221). Each
+/// The payloads of `checked request`, `judge` and `prepare`, and the verdicts that answer the last two (ADR-0229). Each
 /// payload is `u32 head_len | JSON head | raw tail`. None carries a hook, a subject or a credential.
 pub(crate) mod site {
     use std::sync::Arc;

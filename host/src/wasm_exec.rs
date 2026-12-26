@@ -1471,8 +1471,8 @@ fn log_unlinkable(route: &str, import: &str) {
 }
 
 /// Composition guard rails.
-const MAX_DEPTH: usize = 8;
-const MAX_FANOUT: u32 = 16;
+pub(crate) const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_FANOUT: u32 = 16;
 
 /// Cross-firing loop bound for lifecycle hooks (ADR-0039). A hook may trigger
 /// further object writes that fire more hooks (`onChange` → write → `onChange` →

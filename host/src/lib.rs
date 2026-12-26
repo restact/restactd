@@ -389,7 +389,8 @@ impl HostBuilder {
     /// start on an invalid registration, and under `RESTACT_ISOLATION=process` on scope names too long in all to hand a worker.
     /// Every kind of result is judged unless [`site_checks::Hook::skip`] names it.
     ///
-    /// The hook runs on the call's own thread and may block, but its time counts against the call's limit and nothing
+    /// The hook runs on the call's own thread, or under `RESTACT_ISOLATION=process` on a thread of the server's process
+    /// while the worker waits (ADR-0229). It may block, but its time counts against the call's limit and nothing
     /// interrupts it. Do not call this server from a hook. A stored read gives its checks 2,000 ms in all, within what the
     /// request has left. A listing with a filter or a mask judges the members of each covered object, with 2,000 ms of hook
     /// time for one page. [`Self::site_check_time_ms`] adds to both, and lets the check of a call run past its limit.

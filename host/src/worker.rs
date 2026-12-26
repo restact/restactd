@@ -413,7 +413,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let _confine = phase_timing::worker("confine");
         confine_worker(&req)?;
     }
-    // An ordinary request names no check, so a build that registers one may run nothing (ADR-0221 D12).
+    // An ordinary request names no check, so a build that registers one may run nothing (ADR-0229).
     if checks.is_none() && !builder.site_checks.is_empty() {
         return refuse_site_checks();
     }
@@ -578,6 +578,14 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                                     (None, Some(e), _) => (Err(e), 0, None, None, false, true),
                                     (None, None, None) => {
                                         let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
+                                        // An HTTP verb run with no HTTP entry may set its response's type, and the
+                                        // parent holds the reply to the type the site checks were shown.
+                                        let p = match exec.site_checks() {
+                                            Some(_) if exec.is_http_verb(&req.root) => {
+                                                crate::request::current().and_then(|c| c.response_content_type()).or(p)
+                                            }
+                                            _ => p,
+                                        };
                                         (r, f, p, None, false, false)
                                     }
                                     (None, None, Some(h)) => {

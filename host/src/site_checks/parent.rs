@@ -1,5 +1,5 @@
 //! The parent's end of the site checks under process isolation: every hook runs here, and the root's reply is held to
-//! what the hooks accepted (ADR-0221). A worker's frame names no caller and settles no rule.
+//! what the hooks accepted (ADR-0229). The caller and the kind of a result come from the server's own record.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::judge::{self, Judge};
-use super::prepare::Prepared;
+use super::prepare::{self, Prepared};
 use super::registry::SiteRegistry;
 use super::{SiteKind, Skip, RESULT_REFUSED_CODE};
 use crate::frames::site::{
@@ -17,8 +17,15 @@ use crate::frames::site::{
 use crate::frames::{Answer, ExchangeError, FrameError, FrameType};
 use crate::http_verb::frame::{FrameRules, HttpAnswer};
 use crate::process_exec::{accept_response, StoreFaultKind, WireHttp};
-use crate::wasm_exec::{registrant_principal, split_route, InvokeError, WasmtimeExecutor};
+use crate::registry::DeployedVerb;
+use crate::wasm_exec::{
+    registrant_principal, split_route, InvokeError, VerbKind, WasmtimeExecutor, MAX_DEPTH, MAX_FANOUT,
+};
 use crate::Principal;
+
+/// The tickets one exchange may hold: a prepared call keeps its own until its result is judged, and one that fails
+/// is never judged.
+const MAX_TICKETS: usize = MAX_DEPTH * MAX_FANOUT as usize;
 
 /// What the parent itself knows of the request whose worker asks.
 pub(crate) struct Asked {
@@ -31,6 +38,27 @@ pub(crate) struct Asked {
     /// What the reply of an HTTP verb is accepted by: its record's rules and the target a relative `Location`
     /// resolves against. `None` when the request serves no status or header fields.
     pub(crate) http: Option<(FrameRules, String)>,
+    /// What a result of the route is, read before the worker starts, so a later deploy or delete changes nothing.
+    pub(crate) kind: SiteKind,
+    /// Whether a preparation may cover the verb; where one covers a verb it may not, no result is served.
+    pub(crate) preparable: bool,
+}
+
+impl Asked {
+    /// The kind and preparability the record `dv` gives. A request that serves status and header fields, and an HTTP
+    /// verb called without them, answer a response.
+    pub(crate) fn of_record(dv: &DeployedVerb, serves_fields: bool) -> (SiteKind, bool) {
+        let kind = if serves_fields { SiteKind::Response } else { kind_of(dv) };
+        (kind, prepare::eligible(dv))
+    }
+}
+
+fn kind_of(dv: &DeployedVerb) -> SiteKind {
+    match dv.kind {
+        _ if dv.http.is_some() => SiteKind::Response,
+        VerbKind::Action => SiteKind::Action,
+        VerbKind::Function => SiteKind::Function,
+    }
 }
 
 /// The predicates of one preparation, held here since a closure cannot cross the pipe.
@@ -103,12 +131,15 @@ impl<'a> ParentSite<'a> {
     fn judge(&mut self, payload: Vec<u8>, kill_at: Instant) -> Result<Answer, ExchangeError> {
         let (head, bytes) = decode_judge(payload).map_err(ExchangeError::Frame)?;
         let (mut judged, bytes) = judged(&head, bytes)?;
-        let (caller, sender) = self.who(&head.route, head.root, &head.caller)?;
+        let Some((caller, sender)) = self.who(&head.route, head.root, &head.caller)? else {
+            return Ok(judge_answer(head.id, Verdict::Failed));
+        };
         let bare_read = head.root && self.asked.bare_read;
         let prepares = match self.registry.covering(&head.route, bare_read) {
             Some(covering) => covering.prepares(),
             None => return Err(violation("no rule covers the frame's route")),
         };
+        self.check_kind(&head)?;
         let prepared = match (head.kind, head.ticket) {
             (SiteKind::Function, ticket) if prepares => {
                 let held = ticket.and_then(|n| self.tickets.remove(&n));
@@ -140,8 +171,8 @@ impl<'a> ParentSite<'a> {
                 Judged::Response(a) if self.asked.http.is_some() => {
                     (Some(served), Some(a.status), Some(a.headers.clone()))
                 }
-                Judged::Response(_) => (None, None, None),
-                Judged::Function | Judged::Action => (Some(served), None, None),
+                // An HTTP verb called without an HTTP entry serves its bytes and their type only.
+                Judged::Response(_) | Judged::Function | Judged::Action => (Some(served), None, None),
             };
             let (len, sha256) = (bytes.len(), crate::store::sha256_hex(&bytes));
             Some(Accepted { len, sha256, media_type, status, headers })
@@ -171,10 +202,15 @@ impl<'a> ParentSite<'a> {
     fn prepare(&mut self, payload: Vec<u8>, kill_at: Instant) -> Result<Answer, ExchangeError> {
         // A preparation is not shown the input, so the frame's tail goes unread.
         let (head, _) = decode_prepare(payload).map_err(ExchangeError::Frame)?;
-        let (caller, sender) = self.who(&head.route, head.root, &head.caller)?;
+        let Some((caller, sender)) = self.who(&head.route, head.root, &head.caller)? else {
+            return Ok(prepare_answer(head.id, PrepareVerdict::Failed));
+        };
         let bare_read = head.root && self.asked.bare_read;
         if !self.registry.covering(&head.route, bare_read).is_some_and(|c| c.prepares()) {
             return Err(violation("no preparation covers the frame's route"));
+        }
+        if self.tickets.len() >= MAX_TICKETS {
+            return Err(violation("more preparations than a call can hold"));
         }
         let deadline = hook_deadline(head.left_ms, kill_at);
         let registry = self.registry.clone();
@@ -203,44 +239,78 @@ impl<'a> ParentSite<'a> {
         Ok(prepare_answer(head.id, verdict))
     }
 
-    /// The caller and sender the hooks see for a frame. A root claim has to be the request's own frame.
+    /// The caller and sender the hooks see for a frame, `None` when a hook has no registrant. A root claim has to be
+    /// the request's own frame.
+    #[allow(clippy::type_complexity)]
     fn who(
         &self,
         route: &str,
         root: bool,
         caller: &HookCaller,
-    ) -> Result<(Principal, Option<Arc<Principal>>), ExchangeError> {
+    ) -> Result<Option<(Principal, Option<Arc<Principal>>)>, ExchangeError> {
         if root && (route.trim_start_matches('/') != self.asked.route || *caller != HookCaller::Request) {
             return Err(violation("a root frame that is not the request's"));
         }
         match caller {
-            HookCaller::Request => Ok((self.asked.principal.clone(), self.asked.sender.clone())),
-            HookCaller::Registrant { hook } => Ok((self.registrant(hook)?, None)),
+            HookCaller::Request => Ok(Some((self.asked.principal.clone(), self.asked.sender.clone()))),
+            HookCaller::Registrant { hook } => Ok(self.registrant(hook)?.map(|registrant| (registrant, None))),
         }
     }
 
-    /// Whose authority the hook at `route` runs under, read from the parent's own record.
-    fn registrant(&self, route: &str) -> Result<Principal, ExchangeError> {
+    /// Whose authority the hook at `route` runs under: the owner of what the server's registry resolves there, as
+    /// for a hook fired in process, native ones included.
+    fn registrant(&self, route: &str) -> Result<Option<Principal>, ExchangeError> {
         let (_, verb) = split_route(route);
-        let hook = matches!(verb, "onCreate" | "onChange" | "onDelete");
-        let pinned = hook.then(|| crate::process_exec::deployment_pin(self.exec, route).ok().flatten()).flatten();
-        pinned
-            .map(|p| registrant_principal(&p.rec.policy().owner))
-            .ok_or_else(|| violation("no registrant for the hook route"))
+        if !matches!(verb, "onCreate" | "onChange" | "onDelete") {
+            return Err(violation("a registrant for a route that is no hook"));
+        }
+        Ok(match self.exec.resolve_call(route) {
+            Ok((dv, _)) => Some(registrant_principal(&dv.policy.owner)),
+            Err(_) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WORKER,
+                    "a hook has no registrant here, so its site checks fail"
+                );
+                None
+            }
+        })
     }
 
-    /// Whether the hooks accepted exactly this reply for the root. `kind` is the parent's reading of the route, and
-    /// `http` the status and header fields of an HTTP verb's answer.
+    /// Holds a result's kind to the server's record: the root's as read before the worker started, a composed call's
+    /// as the registry has it now. An error has no kind of its own.
+    fn check_kind(&self, head: &JudgeHead) -> Result<(), ExchangeError> {
+        if head.kind == SiteKind::Error {
+            return Ok(());
+        }
+        let known = match head.root {
+            true => Some(self.asked.kind),
+            // A route the registry does not resolve has no kind to compare.
+            false => self.exec.resolve_call(&head.route).ok().map(|(dv, _)| kind_of(&dv)),
+        };
+        if known.is_some_and(|kind| kind != head.kind) {
+            return Err(violation("a result of another kind than its route's"));
+        }
+        // A worker asks about an action's or a response's answer only when a hook rules it.
+        if head.root && matches!(head.kind, SiteKind::Action | SiteKind::Response) && !self.judges_root(head.kind) {
+            return Err(violation("a result that no hook of its kind judges"));
+        }
+        Ok(())
+    }
+
+    /// Whether the hooks accepted exactly this reply for the root. `http` is the status and header fields of an HTTP
+    /// verb's answer.
     pub(crate) fn check_reply(
         &self,
-        kind: SiteKind,
         bytes: &[u8],
         media_type: Option<&str>,
         http: Option<(u16, &[(String, String)])>,
     ) -> Result<(), InvokeError> {
         let served = crate::invoke::served_media_type(media_type);
         let sent_as = media_type.unwrap_or("application/octet-stream");
+        let unpreparable = !self.asked.preparable
+            && self.registry.covering(&self.asked.route, self.asked.bare_read).is_some_and(|c| c.prepares());
         let same = match &self.root {
+            _ if unpreparable => false,
             Root::Accepted(a) => {
                 let fields = match (&a.headers, a.status, http) {
                     (None, None, None) => true,
@@ -254,8 +324,7 @@ impl<'a> ParentSite<'a> {
                     && a.len == bytes.len()
                     && a.sha256 == crate::store::sha256_hex(bytes)
             }
-            Root::Unjudged => !self.judges_root(kind),
-            // A refused answer stays refused, whatever the parent reads the route as.
+            Root::Unjudged => !self.judges_root(self.asked.kind),
             Root::NotAccepted => false,
         };
         if same {

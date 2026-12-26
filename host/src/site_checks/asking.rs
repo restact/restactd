@@ -1,5 +1,5 @@
 //! The worker's end of the site checks under process isolation: a `judge` or `prepare` frame for each verdict, which
-//! only the parent's hooks give (ADR-0221). Anything short of a verdict fails the call.
+//! only the parent's hooks give (ADR-0229). Anything short of a verdict fails the call.
 
 use std::time::Instant;
 

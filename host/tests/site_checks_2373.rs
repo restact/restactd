@@ -1333,6 +1333,15 @@ fn scenario_run(dir: &Path, case: &str, scenario: Scenario, isolated: bool) {
             let r = as_user(port, "bob", "PUT", "/act/hk/one", &[], "{}");
             assert_eq!(r.status, 201, "{}", r.body_text());
             assert!(seen().contains("hk/one:onCreate alice\n"), "the hook's check sees the registrant: {}", seen());
+            // A hook a verb's own write fires runs beside that verb, so under isolation in the worker.
+            deploy(port, "hk/{id}:onChange", "kind=action", &answers("ok"));
+            let write = r#"function invoke(i){ obj.setAt("hk/one", "word", "after"); return "wrote"; }"#;
+            deploy(port, "wr/a:h", "kind=action", write);
+            let r = as_user(port, "bob", "POST", "/act/wr/a:h", &[], "{}");
+            assert_eq!(r.status, 200, "{}", r.body_text());
+            assert!(seen().contains("hk/one:onChange alice\n"), "judged as the registrant's: {}", seen());
+            let r = as_user(port, "bob", "GET", "/act/hk/one", &[], "");
+            assert!(r.body_text().contains("after"), "the write is served: {}", r.body_text());
         }
         Scenario::RelativeLocation => {
             let Some(runner) = js_runner() else { return };
