@@ -35,9 +35,9 @@ itself a policy anchor. Other callers get `403` if they can read the object
 and `404` if they cannot.
 
 ```sh
-# widen writes to a group; note a dimension write REPLACES its list — keep owner:
+# widen writes to a group. A $policy write REPLACES the whole rule, so name read too and keep owner:
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
+  --data-binary '{"$policy":{"read":["public"],"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 # Only the caller who can set the policy can read it back.
 curl -gsS "$BASE/act/rooms/lobby?meta=policy"        # add &raw=1 for only-explicit
 # who created / last wrote it (read-gated like a GET; needs `object-provenance`):
@@ -47,7 +47,7 @@ curl -gsS "$BASE/act/rooms/lobby?meta=access"        # {read:true,write,delete,m
 # ownership is FIXED: restating the current owner is a no-op (204), anything else is 403.
 # Share with $policy instead of handing the object over:
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"write":["owner","sub:bob"]}}' "$BASE/act/rooms/lobby"
+  --data-binary '{"$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"]}}' "$BASE/act/rooms/lobby"
 ```
 
 Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
