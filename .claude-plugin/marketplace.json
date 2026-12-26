@@ -9,7 +9,7 @@
       "name": "restact-client",
       "source": "./plugins/restact-client",
       "description": "Interact with any live REST:ACT server over HTTP: discovery, auth tokens, publishing JS/Python/wasm verbs, invoking, object data, schedules and events. Bundles a live MCP bridge (`restact mcp`).",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "author": {
         "name": "Nathan Byrd"
       }
@@ -18,7 +18,7 @@
       "name": "restact-builder",
       "source": "./plugins/restact-builder",
       "description": "Build REST:ACT systems: embed the restactd Rust crate, build applications from verbs/objects, author Rust SDK verbs, run the conformance suite, configure and deploy hosts.",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "author": {
         "name": "Nathan Byrd"
       }
