@@ -32,6 +32,8 @@ Second public release candidate of restactd, v0.1.0-rc.2: the reference host for
 - **Clients that retry on `409` `conflict` under an `Idempotency-Key`:** also handle `request-in-flight`, which a repeat of a running request now answers.
 - **Rust programs that embed restactd:** `RouteExecutor::object_get` returns a `Result`, `VerbKind::parse` replaces `VerbKind::from_str` and `From<&str>`, and `Preconditions` has a new public field, `refused_parameter`.
 
+- **Servers with authentication:** an object without a `$policy` can be read by its owner only. For a collection that others read, store `{"$policy":{"read":["public"],"inherit":["read"]}}` on the object above it, or name its readers. A written `"inherit": true` is refused unless `RESTACT_POLICY_INHERITANCE` is on.
+
 Other new limits and refusals are marked **Breaking** below. Two entries with that mark, the `/act` API root and the layout of `:verb/meta`, already applied to v0.1.0-rc.1.
 
 ### Changed

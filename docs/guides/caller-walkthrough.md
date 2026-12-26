@@ -70,7 +70,7 @@ BOB=$(restactd token mint --sub bob)
 ## 3. Seed the library as Alice
 
 ```sh
-echo '{"name":"City Library"}' | RESTACT_TOKEN=$ALICE restact put library --content-type application/json
+echo '{"name":"City Library","$policy":{"read":["public"],"inherit":["read"]}}' | RESTACT_TOKEN=$ALICE restact put library --content-type application/json
 echo '{"title":"Dune","pages":"412","author":"frank-herbert","series":"dune"}' | RESTACT_TOKEN=$ALICE restact put library/book/1 --content-type application/json
 echo '{"title":"Dune Messiah","pages":"256","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}' | RESTACT_TOKEN=$ALICE restact put library/book/2 --content-type application/json
 echo '{"title":"Children of Dune","pages":"444","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}' | RESTACT_TOKEN=$ALICE restact put library/book/3 --content-type application/json
@@ -79,7 +79,7 @@ echo '{"title":"Foundation","pages":"255","author":"isaac-asimov","series":"foun
 
 Each command prints nothing. The records use the paths and fields of the demo library, which numbers its books by row, so book 9 is *Foundation*.
 
-Books 1 and 9 have no `$policy`, so anyone may read them. Books 2 and 3 carry `"$policy":{"read":["role:staff"]}`, so only a caller whose token holds the `staff` role may read them. `library` has to exist first, because on a server with authentication a verb is deployed onto an object its deployer owns.
+A new object is private to its owner. `library` says that anyone may read it and, with `inherit`, what is below it, so anyone may read books 1 and 9. Books 2 and 3 carry `"$policy":{"read":["role:staff"]}`, so only a caller whose token holds the `staff` role may read them. `library` has to exist first, because on a server with authentication a verb is deployed onto an object its deployer owns.
 
 ## 4. Deploy one function as Alice
 
@@ -185,7 +185,7 @@ RESTACT_TOKEN=$BOB restact call library:summary
 {"books":3,"pages":1111,"titles":["Dune","Children of Dune","Foundation"]}
 ```
 
-`null` removes book 3's policy, so everyone can read it. Nothing was redeployed, and Bob's call to the same URL now includes the book. The policy decided the earlier answer.
+`null` removes book 3's policy, so `library` decides again and everyone can read it. Nothing was redeployed, and Bob's call to the same URL now includes the book. The policy decided the earlier answer.
 
 ## 9. See what the verb may do
 

@@ -104,7 +104,7 @@ the exact rule and examples.
 
 ## Policies and matchers
 
-Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write`, `delete` and `publish`. A request is allowed if any matcher in the list admits the principal.
+Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write`, `delete` and `publish`, and an optional [`inherit`](#share-what-is-below-a-folder). A request is allowed if any matcher in the list admits the principal.
 
 | Matcher | Admits |
 |---|---|
@@ -121,8 +121,9 @@ Verbs, individual object properties and whole objects each carry an access polic
 A new verb defaults to `owner` for `execute`, `read` and `write`. The deployer can share
 it by setting `exec=public` at deployment or editing its [policy](../http-api.md#verb-properties).
 
-**Object data is public to read by default.** Only the owner can write or delete it by default.
-Set `$policy.read` to restrict reads, even if the verb that uses the data is private. Undeclared
+**A new object is private.** Without a `$policy`, only its owner can read, write or delete it.
+Name its readers in `$policy.read` to share it. An object that `anonymous` owns is readable by everyone,
+so on a server without authentication every object is. Undeclared
 properties follow the effective object policy. Property ACLs can narrow access further, and
 `final` makes a property write-once. See [the data plane](../http-api.md#data-plane-the-noun).
 
@@ -132,6 +133,23 @@ owner and the owner's code may publish, unless the operator sets another default
 [Who may publish to a topic](../http-api.md#who-may-publish-to-a-topic).
 
 A caller can ask what it may do with an object before trying: `GET /act/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)).
+
+### Share what is below a folder
+
+An object can say who reads what is stored below it. Alice shares a collection with everyone, and each entry stays its writer's own to change:
+
+```json
+{"title":"Link shelf","$policy":{"read":["public"],"inherit":["read"]}}
+```
+
+An object below `links` that has no `$policy` can now be read by everyone `links` names, and by its own owner. In that list `owner` means the owner of `links`. Writing and deleting stay with each object's owner, also when a verb stored it.
+
+- The nearest object above with a `$policy` decides. If `links/drafts` has a `$policy` without `inherit`, what is below `links/drafts` is private again.
+- An object with a `$policy` of its own is not affected. A person who puts something into somebody else's folder and wants to choose the readers stores a `$policy` with it.
+- `GET /act/<object>?meta=policy` shows its owner where the readers come from, in `readFrom`.
+- The folder's owner can open or close what is below it at any time.
+
+To let the folder decide about writing and deleting too, use `"inherit": true`, described under [Who owns a new object](#who-owns-a-new-object). It needs `RESTACT_POLICY_INHERITANCE`; without it the server refuses that form with `400`.
 
 ## Who owns a new object
 

@@ -377,7 +377,7 @@ For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`)
 
 ### Recovering from `governing-anchor`
 
-A `DELETE` of an object whose `$policy` carries `inherit: true` answers `409` with this code while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects below it. Deleting the anchor would leave those objects on the default policy, which anyone may read. The refusal is not retryable and names no object; the operator log names the first one (`governing-anchor: refused delete of …`). The anchor's owner picks one: delete the objects below it first; give each a `$policy` of its own; or rewrite the anchor's `$policy` without `inherit` and then delete it, which does move those objects to the default policy.
+A `DELETE` of an object whose `$policy` carries `inherit: true` answers `409` with this code while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects below it. Deleting the anchor would take those objects out of its owner's control. An object with any `$policy` answers the same when its deletion would give an object below it new readers: a folder farther up hands reading down, or `anonymous` owns the object below and the deleted object handed reading down. The refusal is not retryable and names no object; the operator log names the first one (`governing-anchor: refused delete of …`). The anchor's owner picks one: delete the objects below it first; give each a `$policy` of its own; or rewrite the anchor's `$policy` without `inherit` and then delete it, which does move those objects to the default policy.
 
 ### A `409 conflict` below a governing anchor
 
