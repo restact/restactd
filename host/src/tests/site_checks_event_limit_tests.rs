@@ -273,3 +273,41 @@ async fn with_no_read_limit_every_check_runs_at_once() {
     dam.settles_at(5).await;
     drop(waiting);
 }
+
+#[tokio::test]
+async fn an_anonymous_share_of_one_holds_one_check_and_no_one_elses_reads() {
+    let (site, _log, dam, _opens) = limited(Some(4), Some(1), WAIT);
+    let waiting = streams(&site, "/act/club/room", None, 3, "ping").await;
+    publish(&site, TOPIC, "ping", MARKED);
+    dam.settles_at(1).await;
+    assert_eq!(status(&site, "/act", None).await, StatusCode::TOO_MANY_REQUESTS, "the check holds the whole share");
+    assert_eq!(status(&site, "/act", Some("alice")).await, StatusCode::OK, "a signed-in listing");
+    drop(waiting);
+}
+
+#[tokio::test]
+async fn anonymous_checks_keep_to_half_the_limit_with_no_share() {
+    let (site, _log, dam, _opens) = limited(Some(4), None, WAIT);
+    let waiting = streams(&site, "/act/club/room", None, 4, "ping").await;
+    publish(&site, TOPIC, "ping", MARKED);
+    dam.settles_at(2).await;
+    assert_eq!(status(&site, "/act", None).await, StatusCode::OK, "an anonymous listing");
+    drop(waiting);
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_during_its_hook_leaves_the_slot_with_the_hook() {
+    let (site, log, dam, _opens) = limited(Some(2), None, WAIT);
+    let gone = streams(&site, "/act/club/room", Some("alice"), 1, "ping").await.remove(0);
+    publish(&site, TOPIC, "ping", MARKED);
+    dam.settles_at(1).await;
+    gone.abort();
+    assert!(gone.await.is_err(), "the client left");
+
+    let next = streams(&site, "/act/club/other", Some("alice"), 1, "ping").await.remove(0);
+    publish(&site, OTHER, "ping", PLAIN);
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!((dam.inside(), log.count()), (1, 1), "the running hook still holds the only slot");
+    dam.open();
+    next.await.expect("the slot is free once the hook returns");
+}

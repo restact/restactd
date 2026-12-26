@@ -5,7 +5,7 @@
 //!
 //! An event that a site check judges holds its permit until the hook returns (ADR-0221), so those checks have slots of
 //! their own: half the limit, and for anonymous callers also half their share, each at least 1. A slot is taken before
-//! the share slot and the node permit, so a stream that waits for one holds nothing a listing needs.
+//! the share slot and the node permit, so a stream that waits for one holds no read permit and no share slot.
 
 use std::sync::Arc;
 use std::time::Duration;
