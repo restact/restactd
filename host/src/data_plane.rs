@@ -178,6 +178,8 @@ pub(crate) fn data_plane_op(
                     resp
                 }
                 ObjectRepr::Json(attrs, etag) => {
+                    // A signed-in caller may have read what others may not, so no shared cache may hold it.
+                    let cache = principal.subject.is_some().then(|| HeaderValue::from_static("private, no-cache"));
                     let map: serde_json::Map<String, serde_json::Value> = attrs.into_iter().collect();
                     let members = serde_json::Value::Object(map);
                     // Serialized once, so the judged bytes are the sent bytes.
@@ -202,6 +204,9 @@ pub(crate) fn data_plane_op(
                         Err(ReadPrecondition::Failed) => return get_precondition_failed(object_path),
                         Err(ReadPrecondition::NotModified) => {
                             let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                            if let Some(cache) = cache {
+                                r.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
+                            }
                             if let Ok(hv) = HeaderValue::from_str(&etag) {
                                 r.headers_mut().insert(axum::http::header::ETAG, hv);
                             }
@@ -212,6 +217,9 @@ pub(crate) fn data_plane_op(
                         Ok(bytes) => json_bytes_response(StatusCode::OK, bytes),
                         Err(members) => json_response(StatusCode::OK, members),
                     };
+                    if let Some(cache) = cache {
+                        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
+                    }
                     if let Ok(hv) = HeaderValue::from_str(&etag) {
                         resp.headers_mut().insert(axum::http::header::ETAG, hv);
                     }
@@ -527,6 +535,11 @@ pub(crate) fn meta_op(
                     // governing anchor's path. Omitted otherwise → byte-identical output.
                     if let Some(src) = source {
                         body["source"] = serde_json::Value::String(src);
+                    }
+                    match state.exec.object_policy_read_from(object_path) {
+                        Ok(Some(folder)) => body["readFrom"] = serde_json::Value::String(folder),
+                        Ok(None) => {}
+                        Err(e) => return read_fault_problem(object_path, e),
                     }
                     body
                 };

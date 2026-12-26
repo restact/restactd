@@ -499,7 +499,7 @@ pub(crate) struct ExecCtx {
     /// isolation worker reads the same variable.
     creation_allow: Option<Vec<crate::policy::Subject>>,
     /// The ancestor-creation guard (restact#292): computed once by the server from
-    /// `auth && (coupled binding || policy inheritance)` and handed to every isolation worker
+    /// the authentication and binding settings and handed to every isolation worker
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
     /// the signing secret nor the resolved binding mode. `Off` by default.
     ancestry_guard: crate::ancestry_guard::AncestryGuard,

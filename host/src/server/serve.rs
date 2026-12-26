@@ -660,7 +660,7 @@ pub(crate) async fn serve(
             // Stderr via tracing (worker stdout is sacred; this block is server-only).
             tracing::warn!(
                 target: telemetry::facade::TARGET_BOOT,
-                "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own; unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE"
+                "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own; unset it to use the default strict. Under implicit binding the ancestor-creation guard does not check verb definitions"
             );
         }
         policy::BindingReason::UnrecognizedAnonymous | policy::BindingReason::UnrecognizedAuthenticated => {
@@ -754,14 +754,12 @@ pub(crate) async fn serve(
             None => "none (RESTACT_ADMIN_REOWN unset)".to_string(),
         };
         println!(
-            "ancestor-creation guard: on ({} binding, policy inheritance {}); operator exemption: {exemption}",
+            "ancestor-creation guard: on ({} binding{}); operator exemption: {exemption}",
             object_binding.as_str(),
-            if wasm_exec::policy_inheritance_from_env() { "on" } else { "off" },
+            if object_binding.is_coupled() { "" } else { ", objects only" },
         );
-    } else if !auth_configured {
-        println!("ancestor-creation guard: off (no authentication configured)");
     } else {
-        println!("ancestor-creation guard: off ({} binding, policy inheritance off)", object_binding.as_str());
+        println!("ancestor-creation guard: off (no authentication configured)");
     }
     // Durable checkpoints (ADR-0048): the manual endpoint is gated like reset
     // (same matcher vocabulary, fail-closed); snapshots default to

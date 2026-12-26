@@ -533,7 +533,11 @@ impl WasmtimeExecutor {
                 // The EFFECTIVE policy (defaults filled), rendered back to wire tokens;
                 // `from_policy` drops any `Subject::Never` so a corrupt stored token
                 // never surfaces as the non-round-trippable literal `"never"`.
-                crate::store::ObjectPolicyRecord::from_policy(&eff.policy)
+                let mut record = crate::store::ObjectPolicyRecord::from_policy(&eff.policy);
+                if let Some(handed) = &eff.handed {
+                    record.read = crate::policy::render_subjects(&handed.read);
+                }
+                record
             };
             // The additive `source` field (ADR-0062) reports governance: `"self"`,
             // `"default"`, or the governing anchor's path. Emitted ONLY when the
@@ -549,6 +553,22 @@ impl WasmtimeExecutor {
                 None
             };
             Ok(Some((owner, record, source)))
+        })?
+    }
+
+    /// The folder whose `read` list governs reading `object_path`, for the `readFrom` member of `?meta=policy`.
+    /// It gates nothing: ask it only for a caller [`object_policy`](Self::object_policy) has answered.
+    pub fn object_policy_read_from(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
+        self.ctx.registry.judged(|| -> std::result::Result<_, InvokeError> {
+            if !is_addressable_object_path(object_path) {
+                return Ok(None);
+            }
+            let attrs = self.ctx.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            let eff = self
+                .ctx
+                .effective_object_policy_checked(object_path, &attrs)
+                .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
+            Ok(eff.handed.map(|handed| handed.path))
         })?
     }
 

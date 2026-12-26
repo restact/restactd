@@ -20,16 +20,17 @@ pub(crate) const SIGNAL_VALUE: &str = "ancestor-claim";
 pub enum AncestryGuard {
     #[default]
     Off,
-    /// Stored objects only (policy inheritance on, binding `implicit`).
+    /// Stored objects only (binding `implicit`).
     Objects,
     /// Stored objects and non-native definitions (a coupled binding mode).
     ObjectsAndDefinitions,
 }
 
 impl AncestryGuard {
-    /// `auth && (coupled || inheritance)`, with definitions counted under a coupled mode.
-    pub fn from_config(auth_configured: bool, coupled: bool, inheritance: bool) -> AncestryGuard {
-        if !auth_configured || !(coupled || inheritance) {
+    /// On wherever authentication is configured, since an ancestor's `$policy` can hand reading down in every
+    /// mode (ADR-0226); definitions are counted under a coupled mode. Folder rules change nothing here.
+    pub fn from_config(auth_configured: bool, coupled: bool, _folder_rules: bool) -> AncestryGuard {
+        if !auth_configured {
             AncestryGuard::Off
         } else if coupled {
             AncestryGuard::ObjectsAndDefinitions
@@ -123,12 +124,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_auth_and_coupled_or_inheritance() {
+    fn the_switch_is_auth_and_definitions_are_counted_under_coupled() {
         for auth in [false, true] {
             for coupled in [false, true] {
                 for inh in [false, true] {
                     let g = AncestryGuard::from_config(auth, coupled, inh);
-                    assert_eq!(g.is_on(), auth && (coupled || inh), "auth={auth} coupled={coupled} inh={inh}");
+                    assert_eq!(g.is_on(), auth, "auth={auth} coupled={coupled} inh={inh}");
                     assert_eq!(g == AncestryGuard::ObjectsAndDefinitions, auth && coupled);
                 }
             }

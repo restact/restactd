@@ -743,6 +743,12 @@ pub(crate) trait Executor: Send + Sync {
         raw: bool,
     ) -> std::result::Result<Option<(String, ObjectPolicyRecord, Option<String>)>, InvokeError>;
 
+    /// The folder that hands reading down to `object_path` (ADR-0226), as its stored path. It gates nothing: ask
+    /// it only for a caller [`object_policy`](Self::object_policy) has answered.
+    fn object_policy_read_from(&self, _object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
+        Ok(None)
+    }
+
     /// The read-boundary advisory for a `get`/`list` accessor route: `Some` when its
     /// stored `execute` admits fewer callers than the object read it sits in front of, judged only from
     /// what `caller` may see (manage authority over every object consulted), else `None`. Pure reads;
