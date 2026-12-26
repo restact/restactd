@@ -63,7 +63,7 @@ leave the `objects.log` index entry.
 
 For an object at `path` with own attrs `A`, the **effective** policy is:
 
-1. **Own policy wins.** If `A` holds `$policy` (even an explicit `{}`), it self-governs exactly as
+1. **Own policy wins.** If `A` holds `$policy`, it self-governs exactly as
    ADR-0031; `owner`/`prop:` matchers resolve against `A`'s own `$owner`/members. Inheritance is never
    consulted for an object that stated a policy. (An unparseable own `$policy` is not a policy: see
    Fail-closed resolution above.)
