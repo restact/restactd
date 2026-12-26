@@ -838,6 +838,34 @@ fn case12_corrupt_snapshots_are_refused_before_anything_is_replaced() {
     }
 }
 
+/// A reset cut short is finished by a server's open, so a copy waits for one.
+fn an_offline_checkpoint_waits_for_the_server_to_finish_a_reset() {
+    let d = private_tempdir::private_tempdir();
+    let work = private_tempdir::private_tempdir();
+    let h = boot(d.path(), INPROC);
+    assert_eq!(h.put_json("/act/things/a", r#"{"v":"1"}"#) / 100, 2);
+    h.stop();
+    let store = d.path().join("store");
+    std::fs::rename(store.join("state"), store.join("state.wiped")).unwrap();
+    std::fs::create_dir(store.join("state")).unwrap();
+
+    let out = work.path().join("S");
+    let named = ["checkpoint", "--out", out.to_str().unwrap()];
+    let before = tree(d.path(), true);
+    for args in [&named[..], &["checkpoint"]] {
+        let o = run(args, Some(d.path()), &[], None);
+        assert_eq!(o.code, 1, "{}", o.dump());
+        assert_eq!(o.stdout, "", "{}", o.dump());
+        assert!(o.stderr.contains("start the server once"), "{}", o.dump());
+    }
+    assert_eq!(names(work.path()), Vec::<String>::new(), "a refused checkpoint created something beside --out");
+    assert_eq!(before, tree(d.path(), true), "a refused checkpoint changed the data directory");
+
+    boot(d.path(), INPROC).stop();
+    let o = run(&named, Some(d.path()), &[], None);
+    assert_eq!(o.code, 0, "after a server open: {}", o.dump());
+}
+
 // ---- case 13 ----------------------------------------------------------------------------------
 
 fn case13_usage_refusals_exit_2() {
@@ -2433,6 +2461,7 @@ fn checkpoint_restore_522_batch_05() {
 fn checkpoint_restore_522_batch_06() {
     batch!(
         i3_checkpoint_of_a_directory_that_is_not_a_store_root_is_exit_2_and_creates_nothing,
+        an_offline_checkpoint_waits_for_the_server_to_finish_a_reset,
         i3_restore_into_a_directory_that_is_neither_a_store_nor_empty_is_exit_2,
         i3_restore_creates_a_missing_data_directory,
         m6_a_staging_directory_no_marker_names_is_removed,

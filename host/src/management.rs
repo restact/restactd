@@ -2955,6 +2955,10 @@ fn property_op_locked(
     let policy = match found {
         Some(p) => p,
         None => {
+            // A host that cannot say what is deployed does not answer that a verb is not there.
+            if let Some(e) = state.exec.restore_refusal() {
+                return invoke_error_to_problem(route, e);
+            }
             let detail = if code_write.is_some() {
                 format!("no verb is defined or inherited at '{route}'; create one with POST /act/modules")
             } else {
