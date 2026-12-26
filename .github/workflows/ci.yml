@@ -3,7 +3,7 @@
 #
 # Job graph (`make ci-static` mirrors `static`; `make ci` runs static + lint-test + the suites-host job's
 # tests + supply-chain + plugins-static, while `make suites`, `make ci-otel`, `make postgres-test` and
-# `make plugins-e2e` cover the rest; the SDK world builds are lint-test-only):
+# `make plugins-e2e` cover the rest but postgres-lib; the SDK world builds are lint-test-only):
 #   classify                   decides `heavy`: manual and scheduled runs and pushes to other refs are always heavy, a push to main is
 #                              heavy unless last-green..HEAD is docs-only, where last-green is the head_sha
 #                              of the newest successful main push run (scripts/ci/last-green-main.sh,
@@ -54,6 +54,8 @@
 #                              succeeded, or was skipped and classify said `heavy` is false. A failed part always fails it, a draft's gate
 #                              included, and so does a part skipped behind a red gate in a heavy run. It runs
 #                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
+#   postgres-lib               nightly and manual runs only, needs gate: every library test of restactd with a PostgreSQL database, no filter. Not
+#                              a part of suites.
 #   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   wasm-runner                heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
 #   otel                       heavy, needs gate: only what the `otel` and `openbao` features add, i.e. the lib tests only they have and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
@@ -603,6 +605,96 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
+  # The whole restactd library suite with a database. Without one, a test that loops over the stores leaves its PostgreSQL part out
+  # and still passes, so there is no filter here to forget a test in. It is slower than every other job, so it runs nightly and on a manual run, not on a
+  # pull request or a push, and is no part of `suites`: a red one makes the nightly run red.
+  postgres-lib:
+    name: restactd library tests with PostgreSQL
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && github.event_name != 'pull_request' && github.event_name != 'push' }}
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_PASSWORD: restact
+          POSTGRES_DB: restact
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cpu probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
+      - uses: ./.github/actions/rust-toolchain
+      # Restores suites-host's entry and never saves: the caches are near the repository's 10 GB cap.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'schedule'
+        with:
+          shared-key: suites-host
+          save-if: false
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
+            examples/py-runner -> target
+            examples/demo -> target
+            examples/render-html -> target
+            examples/render-pdf -> target
+            examples/obj-probe -> target
+            examples/obj-remove-probe -> target
+            examples/identity-probe -> target
+            examples/word-count -> target
+            examples/summarize -> target
+            examples/lifecycle-hook -> target
+            examples/netizen -> target
+            examples/word-count-sdk -> target
+            examples/summarize-sdk -> target
+            examples/clock-probe-sdk -> target
+            examples/obj-probe-wscope-sdk -> target
+            examples/obj-probe-sdk -> target
+            examples/bytes-sdk -> target
+            examples/http-sdk -> target
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - name: Install cargo-component
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-component@0.21.1
+      - name: Build JS runner (TCB) — required
+        run: bash scripts/build-js-runner.sh
+      - name: Build example verbs — required
+        run: bash scripts/build-examples.sh
+      - name: Build Python runner (TCB) — required
+        run: bash scripts/build-py-runner.sh
+      # REQUIRE_PG turns a missing URL into a failure; the others do the same for a missing guest.
+      - name: restactd library tests (--features postgres, database required)
+        # A test that hangs ends here, not at the job's limit.
+        timeout-minutes: 80
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+          RESTACT_REQUIRE_JS: "1"
+          RESTACT_REQUIRE_PY: "1"
+          RESTACT_REQUIRE_DEMO: "1"
+          RESTACT_REQUIRE_SDK: "1"
+          # As in host-tests.sh: a debug host needs longer to compile the Python runner on a loaded machine.
+          RESTACT_COMPILE_CPU_SECONDS: "300"
+        run: cargo test -p restactd --features postgres --lib --no-fail-fast
+      - name: cpu probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
+
   # Every black-box suite, from the one manifest scripts/ci/lanes.txt (`make suites` runs the same script). Runs beside suites-host.
   suites-lanes:
     name: black-box suites (JS + Python required)
@@ -828,7 +920,7 @@ jobs:
         run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       # The `postgres` feature code is linted in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
-      # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites-host already
+      # SKIP, the steps below that set the URL, postgres-test.sh and the nightly postgres-lib job are the real PG coverage, and suites-host already
       # runs the whole suite without the feature. This step keeps the DB-free tests that exist only
       # under the feature: pg::store::tests (11), pg::tests (4), events::tests::publish_local_fans_out_*
       # spans_tests::export_filter_admits_the_cluster_2_store_pg_target and
@@ -906,6 +998,7 @@ jobs:
         # `pg::` takes every test of the PostgreSQL store, so a new module there cannot be left out: without the URL its
         # tests skip and count as passed. Its webhook deliveries run one real isolation worker on this database on purpose.
         # A new database test outside `pg::` must be named here by hand, or in the JS step below when it needs the JS runner.
+        # Until it is, only the nightly `postgres-lib` job runs it with a database.
         # The block scalar is for the colons.
         run: |
           cargo test -p restactd --features postgres --lib -- pg:: pg_reset_ready_ accessor_advisory_ identity_key::pg_tests store_query_deadline_postgres a_postgres_reown_ w6_a_peer_delete grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests gap_669 nul_863_ nul_937_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests page_store_tests page_key_tests page_limit_tests page_end_tests long_key_tests hidden_size_cap_tests below_slot a_failed_reset_cannot_succeeds d7_embedder_custom_reset d7_admin_checkpoint_delegated_value_cases

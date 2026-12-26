@@ -344,7 +344,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_management_http_verb = restactd.host.management -> restactd.host.http_verb "uses" "" "Minor"
         r_management_lib = restactd.host.management -> restactd.host.lib "uses" "" "Minor"
         r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
-        r_management_registry = restactd.host.management -> restactd.host.registry "uses" "" "Minor"
+        r_management_registry = restactd.host.management -> restactd.host.registry "uses"
         r_management_wasm_exec = restactd.host.management -> restactd.host.wasm_exec "uses"
         r_management_write_rules = restactd.host.management -> restactd.host.write_rules "uses" "" "Minor"
         r_mcp_facet_app_state = restactd.host.mcp_facet -> restactd.host.app_state "uses" "" "Minor"
@@ -682,17 +682,20 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.principal_inflight
             include restactd.host.read_limiter
             include restactd.host.registrations
+            include restactd.host.registry
             include restactd.host.wasm_exec
             exclude r_compile_cache_wasm_exec
             exclude r_egress_wasm_exec
             exclude r_http_util_wasm_exec
             exclude r_http_verb_http_util
+            exclude r_lib_registry
             exclude r_lib_wasm_exec
             exclude r_llm_http_verb
             exclude r_llm_wasm_exec
             exclude r_management_http_verb
             exclude r_principal_inflight_http_verb
             exclude r_registrations_invoke
+            exclude r_registry_wasm_exec
             exclude r_wasm_exec_http_util
             autoLayout tb
         }
@@ -749,7 +752,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_management_executors
             exclude r_management_http_verb
             exclude r_management_policy
-            exclude r_management_registry
             exclude r_policy_auth
             exclude r_process_exec_auth
             exclude r_process_exec_compile_cache
