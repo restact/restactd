@@ -334,7 +334,7 @@ fn club_evening(call: &mut PrepareCall<'_>) -> Result<Option<Preparation>, ReadR
 }
 
 fn main() -> std::process::ExitCode {
-    let skipped = [Skip::Actions, Skip::Events];
+    let skipped = [Skip::Actions];
     let builder = HostBuilder::new()
         .register_site_check(Scope::under("club"), "banned-words-v1", Hook::new(no_banned_words).skip(skipped))
         .register_site_prepare("club/rules:plan", "club-evening-v1", club_evening);
@@ -345,14 +345,14 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-The check reads every function result, HTTP verb answer, error, plainly read object and listed value under `club`. The preparation reads the club's games with
+The check reads every function result, HTTP verb answer, error, plainly read object, listed value and streamed event under `club`. The preparation reads the club's games with
 the caller's own permissions, gives them to `club/rules:plan` as its input and accepts only an answer that picks from them. What a caller sends as input is
 ignored, so tell the people who call the function.
 
 ### What is checked, and what you must skip
 
-A check sees five kinds of result: the answers of functions, the answers of HTTP verbs (deployed with `http=true`, functions and
-actions alike), the errors a verb raises or passes on, stored objects, and the values a listing shows. A
+A check sees six kinds of result: the answers of functions, the answers of HTTP verbs (deployed with `http=true`, functions and
+actions alike), the errors a verb raises or passes on, stored objects, the values a listing shows, and the events a stream sends. A
 write refused by a declared property's `acl` or `final` ends the call, so the check sees that error even when the verb caught
 it. Answers and errors are checked for a direct call, a composed call, an MCP tool call and an asynchronous operation. A stored
 object, JSON or binary, is checked on a plain read (`GET`, `HEAD` or the MCP `get_object` tool) under the route `<path>:get`.
@@ -369,19 +369,20 @@ as a plain read would send them, under the route `<path>:get`. An object that is
 too large for a read is listed without values, or left out of a filtered page. A listing with neither is not judged. A binary
 object is judged by its listed members, not its bytes.
 
-A check does not yet see the other kinds. The host refuses to start unless the check names each of them that its scope can
-reach:
+An event is checked each time a stream is about to send it to a subscriber, after the subscriber's right to read the object, and
+again when a reconnect replays it. The payload is judged as it is sent. An event belongs to an object, not to a verb, so only
+`Scope::under` covers it. An event that a check refuses, fails on or is late for is left out of that stream. The
+subscriber gets no `gap` for it, and the other events go on. The host's own `gap` events and `@host/` topics are not checked. Neither is
+what a subscription passes to its target verb: the target gets the event, and what the target answers is checked at its own address.
 
-| Scope | Name in `Hook::skip` |
-|---|---|
-| Any | `Skip::Actions` |
-| `Scope::under`, when eventing is on | also `Skip::Events` |
+A check does not yet see the answers of plain actions. The host refuses to start unless every check names `Skip::Actions` in
+`Hook::skip`.
 
 A skipped kind is unchecked. Anyone who can deploy at, below or above the scope chooses the kind of verb, since a definition
 above also answers at the addresses below it. They can deploy an action and return anything. A skip stays in
-force when a later version can check that kind, so go through your skips after each upgrade. Events are not checked, so they
-can carry an object that a plain read would refuse. `Skip::Responses`, `Skip::Errors`, `Skip::Objects` and `Skip::Listings` also leave HTTP answers, errors,
-stored objects and listed values out, if you choose to. Metadata, discovery, verb source and your own custom routes are outside site checks. The
+force when a later version can check that kind, so go through your skips after each upgrade. `Skip::Responses`, `Skip::Errors`,
+`Skip::Objects`, `Skip::Listings` and `Skip::Events` also leave HTTP answers, errors, stored objects, listed values and events out,
+if you choose to. An unchecked event can carry an object that a plain read would refuse. Metadata, discovery, verb source and your own custom routes are outside site checks. The
 same code called at an address outside the scope is not checked, and a verb outside the scope can read an object under it and
 return the content. Use `Scope::under("/")` for a rule that must hold everywhere.
 
@@ -409,13 +410,15 @@ The part of the address below the scope is the caller's to choose, and a functio
 text: the decoded strings and member names of JSON, or any other text as written. HTML and XML character references are not
 decoded. `strings()` is `None` for a body that is not UTF-8 or declares another charset, so decide what to do
 with such a result. An error also has `code()` and `message()`. `caller()` is the caller who started the request, with the real
-subject and claims; for a schedule, a subscription or a lifecycle hook it is the registrant. For a verified webhook delivery it is
+subject and claims; for a schedule, a subscription or a lifecycle hook it is the registrant. For an event it is the subscriber. For a verified webhook delivery it is
 the principal whose credential came with the request, although the verb itself runs as anonymous and a preparation sees the anonymous caller.
 
 An HTTP verb's answer also has `status()` and `headers()`: the fields the verb set, names in lower case, in the order set, with the
 values that are sent. `Content-Type` is only in `media_type()`. Fields the host adds by itself are not listed. `strings()` holds
 the body's text, then each header value, then the decoded name of an encoded `filename*`. An answer without a body has no
 `value()`, and its `strings()` hold only what the header fields give.
+
+An event has `name()`, such as `onChange`, and its `route()` is the object's path with no verb. Its `strings()` start with the name.
 
 - The declared type decides what is JSON. A JavaScript or Python verb that declares no `produces` is `application/json`, so one
   that returns plain text is refused `422` at a covered address until it declares `text/plain`. A component that declares none
@@ -455,11 +458,16 @@ have 2,000 ms in all, and never more than the request has left.
 
 One listing page also has 2,000 ms of check time in all, within what the request has left, counted from its first judged
 object. When it runs out, the page ends early with a `nextPageToken`, and the next object starts the next page. Only the first
-judged object of a page can be withheld as late. Nothing can interrupt a hook, so bound its work. A hook must not
+judged object of a page can be withheld as late. The checks of one event have 2,000 ms in all. Nothing can interrupt a hook, so bound its work. A hook must not
 call this server. Its time is charged to no quota, and it holds the call's or the read's slot while it runs.
 
+The check of an event runs once for each open stream, so a paid check costs as many runs as there are subscribers. It holds a
+blocking-read permit. Checks on events hold at most half of [those permits](configuration.md), and at most half of the anonymous share, so slow
+ones leave room for listings and discovery. A stream whose events wait for a slow check falls behind and gets the usual `gap`.
+
 `HostBuilder::site_check_time_ms` gives checks that need more time an extra 0 (the default) to 30,000 ms; a larger value
-stops the host at startup. A stored read then has 2,000 ms plus the extra, and so does a listing page, once for the page.
+stops the host at startup. A stored read then has 2,000 ms plus the extra, and so does a listing page, once for the page. An event
+gets none of it.
 The checks of a call may run that long past the verb's wall limit, but never past the wall of a verb that called it or the
 end of the request. The verb's own code and a preparation get no more time. What an HTTP
 verb wrote is saved after its answer is accepted, and that save may use the extra time too. A

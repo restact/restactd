@@ -737,13 +737,16 @@ pub mod rest_act {
             /// merged only if the whole invocation succeeds), a `set-at` write to a
             /// FOREIGN object commits synchronously at the call (held until the whole
             /// invocation succeeds at the `atomic-invocation` level, and for a verb
-            /// deployed with `http=true`), an explicit external effect, so the returned
-            /// result is authoritative. A `set-at` whose `path` is the verb's OWN bound
-            /// object is equivalent to `set` (buffered, merged on success) — so a key
-            /// never has divergent in-invocation views. Rejects the reserved `@`/`$`
-            /// namespaces and `shared`-scoped properties. A target that exists but that
-            /// the caller may not read is answered as an absent target is (a creation
-            /// refusal, else `not-found`), and nothing is written.
+            /// deployed with `http=true`), an explicit external effect. The result of a
+            /// write that commits at the call is final. The result of a held write says
+            /// only that it was accepted: the commit can still refuse it, and then the
+            /// invocation fails and none of its held writes is stored. A `set-at` whose
+            /// `path` is the verb's OWN bound object is equivalent to `set` (buffered,
+            /// merged on success) — so a key never has divergent in-invocation views.
+            /// Rejects the reserved `@`/`$` namespaces and `shared`-scoped properties. A
+            /// target that exists but that the caller may not read is answered as an
+            /// absent target is (a creation refusal, else `not-found`), and nothing is
+            /// written.
             pub fn set_at(
                 path: &str,
                 name: &str,
@@ -894,19 +897,19 @@ pub mod rest_act {
             /// may write but not read the property gets `precondition-failed`, and `expected` is
             /// never compared.
             ///
-            /// REFUSED under the `atomic-invocation` consistency level: while an
-            /// invocation executes at that level, this call fails with
-            /// `unsupported-consistency` and performs no compare and no write. A
-            /// synchronous CAS commit cannot join a buffered frame — admitting
+            /// REFUSED under the `atomic-invocation` consistency level, and at every
+            /// level in the call tree of a verb deployed with `http=true`: there this
+            /// call fails with `unsupported-consistency` and performs no compare and no
+            /// write. A synchronous CAS commit cannot join a buffered frame — admitting
             /// it would durably commit a CAS *reference* mid-frame while its buffered
             /// *referent* waits for frame end, so a mere trap (no crash needed) could
             /// manufacture a durable dangling reference. The host also withdraws the
-            /// `object-cas` feature token at that level, so the incompatibility is
-            /// discoverable before any call. A future write-intent journal admits CAS
-            /// into the atomic write set and lifts this refusal (additive: no
-            /// conformant guest can depend on it). At every OTHER level — including
-            /// `conditional`, the reference host's default — this method's contract is
-            /// exactly as described above, unchanged.
+            /// `object-cas` feature token at that level, so that case is discoverable
+            /// before any call; the token says nothing about HTTP verbs. A future
+            /// write-intent journal admits CAS into the atomic write set and lifts this
+            /// refusal (additive: no conformant guest can depend on it). Everywhere
+            /// else, including at `conditional`, the reference host's default, this
+            /// method's contract is exactly as described above.
             pub fn set_at_if(
                 path: &str,
                 name: &str,
@@ -1412,6 +1415,8 @@ pub mod rest_act {
             /// but the property then holds it for every reader of it, this verb included.
             /// An anonymous principal has no subject: the call answers the first refusal
             /// a `set` of an empty text would, else `forbidden`, and writes nothing.
+            /// Where the caller may not read the object, the answer is the one an empty
+            /// path gives.
             pub fn set_subject(name: &str) -> Result<(), InvocationError> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -2211,9 +2216,10 @@ pub mod rest_act {
             /// Remove the binary representation of the bound object `this` (feature
             /// `object-binary-write`), the inverse of `set-bytes`. Authorized as
             /// `set-bytes` is. The object's properties, `$owner` and `$policy` stay.
-            /// Returns `not-found` where no object is stored or the caller may not read
-            /// it; an object holding no binary value succeeds and changes nothing. Like
-            /// `set`, the host persists it only if the whole invocation succeeds.
+            /// Returns `not-found` where no object is stored or the caller may neither
+            /// read nor write it; an object holding no binary value succeeds and changes
+            /// nothing. Like `set`, the host persists it only if the whole invocation
+            /// succeeds.
             pub fn remove_bytes() -> Result<(), InvocationError> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]

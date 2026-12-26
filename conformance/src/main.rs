@@ -11125,7 +11125,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         stored(&c.send("PUT", &format!("/act/{o}"), &aj, Some(br#"{"k":"v"}"#))?)?;
         status(&c.send("POST", &format!("/act/modules?verb={o}:a&kind=action"), &aw, Some(&demo))?, 201)?;
         // Close the object's write to a role the owner does not hold; the data plane then refuses her too.
-        let close = c.send("PUT", &format!("/act/{o}"), &aj, Some(br#"{"$policy":{"write":["role:editor"]}}"#))?;
+        let close = c.send(
+            "PUT",
+            &format!("/act/{o}"),
+            &aj,
+            Some(br#"{"$policy":{"read":["public"],"write":["role:editor"]}}"#),
+        )?;
         if !(200..300).contains(&close.status) {
             return Err(format!(
                 "{UNAVAILABLE}the owner could not narrow the object's write policy (got {})",

@@ -524,7 +524,7 @@ pub(crate) async fn serve(
         return Err(BootError::refused("RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"));
     }
     let process_isolation = isolate;
-    let served = site_checks::registry::Served { events: events_enabled(), process_isolation };
+    let served = site_checks::registry::Served { process_isolation };
     let site_checks =
         site_checks::registry::SiteRegistry::build_timed(&builder.site_checks, served, builder.site_check_time_ms)
             .map_err(|e| {
@@ -838,10 +838,8 @@ pub(crate) async fn serve(
     let (read_limit, read_share) = read_limiter::from_env().map_err(boot_fatal)?;
     // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
     // before the listener binds.
-    let sse_streams = match env_u64("RESTACT_MAX_SSE_STREAMS", 256) {
-        0 => 0,
-        n => usize::try_from(n).unwrap_or(usize::MAX),
-    };
+    let sse_streams = boot_count("RESTACT_MAX_SSE_STREAMS", 256)?;
+    let sse_shares = principal_inflight::streams_from_env(sse_streams).map_err(boot_fatal)?;
     let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
     let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr)
         .map_err(boot_fatal)?;
@@ -887,10 +885,11 @@ pub(crate) async fn serve(
         reset_gate: Default::default(),
         openapi_base,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
-        sse_limiter: Arc::new(tokio::sync::Semaphore::new(match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {
+        sse_limiter: Arc::new(tokio::sync::Semaphore::new(match sse_streams {
             0 => tokio::sync::Semaphore::MAX_PERMITS,
             n => n,
         })),
+        sse_shares: Arc::new(sse_shares),
         object_binding,
         accessor_dispatch,
         lifecycle_hooks,
