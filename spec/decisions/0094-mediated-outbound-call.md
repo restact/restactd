@@ -117,7 +117,10 @@ accident. Two rules, both host-enforced:
    evaluates the calling principal against the connector's stored `$policy.read` matchers (through
    its one engine — `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:`, `prop:` all resolve as
    [ADR-0062] resolution step 1 says an unmarked self-governing record resolves them); an anchor's
-   viewer/editor tiers never satisfy it. The inherited read-as-use leak under a governed anchor is
+   viewer/editor tiers never satisfy it. An `inherited` entry ([ADR-0062]) hands on exactly those
+   readers, so the use-grant skips it, for the connector and for each secret it references: a
+   principal whom only that entry admits may see the connector and is refused its use as one who may
+   not read it. The inherited read-as-use leak under a governed anchor is
    refused. IAM's `iam:PassRole` is the precedent: it treats handing a credential to a service as a distinct action from
    seeing that the role exists, because every system that has let visibility equal authority has
    documented regrets. A connector born owner-only and widened by an explicit grant is the only

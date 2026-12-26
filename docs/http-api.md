@@ -294,7 +294,9 @@ Boundaries:
   - `$policy` — a `{read, write, delete, publish}` baseline policy (canonical matchers; [`publish`](#who-may-publish-to-a-topic) also takes `code:` entries) with an optional `inherit`.
     An object without one is read, written and deleted by its owner only; one that `anonymous` owns is readable by everyone.
     With `"inherit": ["read"]` (feature `object-read-inheritance`), whoever the `read` list admits may also read the objects
-    below that have no `$policy`; the nearest object above with a `$policy` decides. `"inherit": true` governs everything
+    below that have no `$policy`; the nearest object above with a `$policy` decides. In the `read` list of an object's own `$policy`,
+    [`inherited`](concepts/identity-and-authority.md#share-what-is-below-a-folder) (feature `inherited-matcher`) stands for the
+    readers the object would have without that `$policy`; in any other list it is `400` `invalid-input`. `"inherit": true` governs everything
     below and needs `RESTACT_POLICY_INHERITANCE`. `false` is the default. A form the host does not apply, `["read"]` below a
     governing anchor included, is `400` `invalid-input`. A `$policy` is set only by the object's
     owner (the governing anchor's owner under inheritance, including for a descendant that is itself a governing anchor: a nested anchor's policy is managed by the anchor above it, not by its own owner; an ownerless object is owned by `anonymous`), who needs no `write`

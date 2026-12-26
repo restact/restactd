@@ -4,7 +4,7 @@ amends: [62, 158, 201]
 summary: >-
   With policy inheritance on, DELETE of an object whose stored $policy is marked inherit needs the authority a
   $policy write needs there, beside the delete list, and is refused 409 governing-anchor, removing nothing, while a
-  stored descendant takes its effective policy from it or the bounded check cannot tell.
+  stored descendant takes its effective policy, or an inherited entry of it, from it or the bounded check cannot tell.
 ---
 # ADR-0199 — Deleting a governing anchor (restactd#2241)
 
@@ -42,8 +42,9 @@ On a host with `RESTACT_POLICY_INHERITANCE` on, for an object whose stored `$pol
   gets `403`, or `404` when they may not read the object, as for a caller the `delete` list refuses. The answer is
   the same whether or not anything lies below, so it says nothing about descendants.
 - **D2. Refusal.** The delete is refused `409` (`governing-anchor`), removing nothing, while a stored object below
-  the anchor has no `$policy` attribute and no marked anchor between it and the anchor. A descendant that stores a
-  `$policy`, marked or not, parseable or not, does not block; one below an unmarked policy does, because an
+  the anchor has no `$policy` attribute, or one whose `read` list holds `inherited` (ADR-0062), and no marked anchor
+  between it and the anchor. A descendant that stores any other `$policy`, marked or not, parseable or not, does not
+  block; one below an unmarked policy does, because an
   unmarked policy governs only its own object.
 - **D3. Order.** D1 is decided with the delete authority. D2 is the last refusal: after the strict-binding verb
   authority (ADR-0030), the preconditions and the secrets mount's own checks, and before the `onDelete` boundary
@@ -54,7 +55,7 @@ On a host with `RESTACT_POLICY_INHERITANCE` on, for an object whose stored `$pol
   probe (ADR-0118). At the bound the delete is refused with the same status, code and detail. The detail names no
   descendant; the operator log names the first governed object, or says the bound was reached. The walk ends by the
   request's deadline, as `timeout`.
-- **D5. Exits.** The owner deletes the governed descendants, gives each a `$policy`, or rewrites the anchor's
+- **D5. Exits.** The owner deletes the governed descendants, gives each a `$policy` without `inherited`, or rewrites the anchor's
   `$policy` without the marker (or removes it with `"$policy": null`). An unmarked object is deleted under the
   `delete` list alone. Un-marking moves the same descendants to the default; it is a `$policy` write, already the
   owner's act, and this ADR does not change it.

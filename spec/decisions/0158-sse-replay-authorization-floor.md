@@ -70,9 +70,10 @@ object's floor. An authorization change is any of these:
 - **(b)** A change of the object's `$owner` on an object that already existed. Only reown does this,
   online or offline. The data plane can only restate the current owner (ADR-0111 D1), which changes
   nothing.
-- **(c)** Either change on an ancestor that the object's governance walk reads. When the object has no
-  `$policy` of its own and inheritance is on, the walk reads every ancestor, nearest first, up to and
-  including the nearest marked anchor, or every ancestor when none is marked. So the rule covers:
+- **(c)** Either change on an ancestor that the object's governance walk reads. When inheritance is on and the object has no
+  `$policy` of its own, or one whose `read` list holds `inherited` (ADR-0062), the walk reads every ancestor,
+  nearest first, up to and including the nearest marked anchor, or every ancestor when none is marked. It
+  goes on past an anchor whose own `read` list holds `inherited`. So the rule covers:
   - creating or removing a `$policy` on an intermediate ancestor, which can mark or unmark it;
   - changing the policy of the governing anchor;
   - reowning the governing anchor.
@@ -195,7 +196,7 @@ there is never addressable as an object, listed or counted, just like `@shared/`
   tombstone; this node's rings are counted too, which only keeps a tombstone longer. The sweep gathers the
   retained events after reading each page of tombstones, so a tombstone written while it runs is judged
   against a set that already holds the events it withholds.
-- **What it covers.** A marked anchor is not deleted while a stored descendant takes its policy from it
+- **What it covers.** A marked anchor is not deleted while a stored descendant takes its policy, or an `inherited` entry of it, from it
   ([ADR-0199](0199-deleting-a-governing-anchor.md)), and no object with a `$policy` is deleted while a stored descendant
   would get new readers by it (ADR-0226). So a tombstone covers only an object created below the deleted object's
   path after the delete or in a race with it.
@@ -208,8 +209,9 @@ there is never addressable as an object, listed or counted, just like `@shared/`
 `floor(topic)` is the highest current-epoch mark among:
 
 - the object's own `$replay-floor`;
-- when the object has no `$policy` of its own, the `$replay-floor` of every ancestor the read gate's walk reads, for a
-  marked anchor where inheritance is on and for a handed-down `read` list, plus the tombstone at every ancestor path on that walk, whether something
+- when the object has no `$policy` of its own, or one whose `read` list holds
+  `inherited`, the `$replay-floor` of every ancestor the read gate's walk reads, for a marked anchor where inheritance
+  is on and for a handed-down `read` list, plus the tombstone at every ancestor path on that walk, whether something
   is stored there now or not.
 
 It is one executor method, which `ProcessExecutor` delegates to its inner executor as it does

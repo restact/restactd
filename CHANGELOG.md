@@ -110,6 +110,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 ### Added
 
 - A `$policy` with `"inherit": ["read"]` (feature `object-read-inheritance`) lets its readers read the objects below it that have no `$policy`, whoever owns them. `GET /act/<obj>?meta=policy` names that folder in `readFrom`.
+- `inherited` in the `read` list of an object's `$policy` (feature `inherited-matcher`) adds the readers the object would have from above without its own `$policy`.
 - With authentication configured, a deploy of a lifecycle hook whose owner could not read other callers' objects says so in its `warnings`, and the server states at start who reads a new object.
 - `RESTACT_CREATION_ALLOW` lists who may create an object where no governing anchor reaches the path, and `RESTACT_REGISTRATION_ALLOW` who may create a schedule or a subscription. Both take `sub:`, `role:`, `group:`, `scope:`, `claim:` or `public`; any other caller gets `403` `forbidden`. Unset, nothing changes. A role, group, scope or claim entry does not admit a `runs_as=owner` verb, a hook or a firing. Startup seeds and llm budget usage rows are exempt, existing registrations keep firing, and every node needs the same values.
 - Site checks: an application that embeds restactd can register rules on `HostBuilder` (`register_site_check`,

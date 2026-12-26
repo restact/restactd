@@ -116,6 +116,7 @@ Verbs, individual object properties and whole objects each carry an access polic
 | `scope:<s>` | principals whose token carries an OAuth scope |
 | `claim:<k>=<v>` | principals whose token has that claim value |
 | `prop:<name>` | the subject stored in the named property of the object (object policies and property ACLs; admits no one on an object with no data) |
+| `inherited` | whoever could read the object if it had no `$policy` ([only in an object policy's `read` list](#share-what-is-below-a-folder)) |
 | `readers:<path>` | whoever may read the object at `<path>`, checked live (verb policies only) |
 
 A new verb defaults to `owner` for `execute`, `read` and `write`. The deployer can share
@@ -146,6 +147,8 @@ An object below `links` that has no `$policy` can now be read by everyone `links
 
 - The nearest object above with a `$policy` decides. If `links/drafts` has a `$policy` without `inherit`, what is below `links/drafts` is private again.
 - An object with a `$policy` of its own is not affected. A person who puts something into somebody else's folder and wants to choose the readers stores a `$policy` with it.
+- To add one more reader without repeating the folder's list, name `inherited`: `{"$policy":{"read":["inherited","sub:guest"]}}` admits the guest and whoever the folder lets in, now and later. It does not admit the object's own owner unless the folder does, so add `owner` if you need it. Where nothing above names readers it admits nobody. It is refused in every other list.
+- `inherited` lets a person see a connector or a secret reference, not use it. Name whoever may use it.
 - `GET /act/<object>?meta=policy` shows its owner where the readers come from, in `readFrom`.
 - The folder's owner can open or close what is below it at any time.
 

@@ -39,17 +39,18 @@ object below a folder whose deletion would then be refused by [ADR-0226](0226-ne
 folder in the same way, with the same two passes and the same `409` `conflict`.
 
 **D1. Which writes hold the anchor.** A write is newly governed when, comparing the stored attributes before and after
-it, either the object ends without a `$policy` and was absent or had one before, or the object was a marked anchor before
-and is not one after. Such a write holds a lock on the nearest marked anchor above the object from before it re-checks that anchor
+it, either the object ends taking policy from above and was absent or did not before, or the object was a marked anchor before
+and is not one after. An object takes policy from above when it stores no `$policy`, or one whose `read` list holds
+`inherited` (ADR-0062). Such a write holds a lock on the nearest marked anchor above the object from before it re-checks that anchor
 until it is stored. Apart from a bound creation that ends up storing nothing (D2), no other write takes the anchor's lock: not an
-ordinary update, a creation that carries its own `$policy`, a
+ordinary update, a creation that carries its own `$policy` without `inherited`, a
 reown, or a creation with no marked anchor above it. The rule covers the data plane, binary values, the
 `object` capability at both consistency levels, native verbs and seeding, in-process and in a worker.
 
 *Missing parents.* On a host where the ancestor-creation guard (ADR-0118) is also on, a write that
 creates an object also holds a shared lock on each parent path that has no stored object, up to its nearest marked
 anchor, or up to the root when there is none. A creation that carries its own `$policy` holds them too, without the
-anchor, and so does the first `seal` of a secret. The creation of such a parent holds the same lock exclusively, so the
+anchor unless that policy holds `inherited`, and so does the first `seal` of a secret. The creation of such a parent holds the same lock exclusively, so the
 two run one after the other. A creation whose parents are all stored takes no parent lock. With the guard off, or with
 inheritance off, both objects stored is a result that one order of the two creations gives, and no parent lock is taken.
 

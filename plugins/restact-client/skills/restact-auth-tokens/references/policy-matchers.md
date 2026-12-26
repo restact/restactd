@@ -15,6 +15,7 @@ grants). In a verb policy a single matcher may be a bare string; an object
 | `scope:<s>` | caller's token carries the scope | `scope` (space-separated) |
 | `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
 | `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. Use `obj.setSubject(name)` to store the real subject. On a pairwise host, outside the verb owner's own chain this requires `identity:disclose` on a non-delegated credential. The default `caller.subject()` is pairwise. |
+| `inherited` | caller could read the object if it had no `$policy`: the anchor's `read` list, else what a folder hands down, else nobody (feature `inherited-matcher`; valid ONLY in the `read` list of an object `$policy`, `400` elsewhere). Does not let anyone use a connector or a secret | as the list it stands for |
 | `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /act/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
 
 ## Verb policy (`GET`/`PUT /act/<obj>:<verb>/policy`)

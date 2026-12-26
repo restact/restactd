@@ -5,11 +5,12 @@ summary: >-
   Behind RESTACT_POLICY_INHERITANCE=1 (feature object-policy-inheritance), an object without its
   own $policy is governed by the nearest ancestor whose $policy carries inherit:true, absolutely;
   creation under an anchor is gated by its write policy, and descendant $policy writes need the
-  anchor's owner. Verbs stay policy-blind.
+  anchor's owner. The matcher inherited in an own read list adds the readers from above. Verbs stay
+  policy-blind.
 ---
 # ADR-0062 — Prefix-inherited object policy: tree-governed authorization
 
-- Feature token: `object-policy-inheritance`
+- Feature tokens: `object-policy-inheritance`, `inherited-matcher`
 - Env flag: `RESTACT_POLICY_INHERITANCE=1` (off by default)
 
 ## Context
@@ -65,8 +66,9 @@ leave the `objects.log` index entry.
 For an object at `path` with own attrs `A`, the **effective** policy is:
 
 1. **Own policy wins.** If `A` holds `$policy`, it self-governs exactly as
-   ADR-0031; `owner`/`prop:` matchers resolve against `A`'s own `$owner`/members. Inheritance is never
-   consulted for an object that stated a policy. (An unparseable own `$policy` is not a policy: see
+   ADR-0031; `owner`/`prop:` matchers resolve against `A`'s own `$owner`/members. Inheritance is not
+   consulted for an object that stated a policy, except for an `inherited` entry in its `read` list
+   (below). (An unparseable own `$policy` is not a policy: see
    Fail-closed resolution above.)
 2. **Else the nearest marked ancestor governs.** Walk strict ancestors nearest-first; the first
    whose stored `$policy` carries `inherit:true` supplies the WHOLE effective record. Its `owner`/
@@ -79,6 +81,37 @@ For an object at `path` with own attrs `A`, the **effective** policy is:
 
 Resolving `owner` against the anchor is load-bearing: a block first-written by editor bob
 (`$owner=bob`) inside alice's workspace still answers to alice's `delete=[owner]` as alice.
+
+### The `inherited` matcher (feature `inherited-matcher`)
+
+An object with its own `$policy` takes nothing from above, so a document that one more person should read
+would have to repeat its folder's list and would miss every later change to it. The matcher `inherited` in
+the `read` list of an object's `$policy` adds the readers from above:
+`{"$policy":{"read":["inherited","sub:guest"]}}`.
+
+- **It stands for the policy that rule 2 would give the object if it stored none**, and admits exactly
+  whom that anchor's `read` list admits. `owner` and `prop:` of that list resolve against the anchor, the
+  object's other entries against the object. It only adds a reader.
+- **The walk starts above the object**, so the object's own `inherit` marker changes nothing. When the
+  `read` list of the anchor found holds `inherited` too, the walk goes on from above that anchor. It only
+  goes up, so it ends, and a path has a bounded depth.
+- **No marked anchor above: the readers a folder hands down, else nobody.** The folder is the one
+  [ADR-0226](0226-new-objects-are-private.md) would find for the object if it stored no `$policy`. The matcher
+  never stands for the default.
+- **Cannot tell: refused.** A store error or a malformed `$policy` on a record the walk visits answers
+  `503` to every caller, as for a governed object, whatever the other entries say.
+- **Only `read`.** In `write`, in `delete`, in a per-property ACL and in verb policy it is a `400`. A
+  `write` list decides who may create below an anchor and who may become an owner there, and a `delete`
+  list decides who may remove data, so an object that wants either says whom.
+- The object is otherwise governed by its own `$policy`: `?meta=policy` answers `source: "self"` and shows
+  `inherited` as an entry, and writing that `$policy` needs the anchor's owner like any other below an
+  anchor.
+- It is no use-grant for a connector or a secret ([ADR-0094](0094-mediated-outbound-call.md)), a
+  mount reference is not born with it ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)), it keeps
+  the anchor from being deleted ([ADR-0199](0199-deleting-a-governing-anchor.md)), and a change to an anchor
+  it reads moves the replay floor of the object ([ADR-0158](0158-sse-replay-authorization-floor.md)).
+- The token is always advertised. With `RESTACT_POLICY_INHERITANCE` off there is no marked anchor, and the
+  matcher stands for the readers a folder hands down.
 
 ### Full governance (α)
 
@@ -110,7 +143,7 @@ owner's (ADR-0031, ADR-0111). An anchor's OWN `$policy` is manage-gated too (ADR
 ### Deleting a marked anchor
 
 Deleting a marked anchor needs the authority a `$policy` write needs, and is refused `409`
-`governing-anchor` while a stored descendant takes its policy from it
+`governing-anchor` while a stored descendant takes its policy, or an `inherited` entry of it, from it
 ([ADR-0199](0199-deleting-a-governing-anchor.md)). It records a replay tombstone, and is refused `503`
 when it cannot ([ADR-0158](0158-sse-replay-authorization-floor.md)).
 
@@ -169,7 +202,8 @@ in which `inherit` is left out when it is false.
 
 ## Cost model
 
-- The walk for a marked anchor runs only when the feature is enabled and the object's own `$policy` is unset:
+- The walk for a marked anchor runs only when the feature is enabled and the object's own `$policy` is unset or its
+  `read` list holds `inherited`:
   O(path-depth) lock-free `get_attrs` lookups per gate evaluation (workspace trees are 3-5 deep).
   The listing/query row filter is the real cost; a per-request anchor memo is a viable optimization.
 - Ancestor reads are lock-free snapshots (no store lock across the walk), preserving the
