@@ -13,8 +13,11 @@
 //! creates and deletes (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`); its slot moves into the
 //! blocking store write the same way.
 //!
-//! A third, owned by the claim limiter, is a share of that limiter and waits for the principal's own
-//! slots up to a deadline ([`PrincipalInflight::acquire_until`], ADR-0183 D3); the other two never wait.
+//! Another holds one place per open event stream (`RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL` and
+//! `RESTACT_MAX_SSE_STREAMS_ANONYMOUS`); its slot lives in the stream.
+//!
+//! The last, owned by the claim limiter, is a share of that limiter and waits for the principal's own
+//! slots up to a deadline ([`PrincipalInflight::acquire_until`], ADR-0183 D3); the others never wait.
 //! A waiter queues on its key and a dropped slot passes straight to the oldest waiter of that key, so a drop
 //! wakes one task and never another principal's, and a principal's waiters are served in arrival order.
 use crate::app_state::AppState;
@@ -327,6 +330,59 @@ pub(crate) fn from_env(global: usize) -> Result<PrincipalInflight, String> {
     tracing::info!(
         target: crate::telemetry::facade::TARGET_BOOT,
         "wasm in-flight caps: per principal {}, anonymous (only when authentication is configured) {}",
+        show(cap),
+        show(anon_cap)
+    );
+    Ok(PrincipalInflight::new(cap, anon_cap))
+}
+
+/// The detail of the refusal at one account's share of the open event streams.
+const STREAMS_QUOTA_DETAIL: &str = "this account has too many event streams open on this node; close one and retry";
+/// The detail of the refusal at the anonymous callers' share of them.
+const STREAMS_ANONYMOUS_QUOTA_DETAIL: &str =
+    "too many event streams from unauthenticated callers are open on this node; retry later";
+
+/// The place in `shares` an event stream holds until it ends, or the `429` `quota` (`Retry-After: 1`).
+#[allow(clippy::result_large_err)]
+pub(crate) fn stream_slot(
+    shares: &Arc<PrincipalInflight>,
+    state: &AppState,
+    principal: &Principal,
+    topic: &str,
+) -> Result<Option<Slot>, Response> {
+    shares.try_slot(state, principal).map_err(|()| {
+        let detail = if principal.is_anonymous() { STREAMS_ANONYMOUS_QUOTA_DETAIL } else { STREAMS_QUOTA_DETAIL };
+        crate::http_util::problem(StatusCode::TOO_MANY_REQUESTS, "quota", detail.to_string(), topic)
+    })
+}
+
+/// Parse `RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL` and `RESTACT_MAX_SSE_STREAMS_ANONYMOUS` for a node limit of
+/// `node` streams, with the defaults and values of the wasm caps: a quarter and a half, from 256 when `node` is 0.
+fn parse_stream_shares(
+    per: Option<&str>,
+    anon: Option<&str>,
+    node: usize,
+) -> Result<(Option<u32>, Option<u32>), String> {
+    let part = |of: usize| (effective_global(node) / of).clamp(1, u32::MAX as usize) as u32;
+    Ok((
+        parse_cap(per, "RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL", "streams", part(4))?,
+        parse_cap(anon, "RESTACT_MAX_SSE_STREAMS_ANONYMOUS", "streams", part(2))?,
+    ))
+}
+
+/// Read both event-stream shares from the environment: the boot refusal for an unusable value, the boot line, and
+/// a warning when one account's share is not below the node limit `node` (0 = unbounded).
+pub(crate) fn streams_from_env(node: usize) -> Result<PrincipalInflight, String> {
+    let per = std::env::var_os("RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL").map(|v| v.to_string_lossy().into_owned());
+    let anon = std::env::var_os("RESTACT_MAX_SSE_STREAMS_ANONYMOUS").map(|v| v.to_string_lossy().into_owned());
+    let (cap, anon_cap) = parse_stream_shares(per.as_deref(), anon.as_deref(), node)?;
+    if let Some(c) = cap.filter(|c| node != 0 && *c as usize >= node) {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL={c} is not below RESTACT_MAX_SSE_STREAMS={node}; one account can hold every event stream");
+    }
+    let show = |c: Option<u32>| c.map_or_else(|| "off".to_string(), |n| n.to_string());
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_BOOT,
+        "event stream shares: per principal {}, anonymous (only when authentication is configured) {}",
         show(cap),
         show(anon_cap)
     );
@@ -696,6 +752,26 @@ mod tests {
             assert!(e.contains("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL"), "{raw:?}: {e}");
             let e = parse_anonymous(Some(raw), 256).expect_err(raw);
             assert!(e.contains("RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS"), "{raw:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn stream_shares_default_to_a_quarter_and_a_half_of_the_node_limit() {
+        assert_eq!(parse_stream_shares(None, None, 256), Ok((Some(64), Some(128))));
+        assert_eq!(parse_stream_shares(None, None, 100), Ok((Some(25), Some(50))));
+        assert_eq!(parse_stream_shares(None, None, 1), Ok((Some(1), Some(1))));
+        assert_eq!(parse_stream_shares(None, None, 0), Ok((Some(64), Some(128))), "an unbounded node keeps the shares");
+        assert_eq!(parse_stream_shares(Some("7"), Some("9"), 0), Ok((Some(7), Some(9))));
+        assert_eq!(parse_stream_shares(Some("0"), Some("off"), 256), Ok((None, None)));
+    }
+
+    #[test]
+    fn a_junk_stream_share_is_an_error_naming_the_variable() {
+        for raw in ["", "-1", "x", "1.5"] {
+            let e = parse_stream_shares(Some(raw), None, 256).expect_err(raw);
+            assert!(e.contains("RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL"), "{raw:?}: {e}");
+            let e = parse_stream_shares(None, Some(raw), 256).expect_err(raw);
+            assert!(e.contains("RESTACT_MAX_SSE_STREAMS_ANONYMOUS"), "{raw:?}: {e}");
         }
     }
 }

@@ -165,6 +165,8 @@ pub(crate) struct AppState {
     /// than letting unbounded long-lived streams accumulate. Set by
     /// `RESTACT_MAX_SSE_STREAMS`.
     pub(crate) sse_limiter: Arc<tokio::sync::Semaphore>,
+    /// One account's and the anonymous callers' shares of `sse_limiter` (ADR-0144).
+    pub(crate) sse_shares: Arc<crate::principal_inflight::PrincipalInflight>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
     /// not-yet-existing object is a no-op (`Implicit`) or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
     /// advertised in discovery. Drives the deploy-time gate (`management`) and the

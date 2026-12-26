@@ -56,9 +56,10 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"
   treat an unbroken stream as proof that nothing else happened.
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
   `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it, or whose `kind` you do not recognize, is unattested.
-- Streams are capped in number (`503` past the cap, or when the server cannot read its event log; retry) and in lifetime (the server
+- Streams are capped in number (`503` past the server's cap, or when the server cannot read its event log; retry. `429` `quota`
+  past your account's share: close a stream first) and in lifetime (the server
   ends them periodically; clients are expected to auto-reconnect —
-  `EventSource` does).
+  `EventSource` does, but not after a refused subscribe: it closes, and cannot see the status).
 - With eventing disabled server-side, the same request just returns the normal
   representation — handle both.
 

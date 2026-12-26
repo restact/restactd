@@ -219,12 +219,7 @@ impl WasmtimeExecutor {
     /// header emission time (`invoke.rs`) to filter an invocation's raw, host-
     /// observed read-set down to what the REQUESTING principal — as opposed to a
     /// `runs_as=owner` invocation's actual runtime principal — is allowed to know
-    /// even exists.
-    pub fn object_directly_readable(&self, path: &str, principal: &Principal) -> bool {
-        self.ctx.object_directly_readable(path, principal)
-    }
-
-    /// [`object_directly_readable`](Self::object_directly_readable) reporting a store fault.
+    /// even exists. `Err` is a store fault.
     pub(crate) fn object_directly_readable_checked(
         &self,
         path: &str,
