@@ -271,7 +271,7 @@ jobs:
       # the TRACKED examples/*/src/bindings.rs. cargo-component regenerates them on
       # every build, but nothing ever compared them to wit/ — so a wit/ change nobody
       # rebuilt the examples after left five of them silently stale for five weeks
-      # (identity.invoker, ADR-0084; the set-at-if contract, ADR-0046's amendment).
+      # (identity.invoker, ADR-0084; the set-at-if contract, ADR-0046).
       # The guard regenerates into a throwaway tree and diffs; it compiles nothing and
       # runs in under a second.
       #

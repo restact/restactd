@@ -129,7 +129,7 @@ impl WasmtimeExecutor {
     /// Ordered, prefix-scoped, ACL-filtered object query (the Collections query
     /// conventions; backs the native `query` capability). Delegates to
     /// the [`ExecCtx::query_objects`] core on the listing plane; the token is sealed
-    /// (ADR-0071 amendment A1).
+    /// (ADR-0071 A1).
     #[allow(clippy::too_many_arguments)]
     pub fn query_objects(
         &self,
@@ -318,7 +318,7 @@ impl WasmtimeExecutor {
     /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
     /// the `wasm_exec` module tree — a thin wrapper over
     /// [`ExecCtx::object_set_at_if`], the same relationship [`Self::object_put`]
-    /// has to `write_object_props_as`. Added for ADR-0095 amendment §8's budget
+    /// has to `write_object_props_as`. Added for ADR-0095 D6's budget
     /// plane (`budget.rs`): its concurrency tests drive the embedder's
     /// exact writer shape (a verb-tier `set-at-if` retry loop on the single
     /// `totals` property) to prove it serializes against the host's own
@@ -1539,7 +1539,7 @@ impl ExecCtx {
     /// Returns each object's FULL readable map + the next cursor (`None` when exhausted). Backs the native
     /// `query` capability (ADR-0052); `GET /act` is [`list_page`](Self::list_page).
     ///
-    /// The continuation is a SEALED token (ADR-0071 amendment A1): `token` in, token out, bound
+    /// The continuation is a SEALED token (ADR-0071 A1): `token` in, token out, bound
     /// to `plane`, the query and the caller; a token not issued for exactly this is
     /// `Err(Refused)` before any store read.
     #[allow(clippy::too_many_arguments)]
@@ -2572,7 +2572,7 @@ impl ExecCtx {
         // `$owner` (ownerless objects are owned by `anonymous`, ADR-0111), never the
         // declaring verb's owner.
         let acl_owner = acl_owner_of(&attrs, None);
-        // Value inheritance (ADR-0031, ADR-0112 Amendment): a declared `inherit`
+        // Value inheritance (ADR-0031, ADR-0112 A1): a declared `inherit`
         // property this object does NOT store takes the nearest ancestor value that
         // `principal` could read on that ancestor (gated at the holder), else the
         // declared `default`, which is gated by the rule in effect at this object.
@@ -2865,7 +2865,7 @@ impl ExecCtx {
             if verb_remove && !removals.iter().any(|n| fresh.contains_key(n)) {
                 return Ok((false, None));
             }
-            // ADR-0087 R1 (2026-11-29 amendment): a reference is born owner-only. `mount_birth` was read
+            // ADR-0087 R1: a reference is born owner-only. `mount_birth` was read
             // under this lock; the hidden answer gives a non-reader the same.
             if mount_birth {
                 if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
@@ -4224,7 +4224,7 @@ impl ExecCtx {
                         .cloned());
                 }
                 // An `inherit` property on an object that EXISTS (`!attrs.is_empty()` is the existence
-                // gate): the nearest holder value the caller could read on the holder (ADR-0112 Amendment),
+                // gate): the nearest holder value the caller could read on the holder (ADR-0112 A1),
                 // else the default gated here. The pass decides this object's gate on the same walk.
                 if rule.inherits() && !attrs.is_empty() && !attrs.contains_key(name) {
                     let ask = Ask {
@@ -4569,7 +4569,7 @@ impl ExecCtx {
             name,
             pending_create,
         )?;
-        // ADR-0094 amendment item 6 / restact#327: the connector birth rule, AFTER
+        // ADR-0094 D1 rule 1 / restact#327: the connector birth rule, AFTER
         // the authorization gates (an unauthorized writer never learns the prefix),
         // at the call so the guest sees the refusal. Shared state writes no object.
         if !shared {
@@ -5449,8 +5449,8 @@ impl ExecCtx {
             return EffectivePolicy::unresolvable(own_attrs);
         }
         if let Some(raw) = own_attrs.get("$policy") {
-            // restact#205: an unparseable own `$policy` denies (ADR-0062 amendment);
-            // it no longer defaults to `read=[public]`. A non-string one is unparseable (D6).
+            // restact#205: an unparseable own `$policy` denies (ADR-0062, "Fail-closed
+            // resolution"); it never defaults to `read=[public]`. A non-string one is unparseable (D6).
             if !raw.as_str().is_some_and(crate::store::object_policy_parseable) {
                 return EffectivePolicy::unresolvable(own_attrs);
             }
@@ -10114,7 +10114,7 @@ mod tests {
         );
     }
 
-    // ---- restact#291 / ADR-0071 amendment: sealed cursors ---------------------------
+    // ---- restact#291 / ADR-0071 A1: sealed cursors ---------------------------
 
     fn token_chars_ok(t: &str) -> bool {
         !t.is_empty() && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
@@ -11422,7 +11422,7 @@ mod tests {
         fn if_match_retry_loop_has_no_lost_updates_under_contention() {
             if_match_retry_loop(None);
         }
-        /// ADR-0148 cell 12 variant: the same loop with `ctr/1` storing a `$policy` (which the tag now
+        /// ADR-0148, `etag_policy_tests` cell 12 variant: the same loop with `ctr/1` storing a `$policy` (which the tag now
         /// covers), the map and the tag taken from ONE snapshot. A tag computed from the readable map
         /// alone would miss its own `If-Match` and spin forever.
         fn if_match_retry_loop_has_no_lost_updates_when_the_object_stores_a_policy() {
@@ -13074,7 +13074,7 @@ mod tests {
     #[test]
     fn a_verb_tier_create_cases() {
         /// M1: the VERB-TIER half of ADR-0094's creating-write
-        /// rule (amendment item 6). The data-plane half is pinned in `http_tests`;
+        /// rule (D1 rule 1). The data-plane half is pinned in `http_tests`;
         /// this is the other entry into the same engine gate — and it matters more,
         /// because a verb can never write `$policy` at all (ADR-0062 R2), so a verb
         /// can never create an object under the declared connector prefix, whether the
@@ -14819,7 +14819,7 @@ mod tests {
         text.lines().filter(|l| l.contains(&format!("policy anchor walk failed closed for '{path}'"))).count()
     }
 
-    // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 amendment, inherited
+    // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 A1, inherited
     // values are gated at the holding ancestor, never at the inheriting object. ----
 
     /// An instance-scoped `inherit` declaration with the given ACL.

@@ -2756,7 +2756,7 @@ mod tests {
         );
     }
 
-    // ---- restact#378 / #456: byte-order range scan and keyset (ADR-0028 amendment L7) ----
+    // ---- restact#378 / #456: byte-order range scan and keyset (ADR-0028 L7) ----
 
     use super::{build_query, prefix_upper_bound, BindValue};
     use crate::store::{Cursor, Query};

@@ -1182,8 +1182,7 @@ fn f() { ie("kept-f") }
         assert_eq!(restact_status("composition-cycle"), StatusCode::LOOP_DETECTED);
         assert_eq!(restact_status("property-final"), StatusCode::CONFLICT);
         assert_eq!(restact_status("not-found"), StatusCode::NOT_FOUND);
-        // `set-at-if` refused under `atomic-invocation` (ADR-0046's amendment,
-        // 2026-08-08) — same family as `unsupported-feature`.
+        // `set-at-if` refused under `atomic-invocation` (ADR-0046) — same family as `unsupported-feature`.
         assert_eq!(restact_status("unsupported-feature"), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(restact_status("unsupported-consistency"), StatusCode::NOT_IMPLEMENTED);
         // ADR-0095 D7: the `llm` typed-connector's ONE-execution-locus refusal
@@ -1197,7 +1196,7 @@ fn f() { ie("kept-f") }
         assert_eq!(restact_status("llm-request-too-large"), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(restact_status("llm-calls-exceeded"), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(restact_status("llm-upstream-error"), StatusCode::BAD_GATEWAY);
-        // ADR-0095 D8's budget-plane taxonomy (amendment §8).
+        // ADR-0095 D8's budget-plane taxonomy.
         assert_eq!(restact_status("budget-unconfigured"), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(restact_status("budget-ungoverned"), StatusCode::FORBIDDEN);
         assert_eq!(restact_status("budget-exhausted"), StatusCode::TOO_MANY_REQUESTS);

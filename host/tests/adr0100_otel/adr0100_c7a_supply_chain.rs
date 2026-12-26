@@ -1,5 +1,5 @@
 //! ADR-0100 C.7a pin 9 — the `otel` feature's supply chain (D12 "Mechanism
-//! — TLS", D1's 2026-09-22 log-bridge amendment, plan F2).
+//! — TLS", and D1's rule against the `log` bridge).
 //!
 //! Why a Rust test that shells out to `cargo tree`, not a `scripts/` check:
 //! it runs in the SAME gate line as every other C.7a pin
@@ -22,7 +22,7 @@
 //! 1. the default tree has NO `opentelemetry*` / `tracing-opentelemetry`;
 //! 2. the `--features otel` tree has the feature's crates (the positive
 //!    control — else 3–4 would pass on a tree the feature never reached);
-//! 3. (amended 2026-09-30, D12 optional TLS) nothing in the `otel` tree is a
+//! 3. (D12 optional TLS) nothing in the `otel` tree is a
 //!    FORBIDDEN TLS stack: `native-tls`, `openssl-sys`, `openssl`,
 //!    `hyper-tls`, `tokio-native-tls` (deny.toml has NO ban list, so this pin
 //!    is the ONLY guard) or `aws-lc-rs` /
@@ -37,8 +37,8 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
-/// Crates the exporter's TLS must never pull in (2026-09-30 amendment: the
-/// rustls family is now permitted, on ring only).
+/// Crates the exporter's TLS must never pull in (D12: the
+/// rustls family is permitted, on ring only).
 const TLS_CRATES: &[&str] =
     &["native-tls", "openssl-sys", "openssl", "hyper-tls", "tokio-native-tls", "aws-lc-rs", "aws-lc-sys"];
 

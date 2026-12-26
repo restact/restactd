@@ -93,7 +93,7 @@ impl RouteExecutor {
     }
     /// Merge properties into an object's data, ACL/`final`-gated. `principal` pays one call
     /// against its `RESTACT_QUOTA_CALLS`, as a data-plane JSON `PUT` does; a refused write is not
-    /// charged. Values must be strings until typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
+    /// charged. A value may be any JSON type but a top-level `null`; one the number rule refuses (ADR-0136 D2), or a non-string `$` member, is `invalid-input`.
     /// A `$policy` is judged and stored as the data plane's: an invalid one is `invalid-input`, a valid one canonical.
     pub fn object_put(
         &self,

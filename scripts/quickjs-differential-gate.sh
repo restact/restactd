@@ -16,10 +16,10 @@ dir="${1:?usage: quickjs-differential-gate.sh DIR}"
 # Fuel counts wasm instructions, so a control's figure is exact, but the allocator patch 0020 moves the arena rebuilds its
 # setup pays (63 fuel of 108M); a poll in a control would be far above it. Fixed, so no environment can loosen it.
 CONTROL_TOLERANCE_PCT=0.001
-# The majority alone passes a cost that shows at fewer than half of the name counts (ADR-0182, Approval). Fixed as well.
+# The majority alone passes a cost that shows at fewer than half of the name counts (ADR-0182, Named cost rows and controls). Fixed as well.
 CONTROL_MAX_PCT=2.5
 
-# The named rows, their medians and their causes are in ADR-0182 (Consequences and Approval).
+# The named rows, their medians and their causes are in ADR-0182 (Consequences, and Named cost rows and controls).
 EXCEPTION_LIMITS="${QUICKJS_DIFF_EXCEPTION_LIMITS-proxy_own_keys_non_extensible/16=3.0 proxy_own_keys/16=2.6 json_parse/2047=2.5 json_parse/2049=2.5 json_parse/100000=2.7 string_trim_few/2047=2.1 string_trim_few/2049=2.1 string_trim_few/100000=2.1 string_is_well_formed/16=2.6}"
 
 shopt -s nullglob

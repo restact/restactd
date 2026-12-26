@@ -404,12 +404,12 @@ async fn handle_act_inner(
                 }
             }
             // Classified up front (before the sub-token gate below needs
-            // them) so the v1 confinement amendment can refuse SSE/`?meta=`
+            // them) so ADR-0092 D4 can refuse SSE/`?meta=`
             // reads STRUCTURALLY rather than relying on the branches further
             // down to individually remember to check `sub_scope`.
             let wants_sse = method == Method::GET && wants_event_stream(&headers) && state.events_enabled;
             let wants_meta_facet = method == Method::GET && params.contains_key("meta");
-            // ADR-0092 D4 (v1-amended): a path-scoped sub-token's ENTIRE
+            // ADR-0092 D4: a path-scoped sub-token's ENTIRE
             // authority is a direct GET/HEAD read of the stored
             // representation of an in-scope object — checked before anything
             // else can run. See `sub_tokens`'s module doc for the full
@@ -561,7 +561,7 @@ async fn handle_act_inner(
             // policy governs (the object-level override). Dispatch fires only when an
             // accessor is actually deployed, so default deployments are unchanged.
             //
-            // NEVER for a sub-scoped principal (v1 amendment): dispatching to an
+            // NEVER for a sub-scoped principal (ADR-0092 D4): dispatching to an
             // accessor is VERB invocation, which is refused for a sub-token
             // unconditionally — an in-scope GET always falls through to the raw
             // stored-representation read below instead.
@@ -839,7 +839,7 @@ async fn handle_act_inner(
             return resp;
         }
     }
-    // ADR-0092 D4 (v1-amended): a path-scoped sub-token has NO authority on
+    // ADR-0092 D4: a path-scoped sub-token has NO authority on
     // this arm at all — verb invocation (function via GET or action via
     // POST) and every management-plane property read/write
     // (`:verb/code|policy|props|history`) are refused unconditionally,

@@ -99,7 +99,7 @@ pub use native::{NativeCtx, SubjectForm};
 #[allow(unused_imports)]
 pub use native::{NativeVerbSpec, Shadow};
 pub use types::*;
-// ADR-0095 amendment §8's budget plane (`budget.rs`) drives its two-writer
+// ADR-0095 D6's budget plane (`budget.rs`) drives its two-writer
 // CAS discipline directly over `ExecCtx::write_host_row` (it only ever holds
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
@@ -529,7 +529,7 @@ pub(crate) struct ExecCtx {
     /// `WasmtimeExecutor::set_secrets_backend` AFTER construction, once `serve()`
     /// has boot-verified the backend — the executor already exists by then.
     secrets_backend: Option<Arc<dyn crate::secrets::SecretsBackend>>,
-    /// ADR-0094's creating-write rule (amendment item 6): the declared connector
+    /// ADR-0094's creating-write rule (D1 rule 1): the declared connector
     /// prefix, or `None` when the mediated-egress feature does not exist — which
     /// is every host that has not set `RESTACT_EGRESS_ALLOW`, and which makes
     /// the rule inert with no extra store read anywhere. Enforced INSIDE the
@@ -603,9 +603,9 @@ impl ExecCtx {
     /// data; [`crate::store::UNMATCHABLE_OWNER`] when it is stored as a non-string
     /// (ADR-0136 D6, matches no caller). Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
     /// exactly (that method now delegates here) — added for ADR-0095
-    /// amendment §8's budget plane (`budget.rs`): [`resolve_budget`]
-    /// reads a budget root's own `$owner` for ADR-0095 amendment item 1's owner-
-    /// equality check (B1), and only ever holds an `ExecCtx` (the same
+    /// D6's budget plane (`budget.rs`): [`resolve_budget`]
+    /// reads a budget root's own `$owner` for ADR-0095 D2's owner-
+    /// equality check, and only ever holds an `ExecCtx` (the same
     /// `host::llm::complete` seam this accessor block exists for).
     ///
     /// [`resolve_budget`]: crate::budget::resolve_budget
@@ -670,7 +670,7 @@ impl ExecCtx {
     }
 
     /// The fault of the code `dv` runs, read on its first use in an isolation worker, whose restore skips the
-    /// read (ADR-0016 amendment). `None` in any other role, for a native entry and for healthy code.
+    /// read (ADR-0016). `None` in any other role, for a native entry and for healthy code.
     fn unchecked_code_fault(&self, route: &str, dv: &DeployedVerb) -> Option<CodeFault> {
         let memo = self.code_checks.as_ref()?;
         if dv.native.is_some() {
@@ -2055,7 +2055,7 @@ struct ObjData {
     /// asked yet, `Some(None)` = admitted, `Some(Some(detail))` = refused with that detail.
     ancestry_checked: Option<Option<String>>,
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
-    /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
+    /// A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
     /// A write this frame makes to another object forgets them all (`forget_inherited`).
     /// Together at most one read's bound, parsed (`keep_inherited`).
@@ -2616,7 +2616,7 @@ fn commit_instance(
 ) -> std::result::Result<bool, InvokeError> {
     let created = fresh.is_empty();
     if created {
-        // ADR-0094 amendment item 6: the connector birth
+        // ADR-0094 D1 rule 1: the connector birth
         // rule, after the admission gate above. A bound `set` never
         // carries `$policy` (R2), so a create under the declared
         // connector prefix always refuses: drop the write, best-effort
@@ -3168,7 +3168,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             data::WriteFlags::default(),
                         )
                     })
-                    // ADR-0094 amendment item 6 / restact#327: the connector birth
+                    // ADR-0094 D1 rule 1 / restact#327: the connector birth
                     // rule, AFTER the authorization gates (an unauthorized writer
                     // never learns the prefix). A verb never carries `$policy`, so
                     // a create under the prefix always refuses and discards the set.
@@ -4147,7 +4147,7 @@ impl HostState {
         if self.path_closed(&path) {
             return Ok(None);
         }
-        // The bound object's own path: this call's writes over a fresh store read (ADR-0080 amendment). An
+        // The bound object's own path: this call's writes over a fresh store read (ADR-0080). An
         // unaddressable path never matches, so it still reads the store's refusal.
         if self.data.as_ref().is_some_and(|d| !d.object_path.is_empty() && d.object_path == path)
             && is_addressable_object_path(&path)
@@ -4167,7 +4167,7 @@ impl HostState {
 
     /// `get-at` of the bound path: names this call has a buffered write or removal of come from the buffer, the
     /// rest (a swapped one included) from a fresh store read, so a `set-at-if` loop on `path()` sees committed
-    /// values (ADR-0080 amendment). Until the store holds an object this call created, `get`'s existence rule
+    /// values (ADR-0080). Until the store holds an object this call created, `get`'s existence rule
     /// decides the unwritten instance names (restact#539), so an inherited member reads as `get` does and a swap
     /// on it cannot match before the object is stored. A `shared` name is the definition's state, not the
     /// object's, so it is always a fresh read.
@@ -4281,7 +4281,7 @@ impl HostState {
             refuse_unstorable(None, "", &[e])?;
         }
         self.refuse_past_wall()?;
-        // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
+        // ADR-0046 ("`set-at-if` at this level"): `set-at-if` is REFUSED while this
         // invocation executes at the `atomic-invocation` level — no compare, no
         // write. A CAS against committed state cannot join a buffered frame:
         // ADR-0061's always-synchronous commit would otherwise durably land a
@@ -5784,7 +5784,7 @@ fn llm_refusal(in_worker: bool, granted: bool, own: bool, kind: VerbKind, verb: 
         // somehow bypassed. For a SOURCE-LANGUAGE (script) verb it is the SOLE
         // D4.1 producer: the shared runner's imports are a world superset, not
         // a per-verb fact, so `deploy_source` has no deploy-time refusal to
-        // give (ADR-0095 amendment item 9) — this arm fires unconditionally
+        // give (ADR-0095 D4) — this arm fires unconditionally
         // for `Function` kind, before `granted` is even consulted, which is
         // why it must sit ahead of the `!granted` arm below rather than after
         // it (an earlier revision of this comment had it the other way
@@ -5960,7 +5960,7 @@ pub(crate) fn record_frame_rules(
 // fix round 1/I-1: for a wasm-COMPONENT verb this is belt-and-braces, since
 // deploy's `validate_function_llm_purity` already refuses a `function` that
 // DECLARES `llm`; for a SOURCE-LANGUAGE verb, whose shared runner world
-// carries no per-verb deploy-time signal — ADR-0095 amendment item 9 — this
+// carries no per-verb deploy-time signal — ADR-0095 D4 — this
 // arm is the sole D4.1 producer, firing unconditionally for `Function` kind
 // regardless of the grant), refused under process isolation (D7), refused
 // past the D3 per-tree call cap, and otherwise dispatched for real through
@@ -8054,7 +8054,7 @@ fn try_load_frame_snapshot(
     } else {
         BTreeMap::new()
     };
-    // Value inheritance (ADR-0031, ADR-0112 Amendment): for each property the verb
+    // Value inheritance (ADR-0031, ADR-0112 A1): for each property the verb
     // declares that this concrete object lacks locally, and whose rule at the object
     // inherits, keep the nearest ancestor value the caller
     // could read on that ancestor; past the bound, none, and each `get` resolves its
@@ -8505,7 +8505,7 @@ impl WasmtimeExecutor {
 
     /// The backing store — the SAME `Arc` `ExecCtx` holds. `ProcessExecutor` needs
     /// it to announce a reaped worker's writes (`Store::note_foreign_write`,
-    /// ADR-0077 amendment 2): a worker is a separate process writing the same data
+    /// ADR-0077 item 2): a worker is a separate process writing the same data
     /// dir, so the parent's cached object-index parse must be retired when one exits.
     pub(crate) fn store(&self) -> &Arc<dyn VerbStore> {
         &self.store

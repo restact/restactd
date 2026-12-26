@@ -1,5 +1,5 @@
 //! A declared call's kind is recorded when its caller is written, and a call over an edge recorded
-//! as a function call whose target is now an action is refused (ADR-0043 amendment, core draft
+//! as a function call whose target is now an action is refused (ADR-0043, core draft
 //! "The `calls` parameter" and Composition rule 5). Also the `calls` parse: split on a literal `,`
 //! before decoding, canonical spelling, an empty value declares none.
 //!

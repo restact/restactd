@@ -9,7 +9,7 @@
 //!
 //! Every parser also bounds the number of values and of non-empty objects one document may hold ([`MAX_JSON_VALUES`], [`MAX_JSON_OBJECTS`]).
 //!
-//! Every parser here also refuses the member name serde_json reserves for raw values (ADR-0136, amendment 2026-12-08).
+//! Every parser here also refuses the member name serde_json reserves for raw values (ADR-0136, "Refused content: the raw-value member name").
 //!
 //! Use [`from_slice`] at every site that parses a request body the host acts on. Verb input
 //! is handed to the guest unparsed; a `json` property value a guest hands back does come through here.

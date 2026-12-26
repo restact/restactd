@@ -16,7 +16,7 @@
 #   (2) the D8 interlock: RESTACT_EGRESS_ALLOW without a secrets mount, and
 #       without RESTACT_EGRESS_CONNECTOR_PREFIX, each REFUSE to boot (bounded by
 #       `timeout`, since a broken interlock BOOTS and blocks forever, I3);
-#   (3) the creating-write rule (amendment item 6): a create under the declared
+#   (3) the creating-write rule (ADR-0094 D1 rule 1): a create under the declared
 #       connector prefix without an owner-only `$policy` is refused 422, with
 #       one is admitted, and an update is untouched;
 #   (4) a full credentialed round trip: a governed connector + a mount-resident
