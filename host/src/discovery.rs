@@ -448,6 +448,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // suppressible so the optional-feature contract is provable.
     if state.events_enabled {
         features.push("event-subscriptions");
+        // The publish list of `$policy` (ADR-0223 D10).
+        features.push("event-publish-policy");
         // Verb subscriptions (ADR-0045): a registered resource binding a topic to
         // a target action, fired under registrant authority. Distinct from the
         // SSE `event-subscriptions` token above; killed by the same switch (no
@@ -885,7 +887,7 @@ pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
     // The invoker grant (ADR-0084): advertised so a caller can inspect, BEFORE
     // invoking, that this verb reads the frame originator — the descriptor-
     // visibility half of the deny-by-default contract. Absent/false = not
-    // granted (identity.invoker() returns none in every frame this verb runs).
+    // granted (identity.invoker() is refused in every frame this verb runs).
     if vi.invoker_grant {
         desc["invoker"] = serde_json::Value::Bool(true);
     }

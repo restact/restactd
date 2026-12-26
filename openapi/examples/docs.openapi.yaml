@@ -407,6 +407,22 @@ components:
         read: { type: array, items: { type: string } }
         write: { type: array, items: { type: string } }
         delete: { type: array, items: { type: string } }
+        publish:
+          type: array
+          description: >-
+            Who may publish to the object's topic (ADR-0223): a subject token, a code: token, or a code entry
+            narrowed by a verb route or a principal. The effective view shows the host default where no list
+            governs, and omits it while eventing is disabled; raw=1 shows only a stored list.
+          items:
+            oneOf:
+              - { type: string }
+              - type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: { type: string }
+                  verb: { type: string }
+                  principal: { type: string }
     RestactOperation:
       type: object
       required: [name, done]

@@ -734,19 +734,20 @@ async fn write_rules_char_deploy_exact_and_precedence() {
 /// Each member refusal by its full detail. The '$policy' rows send an object, so each reaches its own branch
 /// (a string-valued '$policy' is a bad shape, whatever it holds).
 async fn write_rules_char_put_members_exact() {
-    let shape = "'$policy' must be an object with read/write/delete arrays of subject tokens: ";
+    let shape =
+        "'$policy' must be an object with read/write/delete arrays of subject tokens and an optional publish list: ";
     let deep = format!("{}1{}", "[".repeat(65), "]".repeat(65));
     let cases: Vec<(&str, String, &str, bool)> = vec![
         (
             "$policy unknown member",
             r#"{"$policy":{"read":["public"],"bogus":1}}"#.into(),
-            "'$policy' has an unknown member 'bogus'; the members are read, write, delete and inherit",
+            "'$policy' has an unknown member 'bogus'; the members are read, write, delete, publish and inherit",
             false,
         ),
         (
             "$policy unknown member, escaped",
             r#"{"$policy":{"read":["public"],"b\u0001x":1}}"#.into(),
-            "'$policy' has an unknown member 'b\\u{1}x'; the members are read, write, delete and inherit",
+            "'$policy' has an unknown member 'b\\u{1}x'; the members are read, write, delete, publish and inherit",
             false,
         ),
         ("$policy member of the wrong type", r#"{"$policy":{"read":"public"}}"#.into(), shape, true),
@@ -754,7 +755,7 @@ async fn write_rules_char_put_members_exact() {
         (
             "$policy unknown matcher",
             r#"{"$policy":{"read":["zzz:x"]}}"#.into(),
-            "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)",
+            "'$policy' list 'read' holds an unrecognized subject matcher, or one without its name (use public/owner/sub:/role:/group:/scope:/claim:/prop:)",
             false,
         ),
         ("$owner empty", r#"{"$owner":""}"#.into(), "'$owner' must be a non-empty subject string", false),

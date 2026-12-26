@@ -142,7 +142,7 @@ conf() {
     RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_HTTP_QUERY="$HTTP_QUERY" RESTACT_FIX_COUNTER="$FIX_COUNTER" RESTACT_FIX_OBJPROBE="$OBJPROBE" RESTACT_FIX_OBJPROBE_EVENT="$OBJPROBE_EVENT" RESTACT_FIX_BYTES="$BYTES" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,verb-owned-by-caller,object-data-read,invocation-write-scope,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ -n "${HV_REQ-$HV_DEFAULT}" ] && echo mcp-delegated-tokens),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,verb-owned-by-caller,object-data-read,invocation-write-scope,event-publish-policy,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ -n "${HV_REQ-$HV_DEFAULT}" ] && echo mcp-delegated-tokens),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
     RESTACT_TOKEN_OPERATOR="$OPERATOR" RESTACT_TOKEN_DELEGATED_AUD="$DELEG_AUD" \
     RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
@@ -432,6 +432,7 @@ webhook_leg() {
   for id in OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-SEAL OPT/SECRETS-SEAL-IFVERSION OPT/SECRETS-SEAL-REFUSALS \
       OPT/SECRETS-SEAL-DISCOVERY OPT/SECRETS-SEAL-OFF-MOUNT OPT/SECRETS-SEAL-DEPLOY OPT/SECRETS-PUT-VALUE \
       OPT/SECRETS-SEAL-FACET OPT/SECRETS-SEAL-COMPOSE OPT/SECRETS-SEAL-QUERY OPT/SECRETS-SEAL-REGISTRATION \
+      OPT/SECRETS-LISTS-CONNECTORS OPT/SECRETS-LISTS-VERIFIERS \
       AUTHZ/DELEG-SECRET-VALUE AUTHZ/DELEG-SECRET-FACET AUTHZ/DELEG-SECRET-COMPOSE; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
   done

@@ -596,7 +596,7 @@ fn c1_management_sites_read_with_the_component_ceiling() {
     let rec = RecordingStore::new(mem);
     let exec = WasmtimeExecutor::new(rec.clone()).unwrap();
     rec.reset();
-    let _ = exec.set_policy_hinted("blob:m1", Policy::default_for("anonymous"), None, None, None);
+    let _ = exec.set_policy_hinted("blob:m1", Policy::default_for("anonymous"), None, None, None, None);
     let _ = exec.set_properties("blob:m1", Vec::new(), None, None);
     let _ = exec.rollback("blob:m1", &sha1, None, None, None, None, None);
     let reads = rec.reads();
@@ -637,7 +637,7 @@ fn c1_source_management_sites_read_with_the_source_ceiling() {
         .find(|e| e.source_sha256.as_deref() == Some(s1.as_str()))
         .expect("history names the first source");
     rec.reset();
-    let _ = exec.set_policy_hinted("blob:sm", Policy::default_for("anonymous"), None, None, None);
+    let _ = exec.set_policy_hinted("blob:sm", Policy::default_for("anonymous"), None, None, None, None);
     assert!(!rec.maxes_of(&s2).is_empty(), "a policy change on a script verb must read its source");
     let _ = exec.rollback("blob:sm", &first.sha256, Some(&s1), Some("text/javascript"), None, None, None);
     assert!(!rec.maxes_of(&s1).is_empty(), "a rollback to a script version must read its source");

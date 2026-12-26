@@ -25,6 +25,8 @@ grants). In a verb policy a single matcher may be a bare string; an object
 
 - Dimensions: `read` (see code/meta), `execute` (invoke), `write` (replace
   code/policy/props). `owner` is set at deploy and readable in `…/policy`.
+  `invokerVia` (`sub:` only) is not an action and admits nobody: it names the accounts whose
+  `runs_as=owner` verbs may call this verb for somebody else and let it read `caller.invoker()`.
 - Defaults: on a host advertising `verb-private-default` (ADR-0108) a verb
   deployed through `POST /act/modules` is born `owner` for `read`, `execute` and
   `write`; `exec=public` at deploy opens `execute`. Older hosts: `read`/`execute`
@@ -58,7 +60,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$policy":{"read":["public"],"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 ```
 
-- Dimensions: `read`, `write`, `delete`. Default = public-read / owner-write /
+- Dimensions: `read`, `write`, `delete`, `publish` (below). Default = public-read / owner-write /
   owner-delete. A write **replaces the whole rule**, unlike `PUT :verb/policy`,
   which keeps the actions you leave out. Name every list you still want, with
   `owner` in it if the owner should keep the right.
@@ -66,6 +68,13 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   `GET /act/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - `$owner` is separate and **fixed**: it can only restate the current owner
   (a no-op); any other value or caller is `403`. Lend access with `$policy`. An operator can recover ownership via `POST /admin/reown` (`RESTACT_ADMIN_REOWN`).
+- `publish` (feature `event-publish-policy`): who publishes to the object's topic, 1 to 64 entries, any one
+  admits. Entries are `public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:`, `prop:` (the principal the
+  frame runs as); `code:owner`, `code:sub:<id>` (that subject owns the running verb and wrote its code with a full
+  credential, whoever runs it); or `{"code":"owner"|"sub:<id>"}` with `verb` (one route), `principal` or both.
+  Without a list: `["owner","code:owner"]`, or the operator's `RESTACT_EVENT_PUBLISH_DEFAULT`. A path with nothing
+  stored and no anchor has no owner. `code:` is `400` in every other list.
+  Example: `{"$policy":{"read":["public"],"publish":["code:owner"]}}`.
 
 ## Per-property ACLs (feature `data-properties`)
 

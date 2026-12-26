@@ -79,6 +79,11 @@ admits, refuses or could not tell (`policy::Decision`): the last is a store read
 admission, and is answered `503` when no other matcher admits. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
 
+**The publish list (ADR-0223).** The `event` grant does not say on which topics a verb may publish. The `publish`
+list of the `$policy` that governs the topic's object does, and `RESTACT_EVENT_PUBLISH_DEFAULT` where it has none.
+Beside the subject matchers, its `code:` entries judge who wrote the running code, the fact lent authority records.
+`PublishList` in `host/src/policy.rs` is the one validator for the stored list and the default.
+
 **Identity is per frame and pairwise by default (ADR-0173).** The ambient `identity` interface answers from the
 frame's runs-as subject and the verb OWNER: `identity::Host` (in `host/src/wasm_exec.rs`; `host/src/identity.rs` holds the derivation, key id and settings) returns an HMAC-SHA-256 name, the
 same for every verb of one owner, unless the operator discloses (`RESTACT_IDENTITY_DISCLOSE_REAL`, feature

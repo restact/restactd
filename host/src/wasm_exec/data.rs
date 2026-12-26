@@ -10,7 +10,7 @@ use super::governor_hold::MetHidden;
 use super::*;
 mod inherit_pass;
 use crate::ancestry_guard::CreateOrigin;
-use crate::policy::{Decision, Subject};
+use crate::policy::{allow_list_admits, Decision, Publishing, Subject};
 use crate::site_checks::judge::{PageChecks, RowVerdict};
 use crate::store::AttrsExt;
 use crate::telemetry::facade::TARGET_MGMT;
@@ -69,7 +69,7 @@ fn observe_read(path: &str) {
 /// The log label of a write's origin (the `at` field of the operator log line).
 fn origin_site(origin: CreateOrigin) -> &'static str {
     match origin {
-        CreateOrigin::Request { .. } => "request write",
+        CreateOrigin::Request { .. } | CreateOrigin::Seed => "request write",
         CreateOrigin::VerbFrame => "verb write",
     }
 }
@@ -518,12 +518,10 @@ impl WasmtimeExecutor {
             if !manage_allowed {
                 return Ok(None);
             }
-            let record = if raw {
-                // `raw=1` (ADR-0034): the STORED `$policy` verbatim — only the
-                // dimensions an owner explicitly set (plus the `inherit` marker if
-                // present); unset ones stay empty. Lets a manager distinguish a
-                // default-by-omission from an explicit default. Absent/unparseable
-                // `$policy` → an all-empty record (everything default).
+            let mut record = if raw {
+                // `raw=1` (ADR-0034): the members the object's own `$policy` sets, so a
+                // manager can tell a default from a value somebody chose. Without a
+                // parseable `$policy` of its own the record is empty.
                 attrs
                     .get("$policy")
                     .and_then(serde_json::Value::as_str)
@@ -535,6 +533,13 @@ impl WasmtimeExecutor {
                 // never surfaces as the non-round-trippable literal `"never"`.
                 crate::store::ObjectPolicyRecord::from_policy(&eff.policy)
             };
+            // The effective view names who may publish only where there is a topic (ADR-0223 D10).
+            if !raw && self.ctx.events_enabled {
+                let Ok(list) = eff.publish_list() else {
+                    return Ok(None); // as for an unresolvable source
+                };
+                record.publish = Some(list.unwrap_or_else(|| self.ctx.publish_default.as_ref().clone()));
+            }
             // The additive `source` field (ADR-0062) reports governance: `"self"`,
             // `"default"`, or the governing anchor's path. Emitted ONLY when the
             // feature is enabled, so `?meta=policy` output is byte-identical when off.
@@ -693,7 +698,7 @@ impl WasmtimeExecutor {
                 let gated = |e: InvokeError| self.ctx.hidden_gate_refusal(object_path, &fresh, principal, false, e);
                 let governors = self
                     .ctx
-                    .creation_gate_anchor(object_path, &fresh, principal, !fresh.contains_key("$owner"))
+                    .creation_gate_anchor(object_path, &fresh, principal, !fresh.contains_key("$owner"), false)
                     .map_err(gated)?;
                 // After the stateless refusals and the creation gate, in the JSON core's order: an
                 // unresolvable policy is a store fault, not a rule the caller can be told about earlier.
@@ -1131,6 +1136,18 @@ impl ExecCtx {
                 .opening_refused(rec, &held)
                 .map_err(|_| fault(std::io::Error::other("the declarations could not be judged")))?;
             kept.openable |= refused.as_ref().is_none_or(|o| o.names.len() < held.len());
+            // The names the next opening write opens. Under an equal owner's rule the others are opened in the end; a
+            // higher owner's leaves nothing to open.
+            let stay = refused.as_ref().map_or(&[][..], |o| &o.names[..]);
+            let mut opens: Vec<String> = held.iter().filter(|name| !stay.contains(name)).cloned().collect();
+            if opens.is_empty() && refused.as_ref().is_some_and(|o| !o.higher) {
+                opens = held;
+            }
+            if !opens.is_empty() {
+                let words = super::manage::unaccepted_matchers(rec, &opens);
+                kept.only_opening |= !words.is_empty() && self.may_take_only_opening(&rec.route);
+                kept.unaccepted.extend(words.into_iter().map(|w| format!("{w} on '{}'", rec.route)));
+            }
             if let Some(overlapped) = refused {
                 kept.higher_owner = Some(kept.higher_owner == Some(true) || overlapped.higher);
                 kept.remove_only |= overlapped.remove_only;
@@ -2893,7 +2910,7 @@ impl ExecCtx {
             // governed anchor still passes the admission gate.
             let gated = |e: InvokeError| self.hidden_gate_refusal(object_path, &fresh, principal, verb_remove, e);
             let governors = self
-                .creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"))
+                .creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"), false)
                 .map_err(gated)?;
             // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
             // ADR-0062 Q3, ADR-0200), decided by `may_set_policy`.
@@ -3437,7 +3454,7 @@ impl ExecCtx {
         // ADR-0085), for an ownerless stored object: the anchor's `write` policy admits
         // the writer. No-op once it is owned.
         let gated = |e: InvokeError| self.hidden_gate_refusal(path, current, principal, removal, e);
-        let governors = self.creation_gate_anchor(path, current, principal, false).map_err(gated)?;
+        let governors = self.creation_gate_anchor(path, current, principal, false, false).map_err(gated)?;
         // Object-level write gate on the EFFECTIVE policy (own, inherited, or
         // default) for an already-owned object; an unowned object's first
         // writer owns it (the creation gate above governs the tree case).
@@ -5855,6 +5872,66 @@ impl ExecCtx {
         }
     }
 
+    /// May `who` publish to `topic`? The one decision for every verb's event, on the record stored now
+    /// (ADR-0223 D2 to D8). `creating` says the frame is creating the object and has not stored it. `Ok(true)`
+    /// says nothing was stored, so an event that waits for the commit is judged again after it.
+    pub(crate) fn check_publish(
+        &self,
+        topic: &str,
+        who: &Publishing,
+        creating: bool,
+    ) -> std::result::Result<bool, InvokeError> {
+        let span = crate::telemetry::facade::policy_span();
+        let _entered = span.enter();
+        let verdict = self
+            .store
+            .get_attrs(topic)
+            .map_err(|e| store_fault(topic, "read", &e))
+            .and_then(|attrs| self.publish_verdict(topic, &attrs, who, creating).map(|()| attrs.is_empty()));
+        match &verdict {
+            Ok(_) => crate::telemetry::facade::record_policy_allow(&span),
+            Err(_) => {
+                crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy)
+            }
+        }
+        verdict
+    }
+
+    /// [`Self::check_publish`] over `attrs`, the record at `topic`, or an empty one.
+    fn publish_verdict(
+        &self,
+        topic: &str,
+        attrs: &crate::store::Attrs,
+        who: &Publishing,
+        creating: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        let unreadable = || InvokeError::Unavailable("the governing policy could not be resolved".to_string());
+        let effective = self.effective_object_policy_checked(topic, attrs).map_err(|_| unreadable())?;
+        let list = effective.publish_list().map_err(|_| unreadable())?;
+        let list = list.as_ref().unwrap_or(&self.publish_default);
+        // With nothing stored and no anchor the path has no owner, unless this frame is creating it (ADR-0223 D6).
+        let ownerless = attrs.is_empty() && matches!(effective.source, PolicySource::Default);
+        let owner: &str = match (ownerless, creating) {
+            (false, _) => &effective.owner,
+            (true, true) => who.principal.label(),
+            (true, false) => crate::store::UNMATCHABLE_OWNER,
+        };
+        if list.admits(who, owner, Some(&effective.ctx_attrs)) {
+            return Ok(());
+        }
+        let refused = InvokeError::Forbidden("may not publish to this topic".to_string());
+        if attrs.is_empty() {
+            return Err(if effective.allows_read(&who.principal) { refused } else { InvokeError::NotFound });
+        }
+        // A non-reader is answered as the same publish with nothing stored would be (ADR-0223 D8).
+        Err(self.hide_unreadable(&effective, attrs, &who.principal, refused, || {
+            match self.publish_verdict(topic, &crate::store::Attrs::new(), who, false) {
+                Ok(()) => InvokeError::NotFound,
+                Err(e) => e,
+            }
+        }))
+    }
+
     /// Creation-admission gate for a governed tree (ADR-0062 rule 5), extended by
     /// ADR-0085's governed-creation gate: a FIRST write (object creation) at a
     /// path under a marked anchor requires that anchor's `write` policy to admit
@@ -5868,7 +5945,8 @@ impl ExecCtx {
     /// verb write never creates one at all: it is refused at commit).
     ///
     /// A no-op — `Ok(())` — when the object already exists (owned). When NO
-    /// marked anchor governs the path: with `RESTACT_GOVERNED_CREATION` off (the
+    /// marked anchor governs the path, a path with nothing stored is first asked
+    /// of `RESTACT_CREATION_ALLOW` (ADR-0085 D8). Then: with `RESTACT_GOVERNED_CREATION` off (the
     /// default), today's ungated first-writer-owns, byte-identical to before
     /// ADR-0085; when on, admitted only if `incoming_has_policy` (self-anchoring),
     /// else refused `403` (branch 3, ADR-0085 D1/D5 — no anchor exists to mirror
@@ -5886,18 +5964,22 @@ impl ExecCtx {
         principal: &Principal,
         incoming_has_policy: bool,
     ) -> std::result::Result<(), InvokeError> {
-        self.creation_gate_anchor(object_path, current, principal, incoming_has_policy).map(drop)
+        self.creation_gate_anchor(object_path, current, principal, incoming_has_policy, false).map(drop)
     }
 
     /// [`check_creation_gate`](Self::check_creation_gate), answering the marked anchor it decided
     /// against (`None` for an owned object, which it does not walk, and where no anchor governs) and,
     /// for a creation the ancestor-creation guard covers, the parents below it with nothing stored.
+    ///
+    /// `server_write` is the server's own write (a startup seed, a host-managed row), which the creation list is not
+    /// asked about (ADR-0085 D8). A request or a verb frame never passes it.
     pub(crate) fn creation_gate_anchor(
         &self,
         object_path: &str,
         current: &crate::store::Attrs,
         principal: &Principal,
         incoming_has_policy: bool,
+        server_write: bool,
     ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
         // Only a genuine first write (no owner yet) is creation; an owned object's
         // writes are gated by the ordinary write path. `$owner` present ⇒ exists.
@@ -5916,6 +5998,12 @@ impl ExecCtx {
             .walk_governing_ancestors(object_path, Some(&mut visit))
             .map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
         let Some((anchor, a_attrs)) = anchor else {
+            // ADR-0085 D8: asked only where nothing is stored, so an ownerless stored object is no creation.
+            if current.is_empty() && !server_write && !allow_list_admits(self.creation_allow.as_deref(), principal) {
+                return Err(InvokeError::Forbidden(format!(
+                    "creating '{object_path}' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)"
+                )));
+            }
             // Ungoverned: today's first-writer-owns, UNLESS the governed-creation
             // gate (ADR-0085) is on and the creating write doesn't self-anchor.
             if self.governed_creation && !incoming_has_policy {
@@ -6116,6 +6204,9 @@ impl std::ops::Deref for CtxAttrs<'_> {
     }
 }
 
+/// The record that governs an object cannot be read, so nothing it would say is in force.
+struct UnreadablePolicy;
+
 /// The effective object policy for a path (ADR-0062): the record that governs
 /// plus the identity its `owner`/`prop:` matchers resolve against (the object's
 /// own for a self/default policy, the ANCHOR's for an inherited one). Borrows the
@@ -6130,6 +6221,21 @@ pub(crate) struct EffectivePolicy<'a> {
 }
 
 impl<'a> EffectivePolicy<'a> {
+    /// The governing record's `publish` list (ADR-0223 D6): the own `$policy` or the anchor's, taken whole.
+    /// `Ok(None)` leaves the host default in force; an unreadable record leaves nothing in force.
+    fn publish_list(&self) -> Result<Option<crate::policy::PublishList>, UnreadablePolicy> {
+        match self.source {
+            PolicySource::SelfPolicy | PolicySource::Inherited(_) => self
+                .ctx_attrs
+                .str_of("$policy")
+                .and_then(crate::store::parse_object_policy)
+                .map(|record| record.publish)
+                .ok_or(UnreadablePolicy),
+            PolicySource::Default => Ok(None),
+            PolicySource::Unresolvable => Err(UnreadablePolicy),
+        }
+    }
+
     /// The deny-all outcome (restact#205): empty `read`/`write`/`delete` lists admit
     /// no one, so a store fault or corrupt record fails closed.
     fn unresolvable(own_attrs: &'a crate::store::Attrs) -> Self {
@@ -6467,6 +6573,13 @@ fn wall_check(deadline: Option<std::time::Instant>) -> std::result::Result<(), I
         return Err(InvokeError::Timeout);
     }
     Ok(())
+}
+
+/// Whether the governance walk stops at a record with these attributes, its `$policy` covering what is below
+/// (ADR-0062).
+pub(crate) fn governs_descendants(record: &crate::store::Attrs) -> bool {
+    record.contains_key("$policy")
+        && matches!(Governance::of(&std::rc::Rc::new(record.clone()), true).0, Governance::Anchor(_))
 }
 
 /// How the governance walk reads one ancestor record. It is judged once, when the record is read.
@@ -6995,6 +7108,10 @@ struct KeptRules {
     higher_owner: Option<bool>,
     /// A higher owner's rule stays in the way even with the same read list.
     remove_only: bool,
+    /// The stored matchers to correct before the rules the detail says to open can be opened, each with its place.
+    unaccepted: Vec<String>,
+    /// A verb with such a matcher may take no write that corrects it.
+    only_opening: bool,
 }
 
 /// The verbs among `recs` a delete may not remove: the elevated ones, or every one where the request asked.
@@ -7096,12 +7213,28 @@ fn blocked_cascade_refusal(
             ),
             None => format!("On each verb in restact_blocking_verbs, {open}. Then delete the object."),
         };
-        // Only a kept verb needs the object again: the write that opens a closed rule is admitted without it.
-        let create = if holds_object || !elevated { "" } else { "Create the object again first. " };
+        // The write that opens a closed rule is admitted without the object; a verb delete and any other write are not.
+        let deletes_code = elevated || ruled_by.higher_owner == Some(false);
+        let create = !holds_object && (deletes_code || !ruled_by.unaccepted.is_empty());
+        let correct = match super::manage::correct_first(&ruled_by.unaccepted, ruled_by.only_opening) {
+            none if none.is_empty() => none,
+            step if create => format!("Then {step}"),
+            step => format!("First, {step}"),
+        };
+        // A correction changes what the overlap rule compares, so a rule in the way of the opening may refuse it too.
+        let correct = if correct.is_empty() || ruled_by.higher_owner.is_none() {
+            correct
+        } else {
+            format!(
+                "{correct}Where another verb's rule refuses that correction, that rule has to be out of the way first, \
+                 as described next. "
+            )
+        };
+        let create = if create { "Create the object again first. " } else { "" };
         return InvokeError::BlockedByVerbs {
             detail: format!(
                 "{outcome}: {why}, '{first}' first. This is not retryable: resubmitting the request unchanged will \
-                 not succeed. {create}{steps}"
+                 not succeed. {create}{correct}{steps}"
             ),
             verbs,
         };
@@ -7565,6 +7698,7 @@ mod tests {
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
+            anonymous_code: false,
             http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,
@@ -7586,6 +7720,7 @@ mod tests {
             data_properties: vec![prop.into()],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             elevated: None,
             paused: false,
             code_fault: None,
@@ -11814,13 +11949,10 @@ mod tests {
                 &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"])), ("body", "x")],
             );
             assert!(exec.object_get("ws/open", &bob()).is_some(), "own public-read policy wins over the anchor");
-            // The `{}` opt-out (own empty policy) restores the DEFAULT (public read) for
-            // that child, escaping the governing anchor.
-            seed(&exec, "ws/optout", "alice", &[("$policy", "{}"), ("body", "y")]);
-            assert!(
-                exec.object_get("ws/optout", &bob()).is_some(),
-                "an explicit `{{}}` own policy opts the child out of governance (back to default public-read)"
-            );
+            // A stored own policy that names no `read` still beats the anchor, and admits only the child's owner.
+            seed(&exec, "ws/closed", "bob", &[("$policy", "{}"), ("body", "y")]);
+            assert!(exec.object_get("ws/closed", &bob()).is_some(), "the child's own owner reads it");
+            assert!(exec.object_get("ws/closed", &alice()).is_none(), "the anchor's owner does not");
         }
         fn creation_gate_admits_editor_denies_stranger() {
             let exec = exec_inherit();
@@ -12029,7 +12161,7 @@ mod tests {
             exec.object_put("zzz/pre-existing", &alice(), a, None)
                 .expect("a write to an already-owned object skips the creation gate entirely");
         }
-        /// (a) The anchor's own owner may rewrite AND clear (`{}`) its marked `$policy`.
+        /// (a) The anchor's own owner may rewrite its marked `$policy` AND clear the mark.
         fn adr64_anchor_owner_may_rewrite_and_clear_marked_policy() {
             let exec = exec_inherit();
             seed(
@@ -12046,10 +12178,10 @@ mod tests {
             );
             exec.object_put("ws", &alice(), rewrite, None)
                 .expect("the anchor's own owner may rewrite its marked $policy");
-            // Clear: alice may also `{}`-clear it.
+            // Clear: alice may also drop the mark.
             let mut clear = BTreeMap::new();
-            clear.insert("$policy".to_string(), serde_json::Value::from("{}".to_string()));
-            exec.object_put("ws", &alice(), clear, None).expect("the anchor's own owner may clear its marked $policy");
+            clear.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
+            exec.object_put("ws", &alice(), clear, None).expect("the anchor's own owner may clear its mark");
         }
         crate::tests::test_support::run_cases!(
             governed_creation_blob_create_refuses_ungoverned_under_gate,
@@ -12088,9 +12220,9 @@ mod tests {
                     "a write-admitted non-owner must be Forbidden from rewriting the anchor's own $policy, got {other:?}"
                 ),
             }
-            // bob attempts to `{}`-clear it — also denied.
+            // bob attempts to clear it — also denied.
             let mut clear = BTreeMap::new();
-            clear.insert("$policy".to_string(), serde_json::Value::from("{}".to_string()));
+            clear.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
             match exec.object_put("ws", &bob(), clear, None) {
                 Err(InvokeError::Forbidden(_)) => {}
                 other => panic!(

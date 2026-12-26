@@ -49,7 +49,10 @@ def compose(verb: str, input: str = "") -> str:
     ...
 
 def publish(topic: str, name: str, data: str = "") -> None:
-    """Publish an event on a topic. The verb needs the event grant."""
+    """Publish an event on a topic, an object path.
+
+    The verb needs the event grant, and the object's publish list (without one, the server's default) must admit it.
+    """
     ...
 
 class ObjShape:
@@ -216,7 +219,7 @@ class Caller:
         ...
 
     def invoker(self) -> Optional[str]:
-        """The subject that invoked the verb when the verb has the invoker grant, else None."""
+        """The principal the whole call tree runs for, or None when nobody is signed in. Ends the verb with `forbidden` when it was deployed without the invoker grant or may not ask here."""
         ...
 
     def claim(self, name: str) -> Optional[str]:

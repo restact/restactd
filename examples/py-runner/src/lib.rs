@@ -38,8 +38,8 @@
 //!     (ADR-0027); `caller.subject()` / `caller.is_anonymous()` / `caller.roles()`
 //!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` /
 //!     `caller.actor()` / `caller.invoker()` → the `identity` interface.
-//!     Read-only and ungated (no grant), like `log`; `invoker()` is None unless the
-//!     verb was deployed with the invoker grant.
+//!     Read-only and ungated (no grant), like `log`, except `invoker()`: the host ends the
+//!     verb unless it has the invoker grant and every call down to it passes the originator on.
 //!   * `obj.get_bytes()` / `obj.get_bytes_at(path)` → `BinaryValue(content_type, data)` or
 //!     `None`, capped by the host (ADR-0126).
 //!   * `llm` is a third host dataclass; `llm.complete(request)` takes one dict and returns a
@@ -1065,8 +1065,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "claim" if on(CALLER_INSTANCE) => {
             with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(identity::claim(&n))))
         }
-        // caller.invoker() (ADR-0084): None unless deployed with the invoker grant; the host
-        // enforces that. caller.actor() (ADR-0109): ambient delegation actor.
+        // caller.invoker() (ADR-0084): the host refuses a read it does not allow, as a trap the
+        // guest cannot catch. caller.actor() (ADR-0109): ambient delegation actor.
         "invoker" if on(CALLER_INSTANCE) => {
             with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::invoker())))
         }

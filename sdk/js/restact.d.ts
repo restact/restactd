@@ -67,7 +67,10 @@ declare function apiRoot(): string;
 declare function compose(verb: string): string;
 declare function compose(verb: string, input: string): string;
 
-/** Publish an event on a topic. The verb needs the event grant. `data` is sent as text. */
+/**
+ * Publish an event on a topic, an object path. The verb needs the event grant, and the object's publish list (without
+ * one, the server's default) must admit it. `data` is sent as text.
+ */
 declare function publish(topic: string, name: string): void;
 declare function publish(topic: string, name: string, data: string): void;
 
@@ -238,7 +241,7 @@ interface RestactCaller {
   groups(): string[];
   /** One scalar claim from the caller's token, or undefined when it is not there. */
   claim(name: string): string | undefined;
-  /** The principal the whole call tree runs for. Undefined unless the verb was deployed with the invoker grant. */
+  /** The principal the whole call tree runs for, or undefined when nobody is signed in. Ends the verb with `forbidden` when it was deployed without the invoker grant or may not ask here. */
   invoker(): string | undefined;
   /** `"delegated"` when a delegation bounds the call and the host does not disclose real identifiers, the actor's id on one that does, or undefined when no delegation applies. */
   actor(): string | undefined;
