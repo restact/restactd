@@ -400,6 +400,11 @@ impl Subject {
         }
     }
 
+    /// Whether a `PUT …/props` may hold the matcher `word`.
+    pub(crate) fn accepted_in_props(word: &str) -> bool {
+        Subject::try_parse(word).is_some_and(|s| !s.has_blank_name())
+    }
+
     /// Whether this is a `sub:`, `role:`, `group:`, `scope:` or `claim:` matcher with a blank name.
     pub(crate) fn has_blank_name(&self) -> bool {
         match self {

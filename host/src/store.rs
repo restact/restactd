@@ -692,6 +692,15 @@ impl PropertyDefRecord {
         Self { default: d.default.clone(), ..Self::without_default(d) }
     }
 
+    /// `d` as `GET …/props` shows it: every stored word, a matcher this host does not know included.
+    pub(crate) fn as_stored(d: &PropertyDef) -> Self {
+        let acl = AclRecord {
+            read: crate::policy::render_stored_subjects(&d.acl.read),
+            write: crate::policy::render_stored_subjects(&d.acl.write),
+        };
+        Self { acl, ..Self::from_def(d) }
+    }
+
     /// [`PropertyDefRecord::from_def`] for a surface that shows no `default`, so none is copied.
     pub(crate) fn without_default(d: &PropertyDef) -> Self {
         Self {

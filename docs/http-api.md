@@ -1077,7 +1077,9 @@ limits are not held: a `write` list or `final` goes with its declaration, withou
 binding, a `DELETE` of an object is held by the same rules while objects are stored below it
 ([Data plane](#data-plane-the-noun)). Where the write that opens a rule would itself be refused for overlapping
 another verb's ([Overlapping declarations](#overlapping-declarations)), the `detail` says so and what to do instead,
-without naming the other verb. A higher owner has to remove its rule, or give it the same `read` list where both are
+without naming the other verb. Where the stored declarations hold a matcher the server does not accept, that write
+would repeat it and be refused, so the `detail` names the matcher and says that whoever may write the declarations has
+to correct it first. A higher owner has to remove its rule, or give it the same `read` list where both are
 `instance` rules and that rule covers every object of yours; opening theirs is not enough. Where an object `DELETE` is
 held by two overlapping rules, and one is open or both are `instance` rules with the same `read` list, first delete one
 verb's code, the open one if there is one, then open the rule that stays. Two overlapping closed rules that differ, or

@@ -1136,6 +1136,10 @@ impl ExecCtx {
                 .opening_refused(rec, &held)
                 .map_err(|_| fault(std::io::Error::other("the declarations could not be judged")))?;
             kept.openable |= refused.as_ref().is_none_or(|o| o.names.len() < held.len());
+            if refused.is_none() {
+                let words = super::manage::unaccepted_matchers(rec, &held);
+                kept.unaccepted.extend(words.into_iter().map(|w| format!("{w} on '{}'", rec.route)));
+            }
             if let Some(overlapped) = refused {
                 kept.higher_owner = Some(kept.higher_owner == Some(true) || overlapped.higher);
                 kept.remove_only |= overlapped.remove_only;
@@ -6999,6 +7003,8 @@ struct KeptRules {
     higher_owner: Option<bool>,
     /// A higher owner's rule stays in the way even with the same read list.
     remove_only: bool,
+    /// The stored matchers to correct before the rules the overlap rule lets open can be opened, each with its place.
+    unaccepted: Vec<String>,
 }
 
 /// The verbs among `recs` a delete may not remove: the elevated ones, or every one where the request asked.
@@ -7100,12 +7106,18 @@ fn blocked_cascade_refusal(
             ),
             None => format!("On each verb in restact_blocking_verbs, {open}. Then delete the object."),
         };
-        // Only a kept verb needs the object again: the write that opens a closed rule is admitted without it.
-        let create = if holds_object || !elevated { "" } else { "Create the object again first. " };
+        // The write that opens a closed rule is admitted without the object; a verb delete and any other write are not.
+        let create = !holds_object && (elevated || !ruled_by.unaccepted.is_empty());
+        let correct = match super::manage::correct_first(&ruled_by.unaccepted) {
+            none if none.is_empty() => none,
+            step if create => format!("Then {step}"),
+            step => format!("First, {step}"),
+        };
+        let create = if create { "Create the object again first. " } else { "" };
         return InvokeError::BlockedByVerbs {
             detail: format!(
                 "{outcome}: {why}, '{first}' first. This is not retryable: resubmitting the request unchanged will \
-                 not succeed. {create}{steps}"
+                 not succeed. {create}{correct}{steps}"
             ),
             verbs,
         };

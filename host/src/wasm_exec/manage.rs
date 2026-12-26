@@ -45,7 +45,8 @@ fn overlap_of(other: Declaration, own_shared: &HashSet<&str>) -> DeclarationOver
 }
 
 /// Whether `written` declares exactly the names of `stored`, each as stored except that a closed one may become
-/// `instance` with `read: ["public"]`, and at least one does. A stored reserved name declares nothing.
+/// `instance` with `read: ["public"]`, and at least one does. A stored reserved name declares nothing. A stored
+/// matcher this host does not know equals nothing a write may hold.
 pub(crate) fn only_opens(stored: &[PropertyDefRecord], written: &[PropertyDefRecord]) -> bool {
     let sorted = |props: &[PropertyDefRecord]| {
         let mut defs: Vec<PropertyDef> = props.iter().map(PropertyDefRecord::to_def).collect();
@@ -57,7 +58,7 @@ pub(crate) fn only_opens(stored: &[PropertyDefRecord], written: &[PropertyDefRec
     if stored.len() != written.len() {
         return false;
     }
-    let rendered = |d: &PropertyDef| serde_json::json!(PropertyDefRecord::from_def(d));
+    let rendered = |d: &PropertyDef| serde_json::json!(PropertyDefRecord::as_stored(d));
     let mut opened = false;
     for (was, now) in stored.into_iter().zip(written) {
         if rendered(&was) == rendered(&now) {
@@ -292,8 +293,43 @@ fn quoted_names(names: &[String]) -> String {
     list
 }
 
+/// The stored matchers no `PUT …/props` may hold that the write opening the names `held` of `rec` would repeat, each
+/// with its place. That write replaces only the `read` lists of those names.
+pub(super) fn unaccepted_matchers(rec: &DeploymentRecord, held: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    for p in rec.data_properties.iter().filter(|p| !is_reserved_property(&p.name)) {
+        let read: &[String] = if held.contains(&p.name) { &[] } else { &p.acl.read };
+        for (list, words) in [("read", read), ("write", &p.acl.write[..])] {
+            for word in words.iter().filter(|w| !crate::policy::Subject::accepted_in_props(w)) {
+                let word: String = word.chars().flat_map(char::escape_default).take(64).collect();
+                found.push(format!("'{word}' in the {list} list of '{}'", p.name));
+            }
+        }
+    }
+    found
+}
+
+/// The step before an opening write that would repeat the matchers `unaccepted`; nothing where there is none.
+pub(super) fn correct_first(unaccepted: &[String]) -> String {
+    let Some(named) = unaccepted.first() else { return String::new() };
+    let more = match unaccepted.len() - 1 {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "whoever may write the declarations has to correct each matcher this server does not accept, because a PUT \
+         that repeats it is refused: {named}{more}. "
+    )
+}
+
 /// Why closed declarations may not go (ADR-0222). It names the properties, and no verb, object, owner or value.
-fn closed_rules_detail(write: DroppingWrite, names: &[String], overlapped: Option<&Overlapped>) -> String {
+/// `unaccepted` are the [`unaccepted_matchers`] of the verb.
+fn closed_rules_detail(
+    write: DroppingWrite,
+    names: &[String],
+    overlapped: Option<&Overlapped>,
+    unaccepted: &[String],
+) -> String {
     let list = quoted_names(names);
     let one = names.len() == 1;
     let is = if one { "is" } else { "are" };
@@ -308,9 +344,13 @@ fn closed_rules_detail(write: DroppingWrite, names: &[String], overlapped: Optio
     };
     let (rules, these, named) =
         if one { ("its rule", "this rule", "that name") } else { ("their rules", "these rules", "those names") };
+    let first = match correct_first(unaccepted) {
+        none if none.is_empty() => "First".to_string(),
+        step => format!("First, {step}Then"),
+    };
     let way_on = match overlapped {
         None => format!(
-            "First GET /act/<verb>/props and PUT that list back with its ETag as If-Match, changing only {these} to \
+            "{first} GET /act/<verb>/props and PUT that list back with its ETag as If-Match, changing only {these} to \
              scope instance and read [\"public\"] and leaving every other name and field as it is, because a PUT \
              replaces the whole list; everyone who may read an object can then read a value it holds under {named}. \
              Then {then}."
@@ -456,7 +496,7 @@ impl ExecCtx {
             .data_properties
             .iter()
             .map(|p| match p.to_def() {
-                def if def.closed() && held.contains(&p.name) => PropertyDefRecord::from_def(&open_form(def)),
+                def if def.closed() && held.contains(&p.name) => PropertyDefRecord::as_stored(&open_form(def)),
                 _ => p.clone(),
             })
             .collect();
@@ -1290,25 +1330,14 @@ impl WasmtimeExecutor {
             return Ok(None);
         }
         let overlapped = self.ctx.opening_refused(rec, &held)?;
-        Ok(Some(closed_rules_detail(write, &held, overlapped.as_ref())))
+        let unaccepted = unaccepted_matchers(rec, &held);
+        Ok(Some(closed_rules_detail(write, &held, overlapped.as_ref(), &unaccepted)))
     }
 
     /// Read a verb's declared data properties (the `props` property).
     pub fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         let (op, v) = split_route(route);
-        self.ctx.registry.resolve(op, v).map(|dv| {
-            dv.data_properties
-                .iter()
-                .map(|p| {
-                    // Every stored word reads back, a matcher this host does not know included.
-                    let acl = crate::store::AclRecord {
-                        read: crate::policy::render_stored_subjects(&p.acl.read),
-                        write: crate::policy::render_stored_subjects(&p.acl.write),
-                    };
-                    PropertyDefRecord { acl, ..PropertyDefRecord::from_def(p) }
-                })
-                .collect()
-        })
+        self.ctx.registry.resolve(op, v).map(|dv| dv.data_properties.iter().map(PropertyDefRecord::as_stored).collect())
     }
 
     /// Replace a verb's declared data properties (the `props` property), keeping

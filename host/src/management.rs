@@ -988,7 +988,7 @@ fn reads_to_remove(
 fn stored_props(state: &AppState, route: &str) -> Option<Vec<store::PropertyDefRecord>> {
     let rec = state.store.deployment(&crate::registry::canonical_route(route)).ok().flatten()?;
     let defs = rec.data_properties.iter().filter(|p| !crate::wasm_exec::props::is_reserved_property(&p.name));
-    Some(defs.map(|p| store::PropertyDefRecord::from_def(&p.to_def())).collect())
+    Some(defs.map(|p| store::PropertyDefRecord::as_stored(&p.to_def())).collect())
 }
 
 /// Whether [`opens_reserved_verb`] reads the store for `route`: the registry alone says so.
