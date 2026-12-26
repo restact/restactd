@@ -66,7 +66,9 @@ Both kinds fire **through the `Executor` seam** (`exec.invoke`, on the blocking 
 `wasm_limiter` permit like any HTTP invocation) — the load-bearing choice: authorization re-check,
 limits, **quota debit to the registrant** (the principal `invoke` meters), and **process isolation**
 (`RESTACT_ISOLATION=process` workers, captured-event republish) all apply with zero special-casing.
-Pre-gated on the registrant's quota; errors logged + swallowed (the hook precedent). The payload is
+Pre-gated on the registrant's quota; errors logged + swallowed (the hook precedent). A firing whose registrant the
+operator refuses ([ADR-0225](0225-an-operator-can-refuse-a-subject.md)) does not start: it is recorded as an `error` with
+the code `unavailable`, and the registration stays. The payload is
 host-constructed JSON (`{"event","schedule"/"subscription","target",…}` / the event's
 topic/name/data/seq) — informational, granting nothing. Under
 [ADR-0120](0120-event-and-hook-integrity.md) the delivered `data` carries the host's

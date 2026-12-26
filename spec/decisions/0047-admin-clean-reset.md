@@ -44,7 +44,8 @@ process, delete the durable state, start the process"** — without restarting:
   (id uniqueness), the registered script runners, which stay loaded, and the disk compile cache (keyed by hash of
   immutable bytes, so it can never serve wrong code; [ADR-0168](0168-loaded-component-cache-byte-bound.md)), and the
   per-key lock stripes (`coordinator.rs`'s fixed striped array, ADR-0053; it is never cleared, so
-  an in-flight frame's lock stays valid). Auth config, feature flags, and
+  an in-flight frame's lock stays valid), and the list of refused subjects, which is the operator's
+  and not a tenant's ([ADR-0225](0225-an-operator-can-refuse-a-subject.md)). Auth config, feature flags, and
   limiters are untouched.
 - **Gating**: OFF by default — without `RESTACT_ADMIN_RESET` the route (OPTIONS included) answers
   404, indistinguishable from no route. The env var's value is a comma-separated OR-list of the

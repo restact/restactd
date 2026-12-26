@@ -337,9 +337,11 @@ it carries no `actor`.
 
 - **Schedules and subscriptions** stay with their registrant and keep firing as the registrant
   (ADR-0045). Moving them would make `to`'s authority back standing work that `from` set up, which
-  is that hazard again. A departed registrant's firings can be stopped by reowning the *target*
-  verb and narrowing its `execute` policy, or deleting it. Removing the registration itself has no
-  operator path short of `/admin/reset` (residual risk 2; restact#271).
+  is that hazard again. A departed registrant's firings stop when the operator refuses the
+  registrant (`restactd subject refuse`, [ADR-0225](0225-an-operator-can-refuse-a-subject.md)), or
+  one at a time by reowning the *target* verb and narrowing its `execute` policy, or deleting it.
+  Removing the registration itself has no operator path short of `/admin/reset` (residual risk 2;
+  restact#271).
 - **Grants and sub-tokens** (ADR-0109, ADR-0092) are the subject's own credentials. They are
   evaluated live against current ownership, so a grant from `from` covers nothing that has moved,
   and they expire.
@@ -477,9 +479,10 @@ The item numbers are cited by code and tests; they are stable labels.
    may then create one at that path and own it (first-writer-owns). Neither the giver's code nor
    its authority passes to the recreator, so this is not a transfer. Sharing also remains: a share
    lends access, never the owner identity.
-2. **A departed registrant's schedules and subscriptions keep firing as it.** Reown does not stop
-   them. The partial recovery is reowning the target and narrowing its `execute` policy, or deleting
-   it. Removing the registration itself needs `/admin/reset`. Tracked in restact#271.
+2. **A departed registrant's schedules and subscriptions keep firing as it** until the operator
+   refuses the registrant with `restactd subject refuse`
+   ([ADR-0225](0225-an-operator-can-refuse-a-subject.md)). Reown does not stop them. Removing the
+   registrations themselves needs `/admin/reset`. Tracked in restact#271.
 3. **A departed owner's secret slots stay frozen**, except through `/admin/reset`. A moved connector
    cannot splice them until rewired. Also restact#271.
 4. **Reown is not atomic across items.** A failure part-way leaves a partial move; the response's

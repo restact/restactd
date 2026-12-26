@@ -205,7 +205,9 @@ the actor's own principal does not admit a delegated request.
 flight completes. A server MAY cache grant state for at most the advertised `revocationLatencySeconds` (D12),
 but a cached copy that shows no exchange is never trusted: it is re-read before a refusal for that reason and
 before the actor rule applies. On a multi-node backend ([ADR-0050](0050-postgres-active-active-backend.md))
-grants live in the shared store.
+grants live in the shared store. A grant whose subject or actor the operator refuses
+([ADR-0225](0225-an-operator-can-refuse-a-subject.md)) is not live for a request, an exchange or installed work, and it
+still counts as live for the rule that keeps its actor from minting (D7).
 
 **Why the stored grant is authoritative.** Whoever holds the signing key can already mint ordinary bearers for
 any subject, so a forged delegated token gains nothing. It must still name a live grant whose subject and
@@ -693,10 +695,11 @@ enforcement site is attacked by mutation (a check that is deleted must fail a ca
 2. **Role snapshots go stale.** A role removed after a grant was created or last renewed keeps working until
    the grant expires or is renewed. This is worst with an external OIDC provider, but HS256 and brokered tokens
    are snapshots too, and grants lengthen the window to the grant's lifetime (up to 30 days).
-3. **No user directory.** Removing a user does not revoke their grants; their agent keeps acting for them until
-   expiry. The operator's remedy is the off switch (D12), which fails closed and revokes every grant, client
-   secrets included. Rotating the signing key stops principal actors' tokens but does **not** stop client
-   actors, whose secrets do not depend on the key. Per-subject operator revocation is not provided.
+3. **No user directory.** Removing a user at the identity provider does not revoke their grants; their agent keeps
+   acting for them until expiry, or until the operator refuses the user or the agent with `restactd subject refuse`
+   ([ADR-0225](0225-an-operator-can-refuse-a-subject.md)). The off switch (D12) fails closed and revokes every grant,
+   client secrets included. Rotating the signing key stops principal actors' tokens but does **not** stop client
+   actors, whose secrets do not depend on the key.
 4. **Signing key required.** An external-OIDC-only deployment must also set `RESTACT_JWT_SECRET` to offer
    delegation.
 5. **Trusted-header deployments.** A request carrying both the proxy's identity headers and a delegated token is
