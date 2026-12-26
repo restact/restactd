@@ -195,10 +195,21 @@ struct World {
 
 impl World {
     async fn new(inner: Arc<dyn Store>, tag: &str, inheritance_on: bool, runner: Option<&str>) -> World {
+        World::signing_in(inner, tag, inheritance_on, runner, Some(SECRET)).await
+    }
+
+    /// `secret` is `None` for a host without sign-in.
+    async fn signing_in(
+        inner: Arc<dyn Store>,
+        tag: &str,
+        inheritance_on: bool,
+        runner: Option<&str>,
+        secret: Option<&[u8]>,
+    ) -> World {
         let store = FaultStore::new(inner);
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_policy_inheritance(inheritance_on);
-        let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), secret.map(<[u8]>::to_vec), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store.clone();
         st.policy_inheritance = inheritance_on;
@@ -550,6 +561,46 @@ async fn meta_policy_names_the_folder_the_readers_come_from() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong answers:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// With folder rules off nothing above decides who writes, so a permitted write reads no folder. A refused
+/// writer is answered by whether they may read, which the folders do decide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_permitted_write_reads_no_folder() {
+    let closed = r#"{"read":["owner"],"inherit":["read"]}"#;
+    for b in backends() {
+        let n = b.name;
+        for signing_in in [false, true] {
+            let tag = tag_for("rv");
+            let _scratch = b.scratch(&tag);
+            let secret = signing_in.then_some(SECRET);
+            let w = World::signing_in(b.store.clone(), &tag, false, None, secret).await;
+            let root = w.root();
+            let x = w.arrange(&root, &row("open", Some(closed), None, EVERYONE).x_owned_by(Some("anonymous")));
+            let uri = format!("/act/{x}");
+            let folders = [format!("{root}/f/g"), format!("{root}/f")];
+            let fail = || folders.iter().for_each(|f| w.store.fail_get_attrs(f));
+            if !signing_in {
+                fail();
+                let before = w.store.injected();
+                for kind in ["application/json", "text/plain"] {
+                    let extra = [("content-type", kind)];
+                    let (s, t) = w.send("PUT", &uri, "anonymous", &extra, r#"{"k":"new"}"#).await;
+                    assert!(s.is_success(), "[{n}] {kind}: {s} {t}");
+                }
+                assert_eq!(w.store.injected(), before, "[{n}] a folder was read for a permitted write");
+                continue;
+            }
+            for (who, want) in [("bob", StatusCode::NOT_FOUND), ("alice", StatusCode::FORBIDDEN)] {
+                let (s, t) = w.send("PUT", &uri, who, &[], r#"{"k":"new"}"#).await;
+                assert_eq!(s, want, "[{n}] {who}: {t}");
+                fail();
+                let (s, t) = w.send("PUT", &uri, who, &[], r#"{"k":"new"}"#).await;
+                w.store.heal();
+                assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "[{n}] {who}, folders unreadable: {t}");
+            }
+        }
+    }
 }
 
 #[tokio::test]

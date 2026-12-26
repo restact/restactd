@@ -3071,7 +3071,7 @@ impl ExecCtx {
             };
             let policy_write_authorized = if incoming.contains_key("$policy")
                 || removes_policy
-                || (effective.judged_as_creation(&fresh, principal) && self.is_secret_mount_path(object_path))
+                || (self.is_secret_mount_path(object_path) && effective.judged_as_creation(&fresh, principal))
             {
                 // The hidden presentation alone asks the absent-path question (empty attrs); the stored
                 // object's own owner counts only when this write carries or removes `$policy`.
@@ -3852,7 +3852,7 @@ impl ExecCtx {
         if !current.is_empty() {
             policy.require_resolved()?;
             // Neither reader nor writer is told `not-found` before the gate does any work a free path would show.
-            if !policy.allows_read(principal) && !policy.allows_write(principal) {
+            if !policy.allows_write(principal) && !policy.allows_read(principal) {
                 return Err(remove_bytes_absent_object());
             }
         }
@@ -5835,15 +5835,23 @@ impl ExecCtx {
     }
 
     /// The policy a write or delete is judged by. Handed-down reading changes no such authority, so with folder
-    /// rules off nothing above an absent object is read either.
+    /// rules off nothing above is read for an absent object, its signed-in owner or a writer the defaults admit.
     pub(crate) fn write_policy_checked<'a>(
         &self,
         object_path: &str,
         own_attrs: &'a crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<EffectivePolicy<'a>, AnchorWalkError> {
-        if !self.policy_inheritance && own_attrs.is_empty() {
-            return Ok(self.effective_object_policy_from(own_attrs, Above::Nothing));
+        if !self.policy_inheritance && !own_attrs.contains_key("$policy") {
+            let mut own = self.effective_object_policy_from(own_attrs, Above::Nothing);
+            if own_attrs.is_empty() || self.owner_needs_no_walk(own_attrs, principal) {
+                return Ok(own);
+            }
+            // The default lists admit this caller whatever is above; only who reads could differ there.
+            if own.allows_write(principal) {
+                own.unwalked = Some(Box::new((self.clone(), object_path.to_string())));
+                return Ok(own);
+            }
         }
         self.policy_for_checked(object_path, own_attrs, principal)
     }
@@ -5883,6 +5891,7 @@ impl ExecCtx {
                 owner: std::borrow::Cow::Borrowed(owner),
                 ctx_attrs: CtxAttrs::Own(own_attrs),
                 handed: None,
+                unwalked: None,
                 source: PolicySource::SelfPolicy,
             };
         }
@@ -5894,6 +5903,7 @@ impl ExecCtx {
                     owner: std::borrow::Cow::Owned(owner),
                     ctx_attrs: CtxAttrs::Anchor(a_attrs),
                     handed: None,
+                    unwalked: None,
                     source: PolicySource::Inherited(anchor),
                 };
             }
@@ -5906,6 +5916,7 @@ impl ExecCtx {
             owner: std::borrow::Cow::Borrowed(owner),
             ctx_attrs: CtxAttrs::Own(own_attrs),
             handed,
+            unwalked: None,
             source: PolicySource::Default,
         }
     }
@@ -6456,6 +6467,8 @@ pub(crate) struct EffectivePolicy<'a> {
     ctx_attrs: CtxAttrs<'a>,
     /// Reading handed down from a folder above; where set it replaces `policy.read`, never write or delete.
     handed: Option<HandDown>,
+    /// Set where the walk above was not made: `read` is not known here, and asking makes the walk.
+    unwalked: Option<Box<(ExecCtx, String)>>,
     pub source: PolicySource,
 }
 
@@ -6468,6 +6481,7 @@ impl<'a> EffectivePolicy<'a> {
             owner: std::borrow::Cow::Borrowed("anonymous"),
             ctx_attrs: CtxAttrs::Own(own_attrs),
             handed: None,
+            unwalked: None,
             source: PolicySource::Unresolvable,
         }
     }
@@ -6476,6 +6490,10 @@ impl<'a> EffectivePolicy<'a> {
 impl EffectivePolicy<'_> {
     /// The `read` matchers as atoms, resolved against the record that supplied them.
     fn read_atoms(&self) -> Vec<crate::policy::ReadAtom> {
+        // Nobody, where `read` is not known.
+        if self.unwalked.is_some() {
+            return Vec::new();
+        }
         let Some(handed) = &self.handed else {
             return crate::policy::read_atoms(&self.policy.read, &self.owner, Some(&self.ctx_attrs));
         };
@@ -6501,6 +6519,12 @@ impl EffectivePolicy<'_> {
         Ok(())
     }
     pub(crate) fn allows_read(&self, p: &Principal) -> bool {
+        if let Some(unwalked) = &self.unwalked {
+            let (ctx, path) = &**unwalked;
+            let CtxAttrs::Own(own) = &self.ctx_attrs else { return false };
+            // Deny where the walk cannot tell.
+            return ctx.effective_object_policy(path, own).allows_read(p);
+        }
         let Some(handed) = &self.handed else {
             return self.policy.allows_read_ctx(p, &self.owner, Some(&self.ctx_attrs));
         };
