@@ -109,7 +109,7 @@ gate_checks() {
   fi
   case "$m" in
     implicit)
-      code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=zzz:yyy&kind=action&$WALL"
+      code "[$m] deploy on missing object -> 201" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=zzz:yyy&kind=action&$WALL"
       code "[$m] GET zzz -> 404 (nothing materializes it)" 404 -X GET "$B/act/zzz"
       # Implicit DELETE removes data only — a verb on the object survives.
       code "[$m] PUT zzz data -> 201"             201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/zzz"
@@ -118,13 +118,13 @@ gate_checks() {
       code "[$m] verb zzz:yyy survives delete"    200 -X GET "$B/act/zzz:yyy/code"
       ;;
     strict)
-      code "[$m] deploy on missing object -> 409" 409 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sss:do&kind=action&$WALL"
-      body "[$m] 409 carries object-binding code" "object-binding" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sss:do&kind=action&$WALL"
+      code "[$m] deploy on missing object -> 409" 409 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sss:do&kind=action&$WALL"
+      body "[$m] 409 carries object-binding code" "object-binding" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sss:do&kind=action&$WALL"
       code "[$m] create object first -> 201"      201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/sss"
-      code "[$m] deploy now succeeds -> 201"      201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sss:do&kind=action&$WALL"
-      code "[$m] re-deploy still 201"             201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sss:do&kind=action&$WALL"
-      code "[$m] second verb on same object 201"  201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sss:two&kind=action&$WALL"
-      code "[$m] unbound verb is exempt -> 201"   201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=:bulk&kind=action&$WALL"
+      code "[$m] deploy now succeeds -> 201"      201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sss:do&kind=action&$WALL"
+      code "[$m] re-deploy still 201"             201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sss:do&kind=action&$WALL"
+      code "[$m] second verb on same object 201"  201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sss:two&kind=action&$WALL"
+      code "[$m] unbound verb is exempt -> 201"   201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=:bulk&kind=action&$WALL"
       ;;
   esac
 }
@@ -135,7 +135,7 @@ refuse_cascade_checks() {
   local m="$1" u="$B/act/rcobj"
   body "[$m] discovery advertises delete-refuse-cascade" '"delete-refuse-cascade"' -X GET "$B/.well-known/restact"
   code "[$m] create rcobj" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$u"
-  code "[$m] deploy rcobj:do" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rcobj:do&kind=action&$WALL"
+  code "[$m] deploy rcobj:do" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=rcobj:do&kind=action&$WALL"
   code "[$m] DELETE of the verb's code with _cascade=refuse -> 400" 400 -X DELETE "$u:do/code?_cascade=refuse"
   body "[$m] ... naming the parameter" '"parameter":"_cascade"' -X DELETE "$u:do/code?%5Fcascade=refuse"
   code "[$m] PUT policy with _cascade=refuse -> 400" 400 -X PUT -H "$JA" -d '{"execute":["owner"]}' "$u:do/policy?_cascade=refuse"
@@ -163,7 +163,7 @@ refuse_cascade_checks() {
 core_smoke() {
   local m="$1"
   code "[$m] create backing object"     201 -X PUT -H "$JA" -d '{"seed":"1"}' "$B/act/core"
-  code "[$m] deploy core:echo (action)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=core:echo&kind=action&$WALL"
+  code "[$m] deploy core:echo (action)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=core:echo&kind=action&$WALL"
   body "[$m] invoke core:echo"          "hi" -X POST --data-binary 'echo hi' "$B/act/core:echo"
   code "[$m] data-plane PUT -> 201"     201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/cobj"
   body "[$m] data-plane GET"            '"k"' -X GET "$B/act/cobj"
@@ -195,40 +195,40 @@ fresh_key_gate() {
 
   # --- a concrete route: gated on the object it binds to --------------------
   code "[$L] alice creates+owns hq/one"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/hq/one"
-  code "[$L] bob fresh key on alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/one:evil&kind=action&$WALL"
-  body "[$L] 403 carries forbidden code"         '"restact_code":"forbidden"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/one:evil&kind=action&$WALL"
-  code "[$L] bob squats an absent deeper object -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/one/pages/p1:evil&kind=action&$WALL"
+  code "[$L] bob fresh key on alice's object -> 403" 403 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/one:evil&kind=action&$WALL"
+  body "[$L] 403 carries forbidden code"         '"restact_code":"forbidden"' -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/one:evil&kind=action&$WALL"
+  code "[$L] bob squats an absent deeper object -> 409" 409 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/one/pages/p1:evil&kind=action&$WALL"
   code "[$L] nothing was registered -> 404"      404 -X GET "$B/act/hq/one:evil/code"
-  code "[$L] alice (owner) may define -> 201"    201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/one:ok&kind=action&$WALL"
+  code "[$L] alice (owner) may define -> 201"    201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/one:ok&kind=action&$WALL"
 
   # --- wildcard-rooted engine verbs: gated on the CONCRETE ancestor ---------
-  code "[$L] wildcard before its root exists -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}:pageView&kind=action&$WALL"
+  code "[$L] wildcard before its root exists -> 409" 409 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}:pageView&kind=action&$WALL"
   code "[$L] alice creates+owns the root ws"     201 -H "$AH" -X PUT -H "$JA" -d '{"kind":"root"}' "$B/act/ws"
-  code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}:pageView&kind=action&exec=public&$WALL"
-  code "[$L] bob's wildcard on the same root -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}:evilView&kind=action&$WALL"
-  code "[$L] bob's DEEP wildcard, same ancestor -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}/pages/{id}/blocks/{id}:evilCell&kind=action&$WALL"
-  code "[$L] LEADING wildcard is root scope, operator-only -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb={id}:evil&kind=action&$WALL"
+  code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}:pageView&kind=action&exec=public&$WALL"
+  code "[$L] bob's wildcard on the same root -> 403" 403 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}:evilView&kind=action&$WALL"
+  code "[$L] bob's DEEP wildcard, same ancestor -> 403" 403 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}/pages/{id}/blocks/{id}:evilCell&kind=action&$WALL"
+  code "[$L] LEADING wildcard is root scope, operator-only -> 403" 403 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb={id}:evil&kind=action&$WALL"
 
   # --- the mechanism stays usable ------------------------------------------
   code "[$L] bob creates his own workspace"      201 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/act/ws/bobws"
   body "[$L] the engine verb resolves on it"     "hi" -H "$BH" -X POST --data-binary 'echo hi' "$B/act/ws/bobws:pageView"
-  code "[$L] bob may extend his OWN object -> 201" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ws/bobws:mine&kind=action&$WALL"
+  code "[$L] bob may extend his OWN object -> 201" 201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=ws/bobws:mine&kind=action&$WALL"
 
   # --- an object the caller may not read is answered as an absent one -------
   local OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
   local PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
   local UP="wall_ms=30000"
   code "[$L] alice creates hq/priv (owner-only)"  201 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/act/hq/priv"
-  code "[$L] alice deploys hq/priv:a"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/priv:a&kind=action&$UP"
+  code "[$L] alice deploys hq/priv:a"             201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/priv:a&kind=action&$UP"
   code "[$L] alice creates hq/pub (public read)"  201 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/act/hq/pub"
-  code "[$L] alice deploys hq/pub:a"              201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/pub:a&kind=action&$UP"
+  code "[$L] alice deploys hq/pub:a"              201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/pub:a&kind=action&$UP"
   code "[$L] bob cannot read hq/priv -> 404"      404 -H "$BH" -X GET "$B/act/hq/priv"
-  code "[$L] bob's upload onto hidden hq/priv -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/priv:x&kind=action&$UP"
-  body "[$L] ... carries the object-binding code" '"restact_code":"object-binding"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/priv:x&kind=action&$UP"
-  same "[$L] hidden upload equals the absent-object upload" hq/priv "$B/act/modules?verb=hq/priv:x&kind=action&$UP" hq/nope "$B/act/modules?verb=hq/nope:x&kind=action&$UP" -H "$BH" -X POST --data-binary @"$DEMO"
+  code "[$L] bob's upload onto hidden hq/priv -> 409" 409 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/priv:x&kind=action&$UP"
+  body "[$L] ... carries the object-binding code" '"restact_code":"object-binding"' -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/priv:x&kind=action&$UP"
+  same "[$L] hidden upload equals the absent-object upload" hq/priv "$B/act/modules?verb=hq/priv:x&kind=action&$UP" hq/nope "$B/act/modules?verb=hq/nope:x&kind=action&$UP" -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
   code "[$L] nothing was registered -> 404"       404 -X GET "$B/act/hq/priv:x/code"
   code "[$L] alice still owns hq/priv, data intact" 200 -H "$AH" -X GET "$B/act/hq/priv"
-  code "[$L] a reader keeps the 403 (hq/pub:x)"   403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/pub:x&kind=action&$UP"
+  code "[$L] a reader keeps the 403 (hq/pub:x)"   403 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/pub:x&kind=action&$UP"
   # the verb-property plane: the absent baseline is a child of hq/pub that does not exist
   # (the collection verb hq/pub:a resolves there by inheritance, so the gate decides).
   same "[$L] hidden PUT :code equals the absent-object answer" hq/priv "$B/act/hq/priv:a/code" hq/pub/zz "$B/act/hq/pub/zz:a/code" -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
@@ -250,7 +250,7 @@ cascade_manage_gate() {
   local AH BH OBJ='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner","sub:bob"]}}'
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   code "[$L] alice creates cm/obj (bob may delete it)" 201 -H "$AH" -X PUT -H "$JA" -d "$OBJ" "$B/act/cm/obj"
-  code "[$L] alice deploys cm/obj:v"                   201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=cm/obj:v&kind=action&$WALL"
+  code "[$L] alice deploys cm/obj:v"                   201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=cm/obj:v&kind=action&$WALL"
   code "[$L] alice grants bob write on cm/obj:v"       204 -H "$AH" -X PUT -H "$JA" -d '{"write":["owner","sub:bob"]}' "$B/act/cm/obj:v/policy"
   body "[$L] the grant landed (policy lists bob)"      'bob' -H "$AH" -X GET "$B/act/cm/obj:v/policy"
   code "[$L] bob's DELETE :code is refused (manage is owner-only)" 403 -H "$BH" -X DELETE "$B/act/cm/obj:v/code"
@@ -272,7 +272,7 @@ elevated_delete_gate() {
   local AH BH etag r st
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   local M="$B/act/modules?kind=action&$WALL&verb="
-  dep() { code "$1" 201 -H "$2" -X POST --data-binary @"$DEMO" "$M$3"; }
+  dep() { code "$1" 201 -H "$2" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$M$3"; }
   local LIST='"restact_blocking_verbs":["ed/obj/{id}:archive","ed/obj:purge"]'
   code "[$L] alice creates ed/obj" 201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/ed/obj"
   dep "[$L] deploy ed/obj:purge runs_as=owner" "$AH" 'ed/obj:purge&runs_as=owner'
@@ -347,21 +347,21 @@ store_fault_gate() {
   if [ ! -f "$f" ]; then bad "[$L] the state file of sf/one is not at $f (the fault cannot be injected)"; stop_host; return 0; fi
   cp "$f" "$f.keep"
   # Control: before the fault a stranger is refused 403 and the owner deploys.
-  code "[$L] control: bob (non-owner) -> 403"      403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
+  code "[$L] control: bob (non-owner) -> 403"      403 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
   printf '{ this is not json' >"$f"
   # The intercept: the object itself now answers 503 (the fault is live, not a changed route).
   code "[$L] the damaged object reads 503"         503 -H "$AH" -X GET "$B/act/sf/one"
-  code "[$L] bob's deploy on the faulted object -> 503"   503 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
-  code "[$L] alice's (owner) deploy on it -> 503"          503 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:ok&kind=action&$WALL"
-  body "[$L] bob's 503 is the gate's own (authority cannot be checked)"   'authority over the object cannot be checked' -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
-  body "[$L] alice's 503 is the gate's own (authority cannot be checked)" 'authority over the object cannot be checked' -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:ok&kind=action&$WALL"
-  nbody "[$L] the 503 does not quote the stored bytes"     'this is not json' -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
+  code "[$L] bob's deploy on the faulted object -> 503"   503 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
+  code "[$L] alice's (owner) deploy on it -> 503"          503 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:ok&kind=action&$WALL"
+  body "[$L] bob's 503 is the gate's own (authority cannot be checked)"   'authority over the object cannot be checked' -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
+  body "[$L] alice's 503 is the gate's own (authority cannot be checked)" 'authority over the object cannot be checked' -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:ok&kind=action&$WALL"
+  nbody "[$L] the 503 does not quote the stored bytes"     'this is not json' -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
   cp "$f.keep" "$f"
   code "[$L] nothing was registered (evil) -> 404" 404 -X GET "$B/act/sf/one:evil/code"
   code "[$L] nothing was registered (ok) -> 404"   404 -X GET "$B/act/sf/one:ok/code"
   code "[$L] alice still owns sf/one, data intact" 200 -H "$AH" -X GET "$B/act/sf/one"
-  code "[$L] healed: bob is a non-owner again -> 403"      403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
-  code "[$L] healed: the owner deploys -> 201"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:ok&kind=action&$WALL"
+  code "[$L] healed: bob is a non-owner again -> 403"      403 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:evil&kind=action&$WALL"
+  code "[$L] healed: the owner deploys -> 201"             201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sf/one:ok&kind=action&$WALL"
   stop_host
 }
 
@@ -403,7 +403,7 @@ override_gate() {
   start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   local AH BH W='Content-Type: application/wasm'
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
-  code "[$L] alice deploys ov/{id}:v"                201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ov/{id}:v&kind=action&wall_ms=30000"
+  code "[$L] alice deploys ov/{id}:v"                201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=ov/{id}:v&kind=action&wall_ms=30000"
   code "[$L] bob saves without read -> 403"          403 -H "$BH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
   code "[$L] alice lets anyone read it"              204 -H "$AH" -X PUT -H "$JA" -d '{"read":["public"]}' "$B/act/ov/{id}:v/policy"
   code "[$L] bob saves over it, no object -> 201"    201 -H "$BH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
@@ -434,33 +434,33 @@ write_authority_gate() {
   local U="$B/act/modules?verb=wa/obj:v&kind=action&$WALL"
   # alice deploys first (default policy), then closes the object to herself.
   code "[$L] alice creates wa/obj"                       201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/wa/obj"
-  code "[$L] alice deploys wa/obj:v"                     201 -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  code "[$L] alice deploys wa/obj:v"                     201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$U"
   code "[$L] alice narrows \$policy.write to role:editor" 204 -H "$AH" -X PUT -H "$JA" -d "$CLOSED" "$B/act/wa/obj"
   # Intercept: the data plane itself refuses the owner now, so a 403 below is the write rule.
   code "[$L] premise: the owner may not PUT the object"   403 -H "$AH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/act/wa/obj"
   before="$(curl -gs -H "$AH" "$B/act/wa/obj:v/meta")"
-  code "[$L] POST /act/modules (replace) -> 403"          403 -H "$AH" -X POST --data-binary @"$DEMO" "$U"
-  body "[$L] ... with the forbidden code"                '"restact_code":"forbidden"' -H "$AH" -X POST --data-binary @"$DEMO" "$U"
-  nbody "[$L] ... naming no principal"                   'alice' -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  code "[$L] POST /act/modules (replace) -> 403"          403 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$U"
+  body "[$L] ... with the forbidden code"                '"restact_code":"forbidden"' -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$U"
+  nbody "[$L] ... naming no principal"                   'alice' -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$U"
   code "[$L] PUT :v/code -> 403"                         403 -H "$AH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/wa/obj:v/code"
   code "[$L] PUT :v/policy -> 403"                       403 -H "$AH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/act/wa/obj:v/policy"
   code "[$L] PUT :v/props -> 403"                        403 -H "$AH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/act/wa/obj:v/props"
   code "[$L] DELETE :v/code -> 403"                      403 -H "$AH" -X DELETE "$B/act/wa/obj:v/code"
-  code "[$L] a fresh verb on the closed object -> 403"   403 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=wa/obj:w&kind=action&$WALL"
+  code "[$L] a fresh verb on the closed object -> 403"   403 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=wa/obj:w&kind=action&$WALL"
   code "[$L] ... and nothing was registered"             404 -H "$AH" -X GET "$B/act/wa/obj:w/meta"
   after="$(curl -gs -H "$AH" "$B/act/wa/obj:v/meta")"
   [ -n "$before" ] && [ "$before" = "$after" ] && ok "[$L] the verb is unchanged after every refusal" || bad "[$L] the verb changed: '$before' vs '$after'"
 
   # Controls: an owner the object policy admits manages the verb; a sub-token never does.
   code "[$L] control: alice creates wa/open (she may write)" 201 -H "$AH" -X PUT -H "$JA" -d "$ADMIT" "$B/act/wa/open"
-  code "[$L] control: deploy on wa/open -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=wa/open:v&kind=action&$WALL"
+  code "[$L] control: deploy on wa/open -> 201"          201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=wa/open:v&kind=action&$WALL"
   code "[$L] control: PUT :v/code on wa/open -> 204"     204 -H "$AH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/wa/open:v/code"
   SUB="$(curl -gs -H "$AH" -X POST -H "$JA" -d '{"prefix":"wa/open"}' "$B/act/tokens/sub" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
   if [ -z "$SUB" ]; then bad "[$L] could not mint a sub-token"; else
     SH="Authorization: Bearer $SUB"
     code "[$L] control: the sub-token reads in its prefix" 200 -H "$SH" -X GET "$B/act/wa/open"
     code "[$L] sub-token PUT :v/code -> 403"             403 -H "$SH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/wa/open:v/code"
-    code "[$L] sub-token POST /act/modules -> 403"        403 -H "$SH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=wa/open:v&kind=action&$WALL"
+    code "[$L] sub-token POST /act/modules -> 403"        403 -H "$SH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=wa/open:v&kind=action&$WALL"
     code "[$L] sub-token DELETE :v/code -> 403"          403 -H "$SH" -X DELETE "$B/act/wa/open:v/code"
   fi
   stop_host
@@ -487,10 +487,10 @@ anchored_definitions() {
   # --- the sequence: bob defines under his object, deletes it, carol takes the name ----------
   code "[$L] bob creates the anchor zzanc"                201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/zzanc"
   code "[$L] bob creates the sibling zzancy"              201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/zzancy"
-  code "[$L] bob: zzanc/{id}:x"                           201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}:x&kind=action&exec=public&$WALL"
-  code "[$L] bob: zzanc/{id}/sub/{id}:y"                  201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
-  code "[$L] bob: zzanc:own"                              201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc:own&kind=action&exec=public&$WALL"
-  code "[$L] bob: zzancy/{id}:x (anchored at the sibling)" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzancy/{id}:x&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzanc/{id}:x"                           201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}:x&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzanc/{id}/sub/{id}:y"                  201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzanc:own"                              201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zzanc:own&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzancy/{id}:x (anchored at the sibling)" 201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zzancy/{id}:x&kind=action&exec=public&$WALL"
   code "[$L] bob creates zzanc/0"                         201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/zzanc/0"
   # The control: the pattern verb dispatches under the anchor now, so a 404 below means it was removed.
   body "[$L] control: bob's pattern verb runs for alice under zzanc" "hi" -H "$AH" -X POST --data-binary 'echo hi' "$B/act/zzanc/0:x"
@@ -514,8 +514,8 @@ anchored_definitions() {
 
   # --- all-or-nothing: one anchored definition is not the caller's -------------------------
   code "[$L] bob creates zf"                              201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/zf"
-  code "[$L] bob: zf/{id}:mine"                           201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}:mine&kind=action&exec=public&$WALL"
-  code "[$L] bob: zf/{id}/sub/{id}:theirs"                201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}/sub/{id}:theirs&kind=action&exec=public&$WALL"
+  code "[$L] bob: zf/{id}:mine"                           201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zf/{id}:mine&kind=action&exec=public&$WALL"
+  code "[$L] bob: zf/{id}/sub/{id}:theirs"                201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zf/{id}/sub/{id}:theirs&kind=action&exec=public&$WALL"
   # Move only the deep definition to carol: a subtree reown at zf/{id}/sub selects it and not zf/{id}:mine.
   body "[$L] operator reowns zf/{id}/sub (subtree) bob -> carol" '"route":"zf/{id}/sub/{id}:theirs"' -H "$OH" -X POST -H "$JA" -d '{"from":"bob","to":"carol","path":"zf/{id}/sub","subtree":true}' "$B/admin/reown"
   code "[$L] bob's DELETE is refused (a definition is carol's)" 403 -H "$BH" -X DELETE "$B/act/zf"
@@ -528,10 +528,10 @@ anchored_definitions() {
 
   # --- a plain reown moves the definitions anchored at the path ----------------------------
   code "[$L] bob creates zr"                              201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/zr"
-  code "[$L] bob: zr/{id}:x"                              201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/{id}:x&kind=action&exec=public&$WALL"
-  code "[$L] bob: zr/{id}/sub/{id}:y"                     201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
+  code "[$L] bob: zr/{id}:x"                              201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zr/{id}:x&kind=action&exec=public&$WALL"
+  code "[$L] bob: zr/{id}/sub/{id}:y"                     201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zr/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
   code "[$L] bob creates zr/lit"                          201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/zr/lit"
-  code "[$L] bob: zr/lit:k (anchored at zr/lit)"          201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/lit:k&kind=action&exec=public&$WALL"
+  code "[$L] bob: zr/lit:k (anchored at zr/lit)"          201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zr/lit:k&kind=action&exec=public&$WALL"
   body "[$L] a plain reown lists the anchored definitions" '"route":"zr/{id}/sub/{id}:y"' -H "$OH" -X POST -H "$JA" -d '{"from":"bob","to":"alice","path":"zr","subtree":false}' "$B/admin/reown"
   code "[$L] bob can no longer manage zr/{id}:x"          403 -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/act/zr/{id}:x/policy"
   code "[$L] bob can no longer manage zr/{id}/sub/{id}:y" 403 -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/act/zr/{id}/sub/{id}:y/policy"
@@ -595,12 +595,12 @@ ancestry_guard() {
     kind=action; [ "$k" = get ] && kind=function
     code "[$L] alice creates acc$k/doc"                        201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/acc$k/doc"
     code "[$L] bob cannot create the anchor acc$k above it"    409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/acc$k"
-    code "[$L] bob's :$k accessor has no anchor to hang from"  409 -H "$BH" -X POST --data-binary @"$([ "$k" = get ] && echo "$WC" || echo "$OP")" "$B/act/modules?verb=acc$k/{id}:$k&kind=$kind&$WALL"
+    code "[$L] bob's :$k accessor has no anchor to hang from"  409 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$([ "$k" = get ] && echo "$WC" || echo "$OP")" "$B/act/modules?verb=acc$k/{id}:$k&kind=$kind&$WALL"
     code "[$L] alice's acc$k/doc is untouched"                 200 -H "$AH" -X GET "$B/act/acc$k/doc"
   done
   code "[$L] alice creates hk/doc"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/hk/doc"
   code "[$L] bob cannot create the anchor hk"                  409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/hk"
-  code "[$L] bob's onCreate hook has no anchor"                409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk/{id}:onCreate&kind=action&$WALL"
+  code "[$L] bob's onCreate hook has no anchor"                409 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hk/{id}:onCreate&kind=action&$WALL"
   code "[$L] no hook was registered"                           404 -H "$AH" -X GET "$B/act/hk/{id}:onCreate/code"
   code_not2xx "[$L] a declaration on the claimed ancestor"         -H "$BH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/act/hk/{id}:onCreate/props"
 
@@ -692,14 +692,14 @@ ancestry_guard_defs() {
   local AH BH
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
-  code "[$L] implicit host: alice's pattern with no anchor object" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=or/p/{id}:v&kind=action&exec=public&$WALL"
+  code "[$L] implicit host: alice's pattern with no anchor object" 201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=or/p/{id}:v&kind=action&exec=public&$WALL"
   KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   code "[$L] strict: bob creating the anchor of alice's definition -> 409" 409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/or/p"
   body "[$L] ... with the ancestor-claim code" '"restact_code":"ancestor-claim"' -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/or/p"
   code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/act/or/p"
   code "[$L] the definition's owner creates its anchor"        201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/or/p"
   start_host implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 "$@" || return 0
-  code "[$L] implicit+inheritance: alice's pattern"            201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=or2/p/{id}:v&kind=action&exec=public&$WALL"
+  code "[$L] implicit+inheritance: alice's pattern"            201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=or2/p/{id}:v&kind=action&exec=public&$WALL"
   code "[$L] a foreign pattern does not refuse the create"     201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/or2/p"
   stop_host
 }
@@ -827,7 +827,7 @@ kept_rule_gate() {
   CLOSED='{"dataProperties":[{"name":"note","acl":{"read":["owner"]}}]}'
   OPENED='{"dataProperties":[{"name":"note","scope":"instance","acl":{"read":["public"]}}]}'
   code "[$L] alice creates kr" 201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/kr"
-  code "[$L] alice deploys kr/{id}:v" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=kr/{id}:v&kind=action&$WALL"
+  code "[$L] alice deploys kr/{id}:v" 201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=kr/{id}:v&kind=action&$WALL"
   code "[$L] ... declaring a property only the owner reads" 204 -H "$AH" -X PUT -H "$JA" -d "$CLOSED" "$B/act/kr/{id}:v/props"
   code "[$L] alice stores kr/1" 201 -H "$AH" -X PUT -H "$JA" -d '{"note":"n1"}' "$B/act/kr/1"
   code "[$L] a props write that drops the name -> 409" 409 -H "$AH" -X PUT -H "$JA" -d "$NONE" "$B/act/kr/{id}:v/props"
@@ -896,17 +896,17 @@ if command -v openssl >/dev/null 2>&1; then
   start_host - RESTACT_JWT_SECRET="$SECRET" || true
   AH="Authorization: Bearer $(mint alice)"
   body "[default/auth] discovery advertises objectBinding=strict" '"objectBinding":"strict"' -X GET "$B/.well-known/restact"
-  code "[default/auth] deploy on a missing object -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dflt/none:do&kind=action&$WALL"
+  code "[default/auth] deploy on a missing object -> 409" 409 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=dflt/none:do&kind=action&$WALL"
   grep -q 'RESTACT_OBJECT_BINDING' "$LOG" && bad "[default/auth] no binding warning expected" || ok "[default/auth] no binding warning"
   # ADR-0113 §2.4 matrix under the default (two principals): foreign 403, a
   # leading-wildcard route 403 for a non-operator, DELETE cascade, and bob's declaration refused.
   BH="Authorization: Bearer $(mint bob)"
   code "[default/auth] alice creates+owns dflt/one"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/dflt/one"
-  code "[default/auth] bob deploys onto alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dflt/one:evil&kind=action&$WALL"
-  code "[default/auth] alice (owner) deploys -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dflt/one:ok&kind=action&$WALL"
-  code "[default/auth] leading-wildcard route -> 403 for a non-operator" 403 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb={id}:x&kind=action&$WALL"
+  code "[default/auth] bob deploys onto alice's object -> 403" 403 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=dflt/one:evil&kind=action&$WALL"
+  code "[default/auth] alice (owner) deploys -> 201"          201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=dflt/one:ok&kind=action&$WALL"
+  code "[default/auth] leading-wildcard route -> 403 for a non-operator" 403 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb={id}:x&kind=action&$WALL"
   code "[default/auth] alice creates+owns dflt/two"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/dflt/two"
-  code "[default/auth] alice deploys dflt/two:v -> 201"      201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dflt/two:v&kind=action&$WALL"
+  code "[default/auth] alice deploys dflt/two:v -> 201"      201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=dflt/two:v&kind=action&$WALL"
   code "[default/auth] bob's PUT props under alice's tree -> 403" 403 -H "$BH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/act/dflt/two:v/props"
   code "[default/auth] alice DELETEs dflt/one -> 204"        204 -H "$AH" -X DELETE "$B/act/dflt/one"
   code "[default/auth] DELETE cascaded to dflt/one:ok -> 404" 404 -X GET "$B/act/dflt/one:ok/code"

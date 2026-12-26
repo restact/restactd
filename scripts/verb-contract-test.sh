@@ -1170,7 +1170,7 @@ quota_429() { # <label> [KEY=VAL...]
   say "Quota 429 keeps Retry-After ($iso)"
   boot RESTACT_QUOTA_CALLS=3 RESTACT_QUOTA_WINDOW_SECS=60 "$@" || return 1
   [ -f "$DEMO" ] || { bad "[$iso] $DEMO is not built (scripts/build-examples.sh)"; return 1; }
-  code "[$iso] deploy demo:run" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=demo:run&kind=action&exec=public&$WALL"
+  code "[$iso] deploy demo:run" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=demo:run&kind=action&exec=public&$WALL"
   local n
   for n in 1 2 3; do curl -gs -o /dev/null -X POST --data-binary "echo $n" "$B/act/demo:run"; done
   curl -gs -o /dev/null -D "$HDR" -X POST --data-binary 'echo 4' "$B/act/demo:run"
@@ -1235,9 +1235,9 @@ fenced_record() {
   stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-verb-contract.XXXXXX")"
   fr_start || return 1
   [ "$(fr_st "${FA[@]}" -X PUT -H "$JA" -d "{\"secret\":\"$SECRET_VAL\",\"note\":\"open\",\"\$policy\":{\"read\":[\"public\"],\"write\":[\"public\"],\"delete\":[\"owner\"]}}" "$B/act/vault/1")" = 201 ] && ok "alice creates vault/1" || bad "alice creates vault/1"
-  fr_eq "alice deploys the declaring verb" 201 "$(fr_st -g "${FA[@]}" -X POST --data-binary @"$WC" "$B/act/modules?verb=vault/{id}:open&kind=action&exec=public&wall_ms=30000")"
-  fr_eq "bob deploys the probe" 201 "$(fr_st -g "${FBOB[@]}" -X POST --data-binary @"$PC_PROBE" "$B/act/modules?verb=bp/{id}:probe&kind=action&exec=public&wall_ms=30000&object=allow")"
-  fr_eq "bob deploys a bound reader" 201 "$(fr_st -g "${FBOB[@]}" -X POST --data-binary @"$PC_PROBE" "$B/act/modules?verb=vault/{id}:peek&kind=action&exec=public&wall_ms=30000&object=allow")"
+  fr_eq "alice deploys the declaring verb" 201 "$(fr_st -g "${FA[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=vault/{id}:open&kind=action&exec=public&wall_ms=30000")"
+  fr_eq "bob deploys the probe" 201 "$(fr_st -g "${FBOB[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$PC_PROBE" "$B/act/modules?verb=bp/{id}:probe&kind=action&exec=public&wall_ms=30000&object=allow")"
+  fr_eq "bob deploys a bound reader" 201 "$(fr_st -g "${FBOB[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$PC_PROBE" "$B/act/modules?verb=vault/{id}:peek&kind=action&exec=public&wall_ms=30000&object=allow")"
   fr_eq "alice declares secret owner-only" 204 "$(fr_st -g "${FA[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"secret","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/act/vault/{id}:open/props")"
   fr_readers "$ISO control"
   SHA=$(shasum -a 256 "$WC" | cut -d' ' -f1)
@@ -1275,8 +1275,8 @@ offsw_backend() { # <label> [KEY=VAL...]
 
   say "[$p] switch on: store an HTTP action, an HTTP hook, a composition and an accessor, and run them (the controls)"
   os_start 1 "$@" || return 1
-  code "[$p] deploy $run as an HTTP verb" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=$run&kind=action&exec=public&object=allow&http=true&$WALL"
-  code "[$p] deploy hk/{id}:onCreate as an HTTP hook" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=hk/%7Bid%7D:onCreate&kind=action&object=allow&http=true&$WALL"
+  code "[$p] deploy $run as an HTTP verb" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=$run&kind=action&exec=public&object=allow&http=true&$WALL"
+  code "[$p] deploy hk/{id}:onCreate as an HTTP hook" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=hk/%7Bid%7D:onCreate&kind=action&object=allow&http=true&$WALL"
   code "[$p] control: POST $run -> 200" 200 -X POST --data-binary 'MARK-on' "$B/act/$run"
   os_marker MARK-on && ok "[$p] control: the verb ran (its marker is on hooklog)" || bad "[$p] control: the verb left no marker"
   code "[$p] control: PUT hk/1 -> 201" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/hk/1"

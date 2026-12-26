@@ -58,7 +58,7 @@ case "$body4" in *'"restact_code":"quota"'*) ok "over-quota body carries restact
 code "data-plane PUT over quota -> 429" 429 -X PUT -H 'content-type: application/json' -d '{"a":"b"}' "$B/act/qobj/1"
 # MOD-D1: a wasm DEPLOY is metered too — an over-quota tenant can't keep deploying
 # verbs (denial-of-wallet / disk exhaustion), just like data-plane writes.
-code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=qd:op&kind=action&$WALL"
+code "wasm deploy over quota -> 429" 429 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=qd:op&kind=action&$WALL"
 
 # Route and method are judged before the quota on both backends: an over-quota caller still gets the 404 or
 # 405, and the 429 only for a call that would have run.
@@ -528,7 +528,7 @@ storage_matrix() { # storage_matrix <label> [KEY=VAL env...]
   # no cap would admit the second object, a wrong one would refuse the first.
   code "[$p] carol creates st/v" 201 -X PUT -H "$Ca" -H "$J" -d '{"k":"v"}' "$B/act/st/v"
   code "[$p] carol creates st/w" 201 -X PUT -H "$Ca" -H "$J" -d '{"k":"v"}' "$B/act/st/w"
-  code "[$p] carol deploys st/v:probe" 201 -X POST -H "$Ca" --data-binary @"$OP" "$B/act/modules?verb=st/v:probe&kind=action&exec=public&$WALL"
+  code "[$p] carol deploys st/v:probe" 201 -X POST -H "$Ca" -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=st/v:probe&kind=action&exec=public&$WALL"
   body "[$p] a verb's 60 bytes under the cap are stored" 'ok' -X POST -H "$Ca" --data-binary "setbytes text/plain $sixty" "$B/act/st/v:probe"
   body "[$p] ... and read back" "text=$sixty" -X POST -H "$Ca" --data-binary 'bytestext' "$B/act/st/v:probe"
   sq_refused "[$p] a verb's second object past carol's cap" -X POST -H "$Ca" --data-binary "setbytesat st/w text/plain $sixty" "$B/act/st/v:probe"
@@ -536,7 +536,7 @@ storage_matrix() { # storage_matrix <label> [KEY=VAL env...]
   body "[$p] ... st/w still holds its JSON" '"k":"v"' -H "$Ca" "$B/act/st/w"
   # One invocation: bound setbytes 60 then 60 (the first is staged, so the second is refused at the call).
   code "[$p] dave creates st/t" 201 -X PUT -H "$D" -H "$J" -d '{"k":"v"}' "$B/act/st/t"
-  code "[$p] dave deploys st/t:probe" 201 -X POST -H "$D" --data-binary @"$OP" "$B/act/modules?verb=st/t:probe&kind=action&exec=public&$WALL"
+  code "[$p] dave deploys st/t:probe" 201 -X POST -H "$D" -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=st/t:probe&kind=action&exec=public&$WALL"
   local mr; mr="$(curl -gs -X POST -H "$D" --data-binary $'multi\nsetbytes text/plain '"$sixty"$'\nsetbytes text/plain '"$sixty" "$B/act/st/t:probe")"
   case "$mr" in *ok*ERR:quota*) ok "[$p] one invocation: the first 60 passes, the second is refused quota";; *) bad "[$p] in-invocation refusal: got '${mr:0:200}'";; esac
 
@@ -582,7 +582,7 @@ wasi_wall_matrix() { # wasi_wall_matrix <label> [KEY=VAL env...]
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; return 1; }
-  code "[$p] deploy the probe with a 1500 ms wall limit" 201 -X POST --data-binary @"$CLOCK" "$B/act/modules?verb=wl:probe&kind=action&wall_ms=1500"
+  code "[$p] deploy the probe with a 1500 ms wall limit" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$CLOCK" "$B/act/modules?verb=wl:probe&kind=action&wall_ms=1500"
   body "[$p] control: a short sleep under the limit still answers" "slept:50" -X POST --data-binary 'sleep:50' "$B/act/wl:probe"
   for mode in sleep:max poll:never; do
     code "[$p] $mode -> 504 (the wall-limit status)" 504 -m 30 -X POST --data-binary "$mode" "$B/act/wl:probe"
@@ -644,7 +644,7 @@ pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
   local p="$1"; shift
   pi_start "$p" RESTACT_MAX_WASM_INFLIGHT=4 RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=2 RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS=3 "$@" || return 1
   local A; A="$(mint alice)"; local Bo; Bo="$(mint bob)"
-  code "[$p] alice deploys the public sleeper (wall_ms=10000)" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=pi:sleep&kind=action&exec=public&wall_ms=10000"
+  code "[$p] alice deploys the public sleeper (wall_ms=10000)" 201 -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/wasm' --data-binary @"$CLOCK" "$B/act/modules?verb=pi:sleep&kind=action&exec=public&wall_ms=10000"
 
   local out; out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
   pi_fire "$out" 4 "$A" 5000
@@ -794,7 +794,7 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   local p="$1"; shift
   pi_start "$p" "$@" || return 1
   local A; A="$(mint alice)"
-  code "[$p] alice deploys the public sleeper" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep&kind=action&exec=public&wall_ms=10000"
+  code "[$p] alice deploys the public sleeper" 201 -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/wasm' --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep&kind=action&exec=public&wall_ms=10000"
   curl -gs -o /dev/null -m 0.4 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:2000' "$B/act/ik:sleep"
   code "[$p] an immediate retry while the dropped run still executes -> 409" 409 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:10' "$B/act/ik:sleep"
   local i c=409 g=
@@ -860,7 +860,7 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   # cannot pass.
   local Bk r1 r2 l1 l2 l3 l4 b1 b2 lr
   Bk="$(mint bob)"
-  code "[$p] alice deploys a second sleeper route" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep2&kind=action&exec=public&wall_ms=10000"
+  code "[$p] alice deploys a second sleeper route" 201 -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/wasm' --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep2&kind=action&exec=public&wall_ms=10000"
   r1="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:600' "$B/act/ik:sleep" | tr -d '\r')"
   case "$r1" in HTTP/*" 202"*) ok "[$p] the keyed async POST -> 202" ;; *) bad "[$p] the keyed async POST: '$(printf '%s' "$r1" | head -1)'" ;; esac
   l1="$(printf '%s' "$r1" | sed -n 's/^[Ll]ocation: *//p')"; b1="$(printf '%s' "$r1" | tail -1)"

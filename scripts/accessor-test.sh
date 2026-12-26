@@ -50,17 +50,17 @@ suite_query_names() {
   say "[$m] query parameters on accessor-dispatched object paths"
   local JSH='Content-Type: text/javascript' JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
   local PYR="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
-  code "[$m] deploy qa/{id}:get (component)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=qa/{id}:get&kind=function&$WALL"
+  code "[$m] deploy qa/{id}:get (component)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=qa/{id}:get&kind=function&$WALL"
   body  "[$m] component :get takes input" '3' "$B/act/qa/1?input=a%20b%20c"
   refused "[$m] component :get refuses zz" zz "$B/act/qa/1?zz=1"
   refused "[$m] component :get refuses zz beside input" zz "$B/act/qa/1?input=a&zz=1"
   refused "[$m] component :get refuses raw" raw "$B/act/qa/1?raw=1"
-  code "[$m] deploy ql/{id}:list" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=ql/{id}:list&kind=function&$WALL"
+  code "[$m] deploy ql/{id}:list" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=ql/{id}:list&kind=function&$WALL"
   body "[$m] control: :list runs" '1' "$B/act/ql/1?input=a"
   refused "[$m] :list refuses a listing name" prefix "$B/act/ql/1?prefix=a/"
 
   code "[$m] seed qu/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/qu/1"
-  code "[$m] deploy qu/{id}:update (component)" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=qu/{id}:update&kind=action&$WALL"
+  code "[$m] deploy qu/{id}:update (component)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=qu/{id}:update&kind=action&$WALL"
   for q in input=x zz=1 meta=policy; do
     refused "[$m] component :update refuses $q" "${q%=*}" -X PUT --data-binary 'set k v' "$B/act/qu/1?$q"
   done
@@ -104,7 +104,7 @@ suite_overlap() {
   local m="$1" v g P='{"dataProperties":[{"name":"count"}]}'
   say "[$m] overlapping data property rules"
   for v in 'ovl/x:a' 'ovl/{id}:b'; do
-    code "[$m] deploy $v" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=$v&kind=action&$WALL"
+    code "[$m] deploy $v" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=$v&kind=action&$WALL"
   done
   g="$(curl -gs -o /dev/null -D - -X PUT -H "$JA" -d "$P" "$B/act/ovl/x:a/props" | tr -d '\r')"
   case "$g" in *" 204 "*) ok "[$m] the first declaration is stored";; *) bad "[$m] the first declaration: wanted 204, got $g";; esac
@@ -136,8 +136,8 @@ suite_addup() {
   code "[$m] seed au" 201 -X PUT -H "$hi" -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner","sub:au-lo"],"delete":["owner"]}}' "$B/act/au"
   A='{"$policy":{"read":["public"],"write":["owner","sub:c-wide","sub:c-spec","sub:c-both"],"delete":["owner"]},"r":"v1","w":"v1","f":"v1","g":"v1","s":"inst"}'
   code "[$m] seed au/sub" 201 -X PUT -H "$lo" -H "$JA" -d "$A" "$B/act/au/sub"
-  code "[$m] deploy au/sub:spec" 201 -X POST -H "$lo" --data-binary @"$OP" "$B/act/modules?verb=au/sub:spec&kind=action&exec=public&$WALL"
-  code "[$m] deploy au/{id}:wide" 201 -X POST -H "$hi" --data-binary @"$OP" "$B/act/modules?verb=au/{id}:wide&kind=action&exec=public&$WALL"
+  code "[$m] deploy au/sub:spec" 201 -X POST -H "$lo" -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=au/sub:spec&kind=action&exec=public&$WALL"
+  code "[$m] deploy au/{id}:wide" 201 -X POST -H "$hi" -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=au/{id}:wide&kind=action&exec=public&$WALL"
   local both_w='["sub:c-wide","sub:c-both"]' both_s='["sub:c-spec","sub:c-both"]' P
   P="{\"dataProperties\":[{\"name\":\"r\",\"acl\":{\"read\":$both_s,\"write\":[\"owner\"]}},{\"name\":\"w\",\"acl\":{\"read\":[\"public\"],\"write\":$both_s}},{\"name\":\"f\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"g\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"s\",\"scope\":\"shared\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}}]}"
   code "[$m] the specific declarations" 204 -X PUT -H "$lo" -H "$JA" -d "$P" "$B/act/au/sub:spec/props"
@@ -178,7 +178,7 @@ suite_addup_pattern() {
   local m="$1" v P hi spec both d='au/sub:decl' p='au/sub:plain'
   hi="$(au_bearer au-hi)"; spec="$(au_bearer c-spec)"; both="$(au_bearer c-both)"
   for v in decl plain; do
-    code "[$m] deploy au/{id}:$v" 201 -X POST -H "$hi" --data-binary @"$OP" "$B/act/modules?verb=au/{id}:$v&kind=action&exec=public&$WALL"
+    code "[$m] deploy au/{id}:$v" 201 -X POST -H "$hi" -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=au/{id}:$v&kind=action&exec=public&$WALL"
   done
   local pub='{"read":["public"],"write":["public"]}' one='{"read":["sub:c-both"],"write":["sub:c-both"]}'
   P="{\"dataProperties\":[{\"name\":\"h\",\"scope\":\"shared\",\"acl\":$pub},{\"name\":\"k\",\"scope\":\"shared\",\"final\":true,\"acl\":$pub},{\"name\":\"l\",\"scope\":\"shared\",\"final\":true,\"acl\":$pub},{\"name\":\"q\",\"scope\":\"shared\",\"acl\":$one}]}"
@@ -293,7 +293,7 @@ suite() {
   code "[$m] empty \$owner -> 400"                400 -X PUT -H "$JA" -d '{"$owner":""}' "$B/act/own/1"
 
   say "[$m] Property value inheritance (REST and via a verb)"
-  code "[$m] deploy cfg:init (action)"          201 -X POST --data-binary @"$OP" "$B/act/modules?verb=cfg:init&kind=action&$WALL"
+  code "[$m] deploy cfg:init (action)"          201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=cfg:init&kind=action&$WALL"
   code "[$m] declare inherit props on cfg"      204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"}]}' "$B/act/cfg:init/props"
   body "[$m] verb sets theme on cfg -> ok"      "ok"   -X POST --data-binary 'set theme blue' "$B/act/cfg:init"
   # A never-created instance is ABSENT even though `theme`/`lang` would inherit:
@@ -307,7 +307,7 @@ suite() {
   body "[$m] REST: local override wins (cfg/2)" 'red'  -X GET "$B/act/cfg/2"
   # Via a verb's object capability: an existing object's inherited value is seeded in the
   # snapshot — under process isolation this happens in the worker, proving backend parity.
-  code "[$m] deploy cfg/{id}:probe (action)"    201 -X POST --data-binary @"$OP" "$B/act/modules?verb=cfg/{id}:probe&kind=action&$WALL"
+  code "[$m] deploy cfg/{id}:probe (action)"    201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=cfg/{id}:probe&kind=action&$WALL"
   code "[$m] declare theme inherit on probe"    204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}' "$B/act/cfg/{id}:probe/props"
   # Never-created cfg/5 (its child cfg/5/sub is seeded further down; cfg/5 itself stays empty):
   # no inherited value and no declared default on any surface (restact#539).
@@ -329,7 +329,7 @@ suite() {
   say "[$m] An array in place of a declaration or its acl is refused and stores nothing"
   local PU="$B/act/pshape:init/props" bad_body tag before n=0
   local DECL='{"dataProperties":[{"name":"p","acl":{"read":["owner"],"write":["owner"]}}]}'
-  code "[$m] deploy pshape:init (action)"       201 -X POST --data-binary @"$OP" "$B/act/modules?verb=pshape:init&kind=action&$WALL"
+  code "[$m] deploy pshape:init (action)"       201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=pshape:init&kind=action&$WALL"
   for bad_body in \
     '{"dataProperties":[{"name":"p","acl":[["sub:alice"],["sub:alice"]]}]}' \
     '{"dataProperties":[{"name":"p","acl":[]}]}' \
@@ -361,9 +361,9 @@ suite() {
     awk -v k="$n" -v len="$([[ $n == y ]] && echo 200000 || echo 400000)" 'BEGIN{printf "{\"%s\":[0",k; for(i=1;i<len;i++)printf ",0"; print "]}"}' >"$big.$n"
   done
   local props='{"dataProperties":[{"name":"x","inherit":true},{"name":"y","inherit":true},{"name":"z","inherit":true}]}'
-  code "[$m] deploy big:init (action)"          201 -X POST --data-binary @"$OP" "$B/act/modules?verb=big:init&kind=action&$WALL"
+  code "[$m] deploy big:init (action)"          201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=big:init&kind=action&$WALL"
   code "[$m] declare three inherit props on big" 204 -X PUT -H "$JA" -d "$props" "$B/act/big:init/props"
-  code "[$m] deploy the leaf's bound verb"      201 -X POST --data-binary @"$OP" "$B/act/modules?verb=big/{id}/{id}/{id}/{id}:probe&kind=action&$WALL"
+  code "[$m] deploy the leaf's bound verb"      201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=big/{id}/{id}/{id}/{id}:probe&kind=action&$WALL"
   code "[$m] declare the props on it"           204 -X PUT -H "$JA" -d "$props" "$B/act/big/{id}/{id}/{id}/{id}:probe/props"
   code "[$m] first holder -> 201"               201 -X PUT -H "$JA" --data-binary @"$big.x" "$B/act/big/a"
   code "[$m] second holder -> 201"              201 -X PUT -H "$JA" --data-binary @"$big.y" "$B/act/big/a/b"
@@ -385,43 +385,43 @@ suite() {
   say "[$m] Accessor-verb dispatch (on by default)"
   code "[$m] GET acc/1 no accessor/no data 404" 404 -X GET "$B/act/acc/1"
   code "[$m] POST acc/1 no create accessor 405" 405 -X POST -d 'x' "$B/act/acc/1"
-  code "[$m] deploy acc/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/act/modules?verb=acc/{id}:get&kind=function&$WALL"
+  code "[$m] deploy acc/{id}:get (function)"    201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=acc/{id}:get&kind=function&$WALL"
   body "[$m] GET acc/1 dispatches to :get"      '3' -X GET "$B/act/acc/1?input=a%20b%20c"
   # An accessor `:get` dispatched for an absent object sees the same absence (restact#539).
-  code "[$m] deploy ag:init (action)"           201 -X POST --data-binary @"$OP" "$B/act/modules?verb=ag:init&kind=action&$WALL"
+  code "[$m] deploy ag:init (action)"           201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ag:init&kind=action&$WALL"
   code "[$m] declare theme inherit on ag:init"  204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}' "$B/act/ag:init/props"
   body "[$m] verb sets theme on the ag holder"  "ok" -X POST --data-binary 'set theme green' "$B/act/ag:init"
-  code "[$m] deploy ag/{id}:get (function)"     201 -X POST --data-binary @"$OP" "$B/act/modules?verb=ag/{id}:get&kind=function&$WALL"
+  code "[$m] deploy ag/{id}:get (function)"     201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ag/{id}:get&kind=function&$WALL"
   code "[$m] declare theme inherit on ag :get"  204 -X PUT -H "$JA" -H 'Content-Type: application/json' -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}' "$B/act/ag/{id}:get/props"
   code "[$m] PUT ag/10 local data -> 201"       201 -X PUT -H "$JA" -d '{"own":"x"}' "$B/act/ag/10"
   body "[$m] :get accessor on existing ag/10 inherits theme" 'green' -X GET "$B/act/ag/10?input=get%20theme"
   body "[$m] :get accessor on absent ag/9 sees nothing inherited" '<none>' -X GET "$B/act/ag/9?input=get%20theme"
-  code "[$m] deploy acc/{id}:create (action)"   201 -X POST --data-binary @"$OP" "$B/act/modules?verb=acc/{id}:create&kind=action&$WALL"
+  code "[$m] deploy acc/{id}:create (action)"   201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=acc/{id}:create&kind=action&$WALL"
   body "[$m] POST acc/1 dispatches to :create"  'ok' -X POST --data-binary 'set k v' "$B/act/acc/1"
   hdr  "[$m] OPTIONS acc/1 Allow has POST"      'POST' -X OPTIONS "$B/act/acc/1"
   # :list (collection enumeration) on GET, :set (partial/property write) on PATCH,
   # and PATCH's back-compat fall-through to :update (ADR-0037).
-  code "[$m] deploy lst/{id}:list (function)"   201 -X POST --data-binary @"$WC" "$B/act/modules?verb=lst/{id}:list&kind=function&$WALL"
+  code "[$m] deploy lst/{id}:list (function)"   201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=lst/{id}:list&kind=function&$WALL"
   body "[$m] GET lst/1 dispatches to :list"     '3' -X GET "$B/act/lst/1?input=a%20b%20c"
-  code "[$m] deploy st/{id}:set (action)"       201 -X POST --data-binary @"$OP" "$B/act/modules?verb=st/{id}:set&kind=action&$WALL"
+  code "[$m] deploy st/{id}:set (action)"       201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=st/{id}:set&kind=action&$WALL"
   body "[$m] PATCH st/1 dispatches to :set"     'ok' -X PATCH --data-binary 'set k v' "$B/act/st/1"
   hdr  "[$m] OPTIONS st/1 Allow has PATCH"      'PATCH' -X OPTIONS "$B/act/st/1"
-  code "[$m] deploy up/{id}:update (action)"    201 -X POST --data-binary @"$OP" "$B/act/modules?verb=up/{id}:update&kind=action&$WALL"
+  code "[$m] deploy up/{id}:update (action)"    201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=up/{id}:update&kind=action&$WALL"
   body "[$m] PATCH up/1 falls back to :update"  'ok' -X PATCH --data-binary 'set k v' "$B/act/up/1"
   say "[$m] A bare object path names HEAD in Allow"
   allow_is "[$m] no accessor" 'GET, HEAD, PUT, DELETE, OPTIONS' plain/1 POST PATCH
   allow_is "[$m] :create adds POST" 'GET, HEAD, POST, PUT, DELETE, OPTIONS' acc/1 PATCH
   allow_is "[$m] :set adds PATCH" 'GET, HEAD, PUT, PATCH, DELETE, OPTIONS' st/1 POST
   allow_is "[$m] :update adds PATCH" 'GET, HEAD, PUT, PATCH, DELETE, OPTIONS' up/1 POST
-  code "[$m] deploy x:list as action -> 400"    400 -X POST --data-binary @"$OP" "$B/act/modules?verb=x:list&kind=action&$WALL"
-  code "[$m] deploy x:set as function -> 400"   400 -X POST --data-binary @"$WC" "$B/act/modules?verb=x:set&kind=function&$WALL"
-  code "[$m] deploy x:get as action -> 400"     400 -X POST --data-binary @"$OP" "$B/act/modules?verb=x:get&kind=action&$WALL"
-  code "[$m] deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/act/modules?verb=x:create&kind=function&$WALL"
+  code "[$m] deploy x:list as action -> 400"    400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=x:list&kind=action&$WALL"
+  code "[$m] deploy x:set as function -> 400"   400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=x:set&kind=function&$WALL"
+  code "[$m] deploy x:get as action -> 400"     400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=x:get&kind=action&$WALL"
+  code "[$m] deploy x:create as function -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=x:create&kind=function&$WALL"
   # The accessor's execute policy OVERRIDES the baseline object read gate.
   code "[$m] PUT ovr/1 -> 201"                  201 -X PUT -H "$JA" -d '{"x":"1"}' "$B/act/ovr/1"
   code "[$m] ovr/1 \$policy read=nobody -> 204" 204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/act/ovr/1"
   code "[$m] GET ovr/1 stored read gated 404"   404 -X GET "$B/act/ovr/1"
-  code "[$m] deploy ovr/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/act/modules?verb=ovr/{id}:get&kind=function&$WALL"
+  code "[$m] deploy ovr/{id}:get (function)"    201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=ovr/{id}:get&kind=function&$WALL"
   body "[$m] GET ovr/1 accessor overrides gate" '2' -X GET "$B/act/ovr/1?input=a%20b"
 
   say "[$m] Discovery advertises the features"
@@ -565,10 +565,10 @@ suite_inherit_auth() {
 
   say "[$m] Inherited values are gated at the holder (restact#407)"
   code "[$m] alice PUT ih (the holder)"            201 "${A[@]}" -X PUT -H "$JA" -d '{"note":"root"}' "$B/act/ih"
-  code "[$m] alice deploys ih:decl"                201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih:decl&kind=action&exec=public&$WALL"
+  code "[$m] alice deploys ih:decl"                201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ih:decl&kind=action&exec=public&$WALL"
   code "[$m] alice declares the three members"     204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ih:decl/props"
   code "[$m] alice stores the holder values"       204 "${A[@]}" -X PUT -H "$JA" -d '{"sec":"S3CRET","pub":"OPEN","reader":"alice","pv":"PVSECRET"}' "$B/act/ih"
-  code "[$m] alice deploys ih/{id}:probe"          201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/{id}:probe&kind=action&exec=public&$WALL"
+  code "[$m] alice deploys ih/{id}:probe"          201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ih/{id}:probe&kind=action&exec=public&$WALL"
   code "[$m] alice declares the probe's members"   204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ih/{id}:probe/props"
 
   # A bound get on a child the verb itself creates first (an absent child inherits nothing):
@@ -588,14 +588,14 @@ suite_inherit_auth() {
   has_prop   "[$m] bob: shapeat ih/8 lists pub (vacuity)" pub "${BOB[@]}" -X POST --data 'shapeat ih/8' "$B/act/ih/7:probe"
 
   # An attacker-chosen declaration on bob's own child.
-  code  "[$m] bob deploys ih/8:steal"                   201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8:steal&kind=action&exec=public&$WALL"
+  code  "[$m] bob deploys ih/8:steal"                   201 "${BOB[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ih/8:steal&kind=action&exec=public&$WALL"
   code  "[$m] bob's sec declaration over alice's is refused" 409 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8:steal/props"
   code  "[$m] bob: steal verb call succeeds (vacuity)"  200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8:steal"
   nbody "[$m] bob: steal verb's bound get sec"           'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8:steal"
   nbody "[$m] bob GET ih/8 still hides sec"              'S3CRET' "${BOB[@]}" "$B/act/ih/8"
   # One level down the declaration is accepted, and the holder's ACL still gates the value.
   code  "[$m] bob PUT ih/8/c (his own grandchild)"       201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1"}' "$B/act/ih/8/c"
-  code  "[$m] bob deploys ih/8/c:near"                  201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8/c:near&kind=action&exec=public&$WALL"
+  code  "[$m] bob deploys ih/8/c:near"                  201 "${BOB[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ih/8/c:near&kind=action&exec=public&$WALL"
   code  "[$m] bob declares sec read:[public] on ih/8/c"  204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8/c:near/props"
   code  "[$m] bob: ih/8/c:near call succeeds (vacuity)" 200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:near"
   nbody "[$m] bob: ih/8/c:near's bound get sec"         'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:near"
@@ -617,12 +617,12 @@ suite_lent_reads() {
 
   say "[$m] Inherited values on lent authority are read afresh"
   code "[$m] alice PUT ln (the holder)"           201 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
-  code "[$m] alice deploys ln:decl"               201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln:decl&$DEP"
+  code "[$m] alice deploys ln:decl"               201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ln:decl&$DEP"
   code "[$m] alice declares q inherit"            204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ln:decl/props"
   code "[$m] alice PUT the leaf ln/1"             201 "${A[@]}" -X PUT -H "$JA" -d '{"own":"x"}' "$B/act/ln/1"
-  code "[$m] alice deploys the composed child"    201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:child&$DEP"
-  code "[$m] alice deploys ln/1:lent"             201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:lent&$DEP&runs_as=owner&calls=ln/1:child"
-  code "[$m] alice deploys ln/1:plain"            201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:plain&$DEP&calls=ln/1:child"
+  code "[$m] alice deploys the composed child"    201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ln/1:child&$DEP"
+  code "[$m] alice deploys ln/1:lent"             201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ln/1:lent&$DEP&runs_as=owner&calls=ln/1:child"
+  code "[$m] alice deploys ln/1:plain"            201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ln/1:plain&$DEP&calls=ln/1:child"
   body "[$m] runs_as=owner: the second get reads the child's write" $'old\nok\nnew' "${BOB[@]}" -X POST --data "$TWICE" "$B/act/ln/1:lent"
   body "[$m] and the write is stored"             '"q":"new"' "${A[@]}" "$B/act/ln"
   code "[$m] alice restores q"                    204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
@@ -769,37 +769,37 @@ suite_advisory() {
   local MOD="$B/act/modules"
 
   say "[$m] Accessor read-boundary advisory (Restact-Warning)"
-  warns  "[$m] born-private get over a default read warns"  201 "$WARN_INSTANCE_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv/{id}:get&kind=function&$WALL"
-  nowarn "[$m] exec=public get is quiet"                    201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advp/{id}:get&kind=function&exec=public&$WALL"
-  warns  "[$m] list accessor names its verb"                201 'accessor-read-boundary;verb=list;target=instance' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advl/{id}:list&kind=function&$WALL"
-  nowarn "[$m] a non-accessor verb name is quiet"           201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv/{id}:summarize&kind=function&$WALL"
-  nbody  "[$m] the 201 body carries no warning text"        'accessor-read-boundary' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advb2/{id}:get&kind=function&$WALL"
+  warns  "[$m] born-private get over a default read warns"  201 "$WARN_INSTANCE_GET" "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=adv/{id}:get&kind=function&$WALL"
+  nowarn "[$m] exec=public get is quiet"                    201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=advp/{id}:get&kind=function&exec=public&$WALL"
+  warns  "[$m] list accessor names its verb"                201 'accessor-read-boundary;verb=list;target=instance' "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=advl/{id}:list&kind=function&$WALL"
+  nowarn "[$m] a non-accessor verb name is quiet"           201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=adv/{id}:summarize&kind=function&$WALL"
+  nbody  "[$m] the 201 body carries no warning text"        'accessor-read-boundary' "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=advb2/{id}:get&kind=function&$WALL"
 
   # A concrete route fronting a default (public) object.
   code   "[$m] alice PUT advc/c1"                           201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/advc/c1"
-  warns  "[$m] concrete get over a default object warns"    201 "$WARN_OBJECT_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c1:get&kind=function&$WALL"
+  warns  "[$m] concrete get over a default object warns"    201 "$WARN_OBJECT_GET" "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=advc/c1:get&kind=function&$WALL"
   code   "[$m] alice PUT advc/c2 read=[owner]"              201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/advc/c2"
-  nowarn "[$m] owner-only get over an owner-only read"      201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c2:get&kind=function&$WALL"
+  nowarn "[$m] owner-only get over an owner-only read"      201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=advc/c2:get&kind=function&$WALL"
 
   # The policy write is where an author narrows execute after exec=public.
-  nowarn "[$m] deploy adv2 public"                          201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv2/{id}:get&kind=function&exec=public&$WALL"
+  nowarn "[$m] deploy adv2 public"                          201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=adv2/{id}:get&kind=function&exec=public&$WALL"
   warns  "[$m] narrowing execute warns on the 204"          204 "$WARN_INSTANCE_GET" "${A[@]}" -X PUT -H "$JA" -d '{"execute":"owner"}' "$B/act/adv2/{id}:get/policy"
   nowarn "[$m] widening execute is quiet"                   204 "${A[@]}" -X PUT -H "$JA" -d '{"execute":"public"}' "$B/act/adv2/{id}:get/policy"
 
   # A caller who does not manage the object learns nothing; absent and refused look alike.
   code   "[$m] bob PUT bobx/1 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/bobx/1"
   code   "[$m] bob PUT bobx/2 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/bobx/2"
-  warns  "[$m] the object's owner is warned (control)"      201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/2:get&kind=function&$WALL"
-  nowarn "[$m] a non-manager gets no advisory"              201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/1:get&kind=function&$WALL"
+  warns  "[$m] the object's owner is warned (control)"      201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=bobx/2:get&kind=function&$WALL"
+  nowarn "[$m] a non-manager gets no advisory"              201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=bobx/1:get&kind=function&$WALL"
   # A code-grantee without verb read learns nothing; with read it is told.
   code   "[$m] bob PUT bobw/1 (read=[sub:carol])"          201 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":{"read":["sub:carol"],"write":["owner"],"delete":["owner"]}}' "$B/act/bobw/1"
-  nowarn "[$m] alice deploys bobw/1:get (not its manager)"  201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
+  nowarn "[$m] alice deploys bobw/1:get (not its manager)"  201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
   code   "[$m] alice grants bob verb write only"            204 "${A[@]}" -X PUT -H "$JA" -d '{"write":["owner","sub:bob"]}' "$B/act/bobw/1:get/policy"
   code   "[$m] bob cannot read the verb policy (control)"    403 "${BOB[@]}" "$B/act/bobw/1:get/policy"
-  nowarn "[$m] bob's redeploy without verb read is quiet"   201 "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
+  nowarn "[$m] bob's redeploy without verb read is quiet"   201 "${BOB[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
   code   "[$m] alice grants bob verb read"                  204 "${A[@]}" -X PUT -H "$JA" -d '{"read":["owner","sub:bob"]}' "$B/act/bobw/1:get/policy"
-  warns  "[$m] bob's redeploy with verb read is told"       201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
-  nowarn "[$m] an absent object gets no advisory"           201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=nobodyx/1:get&kind=function&$WALL"
+  warns  "[$m] bob's redeploy with verb read is told"       201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
+  nowarn "[$m] an absent object gets no advisory"           201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=nobodyx/1:get&kind=function&$WALL"
 }
 
 # suite_advisory_inherit <label>: the baseline of a pattern route is its marked anchor's read.
@@ -809,10 +809,10 @@ suite_advisory_inherit() {
   local MOD="$B/act/modules"
   say "[$m] Accessor read-boundary advisory, prefix-policy inheritance"
   code   "[$m] alice PUT anchor adx"                        201 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","role:staff"],"write":["owner"],"delete":["owner"]}}' "$B/act/adx"
-  warns  "[$m] role:staff read is uncovered by owner exec"  201 "$WARN_INSTANCE_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adx/{id}:get&kind=function&$WALL"
+  warns  "[$m] role:staff read is uncovered by owner exec"  201 "$WARN_INSTANCE_GET" "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=adx/{id}:get&kind=function&$WALL"
   code   "[$m] alice PUT anchor ady (owner only)"           201 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/ady"
-  nowarn "[$m] owner-only anchor, owner-only accessor"      201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=ady/{id}:get&kind=function&$WALL"
-  nowarn "[$m] wildcard before the last segment is silent"  201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adz/{w}/pages/{p}:get&kind=function&$WALL"
+  nowarn "[$m] owner-only anchor, owner-only accessor"      201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=ady/{id}:get&kind=function&$WALL"
+  nowarn "[$m] wildcard before the last segment is silent"  201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=adz/{w}/pages/{p}:get&kind=function&$WALL"
 }
 
 # An accessor name takes over a data-plane request, so every deploy under one of the six names says so, whatever
@@ -839,12 +839,12 @@ suite_accessor_name() {
   say "[$m] A deploy under an accessor name warns that it takes over the data-plane request"
   for n in get list create update set delete; do
     case "$n" in get|list) k=function;; *) k=action;; esac
-    name_cell "[$m] $n accessor deploy warns"        yes "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=an/{id}:$n&kind=$k&exec=public&$WALL"
-    name_cell "[$m] $n accessor replace warns again" yes "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=an/{id}:$n&kind=$k&exec=public&$WALL"
+    name_cell "[$m] $n accessor deploy warns"        yes "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=an/{id}:$n&kind=$k&exec=public&$WALL"
+    name_cell "[$m] $n accessor replace warns again" yes "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=an/{id}:$n&kind=$k&exec=public&$WALL"
   done
-  name_cell "[$m] an ordinary name carries none"     no  "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=an/{id}:summarize&kind=function&exec=public&$WALL"
+  name_cell "[$m] an ordinary name carries none"     no  "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=an/{id}:summarize&kind=function&exec=public&$WALL"
   # A born-private get carries the read-boundary member as well as the name one.
-  local both; both="$(curl -gs -o /dev/null -D - "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=anb/{id}:get&kind=function&$WALL" | tr -d '\r' | tr 'A-Z' 'a-z' | grep '^restact-warning:')"
+  local both; both="$(curl -gs -o /dev/null -D - "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$MOD?verb=anb/{id}:get&kind=function&$WALL" | tr -d '\r' | tr 'A-Z' 'a-z' | grep '^restact-warning:')"
   case "$both" in *accessor-read-boundary*accessor-name*|*accessor-name*accessor-read-boundary*) ok "[$m] a narrow get carries both members";; *) bad "[$m] a narrow get must carry both members, got '$both'";; esac
 }
 
@@ -858,11 +858,11 @@ if command -v openssl >/dev/null 2>&1; then
   say "Accessor advisory, RESTACT_ACCESSOR_DISPATCH=off (HS256)"
   if start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ACCESSOR_DISPATCH=off; then
     AOFF=(-H "Authorization: Bearer $(mint alice)")
-    nowarn "[dispatch-off] born-private get deploys quiet"  201 "${AOFF[@]}" -X POST --data-binary @"$WC" "$B/act/modules?verb=adoff/{id}:get&kind=function&$WALL"
+    nowarn "[dispatch-off] born-private get deploys quiet"  201 "${AOFF[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=adoff/{id}:get&kind=function&$WALL"
     nowarn "[dispatch-off] policy write is quiet"           204 "${AOFF[@]}" -X PUT -H "$JA" -d '{"execute":"owner"}' "$B/act/adoff/{id}:get/policy"
     for n in get list create update set delete; do
       case "$n" in get|list) k=function;; *) k=action;; esac
-      name_cell "[dispatch-off] $n deploys without the accessor warning" no "${AOFF[@]}" -X POST --data-binary @"$WC" "$B/act/modules?verb=adoffn/{id}:$n&kind=$k&exec=public&$WALL"
+      name_cell "[dispatch-off] $n deploys without the accessor warning" no "${AOFF[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=adoffn/{id}:$n&kind=$k&exec=public&$WALL"
     done
   fi
 else
@@ -870,7 +870,7 @@ else
 fi
 say "Accessor advisory, open host (no auth)"
 if start_host; then
-  nowarn "[open] a born-owner accessor is not a boundary"   201 -X POST --data-binary @"$WC" "$B/act/modules?verb=adopen/{id}:get&kind=function&$WALL"
+  nowarn "[open] a born-owner accessor is not a boundary"   201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=adopen/{id}:get&kind=function&$WALL"
   warns  "[open] a matcher no anonymous caller meets warns"  204 "$WARN_INSTANCE_GET" -X PUT -H "$JA" -d '{"execute":"role:x"}' "$B/act/adopen/{id}:get/policy"
 fi
 
@@ -946,7 +946,7 @@ fi
 # Accessor dispatch can be disabled, falling back to stored data on the same routes.
 say "RESTACT_ACCESSOR_DISPATCH=off — CRUD always serves stored data"
 start_host RESTACT_ACCESSOR_DISPATCH=off || true
-code "[off] deploy nodisp/{id}:get (function)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=nodisp/{id}:get&kind=function&$WALL"
+code "[off] deploy nodisp/{id}:get (function)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=nodisp/{id}:get&kind=function&$WALL"
 code "[off] PUT nodisp/1 data -> 201"          201 -X PUT -H "$JA" -d '{"z":"9"}' "$B/act/nodisp/1"
 body "[off] GET nodisp/1 serves stored data"   '"z"' -X GET "$B/act/nodisp/1"
 refused "[off] with dispatch off the object read takes no input" input "$B/act/nodisp/1?input=x"

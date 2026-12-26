@@ -34,7 +34,7 @@ Build it with the `wasm32-wasip2` target and upload the component to a host:
 ```sh
 rustup target add wasm32-wasip2
 cargo build --release --target wasm32-wasip2
-curl -X POST --data-binary @target/wasm32-wasip2/release/word_count.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip2/release/word_count.wasm \
   'http://127.0.0.1:8080/act/modules?verb=docs:wordCount&kind=function'
 curl 'http://127.0.0.1:8080/act/docs:wordCount?input=alpha%20beta%20gamma'
 ```

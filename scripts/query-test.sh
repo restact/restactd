@@ -402,7 +402,7 @@ wide_rows_leg() {
     code "[$p] store wide/r$i" 201 "$@" -X PUT -H 'Content-Type: application/json' --data-binary "@$doc" "$B/act/wide/r$i"
   done
   # The Rust probe, since a script's heap cannot hold such a page; it asks once, so this is the first page.
-  code "[$p] deploy q:wide" 201 "$@" -X POST --data-binary @"$PROBE" "$B/act/modules?verb=q:wide&exec=public&kind=action&mem_mb=256&fuel=1000000000000&$WALL"
+  code "[$p] deploy q:wide" 201 "$@" -X POST -H 'Content-Type: application/wasm' --data-binary @"$PROBE" "$B/act/modules?verb=q:wide&exec=public&kind=action&mem_mb=256&fuel=1000000000000&$WALL"
   out="$(curl -gs "$@" -X POST --data-binary 'qry wide/ - 0 50' "$B/act/q:wide" | awk '{print $1}' | paste -sd, -)"
   case "$out" in
     wide/r1|wide/r1,wide/r2|wide/r1,wide/r2,wide/r3|wide/r1,wide/r2,wide/r3,wide/r4) ok "[$p] the verb's first page stops short of all five rows";;
@@ -478,7 +478,7 @@ typed_query_matrix() {
       && ok "[$p] obj-probe builds against the typed WIT" \
       || bad "[$p] obj-probe does not build (see $RUN_DIR/restact-probe-build.log)"
   fi
-  code "[$p] deploy tq:probe" 201 -X POST --data-binary @"$PROBE" "$B/act/modules?verb=tq:probe&kind=action&$WALL"
+  code "[$p] deploy tq:probe" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$PROBE" "$B/act/modules?verb=tq:probe&kind=action&$WALL"
   code "[$p] deploy tq:js" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_TYPED" "$B/act/modules?verb=tq:js&kind=function&lang=text/javascript&$WALL"
   # r9 has no `v` at all (absent sorts as "" in rank 1); r10 holds the STRING "10".
   local r

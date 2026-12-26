@@ -22,7 +22,7 @@ Deploy + drive it over the API (or just run the host with `RESTACT_SEED_DIRS=exa
 manifests do this at boot):
 
 ```sh
-curl -X POST --data-binary @target/wasm32-wasip1/release/render_html.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip1/release/render_html.wasm \
   'localhost:8080/act/modules?verb=docs:renderHTML&kind=function&produces=text/html&exec=public'
 curl -X PUT  -H 'Content-Type: application/json' \
   --data-binary '{"document":"# Hi\n\n**bold**"}' localhost:8080/act/docs/page

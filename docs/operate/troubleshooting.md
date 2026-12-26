@@ -318,7 +318,7 @@ Turn on [authentication](../configuration.md#authentication--authorization) firs
 Once any authentication is configured, anonymous callers cannot deploy, change verbs, or write object data. Send a bearer token:
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @verb.wasm \
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/wasm' --data-binary @verb.wasm \
   'localhost:8080/act/modules?verb=mine:hi&kind=function'
 ```
 
@@ -573,13 +573,13 @@ If the feature is missing from the list, the host does not support it. If it is 
 ### curl changes the `{id}` in a route
 
 ```sh
-curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
 ```
 
 This deploys the verb as `things/id:poke`. curl treats `{id}` as a glob set and sends only `id`. The same happens when you call `GET /act/things/{id}:poke`. Pass `-g` (globoff), or URL-encode the braces as `%7B` and `%7D`:
 
 ```sh
-curl -g -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
+curl -g -X POST -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
 ```
 
 Remove the wrongly named verb with `DELETE /act/things/id:poke/code` (answers `204`), then deploy again with `-g`.

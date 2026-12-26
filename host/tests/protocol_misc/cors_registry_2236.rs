@@ -304,6 +304,7 @@ fn the_outer_deadline_504_and_the_cut_body_408_are_readable() {
     let h = HostProc::start(&[("RESTACT_CORS_ALLOW_ORIGIN", ORIGIN), ("RESTACT_REQUEST_TIMEOUT_MS", "2000")]);
     let deployed = http()
         .post(&format!("{}/act/modules?verb=cors2236:spin&kind=action&fuel=100000000000000&wall_ms=8000", h.base))
+        .header("content-type", "application/wasm")
         .send(&std::fs::read(&demo).expect("demo.wasm")[..])
         .expect("deploy");
     assert_eq!(deployed.status().as_u16(), 201);
