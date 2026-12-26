@@ -297,12 +297,14 @@ pub mod rest_act {
                 }
             }
         }
-        /// Minimal ambient host capability granted to every verb: structured logging.
+        /// Minimal ambient host capability granted to every verb: structured logging
+        /// and the path of the API root.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod host {
             #[used]
             #[doc(hidden)]
             static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
+            use super::super::super::_rt;
             pub type LogLevel = super::super::super::rest_act::plugin::types::LogLevel;
             #[allow(unused_unsafe, clippy::all)]
             /// Emit a log record to the host. Subject to per-tenant rate limits.
@@ -322,6 +324,45 @@ pub mod rest_act {
                         unreachable!()
                     }
                     unsafe { wit_import1(level.clone() as i32, ptr0.cast_mut(), len0) };
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// The path of the API root as a client reaches it: the path
+            /// prefix of the server's base URL, then `/act`. For example
+            /// `/restact/act`. Feature `host-api-root`.
+            pub fn api_root() -> _rt::String {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "api-root"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let len4 = l3;
+                    let bytes4 = _rt::Vec::from_raw_parts(l2.cast(), len4, len4);
+                    let result5 = _rt::string_lift(bytes4);
+                    result5
                 }
             }
         }
@@ -395,8 +436,8 @@ pub(crate) use __export_plugin_compose_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 628] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xef\x03\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 646] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x81\x04\x01A\x02\x01\
 A\x0e\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
@@ -404,12 +445,13 @@ p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03
 \0\x07payload\x03\0\0\x02\x03\x02\x01\x02\x04\0\x10invocation-error\x03\0\x02\x01\
 j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\
 \0\x1drest-act:plugin/compose@0.1.0\x05\x03\x03\0\x07payload\x03\0\x01\x03\0\x10\
-invocation-error\x03\0\x02\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x06\
+invocation-error\x03\0\x02\x02\x03\0\0\x09log-level\x01B\x06\x02\x03\x02\x01\x06\
 \x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\
-\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x07\x01j\x01\x04\x01\x05\x01@\x01\
-\x05input\x04\0\x08\x04\0\x06invoke\x01\x09\x04\0$rest-act:plugin/plugin-compose\
-@0.1.0\x04\0\x0b\x14\x01\0\x0eplugin-compose\x03\0\0\0G\x09producers\x01\x0cproc\
-essed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+\x01\x02\x01@\0\0s\x04\0\x08api-root\x01\x03\x03\0\x1arest-act:plugin/host@0.1.0\
+\x05\x07\x01j\x01\x04\x01\x05\x01@\x01\x05input\x04\0\x08\x04\0\x06invoke\x01\x09\
+\x04\0$rest-act:plugin/plugin-compose@0.1.0\x04\0\x0b\x14\x01\0\x0eplugin-compos\
+e\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10\
+wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

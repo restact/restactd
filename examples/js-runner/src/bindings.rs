@@ -331,45 +331,6 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The path of the API root as a client reaches it: the path
-            /// prefix of the server's base URL, then `/act`. For example
-            /// `/restact/act`. Feature `request-api-root`.
-            pub fn api_root() -> _rt::String {
-                unsafe {
-                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
-                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
-                    struct RetArea(
-                        [::core::mem::MaybeUninit<
-                            u8,
-                        >; 2 * ::core::mem::size_of::<*const u8>()],
-                    );
-                    let mut ret_area = RetArea(
-                        [::core::mem::MaybeUninit::uninit(); 2
-                            * ::core::mem::size_of::<*const u8>()],
-                    );
-                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
-                    #[cfg(target_arch = "wasm32")]
-                    #[link(wasm_import_module = "rest-act:plugin/request@0.1.0")]
-                    unsafe extern "C" {
-                        #[link_name = "api-root"]
-                        fn wit_import1(_: *mut u8);
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    unsafe extern "C" fn wit_import1(_: *mut u8) {
-                        unreachable!()
-                    }
-                    unsafe { wit_import1(ptr0) };
-                    let l2 = *ptr0.add(0).cast::<*mut u8>();
-                    let l3 = *ptr0
-                        .add(::core::mem::size_of::<*const u8>())
-                        .cast::<usize>();
-                    let len4 = l3;
-                    let bytes4 = _rt::Vec::from_raw_parts(l2.cast(), len4, len4);
-                    let result5 = _rt::string_lift(bytes4);
-                    result5
-                }
-            }
-            #[allow(unused_unsafe, clippy::all)]
             /// The first value of a query parameter that the verb declared
             /// in `request_query`; none when the request does not carry
             /// it. An undeclared name is an error (`invalid-input`) that
@@ -4619,12 +4580,14 @@ pub mod rest_act {
                 }
             }
         }
-        /// Minimal ambient host capability granted to every verb: structured logging.
+        /// Minimal ambient host capability granted to every verb: structured logging
+        /// and the path of the API root.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod host {
             #[used]
             #[doc(hidden)]
             static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
+            use super::super::super::_rt;
             pub type LogLevel = super::super::super::rest_act::plugin::types::LogLevel;
             #[allow(unused_unsafe, clippy::all)]
             /// Emit a log record to the host. Subject to per-tenant rate limits.
@@ -4644,6 +4607,45 @@ pub mod rest_act {
                         unreachable!()
                     }
                     unsafe { wit_import1(level.clone() as i32, ptr0.cast_mut(), len0) };
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// The path of the API root as a client reaches it: the path
+            /// prefix of the server's base URL, then `/act`. For example
+            /// `/restact/act`. Feature `host-api-root`.
+            pub fn api_root() -> _rt::String {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "api-root"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let len4 = l3;
+                    let bytes4 = _rt::Vec::from_raw_parts(l2.cast(), len4, len4);
+                    let result5 = _rt::string_lift(bytes4);
+                    result5
                 }
             }
         }
@@ -4805,67 +4807,67 @@ pub(crate) use __export_plugin_object_compose_event_llm_http_handler_impl as exp
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2645] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xb2\x13\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2650] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xb7\x13\x01A\x02\x01\
 A\x1a\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x10invocation-error\x01B\x0e\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+\0\0\x10invocation-error\x01B\x0d\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
 \0\0\x01@\0\0s\x04\0\x06method\x01\x02\x01ks\x01j\x01\x03\x01\x01\x01@\x01\x04na\
-mes\0\x04\x04\0\x06header\x01\x05\x04\0\x08api-root\x01\x02\x04\0\x05query\x01\x05\
-\x01ps\x01j\x01\x06\x01\x01\x01@\x01\x04names\0\x07\x04\0\x09query-all\x01\x08\x03\
-\0\x1drest-act:plugin/request@0.1.0\x05\x02\x01B\x09\x02\x03\x02\x01\x01\x04\0\x10\
-invocation-error\x03\0\0\x01j\0\x01\x01\x01@\x01\x06status{\0\x02\x04\0\x0aset-s\
-tatus\x01\x03\x01@\x02\x04names\x05values\0\x02\x04\0\x0aset-header\x01\x04\x01@\
-\x01\x05values\0\x02\x04\0\x10set-content-type\x01\x05\x03\0\x1erest-act:plugin/\
-response@0.1.0\x05\x03\x01B\x12\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
-\0\0\x01r\x02\x04roles\x07contents\x04\0\x07message\x03\0\x02\x01ks\x01p\x03\x01\
-ky\x01kv\x01r\x06\x09connectors\x06system\x04\x08messages\x05\x05model\x04\x11ma\
-x-output-tokens\x06\x0btemperature\x07\x04\0\x12completion-request\x03\0\x08\x01\
-kw\x01r\x05\x0cinput-tokensw\x0doutput-tokensw\x11cache-read-tokensw\x14estimate\
-d-usd-micros\x0a\x0ameter-tier}\x04\0\x05usage\x03\0\x0b\x01r\x05\x04texts\x0fdr\
-opped-content\x7f\x0bstop-reasons\x05models\x05usage\x0c\x04\0\x0acompletion\x03\
-\0\x0d\x01j\x01\x0e\x01\x01\x01@\x01\x03req\x09\0\x0f\x04\0\x08complete\x01\x10\x03\
-\0\x19rest-act:plugin/llm@0.1.0\x05\x04\x01B\x05\x02\x03\x02\x01\x01\x04\0\x10in\
-vocation-error\x03\0\0\x01j\0\x01\x01\x01@\x03\x05topics\x04names\x04datas\0\x02\
-\x04\0\x07publish\x01\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x05\x01B?\x02\
-\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01q\x02\x04text\x01s\0\x04js\
-on\x01s\0\x04\0\x0eproperty-value\x03\0\x02\x01ps\x01r\x03\x0aproperties\x04\x08\
-children\x04\x05verbs\x04\x04\0\x0cobject-shape\x03\0\x05\x01r\x02\x0border-valu\
-es\x04paths\x04\0\x0cquery-cursor\x03\0\x07\x01o\x02s\x03\x01p\x09\x01r\x03\x04p\
-aths\x0aproperties\x0a\x0border-value\x03\x04\0\x0cquery-object\x03\0\x0b\x01p\x0c\
-\x01k\x08\x01r\x02\x07objects\x0d\x06cursor\x0e\x04\0\x0aquery-page\x03\0\x0f\x01\
-ks\x01@\0\0\x11\x04\0\x04path\x01\x12\x01k\x03\x01@\x01\x04names\0\x13\x04\0\x03\
-get\x01\x14\x01j\0\x01\x01\x01@\x02\x04names\x05value\x03\0\x15\x04\0\x03set\x01\
-\x16\x01@\x02\x04paths\x04names\0\x13\x04\0\x06get-at\x01\x17\x01@\x03\x04paths\x04\
-names\x05value\x03\0\x15\x04\0\x06set-at\x01\x18\x01@\x04\x04paths\x04names\x05v\
-alue\x03\x08expected\x13\0\x15\x04\0\x09set-at-if\x01\x19\x01@\x01\x04names\0\x15\
-\x04\0\x06remove\x01\x1a\x01@\x02\x04paths\x04names\0\x15\x04\0\x09remove-at\x01\
-\x1b\x01@\0\0\x15\x04\0\x06delete\x01\x1c\x01@\x01\x04paths\0\x15\x04\0\x09delet\
-e-at\x01\x1d\x04\0\x0bset-subject\x01\x1a\x04\0\x0eset-subject-at\x01\x1b\x01@\0\
-\0\x06\x04\0\x05shape\x01\x1e\x01@\x01\x04paths\0\x06\x04\0\x08shape-at\x01\x1f\x01\
-p}\x01o\x02s\x20\x01k!\x01@\0\0\"\x04\0\x09get-bytes\x01#\x01@\x01\x04paths\0\"\x04\
-\0\x0cget-bytes-at\x01$\x01@\x02\x0ccontent-types\x04data\x20\0\x15\x04\0\x09set\
--bytes\x01%\x01@\x03\x04paths\x0ccontent-types\x04data\x20\0\x15\x04\0\x0cset-by\
-tes-at\x01&\x04\0\x0cremove-bytes\x01\x1c\x04\0\x0fremove-bytes-at\x01\x1d\x01o\x02\
-ss\x01k'\x01@\x06\x06prefixs\x08order-by\x11\x0adescending\x7f\x09predicate(\x05\
-limity\x06cursor\x0e\0\x10\x04\0\x05query\x01)\x03\0\x1crest-act:plugin/object@0\
-.1.0\x05\x06\x01B\x12\x01m\x02\x04real\x08pairwise\x04\0\x0csubject-form\x03\0\0\
-\x01ks\x01@\0\0\x02\x04\0\x07subject\x01\x03\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\
-\x04\x01ps\x01@\0\0\x05\x04\0\x05roles\x01\x06\x04\0\x06scopes\x01\x06\x04\0\x06\
-groups\x01\x06\x01@\x01\x04names\0\x02\x04\0\x05claim\x01\x07\x04\0\x07invoker\x01\
-\x03\x04\0\x05actor\x01\x03\x01@\0\0\x01\x04\0\x0csubject-kind\x01\x08\x03\0\x1e\
-rest-act:plugin/identity@0.1.0\x05\x07\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\
-\x01\x08\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
-\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\
-\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x09\x03\0\x07payload\x03\0\x08\
-\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\
-\x01\x0c\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\
-\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0d\x01j\x01\x0a\x01\x0b\
-\x01@\x01\x05input\x0a\0\x0e\x04\0\x06invoke\x01\x0f\x04\0Brest-act:plugin/plugi\
-n-object-compose-event-llm-http-handler@0.1.0\x04\0\x0b2\x01\0,plugin-object-com\
-pose-event-llm-http-handler\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dw\
-it-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+mes\0\x04\x04\0\x06header\x01\x05\x04\0\x05query\x01\x05\x01ps\x01j\x01\x06\x01\x01\
+\x01@\x01\x04names\0\x07\x04\0\x09query-all\x01\x08\x03\0\x1drest-act:plugin/req\
+uest@0.1.0\x05\x02\x01B\x09\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\
+\x01j\0\x01\x01\x01@\x01\x06status{\0\x02\x04\0\x0aset-status\x01\x03\x01@\x02\x04\
+names\x05values\0\x02\x04\0\x0aset-header\x01\x04\x01@\x01\x05values\0\x02\x04\0\
+\x10set-content-type\x01\x05\x03\0\x1erest-act:plugin/response@0.1.0\x05\x03\x01\
+B\x12\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01r\x02\x04roles\x07\
+contents\x04\0\x07message\x03\0\x02\x01ks\x01p\x03\x01ky\x01kv\x01r\x06\x09conne\
+ctors\x06system\x04\x08messages\x05\x05model\x04\x11max-output-tokens\x06\x0btem\
+perature\x07\x04\0\x12completion-request\x03\0\x08\x01kw\x01r\x05\x0cinput-token\
+sw\x0doutput-tokensw\x11cache-read-tokensw\x14estimated-usd-micros\x0a\x0ameter-\
+tier}\x04\0\x05usage\x03\0\x0b\x01r\x05\x04texts\x0fdropped-content\x7f\x0bstop-\
+reasons\x05models\x05usage\x0c\x04\0\x0acompletion\x03\0\x0d\x01j\x01\x0e\x01\x01\
+\x01@\x01\x03req\x09\0\x0f\x04\0\x08complete\x01\x10\x03\0\x19rest-act:plugin/ll\
+m@0.1.0\x05\x04\x01B\x05\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01\
+j\0\x01\x01\x01@\x03\x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\x03\x03\
+\0\x1brest-act:plugin/event@0.1.0\x05\x05\x01B?\x02\x03\x02\x01\x01\x04\0\x10inv\
+ocation-error\x03\0\0\x01q\x02\x04text\x01s\0\x04json\x01s\0\x04\0\x0eproperty-v\
+alue\x03\0\x02\x01ps\x01r\x03\x0aproperties\x04\x08children\x04\x05verbs\x04\x04\
+\0\x0cobject-shape\x03\0\x05\x01r\x02\x0border-values\x04paths\x04\0\x0cquery-cu\
+rsor\x03\0\x07\x01o\x02s\x03\x01p\x09\x01r\x03\x04paths\x0aproperties\x0a\x0bord\
+er-value\x03\x04\0\x0cquery-object\x03\0\x0b\x01p\x0c\x01k\x08\x01r\x02\x07objec\
+ts\x0d\x06cursor\x0e\x04\0\x0aquery-page\x03\0\x0f\x01ks\x01@\0\0\x11\x04\0\x04p\
+ath\x01\x12\x01k\x03\x01@\x01\x04names\0\x13\x04\0\x03get\x01\x14\x01j\0\x01\x01\
+\x01@\x02\x04names\x05value\x03\0\x15\x04\0\x03set\x01\x16\x01@\x02\x04paths\x04\
+names\0\x13\x04\0\x06get-at\x01\x17\x01@\x03\x04paths\x04names\x05value\x03\0\x15\
+\x04\0\x06set-at\x01\x18\x01@\x04\x04paths\x04names\x05value\x03\x08expected\x13\
+\0\x15\x04\0\x09set-at-if\x01\x19\x01@\x01\x04names\0\x15\x04\0\x06remove\x01\x1a\
+\x01@\x02\x04paths\x04names\0\x15\x04\0\x09remove-at\x01\x1b\x01@\0\0\x15\x04\0\x06\
+delete\x01\x1c\x01@\x01\x04paths\0\x15\x04\0\x09delete-at\x01\x1d\x04\0\x0bset-s\
+ubject\x01\x1a\x04\0\x0eset-subject-at\x01\x1b\x01@\0\0\x06\x04\0\x05shape\x01\x1e\
+\x01@\x01\x04paths\0\x06\x04\0\x08shape-at\x01\x1f\x01p}\x01o\x02s\x20\x01k!\x01\
+@\0\0\"\x04\0\x09get-bytes\x01#\x01@\x01\x04paths\0\"\x04\0\x0cget-bytes-at\x01$\
+\x01@\x02\x0ccontent-types\x04data\x20\0\x15\x04\0\x09set-bytes\x01%\x01@\x03\x04\
+paths\x0ccontent-types\x04data\x20\0\x15\x04\0\x0cset-bytes-at\x01&\x04\0\x0crem\
+ove-bytes\x01\x1c\x04\0\x0fremove-bytes-at\x01\x1d\x01o\x02ss\x01k'\x01@\x06\x06\
+prefixs\x08order-by\x11\x0adescending\x7f\x09predicate(\x05limity\x06cursor\x0e\0\
+\x10\x04\0\x05query\x01)\x03\0\x1crest-act:plugin/object@0.1.0\x05\x06\x01B\x12\x01\
+m\x02\x04real\x08pairwise\x04\0\x0csubject-form\x03\0\0\x01ks\x01@\0\0\x02\x04\0\
+\x07subject\x01\x03\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x04\x01ps\x01@\0\0\x05\
+\x04\0\x05roles\x01\x06\x04\0\x06scopes\x01\x06\x04\0\x06groups\x01\x06\x01@\x01\
+\x04names\0\x02\x04\0\x05claim\x01\x07\x04\0\x07invoker\x01\x03\x04\0\x05actor\x01\
+\x03\x01@\0\0\x01\x04\0\x0csubject-kind\x01\x08\x03\0\x1erest-act:plugin/identit\
+y@0.1.0\x05\x07\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x08\x04\0\x07pay\
+load\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\x01j\x01\x01\
+\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1dr\
+est-act:plugin/compose@0.1.0\x05\x09\x03\0\x07payload\x03\0\x08\x03\0\x10invocat\
+ion-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x06\x02\x03\x02\x01\x0c\x04\0\x09\
+log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x01\
+@\0\0s\x04\0\x08api-root\x01\x03\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0d\x01\
+j\x01\x0a\x01\x0b\x01@\x01\x05input\x0a\0\x0e\x04\0\x06invoke\x01\x0f\x04\0Brest\
+-act:plugin/plugin-object-compose-event-llm-http-handler@0.1.0\x04\0\x0b2\x01\0,\
+plugin-object-compose-event-llm-http-handler\x03\0\0\0G\x09producers\x01\x0cproc\
+essed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {
