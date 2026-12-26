@@ -51,6 +51,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     auth = component "auth" "Authentication: forwarded-identity / bearer-JWT → principal." "Rust module" "Component"
                     canonical_json = component "canonical_json" "RFC 8785 (JCS) canonical JSON and the value normalizer for typed property values." "Rust module" "Component"
                     policy = component "policy" "Authorization: the canonical-matcher policy profile." "Rust module" "Component"
+                    refused_subjects = component "refused_subjects" "The subjects an operator refuses: the list's document and rules, and the copy this process refuses by." "Rust module" "Component"
                     store = component "store" "Persistence: a content-addressed blob store + a verb-deployment manifest." "Rust module" "Component"
                 }
                 group "Executor backends" {
@@ -240,6 +241,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_cli_executors = restactd.host.cli -> restactd.host.executors "uses" "" "Minor"
         r_cli_identity = restactd.host.cli -> restactd.host.identity "uses" "" "Minor"
         r_cli_pg = restactd.host.cli -> restactd.host.pg "uses" "" "Minor"
+        r_cli_refused_subjects = restactd.host.cli -> restactd.host.refused_subjects "uses" "" "Minor"
         r_cli_reown = restactd.host.cli -> restactd.host.reown "uses" "" "Minor"
         r_cli_store = restactd.host.cli -> restactd.host.store "uses"
         r_cli_wasm_exec = restactd.host.cli -> restactd.host.wasm_exec "uses" "" "Minor"
@@ -369,6 +371,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_failure = restactd.host.pg -> restactd.host.failure "uses" "" "Minor"
         r_pg_invoke = restactd.host.pg -> restactd.host.invoke "uses" "" "Minor"
         r_pg_quota = restactd.host.pg -> restactd.host.quota "uses" "" "Minor"
+        r_pg_refused_subjects = restactd.host.pg -> restactd.host.refused_subjects "uses" "" "Minor"
         r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses" "" "Minor"
         r_pg_store = restactd.host.pg -> restactd.host.store "uses"
         r_pg_sync = restactd.host.pg -> restactd.host.sync "uses" "" "Minor"
@@ -399,6 +402,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_quota_http_verb = restactd.host.quota -> restactd.host.http_verb "uses" "" "Minor"
         r_quota_sync = restactd.host.quota -> restactd.host.sync "uses" "" "Minor"
         r_quota_wasm_exec = restactd.host.quota -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_refused_subjects_datadir_lock = restactd.host.refused_subjects -> restactd.host.datadir_lock "uses" "" "Minor"
         r_registrations_app_state = restactd.host.registrations -> restactd.host.app_state "uses" "" "Minor"
         r_registrations_auth = restactd.host.registrations -> restactd.host.auth "uses" "" "Minor"
         r_registrations_coordinator = restactd.host.registrations -> restactd.host.coordinator "uses" "" "Minor"
@@ -786,13 +790,16 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.grants
             include restactd.host.pg
             include restactd.host.policy
+            include restactd.host.refused_subjects
             include restactd.host.registry
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
             exclude r_cli_pg
+            exclude r_cli_refused_subjects
             exclude r_cli_wasm_exec
             exclude r_grants_auth
+            exclude r_pg_refused_subjects
             exclude r_pg_wasm_exec
             exclude r_policy_registry
             exclude r_registry_auth
