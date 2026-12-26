@@ -55,7 +55,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   commit (`make build-js-runner`, `make build-py-runner`). Put them in `share/restactd/runners/` beside the directory of
   the executable (`bin/app` or `target/debug/app` → sibling `share/`), or set `RESTACT_{JS,PY}_RUNNER_WASM` (`off` turns
   one off). A source build has no baked hash: pin with `RESTACT_{JS,PY}_RUNNER_SHA`. Without a pin, a data directory that
-  holds a script verb keeps its stored runner when the default file is missing. Check
+  holds a script verb keeps its stored runner when the runner file is missing from its default place. Check
   `service.acceptedSourceLanguages`.
 - **Debug builds:** Cargo ignores a dependency's `[profile]`, so your crate does not get restactd's
   `[profile.dev.package.*]` overrides (the Cranelift compile path at `opt-level = 3`). Without them a cold debug boot can

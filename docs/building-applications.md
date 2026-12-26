@@ -160,7 +160,8 @@ my-platform/
   share/restactd/runners/py_runner.wasm
 ```
 
-From the archive, copy the whole `share/` directory:
+Run these commands, like the ones above, from the directory that holds `my-platform/`. From the archive, copy the whole
+`share/` directory:
 
 ```sh
 cp -R restactd-runners-v$VERSION/share my-platform/
@@ -170,7 +171,8 @@ From your own build, copy the two files:
 
 ```sh
 mkdir -p my-platform/share/restactd/runners
-cp restactd/examples/{js,py}-runner/target/wasm32-wasip2/release/*_runner.wasm my-platform/share/restactd/runners/
+cp restactd/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm my-platform/share/restactd/runners/
+cp restactd/examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm my-platform/share/restactd/runners/
 ```
 
 With `cargo run` the executable is in `target/debug/`, so the same rule finds `target/share/restactd/runners/`. If there
@@ -179,9 +181,9 @@ anywhere else, set `RESTACT_JS_RUNNER_WASM` or `RESTACT_PY_RUNNER_WASM` to its f
 language off.
 
 **Pin the hashes.** The runners are trusted code: every script verb runs inside one. A build of your own has
-no runner hash built in, so it loads whatever file it finds. Take the hash of the file you verified or built with
-`sha256sum` (`shasum -a 256` on macOS), and set `RESTACT_JS_RUNNER_SHA` and `RESTACT_PY_RUNNER_SHA` where the host
-runs. A file with another hash is not loaded, and its language stays off.
+no runner hash built in, so it loads whatever file it finds. With `sha256sum` (`shasum -a 256` on macOS), take the
+hash of each runner file that you verified or built. Set `RESTACT_JS_RUNNER_SHA` and `RESTACT_PY_RUNNER_SHA` to those
+hashes where the host runs. A file with another hash is not loaded, and its language stays off.
 
 The pins also matter for a data directory that already holds a script verb. Without a pin, a file missing from
 the default place does not turn the language off there: the host keeps the stored runner and prints `stored runner kept`.
@@ -191,7 +193,17 @@ it loaded no file. Clients see the languages that are ready in `service.accepted
 [discovery document](concepts/discovery.md). All the runner variables are in
 [Configuration](configuration.md#seeding-and-runners).
 
-To check the setup, start your binary without authentication on your own machine, then upload a verb and call it:
+To check the setup, build your binary, install it at `my-platform/bin/my-platform` and start it without authentication on
+your own machine:
+
+```sh
+(cd my-platform && cargo build --release)
+mkdir -p my-platform/bin
+cp my-platform/target/release/my-platform my-platform/bin/
+my-platform/bin/my-platform
+```
+
+In a second terminal, upload a verb and call it:
 
 ```sh
 echo 'function invoke(input) { return "hello " + input; }' > hello.js
