@@ -210,7 +210,7 @@ class Caller:
         ...
 
     def invoker(self) -> Optional[str]:
-        """The subject that invoked the verb when the verb has the invoker grant, else None."""
+        """The principal the whole call tree runs for, or None when nobody is signed in. Ends the verb with `forbidden` when it was deployed without the invoker grant or may not ask here."""
         ...
 
     def claim(self, name: str) -> Optional[str]:
