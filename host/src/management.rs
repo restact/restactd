@@ -4193,7 +4193,7 @@ mod parse_props_tests {
     #[test]
     fn the_object_forms_of_a_declaration_and_its_acl_parse() {
         let got = parse_props_body(
-            br#"{"dataProperties":[{"name":"a"},{"name":"b","acl":{}},{"name":"c","acl":{"read":["sub:alice"]}},{"name":"d","final":true,"default":[1,[2]],"acl":{"read":[],"write":["owner"]}}]}"#,
+            br#"{"dataProperties":[{"name":"a"},{"name":"b","acl":{}},{"name":"c","acl":{"read":["sub:alice"]}},{"name":"d","final":true,"default":[1,[2]],"acl":{"write":["owner"]}}]}"#,
         )
         .expect("object forms");
         assert_eq!(got.len(), 4);
@@ -4203,6 +4203,73 @@ mod parse_props_tests {
         assert_eq!(got[2].acl.read, ["sub:alice"]);
         assert_eq!(got[3].acl.write, ["owner"]);
         assert_eq!(got[3].default, Some(serde_json::json!([1, [2]])));
+    }
+
+    fn props_with_acl(acl: serde_json::Value) -> Result<Vec<crate::store::PropertyDefRecord>, String> {
+        let body = serde_json::json!({"dataProperties": [{"name": "p", "acl": acl}]});
+        parse_props_body(body.to_string().as_bytes())
+    }
+
+    #[test]
+    fn an_unknown_matcher_or_one_with_no_name_is_refused() {
+        // (the matcher, how the refusal quotes it)
+        let cases = [
+            ("rol:admin", "rol:admin"),
+            ("Owner", "Owner"),
+            ("claim:x", "claim:x"),
+            ("prop:$x", "prop:$x"),
+            ("prop:", "prop:"),
+            ("", ""),
+            ("sub:", "sub:"),
+            ("role:", "role:"),
+            ("group:", "group:"),
+            ("scope:", "scope:"),
+            ("claim:=v", "claim:=v"),
+            ("sub:   ", "sub:"),
+            ("role:  ", "role:"),
+            ("group: ", "group:"),
+            ("scope: ", "scope:"),
+            ("rol\n:x", r"rol\n:x"),
+        ];
+        let mut failed = Vec::new();
+        for key in ["read", "write"] {
+            for (matcher, named) in cases {
+                let mut acl = serde_json::Map::new();
+                acl.insert(key.to_string(), serde_json::json!(["public", matcher]));
+                let action = format!("acl.{key}");
+                match props_with_acl(acl.into()) {
+                    Ok(_) => failed.push(format!("{action} {matcher:?}: accepted")),
+                    Err(e) => {
+                        let ok = e.contains("'p'")
+                            && e.contains(&action)
+                            && e.contains(named)
+                            && !e.contains(char::is_control);
+                        if !ok {
+                            failed.push(format!("{action} {matcher:?}: {e:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
+    }
+
+    #[test]
+    fn an_empty_acl_list_is_refused() {
+        for key in ["read", "write"] {
+            let mut acl = serde_json::Map::new();
+            acl.insert(key.to_string(), serde_json::json!([]));
+            let err = props_with_acl(acl.into()).expect_err(key);
+            assert!(err.contains("'p'") && err.contains(&format!("acl.{key}")), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn every_known_matcher_form_is_accepted() {
+        let known = ["public", "owner", "sub:a", "role:r", "group:g", "scope:s", "claim:k=v", "claim:k=", "prop:for"];
+        let got = props_with_acl(serde_json::json!({"read": known, "write": known})).expect("known matchers");
+        assert_eq!(got[0].acl.read, known);
+        assert_eq!(got[0].acl.write, known);
     }
 
     #[test]
