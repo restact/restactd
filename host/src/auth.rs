@@ -385,7 +385,7 @@ pub(crate) const MINT_RESERVED_CLAIMS: [&str; 12] =
 
 /// The claims `restactd token mint` signs (restact#505), built with the names the verifier reads
 /// (`sub`, `exp`, `roles`, `groups`, the space-joined `scope`), so the command and
-/// [`authenticate`] cannot disagree. `exp` is `now + ttl_secs`. An `extra` pair whose name is in
+/// [`authenticate`] cannot disagree. `iat` is `now` and `exp` is `now + ttl_secs`. An `extra` pair whose name is in
 /// [`MINT_RESERVED_CLAIMS`] is dropped: it never displaces an identity, time, sub-token or
 /// delegation claim. Values are strings, which the verifier exposes by name to `claim:K=V`.
 pub(crate) fn mint_cli_claims(
@@ -404,6 +404,7 @@ pub(crate) fn mint_cli_claims(
         }
     }
     m.insert("sub".into(), serde_json::Value::String(sub.to_string()));
+    m.insert("iat".into(), serde_json::json!(now));
     m.insert("exp".into(), serde_json::json!(now.saturating_add(ttl_secs)));
     if !roles.is_empty() {
         m.insert("roles".into(), serde_json::json!(roles));
