@@ -307,7 +307,7 @@ own cap is tested before the host's, and an identity already present answers bef
 Every hook of an embedding application runs in the parent (`site_checks/parent.rs`); the worker holds none
 (`site_checks/asking.rs`). On a host with registrations the parent sends a `CheckedRequest` frame in place of
 `Request`: the request plus each registration's scope, hook type and skipped kinds, and the site's check time, which
-the worker uses only to know when to ask. It then sends a `Judge` frame for a covered result, before any commit request,
+the worker uses only to know when to ask. The worker sends a `Judge` frame for a covered result, before any commit request,
 or a `Prepare` frame for a prepared call, and waits for the `Answer`. A preparation's predicate stays in the parent
 under a ticket. A frame names no principal: the parent takes the request's own, or looks up the registrant of the hook
 route named.
