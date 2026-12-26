@@ -185,7 +185,8 @@ shows how to write one. What a client sees:
   `verb-relative-location` a relative reference also (`orders/17`, `./orders:view`; one whose first segment holds
   `:` must begin `./`), resolved against the request URL (the route with no query in a composed call, hook,
   accessor or facet frame) and held to the same rules. The host sends the resolved path, query and fragment it
-  checked, never the verb's text. The verb reads the API root's path with `request-api-root`, always `/act` here.
+  checked, never the verb's text. For a link in the body, every verb reads the API root's path with
+  `host.api-root` (feature `host-api-root`), always `/act` here.
 - **Caching.** A function answers `Cache-Control: private, no-cache` (plus the verb's `no-store` or
   `must-revalidate`) and `Vary: Authorization` with the declared request header names. An `ETag`, `If-None-Match`
   and `If-Match` apply to a function's `200` only. An action answers `no-store`. `Prefer: respond-async` is ignored.
@@ -1005,7 +1006,7 @@ other four parameters are refused without it: `request_query` names the query pa
 that only the server writes), and `redirects` the redirect grant (`none` by default; `none` only on an accessor).
 On a host that does not offer the token these are unknown parameters (`400`). The server adds `verb-http-handler` to
 the verb's `requires`. A code replacement and a rollback keep the declaration; a profile deployment states it again,
-and omitting it declares none, with a warning.
+and omitting it declares none, with a warning, unless the verb is verify-gated: that verb keeps its declaration until `verify=none`.
 
 #### A refused deploy parameter
 
