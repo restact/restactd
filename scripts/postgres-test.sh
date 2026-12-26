@@ -191,7 +191,7 @@ truncate_all() {
   out=$(pg_sql \
     "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
      DO \$\$ DECLARE t text := 'blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors'; \
-     BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
+     BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; IF to_regclass('refused_subjects') IS NOT NULL THEN t := t || ', refused_subjects'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
      UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;") && return 0
   # A database no host has booted against has no ledger yet and nothing to empty.
   case "$out" in *'"event_log_ledger" does not exist'*) return 0 ;; esac

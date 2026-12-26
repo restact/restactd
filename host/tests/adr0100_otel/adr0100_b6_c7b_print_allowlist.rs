@@ -141,6 +141,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/cli/audit.rs", r#"eprintln!("restactd audit: warning: RESTACT_ADMIN_REOWN refused: {reason}; no owner is marked exempt")"#, "audit ancestry warning line (restact#392), a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd identity-key: {msg}")"#, "identity-key create and mode result and refusal line (ADR-0173 D3), never key bytes, a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd audit: {msg}")"#, "audit ancestry failure line (restact#392), a one-shot subcommand with no subscriber"),
+    ("src/cli/subject.rs", r#"eprintln!("restactd subject: {msg}")"#, "subject note, warning and failure lines (ADR-0225 D1), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprintln!("restactd reown: {msg}")"#, "reown failure, declined-prompt, secrets-mount and nothing-matched lines (restact#392, ADR-0131 D7), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprint!("Move {}"#, "reown confirmation prompt on a terminal (restact#392, ADR-0131 D1)"),
     ("src/cli/reown.rs", "std::io::stderr().is_terminal()", "reown asks only when stdin and stderr are both terminals (restact#392, ADR-0131 D1)"),
