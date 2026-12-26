@@ -821,14 +821,11 @@ async fn create_registration(
     // `None`: a reset ran since the checks. `Some(false)`: the owner is at the cap.
     let done = crate::invoke::run_store_blocking(move || -> Result<Option<bool>, std::io::Error> {
         let _slot = write_slot;
-        // The reset may have removed what the checks read (ADR-0047). Asked again under the writer mutex.
+        // The reset may have removed what the checks read (ADR-0047).
         let reset_since = || st.regs.resets.load(Ordering::Relaxed) != resets;
-        if reset_since() {
-            return Ok(None);
-        }
         let owned = |live: &LiveMap| live.values().filter(|x| x.kind == r.kind && x.owner == r.owner).count();
         if owned(&st.regs.snapshot()) >= cap {
-            return Ok(Some(false));
+            return Ok((!reset_since()).then_some(false));
         }
         let w = st.regs.writer();
         if reset_since() {
