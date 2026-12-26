@@ -1223,8 +1223,8 @@ async fn a_refusal_identifies_no_object_below_no_owner_and_no_value() {
         for r in refusals {
             assert_eq!(r.status, StatusCode::CONFLICT, "[{n}] {}", r.text);
             let wire = format!("{:?} {}", r.headers, r.text);
-            for secret in [&child, &value, &fx.id.bob_sub] {
-                assert!(!wire.contains(secret.as_str()), "[{n}] {secret} is in the answer: {wire}");
+            for (what, text) in [("the child", &child), ("its value", &value), ("its owner", &fx.id.bob_sub)] {
+                assert!(!wire.contains(text.as_str()), "[{n}] {what} is in the answer");
             }
         }
     }
