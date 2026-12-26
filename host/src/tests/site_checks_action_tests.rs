@@ -358,7 +358,7 @@ async fn hangs_504_and_the_same_store() {
             outwait(s.deadline);
             true
         });
-        let site = writer(atomic, late, WORD, "&wall_ms=8000").await;
+        let site = writer(atomic, late, WORD, "&wall_ms=4000").await;
         let r = post(&site, "club/a:go").await;
         assert_problem(&r, StatusCode::GATEWAY_TIMEOUT, "timeout", TIMED_OUT);
         assert_eq!(log.count(), 1, "the check was reached, atomic={atomic}");
@@ -1041,6 +1041,48 @@ async fn a_refused_lifecycle_hook_verb_writes_nothing() {
     }
 }
 
+/// The type the outer action chose is about its own answer, not about that of a lifecycle hook it fires.
+#[tokio::test]
+async fn a_lifecycle_hooks_answer_is_judged_under_its_own_type() {
+    let cases = [
+        ("application/json", "text/plain", "ok", None),
+        ("text/html", "application/json", r#""ok""#, Some(json!("ok"))),
+    ];
+    for &native in tiers() {
+        for (outer, own, answer, value) in cases.clone() {
+            let what = format!("native={native}, {own} under {outer}");
+            let log = Log::default();
+            let go: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+                ctx.set_content_type(outer);
+                ctx.set("k", "v")?;
+                Ok(b"{}".to_vec())
+            });
+            let mut b = club(&log, accept).register_native_verb("club/{id}:run", walled(30_000), go);
+            if native {
+                let mut hook = writing(VerbKind::Action);
+                hook.produces = Some(own.to_string());
+                let run: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+                    ctx.set("seen", "yes")?;
+                    Ok(answer.as_bytes().to_vec())
+                });
+                b = b.register_native_verb("club/{id}:onCreate", hook, run);
+            }
+            let site = host(b);
+            if !native {
+                let answer = serde_json::to_string(answer).unwrap();
+                let src = script(&format!(r#"obj.set("seen", "yes"); return {answer};"#));
+                js(&site, "club/{id}:onCreate", &format!("kind=action&produces={own}"), &src).await;
+            }
+            let r = post(&site, "club/h1:run").await;
+            assert_eq!((r.status, content_type(&r).as_str()), (StatusCode::OK, outer), "{what}: {}", r.text);
+            assert_eq!(calls(&log), [action_of("club/h1:run"), action_of("club/h1:onCreate")], "{what}");
+            let hook = log.last();
+            assert_eq!((hook.media_type.as_str(), hook.value), (own, value), "{what}");
+            assert_eq!(members(&site, "club/h1").await, json!({"k": "v", "seen": "yes"}), "{what}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_property_refusal_is_still_replayed_for_its_key() {
     if js_runner().is_none() {
@@ -1122,6 +1164,56 @@ async fn the_same_action_without_the_extra_time_is_504_and_nothing_is_stored() {
         assert_problem(&r, StatusCode::GATEWAY_TIMEOUT, "timeout", TIMED_OUT);
         assert_eq!(members(&site, "club/x").await, Value::Null, "native={native}");
         assert_eq!(log.count(), 1);
+    }
+}
+
+/// The rule is tightened while the check is asked, so only the commit, past the wall, can refuse the write.
+#[tokio::test]
+async fn a_property_refusal_by_a_commit_in_the_extra_time_keeps_its_code_and_is_replayed() {
+    if js_runner().is_none() {
+        return;
+    }
+    for native in [true, false] {
+        let (log, ran) = (Log::default(), Witness::default());
+        let (hold, held) = gate();
+        let checked = club(&log, move |s| {
+            if s.kind == SiteKind::Action {
+                hold();
+                std::thread::sleep(PAST_WALL);
+            }
+            true
+        });
+        let mut b = ran.on(checked.site_check_time_ms(20_000));
+        if native {
+            let mut run = walled(WALL_MS);
+            run.granted_compose = true;
+            run.allowed_calls = [WITNESS.to_string()].into();
+            let go: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+                ctx.compose(WITNESS, Vec::new())?;
+                ctx.set("locked", "v")?;
+                Ok(b"{}".to_vec())
+            });
+            b = b.register_native_verb("club/{id}:run", run, go);
+        }
+        let site = host(b);
+        if !native {
+            let src = script(r#"compose("zz:ran"); obj.set("locked", "v"); return "{}";"#);
+            js(&site, "club/{id}:run", &format!("kind=action&calls=zz:ran&wall_ms={WALL_MS}"), &src).await;
+        }
+        js(&site, "club/{id}:rule", "kind=function", &script(r#"return "{}";"#)).await;
+
+        let first = spawn_post(&site, "club/a:run", Some("k-1"));
+        held.entered().await;
+        declare(&site, "club/{id}:rule", json!([{"name": "locked", "acl": {"write": ["sub:nobody"]}}])).await;
+        held.release();
+        for r in [first.await.unwrap(), keyed(&site, "club/a:run").await] {
+            let got = (r.status, &r.json["restact_code"]);
+            assert_eq!(got, (StatusCode::FORBIDDEN, &json!("forbidden")), "native={native}: {}", r.text);
+        }
+        assert_eq!(ran.ran(), 1, "native={native}: the refusal was replayed");
+        let judged = [action_of("club/a:run"), (SiteKind::Error, "club/a:run".to_string())];
+        assert_eq!(calls(&log), judged, "native={native}");
+        assert_eq!(members(&site, "club/a").await, Value::Null, "native={native}");
     }
 }
 
