@@ -1131,6 +1131,18 @@ impl ExecCtx {
                 .opening_refused(rec, &held)
                 .map_err(|_| fault(std::io::Error::other("the declarations could not be judged")))?;
             kept.openable |= refused.as_ref().is_none_or(|o| o.names.len() < held.len());
+            // The names the next opening write opens. Under an equal owner's rule the others are opened in the end; a
+            // higher owner's leaves nothing to open.
+            let stay = refused.as_ref().map_or(&[][..], |o| &o.names[..]);
+            let mut opens: Vec<String> = held.iter().filter(|name| !stay.contains(name)).cloned().collect();
+            if opens.is_empty() && refused.as_ref().is_some_and(|o| !o.higher) {
+                opens = held;
+            }
+            if !opens.is_empty() {
+                let words = super::manage::unaccepted_matchers(rec, &opens);
+                kept.only_opening |= !words.is_empty() && self.may_take_only_opening(&rec.route);
+                kept.unaccepted.extend(words.into_iter().map(|w| format!("{w} on '{}'", rec.route)));
+            }
             if let Some(overlapped) = refused {
                 kept.higher_owner = Some(kept.higher_owner == Some(true) || overlapped.higher);
                 kept.remove_only |= overlapped.remove_only;
@@ -6995,6 +7007,10 @@ struct KeptRules {
     higher_owner: Option<bool>,
     /// A higher owner's rule stays in the way even with the same read list.
     remove_only: bool,
+    /// The stored matchers to correct before the rules the detail says to open can be opened, each with its place.
+    unaccepted: Vec<String>,
+    /// A verb with such a matcher may take no write that corrects it.
+    only_opening: bool,
 }
 
 /// The verbs among `recs` a delete may not remove: the elevated ones, or every one where the request asked.
@@ -7096,12 +7112,28 @@ fn blocked_cascade_refusal(
             ),
             None => format!("On each verb in restact_blocking_verbs, {open}. Then delete the object."),
         };
-        // Only a kept verb needs the object again: the write that opens a closed rule is admitted without it.
-        let create = if holds_object || !elevated { "" } else { "Create the object again first. " };
+        // The write that opens a closed rule is admitted without the object; a verb delete and any other write are not.
+        let deletes_code = elevated || ruled_by.higher_owner == Some(false);
+        let create = !holds_object && (deletes_code || !ruled_by.unaccepted.is_empty());
+        let correct = match super::manage::correct_first(&ruled_by.unaccepted, ruled_by.only_opening) {
+            none if none.is_empty() => none,
+            step if create => format!("Then {step}"),
+            step => format!("First, {step}"),
+        };
+        // A correction changes what the overlap rule compares, so a rule in the way of the opening may refuse it too.
+        let correct = if correct.is_empty() || ruled_by.higher_owner.is_none() {
+            correct
+        } else {
+            format!(
+                "{correct}Where another verb's rule refuses that correction, that rule has to be out of the way first, \
+                 as described next. "
+            )
+        };
+        let create = if create { "Create the object again first. " } else { "" };
         return InvokeError::BlockedByVerbs {
             detail: format!(
                 "{outcome}: {why}, '{first}' first. This is not retryable: resubmitting the request unchanged will \
-                 not succeed. {create}{steps}"
+                 not succeed. {create}{correct}{steps}"
             ),
             verbs,
         };

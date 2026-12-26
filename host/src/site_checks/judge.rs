@@ -125,6 +125,19 @@ enum Shape<'a> {
     Response(&'a HttpAnswer),
     /// Its name, which the body does not hold.
     Event(&'a str),
+    Action,
+}
+
+impl Shape<'_> {
+    fn kind(self) -> SiteKind {
+        match self {
+            Self::Function => SiteKind::Function,
+            Self::Object => SiteKind::Object,
+            Self::Response(_) => SiteKind::Response,
+            Self::Event(_) => SiteKind::Event,
+            Self::Action => SiteKind::Action,
+        }
+    }
 }
 
 /// The checks covering one call.
@@ -207,8 +220,29 @@ impl<'a> Judge<'a> {
         answer: &HttpAnswer,
         deadline: Instant,
     ) -> Result<bool, InvokeError> {
-        let skip = Some(Skip::Responses);
-        if self.covering.hooks(SiteKind::Response, skip).next().is_none() {
+        self.skippable(Shape::Response(answer), Skip::Responses, bytes, media_type, deadline)
+    }
+
+    /// As [`Self::response`], for the answer of an action that is not an HTTP verb.
+    pub(crate) fn action(
+        &self,
+        bytes: &[u8],
+        media_type: Option<&str>,
+        deadline: Instant,
+    ) -> Result<bool, InvokeError> {
+        self.skippable(Shape::Action, Skip::Actions, bytes, media_type, deadline)
+    }
+
+    /// An answer that a check may leave out by name.
+    fn skippable(
+        &self,
+        shape: Shape<'_>,
+        skip: Skip,
+        bytes: &[u8],
+        media_type: Option<&str>,
+        deadline: Instant,
+    ) -> Result<bool, InvokeError> {
+        if self.covering.hooks(shape.kind(), Some(skip)).next().is_none() {
             return Ok(false);
         }
         if bytes.len() > crate::MAX_REQUEST_BODY_BYTES {
@@ -216,7 +250,7 @@ impl<'a> Judge<'a> {
         }
         in_time(deadline)?;
         let media_type = crate::invoke::served_media_type(media_type);
-        self.body(Shape::Response(answer), skip, bytes, media_type, deadline, Vec::new())?;
+        self.body(shape, Some(skip), bytes, media_type, deadline, Vec::new())?;
         Ok(true)
     }
 
@@ -250,15 +284,15 @@ impl<'a> Judge<'a> {
         deadline: Instant,
         accepts: Vec<(usize, AcceptFn)>,
     ) -> Result<(), InvokeError> {
-        let (kind, answer, name) = match shape {
-            Shape::Function => (SiteKind::Function, None, None),
-            Shape::Object => (SiteKind::Object, None, None),
-            Shape::Response(answer) => (SiteKind::Response, Some(answer), None),
-            Shape::Event(name) => (SiteKind::Event, None, Some(name)),
+        let kind = shape.kind();
+        let (answer, name) = match shape {
+            Shape::Response(answer) => (Some(answer), None),
+            Shape::Event(name) => (None, Some(name)),
+            Shape::Function | Shape::Object | Shape::Action => (None, None),
         };
         let (json, utf8) = classify(media_type);
-        // An answer with no body has no value and no text of its own, whatever its type says.
-        let bare = answer.is_some() && bytes.is_empty();
+        // A response or an action with no body has no value and no text of its own, whatever its type says.
+        let bare = matches!(kind, SiteKind::Response | SiteKind::Action) && bytes.is_empty();
         let value = if json && !bare { parse(bytes) } else { None };
         in_time(deadline)?;
         // A reader could parse what the strict parser does not, so it is refused unseen.
