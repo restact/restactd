@@ -667,6 +667,9 @@ const GUEST_ON_A_LIST: [(&str, &str); 9] = [
 const GUEST_WRITING_A_LIST: [(&str, &str); 3] =
     [("run", "setj members [\"y\"]"), ("run", "setatj @ members [\"y\"]"), ("run", "cas & members [\"y\"] t:v0")];
 
+/// What `members` holds before the call, the operations as (verb, input), and that stored value.
+type Table<'a> = (&'a str, &'a [(&'a str, &'a str)], Value);
+
 async fn guest_cells(process: bool) {
     let (Some(probe), Some(runner)) = (guest::have_probe(), guest::have_runner()) else { return };
     // A worker inherits the database URL and would open the database in place of the fixture's store.
@@ -687,7 +690,7 @@ async fn guest_cells(process: bool) {
             }
             let writers = json!(["owner", format!("sub:{}", fx.bob_s)]);
             let rule = json!({ "read": ["public", "prop:members"], "write": writers, "delete": ["owner"] }).to_string();
-            let tables: [(&str, &[(&str, &str)], Value); 2] = [
+            let tables: [Table; 2] = [
                 ("a stored list", &GUEST_ON_A_LIST, json!(["v0"])),
                 ("a written list", &GUEST_WRITING_A_LIST, json!("v0")),
             ];
@@ -710,7 +713,7 @@ async fn guest_cells(process: bool) {
                         };
                         let c = fx.run(Some(who), "run", &bound, &control).await;
                         assert_eq!(c, ["ok"], "{at}: control, the verb writes another property");
-                        let op = op.replace('@', &target).replace('&', &target);
+                        let op = op.replace(['@', '&'], &target);
                         let r = if *verb == "rmv" {
                             let path = format!("{bound}:rmv");
                             fx.call("POST", &path, Some(who), Some("text/plain"), op.into_bytes()).await
