@@ -209,7 +209,7 @@ identical capability cores so native and wasm behavior match:
 | `is_anonymous` / `roles` / `scopes` / `groups` | the caller's credential, as an uploaded verb reads it |
 | `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the real identity, for server-side use only (audit, credential lookup, the embedder's own records). The value must never reach a verb an untrusted party wrote: not the native verb's output, a property such a verb may read, an event, or a composed input. `header()` is raw, so an identity-bearing header (`Authorization`, a trusted identity header) falls under the same rule |
 | `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property, under the same checks as `set`/`set_at`; the way to name the caller for a `prop:` matcher without reading the subject. On a pairwise host it is refused `forbidden` unless the caller's credential carries the `identity:disclose` scope (never a delegated one) or the frame is on its verb owner's own chain |
-| `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
+| `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation). In a lifecycle hook `set_content_type` has no effect: the answer to the request is already made |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
 

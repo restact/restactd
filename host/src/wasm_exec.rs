@@ -8302,7 +8302,7 @@ fn invoke_native(
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
-    let mut nctx = native::NativeCtx::new(state, input);
+    let mut nctx = native::NativeCtx::new(state, input).with_hook_root(hook_root);
     // The native frame's writes carry its record, exactly like the wasm path's.
     // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code, and so does
     // the host's refusal of ADR-0209.

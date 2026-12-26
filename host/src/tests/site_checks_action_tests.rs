@@ -1083,6 +1083,33 @@ async fn a_lifecycle_hooks_answer_is_judged_under_its_own_type() {
     }
 }
 
+/// The answer goes out under the type that was judged: a lifecycle hook that the commit fires cannot change it.
+#[tokio::test]
+async fn a_lifecycle_hook_does_not_change_the_type_of_the_answer_that_was_judged() {
+    let log = Log::default();
+    let mut run = walled(30_000);
+    run.produces = Some("text/plain".to_string());
+    let go: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+        ctx.set("k", "v")?;
+        Ok(b"ok".to_vec())
+    });
+    let hook: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+        ctx.set_content_type("text/html");
+        Ok(b"{}".to_vec())
+    });
+    let site = host(
+        club(&log, accept)
+            .register_native_verb("club/{id}:run", run, go)
+            .register_native_verb("club/{id}:onCreate", writing(VerbKind::Action), hook),
+    );
+    // The second answer is the stored replay.
+    for _ in 0..2 {
+        let r = keyed(&site, "club/h1:run").await;
+        assert_eq!((r.status, content_type(&r).as_str()), (StatusCode::OK, "text/plain"), "{}", r.text);
+    }
+    assert_eq!(calls(&log), [action_of("club/h1:run"), action_of("club/h1:onCreate")], "the hook ran, once");
+}
+
 #[tokio::test]
 async fn a_property_refusal_is_still_replayed_for_its_key() {
     if js_runner().is_none() {

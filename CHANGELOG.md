@@ -215,6 +215,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Fixed
 
+- `NativeCtx::set_content_type` has no effect in a lifecycle hook. Before, a native hook could change the content type of the answer to the request that fired it.
 - `restact mcp` takes a tool's `outputSchema` from an OpenAPI document only when the document describes an object response. The placeholder that a server's own document gives a verb with no declared schema no longer becomes one, so a client that validates results accepts a list or a string from such a verb.
 - `restact` and `restact mcp` treat an `application/problem+json` body that is not a JSON object as unreadable and make the problem from the HTTP status.
 - `Restact-Read-Set` also names the objects whose inherited values a listed child of a verb's `shape` or `shape-at` depends on. A verb's `get` now asks whether the caller may read the object before it searches for an inherited value that another verb declares.

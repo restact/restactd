@@ -129,7 +129,7 @@ return `unavailable` (503).
 | `is_anonymous()` / `roles()` / `scopes()` / `groups()` | the caller's credential |
 | `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the REAL identity, server-side use only: never let it reach a verb an untrusted party wrote (its output, a property such a verb may read, an event, a composed input); `header()` is raw, so an identity-bearing header falls under the same rule |
 | `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property for a `prop:` matcher, under the checks of `set`/`set_at`; on a pairwise host also the caller's consent (`identity:disclose` scope, never delegated) unless the frame is on its verb owner's own chain |
-| `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation |
+| `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation; `set_content_type` has no effect in a lifecycle hook |
 | `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |
 
 **The query cursor is an opaque, host-sealed token — always paginate via it, and never build one.** A cursor the host did not issue for this query and caller is `InvocationError { code: "invalid-input" }`. A `next` of `Some(cursor)`
