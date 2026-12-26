@@ -93,3 +93,48 @@ fn the_bound_counts_children_the_principal_cannot_read() {
     assert_eq!(alice.len(), BOUND, "the owner reads every examined child");
     assert!(!alice.contains(&last), "the bound applies to the owner too");
 }
+
+/// The children `shape` lists of `p` to `by`, and the paths the call put in the request's read set.
+fn shape_and_reads(e: &WasmtimeExecutor, by: &str) -> (Vec<String>, Vec<String>) {
+    let ctx = Arc::new(crate::request::RequestContext::new("GET", Vec::new()));
+    let shape = crate::request::with_request(ctx.clone(), || {
+        e.ctx.object_shape_checked_until("p", &who(by), None).expect("shape")
+    });
+    let (paths, capped) = ctx.read_paths();
+    assert!(!capped, "far below the collector's limit");
+    (shape.children, paths)
+}
+
+/// The read set holds the object and exactly the children listed: not one the caller may not read, nor one listed to
+/// its owner alone when another caller asks.
+#[test]
+fn shape_records_the_children_it_lists() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    seed(&store, "p", "alice", PUBLIC_READ);
+    seed(&store, "p/open", "alice", PUBLIC_READ);
+    seed(&store, "p/closed", "alice", OWNER_ONLY);
+    seed(&store, "p/open/deeper", "alice", PUBLIC_READ);
+    let mut empty = Attrs::new();
+    empty.insert("$owner".into(), json!("alice"));
+    empty.insert("$policy".into(), json!(PUBLIC_READ));
+    store.put_attrs("p/empty", &empty).expect("seed");
+    let e = exec_over(store);
+    for (by, listed) in [("bob", vec!["p/open"]), ("alice", vec!["p/closed", "p/empty", "p/open"])] {
+        let (children, reads) = shape_and_reads(&e, by);
+        assert_eq!(children, listed, "{by}: the children listed");
+        assert_eq!(reads, [vec!["p"], listed].concat(), "{by}: the read set");
+    }
+}
+
+/// Every chunk's children are recorded, not only the first one's.
+#[test]
+fn shape_records_the_children_of_every_chunk() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    seed(&store, "p", "alice", PUBLIC_READ);
+    for i in 0..300 {
+        seed(&store, &child(i), "alice", PUBLIC_READ);
+    }
+    let (children, reads) = shape_and_reads(&exec_over(store), "bob");
+    assert_eq!(children.len(), 300);
+    assert_eq!(reads[1..], children, "the object, then each listed child");
+}
