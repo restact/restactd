@@ -3375,7 +3375,7 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
-            let v = policy_json(&policy);
+            let v = policy_json(&policy, &state.exec.invoker_via(route));
             let etag = json_facet_etag(&v);
             etag_response(StatusCode::OK, &etag, "application/json", serde_json::to_vec(&v).unwrap_or_default())
         }
@@ -3403,11 +3403,12 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                if !if_match_admits(im, Some(&json_facet_etag(&policy_json(&policy)))) {
+                let current = policy_json(&policy, &state.exec.invoker_via(route));
+                if !if_match_admits(im, Some(&json_facet_etag(&current))) {
                     return precondition_failed(route);
                 }
             }
-            let np = match parse_policy_body(&body, &policy) {
+            let (np, via_list) = match parse_policy_body(&body, &policy) {
                 Ok(p) => p,
                 Err(PolicyBodyError::Invalid(m)) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
                 // ADR-0111 D1: ownership is fixed; nothing in the body applies.
@@ -3428,13 +3429,13 @@ fn property_op_locked(
             // The re-validation warms under the caller's key, like a deploy's.
             let policy_result = {
                 let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
-                state.exec.set_policy_hinted(route, np.clone(), deployed_by.clone(), via.clone(), hint)
+                state.exec.set_policy_hinted(route, np.clone(), via_list, deployed_by.clone(), via.clone(), hint)
             };
             match policy_result {
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
-                    no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
+                    no_content_with_etag(&json_facet_etag(&policy_json(&stored, &state.exec.invoker_via(route))))
                 }
                 Some(Err(e)) => deploy_refusal(e, route, "update the policy", None),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -3793,14 +3794,19 @@ fn render_action(list: &[Subject]) -> serde_json::Value {
     }
 }
 
-/// Render a verb policy: each action is its OR-list of canonical matchers.
-fn policy_json(p: &Policy) -> serde_json::Value {
-    serde_json::json!({
+/// Render a verb policy: each action is its OR-list of canonical matchers, and `invokerVia` (ADR-0084) when
+/// it lists an account.
+fn policy_json(p: &Policy, invoker_via: &[String]) -> serde_json::Value {
+    let mut v = serde_json::json!({
         "owner": p.owner,
         "read": render_action(&p.read),
         "execute": render_action(&p.execute),
         "write": render_action(&p.write),
-    })
+    });
+    if !invoker_via.is_empty() {
+        v["invokerVia"] = serde_json::json!(invoker_via);
+    }
+    v
 }
 
 /// Bounds on a single policy action's matcher list (input hygiene on the
@@ -3866,7 +3872,8 @@ enum PolicyBodyError {
 /// Parse a verb-policy body; missing action keys keep the current values.
 /// `owner` (ADR-0111 D1): absent keeps it, an exactly-equal string is a no-op,
 /// a different string is `OwnerChange`, any other JSON type is invalid.
-fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBodyError> {
+/// The second value is the `invokerVia` list the body sets, `None` when it has none.
+fn parse_policy_body(body: &[u8], current: &Policy) -> Result<(Policy, Option<Vec<String>>), PolicyBodyError> {
     let v: serde_json::Value = crate::strict_json::from_slice(body)
         .map_err(|e| PolicyBodyError::Invalid(format!("invalid policy JSON: {e}")))?;
     // restact#221: an unknown top-level member is refused, never silently
@@ -3874,10 +3881,10 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
     let Some(obj) = v.as_object() else {
         return Err(PolicyBodyError::Invalid("a policy body must be a JSON object".into()));
     };
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "owner" | "read" | "execute" | "write")) {
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "owner" | "read" | "execute" | "write" | "invokerVia")) {
         let esc: String = k.chars().flat_map(char::escape_default).take(64).collect();
         return Err(PolicyBodyError::Invalid(format!(
-            "unknown policy member '{esc}'; the members are owner, read, execute and write"
+            "unknown policy member '{esc}'; the members are owner, read, execute, write and invokerVia"
         )));
     }
     match v.get("owner") {
@@ -3888,12 +3895,28 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
             return Err(PolicyBodyError::Invalid("'owner' must be a string".into()));
         }
     }
-    Ok(Policy {
+    let invoker_via = v
+        .get("invokerVia")
+        .map(parse_invoker_via_member)
+        .transpose()
+        .map_err(|e| PolicyBodyError::Invalid(e.into()))?;
+    let policy = Policy {
         owner: current.owner.clone(),
         read: parse_action(&v, "read", &current.read).map_err(PolicyBodyError::Invalid)?,
         execute: parse_action(&v, "execute", &current.execute).map_err(PolicyBodyError::Invalid)?,
         write: parse_action(&v, "write", &current.write).map_err(PolicyBodyError::Invalid)?,
-    })
+    };
+    Ok((policy, invoker_via))
+}
+
+/// The `invokerVia` member: one matcher or an array of them.
+fn parse_invoker_via_member(v: &serde_json::Value) -> Result<Vec<String>, &'static str> {
+    let tokens = match v {
+        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string)).collect(),
+        _ => None,
+    };
+    policy::parse_invoker_via(&tokens.ok_or(policy::INVOKER_VIA_ERROR)?)
 }
 
 /// Bounds on `PUT …/props` declarations (#1134, same style as #917): bytes per `name`, bytes per

@@ -35,7 +35,7 @@ fn ignoring(real: bool) -> NativeHandler {
 
 fn world(natives: &[(&str, bool, &[&str], NativeHandler)]) -> Option<W> {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let p = prefix();
     for (name, grant, via, handler) in natives {
         let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));

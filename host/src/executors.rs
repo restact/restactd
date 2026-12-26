@@ -263,6 +263,11 @@ pub(crate) trait Executor: Send + Sync {
     /// The resolved verb's authorization policy (`policy` property).
     fn verb_policy(&self, route: &str) -> Option<Policy>;
 
+    /// The accounts the resolved verb's policy lists in `invokerVia` (ADR-0084 rule 7).
+    fn invoker_via(&self, _route: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The verb registered EXACTLY at `route` (no ancestor walk) — `None` if the
     /// exact key has no registration (a fresh deploy target; ADR-0060 D1). Backs
     /// the `POST /act/modules` redeploy gate: a route this DOES resolve is a
@@ -379,16 +384,21 @@ pub(crate) trait Executor: Send + Sync {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
 
-    /// [`Self::set_policy`] with the component the write's plan compiled under the scheduler (ADR-0164 D4).
+    /// [`Self::set_policy`] with the component the write's plan compiled under the scheduler (ADR-0164 D4), and
+    /// with the `invokerVia` list the write sets (`None` keeps it). The default stores no list, so it refuses one.
     fn set_policy_hinted(
         &self,
         route: &str,
         policy: Policy,
+        invoker_via: Option<Vec<String>>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
         hint: Option<PreparedReplace>,
     ) -> Option<Result<(), DeployError>> {
         let _ = hint;
+        if invoker_via.is_some() {
+            return Some(Err(DeployError::Internal("this executor does not store invokerVia".into())));
+        }
         self.set_policy(route, policy, deployed_by, via)
     }
 

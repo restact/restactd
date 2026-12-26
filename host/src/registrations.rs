@@ -1205,7 +1205,8 @@ fn fired_from(rec: &RegistrationRecord, res: Result<Ran, tokio::task::JoinError>
                 crate::wasm_exec::InvokeError::Forbidden(_)
                     | crate::wasm_exec::InvokeError::PropertyForbidden(_)
                     | crate::wasm_exec::InvokeError::Remote { status: 403, .. }
-            ) {
+            ) || matches!(e, crate::wasm_exec::InvokeError::Refused { code, .. } if code == "forbidden")
+            {
                 format!(" registrant='{}'", crate::egress::escape_field(&rec.owner))
             } else {
                 String::new()

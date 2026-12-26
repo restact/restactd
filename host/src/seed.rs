@@ -778,6 +778,7 @@ impl SeedVerb {
             data_properties,
             runs_as_owner,
             invoker_grant,
+            invoker_via,
             paused,
             deployed_by,
             first_deployed_at_unix: _,
@@ -821,6 +822,7 @@ impl SeedVerb {
             && output_schema.as_ref() == o.schemas.output.as_deref()
             && *runs_as_owner == o.runs_as_owner
             && *invoker_grant == o.invoker_grant
+            && invoker_via.is_empty()
             && *paused == o.paused
             && *deployed_by == o.deployed_by
             && [code_written_by, declarations_written_by, props_written_by].into_iter().all(|w| *w == o.deployed_by)
@@ -1268,6 +1270,7 @@ mod tests {
             ("allowed calls", "allowed_calls", json!(["mr:other", "mr:more"])),
             ("runs as owner", "runs_as_owner", json!(true)),
             ("invoker grant", "invoker_grant", json!(true)),
+            ("invoker via", "invoker_via", json!(["sub:x"])),
             ("paused", "paused", json!(true)),
             ("owner", "owner", json!("alice")),
             ("read ACL", "read", json!(["alice"])),

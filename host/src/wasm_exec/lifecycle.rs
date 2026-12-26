@@ -1168,6 +1168,7 @@ impl WasmtimeExecutor {
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
                 invoker_grant: rec.invoker_grant,
+                invoker_via: rec.invoker_via.clone(),
                 elevated: rec.delegation.stamp.clone(),
                 paused: rec.paused,
                 owner_authored: rec.owner_authored(),

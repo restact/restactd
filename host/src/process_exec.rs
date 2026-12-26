@@ -2233,6 +2233,9 @@ impl Executor for ProcessExecutor {
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         self.inner.verb_policy(route)
     }
+    fn invoker_via(&self, route: &str) -> Vec<String> {
+        self.inner.invoker_via(route)
+    }
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         self.inner.verb_registration_at(route)
     }
@@ -2335,11 +2338,12 @@ impl Executor for ProcessExecutor {
         &self,
         route: &str,
         policy: Policy,
+        invoker_via: Option<Vec<String>>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
         hint: Option<crate::wasm_exec::PreparedReplace>,
     ) -> Option<Result<(), DeployError>> {
-        self.inner.set_policy_hinted(route, policy, deployed_by, via, hint)
+        self.inner.set_policy_hinted(route, policy, invoker_via, deployed_by, via, hint)
     }
     fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
         self.inner.compile_scheduler()

@@ -130,6 +130,9 @@ impl Executor for WasmtimeExecutor {
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         WasmtimeExecutor::verb_policy(self, route)
     }
+    fn invoker_via(&self, route: &str) -> Vec<String> {
+        WasmtimeExecutor::invoker_via(self, route)
+    }
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         WasmtimeExecutor::verb_registration_at(self, route)
     }
@@ -227,11 +230,12 @@ impl Executor for WasmtimeExecutor {
         &self,
         route: &str,
         policy: Policy,
+        invoker_via: Option<Vec<String>>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<(), DeployError>> {
-        WasmtimeExecutor::set_policy_hinted(self, route, policy, deployed_by, via, hint)
+        WasmtimeExecutor::set_policy_hinted(self, route, policy, invoker_via, deployed_by, via, hint)
     }
     fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
         self.ctx.compile_sched.clone()
