@@ -132,7 +132,8 @@ To find the verb, look at the target and what it composes. `ownedByCaller` `fals
 A topic is an object path, and the object's owner decides who publishes to it through the `publish` list of its
 `$policy` ([the rules](../http-api.md#who-may-publish-to-a-topic)). This chat room lets members speak only through the
 application's own verb. It needs authentication ([Add authentication](authentication.md)), with a token in `$OPS` for
-the subject `ops`, which owns the application, and one in `$BOB` for a member.
+the subject `ops`, which owns the application, and one in `$BOB` for a member. Delete the registrations made earlier in this
+guide before you turn authentication on.
 
 1. `ops` creates the room. `code:owner` admits verbs that `ops` wrote, whoever runs them.
 

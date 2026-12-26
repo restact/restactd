@@ -726,14 +726,15 @@ default, so it can admit more or fewer than the default does.
 **Which policy governs.** The object's own `$policy`. An object without one takes the policy of the nearest marked
 anchor under `RESTACT_POLICY_INHERITANCE`, and `owner` then means the anchor's owner. An object with its own
 `$policy` and no `publish` takes the default, not the anchor's list. A path with nothing stored and no anchor has no
-owner, so `owner` and `code:owner` match nobody there: create the object before a verb publishes to it. An object
-that the same call is creating belongs to the principal the frame runs as.
+owner, so `owner` and `code:owner` match nobody there: create the object before a verb publishes to it. Where no
+anchor governs, an object the publishing verb has written and the server has not stored yet belongs to the principal
+the verb runs as. Write before you publish; a verb it composes may not see that write.
 
 **A refused publish** is an error the verb can handle. The event is not stored, counted or delivered, and it fires
 nothing. A principal that may read the object gets `403` `forbidden`, "may not publish to this topic". One that may not
-gets what the same publish would get with nothing stored at the path, `forbidden` or `404` `not-found`, so the
-answer does not show that an object is there. A `$policy` the server cannot read is `503`
-`unavailable`.
+is refused as the same publish with nothing stored at the path would be, `forbidden` or `404` `not-found`. Where that
+publish would be admitted, the answer is `404` `not-found`, which shows that something is stored there. A `$policy`
+the server cannot read is `503` `unavailable`.
 
 The list governs what verbs publish. It does not apply to the server's own events (`onCreate`, `onChange`,
 `onDelete`, `gap` and the `@host` topics), and it does not decide who reads a stream. An event that an HTTP verb or

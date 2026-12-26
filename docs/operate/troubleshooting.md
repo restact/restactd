@@ -336,8 +336,8 @@ The verb holds the `event` grant, and the [publish list](../http-api.md#who-may-
 object does not admit it. Read the list with `GET /act/<object>?meta=policy`, as whoever may set the object's
 `$policy`. Two causes are easy to miss:
 
-- **Nothing is stored at the topic.** A path with no object has no owner, so `owner` and `code:owner` match nobody
-  there. Create the object before the verb publishes to it.
+- **Nothing is stored at the topic.** A path with no object and no anchor above it has no owner, so `owner` and
+  `code:owner` match nobody there. Create the object before the verb publishes to it.
 - **The verb was redeployed with a delegated token.** Code saved that way matches no `code:` entry. Its owner saves
   the code again with their own credential.
 
