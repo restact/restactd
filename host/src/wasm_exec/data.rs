@@ -524,11 +524,9 @@ impl WasmtimeExecutor {
                 return Ok(None);
             }
             let record = if raw {
-                // `raw=1` (ADR-0034): the STORED `$policy` verbatim — only the
-                // dimensions an owner explicitly set (plus the `inherit` marker if
-                // present); unset ones stay empty. Lets a manager distinguish a
-                // default-by-omission from an explicit default. Absent/unparseable
-                // `$policy` → an all-empty record (everything default).
+                // `raw=1` (ADR-0034): the members the object's own `$policy` sets, so a
+                // manager can tell a default from a value somebody chose. Without a
+                // parseable `$policy` of its own the record is empty.
                 attrs
                     .get("$policy")
                     .and_then(serde_json::Value::as_str)
@@ -1136,6 +1134,18 @@ impl ExecCtx {
                 .opening_refused(rec, &held)
                 .map_err(|_| fault(std::io::Error::other("the declarations could not be judged")))?;
             kept.openable |= refused.as_ref().is_none_or(|o| o.names.len() < held.len());
+            // The names the next opening write opens. Under an equal owner's rule the others are opened in the end; a
+            // higher owner's leaves nothing to open.
+            let stay = refused.as_ref().map_or(&[][..], |o| &o.names[..]);
+            let mut opens: Vec<String> = held.iter().filter(|name| !stay.contains(name)).cloned().collect();
+            if opens.is_empty() && refused.as_ref().is_some_and(|o| !o.higher) {
+                opens = held;
+            }
+            if !opens.is_empty() {
+                let words = super::manage::unaccepted_matchers(rec, &opens);
+                kept.only_opening |= !words.is_empty() && self.may_take_only_opening(&rec.route);
+                kept.unaccepted.extend(words.into_iter().map(|w| format!("{w} on '{}'", rec.route)));
+            }
             if let Some(overlapped) = refused {
                 kept.higher_owner = Some(kept.higher_owner == Some(true) || overlapped.higher);
                 kept.remove_only |= overlapped.remove_only;
@@ -7000,6 +7010,10 @@ struct KeptRules {
     higher_owner: Option<bool>,
     /// A higher owner's rule stays in the way even with the same read list.
     remove_only: bool,
+    /// The stored matchers to correct before the rules the detail says to open can be opened, each with its place.
+    unaccepted: Vec<String>,
+    /// A verb with such a matcher may take no write that corrects it.
+    only_opening: bool,
 }
 
 /// The verbs among `recs` a delete may not remove: the elevated ones, or every one where the request asked.
@@ -7101,12 +7115,28 @@ fn blocked_cascade_refusal(
             ),
             None => format!("On each verb in restact_blocking_verbs, {open}. Then delete the object."),
         };
-        // Only a kept verb needs the object again: the write that opens a closed rule is admitted without it.
-        let create = if holds_object || !elevated { "" } else { "Create the object again first. " };
+        // The write that opens a closed rule is admitted without the object; a verb delete and any other write are not.
+        let deletes_code = elevated || ruled_by.higher_owner == Some(false);
+        let create = !holds_object && (deletes_code || !ruled_by.unaccepted.is_empty());
+        let correct = match super::manage::correct_first(&ruled_by.unaccepted, ruled_by.only_opening) {
+            none if none.is_empty() => none,
+            step if create => format!("Then {step}"),
+            step => format!("First, {step}"),
+        };
+        // A correction changes what the overlap rule compares, so a rule in the way of the opening may refuse it too.
+        let correct = if correct.is_empty() || ruled_by.higher_owner.is_none() {
+            correct
+        } else {
+            format!(
+                "{correct}Where another verb's rule refuses that correction, that rule has to be out of the way first, \
+                 as described next. "
+            )
+        };
+        let create = if create { "Create the object again first. " } else { "" };
         return InvokeError::BlockedByVerbs {
             detail: format!(
                 "{outcome}: {why}, '{first}' first. This is not retryable: resubmitting the request unchanged will \
-                 not succeed. {create}{steps}"
+                 not succeed. {create}{correct}{steps}"
             ),
             verbs,
         };
@@ -11819,13 +11849,10 @@ mod tests {
                 &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"])), ("body", "x")],
             );
             assert!(exec.object_get("ws/open", &bob()).is_some(), "own public-read policy wins over the anchor");
-            // The `{}` opt-out (own empty policy) restores the DEFAULT (public read) for
-            // that child, escaping the governing anchor.
-            seed(&exec, "ws/optout", "alice", &[("$policy", "{}"), ("body", "y")]);
-            assert!(
-                exec.object_get("ws/optout", &bob()).is_some(),
-                "an explicit `{{}}` own policy opts the child out of governance (back to default public-read)"
-            );
+            // A stored own policy that names no `read` still beats the anchor, and admits only the child's owner.
+            seed(&exec, "ws/closed", "bob", &[("$policy", "{}"), ("body", "y")]);
+            assert!(exec.object_get("ws/closed", &bob()).is_some(), "the child's own owner reads it");
+            assert!(exec.object_get("ws/closed", &alice()).is_none(), "the anchor's owner does not");
         }
         fn creation_gate_admits_editor_denies_stranger() {
             let exec = exec_inherit();
@@ -12034,7 +12061,7 @@ mod tests {
             exec.object_put("zzz/pre-existing", &alice(), a, None)
                 .expect("a write to an already-owned object skips the creation gate entirely");
         }
-        /// (a) The anchor's own owner may rewrite AND clear (`{}`) its marked `$policy`.
+        /// (a) The anchor's own owner may rewrite its marked `$policy` AND clear the mark.
         fn adr64_anchor_owner_may_rewrite_and_clear_marked_policy() {
             let exec = exec_inherit();
             seed(
@@ -12051,10 +12078,10 @@ mod tests {
             );
             exec.object_put("ws", &alice(), rewrite, None)
                 .expect("the anchor's own owner may rewrite its marked $policy");
-            // Clear: alice may also `{}`-clear it.
+            // Clear: alice may also drop the mark.
             let mut clear = BTreeMap::new();
-            clear.insert("$policy".to_string(), serde_json::Value::from("{}".to_string()));
-            exec.object_put("ws", &alice(), clear, None).expect("the anchor's own owner may clear its marked $policy");
+            clear.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
+            exec.object_put("ws", &alice(), clear, None).expect("the anchor's own owner may clear its mark");
         }
         crate::tests::test_support::run_cases!(
             governed_creation_blob_create_refuses_ungoverned_under_gate,
@@ -12093,9 +12120,9 @@ mod tests {
                     "a write-admitted non-owner must be Forbidden from rewriting the anchor's own $policy, got {other:?}"
                 ),
             }
-            // bob attempts to `{}`-clear it — also denied.
+            // bob attempts to clear it — also denied.
             let mut clear = BTreeMap::new();
-            clear.insert("$policy".to_string(), serde_json::Value::from("{}".to_string()));
+            clear.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
             match exec.object_put("ws", &bob(), clear, None) {
                 Err(InvokeError::Forbidden(_)) => {}
                 other => panic!(

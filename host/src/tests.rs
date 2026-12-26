@@ -303,6 +303,9 @@ pub(crate) mod put_null_tests;
 // ADR-0148: the object ETag covers $owner and $policy (restactd#252).
 #[cfg(test)]
 pub(crate) mod etag_policy_tests;
+// The matchers of a property ACL over `PUT` and `GET <verb>/props`.
+#[cfg(test)]
+pub(crate) mod property_acl_matcher_tests;
 // `PUT <verb>/code`: the size ceiling, the media type of a replaced script, and `If-Match`.
 #[cfg(test)]
 pub(crate) mod code_put_tests;
@@ -704,6 +707,9 @@ pub(crate) mod fs_object_log_tests;
 // Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
 #[cfg(test)]
 pub(crate) mod write_rules_char_tests;
+// The lists of an object `$policy`: refusals, the read-backs and stored records.
+#[cfg(test)]
+pub(crate) mod policy_list_tests;
 // The write core's `$policy` rule, as an embedder's route meets it.
 #[cfg(test)]
 pub(crate) mod policy_core_tests;

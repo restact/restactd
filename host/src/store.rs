@@ -692,6 +692,15 @@ impl PropertyDefRecord {
         Self { default: d.default.clone(), ..Self::without_default(d) }
     }
 
+    /// `d` as `GET …/props` shows it: every stored word, a matcher this host does not know included.
+    pub(crate) fn as_stored(d: &PropertyDef) -> Self {
+        let acl = AclRecord {
+            read: crate::policy::render_stored_subjects(&d.acl.read),
+            write: crate::policy::render_stored_subjects(&d.acl.write),
+        };
+        Self { acl, ..Self::from_def(d) }
+    }
+
     /// [`PropertyDefRecord::from_def`] for a surface that shows no `default`, so none is copied.
     pub(crate) fn without_default(d: &PropertyDef) -> Self {
         Self {
@@ -708,9 +717,8 @@ impl PropertyDefRecord {
 
 /// Persisted form of an object-level policy (ADR-0031), stored as the JSON value
 /// of the reserved `$policy` attribute. Subjects are wire tokens (`public`,
-/// `owner`, `role:x`, …). An empty list for a field means "use the default for
-/// that action" — so a partial `$policy` (e.g. only `read`) leaves write/delete
-/// at today's behavior rather than denying everyone.
+/// `owner`, `role:x`, …). A written record names `read` and holds no empty list;
+/// a list it does not set admits the owner alone.
 ///
 /// Strict (restact#221): an unknown top-level member fails to parse, so a `deny`
 /// list, a typo or the `{"rules": [...]}` form is refused instead of silently
@@ -720,11 +728,11 @@ impl PropertyDefRecord {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectPolicyRecord {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub write: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delete: Vec<String>,
     /// Prefix-inheritance marker (ADR-0062). When `true`, this stored `$policy`
     /// is a **governing anchor**: descendant objects that lack their own
@@ -732,9 +740,8 @@ pub struct ObjectPolicyRecord {
     /// `wasm_exec::data`'s policy resolver). When `false`/absent — the universal
     /// case — the policy governs only its own object, exactly as before, so the
     /// field is inert until an owner deliberately marks an anchor AND the host
-    /// enables `RESTACT_POLICY_INHERITANCE`. `skip_serializing_if` keeps the
-    /// read-back JSON (`?meta=policy`, `raw=1`) byte-identical for every
-    /// unmarked policy.
+    /// enables `RESTACT_POLICY_INHERITANCE`. Left out of the stored form when
+    /// false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub inherit: bool,
 }
@@ -760,23 +767,12 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl ObjectPolicyRecord {
-    /// Resolve into the in-memory [`ObjectPolicy`]; an omitted (empty) field falls
-    /// back to that action's default (`ObjectPolicy::default`), so a caller can set
-    /// just the dimension they care about.
+    /// Resolve into the in-memory [`ObjectPolicy`]. An omitted or empty list admits the owner alone, `read`
+    /// included, so no stored record is read wider than it says. Only a missing `$policy` is
+    /// [`ObjectPolicy::default`].
     pub fn to_policy(&self) -> ObjectPolicy {
-        let d = ObjectPolicy::default();
-        ObjectPolicy {
-            read: if self.read.is_empty() { d.read } else { parse_subjects(&self.read) },
-            write: if self.write.is_empty() { d.write } else { parse_subjects(&self.write) },
-            delete: if self.delete.is_empty() { d.delete } else { parse_subjects(&self.delete) },
-        }
-    }
-
-    /// True if every supplied token parses to a recognized matcher (no
-    /// `Subject::Never`). The management/data-plane path uses this to reject a
-    /// malformed `$policy` with `400` rather than silently denying everyone.
-    pub fn all_tokens_valid(&self) -> bool {
-        self.read.iter().chain(&self.write).chain(&self.delete).all(|t| Subject::parse(t) != Subject::Never)
+        let closed = |list: &[String]| if list.is_empty() { vec![Subject::Owner] } else { parse_subjects(list) };
+        ObjectPolicy { read: closed(&self.read), write: closed(&self.write), delete: closed(&self.delete) }
     }
 
     /// Render an in-memory [`ObjectPolicy`] back to wire tokens (the inverse of
@@ -784,7 +780,7 @@ impl ObjectPolicyRecord {
     /// channel (ADR-0031). `Subject::Never` is **dropped**, never emitted: it has
     /// no canonical token (`as_token` would yield the non-round-trippable literal
     /// `"never"`), and it can only arise from an already-corrupt stored `$policy`
-    /// (the write path rejects unparseable tokens via [`all_tokens_valid`]). So a
+    /// (every write refuses an unknown token). So a
     /// corrupt dimension reads back as the surviving valid tokens (possibly empty)
     /// rather than surfacing a sentinel a client could not re-`PUT`.
     pub fn from_policy(p: &ObjectPolicy) -> Self {
@@ -9753,23 +9749,23 @@ mod tests {
             // A full, valid policy resolves to its matchers.
             let rec: ObjectPolicyRecord =
                 serde_json::from_str(r#"{"read":["owner"],"write":["role:editor"],"delete":["public"]}"#).unwrap();
-            assert!(rec.all_tokens_valid());
             let pol = rec.to_policy();
             assert_eq!(pol.read, vec![Subject::Owner]);
+            assert_eq!(pol.write, vec![Subject::Role("editor".to_string())]);
             assert_eq!(pol.delete, vec![Subject::Public]);
 
-            // A partial policy leaves omitted dimensions at the default.
+            // A partial policy leaves an omitted write or delete owner-only.
             let partial: ObjectPolicyRecord = serde_json::from_str(r#"{"read":["owner"]}"#).unwrap();
             let pp = partial.to_policy();
             assert_eq!(pp.read, vec![Subject::Owner]);
             assert_eq!(pp.write, ObjectPolicy::default().write); // unchanged
             assert_eq!(pp.delete, ObjectPolicy::default().delete);
 
-            // A malformed token is detected (fail-closed → caller returns 400).
+            // A malformed token admits nobody.
             // (`group:admins` is now a valid matcher — ADR-0032 — so use a genuinely
             // unknown prefix here.)
             let bad: ObjectPolicyRecord = serde_json::from_str(r#"{"read":["team:admins"]}"#).unwrap();
-            assert!(!bad.all_tokens_valid());
+            assert!(matches!(bad.to_policy().read.as_slice(), [Subject::Never(_)]));
 
             // object_policy_from_attrs: absent/empty → default; present → parsed.
             let mut attrs: Attrs = BTreeMap::new();
@@ -9879,7 +9875,7 @@ mod tests {
 
             // A corrupt/legacy $policy — valid JSON, unrecognized token — parses each
             // bad token to Subject::Never (only reachable via out-of-band store
-            // corruption; the write path rejects it via all_tokens_valid). The
+            // corruption; every write refuses it). The
             // read-back render must DROP Never, never surface the literal "never"
             // sentinel (which a client could not re-PUT). Here `read` corrupts away to
             // empty while the valid `write`/`delete` survive.

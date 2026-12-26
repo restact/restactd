@@ -5695,13 +5695,13 @@ async fn prop_matcher_per_instance_cases() {
             eff.contains("\"write\":[\"owner\"]") && eff.contains("\"delete\":[\"owner\"]"),
             "effective fills defaults: {eff}"
         );
-        // Raw: only the explicitly-set dimension; unset ones are empty.
+        // Raw: only the members set; an unset list is left out.
         let (s, raw) = get_as(&st, "/act/cfg?meta=policy&raw=1", &alice).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(raw.contains("role:viewer"), "raw read: {raw}");
-        assert!(
-            raw.contains("\"write\":[]") && raw.contains("\"delete\":[]"),
-            "raw shows unset dimensions empty (default-by-omission): {raw}"
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).expect("policy JSON"),
+            serde_json::json!({ "read": ["role:viewer"] }),
+            "raw holds the members set: {raw}"
         );
     }
     crate::tests::test_support::run_async_cases!(
@@ -6247,11 +6247,11 @@ async fn adr64_manage_gates_cases() {
             StatusCode::NO_CONTENT,
             "the anchor's own owner may rewrite its marked $policy"
         );
-        // ...and may clear its mark.
+        // ...and may rewrite it without the mark.
         assert_eq!(
             put_json_as(&st, "/act/ws", &alice, br#"{"$policy":{"read":["public"]}}"#).await,
             StatusCode::NO_CONTENT,
-            "the anchor's own owner may clear its marked $policy"
+            "the anchor's own owner may unmark its $policy"
         );
     }
     /// With the feature flag OFF, a write-admitted editor's rewrite of an (inert,
@@ -15109,9 +15109,9 @@ async fn secret_slot_create_with_other_members_cases() {
 // ---- A creating write at the mount may not carry a policy broader than owner-only ----
 //
 // "Owner-only" is judged by what the policy would grant: each of `read`, `write` and `delete` admits
-// only the `owner` matcher. An omitted or empty `write` or `delete` list takes the owner-only default, so
-// it is not broader; an omitted or empty `read` list takes the public default, so it is. Any other
-// matcher (`public`, `sub:x`, `role:x`, `*`) is broader.
+// only the `owner` matcher. An omitted `write` or `delete` list takes the owner-only default, so it is not
+// broader; a rule without `read`, or with an empty list, is invalid. Any other matcher (`public`, `sub:x`,
+// `role:x`, `*`) is broader.
 
 /// Policies a creating write at the mount must be refused for.
 const BROADER_BIRTH_POLICIES: &[(&str, &str)] = &[
@@ -18962,7 +18962,7 @@ async fn readers_matcher_malformed_forms_cases() {
         assert!(b.contains("invalid-input"), "problem type must be invalid-input: {b}");
     }
     /// D7 — refused in an object `$policy` (400); the write stores nothing.
-    /// (`all_tokens_valid` rejects the unknown token); it is the guard that
+    /// (the object write rule rejects the unknown token); it is the guard that
     /// must stay green if a verb-policy parser ever learns `readers:`.
     async fn readers_matcher_refused_in_object_policy() {
         let st = auth_state();

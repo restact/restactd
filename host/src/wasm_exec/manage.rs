@@ -45,7 +45,8 @@ fn overlap_of(other: Declaration, own_shared: &HashSet<&str>) -> DeclarationOver
 }
 
 /// Whether `written` declares exactly the names of `stored`, each as stored except that a closed one may become
-/// `instance` with `read: ["public"]`, and at least one does. A stored reserved name declares nothing.
+/// `instance` with `read: ["public"]`, and at least one does. A stored reserved name declares nothing. A stored
+/// matcher this host does not know equals nothing a write may hold.
 pub(crate) fn only_opens(stored: &[PropertyDefRecord], written: &[PropertyDefRecord]) -> bool {
     let sorted = |props: &[PropertyDefRecord]| {
         let mut defs: Vec<PropertyDef> = props.iter().map(PropertyDefRecord::to_def).collect();
@@ -57,7 +58,7 @@ pub(crate) fn only_opens(stored: &[PropertyDefRecord], written: &[PropertyDefRec
     if stored.len() != written.len() {
         return false;
     }
-    let rendered = |d: &PropertyDef| serde_json::json!(PropertyDefRecord::from_def(d));
+    let rendered = |d: &PropertyDef| serde_json::json!(PropertyDefRecord::as_stored(d));
     let mut opened = false;
     for (was, now) in stored.into_iter().zip(written) {
         if rendered(&was) == rendered(&now) {
@@ -292,8 +293,55 @@ fn quoted_names(names: &[String]) -> String {
     list
 }
 
-/// Why closed declarations may not go (ADR-0222). It names the properties, and no verb, object, owner or value.
-fn closed_rules_detail(write: DroppingWrite, names: &[String], overlapped: Option<&Overlapped>) -> String {
+/// The stored matchers no `PUT …/props` may hold that the write opening the names `held` of `rec` would repeat, each
+/// with its place. That write replaces only the `read` lists of those names.
+pub(super) fn unaccepted_matchers(rec: &DeploymentRecord, held: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    for p in rec.data_properties.iter().filter(|p| !is_reserved_property(&p.name)) {
+        let read: &[String] = if held.contains(&p.name) { &[] } else { &p.acl.read };
+        for (list, words) in [("read", read), ("write", &p.acl.write[..])] {
+            for word in words.iter().filter(|w| !crate::policy::Subject::accepted_in_list(w)) {
+                let word: String = word.chars().flat_map(char::escape_default).take(64).collect();
+                found.push(format!("'{word}' in the {list} list of '{}'", p.name));
+            }
+        }
+    }
+    found
+}
+
+/// The step before an opening write that would repeat the matchers `unaccepted`; nothing where there is none.
+/// `only_opening` where a verb may take no other write of its declarations ([`ExecCtx::may_take_only_opening`]).
+pub(super) fn correct_first(unaccepted: &[String], only_opening: bool) -> String {
+    let Some(named) = unaccepted.first() else { return String::new() };
+    let more = match unaccepted.len() - 1 {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let stuck = if only_opening {
+        "Where this server takes no such write, because the verb's name is reserved or its path begins with {…} under \
+         strict object binding, the operator has to change that setting first; once the stored objects are deleted, no \
+         rule has to be opened. "
+    } else {
+        ""
+    };
+    format!(
+        "whoever may write the declarations has to correct each matcher this server does not accept, because a PUT \
+         that repeats it is refused: {named}{more}. {stuck}"
+    )
+}
+
+/// What the refusal of a `PUT …/props` says in place of a stored matcher.
+const UNNAMED_MATCHER: &str =
+    "the stored declarations hold at least one, which GET /act/<verb>/props shows to whoever may read them";
+
+/// Why closed declarations may not go (ADR-0222). It names the properties, for a code delete also a matcher to
+/// correct, and no verb, object, owner or value. `correct` is the [`correct_first`] step of the verb.
+fn closed_rules_detail(
+    write: DroppingWrite,
+    names: &[String],
+    overlapped: Option<&Overlapped>,
+    correct: &str,
+) -> String {
     let list = quoted_names(names);
     let one = names.len() == 1;
     let is = if one { "is" } else { "are" };
@@ -308,9 +356,10 @@ fn closed_rules_detail(write: DroppingWrite, names: &[String], overlapped: Optio
     };
     let (rules, these, named) =
         if one { ("its rule", "this rule", "that name") } else { ("their rules", "these rules", "those names") };
+    let first = if correct.is_empty() { "First".to_string() } else { format!("First, {correct}Then") };
     let way_on = match overlapped {
         None => format!(
-            "First GET /act/<verb>/props and PUT that list back with its ETag as If-Match, changing only {these} to \
+            "{first} GET /act/<verb>/props and PUT that list back with its ETag as If-Match, changing only {these} to \
              scope instance and read [\"public\"] and leaving every other name and field as it is, because a PUT \
              replaces the whole list; everyone who may read an object can then read a value it holds under {named}. \
              Then {then}."
@@ -446,6 +495,13 @@ impl ExecCtx {
         Ok(kept.into_iter().zip(going).map(held).collect())
     }
 
+    /// Whether the verb `route` may take no write of its declarations but the one that opens them: its name is
+    /// reserved, or its path begins with `{…}`, where strict binding refuses the others.
+    pub(super) fn may_take_only_opening(&self, route: &str) -> bool {
+        let (path, verb) = split_route(route);
+        self.registry.is_reserved(verb) || (!path.is_empty() && crate::registry::concrete_ancestor(route).is_none())
+    }
+
     /// Whether the write that opens the declarations `held` of `rec` is itself refused (ADR-0220).
     pub(super) fn opening_refused(
         &self,
@@ -456,7 +512,7 @@ impl ExecCtx {
             .data_properties
             .iter()
             .map(|p| match p.to_def() {
-                def if def.closed() && held.contains(&p.name) => PropertyDefRecord::from_def(&open_form(def)),
+                def if def.closed() && held.contains(&p.name) => PropertyDefRecord::as_stored(&open_form(def)),
                 _ => p.clone(),
             })
             .collect();
@@ -1290,7 +1346,14 @@ impl WasmtimeExecutor {
             return Ok(None);
         }
         let overlapped = self.ctx.opening_refused(rec, &held)?;
-        Ok(Some(closed_rules_detail(write, &held, overlapped.as_ref())))
+        let only_opening = self.ctx.may_take_only_opening(&rec.route);
+        let mut unaccepted = unaccepted_matchers(rec, &held);
+        // A `write` grant does not include reading the declarations; a delete needs `manage`, which also sets who may.
+        if matches!(write, DroppingWrite::PropsWrite) && !unaccepted.is_empty() {
+            unaccepted = vec![UNNAMED_MATCHER.into()];
+        }
+        let correct = correct_first(&unaccepted, only_opening);
+        Ok(Some(closed_rules_detail(write, &held, overlapped.as_ref(), &correct)))
     }
 
     /// Read a verb's declared data properties (the `props` property).
@@ -1299,7 +1362,7 @@ impl WasmtimeExecutor {
         self.ctx
             .registry
             .resolve(op, v)
-            .map(|dv| dv.data_properties.iter().map(|p| PropertyDefRecord::from_def(p)).collect())
+            .map(|dv| dv.data_properties.iter().map(|p| PropertyDefRecord::as_stored(p)).collect())
     }
 
     /// Replace a verb's declared data properties (the `props` property), keeping

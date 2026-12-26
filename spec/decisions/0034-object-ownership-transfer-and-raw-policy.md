@@ -22,12 +22,13 @@ an owner could not tell "I never set `write`" from "I set `write:[owner]` on pur
 other `$owner` value is `403`, and only the operator's `POST /admin/reown` reassigns ownership
 ([ADR-0111](0111-ownership-is-fixed-admin-reown.md)).
 
-**2. A raw policy view: `GET /act/<obj>?meta=policy&raw=1`** returns the **stored** `$policy` — only
-the dimensions explicitly set, unset ones empty — instead of the effective (defaults-filled) policy.
+**2. A raw policy view: `GET /act/<obj>?meta=policy&raw=1`** returns the **stored** `$policy` with
+only the members it sets, instead of the effective (defaults-filled) policy. An unset list is left out,
+never shown as an empty one, so the answer can be sent back as it is.
 The gate (only the principal that may set `$policy` may read it, ADR-0031; under inheritance the
 nearest marked anchor's owner, `anonymous` for an ownerless object) is identical for both views; `raw`
-only changes the rendering. An absent `$policy` yields an all-empty record (everything
-defaulted). One that does not parse is not rendered: the object is deny-all and both views answer `503`
+only changes the rendering. An object without a `$policy` answers `{}`: its
+policy is the default or comes from above. One that does not parse is not rendered: the object is deny-all and both views answer `503`
 ([ADR-0062](0062-prefix-inherited-object-policy.md)).
 
 ## Rationale

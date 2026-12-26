@@ -451,9 +451,9 @@ members beside `value` are still refused, and the owner can widen the policy aft
 `$policy` write.
 
 Owner-only is judged by what the stored record would grant: `read`, `write` and `delete` each admit only
-`owner`. An `inherit` mark is not judged: it widens no access to the reference itself. A list left out or
-empty falls back to the object default, so a record without a `read` list grants public read and is
-broader. R4's own stamp stays unmarked; a caller's owner-only policy carrying an `inherit` mark stands.
+`owner`. An `inherit` mark is not judged: it widens no access to the reference itself. An omitted `write`
+or `delete` is owner-only. A `$policy` without `read`, or with an empty list, is refused before this check
+([ADR-0031](0031-object-policy-inheritance-accessors.md)). R4's own stamp stays unmarked; a caller's owner-only policy carrying an `inherit` mark stands.
 
 The refusal names the rule and no principal. The engine decides it in `write_object_props_held`, under the
 object's write lock and after the authorization gates, from the stored state it just read, so a concurrent

@@ -730,8 +730,8 @@ pub(crate) trait Executor: Send + Sync {
     /// `anonymous`); no `write` grant admits it. Everyone else — and a non-existent object — get
     /// `None`, which the handler maps to `404` (absent-indistinguishable; no
     /// existence or authorization oracle, like the object read gate).
-    /// `raw=true` returns the STORED `$policy` (only explicitly-set dimensions;
-    /// unset stay empty — ADR-0034); `false` returns the EFFECTIVE policy (defaults
+    /// `raw=true` returns the members the object's own `$policy` sets (an unset
+    /// list is empty in the record — ADR-0034); `false` returns the EFFECTIVE policy (defaults
     /// filled — which under ADR-0062 may come from a governing anchor). The
     /// gate is identical for both. The third tuple element is the
     /// governance `source` (ADR-0062): `Some("self"|"default"|<anchor-path>)` when
