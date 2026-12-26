@@ -310,25 +310,33 @@ pub(super) fn unaccepted_matchers(rec: &DeploymentRecord, held: &[String]) -> Ve
 }
 
 /// The step before an opening write that would repeat the matchers `unaccepted`; nothing where there is none.
-pub(super) fn correct_first(unaccepted: &[String]) -> String {
+/// `only_opening` where a verb may take no other write of its declarations ([`ExecCtx::may_take_only_opening`]).
+pub(super) fn correct_first(unaccepted: &[String], only_opening: bool) -> String {
     let Some(named) = unaccepted.first() else { return String::new() };
     let more = match unaccepted.len() - 1 {
         0 => String::new(),
         n => format!(" and {n} more"),
     };
+    let stuck = if only_opening {
+        "Where this server takes no such write, because the verb's name is reserved or its route is at root scope \
+         under strict object binding, the operator has to change that setting first, or the stored objects have to be \
+         deleted. "
+    } else {
+        ""
+    };
     format!(
         "whoever may write the declarations has to correct each matcher this server does not accept, because a PUT \
-         that repeats it is refused: {named}{more}. "
+         that repeats it is refused: {named}{more}. {stuck}"
     )
 }
 
-/// Why closed declarations may not go (ADR-0222). It names the properties, and no verb, object, owner or value.
-/// `unaccepted` are the [`unaccepted_matchers`] of the verb.
+/// Why closed declarations may not go (ADR-0222). It names the properties and each matcher to correct, and no verb,
+/// object, owner or value. `correct` is the [`correct_first`] step of the verb.
 fn closed_rules_detail(
     write: DroppingWrite,
     names: &[String],
     overlapped: Option<&Overlapped>,
-    unaccepted: &[String],
+    correct: &str,
 ) -> String {
     let list = quoted_names(names);
     let one = names.len() == 1;
@@ -344,10 +352,7 @@ fn closed_rules_detail(
     };
     let (rules, these, named) =
         if one { ("its rule", "this rule", "that name") } else { ("their rules", "these rules", "those names") };
-    let first = match correct_first(unaccepted) {
-        none if none.is_empty() => "First".to_string(),
-        step => format!("First, {step}Then"),
-    };
+    let first = if correct.is_empty() { "First".to_string() } else { format!("First, {correct}Then") };
     let way_on = match overlapped {
         None => format!(
             "{first} GET /act/<verb>/props and PUT that list back with its ETag as If-Match, changing only {these} to \
@@ -484,6 +489,12 @@ impl ExecCtx {
             sorted_names(defs.iter().zip(kept).filter(|(_, kept)| !kept).map(|(d, _)| d.name.as_str()))
         };
         Ok(kept.into_iter().zip(going).map(held).collect())
+    }
+
+    /// Whether the verb `route` may take no write of its declarations but the one that opens them: its name is
+    /// reserved, or it is at root scope, where strict binding refuses the others.
+    pub(super) fn may_take_only_opening(&self, route: &str) -> bool {
+        self.registry.is_reserved(split_route(route).1) || crate::registry::concrete_ancestor(route).is_none()
     }
 
     /// Whether the write that opens the declarations `held` of `rec` is itself refused (ADR-0220).
@@ -1330,14 +1341,18 @@ impl WasmtimeExecutor {
             return Ok(None);
         }
         let overlapped = self.ctx.opening_refused(rec, &held)?;
-        let unaccepted = unaccepted_matchers(rec, &held);
-        Ok(Some(closed_rules_detail(write, &held, overlapped.as_ref(), &unaccepted)))
+        let only_opening = self.ctx.may_take_only_opening(&rec.route);
+        let correct = correct_first(&unaccepted_matchers(rec, &held), only_opening);
+        Ok(Some(closed_rules_detail(write, &held, overlapped.as_ref(), &correct)))
     }
 
     /// Read a verb's declared data properties (the `props` property).
     pub fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         let (op, v) = split_route(route);
-        self.ctx.registry.resolve(op, v).map(|dv| dv.data_properties.iter().map(PropertyDefRecord::as_stored).collect())
+        self.ctx
+            .registry
+            .resolve(op, v)
+            .map(|dv| dv.data_properties.iter().map(|p| PropertyDefRecord::as_stored(p)).collect())
     }
 
     /// Replace a verb's declared data properties (the `props` property), keeping

@@ -134,7 +134,7 @@ below the path's part before the first `{…}`, at that object too for a path wi
 that begins with one. A `PUT` leaving the name out, and `DELETE …/code` of the verb, are `409` `conflict`, naming the
 properties. Write each with `scope: instance`, `read: ["public"]` first, then remove it. An `instance` name that
 another staying verb declares with the same `read` list for all those objects is not held. Where the opening write is
-refused for another verb's rule, the detail says what to do.
+refused for another verb's rule, or would repeat a stored matcher the server does not accept, the detail says what to do.
 The root operator (a root-scope verb), whoever may remove a reserved-name verb and, under `strict` binding, whoever
 may delete the missing object a verb with such a property is bound to may also `GET …/props` and send the opening
 `PUT` with `If-Match`.
