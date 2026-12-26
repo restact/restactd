@@ -200,6 +200,8 @@ async fn without_sign_in_owner_admits_the_anonymous_caller_and_no_owner_is_recor
         let st = Arc::new(st);
         let target = format!("{root}/t");
         plant(b.store.as_ref(), &target, &json!({ "$policy": rule, "note": "0" }));
+        // Keeps one row under the scratch tag, which its cleanup requires.
+        plant(b.store.as_ref(), &format!("{root}/kept"), &json!({ "note": "0" }));
         for (method, body) in [("PUT", r#"{"note":"x"}"#), ("DELETE", "")] {
             let req = Request::builder()
                 .method(method)
