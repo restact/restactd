@@ -487,7 +487,7 @@ impl WriteRules {
     }
 
     /// Whether `path` is an object the secrets mount names (ADR-0087), or lies below one. A seed that wrote a
-    /// `value` member there would store it in plain text, public-read.
+    /// `value` member there would store it in plain text.
     fn at_or_below_secrets_mount(&self, path: &str) -> bool {
         use crate::secrets::{below_mount, mount_matches};
         self.secrets_mount.as_deref().is_some_and(|m| mount_matches(m, path) || below_mount(m, path))

@@ -412,9 +412,9 @@ async fn a_malformed_ancestor_policy_stays_a_refusal() {
     }
 }
 
-/// A `readers:` rule costs one read of the object it names, and one of the folder only
-/// when the object stores no `$policy`, so the folder may decide for it. In process only: a worker's reads are not visible to the
-/// recording store.
+/// A `readers:` rule costs one read of the object it names, and one of the folder only when the object stores no
+/// `$policy`, so the folder may decide for it. In process only: a worker's reads are not visible to the recording
+/// store.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_readers_rule_adds_no_store_read() {
     // Inheritance, the object named, whether it admits bob, reads of the anchor.

@@ -39,11 +39,9 @@ fn executor(store: Arc<dyn Store>) -> WasmtimeExecutor {
     exec
 }
 
-/// A record of alice's with no `$policy` is stored as `anonymous`'s, so anyone reads it: these cells are about
-/// page ends.
+/// A record stored as `owner`'s. These cells are about page ends, so a row without a `$policy` is `anonymous`'s,
+/// which anyone reads.
 fn row(owner: &str, members: &[(&str, &str)]) -> Attrs {
-    let public = owner == "alice" && !members.iter().any(|(k, _)| *k == "$policy");
-    let owner = if public { "anonymous" } else { owner };
     let mut a = Attrs::new();
     a.insert("$owner".into(), json!(owner));
     for (k, v) in members {
@@ -153,7 +151,7 @@ fn walk(exec: &WasmtimeExecutor, root: &str, a: Ask) -> Vec<(Vec<String>, Option
 fn seed_around(exec: &WasmtimeExecutor, root: &str, hidden: &dyn Fn(&WasmtimeExecutor, &str)) {
     declare(exec, root, "k", Subject::Public, None);
     for i in 0..20 {
-        put(exec, &format!("{root}/g{i:02}/x"), &row("alice", &[("k", &format!("{:03}", i * 2))]));
+        put(exec, &format!("{root}/g{i:02}/x"), &row("anonymous", &[("k", &format!("{:03}", i * 2))]));
     }
     hidden(exec, root);
 }
@@ -169,7 +167,7 @@ fn hidden_ancestor(exec: &WasmtimeExecutor, root: &str, pad: usize) {
     let pad = "p".repeat(pad);
     put(exec, &format!("{root}/g09x"), &row("alice", &[("pad", &pad), ("$policy", anchor)]));
     for leaf in 0..8 {
-        put(exec, &format!("{root}/g09x/{leaf}"), &row("alice", &[("k", "019")]));
+        put(exec, &format!("{root}/g09x/{leaf}"), &row("anonymous", &[("k", "019")]));
     }
 }
 
@@ -223,11 +221,11 @@ fn capped_tokens_have_one_length() {
         let r = root('c');
         declare(&exec, &r, "k", Subject::Public, None);
         let long_name = "n".repeat(200);
-        put(&exec, &format!("{r}/a"), &row("alice", &[("k", "1")]));
-        put(&exec, &format!("{r}/b-{long_name}"), &row("alice", &[("k", "2")]));
+        put(&exec, &format!("{r}/a"), &row("anonymous", &[("k", "1")]));
+        put(&exec, &format!("{r}/b-{long_name}"), &row("anonymous", &[("k", "2")]));
         put(&exec, &format!("{r}/c"), &row("alice", &[("k", "3"), ("$policy", OWNER_ONLY)]));
         put(&exec, &format!("{r}/d"), &row("alice", &[("k", &"4".repeat(700)), ("$policy", OWNER_ONLY)]));
-        put(&exec, &format!("{r}/e"), &row("alice", &[("k", "5")]));
+        put(&exec, &format!("{r}/e"), &row("anonymous", &[("k", "5")]));
         for order in [None, Some("k")] {
             for descending in [false, true] {
                 let lengths: Vec<usize> = (1..5)
@@ -303,7 +301,7 @@ fn a_page_ends_at_its_byte_limit() {
         let exec = executor(b.store.clone());
         let r = root('b');
         for i in 0..24 {
-            put(&exec, &format!("{r}/r{i:02}"), &row("alice", &[("body", &body), ("k", &format!("{}", i % 3))]));
+            put(&exec, &format!("{r}/r{i:02}"), &row("anonymous", &[("body", &body), ("k", &format!("{}", i % 3))]));
         }
         let mut walks = Vec::new();
         for order in [None, Some("k")] {
@@ -354,7 +352,7 @@ fn a_denied_default_weighs_nothing() {
         let r = root('n');
         declare(&exec, &r, "d", Subject::Sub("nobody".into()), Some(json!("d".repeat(MIB))));
         for i in 0..80 {
-            put(&exec, &format!("{r}/r{i:02}"), &row("alice", &[("v", "x")]));
+            put(&exec, &format!("{r}/r{i:02}"), &row("anonymous", &[("v", "x")]));
         }
         let (rows, next) = page(&exec, &r, Ask { limit: 100, ..ASK }, None);
         assert_eq!((rows.len(), next.is_some()), (80, false), "{}: the count alone ends the page", b.name);
