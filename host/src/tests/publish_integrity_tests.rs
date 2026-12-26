@@ -27,7 +27,7 @@ fn exec() -> Arc<WasmtimeExecutor> {
 fn store_topic(exec: &WasmtimeExecutor, topic: &str) {
     let attrs: crate::store::Attrs =
         [("k".to_string(), json!("v")), ("$owner".to_string(), json!("anonymous"))].into_iter().collect();
-    exec.ctx().store.put_attrs(topic, &attrs).expect("store the topic object");
+    exec.store().put_attrs(topic, &attrs).expect("store the topic object");
 }
 
 /// Register `pubn/{id}:go`, a native action granted `event`, that publishes `{t, n, d}` from its JSON input
