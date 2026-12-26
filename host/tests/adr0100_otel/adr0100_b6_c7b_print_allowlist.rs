@@ -243,6 +243,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         "D3 residual: ancestor-creation guard posture (on)",
     ),
     ("src/server/serve.rs", r#"println!("ancestor-creation guard: off (no authentication configured)")"#, "D3 residual: ancestor-creation guard posture (no auth)"),
+    ("src/server/serve.rs", r#"println!("objects: a new object is readable by its owner only; $policy.read shares it, and inherit [\"read\"] on a folder shares what is below it")"#, "D3 residual: read default posture"),
     (
         "src/server/serve.rs",
         r#"println!(

@@ -596,6 +596,37 @@ fn problem_bodies_carry_no_design_record_id() {
     assert!(failures.is_empty(), "problem bodies carry design-record ids:\n  {}", failures.join("\n  "));
 }
 
+const READ_DEFAULT_LINE: &str = "objects: a new object is readable by its owner only; $policy.read shares it, and inherit [\"read\"] on a folder shares what is below it";
+
+/// With sign-in configured one stdout line states who reads a new object; without it, none.
+fn boot_states_who_reads_a_new_object() {
+    let auth = ("RESTACT_JWT_SECRET", SECRET);
+    let cases: [(&str, Vec<(&str, &str)>, usize); 5] = [
+        ("no sign-in", vec![], 0),
+        ("strict binding", vec![auth], 1),
+        ("implicit binding", vec![auth, ("RESTACT_OBJECT_BINDING", "implicit")], 1),
+        ("folder rules on", vec![auth, ("RESTACT_POLICY_INHERITANCE", "1")], 1),
+        (
+            "implicit binding, folder rules on",
+            vec![auth, ("RESTACT_OBJECT_BINDING", "implicit"), ("RESTACT_POLICY_INHERITANCE", "1")],
+            1,
+        ),
+    ];
+    for (name, extra, want) in cases {
+        let data = private_tempdir::private_tempdir();
+        let mut env: Vec<(&str, &str)> =
+            vec![("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
+        env.extend(extra);
+        let mut p = Proc::spawn(&env);
+        let out = p.stopped_output(&["ancestor-creation guard:"]);
+        assert!(out.contains("ancestor-creation guard:"), "{name}: the boot posture was not captured:\n{out}");
+        let stdout = text(&p.stdout);
+        let found = stdout.lines().filter(|l| *l == READ_DEFAULT_LINE).count();
+        assert_eq!(found, want, "{name}: stdout:\n{stdout}");
+        assert_eq!(out.matches("a new object is readable by").count(), want, "{name}: both streams:\n{out}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn public_text_425_batch_01() {
@@ -618,5 +649,6 @@ fn public_text_425_batch_03() {
         restactd_help_and_usage_errors_carry_no_design_record_id,
         audit_ancestry_output_carries_no_design_record_id,
         restactd_checkpoint_refusal_carries_no_design_record_id,
+        boot_states_who_reads_a_new_object,
     );
 }
