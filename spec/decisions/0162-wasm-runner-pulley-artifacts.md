@@ -446,8 +446,9 @@ says so.
   it stops a run only by the fuel cap. Wasmtime charges a bulk memory or table operation after it runs,
   and `memory.grow` one fuel per 64 KiB page while it zeroes its new region, and it charges instantiating a
   memory nothing, so a frame runs beyond its fuel by zeroing the inner memory cap (512 MiB) once and then one
-  bulk operation. That host sizes its platform CPU limit for it (H6). On the release pair zeroing 512 MiB takes
-  66 ms natively, 76 ms on Node and 69 ms on workerd, and zeroing it then copying it takes 104, 119 and 111 ms;
+  bulk operation. That host sizes its platform CPU limit for it (H6). On the release pair, on the machine of the
+  record, zeroing 512 MiB takes about a quarter of a second natively, on Node and on workerd, and zeroing it then
+  copying it about a third of a second; the times differ a lot between machines;
   a fill or copy of the cap is charged about 5.4e8 fuel (`calibration/results.json` `bulk_ops`).
 
 ## Channel reach
