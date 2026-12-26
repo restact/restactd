@@ -4105,6 +4105,7 @@ impl ExecCtx {
                     self.read_members(&row.path, attrs, principal, Keep::Unbounded, Projection::Names)?
                 {
                     if members > 0 || owner_is_caller {
+                        observe_read(&row.path);
                         // An inherited member can be all that lists the child.
                         holders.iter().for_each(|h| observe_read(h));
                         children.push(row.path);
