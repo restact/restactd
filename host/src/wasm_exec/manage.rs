@@ -330,8 +330,12 @@ pub(super) fn correct_first(unaccepted: &[String], only_opening: bool) -> String
     )
 }
 
-/// Why closed declarations may not go (ADR-0222). It names the properties and each matcher to correct, and no verb,
-/// object, owner or value. `correct` is the [`correct_first`] step of the verb.
+/// What the refusal of a `PUT …/props` says in place of a stored matcher.
+const UNNAMED_MATCHER: &str =
+    "the stored declarations hold one, which GET /act/<verb>/props shows to whoever may read them";
+
+/// Why closed declarations may not go (ADR-0222). It names the properties, for a code delete also a matcher to
+/// correct, and no verb, object, owner or value. `correct` is the [`correct_first`] step of the verb.
 fn closed_rules_detail(
     write: DroppingWrite,
     names: &[String],
@@ -1343,7 +1347,12 @@ impl WasmtimeExecutor {
         }
         let overlapped = self.ctx.opening_refused(rec, &held)?;
         let only_opening = self.ctx.may_take_only_opening(&rec.route);
-        let correct = correct_first(&unaccepted_matchers(rec, &held), only_opening);
+        let mut unaccepted = unaccepted_matchers(rec, &held);
+        // Who may write the declarations may not always read them; who may remove the verb may.
+        if matches!(write, DroppingWrite::PropsWrite) && !unaccepted.is_empty() {
+            unaccepted = vec![UNNAMED_MATCHER.into()];
+        }
+        let correct = correct_first(&unaccepted, only_opening);
         Ok(Some(closed_rules_detail(write, &held, overlapped.as_ref(), &correct)))
     }
 

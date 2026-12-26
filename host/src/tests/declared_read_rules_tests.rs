@@ -1957,10 +1957,9 @@ async fn a_refusal_names_a_stored_matcher_that_has_to_be_corrected_before_the_ru
             let before = fx.declared(&route);
 
             let named = format!("{correct}'{word}' in the write list of 'phone'");
-            for r in [fx.delete_code(Some(&fx.id.alice), &route).await, fx.declare(&route, &[]).await] {
-                assert_write_refused(&n, &r, &[PROP]);
-                assert!(detail(&r).contains(&format!("{named}. Then GET /act/<verb>/props")), "[{n}] {}", r.text);
-            }
+            let r = fx.delete_code(Some(&fx.id.alice), &route).await;
+            assert_write_refused(&n, &r, &[PROP]);
+            assert!(detail(&r).contains(&format!("{named}. Then GET /act/<verb>/props")), "[{n}] {}", r.text);
             let r = fx.delete_obj(&fx.id.alice, &o).await;
             assert_cascade_refused(&n, &r, &[&route]);
             assert!(detail(&r).contains(&format!("{named} on '{route}'. On each verb")), "[{n}] {}", r.text);
@@ -1978,6 +1977,38 @@ async fn a_refusal_names_a_stored_matcher_that_has_to_be_corrected_before_the_ru
             fx.declare_ok(&route, &[opened()]).await;
             assert_no_content(&n, &fx.delete_obj(&fx.id.alice, &o).await);
         }
+    }
+}
+
+/// The refusal of a `props` write names no stored matcher: a `write` grant does not include reading the declarations.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_props_write_names_no_stored_matcher() {
+    let want = "First, whoever may write the declarations has to correct each matcher this server does not accept, \
+                because a PUT that repeats it is refused: the stored declarations hold one, which GET \
+                /act/<verb>/props shows to whoever may read them. Then GET /act/<verb>/props";
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Implicit);
+        let route = fx.guarded(&fx.obj("o"), FORMS[0], closed()).await;
+        fx.rewrite_record(&route, |v| {
+            let other = json!({"name": "colour", "acl": {"read": ["public"], "write": ["owner", "rol:admin"]}});
+            v["data_properties"] = json!([closed(), other]);
+        });
+        let policy = jsonb(json!({"read": ["owner"], "write": [format!("sub:{}", fx.id.bob_sub)]}));
+        assert_ok(n, &send(&fx.st, "PUT", &policy_uri(&route), Some(&fx.id.alice), Some(policy)).await);
+        let shown = send(&fx.st, "GET", &props_uri(&route), Some(&fx.id.bob), None).await;
+        assert_eq!(shown.status, StatusCode::FORBIDDEN, "[{n}] premise: bob reads no declaration: {}", shown.text);
+
+        let before = fx.declared(&route);
+        let r = Fx::declare_on(&fx.st, Some(&fx.id.bob), &route, &[]).await;
+        assert_write_refused(n, &r, &[PROP]);
+        assert!(!r.text.contains("rol:admin") && !r.text.contains("colour"), "[{n}] {}", r.text);
+        assert!(detail(&r).contains(want), "[{n}] {}", r.text);
+        assert_eq!(fx.declared(&route), before, "[{n}] unchanged");
+
+        // Who may remove the verb may read its declarations, so that refusal names the matcher.
+        let r = fx.delete_code(Some(&fx.id.alice), &route).await;
+        assert!(detail(&r).contains("'rol:admin' in the write list of 'colour'"), "[{n}] control: {}", r.text);
     }
 }
 
