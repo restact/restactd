@@ -180,7 +180,7 @@ A request without credentials is anonymous. An invalid credential can cause a `4
 > **Verb policy matchers.** A verb's policy (`GET`/`PUT /act/<obj>:<verb>/policy`) gates
 > `read`/`execute`/`write`, each an OR-list of canonical matchers — `public`, `owner`, `sub:<id>`,
 > `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the same vocabulary as per-property ACLs and
-> object `$policy`). A single matcher may be written/read as a bare string; a list is a JSON array.
+> object `$policy`). In a verb policy a single matcher may be written/read as a bare string; a list is a JSON array. An object `$policy` and a property ACL take arrays only.
 > A verb uploaded through `POST /act/modules` starts owner-only for every action (see [Deploy a verb](http-api.md#deploy-a-verb)); `exec=public` opens `execute`.
 
 ### Isolation
