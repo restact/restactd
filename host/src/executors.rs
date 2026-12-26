@@ -270,6 +270,12 @@ pub(crate) trait Executor: Send + Sync {
     /// on a route this resolves to via ancestry (that stays first-deployer-owns).
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration>;
 
+    /// Whether the `DELETE` of the absent object the verb at `route` is bound to would remove that verb, its closed
+    /// declarations aside. The default admits nothing.
+    fn absent_delete_removes(&self, _route: &str, _principal: &Principal) -> bool {
+        false
+    }
+
     /// Whether a `write` at `route` collides with a native verb (ADR-0052 sub-decision 2). Reads the route
     /// and the registry only. Required, so an executor cannot skip the check by omission.
     fn native_write_conflict(&self, route: &str, write: NativeWrite) -> Option<NativeConflict>;
@@ -924,6 +930,8 @@ pub enum PropsWrite {
     Saved(Vec<DeclarationOverlap>),
     /// Nothing was stored.
     Refused(Vec<RefusedName>),
+    /// Nothing was stored: a closed declaration would go while objects it may cover are stored. Holds the detail.
+    Closed(String),
 }
 
 /// Which accessor a read-boundary advisory is about.

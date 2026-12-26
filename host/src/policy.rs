@@ -656,6 +656,12 @@ pub struct PropertyDef {
 }
 
 impl PropertyDef {
+    /// The declaration keeps its value from some reader: `shared`, or a read list without `public` (ADR-0222). A
+    /// reserved name declares nothing.
+    pub(crate) fn closed(&self) -> bool {
+        !crate::wasm_exec::props::is_reserved_property(&self.name)
+            && (self.scope == PropScope::Shared || !self.acl.read.contains(&Subject::Public))
+    }
     /// Whether a stored member of this declaration can be part of an instance
     /// representation at all: `shared` state never is. The one scope clause behind
     /// both the per-row member gate and the static ordering gate.

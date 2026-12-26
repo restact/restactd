@@ -207,10 +207,15 @@ delete_matrix() {
     pattern_verb
     put "$A" "$p/shp/1" '{"a":"1",'"$OPEN"'}' >/dev/null
     eq "[$p] strict: the pattern's verb stores its shared cnt" "ok" "$(probe "$A" "$p/shp/1" "set cnt 5")"
+    code "[$p] strict: a stored object holds the shared cnt's rule" 409 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    curl -gs -o /dev/null "${AH[@]}" -X DELETE "$B/act/$p/shp/1"
     code "[$p] strict: that verb is removed" 204 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    put "$A" "$p/shp/1" '{"a":"1",'"$OPEN"'}' >/dev/null
     pattern_verb
     eq "[$p] strict: control: removing the verb alone keeps the state" "5" "$(probe "$A" "$p/shp/1" "get cnt")"
+    curl -gs -o /dev/null "${AH[@]}" -X DELETE "$B/act/$p/shp/1"
     code "[$p] strict: the verb is removed again" 204 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    put "$A" "$p/shp/1" '{"a":"1",'"$OPEN"'}' >/dev/null
     eq "[$p] strict: a verb deletes $p/shp" "ok" "$(probe "$A" "$p/home" "delat $p/shp")"
     code "[$p] $p/shp is created again" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shp"
     pattern_verb
