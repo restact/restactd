@@ -3,7 +3,7 @@ status: accepted
 amends: [118]
 summary: >-
   restactd reads server settings only from RESTACT_* variables; argv carries one-shot commands
-  (healthcheck, token mint, audit ancestry, reown, identity-key, and ADR-0125's checkpoint and restore). --version
+  (healthcheck, token mint, audit ancestry, reown, identity-key, subject, and ADR-0125's checkpoint and restore). --version
   prints one build line, which is never served over HTTP. healthcheck replaces curl in the images,
   and token mint signs an HS256 token with the server's own secret.
 ---
@@ -49,6 +49,7 @@ host variables, never a client one such as `RESTACT_TOKEN`.
 | `restactd audit ancestry` | ADR-0118 D11, below. |
 | `restactd reown` | [ADR-0131](0131-offline-reown.md). |
 | `restactd identity-key create`, `identity-key mode` | [ADR-0173](0173-pairwise-caller-identity.md). |
+| `restactd subject refuse`, `subject allow`, `subject list` | [ADR-0225](0225-an-operator-can-refuse-a-subject.md). |
 | Anything else | A usage error on stderr, nothing on stdout, exit 2. |
 
 `--help` and `--version` read no `RESTACT_*` variable, start no telemetry, open no store and bind

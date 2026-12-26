@@ -34,8 +34,9 @@ needs a namespace guests can hear but never speak in.
    `dest`. For `FsStore` the copy enumerates ONLY the known artifacts (`blobs/`, `state/`,
    `deployments.json`, `objects.log`, `registrations.json`, the grants file, `format.json` — never a root walk, so
    a snapshots dir is never recursed into) and the result mirrors the data directory: the artifacts
-   sit under `store/` in the snapshot, with `webhook-replay.log` beside them and a `CHECKPOINT.json`
-   stamp. A snapshot is restored with `restactd restore`; it is not itself a data directory. `MemStore::checkpoint` writes a single-file JSON dump
+   sit under `store/` in the snapshot, with `webhook-replay.log`, the list of refused subjects
+   (`refused-subjects.json`, [ADR-0225](0225-an-operator-can-refuse-a-subject.md)) and a `CHECKPOINT.json` stamp beside
+   them. A snapshot is restored with `restactd restore`; it is not itself a data directory. `MemStore::checkpoint` writes a single-file JSON dump
    (`memstore.json`, format `restact-memstore-dump/1`) — a diagnostic artifact; restore is an
    FsStore story and the asymmetry is deliberate (an ephemeral store has nothing durable to
    restore into).
