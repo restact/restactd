@@ -2396,10 +2396,18 @@ pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 /// Durable storage for verb components (content-addressed) and their deployment
 /// records. Implementations must be thread-safe.
 pub trait Store: Send + Sync {
-    /// Store component bytes under their content hash (write-once; idempotent).
+    /// Store component bytes under their content hash (written once; idempotent). Bytes already stored are not
+    /// checked: [`repair_code_blob`](Self::repair_code_blob) replaces damaged ones.
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()>;
-    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if absent. The
-    /// pin keeps a reclaim from deleting them before the row that names them commits.
+    /// Replace the bytes stored under `sha256` where a read would refuse them; sound or absent bytes are left
+    /// alone. Only for a code write naming the code its verb's stored record already names, or a runner being
+    /// registered. The default replaces nothing, for a store whose bytes cannot be damaged (memory).
+    fn repair_code_blob(&self, _sha256: &str, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if they are absent or
+    /// the stored ones are damaged: a write that succeeds means the value can be read. The pin keeps a reclaim
+    /// from deleting them before the row that names them commits.
     /// No trait default: every store and wrapper decides.
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()>;
     /// Drop every pin of `tree` (or, with `tree = None`, of the whole `scope`) and reclaim each blob left
@@ -3950,7 +3958,7 @@ impl Store for MemStore {
     }
 }
 
-/// Filesystem store: `blobs/<sha>.wasm` (content-addressed, write-once) plus a
+/// Filesystem store: `blobs/<sha>.wasm` (content-addressed) plus a
 /// `deployments.json` manifest. Durable across restarts (ADR-0016).
 pub struct FsStore {
     blobs_dir: PathBuf,
@@ -4285,6 +4293,21 @@ pub(crate) fn read_blob(store: &dyn Store, sha256: &str, class: BlobClass) -> io
         BlobRead::Missing => Ok(None),
         BlobRead::TooLarge { len } => Err(blob_oversize_error(sha256, class, len)),
     }
+}
+
+/// Whether the bytes stored under `sha256` are damaged, so that `bytes` may replace them. `bytes` that do not hash
+/// to `sha256` never replace damaged ones: they are refused.
+pub(crate) fn blob_is_damaged(store: &dyn Store, sha256: &str, bytes: &[u8]) -> io::Result<bool> {
+    // Bounded by the new length: anything longer is not these bytes.
+    match store.get_blob_bounded(sha256, bytes.len() as u64) {
+        Ok(BlobRead::Found(_) | BlobRead::Missing) => return Ok(false),
+        Err(e) if !is_blob_integrity_fault(&e) => return Err(e),
+        Ok(BlobRead::TooLarge { .. }) | Err(_) => {}
+    }
+    if sha256_hex(bytes) != sha256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the bytes do not hash to the blob's name"));
+    }
+    Ok(true)
 }
 
 /// Whether `e` is a blob integrity failure.
@@ -5898,11 +5921,17 @@ impl Store for FsStore {
         }
         write_atomic(&path, bytes)
     }
+    fn repair_code_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        if blob_is_damaged(self, sha256, bytes)? {
+            write_atomic(&self.blob_path(sha256), bytes)?; // a planted link is replaced, not followed
+        }
+        Ok(())
+    }
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> {
         let path = self.blob_path(sha256);
-        {
+        let stored = {
             // Pin before the bytes, under the per-blob lock. From here until the pin is released no
-            // reclaim can delete them, so they may be written after the lock is let go.
+            // reclaim can delete them, so they may be checked and written after the lock is let go.
             let _guard = self.index_lock()?;
             let mut meta = self.read_meta(sha256)?.unwrap_or_default();
             meta.pins.insert((pin.scope.clone(), pin.tree.clone()));
@@ -5916,11 +5945,12 @@ impl Store for FsStore {
                 .insert(sha256.to_string());
             #[cfg(test)]
             self.blob_gc_hooks.fire_after_pin();
-            if path.is_file() {
-                return Ok(()); // content-addressed: identical bytes, write once
-            }
+            path.is_file()
+        };
+        if stored && !blob_is_damaged(self, sha256, bytes)? {
+            return Ok(());
         }
-        write_atomic(&path, bytes)
+        write_atomic(&path, bytes) // a planted link is replaced, not followed
     }
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
         // Only this host's workers write into `blobs/` and the root. If the pid was reused by one that is
@@ -6748,8 +6778,8 @@ pub(crate) fn is_dir_artifact(name: &str) -> bool {
 }
 
 /// The artifacts of a store root in the order a live copy takes them: the index files first, then
-/// `state/`, then `blobs/`. Blobs are write-once, so a snapshot copied in this order never holds a
-/// manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
+/// `state/`, then `blobs/`. A writer stores a blob before the record that names it, so a snapshot copied in this
+/// order never holds a manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
 pub(crate) fn checkpoint_plan(root: &Path) -> Vec<PathBuf> {
     STORE_ARTIFACTS
         .iter()

@@ -665,7 +665,7 @@ impl ExecCtx {
         match crate::store::read_blob(&*self.store, sha256, class) {
             Ok(Some(b)) => Ok(b),
             Ok(None) => Err(blob_missing(sha256)),
-            Err(e) => Err(InvokeError::Trap(format!("blob read failed: {e}"))),
+            Err(e) => Err(blob_unreadable(&e)),
         }
     }
 
@@ -1115,7 +1115,7 @@ impl ExecCtx {
         (deadline, give_up): (Option<std::time::Instant>, std::time::Instant),
         key: &pre_cache::Key,
     ) -> std::result::Result<VerbPre, PreError> {
-        use crate::compile_cache::lazy::Shared;
+        use crate::compile_cache::lazy::{Prepared, Shared};
         // A flight that ended between this caller's miss and its election has already cached the sha.
         let miss = match self.cached_as(sha, key) {
             Ok(p) => {
@@ -1137,25 +1137,22 @@ impl ExecCtx {
             lead.finish(Shared::of_failure(&f));
             return Err(lazy_invoke_error(&f).into());
         }
-        let bytes = match self.load_blob(sha, crate::store::BlobClass::Component) {
-            Ok(b) => b,
-            Err(e) => {
-                lead.finish(None);
-                return Err(e.into());
-            }
-        };
         if miss == Miss::Reload {
+            let Some(digest) = digest_of_hex(sha) else {
+                lead.finish(None);
+                return Err(blob_missing(sha).into());
+            };
             // The open is this flight's; a compile is a ring item shared by the waiters (ADR-0168 D6).
-            return match lazy.open_reload(&bytes, deadline) {
-                Ok(Some((component, census, _, opened, _))) => {
+            return match lazy.open_reload(&digest, deadline) {
+                Ok(Prepared::Opened((component, census, _, opened, _))) => {
                     let (built, shared) = self.cache_built(sha, miss, key, &component, &census, opened);
                     lead.finish(shared);
                     built
                 }
-                Ok(None) => {
+                Ok(Prepared::Compile(probe)) => {
                     lead.finish(None);
                     // `None`: another waiter's run built it, so the cache answers.
-                    self.reload_lazy(lazy, sha, &bytes, deadline, key)
+                    self.reload_lazy(lazy, sha, probe, deadline, key)
                         .unwrap_or_else(|| self.share_lazy(lazy, sha, deadline, give_up))
                 }
                 Err(f) => {
@@ -1164,6 +1161,13 @@ impl ExecCtx {
                 }
             };
         }
+        let bytes = match self.load_blob(sha, crate::store::BlobClass::Component) {
+            Ok(b) => b,
+            Err(e) => {
+                lead.finish(None);
+                return Err(e.into());
+            }
+        };
         let reread = || self.load_blob(sha, crate::store::BlobClass::Component);
         let compiled = lazy.compile_first(bytes, deadline, give_up, Some(&lead), reread);
         let (component, census, pending, opened, lease) = match compiled {
@@ -1235,15 +1239,16 @@ impl ExecCtx {
         &self,
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         sha: &str,
-        bytes: &[u8],
+        probe: crate::compile_cache::lazy::Probe,
         deadline: Option<std::time::Instant>,
         key: &pre_cache::Key,
     ) -> Option<std::result::Result<VerbPre, PreError>> {
         use crate::compile_cache::lazy::{Reloaded, Shared};
         // `lead_lazy` checked both negative caches under this sha's flight just before.
         let charged = digest_of_hex(sha).map(|d| self.census_tuple(&d));
-        let (out, run) =
-            lazy.compile_reload(bytes, deadline, sha, &pre_cache::ring_key(key), &|| self.cached_as(sha, key).is_ok());
+        let cached = || self.cached_as(sha, key).is_ok();
+        let load = || crate::store::read_blob(&*self.store, sha, crate::store::BlobClass::Component);
+        let (out, run) = lazy.compile_reload(probe, deadline, &pre_cache::ring_key(key), &cached, &load);
         let end = |shared: Option<Shared>| {
             if let Some(run) = run {
                 run.finish(shared);
@@ -1256,6 +1261,11 @@ impl ExecCtx {
             }
             Reloaded::Shared(Shared::Link(m)) => Some(Err(PreError::Link(anyhow::anyhow!(m)))),
             Reloaded::Shared(Shared::Failed(f)) => Some(Err(lazy_invoke_error(&f).into())),
+            Reloaded::Shared(Shared::Unread(fault)) => {
+                let answer = fault.as_deref().map_or_else(|| blob_missing(sha), blob_unreadable);
+                end(Some(Shared::Unread(fault)));
+                Some(Err(answer.into()))
+            }
             Reloaded::Failed(f) => {
                 if f.charge {
                     if let Some(t) = charged {
@@ -1363,6 +1373,10 @@ fn lazy_deadline() -> Option<std::time::Instant> {
 /// The answer for a verb whose stored code is not there.
 fn blob_missing(sha256: &str) -> InvokeError {
     InvokeError::Trap(format!("blob {sha256} missing from store"))
+}
+
+fn blob_unreadable(e: &std::io::Error) -> InvokeError {
+    InvokeError::Trap(format!("blob read failed: {e}"))
 }
 
 /// What an isolation worker tells its parent it has left for a component; `u64::MAX` when nothing bounds it.
@@ -10664,6 +10678,9 @@ mod write_scope_site_tests;
 
 #[cfg(test)]
 mod below_slot_site_tests;
+
+#[cfg(test)]
+mod blob_repair_site_tests;
 
 #[cfg(test)]
 mod component_charge_tests;

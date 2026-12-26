@@ -391,10 +391,19 @@ fn is_json(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body).is_ok()
 }
 
+/// The verb is there, but the server lost the code it stored: a `404` that differs from an absent verb only in
+/// its detail.
+pub(crate) fn is_lost_code(e: &CliError) -> bool {
+    let member = |name: &str| e.problem.as_ref().and_then(|p| p.get(name)).and_then(Value::as_str);
+    e.status == Some(404)
+        && member("restact_code") == Some("not-found")
+        && matches!(member("detail"), Some("no code stored" | "no source stored"))
+}
+
 /// 404 and 405 where the registry says absence is not proof (deploy, verb properties) mean the
-/// server does not support this: exit 3 with a hint.
+/// server does not support this: exit 3 with a hint. A `404` for lost code is passed on as it is.
 pub(crate) fn unsupported_on_absent(mut e: CliError, what: &str) -> CliError {
-    if matches!(e.status, Some(404 | 405)) {
+    if matches!(e.status, Some(404 | 405)) && !is_lost_code(&e) {
         e.exit = exit::UNSUPPORTED;
         e.message.push_str(&format!(" ({what})"));
     }

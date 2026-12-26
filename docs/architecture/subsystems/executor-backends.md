@@ -185,7 +185,8 @@ prefix, which a creation with a marked `$policy` that deep holds exclusively. Po
 coordinators keep the default and take them exclusively.
 
 Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
-(no reconcile mutex, no floor), and resolves wildcard definitions before the section with
+(no reconcile mutex, no floor), or `refresh_held_repairing` when the request may repair a verb whose stored code
+is lost (ADR-0155 D4), and resolves wildcard definitions before the section with
 `Executor::refresh_definitions` (internal traits, not part of the embedding API). A write that an operator reset
 refuses re-reads no held key (ADR-0047). The
 definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
@@ -215,8 +216,9 @@ implementations, so it has the same bound.
 ## Blob reference counting and reclamation (ADR-0151)
 
 Binary object values are deleted when nothing references them. The `Store` trait carries the pieces:
-`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores; `put_blob` stays the
-code path and marks the blob as code), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
+`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores, and replaces stored bytes that fail their hash check; `put_blob` stays the
+code path and marks the blob as code), `repair_code_blob(sha, bytes)` (replaces stored bytes that fail their hash check, on a
+redeploy of the same code and when a runner is registered; `put_blob` never checks what is stored), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
 and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
 on Mem and PostgreSQL) and `discard_writer_temp(pid)` (the Fs removal of a dead worker's half-written
 files). A pin is `(scope, tree)`: the process scope, or in an isolation

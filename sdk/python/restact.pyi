@@ -224,7 +224,7 @@ class LlmUsage:
     output_tokens: int
     cache_read_tokens: int
     estimated_usd_micros: Optional[int]
-    """A cost estimate in millionths of a dollar, or None when the connector has no pricing."""
+    """A cost estimate in millionths of a dollar. None at meter tier 0, or when it does not fit 64 bits."""
     meter_tier: int
     """How the cost was measured: 0, 1 or 2."""
 

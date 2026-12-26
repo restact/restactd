@@ -489,6 +489,14 @@ async fn native_shadow_an_allow_native_admits_a_policy_write_at_a_more_specific_
     assert_ne!(r.json["detail"], NATIVE_SHADOW, "{}", r.text);
 }
 
+/// A native has neither a component nor a source to lose, and one representation, so nothing varies on `Accept`.
+#[tokio::test]
+async fn native_shadow_a_natives_code_read_names_no_source() {
+    let rg = rig_over(Arc::new(MemStore::new()), &[(DENY, None)]);
+    let r = call(&rg.st, "GET", &format!("/act/{}/code", enc(DENY)), Some(&token("host")), None, Vec::new()).await;
+    assert_eq!((r.status, r.json["detail"].as_str()), (StatusCode::NOT_FOUND, Some("no code stored")), "{}", r.text);
+}
+
 /// An exact-key record stored before the native was registered is dormant. The native answers at that key,
 /// discovery lists the route once and as the native, no write path reaches the record, and it answers again once
 /// the native is no longer registered.
@@ -540,6 +548,7 @@ async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_wri
     for who in ["host", "alice"] {
         let r = call(&rg.st, "GET", &format!("/act/{e}/code"), Some(&token(who)), None, Vec::new()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{who}: a native has no stored code: {}", r.text);
+        assert_eq!(r.json["detail"], "no code stored", "{who}: a native has no source to lose");
         let r = call(&rg.st, "GET", &format!("/act/{e}/props"), Some(&token(who)), None, Vec::new()).await;
         assert_eq!(r.status, StatusCode::OK, "{who} GET :verb/props: {}", r.text);
         assert_eq!(
