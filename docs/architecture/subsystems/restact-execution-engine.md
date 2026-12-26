@@ -95,7 +95,7 @@ Site checks judge that refusal like any error the verb raised (ADR-0221).
 
 **Site checks judge a frame's result (ADR-0221).** An embedder's rules are frozen at boot into `site_checks::registry::SiteRegistry`
 (`None` with no registration, and nothing else runs). `invoke_core_resolved` looks up the covering rules by the called route,
-never the definition, runs preparations after the component load and before fuel is reserved, and judges the function's answer, the HTTP verb's answer or the
+never the definition, runs preparations after the component load and before fuel is reserved, and judges the function's answer, the action's answer, the HTTP verb's answer or the
 raised error once, after the frame ends and before its writes commit; `invoke_native` does the same for a native. A stored
 object read plainly runs no frame, so the data plane (`data_plane_op`) judges the bytes it sends, and the page loop of
 `wasm_exec/data.rs` judges the members of each covered row of a listing that filters on or returns values, under one time
@@ -105,4 +105,4 @@ HTTP, MCP or operation edge, so every way out of a frame must pass the judge. A 
 record of host-minted codes back when it ends (`CoveredRecord`), so nothing its code chose stays attested. `TreeDeadline` tracks
 the earliest wall of the running frames, which bounds preparation and hook time; the hooks on a frame's result may also
 run the site's extra time past that frame's own wall, never past a wall around it or the request's deadline.
-The commit of an accepted HTTP answer runs to the same end (`extend_commit`), while the trees it starts are capped by the deadline without it (`handed_down`).
+The commit of an accepted action or HTTP answer runs to the same end (`extend_commit`), while the trees it starts are capped by the deadline without it (`handed_down`).

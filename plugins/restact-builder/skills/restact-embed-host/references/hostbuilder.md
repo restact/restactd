@@ -75,16 +75,16 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 
 - `Scope::route("club/rules:pick")` / `Scope::under("club")` / `Scope::under("/")`: concrete, written without `/act`, matched
   on the called address (deeper addresses included, whose text the caller chooses).
-- A check judges function results, HTTP verb answers of any status (before the verb's writes are saved; `status()` and `headers()` too), raised errors and stored objects on a plain read (`GET`, `HEAD`, MCP `get_object`; JSON and
+- A check judges function results, the answers of actions (before their held writes are saved), HTTP verb answers of any status (before the verb's writes are saved; `status()` and `headers()` too), raised errors and stored objects on a plain read (`GET`, `HEAD`, MCP `get_object`; JSON and
   binary; route `<path>:get`) and the values of a listing with a `filter` or `readMask` (same route; a refused object shows no
-  values, or is left out of a filtered page; a binary object is judged by its members) and the events of a stream (`Scope::under` only; per subscriber, live and replayed; `name()` is the event's name, `route()` the object's path; a refused, failed or late one is left out with no `gap`), as `fn(&SiteResult) -> bool` or `Result<bool, E>`. Plain actions are not checked yet, so every check must
-  name `Skip::Actions` in `Hook::skip`. `Skip::Responses`, `Skip::Objects`, `Skip::Errors`, `Skip::Listings` and `Skip::Events`
-  are optional.
+  values, or is left out of a filtered page; a binary object is judged by its members) and the events of a stream (`Scope::under` only; per subscriber, live and replayed; `name()` is the event's name, `route()` the object's path; a refused, failed or late one is left out with no `gap`), as `fn(&SiteResult) -> bool` or `Result<bool, E>`. `Skip::Actions`, `Skip::Responses`, `Skip::Objects`, `Skip::Errors`, `Skip::Listings` and `Skip::Events`
+  in `Hook::skip` are optional.
+- A refused, failed or late action answer drops the held writes and frees the `Idempotency-Key`. For an action that is not an HTTP verb, a finished child's writes, published events, outbound calls and native host changes stay, and at the `conditional` level so do writes to other objects and any `set-at-if`, with the hooks they fired.
 - `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`, alone or with an unquoted `charset=utf-8`; it may `read` one member once, replace the
   input and set `max_bytes`; `None` refuses. Over `:get`, a plain read of stored data is refused and a listing withholds the values.
 - Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms; so does one listing page, which then ends early with a `nextPageToken`, and one event); oversize prepared input = `413`.
 - Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
-- `site_check_time_ms`: extra ms for checks, 0 (default) to 30,000, more refuses to start. Added to the 2,000 ms of a stored read and of a listing page (once per page); a call's checks may run that long past the verb's wall, never past a calling verb's wall or the request deadline. The save after an accepted HTTP answer may use it; guests, `prepare`, events and the lifecycle hooks that save fires get none. A waiting call keeps its wasm permit and slot longer, a listing its blocking-read permit. Event checks hold at most half of those permits.
+- `site_check_time_ms`: extra ms for checks, 0 (default) to 30,000, more refuses to start. Added to the 2,000 ms of a stored read and of a listing page (once per page); a call's checks may run that long past the verb's wall, never past a calling verb's wall or the request deadline. The save after an accepted action or HTTP answer may use it; guests, `prepare`, events and the lifecycle hooks that save fires get none. A waiting call keeps its wasm permit and slot longer, a listing its blocking-read permit. Event checks hold at most half of those permits.
 - Refuses to start under `RESTACT_ISOLATION=process`.
 
 ## Native verbs
