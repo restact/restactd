@@ -32,11 +32,13 @@ use crate::ancestry_guard::CreateOrigin;
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
 use crate::failure::{ChildFailures, Failure, FailureKind, Language};
+use crate::frames::site::HookCaller;
 use crate::http_verb::webhook::account::CostAccount;
 use crate::page_token::{PageTokenError, PageTokenKey, Position, QueryIdentity, TokenPlane};
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
 use crate::registry::{rule_named, CodeFault, DeclaredGrants, DeployedVerb, PropertyRule, Registry, VerbInfo};
+use crate::site_checks::asking::Asking;
 use crate::site_checks::judge::Judge;
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
@@ -6303,7 +6305,8 @@ fn judging_ends(
 }
 
 /// The type a plain answer is served as: a native root's own choice, else the declared one. The root of a lifecycle
-/// hook tree sees the request that fired it, whose choice of type is about another answer.
+/// hook tree sees the request that fired it, whose choice of type is about another answer, and a worker's reply
+/// carries no choice, so a caller in one passes no request.
 fn answered_type(
     request: Option<&Arc<crate::request::RequestContext>>,
     hook_root: bool,
@@ -7475,7 +7478,14 @@ fn invoke_core_resolved(
             is_root && (entry.is_some_and(|e| e.is_bare_read()) || request.as_ref().is_some_and(|r| r.bare_read));
         let covering = checks.covering(route, bare_read)?;
         let route = route.trim_start_matches('/');
-        Some(Judge { covering, route, caller: invoker, sender: call_stack.sender.as_deref() })
+        let asking = checks.is_remote().then(|| Asking {
+            root: is_root && call_stack.hook_route.is_none(),
+            caller: match &call_stack.hook_route {
+                Some(hook) => HookCaller::Registrant { hook: hook.clone() },
+                None => HookCaller::Request,
+            },
+        });
+        Some(Judge { covering, route, caller: invoker, sender: call_stack.sender.as_deref(), asking })
     });
     // A preparation covers only a definition it can hold to its answer (ADR-0221 D6), decided on the one that runs.
     let prepares = judge.as_ref().is_some_and(|j| j.covering.prepares());
@@ -7727,14 +7737,18 @@ fn invoke_core_resolved(
                         // Whatever the verb's kind and the status, an HTTP verb answers a response.
                         (Ok(bytes), Some(h)) => {
                             let media_type = h.content_type().map(str::to_string).or_else(|| dv.effective_produces());
-                            let answer = h.shown_answer(media_type.as_deref());
+                            let answer = match j.asking {
+                                Some(_) => h.told_answer(),
+                                None => h.shown_answer(media_type.as_deref()),
+                            };
                             j.response(&bytes, media_type.as_deref(), &answer, ends(j)).map(|checked| {
                                 answer_checked = checked;
                                 bytes
                             })
                         }
                         (Ok(bytes), None) => {
-                            let media_type = answered_type(request.as_ref(), caller.hook_root, &dv);
+                            let chosen = request.as_ref().filter(|_| j.asking.is_none());
+                            let media_type = answered_type(chosen, caller.hook_root, &dv);
                             if dv.kind == VerbKind::Function {
                                 j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
                             } else {
@@ -8259,7 +8273,7 @@ fn invoke_native(
         call_stack.lock_safe().pop();
         return Err(InvokeError::Timeout);
     };
-    let checked_request = judge.and_then(|_| request.clone());
+    let checked_request = judge.filter(|j| j.asking.is_none()).and_then(|_| request.clone());
     let state = HostState {
         wall: WallGuard::default(),
         wasi: WasiCtxBuilder::new().build(),
@@ -9307,6 +9321,7 @@ fn run_tree(
     let call_stack = Arc::new(
         CallStack::new()
             .sharing(fired_by)
+            .in_hook((origin == TreeOrigin::Hook).then(|| route.trim_start_matches('/').to_string()))
             .billed_to(entry.and_then(|e| e.account().cloned()))
             .sent_by(entry.and_then(|e| e.sender().cloned()))
             .reporting_forfeits(report_forfeits),
@@ -9383,6 +9398,8 @@ pub(crate) struct CallStack {
     account: Option<CostAccount>,
     /// Who sent the webhook delivery the tree runs for. Only checks see it: the tree runs as anonymous (ADR-0221 D5).
     sender: Option<Arc<Principal>>,
+    /// The hook a lifecycle tree runs, which an isolation worker names to the parent that knows its registrant.
+    hook_route: Option<String>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
     forfeited: std::sync::atomic::AtomicU64,
     /// Whether each forfeit is also sent to the isolation parent, which charges them if it kills the worker
@@ -9580,6 +9597,7 @@ impl CallStack {
             fired_by: None,
             account: None,
             sender: None,
+            hook_route: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
             report_forfeits: false,
         }
@@ -9604,6 +9622,11 @@ impl CallStack {
             self.pending = fired_by.pending.clone();
             self.fired_by = Some(fired_by);
         }
+        self
+    }
+
+    fn in_hook(mut self, hook_route: Option<String>) -> Self {
+        self.hook_route = hook_route;
         self
     }
 

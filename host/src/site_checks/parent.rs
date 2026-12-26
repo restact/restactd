@@ -11,12 +11,12 @@ use super::prepare::Prepared;
 use super::registry::SiteRegistry;
 use super::{SiteKind, Skip, RESULT_REFUSED_CODE};
 use crate::frames::site::{
-    decode_judge, decode_prepare, judge_answer, prepare_answer, CoveredScope, HookCaller, JudgeHead, PrepareVerdict,
-    Verdict,
+    decode_judge, decode_prepare, encode_checked_request, judge_answer, prepare_answer, HookCaller, JudgeHead,
+    PrepareVerdict, Verdict,
 };
-use crate::frames::{Answer, ExchangeError, FrameType};
-use crate::http_verb::frame::HttpAnswer;
-use crate::process_exec::StoreFaultKind;
+use crate::frames::{Answer, ExchangeError, FrameError, FrameType};
+use crate::http_verb::frame::{FrameRules, HttpAnswer};
+use crate::process_exec::{accept_response, StoreFaultKind, WireHttp};
 use crate::wasm_exec::{registrant_principal, split_route, InvokeError, WasmtimeExecutor};
 use crate::Principal;
 
@@ -28,6 +28,9 @@ pub(crate) struct Asked {
     pub(crate) principal: Principal,
     /// Who sent the webhook delivery the request serves.
     pub(crate) sender: Option<Arc<Principal>>,
+    /// What the reply of an HTTP verb is accepted by: its record's rules and the target a relative `Location`
+    /// resolves against. `None` when the request serves no status or header fields.
+    pub(crate) http: Option<(FrameRules, String)>,
 }
 
 /// The predicates of one preparation, held here since a closure cannot cross the pipe.
@@ -48,7 +51,8 @@ enum Root {
 struct Accepted {
     len: usize,
     sha256: String,
-    media_type: String,
+    /// `None` for an HTTP verb's answer that serves no type of its own.
+    media_type: Option<String>,
     status: Option<u16>,
     headers: Option<Vec<(String, String)>>,
 }
@@ -77,8 +81,9 @@ impl<'a> ParentSite<'a> {
         Self { registry, exec, asked, tickets: HashMap::new(), issued: 0, root: Root::Unjudged }
     }
 
-    pub(crate) fn scopes(&self) -> Vec<CoveredScope> {
-        self.registry.scopes()
+    /// The head of the `checked request` frame that `request` follows.
+    pub(crate) fn checked_request(&self, request: &[u8]) -> Result<Vec<u8>, FrameError> {
+        encode_checked_request(&self.registry.scopes(), self.registry.time_ms(), request)
     }
 
     /// Answers one `judge` or `prepare`; `kill_at` is when the worker is killed.
@@ -97,7 +102,7 @@ impl<'a> ParentSite<'a> {
 
     fn judge(&mut self, payload: Vec<u8>, kill_at: Instant) -> Result<Answer, ExchangeError> {
         let (head, bytes) = decode_judge(payload).map_err(ExchangeError::Frame)?;
-        let (judged, bytes) = judged(&head, bytes)?;
+        let (mut judged, bytes) = judged(&head, bytes)?;
         let (caller, sender) = self.who(&head.route, head.root, &head.caller)?;
         let bare_read = head.root && self.asked.bare_read;
         let prepares = match self.registry.covering(&head.route, bare_read) {
@@ -113,13 +118,33 @@ impl<'a> ParentSite<'a> {
             (_, None) => Prepared::default(),
             _ => return Err(violation("a ticket on a frame that takes none")),
         };
+        let served = crate::invoke::served_media_type(Some(&head.media_type)).to_string();
+        // The hooks see the root's fields as the request gets them, built as the reply is accepted.
+        if let (true, Judged::Response(answer), Some((rules, target))) = (head.root, &mut judged, &self.asked.http) {
+            let told = WireHttp {
+                status: answer.status,
+                headers: std::mem::take(&mut answer.headers),
+                content_type: None,
+                location: head.location.clone(),
+            };
+            let Ok(sent) = accept_response(rules, target, &told, bytes.len()) else {
+                self.root = Root::NotAccepted;
+                return Ok(judge_answer(head.id, Verdict::Failed));
+            };
+            answer.headers = shown(&sent.headers, &served);
+        }
         // Kept of a root's answer to hold the reply to it.
-        let root_answer = (head.root && !matches!(judged, Judged::Error { .. })).then(|| Accepted {
-            len: bytes.len(),
-            sha256: crate::store::sha256_hex(&bytes),
-            media_type: crate::invoke::served_media_type(Some(&head.media_type)).to_string(),
-            status: head.status,
-            headers: head.headers.clone(),
+        let root_answer = head.root.then_some(&judged).and_then(|judged| {
+            let (media_type, status, headers) = match judged {
+                Judged::Error { .. } => return None,
+                Judged::Response(a) if self.asked.http.is_some() => {
+                    (Some(served), Some(a.status), Some(a.headers.clone()))
+                }
+                Judged::Response(_) => (None, None, None),
+                Judged::Function | Judged::Action => (Some(served), None, None),
+            };
+            let (len, sha256) = (bytes.len(), crate::store::sha256_hex(&bytes));
+            Some(Accepted { len, sha256, media_type, status, headers })
         });
         let deadline = hook_deadline(head.left_ms, kill_at);
         let registry = self.registry.clone();
@@ -127,7 +152,7 @@ impl<'a> ParentSite<'a> {
         let verdict = on_helper(kill_at, move || {
             let Some(covering) = registry.covering(&route, bare_read) else { return Verdict::Failed };
             let route = route.trim_start_matches('/');
-            let judge = Judge { covering, route, caller: &caller, sender: sender.as_deref() };
+            let judge = Judge { covering, route, caller: &caller, sender: sender.as_deref(), asking: None };
             let media_type = Some(media_type.as_str());
             verdict(match &judged {
                 Judged::Function => judge.function(&bytes, media_type, deadline, prepared),
@@ -158,7 +183,7 @@ impl<'a> ParentSite<'a> {
         let said = on_helper(kill_at, move || {
             let covering = registry.covering(&route, bare_read).ok_or_else(judge::check_failed)?;
             let route = route.trim_start_matches('/');
-            let judge = Judge { covering, route, caller: &caller, sender: sender.as_deref() };
+            let judge = Judge { covering, route, caller: &caller, sender: sender.as_deref(), asking: None };
             judge.prepare(&exec, deadline)
         })?;
         let verdict = match said {
@@ -224,7 +249,10 @@ impl<'a> ParentSite<'a> {
                     }
                     _ => false,
                 };
-                fields && a.media_type == served && a.len == bytes.len() && a.sha256 == crate::store::sha256_hex(bytes)
+                fields
+                    && a.media_type.as_deref().is_none_or(|m| m == served)
+                    && a.len == bytes.len()
+                    && a.sha256 == crate::store::sha256_hex(bytes)
             }
             Root::Unjudged => !self.judges_root(kind),
             // A refused answer stays refused, whatever the parent reads the route as.
@@ -275,10 +303,11 @@ fn hook_deadline(left_ms: u64, kill_at: Instant) -> Instant {
 fn judged(head: &JudgeHead, bytes: Vec<u8>) -> Result<(Judged, Vec<u8>), ExchangeError> {
     let bad = || violation("a judge frame of no kind's shape");
     let judged = match (head.kind, head.status, &head.headers, &head.code) {
+        _ if head.location.is_some() && head.kind != SiteKind::Response => return Err(bad()),
         (SiteKind::Function, None, None, None) => Judged::Function,
         (SiteKind::Action, None, None, None) => Judged::Action,
         (SiteKind::Response, Some(status), Some(headers), None) => {
-            Judged::Response(HttpAnswer { status, headers: headers.clone() })
+            Judged::Response(HttpAnswer { status, headers: headers.clone(), location: None })
         }
         (SiteKind::Error, None, None, Some(code)) => {
             let message = String::from_utf8(bytes).map_err(|_| bad())?;

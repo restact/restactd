@@ -351,40 +351,47 @@ impl HttpRun {
             return Ok(WireHttp { status: 200, headers: Vec::new(), content_type: None, location: None });
         };
         let Some(h) = http else { return Err("the worker returned no response for an HTTP verb".to_string()) };
-        let declared: Vec<&str> = rules.declared_types.iter().map(String::as_str).collect();
-        let listed: Vec<&str> = rules.listed_origins.iter().map(String::as_str).collect();
-        let resp = crate::http_verb::response::AssembledResponse {
-            status: h.status,
-            headers: &h.headers,
-            content_type: h.content_type.as_deref(),
-            body_len,
-        };
-        let r = crate::http_verb::response::ResponseRules {
-            kind: rules.kind,
-            accessor: rules.verb_name.as_deref(),
-            grant: rules.grant,
-            listed_origins: &listed,
-            declared_types: &declared,
-        };
-        // The parent resolves the verb's own `Location` text against its own target and serves its own result, so a
-        // worker's resolved value decides nothing.
-        let mut fields = h.headers.clone();
-        if let Some(text) = &h.location {
-            for (_, v) in fields.iter_mut().filter(|(n, _)| n.eq_ignore_ascii_case("location")) {
-                *v = text.clone();
-            }
+        accept_response(rules, &self.target, h, body_len)
+    }
+}
+
+/// `h` as the parent serves it, checked against the record's `rules` with a relative `Location` resolved against
+/// `target`, or why it may not be served.
+pub(crate) fn accept_response(
+    rules: &crate::http_verb::frame::FrameRules,
+    target: &str,
+    h: &WireHttp,
+    body_len: usize,
+) -> Result<WireHttp, String> {
+    let declared: Vec<&str> = rules.declared_types.iter().map(String::as_str).collect();
+    let listed: Vec<&str> = rules.listed_origins.iter().map(String::as_str).collect();
+    let r = crate::http_verb::response::ResponseRules {
+        kind: rules.kind,
+        accessor: rules.verb_name.as_deref(),
+        grant: rules.grant,
+        listed_origins: &listed,
+        declared_types: &declared,
+    };
+    // The parent resolves the verb's own `Location` text against its own target and serves its own result, so a
+    // worker's resolved value decides nothing.
+    let mut fields = h.headers.clone();
+    if let Some(text) = &h.location {
+        for (_, v) in fields.iter_mut().filter(|(n, _)| n.eq_ignore_ascii_case("location")) {
+            *v = text.clone();
         }
-        let resp = crate::http_verb::response::AssembledResponse { headers: &fields, ..resp };
-        match crate::http_verb::response::check_response_with(
-            &r,
-            &resp,
-            crate::http_verb::response::LocationBase::Target(&self.target),
-        ) {
-            Ok(sent) => {
-                Ok(WireHttp { status: h.status, headers: sent, content_type: h.content_type.clone(), location: None })
-            }
-            Err(e) => Err(e.detail),
+    }
+    let resp = crate::http_verb::response::AssembledResponse {
+        status: h.status,
+        headers: &fields,
+        content_type: h.content_type.as_deref(),
+        body_len,
+    };
+    let base = crate::http_verb::response::LocationBase::Target(target);
+    match crate::http_verb::response::check_response_with(&r, &resp, base) {
+        Ok(sent) => {
+            Ok(WireHttp { status: h.status, headers: sent, content_type: h.content_type.clone(), location: None })
         }
+        Err(e) => Err(e.detail),
     }
 }
 
@@ -1475,6 +1482,7 @@ impl ProcessExecutor {
             bare_read: bare_read(http),
             principal: principal.clone(),
             sender: http.and_then(|r| r.sender.clone()),
+            http: http.and_then(|r| r.rules.clone().map(|rules| (rules, r.target.clone()))),
         };
         Some(ParentSite::new(registry, &self.inner, asked))
     }
@@ -1543,7 +1551,7 @@ impl ProcessExecutor {
         // With site checks the worker is told their scopes ahead of the request; without, the frame is as it was.
         let (request_type, scopes) = match &site {
             None => (crate::frames::FrameType::Request, Vec::new()),
-            Some(site) => match crate::frames::site::encode_checked_request(&site.scopes(), &req_json) {
+            Some(site) => match site.checked_request(&req_json) {
                 Ok(head) => (crate::frames::FrameType::CheckedRequest, head),
                 Err(e) => {
                     return (Err(not_started(format!("encode the site scopes: {e}"))), 0, WorkerExit::SpawnFailed, None)
@@ -1881,7 +1889,9 @@ impl ProcessExecutor {
                 }
                 None => {
                     let media = http_produces.clone().unwrap_or_else(|| resp.ran_produces.clone());
+                    // An HTTP verb invoked with no HTTP entry is judged as a response, whatever its kind.
                     let kind = match self.inner.resolve_kind(route) {
+                        _ if self.inner.is_http_verb(route) => SiteKind::Response,
                         Some(VerbKind::Action) => SiteKind::Action,
                         _ => SiteKind::Function,
                     };
@@ -10330,12 +10340,14 @@ mod tests {
 
         use super::*;
         use crate::frames::site::{
-            decode_checked_request, encode_judge, encode_prepare, HookCaller, JudgeHead, PrepareHead, SITE_HEAD_CAP,
+            decode_checked_request, encode_judge, encode_prepare, prepare_answer, read_prepare_answer, HookCaller,
+            JudgeHead, PrepareHead, PrepareVerdict, SITE_FRAME_CAP, SITE_HEAD_CAP,
         };
-        use crate::frames::{write_frame, FrameType};
+        use crate::frames::{decode_answer, encode_answer, write_frame, FrameType};
+        use crate::site_checks::judge::Judge;
         use crate::site_checks::parent::{Asked, ParentSite};
         use crate::site_checks::registry::{Served, SiteRegistry};
-        use crate::site_checks::{Hook, Preparation, Scope, SiteKind, SiteResult};
+        use crate::site_checks::{Hook, Preparation, PrepareCall, Scope, SiteKind, SiteResult};
         use crate::HostBuilder;
 
         const OCTETS: &str = "application/octet-stream";
@@ -10374,6 +10386,7 @@ mod tests {
                 media_type: media_type.to_string(),
                 status: None,
                 headers: None,
+                location: None,
                 code: None,
                 caller: HookCaller::Request,
                 left_ms: 20_000,
@@ -10639,8 +10652,9 @@ mod tests {
                 assert!(run(&pe).is_err());
                 let sent = std::fs::read(dir.path().join("stub-worker.sh.in")).unwrap();
                 assert_eq!(sent[4], FrameType::CheckedRequest.byte());
-                let (scopes, request) = decode_checked_request(sent[5..].to_vec()).expect("a checked request");
+                let (scopes, time_ms, request) = decode_checked_request(sent[5..].to_vec()).expect("a checked request");
                 assert_eq!(scopes.len(), 1);
+                assert_eq!(time_ms, 0);
                 let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
                 assert_eq!(request["root"], "any:thing");
             }
@@ -10688,14 +10702,138 @@ mod tests {
         }
 
         #[test]
+        fn a_hook_that_outlives_the_exchange_keeps_the_principal_slot() {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            let b = HostBuilder::new().register_site_check(
+                Scope::under("/"),
+                "v1",
+                Hook::new(move |_: &SiteResult<'_>| {
+                    let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                    true
+                }),
+            );
+            let frames = [judge(&head(SiteKind::Action, OCTETS), b"framed ok"), reply()];
+            let (mut pe, _d) = sited(&b, &frames, STAY);
+            pe.set_worker_timeout_ms(3000);
+            let exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).unwrap();
+            let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            let slots = Arc::new(crate::principal_inflight::PrincipalInflight::new(Some(1), None));
+            let alice = Principal { subject: Some("alice".to_string()), ..Principal::anonymous() };
+            let slot = slots.try_slot(&st, &alice).expect("the one slot");
+            {
+                let _lent = crate::invoke::lend_slot(&slot);
+                let got = run(&pe);
+                assert!(matches!(got, Err(InvokeError::Timeout)), "{got:?}");
+            }
+            drop(slot);
+            assert!(slots.try_slot(&st, &alice).is_err(), "the running hook holds the slot");
+            release.send(()).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while slots.try_slot(&st, &alice).is_err() {
+                assert!(std::time::Instant::now() < until, "the slot returns with the hook");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// What the worker answers its caller with, from the parent's verdict as it crosses the pipe.
+        fn over_the_pipe(answer: crate::frames::Answer) -> InvokeError {
+            let sent = encode_answer(answer, SITE_FRAME_CAP).unwrap().to_vec();
+            match read_prepare_answer(decode_answer(sent).unwrap()).unwrap() {
+                PrepareVerdict::Fault(kind) => kind.refusal(),
+                _ => panic!("no fault in the answer"),
+            }
+        }
+
+        #[test]
+        fn a_read_refusal_crosses_the_pipe_unchanged() {
+            use crate::wasm_exec::{list_fault_error, store_fault_answer, POLICY_UNRESOLVED_DETAIL};
+            let read = |e: std::io::Error| store_fault_answer("read", &e);
+            let refusals = [
+                read(std::io::Error::other("disk")),
+                read(crate::store::object_index_error(std::io::ErrorKind::Other, "objects.log".to_string())),
+                InvokeError::Unavailable(POLICY_UNRESOLVED_DETAIL.to_string()),
+                InvokeError::from(crate::registry::Unready::Rebuilding),
+                list_fault_error(),
+            ];
+            for want in refusals {
+                let kind = StoreFaultKind::of_read_fault(&want).expect("a kind");
+                let got = over_the_pipe(prepare_answer(1, PrepareVerdict::Fault(kind)));
+                assert_eq!(format!("{got:?}"), format!("{want:?}"));
+            }
+        }
+
+        #[test]
+        fn a_preparations_store_fault_is_answered_as_in_process() {
+            use crate::store::{MemStore, Store};
+            let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+            // The catalog states no policy of its own, so its read walks to `team`.
+            let team = [("$owner", "admin"), ("$policy", r#"{"inherit":true,"read":["sub:alice"]}"#)];
+            let below = [("$owner", "admin"), ("games", "cay")];
+            for (path, attrs) in [("team", team), ("team/catalog", below)] {
+                let attrs: crate::store::Attrs = attrs.into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+                store.put_attrs(path, &attrs).unwrap();
+            }
+            let b = HostBuilder::new().register_site_prepare("any:thing", "v1", |call: &mut PrepareCall<'_>| {
+                let _ = call.read("team/catalog", "games", "admin");
+                Some(Preparation::accept(|_| true))
+            });
+            let registry = registry(&b);
+            let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
+            exec.set_policy_inheritance(true);
+            let alice = Principal { subject: Some("alice".to_string()), ..Principal::anonymous() };
+            let deadline = || std::time::Instant::now() + Duration::from_secs(20);
+            let in_process = || {
+                let covering = registry.covering("any:thing", false).expect("covered");
+                let judge = Judge { covering, route: "any:thing", caller: &alice, sender: None, asking: None };
+                judge.prepare(&exec.site_ctx(), deadline()).map(|_| ())
+            };
+            in_process().expect("the control: the member is readable");
+            for faulted in ["team/catalog", "team"] {
+                store.fail_get_attrs(faulted);
+                let want = in_process().expect_err(faulted);
+                let asked = Asked {
+                    route: "any:thing".to_string(),
+                    bare_read: false,
+                    principal: alice.clone(),
+                    sender: None,
+                    http: None,
+                };
+                let mut site = ParentSite::new(registry.clone(), &exec, asked);
+                let ask = PrepareHead {
+                    id: 1,
+                    route: "any:thing".to_string(),
+                    root: true,
+                    caller: HookCaller::Request,
+                    left_ms: 20_000,
+                };
+                let payload = encode_prepare(&ask, b"").unwrap();
+                let got = over_the_pipe(site.answer(FrameType::Prepare, payload, deadline()).expect("answered"));
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{faulted}");
+                assert!(matches!(got, InvokeError::Unavailable(_)), "{faulted}: {got:?}");
+                store.heal();
+            }
+        }
+
+        #[test]
         fn an_http_answer_is_held_by_status_and_header_fields() {
             let b = checked(&Seen::default(), true);
             let exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).unwrap();
+            let rules = crate::http_verb::frame::FrameRules {
+                kind: VerbKind::Action,
+                verb_name: None,
+                grant: crate::http_verb::response::RedirectGrant::None,
+                listed_origins: Vec::new(),
+                declared_types: Vec::new(),
+                request_headers: Vec::new(),
+                request_query: Vec::new(),
+            };
             let asked = Asked {
                 route: "/any:thing".to_string(),
                 bare_read: false,
                 principal: Principal::anonymous(),
                 sender: None,
+                http: Some((rules, "/act/any:thing".to_string())),
             };
             let mut site = ParentSite::new(registry(&b), &exec, asked);
             let fields = vec![("content-language".to_string(), "en".to_string())];

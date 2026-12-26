@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::asking::{Asking, Told};
 use super::prepare::Prepared;
 use super::registry::{Covering, SiteRegistry, Stage};
 use super::{
@@ -149,6 +150,8 @@ pub(crate) struct Judge<'a> {
     pub(crate) caller: &'a Principal,
     /// Who sent the webhook delivery this call serves: the caller a check sees instead (ADR-0221 D5).
     pub(crate) sender: Option<&'a Principal>,
+    /// Set in an isolation worker, whose hooks are in the parent: each verdict is asked for there.
+    pub(crate) asking: Option<Asking>,
 }
 
 impl<'a> Judge<'a> {
@@ -158,7 +161,7 @@ impl<'a> Judge<'a> {
         let route = without_leading_slash(topic);
         let covering = checks.covering_under(route)?;
         covering.hooks(SiteKind::Event, Some(Skip::Events)).next()?;
-        Some(Self { covering, route, caller, sender: None })
+        Some(Self { covering, route, caller, sender: None, asking: None })
     }
 
     /// Whether the event `name` with `data`, the payload as sent, may go to the subscriber. A refusal, a failure and
@@ -209,6 +212,11 @@ impl<'a> Judge<'a> {
             return Err(refused());
         }
         let media_type = crate::invoke::served_media_type(media_type);
+        if let Some(asking) = &self.asking {
+            let kind = SiteKind::Function;
+            let told = Told { kind, media_type, answer: None, code: None, ticket: prepared.ticket };
+            return asking.judge(self.route, told, bytes, deadline);
+        }
         self.body(Shape::Function, None, bytes, media_type, deadline, prepared.accept)
     }
 
@@ -250,6 +258,15 @@ impl<'a> Judge<'a> {
         }
         in_time(deadline)?;
         let media_type = crate::invoke::served_media_type(media_type);
+        if let Some(asking) = &self.asking {
+            let answer = match shape {
+                Shape::Response(answer) => Some(answer),
+                _ => None,
+            };
+            let told = Told { kind: shape.kind(), media_type, answer, code: None, ticket: None };
+            asking.judge(self.route, told, bytes, deadline)?;
+            return Ok(true);
+        }
         self.body(shape, Some(skip), bytes, media_type, deadline, Vec::new())?;
         Ok(true)
     }
@@ -350,6 +367,16 @@ impl<'a> Judge<'a> {
             return Err(check_failed());
         }
         in_time(deadline)?;
+        if let Some(asking) = &self.asking {
+            let told = Told {
+                kind: SiteKind::Error,
+                media_type: ERROR_MEDIA_TYPE,
+                answer: None,
+                code: Some(code),
+                ticket: None,
+            };
+            return asking.judge(self.route, told, message.as_bytes(), deadline);
+        }
         let result = SiteResult {
             kind: SiteKind::Error,
             bytes: message.as_bytes(),
@@ -447,7 +474,8 @@ impl<'a> PageChecks<'a> {
     {
         let covering = self.registry.covering(route, false)?;
         let judged = covering.hooks(SiteKind::Object, Some(Skip::Listings)).next().is_some();
-        (covering.prepares() || judged).then_some(Judge { covering, route, caller: self.caller, sender: None })
+        let judge = Judge { covering, route, caller: self.caller, sender: None, asking: None };
+        (judge.covering.prepares() || judged).then_some(judge)
     }
 
     /// Puts `members`, all that the caller reads on the row, to the checks; `None` is a row past the size bound of

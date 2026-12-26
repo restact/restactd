@@ -1,5 +1,6 @@
 //! The RESTACT_WORKER subprocess side of process isolation.
 
+use crate::site_checks::registry::SiteRegistry;
 use crate::*;
 
 /// Where the parent's store is, as handed over to the worker.
@@ -122,9 +123,11 @@ fn required_from_wire(required: Option<&str>) -> Result<Option<VerbKind>, Invoke
 }
 
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
-/// reply can tell the parent (ADR-0161 D21).
-pub(crate) fn run_with_request_marks<R>(f: impl FnOnce() -> R) -> (R, RequestMarks) {
-    let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
+/// reply can tell the parent (ADR-0161 D21). `bare_read` is the parent's: a check that skips object reads skips this.
+pub(crate) fn run_with_request_marks<R>(bare_read: bool, f: impl FnOnce() -> R) -> (R, RequestMarks) {
+    let mut ctx = request::RequestContext::new("", Vec::new());
+    ctx.bare_read = bare_read;
+    let ctx = Arc::new(ctx);
     let r = request::with_request(ctx.clone(), f);
     let marks = RequestMarks {
         unknown_outcome: ctx.unknown_outcome(),
@@ -137,7 +140,7 @@ pub(crate) fn run_with_request_marks<R>(f: impl FnOnce() -> R) -> (R, RequestMar
 /// [`run_with_request_marks`] reduced to the unknown-outcome flag, for the tests that pin only it.
 #[cfg(test)]
 pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let (r, marks) = run_with_request_marks(f);
+    let (r, marks) = run_with_request_marks(false, f);
     (r, marks.unknown_outcome)
 }
 
@@ -307,6 +310,31 @@ fn refuse_site_checks() -> anyhow::Result<()> {
     send_reply(&serde_json::to_vec(&refusal)?)
 }
 
+/// The parent's site checks, when the first frame names any, and the request, wiped on drop as it carries keys.
+pub(crate) type FirstFrame = (Option<Arc<SiteRegistry>>, zeroize::Zeroizing<Vec<u8>>);
+
+/// The first frame: an ordinary request, or one with the site checks the parent holds.
+pub(crate) fn read_first_frame(r: &mut impl std::io::Read) -> anyhow::Result<FirstFrame> {
+    let frame = frames::read_frame(r, |ty| match ty {
+        frames::FrameType::Request => process_exec::WORKER_REQUEST_CAP,
+        frames::FrameType::CheckedRequest => frames::site::CHECKED_REQUEST_CAP,
+        _ => 0,
+    })
+    .map_err(|e| anyhow::anyhow!("read worker request: {e}"))?;
+    match frame.ty {
+        frames::FrameType::Request => Ok((None, zeroize::Zeroizing::new(frame.payload))),
+        frames::FrameType::CheckedRequest => {
+            let (scopes, time_ms, request) = frames::site::decode_checked_request(frame.payload)
+                .map_err(|e| anyhow::anyhow!("read worker request: {e}"))?;
+            let request = zeroize::Zeroizing::new(request);
+            let checks =
+                SiteRegistry::remote(&scopes, time_ms).map_err(|e| anyhow::anyhow!("read worker request: {e}"))?;
+            Ok((Some(checks), request))
+        }
+        _ => anyhow::bail!("read worker request: the first frame is not a request"),
+    }
+}
+
 /// Writes the worker's one reply.
 fn send_reply(json: &[u8]) -> anyhow::Result<()> {
     frames::write_reply(json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))
@@ -374,27 +402,19 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         anyhow::Error::from(crate::BootError::refused(m))
     })?;
 
-    // Exactly one `request` frame, and nothing else: stdin stays open for the parent's answers, so the worker
-    // cannot read to EOF. The cap is the parent's own constant; an oversize header exits before any allocation.
+    // Exactly one `request` or `checked request` frame, and nothing else: stdin stays open for the parent's answers,
+    // so the worker cannot read to EOF. The cap is the parent's own constant; an oversize header exits before any allocation.
     // The request carries the artifact and identity keys. Only the final payload buffer is wiped on drop: the frame
     // reader's growth copies and stdin's buffer are not.
-    let frame = frames::read_frame(&mut std::io::stdin().lock(), |ty| match ty {
-        frames::FrameType::Request => process_exec::WORKER_REQUEST_CAP,
-        _ => 0,
-    })
-    .map_err(|e| anyhow::anyhow!("read worker request: {e}"))?;
-    if frame.ty != frames::FrameType::Request {
-        anyhow::bail!("read worker request: the first frame is not a request");
-    }
-    let buf = zeroize::Zeroizing::new(frame.payload);
+    let (checks, buf) = read_first_frame(&mut std::io::stdin().lock())?;
     let req: process_exec::WireRequest = serde_json::from_slice(&buf)?;
     drop(read_request);
     {
         let _confine = phase_timing::worker("confine");
         confine_worker(&req)?;
     }
-    // The request carries no list to compare with this build's, so nothing may run unchecked (ADR-0221 D12).
-    if !builder.site_checks.is_empty() {
+    // An ordinary request names no check, so a build that registers one may run nothing (ADR-0221 D12).
+    if checks.is_none() && !builder.site_checks.is_empty() {
         return refuse_site_checks();
     }
     let store_location = worker_store_location()?;
@@ -504,6 +524,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.
         builder.apply(&exec);
+        // The parent's list, never this build's: the hooks run there.
+        exec.set_site_checks(checks);
         exec.pin_configured_secret_seal();
         // Capture events the verb publishes (guest event.publish or host
         // auto-publish during the invoke) so they can be forwarded to the parent's
@@ -544,7 +566,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         };
         let scope_refusal = required_refusal.or(scope_refusal);
         let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) =
-            run_with_request_marks(|| {
+            run_with_request_marks(req.bare_read, || {
                 delegation::with_invoke_actor(req.actor, || {
                     delegation::with_firing(req.firing, || {
                         delegation::with_firing_target_owner(req.firing_target_owner, || {
@@ -697,11 +719,45 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{reply_store_fault, required_from_wire, run_in_request_context};
+    use super::{read_first_frame, reply_store_fault, required_from_wire, run_in_request_context};
+    use crate::frames::site::{encode_checked_request, CoveredScope, HookType, ScopeKind};
+    use crate::frames::{write_frame, FrameType};
     use crate::process_exec::StoreFaultKind;
     use crate::registry::CodeFault;
     use crate::wasm_exec::VerbKind;
     use crate::write_scope::from_wire;
+
+    fn first_frame(ty: FrameType, payload: &[u8]) -> anyhow::Result<super::FirstFrame> {
+        let mut sent = Vec::new();
+        write_frame(&mut sent, ty, payload).unwrap();
+        read_first_frame(&mut sent.as_slice())
+    }
+
+    fn checked(scopes: &[CoveredScope], time_ms: u32) -> anyhow::Result<super::FirstFrame> {
+        let mut payload = encode_checked_request(scopes, time_ms, b"{}").unwrap();
+        payload.extend_from_slice(b"{}");
+        first_frame(FrameType::CheckedRequest, &payload)
+    }
+
+    fn covered() -> CoveredScope {
+        CoveredScope { scope: ScopeKind::Under, at: "club".to_string(), hook: HookType::Check, skip: Vec::new() }
+    }
+
+    /// Only the two request frames start a worker, and only the checked one gives it site checks, all of them
+    /// the parent's to run.
+    #[test]
+    fn the_first_frame_says_whether_the_parent_holds_site_checks() {
+        let (checks, request) = first_frame(FrameType::Request, b"{}").unwrap();
+        assert!(checks.is_none() && request.as_slice() == b"{}");
+        let (checks, request) = checked(&[covered()], 0).unwrap();
+        assert!(checks.is_some_and(|c| c.is_remote() && c.covering("club/a:pick", false).is_some()));
+        assert_eq!(request.as_slice(), b"{}");
+        for ty in [FrameType::Judge, FrameType::Answer, FrameType::Reply] {
+            assert!(first_frame(ty, b"{}").is_err(), "{ty:?}");
+        }
+        assert!(checked(&[], 0).is_err(), "no scopes");
+        assert!(checked(&[covered()], 30_001).is_err(), "more time than a registration may ask for");
+    }
 
     /// An unlisted registry is reported as such, never as one verb's code, and the reverse.
     #[test]

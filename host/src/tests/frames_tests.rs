@@ -1997,6 +1997,7 @@ fn a_judge_head() -> JudgeHead {
         media_type: "application/json".into(),
         status: Some(201),
         headers: Some(vec![("location".into(), "/act/x".into())]),
+        location: Some("?page=2".into()),
         code: None,
         caller: HookCaller::Request,
         left_ms: 1500,
@@ -2014,25 +2015,32 @@ fn a_checked_request_round_trips_at_both_caps() {
     scopes[0] = CoveredScope { scope: ScopeKind::Route, at: "a:b".into(), hook: HookType::Prepare, skip: Vec::new() };
     // The ordinary request is the raw tail, never re-encoded: bytes that are no JSON and no UTF-8 survive.
     let request = [0u8, 0xff, b'{', 0x80];
-    let sent = join(encode_checked_request(&scopes, &request).unwrap(), &request);
+    let sent = join(encode_checked_request(&scopes, 30_000, &request).unwrap(), &request);
     assert!(sent.len() <= CHECKED_REQUEST_CAP);
-    let (got, tail) = decode_checked_request(sent).unwrap();
+    let (got, time_ms, tail) = decode_checked_request(sent).unwrap();
     assert_eq!(got, scopes);
+    assert_eq!(time_ms, 30_000);
     assert_eq!(tail, request);
-    let empty = join(encode_checked_request(&[], &request).unwrap(), &request);
-    assert_eq!(decode_checked_request(empty).unwrap(), (Vec::new(), request.to_vec()));
+    let empty = join(encode_checked_request(&[], 0, &request).unwrap(), &request);
+    assert_eq!(decode_checked_request(empty).unwrap(), (Vec::new(), 0, request.to_vec()));
+    // The site's time is part of the head: a head without it, or with another member, is refused.
+    for head in [r#"{"scopes":[]}"#, r#"{"time_ms":1}"#, r#"{"scopes":[],"time_ms":1,"more":1}"#, "[]"] {
+        assert!(decode_checked_request(raw_payload(head, b"r")).is_err(), "{head}");
+    }
 }
 
 fn a_checked_request_over_a_cap_is_refused_both_ways() {
     let many: Vec<_> = (0..=MAX_SCOPES).map(|_| scope("a".into())).collect();
     let long = vec![scope("a".repeat(MAX_SCOPE_BYTES + 1))];
     for bad in [&many, &long] {
-        assert!(encode_checked_request(bad, b"r").is_err(), "{} scopes", bad.len());
+        assert!(encode_checked_request(bad, 0, b"r").is_err(), "{} scopes", bad.len());
     }
     let entry = |at: &str| format!(r#"{{"scope":"under","at":"{at}","hook":"check","skip":[]}}"#);
     let entries = vec![entry("a"); MAX_SCOPES + 1].join(",");
     let long = entry(&"a".repeat(MAX_SCOPE_BYTES + 1));
-    for json in [format!("[{entries}]"), format!("[{long}]")] {
+    let told = |scopes: &str| format!(r#"{{"scopes":[{scopes}],"time_ms":0}}"#);
+    assert!(decode_checked_request(raw_payload(&told(&entry("a")), b"r")).is_ok());
+    for json in [told(&entries), told(&long)] {
         assert!(decode_checked_request(raw_payload(&json, b"r")).is_err());
     }
     // The head's own cap, and the ordinary request's.
@@ -2040,8 +2048,8 @@ fn a_checked_request_over_a_cap_is_refused_both_ways() {
     let got = decode_checked_request(raw_payload(&head, b"r"));
     assert!(matches!(got, Err(FrameError::TooLarge { cap: SCOPES_HEAD_CAP, .. })), "{:?}", got.err());
     let request = vec![0u8; WORKER_REQUEST_CAP + 1];
-    assert!(encode_checked_request(&[], &request).is_err());
-    let got = decode_checked_request(raw_payload("[]", &request));
+    assert!(encode_checked_request(&[], 0, &request).is_err());
+    let got = decode_checked_request(raw_payload(&told(""), &request));
     assert!(matches!(got, Err(FrameError::TooLarge { cap: WORKER_REQUEST_CAP, .. })), "{:?}", got.err());
 }
 
@@ -2132,6 +2140,7 @@ fn the_largest_legal_head_fits() {
         media_type: wide(MAX_REQUEST_HEAD_BYTES),
         status: Some(u16::MAX),
         headers: Some(vec![(wide(1), String::new()); MAX_HEADER_BYTES]),
+        location: Some(wide(MAX_HEADER_BYTES)),
         code: Some(wide(WORKER_CODE_MAX_BYTES)),
         caller: HookCaller::Registrant { hook: wide(MAX_REQUEST_HEAD_BYTES) },
         left_ms: u64::MAX,
@@ -2163,7 +2172,10 @@ fn a_malformed_head_is_refused_and_never_echoed() {
     };
     judge(&|_| {}).unwrap();
     let prepare = |v: serde_json::Value| decode_prepare(raw_payload(&v.to_string(), MARK.as_bytes())).map(drop);
-    let scopes = |v: serde_json::Value| decode_checked_request(raw_payload(&v.to_string(), b"")).map(drop);
+    let scopes = |v: serde_json::Value| {
+        let head = json!({"scopes": v, "time_ms": 0}).to_string();
+        decode_checked_request(raw_payload(&head, b"")).map(drop)
+    };
     let bad = [
         judge(&|v| v["kind"] = json!(MARK)),
         judge(&|v| v["caller"] = json!(MARK)),
@@ -2258,10 +2270,10 @@ fn a_scope_cap_is_on_the_path_alone() {
     let route = |at: String| CoveredScope { scope: ScopeKind::Route, at, hook: HookType::Check, skip: vec![] };
     let long_verb = format!("{}:{}", "a".repeat(MAX_SCOPE_BYTES), "v".repeat(4096));
     let sent = [route(long_verb)];
-    let prefix = encode_checked_request(&sent, b"").unwrap();
+    let prefix = encode_checked_request(&sent, 0, b"").unwrap();
     assert_eq!(decode_checked_request(prefix).unwrap().0, sent);
     let over = [route(format!("{}:v", "a".repeat(MAX_SCOPE_BYTES + 1)))];
-    assert!(encode_checked_request(&over, b"").is_err());
+    assert!(encode_checked_request(&over, 0, b"").is_err());
 }
 
 fn an_answer_of_another_shape_is_refused() {

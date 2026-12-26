@@ -286,6 +286,8 @@ pub(crate) struct HttpOutcome {
 pub(crate) struct HttpAnswer {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// The verb's own `Location` text, told only to the parent of a worker, which resolves it itself.
+    pub location: Option<String>,
 }
 
 /// What a deployed HTTP verb's record fixes for its responses: kind, accessor, redirect grant,
@@ -528,7 +530,23 @@ impl HttpFrame {
         } else {
             self.response_headers.clone()
         };
-        HttpAnswer { status: self.status.unwrap_or(200), headers }
+        HttpAnswer { status: self.status.unwrap_or(200), headers, location: None }
+    }
+
+    /// What a worker tells its parent of an answer: the fields as stored, which the parent builds the root's sent
+    /// fields from as it does the reply's.
+    pub(crate) fn told_answer(&self) -> HttpAnswer {
+        let (headers, location) = if self.root {
+            (self.sent_headers.clone(), self.location_text())
+        } else {
+            (self.response_headers.clone(), None)
+        };
+        HttpAnswer { status: self.status.unwrap_or(200), headers, location }
+    }
+
+    /// The verb's own text of its `Location`.
+    fn location_text(&self) -> Option<String> {
+        self.response_headers.iter().find(|(n, _)| n == "location").map(|(_, v)| v.clone())
     }
 
     pub(crate) fn set_marks(&mut self, marks: FrameMarks) {
@@ -712,8 +730,7 @@ impl HttpFrame {
             ctx.set_content_type(ct.clone());
         }
         ctx.set_http_response(self.status.unwrap_or(200), self.sent_headers.clone());
-        let raw = self.response_headers.iter().find(|(n, _)| n == "location").map(|(_, v)| v.clone());
-        ctx.set_location_text(raw);
+        ctx.set_location_text(self.location_text());
     }
 }
 

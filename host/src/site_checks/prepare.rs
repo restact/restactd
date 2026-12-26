@@ -9,6 +9,11 @@ use super::{AcceptFn, PrepareCall, Reading, INPUT_TOO_LARGE_DETAIL};
 use crate::registry::DeployedVerb;
 use crate::wasm_exec::{ExecCtx, InvokeError, VerbKind};
 
+/// The replacement input is larger than a request may be.
+pub(super) fn input_too_large() -> InvokeError {
+    InvokeError::Refused { code: "payload-too-large".to_string(), detail: INPUT_TOO_LARGE_DETAIL.to_string() }
+}
+
 /// Whether a preparation may cover a call of this definition: an uploaded function that runs as its caller and
 /// answers JSON.
 pub(crate) fn eligible(dv: &DeployedVerb) -> bool {
@@ -26,6 +31,8 @@ pub(crate) struct Prepared {
     pub(super) max_bytes: Option<usize>,
     /// Each predicate with its registration's place in the list.
     pub(super) accept: Vec<(usize, AcceptFn)>,
+    /// In a worker, what names the predicates the parent holds for this call.
+    pub(super) ticket: Option<u64>,
 }
 
 impl Judge<'_> {
@@ -36,6 +43,9 @@ impl Judge<'_> {
         exec: &ExecCtx,
         deadline: Instant,
     ) -> Result<(Option<Vec<u8>>, Prepared), InvokeError> {
+        if let Some(asking) = &self.asking {
+            return asking.prepare(self.route, deadline);
+        }
         let mut input = None;
         let mut prepared = Prepared::default();
         for (index, rule, prepare) in self.covering.preparations() {
@@ -73,10 +83,7 @@ impl Judge<'_> {
             if let (None, Some(value)) = (&input, &made.input) {
                 let bytes = serde_json::to_vec(value).map_err(|_| judge::check_failed())?;
                 if bytes.len() > crate::MAX_REQUEST_BODY_BYTES {
-                    return Err(InvokeError::Refused {
-                        code: "payload-too-large".to_string(),
-                        detail: INPUT_TOO_LARGE_DETAIL.to_string(),
-                    });
+                    return Err(input_too_large());
                 }
                 input = Some(bytes);
             }

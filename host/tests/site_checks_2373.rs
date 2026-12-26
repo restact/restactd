@@ -89,6 +89,7 @@ enum Scenario {
     PreparationReadsTheTreesWrite,
     WebhookSender,
     JudgedAtItsOwnAddress,
+    RelativeLocation,
 }
 
 #[derive(Clone, Copy)]
@@ -217,6 +218,16 @@ const CELLS: &[(&str, &str, Cell)] = &[
         "recording",
         Cell::Run { scenario: Scenario::JudgedAtItsOwnAddress, isolated: true },
     ),
+    (
+        "a_check_sees_the_location_that_is_served_in_process",
+        "located",
+        Cell::Run { scenario: Scenario::RelativeLocation, isolated: false },
+    ),
+    (
+        "a_check_sees_the_location_that_is_served_isolated",
+        "located",
+        Cell::Run { scenario: Scenario::RelativeLocation, isolated: true },
+    ),
 ];
 
 const MARKER: &str = "kumquat";
@@ -269,6 +280,19 @@ fn note(r: &SiteResult<'_>) {
         .expect("write the note");
 }
 
+/// Appends the `Location` a check was shown.
+fn note_location(r: &SiteResult<'_>) -> bool {
+    for (_, value) in r.headers().unwrap_or_default().iter().filter(|(name, _)| name == "location") {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(mark_dir().join("located"))
+            .and_then(|mut f| writeln!(f, "{value}"))
+            .expect("write the location");
+    }
+    true
+}
+
 /// An input the preparation chose, for an echo verb.
 fn planned(input: &'static str) -> impl Fn(&mut PrepareCall<'_>) -> Option<Preparation> + Send + Sync + 'static {
     move |_| Some(Preparation::accept(|a| !a.value().to_string().contains("no-go")).input(json!(input)))
@@ -277,6 +301,7 @@ fn planned(input: &'static str) -> impl Fn(&mut PrepareCall<'_>) -> Option<Prepa
 fn register(b: HostBuilder, case: &str) -> HostBuilder {
     match case {
         "matrix" => b.register_site_check(Scope::under("/"), "v1", Hook::new(unmarked)),
+        "located" => b.register_site_check(Scope::under("/"), "v1", Hook::new(note_location)),
         "state" => {
             let calls = AtomicUsize::new(0);
             b.register_site_check(
@@ -1308,6 +1333,29 @@ fn scenario_run(dir: &Path, case: &str, scenario: Scenario, isolated: bool) {
             let r = as_user(port, "bob", "PUT", "/act/hk/one", &[], "{}");
             assert_eq!(r.status, 201, "{}", r.body_text());
             assert!(seen().contains("hk/one:onCreate alice\n"), "the hook's check sees the registrant: {}", seen());
+        }
+        Scenario::RelativeLocation => {
+            let Some(runner) = js_runner() else { return };
+            let (_host, port) = site(dir, case, isolated, &runner, &[]);
+            let query = "kind=action&http=true&request_query=q";
+            // Both resolve against the request's target, whose query a worker is not shown.
+            for (route, sent, served) in
+                [("loc/f:make", "#f", "/act/loc/f:make?q=kumquat#f"), ("loc/q:make", "?z=1", "/act/loc/q:make?z=1")]
+            {
+                let script = format!(
+                    "function handle(i){{ return {{status: 201, headers: {{Location: '{sent}'}}, body: 'ok'}}; }}"
+                );
+                deploy(port, route, query, &script);
+                let r = as_user(port, "bob", "POST", &format!("/act/{route}?q=kumquat"), &[], "{}");
+                assert_eq!(r.status, 201, "{route}: {}", r.body_text());
+                let got = r.head.lines().find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("location").then(|| value.trim().to_string())
+                });
+                assert_eq!(got.as_deref(), Some(served), "{route}");
+                let seen = std::fs::read_to_string(dir.join("located")).unwrap_or_default();
+                assert_eq!(seen.lines().last(), Some(served), "{route}: the check sees what is served");
+            }
         }
     }
 }

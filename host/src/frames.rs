@@ -396,7 +396,6 @@ pub(crate) fn decode_answer(mut raw: Vec<u8>) -> Result<DecodedAnswer, FrameErro
 
 /// The payloads of `checked request`, `judge` and `prepare`, and the verdicts that answer the last two (ADR-0221). Each
 /// payload is `u32 head_len | JSON head | raw tail`. None carries a hook, a subject or a credential.
-#[allow(dead_code, reason = "the worker end does not send these frames yet")]
 pub(crate) mod site {
     use std::sync::Arc;
 
@@ -417,10 +416,10 @@ pub(crate) mod site {
     pub(crate) const SCOPES_HEAD_CAP: usize = MAX_SCOPES * (6 * MAX_SCOPE_BYTES + 256);
     pub(crate) const CHECKED_REQUEST_CAP: usize = 4 + SCOPES_HEAD_CAP + WORKER_REQUEST_CAP;
     /// At JSON's widest escape: a route, a media type and a hook route, each as long as a request head; the header
-    /// fields a verb may set; an error's code as a reply carries it. Then one header pair's punctuation per header
-    /// byte, and the other members. An error's message is the tail.
+    /// fields a verb may set and its `Location` text; an error's code as a reply carries it. Then one header pair's
+    /// punctuation per header byte, and the other members. An error's message is the tail.
     pub(crate) const SITE_HEAD_CAP: usize =
-        6 * (3 * MAX_REQUEST_HEAD_BYTES + MAX_HEADER_BYTES + WORKER_CODE_MAX_BYTES) + 8 * MAX_HEADER_BYTES + 1024;
+        6 * (3 * MAX_REQUEST_HEAD_BYTES + 2 * MAX_HEADER_BYTES + WORKER_CODE_MAX_BYTES) + 8 * MAX_HEADER_BYTES + 1024;
     pub(crate) const SITE_FRAME_CAP: usize = 4 + SITE_HEAD_CAP + MAX_REQUEST_BODY_BYTES;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,6 +512,8 @@ pub(crate) mod site {
         pub(crate) media_type: String,
         pub(crate) status: Option<u16>,
         pub(crate) headers: Option<Vec<(String, String)>>,
+        /// The verb's own `Location` text of a root's answer, which the parent resolves against its own target.
+        pub(crate) location: Option<String>,
         pub(crate) code: Option<String>,
         pub(crate) caller: HookCaller,
         pub(crate) left_ms: u64,
@@ -597,21 +598,41 @@ pub(crate) mod site {
         Ok(())
     }
 
+    /// The head of a `checked request`: what a worker needs to know when to ask, and the time the site adds.
+    #[derive(Serialize)]
+    struct CheckedHeadRef<'a> {
+        scopes: &'a [CoveredScope],
+        time_ms: u32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CheckedHead {
+        scopes: Vec<CoveredScope>,
+        time_ms: u32,
+    }
+
     /// Whether the scope list fits its head, for the startup check.
     pub(crate) fn scopes_fit(scopes: &[CoveredScope]) -> bool {
-        encode_checked_request(scopes, b"").is_ok()
+        encode_checked_request(scopes, u32::MAX, b"").is_ok()
     }
 
-    pub(crate) fn encode_checked_request(scopes: &[CoveredScope], request: &[u8]) -> Result<Vec<u8>, FrameError> {
+    pub(crate) fn encode_checked_request(
+        scopes: &[CoveredScope],
+        time_ms: u32,
+        request: &[u8],
+    ) -> Result<Vec<u8>, FrameError> {
         check_scopes(scopes)?;
-        prefix(FrameType::CheckedRequest, scopes, SCOPES_HEAD_CAP, request, WORKER_REQUEST_CAP)
+        let head = CheckedHeadRef { scopes, time_ms };
+        prefix(FrameType::CheckedRequest, &head, SCOPES_HEAD_CAP, request, WORKER_REQUEST_CAP)
     }
 
-    pub(crate) fn decode_checked_request(raw: Vec<u8>) -> Result<(Vec<CoveredScope>, Vec<u8>), FrameError> {
-        let (scopes, request): (Vec<CoveredScope>, _) =
+    /// The scopes, the site's extra time in milliseconds, and the ordinary request.
+    pub(crate) fn decode_checked_request(raw: Vec<u8>) -> Result<(Vec<CoveredScope>, u32, Vec<u8>), FrameError> {
+        let (head, request): (CheckedHead, _) =
             split(FrameType::CheckedRequest, raw, SCOPES_HEAD_CAP, WORKER_REQUEST_CAP)?;
-        check_scopes(&scopes)?;
-        Ok((scopes, request))
+        check_scopes(&head.scopes)?;
+        Ok((head.scopes, head.time_ms, request))
     }
 
     pub(crate) fn encode_judge(head: &JudgeHead, result: &[u8]) -> Result<Vec<u8>, FrameError> {
@@ -1311,6 +1332,43 @@ impl<R: Read, W: Write> AskChannel<R, W> {
         Ok(answer)
     }
 
+    /// Writes one `judge` or `prepare` and reads its answer, as [`Self::ask`] does, under the site frames' own cap.
+    /// `head` is the frame's head for the id it is given; `tail` is written as it is, never copied. Any failure breaks
+    /// the exchange.
+    pub(crate) fn ask_site(
+        &self,
+        ty: FrameType,
+        head: &dyn Fn(u64) -> Result<Vec<u8>, FrameError>,
+        tail: &[u8],
+    ) -> Result<DecodedAnswer, FrameError> {
+        let mut io = self.io.lock_safe();
+        if io.broken {
+            return Err(FrameError::Malformed("the exchange is broken"));
+        }
+        io.next_id += 1;
+        let id = io.next_id;
+        // A head that cannot be built has written nothing.
+        let head = head(id)?;
+        let answer = (|| {
+            write_frame_parts(&mut io.writer, ty, &[&head, tail])?;
+            let cap = site::SITE_FRAME_CAP;
+            let frame = read_frame(&mut io.reader, |ty| if ty == FrameType::Answer { cap } else { 0 })?;
+            if frame.ty != FrameType::Answer {
+                return Err(FrameError::Malformed("a frame that is not an answer"));
+            }
+            let answer = decode_answer(frame.payload)?;
+            let (DecodedAnswer::Ok { id: got, .. } | DecodedAnswer::Err { id: got, .. }) = &answer;
+            if *got != id {
+                return Err(FrameError::Malformed("answer id differs from the query's"));
+            }
+            Ok(answer)
+        })();
+        if answer.is_err() {
+            io.broken = true;
+        }
+        answer
+    }
+
     /// Asks the parent's leave to write a batch (ADR-0185) and waits for its one-byte answer. `ready(wait)` says
     /// whether an answer arrived within `wait`, so a parent that never answers cannot hold the worker. Anything but
     /// a grant (too late, a wrong frame, EOF, no answer in time) is an error and the caller writes nothing.
@@ -1379,6 +1437,15 @@ pub(crate) fn open_stdio_channel(answer_cap: usize) -> &'static StdioChannel {
 /// [`AskChannel::ask`] over the worker's stdio channel; an error when none is open.
 pub(crate) fn ask(kind: QueryKind, body: &Value) -> Result<DecodedAnswer, FrameError> {
     STDIO_CHANNEL.get().ok_or(FrameError::Malformed("no query channel is open"))?.ask(kind, body)
+}
+
+/// [`AskChannel::ask_site`] over the worker's stdio channel; an error when none is open.
+pub(crate) fn ask_site(
+    ty: FrameType,
+    head: &dyn Fn(u64) -> Result<Vec<u8>, FrameError>,
+    tail: &[u8],
+) -> Result<DecodedAnswer, FrameError> {
+    STDIO_CHANNEL.get().ok_or(FrameError::Malformed("no query channel is open"))?.ask_site(ty, head, tail)
 }
 
 /// The worker's reply: through the channel when one is open, so no frame interleaves with a query.

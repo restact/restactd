@@ -85,7 +85,7 @@ impl Rig {
 
     /// The call's result and whether the parent marked its outcome unknown.
     fn call(&self) -> (Result<Vec<u8>, InvokeError>, bool) {
-        let (result, marks) = crate::worker::run_with_request_marks(|| {
+        let (result, marks) = crate::worker::run_with_request_marks(false, || {
             self.pe.invoke(ROUTE, Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
         });
         (result, marks.unknown_outcome)

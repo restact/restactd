@@ -1577,6 +1577,12 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(object_path, verb).map(|dv| dv.kind)
     }
 
+    /// Whether the verb `route` resolves to was deployed with `http=true`.
+    pub(crate) fn is_http_verb(&self, route: &str) -> bool {
+        let (object_path, verb) = split_route(route);
+        self.ctx.registry.resolve(object_path, verb).is_some_and(|dv| dv.http.is_some())
+    }
+
     /// The refusal of `q` for a `required` call of the verb `route` resolves to, or `None` when the call is to
     /// go on and get its ordinary answer: no definition, a caller its execute policy refuses, a kind that
     /// differs, a held verb (it requires a feature no longer advertised), or an `account` over its quota. So a
