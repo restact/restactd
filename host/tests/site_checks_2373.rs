@@ -104,11 +104,7 @@ const CELLS: [(&str, &str, Cell); 30] = [
     ("a_second_preparation_refuses_boot", "twice", Cell::Refuses { isolated: false, says: &["zq-entry"] }),
     ("a_preparation_on_get_boots", "on_get", Cell::Boots { env: &[] }),
     ("too_many_registrations_refuse_boot", "too_many", Cell::Refuses { isolated: false, says: &["256"] }),
-    (
-        "an_unskipped_events_kind_refuses_boot",
-        "no_events_skip",
-        Cell::Refuses { isolated: false, says: &["zq-entry", "events"] },
-    ),
+    ("a_check_on_events_boots", "no_events_skip", Cell::Boots { env: &[] }),
     ("a_check_on_responses_boots", "no_responses_skip", Cell::Boots { env: &[] }),
     (
         "process_isolation_with_a_check_refuses_boot",
@@ -452,7 +448,6 @@ fn probe(case: &str, cell: &Cell) {
             assert!(text.contains("in use"), "the control: a host that reaches the bind fails on it: {text}");
         }
         Cell::Refuses { isolated, says } => {
-            // The events cells run with their surface on, which is the default.
             let (status, text) = exits(dir, case, *isolated, &[]);
             assert_eq!(status.code(), Some(1), "{text}");
             assert!(!text.contains("REST:ACT host on http://") && !text.contains("in use"), "never binds: {text}");
