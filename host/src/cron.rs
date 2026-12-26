@@ -157,23 +157,10 @@ pub(crate) fn parse(src: &str) -> Result<CronExpr, CronError> {
     Ok(expr)
 }
 
-/// The (month, day of month) of a day count since 1970-01-01.
-fn month_day_from_days(z: i64) -> (u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (m, d)
-}
-
 impl CronExpr {
     /// Whether the day (days since the epoch) matches the month and day fields.
     fn day_matches(&self, day: i64) -> bool {
-        let (month, dom) = month_day_from_days(day);
+        let (_, month, dom) = crate::civil::date_from_days(day);
         if self.months >> month & 1 == 0 {
             return false;
         }

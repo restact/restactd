@@ -518,21 +518,9 @@ struct KvDataReadData {
 
 // ---------------------------------------------------------------------------
 // RFC3339 (OpenBao/Vault always emits UTC `...Z` timestamps) → Unix seconds.
-// Hand-rolled rather than a new dependency (`chrono`/`time` are not in this
-// tree): the input shape is fixed by the API we're parsing, and the calendar
-// math is the well-known Howard Hinnant `days_from_civil` algorithm (public
-// domain), ~10 lines, with unit tests pinning known values.
+// Hand-rolled rather than a new dependency: the input shape is fixed by the API we're parsing, and
+// `crate::civil` has the calendar.
 // ---------------------------------------------------------------------------
-
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let mp = (m + 9) % 12; // [0, 11]
-    let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146097 + doe - 719468
-}
 
 /// Parse `YYYY-MM-DDTHH:MM:SS[.fraction]Z` to Unix seconds (fraction truncated —
 /// `SecretMeta` timestamps are second-resolution, matching the file backend's
@@ -554,7 +542,7 @@ fn parse_rfc3339_to_unix(s: &str) -> io::Result<u64> {
     let hh: i64 = time_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
     let mm: i64 = time_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
     let ss: i64 = time_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let days = days_from_civil(y, mo, d);
+    let days = crate::civil::days_from_date(y, mo, d);
     let secs = days * 86400 + hh * 3600 + mm * 60 + ss;
     u64::try_from(secs).map_err(|_| bad())
 }
@@ -889,7 +877,9 @@ mod tests {
                     let versions_json: Vec<String> = created_times
                         .iter()
                         .enumerate()
-                        .map(|(i, unix)| format!(r#""{}":{{"created_time":"{}"}}"#, i + 1, unix_to_rfc3339(*unix)))
+                        .map(|(i, unix)| {
+                            format!(r#""{}":{{"created_time":"{}"}}"#, i + 1, crate::secrets::rfc3339_utc(*unix))
+                        })
                         .collect();
                     (
                         200,
@@ -917,31 +907,10 @@ mod tests {
         v.get("data")?.get("value_b64")?.as_str().map(str::to_string)
     }
 
-    /// Inverse of `days_from_civil` (Howard Hinnant `civil_from_days`, public
-    /// domain) — test-only: production code only ever PARSES RFC3339, it never
-    /// formats it. Used to build fixture `created_time` strings for the mock.
-    fn unix_to_rfc3339(unix: u64) -> String {
-        let mut secs = unix as i64;
-        let days = secs.div_euclid(86400);
-        secs = secs.rem_euclid(86400);
-        let (hh, mm, ss) = (secs / 3600, (secs / 60) % 60, secs % 60);
-        let z = days + 719468;
-        let era = if z >= 0 { z } else { z - 146096 } / 146097;
-        let doe = z - era * 146097;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = if m <= 2 { y + 1 } else { y };
-        format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
-    }
-
     #[test]
-    fn unix_to_rfc3339_round_trips_through_the_parser() {
+    fn rfc3339_utc_round_trips_through_the_parser() {
         for unix in [0u64, 86400, 1_521_686_203, 946_684_800, 1_755_000_000] {
-            let s = unix_to_rfc3339(unix);
+            let s = crate::secrets::rfc3339_utc(unix);
             assert_eq!(parse_rfc3339_to_unix(&s).unwrap(), unix, "round trip for {unix} via {s}");
         }
     }

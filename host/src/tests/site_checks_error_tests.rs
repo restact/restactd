@@ -318,6 +318,47 @@ async fn verb_not_deployed_is_still_not_found() {
     }
 }
 
+/// A compiled function that returns the error `code` with the message "my words".
+fn compiled_raise(code: &str) -> Vec<u8> {
+    let message = "my words";
+    let text: String = format!("{code}{message}")
+        .bytes()
+        .enumerate()
+        .map(|(n, b)| format!("(i32.store8 (i32.const {}) (i32.const {b}))", 4096 + n))
+        .collect();
+    let (len, at) = (code.len(), 4096 + code.len());
+    trapping_wasm(
+        "raises",
+        &format!(
+            "{text}
+             (i32.store (i32.const 2048) (i32.const 1))
+             (i32.store (i32.const 2052) (i32.const 4096))
+             (i32.store (i32.const 2056) (i32.const {len}))
+             (i32.store (i32.const 2060) (i32.const {at}))
+             (i32.store (i32.const 2064) (i32.const {}))
+             (i32.const 2048)",
+            message.len()
+        ),
+    )
+}
+
+/// The host trusts these from a script runner only; one a compiled verb makes up is a forgery, covered or not.
+#[tokio::test]
+async fn a_compiled_verbs_runner_code_is_a_forgery_at_a_covered_address() {
+    let log = Log::default();
+    let site = host(under("club", &log, accept));
+    let codes = ["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
+    for (n, code) in codes.into_iter().enumerate() {
+        let detail = format!("the verb raised '{code}', a code only the host may raise: my words");
+        for (route, judged) in [(format!("zz/{code}:f"), n), (format!("club/{code}:f"), n + 1)] {
+            upload(&site, &route, "application/wasm", "kind=function", compiled_raise(code)).await;
+            assert_problem(&get(&site, &route).await, UNPROCESSABLE, "invalid-input", &detail);
+            assert_eq!(log.count(), judged, "{route}");
+        }
+        assert_error(&log.last(), &format!("club/{code}:f"), "invalid-input", &detail);
+    }
+}
+
 #[tokio::test]
 async fn result_refused_is_reserved_only_with_a_registration() {
     let build = |b: HostBuilder| {
