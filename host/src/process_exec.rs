@@ -9189,6 +9189,23 @@ mod tests {
         );
     }
 
+    /// A worker decides a publish itself, so it needs the operator's default for topics without a list (ADR-0223 D5).
+    #[test]
+    fn the_worker_gets_the_publish_default_from_its_parent() {
+        let value = r#"["owner",{"code":"sub:ops","verb":"rooms/{id}:say"}]"#;
+        for postgres_parent in [false, true] {
+            let vars = [("RESTACT_DISABLE_EVENTS", "0"), ("RESTACT_EVENT_PUBLISH_DEFAULT", value)];
+            let Some((seen, _)) = env_seen_by_worker(postgres_parent, &vars) else { return };
+            assert_eq!(seen.get("RESTACT_DISABLE_EVENTS").map(String::as_str), Some("0"), "control: a listed variable");
+            assert_eq!(
+                seen.get("RESTACT_EVENT_PUBLISH_DEFAULT").map(String::as_str),
+                Some(value),
+                "postgres parent {postgres_parent}: {:?}",
+                seen.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+
     // ---- the allowlist's selection, and the classification guard --------------------
 
     fn os(vars: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {

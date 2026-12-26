@@ -261,6 +261,9 @@ pub(crate) mod payload_too_large_tests;
 /// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
 #[cfg(test)]
 pub(crate) mod publish_integrity_tests;
+/// ADR-0223: the `publish` list of an object's `$policy`, as stored and read back.
+#[cfg(test)]
+mod publish_list_record_tests;
 #[cfg(test)]
 pub(crate) mod registration_blocking_tests;
 pub(crate) mod registration_churn_tests;
