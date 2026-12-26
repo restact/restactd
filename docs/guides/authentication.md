@@ -45,7 +45,7 @@ objects: a new object is readable by its owner only; $policy.read shares it, and
 …
 ```
 
-Once any authentication is configured two things change. Anonymous callers can still read, but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And `RESTACT_OBJECT_BINDING` now defaults to `strict`: deploying a verb onto an object that does not exist answers `409`, so create the object first, and deploying onto an existing object requires owning it and being allowed to write it (`403` otherwise). [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) has the full rules.
+Once any authentication is configured two things change. Anonymous callers can still read what is shared with them (a new object is then readable by its creator only), but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And `RESTACT_OBJECT_BINDING` now defaults to `strict`: deploying a verb onto an object that does not exist answers `409`, so create the object first, and deploying onto an existing object requires owning it and being allowed to write it (`403` otherwise). [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) has the full rules.
 
 ```sh
 curl -i -X PUT -H 'Content-Type: application/json' -d '{}' http://localhost:8080/act/x
