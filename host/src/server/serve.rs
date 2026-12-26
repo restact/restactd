@@ -743,6 +743,10 @@ pub(crate) async fn serve(
             "creation list: policy inheritance is off, so RESTACT_CREATION_ALLOW decides every creation"
         );
     }
+    // Ahead of the guard line, so whoever has read that line has this one.
+    if auth_configured {
+        println!("objects: a new object is readable by its owner only; $policy.read shares it, and inherit [\"read\"] on a folder shares what is below it");
+    }
     // The ancestor-creation guard's posture (restact#292), one line beside the binding and reown ones.
     if ancestry_guard.is_on() {
         let exemption = match &reown_policy {
