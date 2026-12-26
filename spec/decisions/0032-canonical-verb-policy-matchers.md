@@ -46,7 +46,7 @@ write}` are `Vec<String>`, and a custom `de_string_or_vec` deserializer loads a 
 management plane (`PUT …/policy`) accepts either a bare matcher string or an array of matcher strings
 per action; `GET …/policy` renders a single matcher as a string and a multi-matcher list as an array.
 So a single matcher is a bare string on the wire. Parsing stays **fail-closed**: an unrecognized
-matcher (`"Owner"`, `claim:` without `=`, an unknown prefix) or an empty list is a `400`
+matcher (`"Owner"`, `claim:` without `=`, an unknown prefix), an empty name (`sub:`) or an empty list is a `400`
 (`Subject::try_parse`), never a silent deny-all or open-up. On the lenient persisted-record load path,
 an unknown token parses to `Subject::Never` (denies), never to public.
 

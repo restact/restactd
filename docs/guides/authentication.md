@@ -78,7 +78,7 @@ The claims restactd reads:
 | `groups` | an array of groups |
 | any other scalar | available by name through `caller.claim`, only for names the operator lists in `RESTACT_IDENTITY_CLAIMS` |
 
-`exp` is required: a token without it is refused, as is one already expired or whose `exp` lies further ahead than `RESTACT_JWT_MAX_TTL_SECS` allows (seven days by default). `nbf`, when present, is honoured. A token whose subject is exactly `anonymous` is refused, because that name is reserved for unauthenticated callers.
+`exp` is required: a token without it is refused, as is one already expired or whose `exp` lies further ahead than `RESTACT_JWT_MAX_TTL_SECS` allows (seven days by default). `nbf`, when present, is honoured. `restactd token mint` also writes `iat`, the time it signed the token. restactd does not check `iat` on an HS256 token, so one without it is valid. A token whose subject is exactly `anonymous` is refused, because that name is reserved for unauthenticated callers.
 
 ## 2. Show who is calling
 
@@ -371,6 +371,8 @@ How you cut off a signed-in user depends on the token:
 | Delegated token | The user who made the grant ends it with `DELETE /act/tokens/grants/{id}`, which answers `204`. restactd looks the grant up on every request, so tokens exchanged from it stop working at once. See the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens). |
 | Path-scoped sub-token | There is no revoke call. It lasts at most 15 minutes, and rotating `RESTACT_JWT_SECRET` also ends it. |
 | Trusted header | The proxy's session ends the access; restactd keeps nothing. |
+
+Ending a token does not end work that runs without it. Schedules, subscriptions, lifecycle hooks and `runs_as=owner` verbs keep running as their owner. The exception is one set up with a delegated token: it stops running when its grant ends. An event stream that is already open stays open for up to `RESTACT_SSE_MAX_SECS` (one hour by default).
 
 ## Keep a subject namespace for your own services
 

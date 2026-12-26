@@ -13,7 +13,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         conformance = softwareSystem "Conformance suite" "Black-box client that checks a host against the discovery document." "External"
 
         restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." "Focus" {
-            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 51.0.2" "Focus" {
+            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 52.0.1" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     body_budget = component "body_budget" "A per-node byte budget for buffered request bodies." "Rust module" "Component"
@@ -452,6 +452,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_site_checks_store = restactd.host.site_checks -> restactd.host.store "uses" "" "Minor"
         r_site_checks_wasm_exec = restactd.host.site_checks -> restactd.host.wasm_exec "uses"
         r_sse_lib = restactd.host.sse -> restactd.host.lib "uses" "" "Minor"
+        r_sse_site_checks = restactd.host.sse -> restactd.host.site_checks "uses" "" "Minor"
         r_store_object_log = restactd.host.store -> restactd.host.object_log "uses" "" "Minor"
         r_store_policy = restactd.host.store -> restactd.host.policy "uses"
         r_store_sync = restactd.host.store -> restactd.host.sync "uses" "" "Minor"
@@ -494,6 +495,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_worker_confine = restactd.host.worker -> restactd.host.confine "uses" "" "Minor"
         r_worker_lib = restactd.host.worker -> restactd.host.lib "uses" "" "Minor"
         r_write_rules_lib = restactd.host.write_rules -> restactd.host.lib "uses" "" "Minor"
+        r_write_rules_management = restactd.host.write_rules -> restactd.host.management "uses" "" "Minor"
         r_write_rules_policy = restactd.host.write_rules -> restactd.host.policy "uses" "" "Minor"
         r_write_rules_registry = restactd.host.write_rules -> restactd.host.registry "uses" "" "Minor"
         r_write_rules_secrets = restactd.host.write_rules -> restactd.host.secrets "uses" "" "Minor"

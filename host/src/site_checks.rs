@@ -127,13 +127,13 @@ pub enum Skip {
     Listings,
     /// What an HTTP verb answers: body, status and header fields.
     Responses,
-    /// The answers of actions.
+    /// The answers of actions that are not HTTP verbs.
     Actions,
     /// The events sent to clients.
     Events,
 }
 
-/// What a result is. More kinds follow.
+/// What a result is.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SiteKind {
@@ -146,6 +146,10 @@ pub enum SiteKind {
     Object,
     /// What an HTTP verb answers: body, status and header fields.
     Response,
+    /// An event, as a stream is about to send it to one subscriber. Its route is the topic's path.
+    Event,
+    /// The answer of an action that is not an HTTP verb.
+    Action,
 }
 
 /// One result, as the server is about to pass it on.
@@ -157,6 +161,7 @@ pub struct SiteResult<'a> {
     strings: Option<&'a [&'a str]>,
     code: Option<&'a str>,
     message: Option<&'a str>,
+    name: Option<&'a str>,
     status: Option<u16>,
     headers: Option<&'a [(String, String)]>,
     route: &'a str,
@@ -187,7 +192,7 @@ impl<'a> SiteResult<'a> {
 
     /// Its text: decoded JSON strings and member names, an error's code and message, or a text body as written, with HTML
     /// and XML character references not decoded. `None` when the body is not UTF-8 or declares another charset: decide what
-    /// to do with such a result.
+    /// to do with such a result. An event's name comes first, before the strings of its payload.
     ///
     /// A response then adds its header values in order, and the decoded name of an encoded `filename*`. With no body it
     /// holds those alone.
@@ -207,6 +212,11 @@ impl<'a> SiteResult<'a> {
         self.message
     }
 
+    /// An event's name, else `None`.
+    pub fn name(&self) -> Option<&str> {
+        self.name
+    }
+
     /// An HTTP verb's status, else `None`.
     pub fn status(&self) -> Option<u16> {
         self.status
@@ -218,13 +228,14 @@ impl<'a> SiteResult<'a> {
         self.headers
     }
 
-    /// The address that was called, without a leading slash.
+    /// The address that was called, without a leading slash; for an event, the topic's path.
     pub fn route(&self) -> &str {
         self.route
     }
 
     /// The caller who started the request, with the real subject and claims, also below a verb that runs as its owner. For a
-    /// schedule, a subscription or a lifecycle hook, its registrant. Keep it out of messages and prepared input.
+    /// schedule, a subscription or a lifecycle hook, its registrant. For an event, the subscriber. Keep it out of messages
+    /// and prepared input.
     pub fn caller(&self) -> &Principal {
         self.caller
     }

@@ -472,8 +472,8 @@ pub(crate) fn data_plane_op(
 /// (concepts §13). `policy` is the object's `$policy`, gated
 /// on manage authority (see [`Executor::object_policy`]); `$policy` is otherwise
 /// write-only, so this is the read-back path. `provenance` and `access` are read-gated.
-/// `raw` (from `?raw=1`, ADR-0034) selects the STORED policy (only explicitly-set dimensions) over the EFFECTIVE
-/// one (defaults filled). An unknown
+/// `raw` (from `?raw=1`, ADR-0034) selects the members the object's own `$policy` sets over the EFFECTIVE policy
+/// (defaults filled, with `owner` and `source`). An unknown
 /// facet is `400`; a denied or non-existent object is `404`
 /// (absent-indistinguishable; no oracle).
 ///
@@ -512,24 +512,24 @@ pub(crate) fn meta_op(
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
             Err(e) => read_fault_problem(object_path, e),
             Ok(Some((owner, rec, source))) => {
-                let mut body = serde_json::json!({
-                    "owner": owner,
-                    "read": rec.read,
-                    "write": rec.write,
-                    "delete": rec.delete,
-                });
-                // Additive governance-source field (ADR-0062), present only when
-                // policy inheritance is enabled — `"self"`, `"default"`, or the
-                // governing anchor's path. Omitted otherwise → byte-identical output.
-                if let Some(src) = source {
-                    body["source"] = serde_json::Value::String(src);
-                }
-                // The `inherit` marker (raw view of a governing anchor) rides along
-                // when the stored record carries it (`raw=1`), so a manager can see
-                // that this object anchors a governed subtree.
-                if raw && rec.inherit {
-                    body["inherit"] = serde_json::Value::Bool(true);
-                }
+                let body = if raw {
+                    // Only the members set (an unset list is left out), so the answer can be sent back as `$policy`.
+                    serde_json::json!(rec)
+                } else {
+                    let mut body = serde_json::json!({
+                        "owner": owner,
+                        "read": rec.read,
+                        "write": rec.write,
+                        "delete": rec.delete,
+                    });
+                    // Additive governance-source field (ADR-0062), present only when
+                    // policy inheritance is enabled — `"self"`, `"default"`, or the
+                    // governing anchor's path. Omitted otherwise → byte-identical output.
+                    if let Some(src) = source {
+                        body["source"] = serde_json::Value::String(src);
+                    }
+                    body
+                };
                 json_response(StatusCode::OK, body)
             }
             Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),

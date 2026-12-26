@@ -35,9 +35,9 @@ itself a policy anchor. Other callers get `403` if they can read the object
 and `404` if they cannot.
 
 ```sh
-# widen writes to a group; note a dimension write REPLACES its list — keep owner:
+# widen writes to a group. A $policy write REPLACES the whole rule, so name read too and keep owner:
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
+  --data-binary '{"$policy":{"read":["public"],"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 # Only the caller who can set the policy can read it back.
 curl -gsS "$BASE/act/rooms/lobby?meta=policy"        # add &raw=1 for only-explicit
 # who created / last wrote it (read-gated like a GET; needs `object-provenance`):
@@ -47,7 +47,7 @@ curl -gsS "$BASE/act/rooms/lobby?meta=access"        # {read:true,write,delete,m
 # ownership is FIXED: restating the current owner is a no-op (204), anything else is 403.
 # Share with $policy instead of handing the object over:
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"write":["owner","sub:bob"]}}' "$BASE/act/rooms/lobby"
+  --data-binary '{"$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"]}}' "$BASE/act/rooms/lobby"
 ```
 
 Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
@@ -145,7 +145,7 @@ Under policy inheritance, deleting a marked anchor (`$policy.inherit: true`) nee
 When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
 `:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
 to it instead of serving stored data — so `GET /act/feed` may run `feed:get`.
-On a secrets-mount path no method dispatches to an accessor. Nothing can be written below a slot (`invalid-input`: `400` from the data plane, `422` from a verb that does not handle it): what is there can be read and deleted, and a slot's own other members are written with `PUT`. The value is write-only and never set by `PUT` (a `value` member is `400`): send it to the server's verb, `POST /act/<path>:seal` with `{"value": "...", "ifVersion": "N"}` (`ifVersion` optional, `"0"` = no value yet), which answers `{"version": "N"}`. **Before sending a secret, take the route from discovery and check its `sourceMediaType` is `application/x-native`**: with the mount set, `seal` at any other path is `404` `not-found`, but on a host without `secrets-management` it is an ordinary verb someone else may own. Read the value from stdin (`jq -Rs '{value: rtrimstr("\n")}' < file | restact call <path>:seal -`), never from an argument, and never through a model: `restact mcp` and `/mcp` do not call it. After a `5xx` on a rotation the new value may already be in use; retry. A creating `PUT` there may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged); otherwise `400` `invalid-input` and nothing is created. With no `$policy` it is born owner-only. A `write` grant in a reference's own `$policy` lets the grantee seal it and set its members without `read`, even under a policy anchor that does not admit them (the grant reaches past the anchor, and tells the grantee the reference exists); under an anchor only its owner creates a reference or sets `$policy`.
+On a secrets-mount path no method dispatches to an accessor. Nothing can be written below a slot (`invalid-input`: `400` from the data plane, `422` from a verb that does not handle it): what is there can be read and deleted, and a slot's own other members are written with `PUT`. The value is write-only and never set by `PUT` (a `value` member is `400`): send it to the server's verb, `POST /act/<path>:seal` with `{"value": "...", "ifVersion": "N"}` (`ifVersion` optional, `"0"` = no value yet), which answers `{"version": "N"}`. **Before sending a secret, take the route from discovery and check its `sourceMediaType` is `application/x-native`**: with the mount set, `seal` at any other path is `404` `not-found`, but on a host without `secrets-management` it is an ordinary verb someone else may own. Read the value from stdin (`jq -Rs '{value: rtrimstr("\n")}' < file | restact call <path>:seal -`), never from an argument, and never through a model: `restact mcp` and `/mcp` do not call it. After a `5xx` on a rotation the new value may already be in use; retry. A creating `PUT` there may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (`read` must be named; an `inherit` mark is not judged); otherwise `400` `invalid-input` and nothing is created. With no `$policy` it is born owner-only. A `write` grant in a reference's own `$policy` lets the grantee seal it and set its members without `read`, even under a policy anchor that does not admit them (the grant reaches past the anchor, and tells the grantee the reference exists); under an anchor only its owner creates a reference or sets `$policy`.
 
 An accessor is not a read boundary: its `execute` policy governs only the method it serves, so `get-at`, `query`, the `GET /act` listing, subscriptions, `?meta=` and `readers:` still read under the object's `$policy`. Set `$policy` (or sit under a governing anchor) to keep data private. Deploying a `get`/`list` accessor, or a `PUT …/policy` on one, whose `execute` is narrower than the read it fronts answers with `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`; it is advisory, and silence does not prove the data is private.
 If a data read returns something computed rather than what you `PUT`, an

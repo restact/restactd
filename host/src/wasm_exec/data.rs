@@ -56,7 +56,7 @@ pub(crate) fn blob_row_owner(current: &crate::store::Attrs, principal: &Principa
 /// `query_objects_capped` with the verb-tier `object.query` (ADR-0071) but never
 /// runs inside [`crate::request::with_request`]. Called only from the `object`
 /// CAPABILITY's read surfaces (`bound_read_allowed`, `buffered_prop_read_checked`, `object_get_at_in`,
-/// `object_get_blob_checked`, `object_shape`, and per-row from the query core) — never from
+/// `object_get_blob_checked`, `object_shape` and its listed children, and per-row from the query core) — never from
 /// the lower-level cores those share with the data plane (`read_object`,
 /// `object_get_repr`), so a plain data-plane GET is never recorded even on the rare
 /// path where it WOULD run inside a request context.
@@ -219,12 +219,7 @@ impl WasmtimeExecutor {
     /// header emission time (`invoke.rs`) to filter an invocation's raw, host-
     /// observed read-set down to what the REQUESTING principal — as opposed to a
     /// `runs_as=owner` invocation's actual runtime principal — is allowed to know
-    /// even exists.
-    pub fn object_directly_readable(&self, path: &str, principal: &Principal) -> bool {
-        self.ctx.object_directly_readable(path, principal)
-    }
-
-    /// [`object_directly_readable`](Self::object_directly_readable) reporting a store fault.
+    /// even exists. `Err` is a store fault.
     pub(crate) fn object_directly_readable_checked(
         &self,
         path: &str,
@@ -524,11 +519,9 @@ impl WasmtimeExecutor {
                 return Ok(None);
             }
             let record = if raw {
-                // `raw=1` (ADR-0034): the STORED `$policy` verbatim — only the
-                // dimensions an owner explicitly set (plus the `inherit` marker if
-                // present); unset ones stay empty. Lets a manager distinguish a
-                // default-by-omission from an explicit default. Absent/unparseable
-                // `$policy` → an all-empty record (everything default).
+                // `raw=1` (ADR-0034): the members the object's own `$policy` sets, so a
+                // manager can tell a default from a value somebody chose. Without a
+                // parseable `$policy` of its own the record is empty.
                 attrs
                     .get("$policy")
                     .and_then(serde_json::Value::as_str)
@@ -1136,6 +1129,18 @@ impl ExecCtx {
                 .opening_refused(rec, &held)
                 .map_err(|_| fault(std::io::Error::other("the declarations could not be judged")))?;
             kept.openable |= refused.as_ref().is_none_or(|o| o.names.len() < held.len());
+            // The names the next opening write opens. Under an equal owner's rule the others are opened in the end; a
+            // higher owner's leaves nothing to open.
+            let stay = refused.as_ref().map_or(&[][..], |o| &o.names[..]);
+            let mut opens: Vec<String> = held.iter().filter(|name| !stay.contains(name)).cloned().collect();
+            if opens.is_empty() && refused.as_ref().is_some_and(|o| !o.higher) {
+                opens = held;
+            }
+            if !opens.is_empty() {
+                let words = super::manage::unaccepted_matchers(rec, &opens);
+                kept.only_opening |= !words.is_empty() && self.may_take_only_opening(&rec.route);
+                kept.unaccepted.extend(words.into_iter().map(|w| format!("{w} on '{}'", rec.route)));
+            }
             if let Some(overlapped) = refused {
                 kept.higher_owner = Some(kept.higher_owner == Some(true) || overlapped.higher);
                 kept.remove_only |= overlapped.remove_only;
@@ -4210,6 +4215,7 @@ impl ExecCtx {
                     self.read_members(&row.path, attrs, principal, Keep::Unbounded, Projection::Names)?
                 {
                     if members > 0 || owner_is_caller {
+                        observe_read(&row.path);
                         // An inherited member can be all that lists the child.
                         holders.iter().for_each(|h| observe_read(h));
                         children.push(row.path);
@@ -6999,6 +7005,10 @@ struct KeptRules {
     higher_owner: Option<bool>,
     /// A higher owner's rule stays in the way even with the same read list.
     remove_only: bool,
+    /// The stored matchers to correct before the rules the detail says to open can be opened, each with its place.
+    unaccepted: Vec<String>,
+    /// A verb with such a matcher may take no write that corrects it.
+    only_opening: bool,
 }
 
 /// The verbs among `recs` a delete may not remove: the elevated ones, or every one where the request asked.
@@ -7100,12 +7110,28 @@ fn blocked_cascade_refusal(
             ),
             None => format!("On each verb in restact_blocking_verbs, {open}. Then delete the object."),
         };
-        // Only a kept verb needs the object again: the write that opens a closed rule is admitted without it.
-        let create = if holds_object || !elevated { "" } else { "Create the object again first. " };
+        // The write that opens a closed rule is admitted without the object; a verb delete and any other write are not.
+        let deletes_code = elevated || ruled_by.higher_owner == Some(false);
+        let create = !holds_object && (deletes_code || !ruled_by.unaccepted.is_empty());
+        let correct = match super::manage::correct_first(&ruled_by.unaccepted, ruled_by.only_opening) {
+            none if none.is_empty() => none,
+            step if create => format!("Then {step}"),
+            step => format!("First, {step}"),
+        };
+        // A correction changes what the overlap rule compares, so a rule in the way of the opening may refuse it too.
+        let correct = if correct.is_empty() || ruled_by.higher_owner.is_none() {
+            correct
+        } else {
+            format!(
+                "{correct}Where another verb's rule refuses that correction, that rule has to be out of the way first, \
+                 as described next. "
+            )
+        };
+        let create = if create { "Create the object again first. " } else { "" };
         return InvokeError::BlockedByVerbs {
             detail: format!(
                 "{outcome}: {why}, '{first}' first. This is not retryable: resubmitting the request unchanged will \
-                 not succeed. {create}{steps}"
+                 not succeed. {create}{correct}{steps}"
             ),
             verbs,
         };
@@ -7946,7 +7972,7 @@ mod tests {
         fn buffered_write_gates_undeclared_on_object_policy() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
-            put_protected(&exec, "vault/1", "alice", r#"{"write":["owner"]}"#, &[("body", "v")]);
+            put_protected(&exec, "vault/1", "alice", r#"{"read":["public"],"write":["owner"]}"#, &[("body", "v")]);
             let instance = exec.ctx.store.get_attrs("vault/1").expect("attrs");
             let shared = BTreeMap::new();
             // bob may NOT write an undeclared prop on alice's object (default-ACL bypass).
@@ -11818,13 +11844,10 @@ mod tests {
                 &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"])), ("body", "x")],
             );
             assert!(exec.object_get("ws/open", &bob()).is_some(), "own public-read policy wins over the anchor");
-            // The `{}` opt-out (own empty policy) restores the DEFAULT (public read) for
-            // that child, escaping the governing anchor.
-            seed(&exec, "ws/optout", "alice", &[("$policy", "{}"), ("body", "y")]);
-            assert!(
-                exec.object_get("ws/optout", &bob()).is_some(),
-                "an explicit `{{}}` own policy opts the child out of governance (back to default public-read)"
-            );
+            // A stored own policy that names no `read` still beats the anchor, and admits only the child's owner.
+            seed(&exec, "ws/closed", "bob", &[("$policy", "{}"), ("body", "y")]);
+            assert!(exec.object_get("ws/closed", &bob()).is_some(), "the child's own owner reads it");
+            assert!(exec.object_get("ws/closed", &alice()).is_none(), "the anchor's owner does not");
         }
         fn creation_gate_admits_editor_denies_stranger() {
             let exec = exec_inherit();
@@ -12033,7 +12056,7 @@ mod tests {
             exec.object_put("zzz/pre-existing", &alice(), a, None)
                 .expect("a write to an already-owned object skips the creation gate entirely");
         }
-        /// (a) The anchor's own owner may rewrite AND clear (`{}`) its marked `$policy`.
+        /// (a) The anchor's own owner may rewrite its marked `$policy` AND clear the mark.
         fn adr64_anchor_owner_may_rewrite_and_clear_marked_policy() {
             let exec = exec_inherit();
             seed(
@@ -12050,10 +12073,10 @@ mod tests {
             );
             exec.object_put("ws", &alice(), rewrite, None)
                 .expect("the anchor's own owner may rewrite its marked $policy");
-            // Clear: alice may also `{}`-clear it.
+            // Clear: alice may also drop the mark.
             let mut clear = BTreeMap::new();
-            clear.insert("$policy".to_string(), serde_json::Value::from("{}".to_string()));
-            exec.object_put("ws", &alice(), clear, None).expect("the anchor's own owner may clear its marked $policy");
+            clear.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
+            exec.object_put("ws", &alice(), clear, None).expect("the anchor's own owner may clear its mark");
         }
         crate::tests::test_support::run_cases!(
             governed_creation_blob_create_refuses_ungoverned_under_gate,
@@ -12092,9 +12115,9 @@ mod tests {
                     "a write-admitted non-owner must be Forbidden from rewriting the anchor's own $policy, got {other:?}"
                 ),
             }
-            // bob attempts to `{}`-clear it — also denied.
+            // bob attempts to clear it — also denied.
             let mut clear = BTreeMap::new();
-            clear.insert("$policy".to_string(), serde_json::Value::from("{}".to_string()));
+            clear.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
             match exec.object_put("ws", &bob(), clear, None) {
                 Err(InvokeError::Forbidden(_)) => {}
                 other => panic!(
@@ -12973,7 +12996,7 @@ mod tests {
             let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
             exec.set_atomic_invocation(atomic);
             let (exec, probe) = order_probe(exec, plain_delete("m1/1"));
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.instance_attrs.insert("ip".into(), "i".into());
@@ -13783,7 +13806,7 @@ mod tests {
         fn buffered_undeclared_write_records_one_policy_span_per_decision() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
-            put_protected(&exec, "vault/1", "alice", r#"{"write":["owner"]}"#, &[("body", "v")]);
+            put_protected(&exec, "vault/1", "alice", r#"{"read":["public"],"write":["owner"]}"#, &[("body", "v")]);
             let instance = exec.ctx.store.get_attrs("vault/1").expect("attrs");
             let shared = BTreeMap::new();
             for (who, want) in [(bob(), "deny"), (alice(), "allow")] {
@@ -14264,8 +14287,8 @@ mod tests {
         /// I1: the same when the object existed and was NARROWED mid-invocation.
         fn i1_commit_rechecks_declared_member_after_policy_narrowing() {
             let after = i1_commit_declared(
-                Some(("alice", Some(r#"{"write":["public"]}"#))),
-                ("alice", Some(r#"{"write":["owner"]}"#)),
+                Some(("alice", Some(r#"{"read":["public"],"write":["public"]}"#))),
+                ("alice", Some(r#"{"read":["public"],"write":["owner"]}"#)),
                 Subject::Public,
                 &bob(),
             );
@@ -14370,8 +14393,13 @@ mod tests {
         /// plus an ACL `write:[owner]` (declaring owner alice) refuses bob. PASSES today
         /// (the ACL alone refuses him); it pins "the ACL still narrows" through the change.
         fn narrow_acl_still_narrows_inside_the_object_grant() {
-            let exec =
-                narrow_fixture("alice", Subject::Public, Subject::Owner, Some(r#"{"write":["owner","sub:bob"]}"#), &[]);
+            let exec = narrow_fixture(
+                "alice",
+                Subject::Public,
+                Subject::Owner,
+                Some(r#"{"read":["public"],"write":["owner","sub:bob"]}"#),
+                &[],
+            );
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
             let shared = BTreeMap::new();
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub", false);
@@ -14393,7 +14421,7 @@ mod tests {
                 "carol",
                 Subject::Public,
                 Subject::Public,
-                Some(r#"{"write":["owner","sub:bob"]}"#),
+                Some(r#"{"read":["public"],"write":["owner","sub:bob"]}"#),
                 &[],
             );
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
@@ -14411,7 +14439,13 @@ mod tests {
         /// alice with `$policy.write:["public"]` so only the ACL discriminates: alice is
         /// admitted and carol refused. RED today (the matcher resolves to carol).
         fn f1_owner_matcher_in_write_acl_is_the_objects_owner() {
-            let exec = narrow_fixture("carol", Subject::Public, Subject::Owner, Some(r#"{"write":["public"]}"#), &[]);
+            let exec = narrow_fixture(
+                "carol",
+                Subject::Public,
+                Subject::Owner,
+                Some(r#"{"read":["public"],"write":["public"]}"#),
+                &[],
+            );
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
             let shared = BTreeMap::new();
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "pub", false);
@@ -15405,7 +15439,7 @@ mod tests {
             };
             exec.ctx.registry.insert("h2", "decl", verb_with("carol", props()));
             put_protected(&exec, "h2", "carol", r#"{"read":["public"]}"#, &[("editor", "bob")]);
-            put_protected(&exec, "h2/c", "alice", r#"{"write":["public"]}"#, &[("z", "1")]);
+            put_protected(&exec, "h2/c", "alice", r#"{"read":["public"],"write":["public"]}"#, &[("z", "1")]);
             let dv = verb_with("carol", props());
             let d = super::load_object_snapshot(&exec.ctx, "h2/c", "h2", &dv, &bob());
             let r = exec.ctx.buffered_prop_write_check(
@@ -15468,7 +15502,7 @@ mod tests {
                         )
                     };
                     exec.ctx.registry.insert("d7/1", "edit", mk());
-                    put_protected(&exec, "d7/1", "alice", r#"{"write":["public"]}"#, &[]);
+                    put_protected(&exec, "d7/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                     let mut d = super::load_object_snapshot(&exec.ctx, "d7/1", "d7/1", &mk(), &bob());
                     for (k, v) in [(src, "bob"), ("doc", "x")] {
                         d.instance_attrs.insert(k.into(), v.into());
@@ -15493,7 +15527,7 @@ mod tests {
         fn m295_m1c_conditional_commit_rechecks_the_size_cap() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.instance_attrs.insert("big".into(), serde_json::Value::from("b".repeat(600_000)));
@@ -15620,7 +15654,7 @@ mod tests {
         fn s450_conditional_commit_rechecks_the_size_cap_on_shared_state() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.shared_attrs.insert("big".into(), serde_json::Value::from("b".repeat(600_000)));
@@ -15642,7 +15676,7 @@ mod tests {
                     let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
                     let mut exec = WasmtimeExecutor::new(store).expect("executor");
                     exec.set_atomic_invocation(atomic);
-                    put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+                    put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                     let dv =
                         verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
                     let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
@@ -15671,8 +15705,8 @@ mod tests {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
             exec.set_atomic_invocation(true);
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
-            put_protected(&exec, "m1/2", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/2", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.instance_attrs.insert("ip".into(), "i".into());
@@ -15710,7 +15744,7 @@ mod tests {
                 let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
                 let mut exec = WasmtimeExecutor::new(store).expect("executor");
                 exec.set_atomic_invocation(true);
-                put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+                put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                 let name = prop.name.clone();
                 let bound_to_shared = key.starts_with('@');
                 let dv = verb_with("carol", vec![prop]);
@@ -15727,7 +15761,7 @@ mod tests {
                     cur.insert("other".into(), "o".repeat(600_000).into());
                     exec.ctx.store.put_attrs(key, &cur).expect("concurrent write");
                 } else {
-                    put_protected(&exec, key, "alice", r#"{"write":["owner"]}"#, &[]);
+                    put_protected(&exec, key, "alice", r#"{"read":["public"],"write":["owner"]}"#, &[]);
                 }
 
                 let stored = |k: &str| exec.ctx.store.get_attrs(k).expect("attrs");
@@ -15762,7 +15796,7 @@ mod tests {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
             exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::Objects);
-            put_protected(&exec, "m1/1/c", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1/c", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with(
                 "carol",
                 vec![
@@ -15791,7 +15825,7 @@ mod tests {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
             exec.set_atomic_invocation(true);
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.shared_attrs.insert("big".into(), serde_json::Value::from("b".repeat(600_000)));
@@ -15809,7 +15843,12 @@ mod tests {
         /// `$owner` (alice) can drop bob's buffered write. Mutation check: forcing
         /// `acl_vetoed` to `false` in `persist_object_data` turns this RED.
         fn m295_m8_commit_recheck_vetoes_on_the_declared_acl_alone() {
-            let after = i1_commit_declared(None, ("alice", Some(r#"{"write":["public"]}"#)), Subject::Owner, &bob());
+            let after = i1_commit_declared(
+                None,
+                ("alice", Some(r#"{"read":["public"],"write":["public"]}"#)),
+                Subject::Owner,
+                &bob(),
+            );
             assert!(!after.contains_key("pub"), "the declared owner-only ACL must veto: {after:?}");
         }
         crate::tests::test_support::run_cases!(
@@ -16256,7 +16295,7 @@ mod tests {
             let exec = plain_exec();
             for (path, owned) in [("m1/1", true), ("m2/1", false)] {
                 if owned {
-                    put_protected(&exec, path, "alice", r#"{"write":["public"]}"#, &[]);
+                    put_protected(&exec, path, "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                 } else {
                     let mut attrs = BTreeMap::new();
                     attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
@@ -16290,7 +16329,7 @@ mod tests {
                     attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
                     exec.ctx.store.put_attrs(&path, &attrs).expect("seed");
                 } else {
-                    put_protected(&exec, &path, "alice", r#"{"write":["public"]}"#, &[]);
+                    put_protected(&exec, &path, "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                 }
                 let dv =
                     verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
