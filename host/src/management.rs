@@ -3804,7 +3804,15 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
                         p.name
                     ));
                 }
-                if Subject::try_parse(m).is_none_or(|s| s.has_blank_name()) {
+                let known = Subject::try_parse(m);
+                if known.as_ref().is_some_and(Subject::has_blank_name) {
+                    return Err(format!(
+                        "property '{}': matcher '{}' for 'acl.{key}' has an empty name",
+                        p.name,
+                        esc(m)
+                    ));
+                }
+                if known.is_none() {
                     return Err(format!(
                         "property '{}': invalid matcher '{}' for 'acl.{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v|prop:<name>)",
                         p.name,
@@ -4265,6 +4273,16 @@ mod parse_props_tests {
             }
         }
         assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
+    }
+
+    #[test]
+    fn a_matcher_with_no_name_is_refused_for_that_reason() {
+        for matcher in ["sub:", "role:  ", "group:", "scope:", "claim:=v"] {
+            let err = props_with_acl(serde_json::json!({"read": [matcher]})).expect_err(matcher);
+            assert!(err.contains("empty name"), "{matcher:?}: {err}");
+        }
+        let err = props_with_acl(serde_json::json!({"read": ["rol:"]})).expect_err("an unknown kind");
+        assert!(err.contains("invalid matcher") && !err.contains("empty name"), "{err}");
     }
 
     #[test]

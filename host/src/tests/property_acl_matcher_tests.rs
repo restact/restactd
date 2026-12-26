@@ -82,6 +82,10 @@ impl Fx {
             .header(header::CONTENT_TYPE, content_type)
             .body(Body::from(body))
             .expect("request");
+        self.send(req).await
+    }
+
+    async fn send(&self, req: Request<Body>) -> Reply {
         let resp = crate::build_router(self.st.clone(), Vec::new()).oneshot(req).await.expect("response");
         let status = resp.status();
         let etag = resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -98,6 +102,18 @@ impl Fx {
 
     async fn put(&self, body: &str) -> Reply {
         self.call("PUT", &format!("/act/{VERB}/props"), "application/json", body.as_bytes().to_vec()).await
+    }
+
+    async fn put_if(&self, tag: &str, body: &str) -> Reply {
+        let req = Request::builder()
+            .method("PUT")
+            .uri(format!("/act/{VERB}/props"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::IF_MATCH, tag)
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        self.send(req).await
     }
 
     async fn get(&self) -> Reply {
@@ -305,4 +321,42 @@ async fn a_get_props_answer_holding_an_unknown_matcher_is_refused_when_sent_back
         }
     }
     none_failed(failed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conditional_put_is_judged_on_the_tag_first_and_then_on_its_matchers() {
+    for backend in Backend::ALL {
+        let n = backend.name();
+        let dir = tempfile::tempdir().unwrap();
+        let fx =
+            seeded(backend, dir.path(), json!([decl("p", json!({"read": ["rol:admin"], "write": ["owner"]}))])).await;
+        let shown = fx.get().await;
+        let tag = shown.etag.clone().expect("a tag");
+        let before = fx.stored();
+        let r = fx.put_if(&tag, &shown.text).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] the current tag: {}", r.text);
+        let r = fx.put_if("\"stale\"", &shown.text).await;
+        assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "[{n}] a stale tag: {}", r.text);
+        assert_eq!(fx.stored(), before, "[{n}] a refused write stored something");
+        let good = json!({"dataProperties": [{"name": "p", "acl": {"read": ["role:admin"]}}]}).to_string();
+        let r = fx.put_if(&tag, &good).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] the corrected declaration: {}", r.text);
+        assert_eq!(r.etag, fx.get().await.etag, "[{n}] the write and the next read give one tag");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_declarations_of_a_verb_show_an_unknown_stored_matcher() {
+    for backend in Backend::ALL {
+        let n = backend.name();
+        let dir = tempfile::tempdir().unwrap();
+        let fx =
+            seeded(backend, dir.path(), json!([decl("p", json!({"read": ["rol:admin"], "write": ["owner"]}))])).await;
+        assert!(fx.get().await.text.contains("rol:admin"), "[{n}] the control");
+        for uri in [format!("/act/{VERB}/meta"), format!("/act/{VERB}/policy"), "/.well-known/restact".to_string()] {
+            let r = fx.call("GET", &uri, "application/json", Vec::new()).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] {uri}: {}", r.text);
+            assert!(!r.text.contains("rol:admin"), "[{n}] {uri} shows the stored word");
+        }
+    }
 }

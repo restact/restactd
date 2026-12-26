@@ -503,8 +503,8 @@ pub fn parse_verb_subjects(tokens: &[String]) -> Vec<Subject> {
     tokens.iter().map(|s| Subject::parse_verb(s)).collect()
 }
 
-/// Render matchers back to wire tokens, dropping [`Subject::Never`] (which has no
-/// round-trippable token and can only arise from a corrupt persisted record).
+/// Render matchers back to wire tokens, dropping [`Subject::Never`]: a stored word this host does not know
+/// matches nobody, and only the verb's own declarations show it ([`render_stored_subjects`]).
 pub fn render_subjects(subs: &[Subject]) -> Vec<String> {
     subs.iter().filter(|s| !matches!(s, Subject::Never(_))).map(|s| s.as_token()).collect()
 }
