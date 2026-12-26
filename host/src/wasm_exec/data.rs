@@ -542,7 +542,10 @@ impl WasmtimeExecutor {
             };
             // The effective view names who may publish only where there is a topic (ADR-0223 D10).
             if !raw && self.ctx.events_enabled {
-                record.publish = Some(eff.publish_list().unwrap_or_else(|| self.ctx.publish_default.as_ref().clone()));
+                let Ok(list) = eff.publish_list() else {
+                    return Ok(None); // as for an unresolvable source
+                };
+                record.publish = Some(list.unwrap_or_else(|| self.ctx.publish_default.as_ref().clone()));
             }
             // The additive `source` field (ADR-0062) reports governance: `"self"`,
             // `"default"`, or the governing anchor's path. Emitted ONLY when the
@@ -6124,6 +6127,9 @@ impl std::ops::Deref for CtxAttrs<'_> {
     }
 }
 
+/// The record that governs an object cannot be read, so nothing it would say is in force.
+struct UnreadablePolicy;
+
 /// The effective object policy for a path (ADR-0062): the record that governs
 /// plus the identity its `owner`/`prop:` matchers resolve against (the object's
 /// own for a self/default policy, the ANCHOR's for an inherited one). Borrows the
@@ -6139,13 +6145,17 @@ pub(crate) struct EffectivePolicy<'a> {
 
 impl<'a> EffectivePolicy<'a> {
     /// The governing record's `publish` list (ADR-0223 D6): the own `$policy` or the anchor's, taken whole.
-    /// `None` leaves the host default in force.
-    fn publish_list(&self) -> Option<crate::policy::PublishList> {
+    /// `Ok(None)` leaves the host default in force; an unreadable record leaves nothing in force.
+    fn publish_list(&self) -> Result<Option<crate::policy::PublishList>, UnreadablePolicy> {
         match self.source {
-            PolicySource::SelfPolicy | PolicySource::Inherited(_) => {
-                self.ctx_attrs.str_of("$policy").and_then(crate::store::parse_object_policy)?.publish
-            }
-            PolicySource::Default | PolicySource::Unresolvable => None,
+            PolicySource::SelfPolicy | PolicySource::Inherited(_) => self
+                .ctx_attrs
+                .str_of("$policy")
+                .and_then(crate::store::parse_object_policy)
+                .map(|record| record.publish)
+                .ok_or(UnreadablePolicy),
+            PolicySource::Default => Ok(None),
+            PolicySource::Unresolvable => Err(UnreadablePolicy),
         }
     }
 

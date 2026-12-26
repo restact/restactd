@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
-use crate::store::{FsStore, MemStore, Store};
+use crate::store::{Attrs, FsStore, MemStore, Store};
 use crate::tests::compile_deploy_tests::wat_unique;
 use crate::tests::grants_tests::{backends, token, uniq, Backend, Scratch, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
@@ -59,9 +59,11 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, bearer: &str, ctype: 
 struct Cfg {
     inherit: bool,
     events: bool,
+    /// The operator default; `None` is the built-in one.
+    default: Option<&'static str>,
 }
 
-const PLAIN: Cfg = Cfg { inherit: false, events: true };
+const PLAIN: Cfg = Cfg { inherit: false, events: true, default: None };
 
 /// One store behind one executor backend. alice owns what the cases create.
 struct Rig {
@@ -84,6 +86,9 @@ fn rigs(cfg: Cfg) -> (Vec<Backend>, Vec<Rig>) {
             let mut inner = WasmtimeExecutor::new(b.store.clone()).expect("executor");
             inner.set_policy_inheritance(cfg.inherit);
             inner.set_events_enabled(cfg.events);
+            if let Some(text) = cfg.default {
+                inner.set_publish_default(text).expect("publish default");
+            }
             let exec: Arc<dyn Executor> = if process {
                 let mut pe = ProcessExecutor::new(inner, None).expect("process executor");
                 pe.set_confinement(None);
@@ -211,6 +216,11 @@ fn refused() -> Vec<(&'static str, Value)> {
         ("a code of 513 bytes", json!([{"code": sized("sub:", 513, ""), "principal": "owner"}])),
         ("a verb of 513 bytes", json!([{"code": "owner", "verb": sized("rooms/", 513, ":say")}])),
         ("a principal of 513 bytes", json!([{"code": "owner", "principal": sized("sub:", 513, "")}])),
+        ("sub: with a blank name", json!(["sub: "])),
+        ("code sub: with a blank name", json!(["code:sub: "])),
+        ("a code with a blank id", json!([{"code": "sub: ", "principal": "owner"}])),
+        ("a principal with a blank name", json!([{"code": "owner", "principal": "role: "}])),
+        ("claim: with a blank name", json!(["claim: =red"])),
         ("an unknown matcher", json!(["everybody"])),
         ("an unknown matcher after a good one", json!(["owner", "everybody"])),
         ("an empty string", json!([""])),
@@ -745,6 +755,79 @@ async fn below_an_anchor_the_effective_view_shows_the_anchors_publish_list_or_th
                 let raw = r.meta(rest, true).await;
                 if raw.get("publish").is_some() {
                     failures.push(format!("{at}: the raw view of {rest} shows {}", raw["publish"]));
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
+#[tokio::test]
+async fn another_operator_default_shows_in_the_effective_view_only() {
+    let (_keep, rigs) = rigs(Cfg { default: Some("public"), ..PLAIN });
+    let mut failures = Vec::new();
+    for r in &rigs {
+        r.must_put("bare", json!({"k": "v"})).await;
+        let effective = r.meta("bare", false).await;
+        if effective["publish"] != json!(["public"]) {
+            failures.push(format!("[{}] the effective view shows {}", r.name, effective["publish"]));
+        }
+        let raw = r.meta("bare", true).await;
+        if raw.get("publish").is_some() {
+            failures.push(format!("[{}] the raw view shows {}", r.name, raw["publish"]));
+        }
+    }
+    report(failures);
+}
+
+#[tokio::test]
+async fn a_bad_operator_default_is_refused() {
+    let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+    let once = r#"[{"code":"owner","verb":"rooms/{id}:say"}]"#;
+    assert_eq!(exec.set_publish_default(once), Ok(()), "control");
+    let twice = r#"[{"code":"owner","verb":"rooms/{id}:say","verb":"rooms/{id}:add"}]"#;
+    for bad in ["everybody", "[]", "sub: ", twice] {
+        assert!(exec.set_publish_default(bad).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_stored_publish_list_that_cannot_be_read_is_refused_never_the_default() {
+    let (_keep, rigs) = rigs(Cfg { inherit: true, default: Some("public"), ..PLAIN });
+    // The first member makes the control: a record that is unreadable for another reason.
+    let members = [("bogus", json!([])), ("publish", json!([])), ("publish", Value::Null)];
+    let mut failures = Vec::new();
+    for r in &rigs {
+        for anchored in [false, true] {
+            let mut control = Vec::new();
+            for (i, (member, value)) in members.iter().enumerate() {
+                let holder = format!("unreadable-{anchored}-{i}");
+                let target = if anchored { format!("{holder}/child") } else { holder.clone() };
+                let mut policy = json!({"read": ["public"], "inherit": anchored});
+                policy[*member] = value.clone();
+                let mut attrs = Attrs::new();
+                attrs.insert("$owner".into(), "alice".into());
+                attrs.insert("k".into(), "v".into());
+                if anchored {
+                    r.must_put(&target, json!({"k": "v"})).await;
+                }
+                attrs.insert("$policy".into(), policy.to_string().into());
+                r.store.put_attrs(&r.path(&holder), &attrs).expect("store write");
+
+                let mut answers = Vec::new();
+                for query in ["", "?meta=policy", "?meta=policy&raw=1"] {
+                    let uri = format!("/act/{}{query}", r.path(&target));
+                    let got = send(&r.st, "GET", &uri, &r.alice, JSON, Vec::new()).await;
+                    answers.push((got.status, got.code().to_string()));
+                }
+                let at = format!("[{}] anchored={anchored} {member}={value}", r.name);
+                if i == 0 {
+                    if answers.iter().any(|(status, _)| status.is_success()) {
+                        failures.push(format!("{at}: the control was answered {answers:?}"));
+                    }
+                    control = answers;
+                } else if answers != control {
+                    failures.push(format!("{at}: answered {answers:?}, an unreadable policy {control:?}"));
                 }
             }
         }

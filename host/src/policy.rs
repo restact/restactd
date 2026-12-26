@@ -799,7 +799,8 @@ impl PublishList {
     pub fn parse_default(text: &str) -> Result<Self, String> {
         let text = text.trim();
         let value = if text.starts_with('[') {
-            serde_json::from_str(text).map_err(|e| format!("not a JSON array: {e}"))?
+            // Strict, so a repeated member is refused as on the data plane.
+            crate::strict_json::from_slice(text.as_bytes()).map_err(|e| format!("not a JSON array: {e}"))?
         } else {
             serde_json::Value::Array(text.split(',').map(|s| s.trim().into()).collect())
         };
@@ -847,7 +848,7 @@ fn publish_principal(text: &str) -> Result<Subject, String> {
     match Subject::parse(text) {
         Subject::Never => Err(format!("'{}' is not a subject matcher", quoted(text))),
         Subject::Sub(v) | Subject::Role(v) | Subject::Group(v) | Subject::Scope(v) | Subject::Claim(v, _)
-            if v.is_empty() =>
+            if v.trim().is_empty() =>
         {
             Err(format!("'{}' has no name", quoted(text)))
         }
@@ -858,7 +859,7 @@ fn publish_principal(text: &str) -> Result<Subject, String> {
 /// The author part of a code entry: `owner` or `sub:<id>`.
 fn code_author(text: &str) -> Result<CodeAuthor, String> {
     match text.strip_prefix("sub:") {
-        Some(id) if !id.is_empty() => Ok(CodeAuthor::Sub(id.to_string())),
+        Some(id) if !id.trim().is_empty() => Ok(CodeAuthor::Sub(id.to_string())),
         _ if text == "owner" => Ok(CodeAuthor::Owner),
         _ => Err(format!("'{}' is not a code author (owner or sub:<id>)", quoted(text))),
     }
