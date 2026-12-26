@@ -988,7 +988,7 @@ fn reads_to_remove(
 fn stored_props(state: &AppState, route: &str) -> Option<Vec<store::PropertyDefRecord>> {
     let rec = state.store.deployment(&crate::registry::canonical_route(route)).ok().flatten()?;
     let defs = rec.data_properties.iter().filter(|p| !crate::wasm_exec::props::is_reserved_property(&p.name));
-    Some(defs.map(|p| store::PropertyDefRecord::from_def(&p.to_def())).collect())
+    Some(defs.map(|p| store::PropertyDefRecord::as_stored(&p.to_def())).collect())
 }
 
 /// Whether [`opens_reserved_verb`] reads the store for `route`: the registry alone says so.
@@ -3489,17 +3489,6 @@ fn property_op_locked(
                 Ok(p) => p,
                 Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
             };
-            // ADR-0108 D7: `readers:` is verb-policy only; a property ACL refuses it.
-            if let Some(p) =
-                props.iter().find(|p| p.acl.read.iter().chain(&p.acl.write).any(|t| t.trim().starts_with("readers:")))
-            {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    format!("property '{}': readers: matchers apply only to verb policy, not property ACLs", p.name),
-                    route,
-                );
-            }
             if reset_waits {
                 return crate::admin::reset_refusal(route);
             }
@@ -3964,7 +3953,7 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
     if props.len() > MAX_DECLARED_PROPS {
         return Err(format!("props exceed {MAX_DECLARED_PROPS} declarations (got {})", props.len()));
     }
-    for p in &props {
+    for (p, raw) in props.iter().zip(arr.as_array().into_iter().flatten()) {
         if p.name.len() > MAX_PROP_NAME_BYTES {
             return Err(format!("property name exceeds {MAX_PROP_NAME_BYTES} bytes (got {})", p.name.len()));
         }
@@ -3990,6 +3979,37 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
                     p.name,
                     m.len()
                 ));
+            }
+            // A list left out takes the default; one that is sent names at least one matcher.
+            if list.is_empty() && raw.get("acl").and_then(|acl| acl.get(key)).is_some() {
+                return Err(format!(
+                    "property '{}': acl.{key} must list at least one matcher (leave it out for the default)",
+                    p.name
+                ));
+            }
+            for m in list {
+                // ADR-0108 D7: `readers:` is verb-policy only.
+                if m.trim().starts_with("readers:") {
+                    return Err(format!(
+                        "property '{}': readers: matchers apply only to verb policy, not property ACLs",
+                        p.name
+                    ));
+                }
+                let known = Subject::try_parse(m);
+                if known.as_ref().is_some_and(Subject::has_blank_name) {
+                    return Err(format!(
+                        "property '{}': matcher '{}' for 'acl.{key}' has an empty name",
+                        p.name,
+                        esc(m)
+                    ));
+                }
+                if known.is_none() {
+                    return Err(format!(
+                        "property '{}': invalid matcher '{}' for 'acl.{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v|prop:<name>)",
+                        p.name,
+                        esc(m)
+                    ));
+                }
             }
         }
     }
@@ -4384,7 +4404,7 @@ mod parse_props_tests {
     #[test]
     fn the_object_forms_of_a_declaration_and_its_acl_parse() {
         let got = parse_props_body(
-            br#"{"dataProperties":[{"name":"a"},{"name":"b","acl":{}},{"name":"c","acl":{"read":["sub:alice"]}},{"name":"d","final":true,"default":[1,[2]],"acl":{"read":[],"write":["owner"]}}]}"#,
+            br#"{"dataProperties":[{"name":"a"},{"name":"b","acl":{}},{"name":"c","acl":{"read":["sub:alice"]}},{"name":"d","final":true,"default":[1,[2]],"acl":{"write":["owner"]}}]}"#,
         )
         .expect("object forms");
         assert_eq!(got.len(), 4);
@@ -4394,6 +4414,84 @@ mod parse_props_tests {
         assert_eq!(got[2].acl.read, ["sub:alice"]);
         assert_eq!(got[3].acl.write, ["owner"]);
         assert_eq!(got[3].default, Some(serde_json::json!([1, [2]])));
+    }
+
+    fn props_with_acl(acl: serde_json::Value) -> Result<Vec<crate::store::PropertyDefRecord>, String> {
+        let body = serde_json::json!({"dataProperties": [{"name": "p", "acl": acl}]});
+        parse_props_body(body.to_string().as_bytes())
+    }
+
+    #[test]
+    fn an_unknown_matcher_or_one_with_no_name_is_refused() {
+        // (the matcher, how the refusal quotes it)
+        let cases = [
+            ("rol:admin", "rol:admin"),
+            ("Owner", "Owner"),
+            ("claim:x", "claim:x"),
+            ("prop:$x", "prop:$x"),
+            ("prop:", "prop:"),
+            ("", ""),
+            ("sub:", "sub:"),
+            ("role:", "role:"),
+            ("group:", "group:"),
+            ("scope:", "scope:"),
+            ("claim:=v", "claim:=v"),
+            ("claim:   =v", "claim:"),
+            ("sub:   ", "sub:"),
+            ("role:  ", "role:"),
+            ("group: ", "group:"),
+            ("scope: ", "scope:"),
+            ("rol\n:x", r"rol\n:x"),
+        ];
+        let mut failed = Vec::new();
+        for key in ["read", "write"] {
+            for (matcher, named) in cases {
+                let mut acl = serde_json::Map::new();
+                acl.insert(key.to_string(), serde_json::json!(["public", matcher]));
+                let action = format!("acl.{key}");
+                match props_with_acl(acl.into()) {
+                    Ok(_) => failed.push(format!("{action} {matcher:?}: accepted")),
+                    Err(e) => {
+                        let ok = e.contains("'p'")
+                            && e.contains(&action)
+                            && e.contains(named)
+                            && !e.contains(char::is_control);
+                        if !ok {
+                            failed.push(format!("{action} {matcher:?}: {e:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
+    }
+
+    #[test]
+    fn a_matcher_with_no_name_is_refused_for_that_reason() {
+        for matcher in ["sub:", "role:  ", "group:", "scope:", "claim:=v"] {
+            let err = props_with_acl(serde_json::json!({"read": [matcher]})).expect_err(matcher);
+            assert!(err.contains("empty name"), "{matcher:?}: {err}");
+        }
+        let err = props_with_acl(serde_json::json!({"read": ["rol:"]})).expect_err("an unknown kind");
+        assert!(err.contains("invalid matcher") && !err.contains("empty name"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_acl_list_is_refused() {
+        for key in ["read", "write"] {
+            let mut acl = serde_json::Map::new();
+            acl.insert(key.to_string(), serde_json::json!([]));
+            let err = props_with_acl(acl.into()).expect_err(key);
+            assert!(err.contains("'p'") && err.contains(&format!("acl.{key}")), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn every_known_matcher_form_is_accepted() {
+        let known = ["public", "owner", "sub:a", "role:r", "group:g", "scope:s", "claim:k=v", "claim:k=", "prop:for"];
+        let got = props_with_acl(serde_json::json!({"read": known, "write": known})).expect("known matchers");
+        assert_eq!(got[0].acl.read, known);
+        assert_eq!(got[0].acl.write, known);
     }
 
     #[test]
