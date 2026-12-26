@@ -101,12 +101,13 @@ pub(crate) struct ParentSite<'a> {
     tickets: HashMap<u64, Ticket>,
     issued: u64,
     root: Root,
+    cut_in_hook: bool,
 }
 
 impl<'a> ParentSite<'a> {
     pub(crate) fn new(registry: Arc<SiteRegistry>, exec: &'a WasmtimeExecutor, mut asked: Asked) -> Self {
         asked.route = asked.route.trim_start_matches('/').to_string();
-        Self { registry, exec, asked, tickets: HashMap::new(), issued: 0, root: Root::Unjudged }
+        Self { registry, exec, asked, tickets: HashMap::new(), issued: 0, root: Root::Unjudged, cut_in_hook: false }
     }
 
     /// The head of the `checked request` frame that `request` follows.
@@ -163,6 +164,8 @@ impl<'a> ParentSite<'a> {
                 return Ok(judge_answer(head.id, Verdict::Failed));
             };
             answer.headers = shown(&sent.headers, &served);
+        } else if let (true, Judged::Response(answer)) = (head.root, &mut judged) {
+            answer.headers = shown(&answer.headers, &served);
         }
         // Kept of a root's answer to hold the reply to it.
         let root_answer = head.root.then_some(&judged).and_then(|judged| {
@@ -180,19 +183,20 @@ impl<'a> ParentSite<'a> {
         let deadline = hook_deadline(head.left_ms, kill_at);
         let registry = self.registry.clone();
         let (route, media_type) = (head.route, head.media_type);
-        let verdict = on_helper(kill_at, move || {
-            let Some(covering) = registry.covering(&route, bare_read) else { return Verdict::Failed };
-            let route = route.trim_start_matches('/');
-            let judge = Judge { covering, route, caller: &caller, sender: sender.as_deref(), asking: None };
-            let media_type = Some(media_type.as_str());
-            verdict(match &judged {
-                Judged::Function => judge.function(&bytes, media_type, deadline, prepared),
-                Judged::Action => judge.action(&bytes, media_type, deadline).map(drop),
-                Judged::Response(answer) => judge.response(&bytes, media_type, answer, deadline).map(drop),
-                Judged::Error { code, message } => judge.error(code, message, deadline),
-            })
-        })?
-        .unwrap_or(Verdict::Failed);
+        let verdict = self
+            .run_hook(kill_at, move || {
+                let Some(covering) = registry.covering(&route, bare_read) else { return Verdict::Failed };
+                let route = route.trim_start_matches('/');
+                let judge = Judge { covering, route, caller: &caller, sender: sender.as_deref(), asking: None };
+                let media_type = Some(media_type.as_str());
+                verdict(match &judged {
+                    Judged::Function => judge.function(&bytes, media_type, deadline, prepared),
+                    Judged::Action => judge.action(&bytes, media_type, deadline).map(drop),
+                    Judged::Response(answer) => judge.response(&bytes, media_type, answer, deadline).map(drop),
+                    Judged::Error { code, message } => judge.error(code, message, deadline),
+                })
+            })?
+            .unwrap_or(Verdict::Failed);
         if let Some(answer) = root_answer {
             self.root = if verdict == Verdict::Accepted { Root::Accepted(answer) } else { Root::NotAccepted };
         }
@@ -216,7 +220,7 @@ impl<'a> ParentSite<'a> {
         let registry = self.registry.clone();
         let exec = self.exec.site_ctx();
         let route = head.route.clone();
-        let said = on_helper(kill_at, move || {
+        let said = self.run_hook(kill_at, move || {
             let covering = registry.covering(&route, bare_read).ok_or_else(judge::check_failed)?;
             let route = route.trim_start_matches('/');
             let judge = Judge { covering, route, caller: &caller, sender: sender.as_deref(), asking: None };
@@ -276,22 +280,33 @@ impl<'a> ParentSite<'a> {
         })
     }
 
-    /// Holds a result's kind to the server's record: the root's as read before the worker started, a composed call's
-    /// as the registry has it now. An error has no kind of its own.
+    /// Runs a hook as [`on_helper`] does and keeps whether the call's time ran out inside it.
+    fn run_hook<R: Send + 'static>(
+        &mut self,
+        kill_at: Instant,
+        hook: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<Option<R>, ExchangeError> {
+        let ran = on_helper(kill_at, hook);
+        self.cut_in_hook = ran.is_err();
+        ran
+    }
+
+    /// Whether the exchange ended because a hook was still running when its time was up.
+    pub(crate) fn cut_in_hook(&self) -> bool {
+        self.cut_in_hook
+    }
+
+    /// Holds the root's kind to the server's record, as read before the worker started. An error has no kind of its
+    /// own, and a composed result ends in the worker, so a redeploy during the call must not fail it here.
     fn check_kind(&self, head: &JudgeHead) -> Result<(), ExchangeError> {
-        if head.kind == SiteKind::Error {
+        if !head.root || head.kind == SiteKind::Error {
             return Ok(());
         }
-        let known = match head.root {
-            true => Some(self.asked.kind),
-            // A route the registry does not resolve has no kind to compare.
-            false => self.exec.resolve_call(&head.route).ok().map(|(dv, _)| kind_of(&dv)),
-        };
-        if known.is_some_and(|kind| kind != head.kind) {
+        if head.kind != self.asked.kind {
             return Err(violation("a result of another kind than its route's"));
         }
         // A worker asks about an action's or a response's answer only when a hook rules it.
-        if head.root && matches!(head.kind, SiteKind::Action | SiteKind::Response) && !self.judges_root(head.kind) {
+        if matches!(head.kind, SiteKind::Action | SiteKind::Response) && !self.judges_root(head.kind) {
             return Err(violation("a result that no hook of its kind judges"));
         }
         Ok(())

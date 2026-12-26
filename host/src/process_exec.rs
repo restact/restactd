@@ -1754,7 +1754,7 @@ impl ProcessExecutor {
                     }
                 }
                 // A worker that had ended by itself before a hook's time ran out failed; the call is not late.
-                let ended_in_hook = site.is_some() && exit_status.is_some();
+                let ended_in_hook = site.as_ref().is_some_and(|s| s.cut_in_hook()) && exit_status.is_some();
                 // The worker is gone: retire the parent's cached object-index parse BEFORE anything a client
                 // could observe depends on it.
                 reap.fire();
@@ -10670,14 +10670,13 @@ mod tests {
                 assert!(is_500(&got), "{got:?}");
                 assert!(seen.lock().unwrap().is_empty(), "a hook ran");
             }
-            fn a_composed_result_of_another_kind_than_its_route() {
+            fn the_control_a_composed_result_of_a_kind_its_route_had_before_a_redeploy() {
                 let below = JudgeHead { root: false, ..head(SiteKind::Function, OCTETS) };
                 let frames = [judge(&below, b"x"), judge(&head(SiteKind::Action, OCTETS), b"framed ok"), reply()];
                 let seen = Seen::default();
                 let (pe, _d) = sited(&checked(&seen, true), &frames, STAY);
-                let got = run(&pe);
-                assert!(is_500(&got), "{got:?}");
-                assert!(seen.lock().unwrap().is_empty(), "a hook ran");
+                assert_eq!(run(&pe).expect("only the root's kind is held to the record"), b"framed ok");
+                assert_eq!(seen.lock().unwrap().len(), 2, "both results are judged");
             }
             fn a_root_that_every_check_leaves_out() {
                 let b = HostBuilder::new().register_site_check(
@@ -10702,7 +10701,7 @@ mod tests {
             }
             crate::tests::test_support::run_cases!(
                 a_root_of_another_kind_than_its_route,
-                a_composed_result_of_another_kind_than_its_route,
+                the_control_a_composed_result_of_a_kind_its_route_had_before_a_redeploy,
                 a_root_that_every_check_leaves_out,
                 an_ok_reply_where_a_preparation_covers_an_action,
             );
