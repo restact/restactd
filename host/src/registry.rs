@@ -261,6 +261,9 @@ pub struct DeployedVerb {
     /// Who wrote the current code (ADR-0196 D3), from the record's writer fields. `NotOwner` for a native verb, which the
     /// lent-authority check never reads.
     pub code_writer: CodeWriter,
+    /// Anonymous owns it and no named principal replaced its code, so a `code:` publish entry takes it as
+    /// the owner's (ADR-0223 D3). The lent-authority check never reads this.
+    pub anonymous_code: bool,
     /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
     /// but its code could not be read, so it never runs (ADR-0016).
     pub code_fault: Option<CodeFault>,
@@ -1962,6 +1965,7 @@ mod tests {
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
+            anonymous_code: false,
             http: None,
             sha256: "deadbeef".into(),
             kind,

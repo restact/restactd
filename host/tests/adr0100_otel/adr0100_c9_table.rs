@@ -128,6 +128,8 @@ fn c9_pin3b_exported_instruments_match_their_d5_rows() {
     ]);
     let who = Some("c9-table-user");
     assert_eq!(deploy_js(&host, who, "c9ws/{id}:touch", "action", PUBLISH_JS), 201, "deploy fixture verb");
+    let topic = call(&host, "PUT", "/act/c9ws/w1", who, Some("application/json"), r#"{"k":"v"}"#);
+    assert_eq!(topic, 201, "PUT the topic object");
     for i in 0..3 {
         assert_eq!(call(&host, "POST", "/act/c9ws/w1:touch", who, None, "x"), 200, "invoke #{i}");
     }

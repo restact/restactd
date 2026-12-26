@@ -68,6 +68,7 @@ fn declare(exec: &WasmtimeExecutor, root: &str, name: &str, read: Subject, defau
         declared: Default::default(),
         owner_authored: false,
         code_writer: crate::registry::CodeWriter::NotOwner,
+        anonymous_code: false,
         http: None,
         sha256: "deadbeef".into(),
         kind: VerbKind::Function,

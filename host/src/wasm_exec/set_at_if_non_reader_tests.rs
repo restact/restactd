@@ -52,6 +52,7 @@ fn declare_with(
         declared: Default::default(),
         owner_authored: false,
         code_writer: crate::registry::CodeWriter::NotOwner,
+        anonymous_code: false,
         sha256: "deadbeef".into(),
         kind: VerbKind::Function,
         limits: Limits::default(),

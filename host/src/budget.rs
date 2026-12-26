@@ -1032,6 +1032,7 @@ fn birth_row(
         write: vec!["owner".to_string()],
         delete: vec!["owner".to_string()],
         inherit: false,
+        publish: None,
     };
     let policy_json = serde_json::to_string(&policy)
         .map_err(|e| InvokeError::Trap(format!("the row's birth `$policy` failed to serialize: {e}")))?;

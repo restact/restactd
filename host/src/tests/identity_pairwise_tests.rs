@@ -1539,6 +1539,10 @@ async fn idpw_native_keyless_refuses_later_effects() {
             let (bound, foreign, topic) = (uniq("idpwfx"), uniq("idpwfxforeign"), uniq("idpwfxtopic"));
             w.obj(&ct, &format!("natfx/{bound}")).await;
             w.obj(&ct, &foreign).await;
+            // The verb runs as its owner, carol, who owns the topic. A store write puts no onCreate in the ring.
+            let topic_attrs: crate::store::Attrs =
+                [("k".to_string(), json!("v")), ("$owner".to_string(), json!("carol"))].into_iter().collect();
+            b.store.put_attrs(&topic, &topic_attrs).expect("store the topic object");
             let r = w
                 .req(
                     "POST",
