@@ -206,7 +206,13 @@ async fn own_object_non_owner_refused_whatever_value() {
         let o = uniq("o");
         let st = state_on(be.store.clone());
         let (alice, bob) = (token("alice"), token("bob"));
-        create_obj(&st, &format!("/act/{o}/4"), &alice, json!({"$policy": {"write": ["owner", "sub:bob"]}})).await;
+        create_obj(
+            &st,
+            &format!("/act/{o}/4"),
+            &alice,
+            json!({"$policy": {"read": ["public"], "write": ["owner", "sub:bob"]}}),
+        )
+        .await;
         for v in ["bob", "alice"] {
             let r = call(&st, "PUT", &format!("/act/{o}/4"), Some(&bob), Some(json!({"$owner": v}))).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] bob names {v}: {}", be.name, r.text);
@@ -846,7 +852,7 @@ async fn f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller() {
             "PUT",
             &format!("/act/{nn}/7"),
             Some(&carol),
-            Some(json!({"k": "v", "$policy": {"write": ["owner"]}})),
+            Some(json!({"k": "v", "$policy": {"read": ["public"], "write": ["owner"]}})),
         )
         .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] creating write with $policy: {}", be.name, r.text);
@@ -861,7 +867,14 @@ async fn f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_calle
         let nn = uniq("nn");
         let st = anon_state_on(be.store.clone());
         seed_ownerless(&st, &format!("{nn}/8"));
-        let r = call(&st, "PUT", &format!("/act/{nn}/8"), None, Some(json!({"$policy": {"write": ["owner"]}}))).await;
+        let r = call(
+            &st,
+            "PUT",
+            &format!("/act/{nn}/8"),
+            None,
+            Some(json!({"$policy": {"read": ["public"], "write": ["owner"]}})),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
         assert!(
             st.store.get_attrs(&format!("{nn}/8")).unwrap().contains_key("$policy"),
@@ -929,7 +942,7 @@ async fn f1_m6_bearer_with_sub_anonymous_is_refused() {
             "PUT",
             &format!("/act/{nn}/10"),
             Some(&token("mallory")),
-            Some(json!({"$policy": {"write": ["owner"]}})),
+            Some(json!({"$policy": {"read": ["public"], "write": ["owner"]}})),
         )
         .await;
         assert_eq!(c.status, StatusCode::FORBIDDEN, "[{}] control: a non-owner's policy rewrite: {}", be.name, c.text);
@@ -938,7 +951,7 @@ async fn f1_m6_bearer_with_sub_anonymous_is_refused() {
             "PUT",
             &format!("/act/{nn}/10"),
             Some(&token("anonymous")),
-            Some(json!({"$policy": {"write": ["owner"]}})),
+            Some(json!({"$policy": {"read": ["public"], "write": ["owner"]}})),
         )
         .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] {}", be.name, r.text);
@@ -1023,9 +1036,14 @@ async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
         )
         .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] F5 control: {}", be.name, r.text);
-        let r =
-            call(&st, "PUT", &format!("/act/{lp}/1"), Some(&mallory), Some(json!({"$policy": {"write": ["public"]}})))
-                .await;
+        let r = call(
+            &st,
+            "PUT",
+            &format!("/act/{lp}/1"),
+            Some(&mallory),
+            Some(json!({"$policy": {"read": ["public"], "write": ["public"]}})),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] control: {}", be.name, r.text);
 
         seed_dollar_declarations(&st, &format!("{lp}/{{id}}:v"));

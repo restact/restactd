@@ -434,7 +434,7 @@ cas_and_self_path_matrix() {
     spair="$(printf '%s\n%s\n' "$sc1" "$sc2" | sort | tr '\n' ' ')"
     case "$spair" in "200 412 ") ok "[$p] at most one of two concurrent setAtIf writers succeeded ($sc1 $sc2)";; *) bad "[$p] concurrent setAtIf not {200,412} — got $sc1 $sc2";; esac
 
-    code "[$p] PUT pol/conc with delete=sub:nobody" 201 -X PUT -H "$JA" --data '{"a":"1","$policy":{"delete":["sub:nobody"]}}' "$B/act/pol/conc"
+    code "[$p] PUT pol/conc with delete=sub:nobody" 201 -X PUT -H "$JA" --data '{"a":"1","$policy":{"read":["public"],"delete":["sub:nobody"]}}' "$B/act/pol/conc"
     code "[$p] DELETE pol/conc denied" 403 -X DELETE "$B/act/pol/conc"
     code "[$p] deploy pol:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$POL_CONC" "$B/act/modules?verb=pol:conc&kind=action&lang=text/javascript&$WALL"
     local pcodes pbad=0
@@ -997,7 +997,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   local R; R="$(curl -gs -w '\n%{http_code}' "${BH[@]}" -X POST "$B/act/dd/1:two")"
   case "$R" in *"property 'doc'"*$'\n'403) ok "[$p] bob may set editor; the guest is refused on doc at the call";; *) bad "[$p] the guest was not refused on doc — got '$R'";; esac
   body  "[$p] doc did not land" '"doc":"orig"' "${AH[@]}" "$B/act/dd/1"
-  code "[$p] alice seeds dd/3" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"write":["public"]}}' "$B/act/dd/3"
+  code "[$p] alice seeds dd/3" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"read":["public"],"write":["public"]}}' "$B/act/dd/3"
   code "[$p] alice seeds dd/3 doc" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"doc":"orig"}' "$B/act/dd/3"
   body  "[$p] control: the stored editor sets doc" 'doc:ok' "${AH[@]}" -X POST --data solo "$B/act/dd/3:two"
   body  "[$p] control: and it landed" 'by-alice' "${AH[@]}" "$B/act/dd/3"

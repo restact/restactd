@@ -29,21 +29,21 @@
       "shape": "globals"
     },
     {
-      "g": 65504,
+      "g": 65503,
       "k": 1,
       "name": "globals x1, largest accepted",
       "restactd": "ok",
       "runner": "ok",
-      "sha256": "6f65f46b4dc5b4de538ae4c621173c5177928082d5ea325bbda4534efe7a8cee",
+      "sha256": "053463886aa5d5da45ee61b0a95dbbe809de18f69164901a0acfb198f930eaa9",
       "shape": "globals"
     },
     {
-      "g": 65505,
+      "g": 65504,
       "k": 1,
       "name": "globals x1, one over",
       "restactd": "invalid-component",
       "runner": "invalid-component",
-      "sha256": "9e0538b3ca76ea540501c9195c24bcf51a04eb8b24a2a0dd5edd3b8abe3831c7",
+      "sha256": "6f65f46b4dc5b4de538ae4c621173c5177928082d5ea325bbda4534efe7a8cee",
       "shape": "globals"
     },
     {
@@ -65,21 +65,21 @@
       "shape": "globals"
     },
     {
-      "f": 32752,
+      "f": 32751,
       "k": 1,
       "name": "escaped functions x1, largest accepted",
       "restactd": "ok",
       "runner": "ok",
-      "sha256": "8e1c6fd1dd4dafdd768b37dc58a601cce36746260d16faec7ae72176371e9796",
+      "sha256": "5ffab41ec74cc818bb4065ab70292e061e96790a1264764ef40edba60dfbffee",
       "shape": "escaped_funcs"
     },
     {
-      "f": 32753,
+      "f": 32752,
       "k": 1,
       "name": "escaped functions x1, one over",
       "restactd": "invalid-component",
       "runner": "invalid-component",
-      "sha256": "d631cd01c9037d8df60c587d07e3af6618051594de8b1a2fc1c8b9d19a655e5b",
+      "sha256": "8e1c6fd1dd4dafdd768b37dc58a601cce36746260d16faec7ae72176371e9796",
       "shape": "escaped_funcs"
     },
     {

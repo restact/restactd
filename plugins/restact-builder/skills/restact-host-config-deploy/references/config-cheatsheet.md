@@ -120,7 +120,9 @@ cached keys can still verify tokens. A token that needs a missing key gets `401`
 | `RESTACT_EVENT_MAX_DATA_BYTES` | `65536` | Cap on one event's data including the `$publisher` stamp; over → `413` `payload-too-large`. Zero or non-numeric refuses boot. |
 | `RESTACT_EVENT_RING_MAX_BYTES` | `4194304` | Per-topic replay-ring (and global durable-log) byte budget, oldest first; also the most one invocation, hooks it fires included, may publish in total (`413`). A resume behind it (or behind a dropped topic or pruned PostgreSQL rows) gets a `gap` event, with no count, on every backend. |
 | `RESTACT_EVENT_TOTAL_MAX_BYTES` | `67108864` | Byte budget across all topics' rings; the globally oldest events go first. Each topic entry also costs a fixed amount; the events held for live subscribers are bounded apart from the rings (the larger of this and `RESTACT_EVENT_RING_MAX_BYTES`; a slower subscriber gets a `gap`), and channel slots by `RESTACT_MAX_SSE_STREAMS`. Under `RESTACT_ISOLATION=process` it also bounds the lifecycle events republished from one worker's reply. Zero or non-numeric refuses boot. |
-| `RESTACT_MAX_SSE_STREAMS` | `256` | Concurrent SSE cap (past → `503`). `0` unbounded. |
+| `RESTACT_MAX_SSE_STREAMS` | `256` | Concurrent SSE cap (past → `503` + `Retry-After: 1`). `0` unbounded; a non-number refuses boot. |
+| `RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL` | `64` | One account's share of that cap (a quarter, min 1; from 256 when the cap is `0`): past it → `429` `quota` + `Retry-After: 1`. Raise it for a gateway account. `0`/`off` disables. |
+| `RESTACT_MAX_SSE_STREAMS_ANONYMOUS` | `128` | Same for all anonymous callers together (half), only when auth is configured. `0`/`off` disables. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max SSE stream lifetime; client reconnects with `Last-Event-ID`. |
 | `RESTACT_DISABLE_SCHEDULES` | *(on)* | Kill the schedule timer (registration → `501`). |
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Registration floor for `intervalSeconds`. |

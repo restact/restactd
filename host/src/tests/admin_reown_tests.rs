@@ -2268,9 +2268,6 @@ impl Executor for ConflictExec {
     ) -> Result<Option<(String, Vec<u8>)>, InvokeError> {
         self.inner.object_get_blob_checked(p, who)
     }
-    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool {
-        self.inner.object_directly_readable(p, who)
-    }
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_directly_readable_checked(p, who)
     }
