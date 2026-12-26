@@ -221,7 +221,7 @@ R1. **The `value` member is never persisted** — in any store, any log, any eve
     write-granted principal could PUT `{"version":"99"}`, desyncing the reference from the
     backend and forging the rotation signal R6 advertises.
     **Every creating write is born governed** (creation = `$owner` absent, the one notion
-    `check_creation_gate`, `secret_mount_put` and `write_object_props_pre` share): a NEW object
+    `check_creation_gate`, `secret_seal` and `write_object_props_held` share): a NEW object
     under the mount gets R4's birth stamp in its creating write whichever door it comes through —
     `seal`, a `PUT` of `{}` or other members, or verb-tier synchronous `set-at`/`set-at-if`. A creating
     write carrying its OWN `$policy` is refused unless that policy is owner-only (see [below](#a-creating-write-may-not-widen-the-born-policy-restactd1850)). The stamp is inserted before the creation-admission

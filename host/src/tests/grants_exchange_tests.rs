@@ -749,7 +749,7 @@ async fn e1_exchanged_at_is_set_once_by_success_only() {
 /// check and its write, NO token is issued and the grant is not brought back.
 /// (The wrapper store revokes it right after the exchange's first grant read, so
 /// the exchange holds a stale, live copy.) `401` (the indistinguishable refusal)
-/// or `500` are both what the amendment allows. Kills: an unconditional
+/// or `500` are both allowed by ADR-0109 D3. Kills: an unconditional
 /// `put_grant`-style write, and issuing the token before the write is committed.
 async fn e1_a_grant_revoked_between_check_and_write_issues_no_token() {
     for b in backends() {

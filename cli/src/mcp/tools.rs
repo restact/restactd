@@ -2039,7 +2039,7 @@ fn non_object_sentence(route: &str) -> String {
     )
 }
 
-/// An HTTP verb's tool result (ADR-0161 Channel reach, the ADR-0137 D8 amendment). Whether the
+/// An HTTP verb's tool result (ADR-0161 Channel reach, ADR-0137 D8). Whether the
 /// verb's own answer is a success or an error is applied here, using the rule in `restact::http_verb`: a 2xx and a
 /// redirect the verb is granted are successes, an error answer in a type the verb produces is a
 /// tool error with the same envelope, and anything else keeps the host's problem shape (it may
@@ -2223,7 +2223,7 @@ pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, rou
 
 /// Split a `list_objects` prefix at its last `/` into the head (through the slash, what a
 /// host advertising `object-listing-prefix` can take as `prefix`) and the tail (the
-/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 amendment L10).
+/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 L10).
 pub(crate) fn split_prefix(prefix: &str) -> (&str, &str) {
     match prefix.rfind('/') {
         Some(i) => prefix.split_at(i + 1),

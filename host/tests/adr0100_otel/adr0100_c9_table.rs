@@ -1,7 +1,6 @@
 //! ADR-0100 C.9 pin 3 — the D5 table IS the budget: every instrument's
 //! name, type and label keys equal its D5 row, and every key is admitted by
-//! D4 as amended (plan §6-5: D4 admits D5's low-cardinality label keys, never
-//! identifiers).
+//! D4 (it admits D5's low-cardinality label keys, never identifiers).
 //!
 //! - **3a (the record).** Every label key D5 uses (`support/c9_d5.rs`'s
 //!   transcription) has a D4 allowlist row whose Signals column names

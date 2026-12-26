@@ -1,7 +1,7 @@
 //! ADR-0148 (restactd#252): the object `ETag` covers the object's own stored `$owner` and
 //! `$policy`, is keyed (HMAC under a key derived from the store's host key) and bound to the
 //! path. Written FIRST: every test here fails on a host whose tag is the sha256 of the readable
-//! member map alone, for the reason named on it. Cell numbers are the ADR's §Testing cells.
+//! member map alone, for the reason named on it. The cell numbers are these tests' own.
 //!
 //! Over HTTP (the router), every behaviour test loops `grants_tests::backends()` (Mem, Fs, and
 //! PostgreSQL under `--features postgres` with `RESTACT_DATABASE_URL`). alice owns, bob reads
@@ -415,7 +415,7 @@ async fn adr0148_c9a_a_binary_tag_is_not_the_content_hash() {
     }
 }
 
-/// ADR-0148 D1 (amended 2026-11-07): a JSON member written onto a binary object is part of the
+/// ADR-0148 D1: a JSON member written onto a binary object is part of the
 /// binary tag, so a stale-tag member `PUT` is `412` and writes nothing.
 async fn adr0148_c9d_a_member_write_on_a_binary_object_stales_the_tag() {
     for b in backends() {

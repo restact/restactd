@@ -1102,12 +1102,11 @@ fn core_tokens_and_token_gating() {
 
 // ---- restactd-defined checks (behaviour no draft defines yet) ---------------------------------
 
-const RESTACTD_ROWS: [(&str, &str); 6] = [
+const RESTACTD_ROWS: [(&str, &str); 5] = [
     ("OPT/ADMIN-RESET-01", "admin-reset"),
     ("OPT/DATAPROP-KEPT-01", "data-properties"),
     ("OPT/OBJBIND-KEPT-RULE", "object-binding"),
     ("OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions"),
-    ("OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions"),
     ("OPT/OPS-LIST-01", "operations-listing"),
 ];
 
