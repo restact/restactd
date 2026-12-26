@@ -236,6 +236,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
 /// (`OPT/QINPUT-0n` became `CORE/QINPUT-0n`); that is main's rename, not one of RD2's three.
 const LEGACY_IDS: &[&str] = &[
     "ACL/PROP-MATCHER",
+    "ACL/PROP-MATCHER-LIST",
     "AUTHZ/ANCESTOR-CLAIM",
     "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
     "AUTHZ/ANCHOR-DELETE",

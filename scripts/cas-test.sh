@@ -1916,6 +1916,30 @@ object_query_governed() {
   same_val "[$m] the refused create answers alike with a parameter" "$a" "$b"
 }
 
+# A prop: matcher over a list admits each name, and a verb cannot change a list that the object's own
+# $policy names (ADR-0042).
+member_list_suite() { # member_list_suite <label>
+  local p="$1" o="ml-$1/doc" src how
+  need_js "[$p] member lists" || return 0
+  say "[$p] member lists"
+  code "[$p] alice creates an object with a member list" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"members":["bob",7],"note":"listed-note","$policy":{"read":["owner","prop:members"],"write":["owner","prop:members"],"delete":["owner"]}}' "$B/act/$o"
+  body "[$p] a listed name reads" 'listed-note' "${BOB_H[@]}" "$B/act/$o"
+  nbody "[$p] another name does not" 'listed-note' "${CAROL_H[@]}" "$B/act/$o"
+  code "[$p] a listed name writes" 204 -X PUT "${BOB_H[@]}" -H "$JA" -d '{"by":"bob"}' "$B/act/$o"
+  src='function invoke(i){ try{ if(i==="name") obj.set("members","carol"); else if(i==="list") obj.set("members",["carol"]); else obj.remove("members"); return "wrote"; }catch(e){ return String(e&&e.message); } }'
+  code "[$p] deploy a verb that changes the list" 201 -X POST "${ALICE_H[@]}" -H 'Content-Type: text/javascript' --data-binary "$src" "$B/act/modules?verb=ml-$p/%7Bid%7D:edit&kind=action&exec=public&lang=text/javascript&$WALL"
+  for how in name list remove; do
+    for who in alice bob; do
+      local h=("${ALICE_H[@]}"); [ "$who" = bob ] && h=("${BOB_H[@]}")
+      body "[$p] the verb's $how change is refused to $who" 'forbidden' -X POST "${h[@]}" --data "$how" "$B/act/$o:edit"
+    done
+  done
+  body "[$p] the list is as it was" '"members":["bob",7]' "${ALICE_H[@]}" "$B/act/$o"
+  code "[$p] a PUT changes the list" 204 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"members":["carol"]}' "$B/act/$o"
+  nbody "[$p] a removed name reads no more" 'listed-note' "${BOB_H[@]}" "$B/act/$o"
+  body "[$p] an added name reads" 'listed-note' "${CAROL_H[@]}" "$B/act/$o"
+}
+
 tokens() {
   ALICE_H=(-H "Authorization: Bearer $(mint alice)")
   BOB_H=(-H "Authorization: Bearer $(mint bob)")
@@ -2012,6 +2036,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     remove_matrix "inproc"
     keyed_refusal_matrix "inproc-conditional"
     hidden_cap_matrix "inproc"
+    member_list_suite "inproc"
     # The restart is this leg's own, so the persistence cells never depend on a later group's restart.
     code "[rm-persist] seed persist/p" 201 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/act/persist/p"
     code "[rm-persist] remove b" 204 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/act/persist/p"
@@ -2026,6 +2051,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     remove_matrix "isolation"
     keyed_refusal_matrix "isolation-conditional"
     hidden_cap_matrix "isolation"
+    member_list_suite "isolation"
     object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
   fi
   count_cap_matrix "inproc"

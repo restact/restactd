@@ -13009,6 +13009,48 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         policy_refused()
     });
 
+    // A `prop:` property may hold a list of subjects, which a verb cannot change (ADR-0042). The verb
+    // leg needs a JavaScript tier and the object capability.
+    if gate(r, "ACL/PROP-MATCHER-LIST", "object-policy") {
+        let verb_leg = r.features.contains("source-languages") && r.features.contains("object-data-access");
+        r.run("ACL/PROP-MATCHER-LIST", Level::Optional("prop-matchers"), |c| {
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let (ag, bg) = ([("authorization", ah.as_str())], [("authorization", bh.as_str())]);
+            let path = format!("/act/confml/{}", run_uid());
+            let seed = br#"{"members":["bob",7],"note":"listed-note","$policy":{"read":["owner","prop:members"],"write":["owner","prop:members"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &path, &aj, Some(seed))?)?;
+            let listed = c.send("GET", &path, &bg, None)?;
+            status(&listed, 200).and_then(|_| contains(&listed.body, "listed-note"))?;
+            stored(&c.send("PUT", &path, &bj, Some(br#"{"members":["bob",7],"note":"listed-note","by":"bob"}"#))?)?;
+            if verb_leg {
+                let src: &[u8] = br#"function invoke(i){ try { obj.set("members", ["mallory"]); return "wrote"; } catch(e) { return String(e && e.message); } }"#;
+                let ht = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+                deploy_replaced(&c.send(
+                    "POST",
+                    "/act/modules?verb=confml/%7Bid%7D:edit&kind=action&lang=text/javascript&wall_ms=30000",
+                    &ht,
+                    Some(src),
+                )?)?;
+                // The refusal reaches the script, or ends the call.
+                let got = c.send("POST", &format!("{path}:edit"), &ag, Some(b"x"))?;
+                contains(&got.body, "forbidden")?;
+                let after = c.send("GET", &path, &ag, None)?;
+                status(&after, 200)?;
+                let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+                if v["members"] != serde_json::json!(["bob", 7]) {
+                    return Err(format!("a verb changed a member list: {}", after.body));
+                }
+            }
+            stored(&c.send("PUT", &path, &aj, Some(br#"{"members":["carol"]}"#))?)?;
+            let removed = c.send("GET", &path, &bg, None)?;
+            if removed.status == 200 {
+                return Err("a name removed from the list still reads".to_string());
+            }
+            Ok(())
+        });
+    }
+
     let has_js = r.features.contains("source-languages");
 
     // Wildcard compose targets (ADR-0043, feature `compose-patterns`) + runs-as-
