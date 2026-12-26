@@ -590,6 +590,75 @@ async fn a_shared_write_takes_the_lock_of_the_object_its_verb_is_anchored_at() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_of_a_shared_value_waits_for_a_holder_of_the_shared_lock() {
+    for b in backends().await {
+        for atomic in [false, true] {
+            let n = &format!("{}, atomic {atomic}", b.name);
+            let (fx, recording) = Fx::recorded(b.store.clone(), atomic);
+            let path = format!("{}/o", fx.root);
+            fx.put(&fx.who.alice, &path, content()).await;
+            let def = format!("{path}/{{id}}");
+            let lock = crate::registry::shared_lock_key(&def);
+            let (held, holding) = mpsc::channel::<()>();
+            let (release, released) = mpsc::channel::<()>();
+            // The call takes the holder's lock itself, after its frame has loaded: only its commit is left to wait.
+            let taking = Mutex::new(Some((held, holding, released)));
+            let (coord, key) = (recording.clone(), lock.clone());
+            let handler = move |ctx: &mut crate::wasm_exec::NativeCtx| {
+                ctx.set("n", "stored").expect("set");
+                let (held, holding, released) = taking.lock().unwrap().take().expect("one call");
+                let (coord, key) = (coord.clone(), key.clone());
+                std::thread::spawn(move || {
+                    coord.with_locks(&[&key], &mut || {
+                        let _ = held.send(());
+                        let _ = released.recv_timeout(Duration::from_secs(30));
+                        Ok(())
+                    })
+                });
+                holding.recv_timeout(Duration::from_secs(10)).expect("the holder has the lock");
+                Ok(Vec::new())
+            };
+            let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Action,
+                crate::policy::Policy::default_for(&uniq("native")),
+            );
+            spec.policy.execute = vec![Subject::Public];
+            spec.granted_data = true;
+            spec.data_properties = vec![PropertyDef {
+                name: "n".to_string(),
+                scope: PropScope::Shared,
+                final_: false,
+                ty: None,
+                default: None,
+                inherit: false,
+                acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+            }];
+            fx.exec.register_native_verb(&format!("{def}:w"), spec, Arc::new(handler));
+
+            let child = format!("{path}/child");
+            let (st, tok, route) = (fx.st.clone(), fx.who.alice.clone(), format!("{child}:w"));
+            let writing = tokio::spawn(async move { call(&st, &tok, &route, json!({})).await });
+            let asked = |calls: &[Vec<String>]| calls.iter().any(|c| c.contains(&lock) && c.contains(&child));
+            let by = std::time::Instant::now() + Duration::from_secs(10);
+            while !asked(&recording.calls.lock().unwrap()) {
+                assert!(std::time::Instant::now() < by, "[{n}] the commit asks for the shared lock");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let stored = format!("@shared/{def}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!writing.is_finished(), "[{n}] the commit waits for the holder");
+            assert_eq!(value_at(&fx, &stored), None, "[{n}] and has stored nothing");
+            let none_taken = recording.calls.lock().unwrap().iter().all(|c| !c.contains(&stored));
+            assert!(none_taken, "[{n}] the storage key is never a lock");
+            release.send(()).expect("release");
+            let r = finished(writing).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+            assert_eq!(value_at(&fx, &stored), Some(json!("stored")), "[{n}] stored once the lock is free");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_without_rights_is_refused_before_any_definition_is_listed() {
     for b in backends().await {

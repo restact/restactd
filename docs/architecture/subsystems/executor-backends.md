@@ -174,7 +174,7 @@ fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
 locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
-verb-management writes, `management::verb_section`, restact#204). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.
+verb-management writes, `management::verb_section`, restact#204). A verb's snapshot takes its stripes once each, in ascending order, through `lock_set_for`, and holds them until it has read the ancestors for inherited values. It takes none where they exclude no writer (`Coordinator::snapshot_locks_exclude_writers`, true in-process, false on PostgreSQL and under the file locks).
 
 With policy inheritance on, a write that makes an object newly governed by a marked anchor also holds that anchor
 through `Coordinator::with_locks_shared`, in the same sorted acquisition as the object's key, taken on a second pass
@@ -185,7 +185,8 @@ prefix, which a creation with a marked `$policy` that deep holds exclusively. Po
 coordinators keep the default and take them exclusively.
 
 Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
-(no reconcile mutex, no floor), and resolves wildcard definitions before the section with
+(no reconcile mutex, no floor), or `refresh_held_repairing` when the request may repair a verb whose stored code
+is lost (ADR-0155 D4), and resolves wildcard definitions before the section with
 `Executor::refresh_definitions` (internal traits, not part of the embedding API). A write that an operator reset
 refuses re-reads no held key (ADR-0047). The
 definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
@@ -216,7 +217,8 @@ implementations, so it has the same bound.
 
 Binary object values are deleted when nothing references them. The `Store` trait carries the pieces:
 `put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores; `put_blob` stays the
-code path and marks the blob as code), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
+code path and marks the blob as code), `repair_code_blob(sha, bytes)` (replaces stored bytes that fail their hash check, on a
+redeploy of the same code and when a runner is registered; `put_blob` never checks what is stored), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
 and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
 on Mem and PostgreSQL) and `discard_writer_temp(pid)` (the Fs removal of a dead worker's half-written
 files). A pin is `(scope, tree)`: the process scope, or in an isolation

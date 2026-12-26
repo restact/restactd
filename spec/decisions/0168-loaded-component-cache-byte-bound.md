@@ -295,9 +295,9 @@ the deploy class, as one ring item shared by every key that waits on it:
   held it got its answer without spending a turn.
 - A waiter that gives up by ADR-0164's wait rule leaves the item, except that one waiting on a compile already running
   waits up to its deadline. A key whose last waiter left drops it from its FIFO.
-- *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716):* ADR-0164's amended wait rule applies to reloads,
-  which wait until the deadline less the CPU limit or for half of the time left, whichever is longer; a reload still
-  holds its component's bytes while it waits.
+- ADR-0164's wait rule applies to reloads, which wait until the deadline less the CPU limit or for half of the time
+  left, whichever is longer. The waiters hold no component bytes: the one picked to run reads the stored component once
+  it has the slot. A read that fails is the answer of every waiter on that run, and is not remembered.
 
 Five rules settle the pick and the failures:
 
@@ -533,9 +533,7 @@ is no interim version that evicts without them.
     stored component whose new charge exceeds the ceiling answers ADR-0164's stored-component `500` at its next load
     until its owner deploys something smaller. Only a hostile shape or one within a few KiB of the ceiling can be in
     that position.
-11. **A reload costs one blob read and hash per waiting caller** (restactd#1573), where ADR-0164's single-flight paid
-    once per component. It is latency and CPU inside the per-invocation memory envelope, not a memory bound.
-12. **An isolation parent that waited for a compile slot does not re-check the disk cache** (restactd#1577), so it can
+11. **An isolation parent that waited for a compile slot does not re-check the disk cache** (restactd#1577), so it can
     recompile an entry a worker has just written. A wasted compile, bounded by the compile slots; it predates this
     decision and matters more now that the parent's lazy path is the norm under isolation.
 

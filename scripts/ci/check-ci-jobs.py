@@ -29,6 +29,7 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
   * every workflow that runs cargo sets CARGO_NET_RETRY to 10 at workflow level and nothing lowers it; every curl in a
     run block (workflows and composite actions) retries (--retry N>0, --retry-all-errors, --retry-delay) and writes
     with -o/-O; nothing overrides apt's Acquire::Retries (the hosted image sets it);
+  * a postgres step with a required database runs every `pg::` lib test, because without the URL they skip and pass;
   * every job has a timeout, and every needs entry names a job.
 """
 import copy, pathlib, re, sys
@@ -168,6 +169,17 @@ def lanes_timeout(v):
 def code_of(line):
     """A shell line without its comment: a # starts one only at the start or after whitespace, so ${#x} stays."""
     return re.split(r"(?:^|(?<=\s))#", line, maxsplit=1)[0]
+
+
+def runs_pg_filter(st):
+    """True when the step's one command runs every pg:: test with a required database. Only bare name filters may
+    follow the --, because a flag there (--skip, --list) can leave tests out."""
+    env = st.get("env") or {}
+    if not all(env.get(k) for k in ("RESTACT_DATABASE_URL", "RESTACT_TEST_REQUIRE_PG")):
+        return False
+    lines = [c for c in (code_of(l).strip() for l in str(st.get("run", "")).splitlines()) if c]
+    m = re.fullmatch(r"cargo test -p restactd --features postgres --lib --((?: +[\w:]+)+)", lines[0]) if len(lines) == 1 else None
+    return bool(m) and "pg::" in m.group(1).split()
 
 
 def runs_cargo(wf):
@@ -389,6 +401,13 @@ def check(wf):
         if "classify" in needs_of(job(n)):
             errs.append(f"{n}: reads nothing from classify, so it must not wait on it")
 
+    pg_steps = [st for st in steps_of(job("postgres")) if runs_pg_filter(st)]
+    if not pg_steps:
+        errs.append("postgres: a step with RESTACT_DATABASE_URL and RESTACT_TEST_REQUIRE_PG must run the lib tests with the filter pg::, "
+                    "as its only command and with name filters alone (no --skip, --exact, --ignored or --list)")
+    for st in pg_steps:
+        key_step("postgres: the pg:: step", st)
+
     # A main run that starts must finish: it is the integration run, and main alone saves the caches. Newer main
     # pushes still wait in the group, where the newest pending run replaces older pending ones.
     conc = wf.get("concurrency") or {}
@@ -433,6 +452,7 @@ def strip_var(w, jobname, var):
 
 def lanes_step(w): return step_by(w, "suites-lanes", "scripts/ci/lanes.sh")
 def host_step(w): return step_by(w, "suites-host", "scripts/ci/host-tests.sh")
+def db_step(w): return next(s for s in steps_of(w["jobs"]["postgres"]) if " pg:: " in str(s.get("run", "")) and s.get("env"))
 def cache_of(w, n): return cache_steps(w["jobs"][n])[0]
 def inc_step(w, n): return next(s for s in steps_of(w["jobs"][n]) if "CARGO_INCREMENTAL" in str(s.get("run", "")))
 
@@ -464,6 +484,20 @@ def mutations():
     def m_otel_nogate(w): w["jobs"]["otel"]["needs"] = ["classify"]
     def m_otel_always(w): w["jobs"]["otel"]["if"] = "${{ always() || needs.gate.result == 'success' }}"
     def m_pg_if(w): w["jobs"]["postgres"]["if"] = "${{ !cancelled() }}"
+    def m_pg_filter(w):
+        st = db_step(w)
+        st["run"] = st["run"].replace(" pg:: ", " pg::webhook_replay_tests ")
+    def pg_run(change):
+        def m(w):
+            st = db_step(w)
+            st["run"] = change(str(st["run"]).strip())
+        return m
+    m_pg_skip = pg_run(lambda r: f"{r} --skip pg::webhook_replay_tests")
+    m_pg_or_true = pg_run(lambda r: f"{r} || true")
+    m_pg_comment = pg_run(lambda r: f"# {r}\ntrue")
+    def m_pg_step_if(w): db_step(w)["if"] = "${{ false }}"
+    def m_pg_no_url(w): db_step(w)["env"].pop("RESTACT_DATABASE_URL")
+    def m_pg_no_require(w): db_step(w)["env"].pop("RESTACT_TEST_REQUIRE_PG")
     def m_no_build(w): drop_step(w, "suites-lanes", "build-py-runner")
     def m_build_coe(w): step_by(w, "suites-host", "build-js-runner")["continue-on-error"] = True
     def m_build_if(w): step_by(w, "suites-lanes", "build-examples")["if"] = "${{ false }}"

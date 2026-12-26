@@ -145,7 +145,7 @@ running instance first.
 | `./scripts/body-budget-test.sh` | The per-node request-body byte budget and the anonymous shares of it and of the request slots: a full budget answers 503 and a full share 429, each with `Retry-After`, and does nothing, bodiless requests are exempt, async inputs stay charged until the operation ends, `off` restores the earlier bound, and a malformed limit variable refuses boot. |
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`, whose database the suite empties between phases: point it only at a disposable one). |
-| `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
+| `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, plus a mixed read, write and listing workload with sign-in, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
 | `./scripts/bench-isolation.sh RESULTS_DIR` | Informational benchmark of isolated invocation against deployed verb, distinct digest and object counts, with per-phase worker timing (see [Performance](operate/performance.md)). **Not** pass/fail, never in CI. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
@@ -244,7 +244,8 @@ the heavy jobs again and cancels the earlier run, so a draft is a cheap place fo
 caches that pull requests restore. During a burst of merges one more run waits, and the newest push replaces it.
 
 The scheduled run (the cron in `ci.yml`) is the clean nightly: it runs every job and every gate, restores and saves no
-cache, builds cargo non-incrementally like every other hosted run, and has its own concurrency group, so it never
+cache, builds cargo non-incrementally like every other hosted run, repeats the conformance suite on the process-isolation
+host (`RESTACT_CONFORMANCE_REPEAT_ISO=1`), and has its own concurrency group, so it never
 cancels or waits behind a push to `main`. A red nightly is a real break on merged code, because no cache masks it.
 Its verdict is reported on its own: the last-green lookup behind the docs-only skip counts push runs only, so a
 nightly never becomes the base.

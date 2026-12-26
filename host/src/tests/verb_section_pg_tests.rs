@@ -1025,6 +1025,97 @@ async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_bl
     assert!(own.contains("S3CRET-1769"), "control: the owner still reads it: {own}");
 }
 
+/// The owner redeploys or deletes through a node that never ran a reconcile, whether it holds no entry for the
+/// verb or one for older code.
+async fn pg_vcr_owner_repairs_lost_code_on_a_node_that_did_not_reconcile() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (alice, bob) = (token("alice"), token("bob"));
+    for stale in [false, true] {
+        for delete in [false, true] {
+            let route = route();
+            let label = format!("stale={stale} delete={delete}");
+            let (s, t) = deploy(&a, &route, &alice, false, unique_component()).await;
+            assert_eq!(s, StatusCode::CREATED, "{label}: {t}");
+            let mut sha = sha_of(&t);
+            if stale {
+                b.st.exec.reload_route(&route);
+                let (s, t) = deploy(&a, &route, &alice, false, unique_component()).await;
+                assert_eq!(s, StatusCode::CREATED, "{label}: {t}");
+                sha = sha_of(&t);
+            }
+            drop_blob(&a, &sha);
+            let code = format!("/act/{route}/code");
+            let (s, h, t) = send(&b, "DELETE", &code, &bob, None, &[], Vec::new()).await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{label} bob: {t}");
+            assert!(h.get(header::RETRY_AFTER).is_none(), "{label} bob: {t}");
+            assert_eq!(stored(&a, &route).sha256, sha, "{label}: a refused delete changed the row");
+            if delete {
+                let (s, _, t) = send(&b, "DELETE", &code, &alice, None, &[], Vec::new()).await;
+                assert_eq!(s, StatusCode::NO_CONTENT, "{label}: {t}");
+                assert!(a.store.deployment(&route).unwrap().is_none(), "{label}: the row survived");
+            } else {
+                let (s, t) = deploy(&b, &route, &alice, false, v2()).await;
+                assert_eq!(s, StatusCode::CREATED, "{label}: {t}");
+                assert_eq!(stored(&a, &route).sha256, sha_of(&t), "{label}");
+                let (s, _, t) = send(&b, "POST", &format!("/act/{route}"), &alice, None, &[], Vec::new()).await;
+                assert_eq!(s, StatusCode::OK, "{label}: the new code runs on B: {t}");
+            }
+        }
+    }
+}
+
+/// Overwrite a blob's bytes in the shared database ([`unique_component`] only).
+fn damage_blob(n: &Node, sha: &str) {
+    let pool = n.backend.pool();
+    let sha = sha.to_string();
+    n.backend
+        .block(async move {
+            sqlx::query("UPDATE blobs SET bytes = '\\x00'::bytea WHERE sha256 = $1")
+                .bind(sha)
+                .execute(&pool)
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        })
+        .expect("damage the blob");
+}
+
+/// The same bytes uploaded again repair the damaged row, through the node that deployed them or a peer.
+async fn pg_vcr_a_redeploy_of_the_same_bytes_repairs_damaged_code() {
+    let Some((_g, a, b, mut budget)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else {
+        return;
+    };
+    let alice = token("alice");
+    let url = std::env::var("RESTACT_DATABASE_URL").expect("the node pair already required the URL");
+    let fresh =
+        node(budget.split(crate::pg::test_support::POOLS_WEIGHT), &url, None, crate::policy::ObjectBinding::Implicit);
+    for (name, via) in [("same node", &a), ("peer", &b)] {
+        let (route, code) = (route(), unique_component());
+        let (s, t) = deploy(&a, &route, &alice, false, code.clone()).await;
+        assert_eq!(s, StatusCode::CREATED, "{name}: {t}");
+        let sha = sha_of(&t);
+        damage_blob(&a, &sha);
+        assert!(a.store.get_blob_bounded(&sha, 1 << 30).is_err(), "{name}: setup: the bytes are damaged");
+        let (s, t) = deploy(via, &route, &alice, false, code.clone()).await;
+        assert_eq!(s, StatusCode::CREATED, "{name}: {t}");
+        assert!(
+            matches!(a.store.get_blob_bounded(&sha, 1 << 30), Ok(crate::store::BlobRead::Found(b)) if b == code),
+            "{name}: the stored code is still damaged"
+        );
+        crate::executors::Executor::reload_all(fresh.st.exec.as_ref());
+        let (s, _, t) = send(&fresh, "POST", &format!("/act/{route}"), &alice, None, &[], Vec::new()).await;
+        assert_eq!(s, StatusCode::OK, "{name}: the verb does not run after the repair: {t}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_lost_and_damaged_code_repair_cases() {
+    crate::tests::test_support::run_async_cases!(
+        pg_vcr_owner_repairs_lost_code_on_a_node_that_did_not_reconcile,
+        pg_vcr_a_redeploy_of_the_same_bytes_repairs_damaged_code,
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_create_only_and_policy_merge_cases() {
     crate::tests::test_support::run_async_cases!(

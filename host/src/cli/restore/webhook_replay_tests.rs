@@ -19,7 +19,7 @@ fn store_root(p: &Path) {
 
 /// A snapshot of the data directory `data`: its `store/` and the replay log beside it.
 fn snapshot(data: &Path, snap: &Path) {
-    copy_snapshot(&fs_store_root(data), Some(&data.join(LOG)), snap).unwrap();
+    crate::store::copy_snapshot(&fs_store_root(data), Some(&data.join(LOG)), snap).unwrap();
 }
 
 fn accept(g: &Arc<dyn SharedState>, n: u8) {

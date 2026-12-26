@@ -1068,8 +1068,8 @@ pub(crate) async fn serve(
                 // EVERY route including the SSE-subscribe shape that is exempt from the
                 // timeout below (`handle_act` still buffers its body, so a trickled body
                 // would otherwise hold a global concurrency permit indefinitely).
-                // A cut body is flagged so the response is the 408 `timeout` problem, not axum's
-                // 400 text/plain extractor rejection.
+                // A cut body is flagged so the response is the 408 `timeout` problem, not the 400 of an
+                // unreadable body.
                 let body_cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let req = req.map({
                     let body_cut = body_cut.clone();
@@ -1083,19 +1083,15 @@ pub(crate) async fn serve(
                         }))
                     }
                 });
-                // ADR-0125 D5: a checkpoint's copy can outlast the deadline, and the caller
-                // should get the real result; the body deadline above still applies.
-                // The reset waits for its compile lease up to one backstop and then reseeds, so it is exempt
-                // too (ADR-0164 D4); a refused or timed-out wait answers 503 itself.
-                let exempt_checkpoint = req.method() == axum::http::Method::POST
-                    && matches!(req.uri().path(), "/admin/checkpoint" | "/admin/reset");
+                // The body deadline above still applies to an exempt route.
+                let exempt_admin = admin_exempt_from_request_timeout(req.method(), req.uri().path());
                 let mut req = req;
-                if !(exempt_checkpoint || (events_on && is_sse_subscribe(&req))) {
+                if !(exempt_admin || (events_on && is_sse_subscribe(&req))) {
                     // The deploy sizes its wait for a compile slot and its child to what is left of this.
                     req.extensions_mut().insert(compile_cache::sched::RequestDeadline(std::time::Instant::now() + dur));
                 }
                 let mut outer_elapsed = false;
-                let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
+                let resp = if exempt_admin || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
@@ -1419,6 +1415,13 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 pub(crate) use super::listen::apply_send_buffer;
+
+/// The two operator routes the request timeout does not cut, so that the caller gets the real result (an SSE
+/// subscribe is exempt separately). A checkpoint's copy can outlast the timeout (ADR-0125 D5). The reset waits for
+/// its compile lease up to one backstop and then reseeds (ADR-0164 D4); a refused or timed-out wait answers 503 itself.
+pub(crate) fn admin_exempt_from_request_timeout(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::POST && matches!(path, "/admin/checkpoint" | "/admin/reset")
+}
 
 /// The identity key and settings a server boots with (ADR-0173 D3). Quiet unless the host discloses real
 /// identities, or has just created the key.

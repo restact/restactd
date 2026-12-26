@@ -321,7 +321,7 @@ async fn an_embedder_route_body_refused_part_way_is_503_and_the_handler_does_not
     assert!(held.try_add(60 * KIB));
     let rq = req("POST", "/probe/sink", None, streamed(32 * KIB, b'a'));
     let r = collect(crate::build_router(st.clone(), routes).oneshot(rq).await.expect("router")).await;
-    assert_unavailable(&r, "an embedder route body refused part-way (its own read answers 413)");
+    assert_unavailable(&r, "an embedder route body refused part-way (its own read answers 400)");
     assert!(!ran.load(Ordering::SeqCst), "the handler must not run on a refused body");
     assert_eq!(settled_used(&b, 60 * KIB).await, 60 * KIB);
 }

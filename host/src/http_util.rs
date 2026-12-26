@@ -7,14 +7,14 @@
 //! (`produced_response`, which resolves a verb's `produces`) stays in `main.rs`.
 
 use axum::{
-    body::Body,
-    extract::{path::ErrorKind, rejection::PathRejection, FromRequestParts, Path},
+    body::{Body, Bytes},
+    extract::{path::ErrorKind, rejection::PathRejection, FromRequest, FromRequestParts, Path, Request},
     http::{
         header::{ALLOW, CONTENT_TYPE, ETAG},
         request::Parts,
         HeaderValue, StatusCode, Uri,
     },
-    response::Response,
+    response::{IntoResponse, Response},
 };
 
 use crate::wasm_exec::InvokeError;
@@ -59,6 +59,32 @@ impl<S: Send + Sync> FromRequestParts<S> for ItemId {
             Err(rejection) => Err(unreadable_path_problem("the id in the path", &rejection)),
         }
     }
+}
+
+/// The whole request body. A bare `Bytes` would answer one that breaks off or is badly framed in plain text. The size
+/// refusal passes through, for `body_limit_problem_middleware` to answer.
+pub(crate) struct RequestBody(pub(crate) Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for RequestBody {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        match Bytes::from_request(req, state).await {
+            Ok(body) => Ok(RequestBody(body)),
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(rejection.into_response()),
+            Err(_) => Err(unreadable_body_problem()),
+        }
+    }
+}
+
+/// The answer to a request body that breaks off or is badly framed.
+pub(crate) fn unreadable_body_problem() -> Response {
+    problem(StatusCode::BAD_REQUEST, "invalid-input", "the request body could not be read".into(), "")
+}
+
+/// Whether `axum::body::to_bytes` failed because the body is over its limit, and not because the read failed.
+pub(crate) fn over_body_limit(e: &axum::Error) -> bool {
+    std::error::Error::source(e).is_some_and(|s| s.is::<http_body_util::LengthLimitError>())
 }
 
 pub(crate) fn options_response(methods: &[&str]) -> Response {

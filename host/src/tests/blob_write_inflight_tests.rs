@@ -840,8 +840,8 @@ enum Hooks {
     OnA,
 }
 
-/// One scenario on a capped store. Templates name objects as `{a}`, `{h}`, `{mk}`, ... and a value of n
-/// bytes of the letter c as `<cn>`.
+/// One scenario on a capped store. Templates name objects as `{a}`, `{h}`, `{mk}`, ... and the n
+/// bytes of [`own_fill`] for the letter c as `<cn>`.
 struct Row {
     hooks: Hooks,
     /// Also deploy `run` on `h/{id}`.
@@ -907,7 +907,13 @@ fn stored_len(fx: &Fx, name: &str) -> Option<u64> {
     Some(size.as_str().and_then(|n| n.parse().ok()).expect("a decimal $blob-size"))
 }
 
-/// Expand `{name}` to the object's path and `<cn>` to n letters c.
+/// n bytes named by the letter `c`, unlike any other fixture's: a shared database keeps one blob per content, so a
+/// value another test stored would make a refused write look stored.
+fn own_fill(fx: &Fx, c: char, n: usize) -> String {
+    sha256(format!("{}/{c}", fx.root).as_bytes()).repeat(n.div_ceil(64))[..n].to_string()
+}
+
+/// Expand `{name}` to the object's path and `<cn>` to the n bytes of [`own_fill`] for c.
 fn expand(fx: &Fx, template: &str) -> String {
     let mut s = template.to_string();
     for name in ["a", "b", "x", "y", "z", "h", "g", "mk", "h2", "h3", "h4", "h5"] {
@@ -917,7 +923,7 @@ fn expand(fx: &Fx, template: &str) -> String {
         let j = i + s[i..].find('>').expect("closed value template");
         let c = s[i + 1..].chars().next().expect("fill letter");
         let n: usize = s[i + 2..j].parse().expect("fill length");
-        s.replace_range(i..=j, &fill(c, n));
+        s.replace_range(i..=j, &own_fill(fx, c, n));
     }
     s
 }

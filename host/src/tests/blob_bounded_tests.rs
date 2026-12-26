@@ -172,6 +172,19 @@ fn s3_a_symlink_or_fifo_at_the_blob_name_is_an_integrity_fault() {
     }
 }
 
+/// A repair writes only bytes that hash to the name.
+fn s4_repair_code_blob_refuses_other_bytes_and_leaves_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsStore::open(dir.path()).unwrap();
+    let sha = sha256_hex(b"sound code");
+    fs.put_blob(&sha, b"sound code").unwrap();
+    let path = dir.path().join("blobs").join(format!("{sha}.wasm"));
+    std::fs::write(&path, b"damaged").unwrap();
+    let e = fs.repair_code_blob(&sha, b"other bytes").expect_err("bytes that do not hash to the name are refused");
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"damaged", "the refused repair changed the file");
+}
+
 // ---- classes and the helper ----------------------------------------------------------------------
 
 fn the_class_ceilings_are_the_write_caps() {
@@ -711,6 +724,7 @@ fn s1_to_s3_store_bounded_read_and_ceiling_cases() {
         s1_fs_store_bounded_read_edges,
         s2_an_oversize_fs_blob_is_refused_without_reading_it,
         s3_a_symlink_or_fifo_at_the_blob_name_is_an_integrity_fault,
+        s4_repair_code_blob_refuses_other_bytes_and_leaves_the_file,
         the_class_ceilings_are_the_write_caps,
         read_blob_maps_oversize_to_an_integrity_fault_that_hides_the_length,
     );
