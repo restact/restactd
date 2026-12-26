@@ -235,6 +235,8 @@ fn refused() -> Vec<(&'static str, Value)> {
         ("an empty principal", json!([{"code": "owner", "principal": ""}])),
         ("a null verb beside a principal", json!([{"code": "owner", "verb": null, "principal": "owner"}])),
         ("a verb that is no string", json!([{"code": "owner", "verb": 7}])),
+        ("a verb without a verb name", json!([{"code": "owner", "verb": "rooms/{id}"}])),
+        ("a verb with an empty verb name", json!([{"code": "owner", "verb": "rooms/{id}:"}])),
         ("a route with a wildcard segment", json!([{"code": "owner", "verb": "rooms/*:say"}])),
         ("a route with a wildcard object", json!([{"code": "owner", "verb": "*:say"}])),
         ("code public", json!([{"code": "public", "verb": route}])),
