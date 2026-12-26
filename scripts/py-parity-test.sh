@@ -24,7 +24,7 @@
 #   (3) set_at_if: create-if-absent (None and omitted expected), a matching swap, a stale swap
 #       surfacing `precondition-failed` as 412 and as a catchable error, a retry-loop appender
 #       that loses nothing under concurrency, at most one winner of two racing swaps;
-#   (4) identity: `caller.invoker()` is `None` unless deployed `?invoker=1`, then names the real
+#   (4) identity: `caller.invoker()` is `403` unless deployed `?invoker=1`, then names the real
 #       caller under `runs_as=owner`; `caller.actor()` is `None` without delegation;
 #   (4b) typed property values (ADR-0136, #816): a `str` is stored as text and a `dict`/`list`/`int`/
 #       `float`/`bool` as typed json (the data plane shows the types, `obj.get` returns the Python
@@ -631,9 +631,13 @@ absent_matrix() {
 identity_matrix() {
   local p="$1"
   say "[$p] caller.actor() / caller.invoker() on an unauthenticated host"
+  dep "[$p] deploy idn:actor" 'idn:actor' action 'def invoke(i):
+    return {"actor": caller.actor()}'
+  exact "[$p] with no delegation actor() reads None" '{"actor":null}' -X POST --data x "$B/act/idn:actor"
   dep "[$p] deploy idn:both" 'idn:both' action 'def invoke(i):
-    return {"actor": caller.actor(), "invoker": caller.invoker()}'
-  exact "[$p] with no delegation and no grant both read None" '{"actor":null,"invoker":null}' -X POST --data x "$B/act/idn:both"
+    return {"invoker": caller.invoker()}'
+  code "[$p] invoker() without the grant is refused" 403 -X POST --data x "$B/act/idn:both"
+  body "[$p] ...with the fixed sentence" 'this verb may not ask who started the call; deploy it with invoker=1' -X POST --data x "$B/act/idn:both"
   say "[$p] caller.subject_kind() and obj.set_subject* link (ADR-0173 D6/D7)"
   dep "[$p] deploy idn:kind" 'idn:kind' action 'def invoke(i):
     r = {"kind": caller.subject_kind()}
@@ -804,17 +808,20 @@ else
     return {"subj": caller.subject(), "inv": caller.invoker()}'
   dep "alice deploys inv:who (runs_as=owner, invoker=1)" 'inv:who' action "$INV" '&exec=public&runs_as=owner&invoker=1'
   dep "alice deploys inv:whoUngranted (runs_as=owner)"   'inv:whoUngranted' action "$INV" '&exec=public&runs_as=owner'
+  dep "alice deploys inv:subjUngranted (runs_as=owner)" 'inv:subjUngranted' action 'def invoke(i):
+    return {"subj": caller.subject()}' '&exec=public&runs_as=owner'
   dep "alice deploys act:who" 'act:who' action 'def invoke(i):
     return {"s": caller.subject(), "a": caller.actor()}' '&exec=public'
   g=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/inv:who"); ga=$(curl -gs "${A[@]}" -X POST --data x "$B/act/inv:who")
-  u=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/inv:whoUngranted"); pb=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/act:who")
+  u=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/inv:subjUngranted"); pb=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/act:who")
   is_pw "bob triggers alice's granted verb: subject is pairwise" "$(jf subj <<<"$g")"
   is_pw "...and the invoker is pairwise" "$(jf inv <<<"$g")"
   same "...the subject is what alice reads of her own verb" "$(jf subj <<<"$ga")" "$(jf subj <<<"$g")"
   differ "...the invoker is not the switched subject" "$(jf inv <<<"$g")" "$(jf subj <<<"$g")"
   same "...the invoker is what bob reads of an alice-owned verb" "$(jf s <<<"$pb")" "$(jf inv <<<"$g")"
-  same "the SAME script without the grant reads the same subject" "$(jf subj <<<"$g")" "$(jf subj <<<"$u")"
-  same "...and invoker None" '' "$(jf inv <<<"$u")"
+  same "without the grant the switched subject is the same" "$(jf subj <<<"$g")" "$(jf subj <<<"$u")"
+  code "the SAME script without the grant is refused" 403 "${BOB[@]}" -X POST --data x "$B/act/inv:whoUngranted"
+  body "...with the fixed sentence" 'this verb may not ask who started the call; deploy it with invoker=1' "${BOB[@]}" -X POST --data x "$B/act/inv:whoUngranted"
   # actor: no delegation anywhere, so None, whoever calls.
   aw=$(curl -gs "${A[@]}" -X POST --data x "$B/act/act:who"); bw=$(curl -gs "${BOB[@]}" -X POST --data x "$B/act/act:who")
   is_pw "alice's own call reads a pairwise subject" "$(jf s <<<"$aw")"

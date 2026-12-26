@@ -12378,7 +12378,7 @@ fn ident(b: &str) -> (Option<String>, Option<String>) {
     (v["subj"].as_str().map(str::to_string), v["inv"].as_str().map(str::to_string))
 }
 
-/// `invoker_equals_subject_in_an_unswitched_tree`: Rule 2: "total within a granted frame, never trap" — in a tree with NO
+/// `invoker_equals_subject_in_an_unswitched_tree`: In a tree with NO
 /// authority switch, invoker() equals subject() for every caller, granted
 /// and not-a-setuid-frame alike.
 ///
@@ -12390,10 +12390,8 @@ fn ident(b: &str) -> (Option<String>, Option<String>) {
 /// this" value an audit trail needs, not the "who has authority now" value
 /// subject() already gives.
 ///
-/// `invoker_is_none_when_the_verb_lacks_the_grant`: Deny-by-default (rule 3 / the grant's own point): a `runs_as=owner` verb
-/// that never opted into `?invoker=1` reads none for EVERY caller —
-/// indistinguishable from an anonymous originator, by design, on EVERY
-/// path (direct invocation here; composition + accessor dispatch below).
+/// `invoker_is_refused_when_the_verb_lacks_the_grant`: a verb that never opted into `?invoker=1` ends `403` on the
+/// read, so none means only that nobody is signed in.
 #[tokio::test]
 async fn subject_functions_link_js_cases() {
     async fn subject_functions_link_js_tier() {
@@ -12684,7 +12682,7 @@ async fn subject_functions_link_js_cases() {
             assert_eq!(ident(&b), (a_subj, None), "[rao] anonymous originator reads none even through a switch");
         }
 
-        // Case 4: invoker_is_none_when_the_verb_lacks_the_grant
+        // Case 4: invoker_is_refused_when_the_verb_lacks_the_grant
         {
             let (s, b) = upload_src_as(
                 &st,
@@ -12697,16 +12695,10 @@ async fn subject_functions_link_js_cases() {
             .await;
             assert_eq!(s, StatusCode::CREATED, "[ungranted] {b}");
             let (s, b) = get_as(&st, "/act/rao2/x1:where", &bob).await;
-            assert_eq!(s, StatusCode::OK, "[ungranted] {b}");
-            let (u_subj, u_inv) = ident(&b);
-            assert_eq!(u_inv, None, "[ungranted] invoker() stays none");
-            crate::tests::test_support::assert_pairwise_shape(
-                u_subj.as_deref().unwrap_or(""),
-                "alice",
-                "ungranted: the frame still switches to the owner",
-            );
+            assert_eq!(s, StatusCode::FORBIDDEN, "[ungranted] {b}");
+            assert!(b.contains(crate::tests::invoker_chain_tests::NO_GRANT), "[ungranted] {b}");
             // POSITIVE CONTROL: the same script, granted, at a sibling route DOES
-            // report bob — pinning that the null above is the grant, not a broken probe.
+            // report bob — pinning that the refusal above is the grant, not a broken probe.
             let (s, b) = upload_src_as(
                 &st,
                 "verb=rao2/{id}:granted&kind=function&lang=text/javascript&runs_as=owner&invoker=1&exec=public",
@@ -12718,7 +12710,11 @@ async fn subject_functions_link_js_cases() {
             assert_eq!(s, StatusCode::CREATED, "[ungranted_ctrl] {b}");
             let (_, b) = get_as(&st, "/act/rao2/x1:granted", &bob).await;
             let (g_subj, g_inv) = ident(&b);
-            assert_eq!(g_subj, u_subj, "[ungranted_ctrl] granted: the same switched frame");
+            crate::tests::test_support::assert_pairwise_shape(
+                g_subj.as_deref().unwrap_or(""),
+                "alice",
+                "control: the frame switches to the owner",
+            );
             crate::tests::test_support::assert_pairwise_shape(
                 g_inv.as_deref().unwrap_or(""),
                 "bob",
@@ -12727,7 +12723,7 @@ async fn subject_functions_link_js_cases() {
             assert_ne!(g_inv, g_subj, "[ungranted_ctrl] the originator is not the owner");
         }
 
-        // Case 5: invoker_does_not_re_anchor_on_a_nested_switch
+        // Case 5: invoker_is_refused_below_another_owners_switch
         {
             // The INNER frame: charlie's own setuid, granted verb.
             let (s, b) = upload_src_as(
@@ -12750,10 +12746,14 @@ async fn subject_functions_link_js_cases() {
             )
             .await;
             assert_eq!(s, StatusCode::CREATED, "[nested] {b}");
-            // bob triggers the OUTER frame (switches to alice), which composes into
-            // the INNER frame (switches AGAIN, to charlie). The inner frame's own
-            // subject is charlie (its own switch); its invoker is STILL bob — the
-            // very first, outermost caller — never re-anchored to alice.
+            // Alice's frame calls charlie's verb, which does not list her: charlie's verb may not ask.
+            let (s, b) = get_as(&st, "/act/nestout:outer", &bob).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "[nested] {b}");
+            assert!(b.contains(crate::tests::invoker_chain_tests::CHAIN), "[nested] {b}");
+            // Once charlie lists alice, the originator is still bob, never re-anchored to alice.
+            let s =
+                put_json_as(&st, "/act/nest/%7Bid%7D:inner/policy", &charlie, br#"{"invokerVia":["sub:alice"]}"#).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "[nested] charlie lists alice");
             let (s, b) = get_as(&st, "/act/nestout:outer", &bob).await;
             assert_eq!(s, StatusCode::OK, "[nested] {b}");
             let (n_subj, n_inv) = ident(&b);
@@ -12892,7 +12892,7 @@ async fn invoker_hook_per_frame_cases() {
             assert_ne!(ident(&b).0, ident(&b).1, "[per_frame] the invoker is the real caller, not the frame's subject");
 
             // (b) The converse: an UNGRANTED callee composed into by a GRANTED caller
-            // still reads none — a caller's own grant does not extend to its callee.
+            // is refused — a caller's own grant does not extend to its callee.
             let (s, b) = upload_src_as(
                 &st,
                 "verb=frm/{id}:ungranted&kind=function&lang=text/javascript&runs_as=owner&exec=public",
@@ -12905,17 +12905,16 @@ async fn invoker_hook_per_frame_cases() {
             let granted_caller = r#"function invoke(i){ return compose("frm/x2:ungranted", i); }"#;
             let (s, b) = upload_src_as(
                 &st,
-                "verb=frmg:grantedCaller&kind=function&lang=text/javascript&runs_as=owner&invoker=1&calls=frm/x2:ungranted&exec=public",
+                "verb=frmg:grantedCaller&kind=function&lang=text/javascript&invoker=1&calls=frm/x2:ungranted&exec=public",
                 &alice,
                 "text/javascript",
                 granted_caller,
             )
             .await;
             assert_eq!(s, StatusCode::CREATED, "[per_frame] {b}");
-            let (_, b) = get_as(&st, "/act/frmg:grantedCaller", &bob).await;
-            let (u_subj, u_inv) = ident(&b);
-            assert_eq!(u_subj, ident(&d_direct).0, "[per_frame] the callee still runs as dave");
-            assert_eq!(u_inv, None, "[per_frame] an ungranted callee reads none even under a granted caller");
+            let (s, b) = get_as(&st, "/act/frmg:grantedCaller", &bob).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "[per_frame] an ungranted callee under a granted caller: {b}");
+            assert!(b.contains(crate::tests::invoker_chain_tests::NO_GRANT), "[per_frame] {b}");
         }
 
         // Case 3: invoker_resolves_through_accessor_dispatch

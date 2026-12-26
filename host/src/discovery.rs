@@ -886,7 +886,7 @@ pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
     // The invoker grant (ADR-0084): advertised so a caller can inspect, BEFORE
     // invoking, that this verb reads the frame originator — the descriptor-
     // visibility half of the deny-by-default contract. Absent/false = not
-    // granted (identity.invoker() returns none in every frame this verb runs).
+    // granted (identity.invoker() is refused in every frame this verb runs).
     if vi.invoker_grant {
         desc["invoker"] = serde_json::Value::Bool(true);
     }

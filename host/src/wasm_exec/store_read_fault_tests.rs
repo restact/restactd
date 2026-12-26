@@ -124,6 +124,7 @@ pub(super) fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
         actor: None,
         write_scope: None,
         invoker_granted: false,
+        invoker_known: true,
         effective: CapSet { compose: false, data: true, event: false, llm: false },
         own: CapSet { compose: false, data: true, event: false, llm: false },
         fan_out: 0,

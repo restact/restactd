@@ -291,6 +291,7 @@ fn the_switch_is_refused_before_the_stamp_is_read() {
         data_properties: Vec::new(),
         runs_as_owner: true,
         invoker_grant: false,
+        invoker_via: Vec::new(),
         elevated: Some(crate::store::DelegatedWrite {
             grant: "no-such-grant".into(),
             actor: "agent".into(),

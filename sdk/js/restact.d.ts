@@ -234,7 +234,7 @@ interface RestactCaller {
   groups(): string[];
   /** One scalar claim from the caller's token, or undefined when it is not there. */
   claim(name: string): string | undefined;
-  /** The principal the whole call tree runs for. Undefined unless the verb was deployed with the invoker grant. */
+  /** The principal the whole call tree runs for, or undefined when nobody is signed in. Ends the verb with `forbidden` when it was deployed without the invoker grant or may not ask here. */
   invoker(): string | undefined;
   /** `"delegated"` when a delegation bounds the call and the host does not disclose real identifiers, the actor's id on one that does, or undefined when no delegation applies. */
   actor(): string | undefined;

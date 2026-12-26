@@ -37,13 +37,21 @@ pub struct NativeCtx {
     // Set when `subject()`/`invoker()` met a host with no identity key; the frame then fails whatever the handler
     // returns, and every later side effect is refused.
     keyless_fault: std::sync::atomic::AtomicBool,
+    // Set when `invoker()`/`real_invoker()` were refused (ADR-0084); the frame then fails in the same way.
+    invoker_refused: std::sync::atomic::AtomicBool,
     // The root of a lifecycle hook tree holds the request that fired it, but its answer is not that request's.
     hook_root: bool,
 }
 
 impl NativeCtx {
     pub(super) fn new(inner: HostState, input: Vec<u8>) -> Self {
-        Self { inner, input, keyless_fault: std::sync::atomic::AtomicBool::new(false), hook_root: false }
+        Self {
+            inner,
+            input,
+            keyless_fault: std::sync::atomic::AtomicBool::new(false),
+            invoker_refused: std::sync::atomic::AtomicBool::new(false),
+            hook_root: false,
+        }
     }
 
     pub(super) fn with_hook_root(mut self, hook_root: bool) -> Self {
@@ -106,13 +114,31 @@ impl NativeCtx {
         ie("internal", KEYLESS_MESSAGE.into())
     }
 
-    /// Refuse a side effect once the frame has met a keyless fault: the frame is already failed, and a guest stops
-    /// at its trap, so a handler that swallowed the error must not go on to write, publish or compose.
+    /// The refusal of a read of the originator that the handler met, whatever it did with the error.
+    pub(super) fn invoker_fault(&self) -> Option<InvokeError> {
+        if !self.invoker_refused.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.invoker_refusal()
+    }
+
+    /// Refuse a read of the originator this frame may not make, and latch it for the frame.
+    fn admit_invoker(&self) -> Result<(), InvocationError> {
+        let Some(refusal) = self.inner.invoker_refusal() else { return Ok(()) };
+        self.invoker_refused.store(true, Ordering::Release);
+        Err(crate::wasm_exec::invoke_error_to_ie(refusal))
+    }
+
+    /// Refuse a side effect once the frame has failed (a keyless fault, or a refused read of the originator): a
+    /// guest stops at its trap, so a handler that swallowed the error must not go on to write, publish or compose.
     fn effects_open(&self) -> Result<(), InvocationError> {
         if self.keyless_fault() {
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
-        Ok(())
+        match self.invoker_fault() {
+            Some(refusal) => Err(crate::wasm_exec::invoke_error_to_ie(refusal)),
+            None => Ok(()),
+        }
     }
 
     /// The write scope this frame's call tree runs under (ADR-0187).
@@ -258,10 +284,12 @@ impl NativeCtx {
     pub fn subject(&self) -> Result<Option<String>, InvocationError> {
         self.inner.visible_subject(&self.inner.principal.subject).map_err(|_| self.keyless())
     }
-    /// The frame originator (ADR-0084) as [`Self::subject`] reads it. `Ok(None)` unless this native verb was
-    /// registered with `invoker_grant: true` (`NativeVerbSpec`), mirroring the deploy-time `?invoker=1` grant.
-    /// For the real originator see [`Self::real_invoker`].
+    /// The frame originator (ADR-0084) as [`Self::subject`] reads it; `Ok(None)` when it is anonymous. The read
+    /// is refused `forbidden` without `invoker_grant` (`NativeVerbSpec`), or when a call on the way down did not
+    /// pass the originator on; the invocation then fails with that refusal even if the handler ignores it. For the
+    /// real originator see [`Self::real_invoker`].
     pub fn invoker(&self) -> Result<Option<String>, InvocationError> {
+        self.admit_invoker()?;
         self.inner.visible_invoker().map_err(|_| self.keyless())
     }
     /// The named claim, only when the operator lists it in `RESTACT_IDENTITY_CLAIMS` or discloses (a claim
@@ -339,14 +367,12 @@ impl NativeCtx {
     pub fn real_claim(&self, name: &str) -> Option<String> {
         self.inner.principal.claims.get(name).cloned()
     }
-    /// The real frame originator, `None` unless this native verb was registered with `invoker_grant: true`.
-    /// Server-side use only: the value must never reach a verb an untrusted party wrote (its output, a
-    /// readable property, an event, a composed input).
-    pub fn real_invoker(&self) -> Option<String> {
-        if !self.inner.invoker_granted {
-            return None;
-        }
-        self.inner.invoker.subject.clone()
+    /// The real frame originator, `Ok(None)` when it is anonymous, refused as [`Self::invoker`] is. Server-side
+    /// use only: the value must never reach a verb an untrusted party wrote (its output, a readable property, an
+    /// event, a composed input).
+    pub fn real_invoker(&self) -> Result<Option<String>, InvocationError> {
+        self.admit_invoker()?;
+        Ok(self.inner.invoker.subject.clone())
     }
     /// The real delegation actor id from the frame record, `None` when no delegation bounds this frame.
     /// Server-side use only: the value must never reach a verb an untrusted party wrote (its output, a
@@ -440,7 +466,8 @@ impl NativeCtx {
     /// runtime (the verb is on the blocking pool); in an isolation worker, a plain thread
     /// with no runtime, on a temporary current-thread one. `None` if a runtime cannot be
     /// created (resource exhaustion), if called from an async context,
-    /// once the frame has met a keyless fault, or once the frame's wall has passed (the future is
+    /// once the frame has met a keyless fault or a refused read of the originator,
+    /// or once the frame's wall has passed (the future is
     /// then dropped unpolled and the refusal latches, so the frame ends as a timeout). The call BLOCKS the
     /// thread for the future's duration and is cut at the frame's wall: a future still running then is dropped,
     /// `None` is returned and the frame ends as a timeout. For large fan-outs use the schedule/async-operation
@@ -453,8 +480,8 @@ impl NativeCtx {
     /// dispatched off-reactor (in-process via the host's blocking hops, the isolation
     /// worker on a plain OS thread), the same discipline wasmtime-wasi's sync shims require.
     pub fn block_on<F: std::future::Future>(&self, fut: F) -> Option<F::Output> {
-        // After a keyless fault the future is dropped unrun (`None`), like the writers' refusal.
-        if self.keyless_fault() {
+        // After the frame has failed the future is dropped unrun (`None`), like the writers' refusal.
+        if self.effects_open().is_err() {
             return None;
         }
         // A call started after the wall takes no effect, as for the writers; one still running at the wall is cut.
@@ -583,6 +610,9 @@ pub struct NativeVerbSpec {
     /// The invoker grant (ADR-0084): whether this native verb may read
     /// `identity.invoker()`. Default false (deny-by-default).
     pub invoker_grant: bool,
+    /// The accounts allowed to call this verb in another's name, each a `sub:<id>` matcher (ADR-0084 rule 7).
+    /// Default empty. A list the policy endpoint would refuse keeps the server from starting.
+    pub invoker_via: Vec<String>,
     /// Whether an upload may shadow this verb with a more specific definition. Default [`Shadow::Deny`].
     pub shadow: Shadow,
 }
@@ -604,6 +634,7 @@ impl NativeVerbSpec {
             data_properties: Vec::new(),
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             shadow: Shadow::Deny,
         }
     }
@@ -622,6 +653,9 @@ impl WasmtimeExecutor {
     /// functionality this way; the handler runs capability-confined, ACL-gated,
     /// attenuated, and billed exactly like a wasm verb. Generalizes `bootstrap`.
     pub fn register_native_verb(&self, route: &str, spec: NativeVerbSpec, handler: NativeHandler) {
+        if let Err(e) = crate::policy::parse_invoker_via(&spec.invoker_via) {
+            tracing::error!(target: crate::telemetry::facade::TARGET_BOOT, "native verb {route}: {e}; no account is listed");
+        }
         let (object_path, verb) = split_route(route);
         let deny_shadow = spec.shadow == Shadow::Deny;
         let dv = native_definition(route, spec, handler);
@@ -710,6 +744,8 @@ fn native_definition(route: &str, spec: NativeVerbSpec, handler: NativeHandler) 
         data_properties: spec.data_properties.into_iter().map(std::sync::Arc::new).collect(),
         runs_as_owner: spec.runs_as_owner,
         invoker_grant: spec.invoker_grant,
+        // A list that does not parse admits nobody; the server has already refused to start on one.
+        invoker_via: crate::policy::parse_invoker_via(&spec.invoker_via).unwrap_or_default(),
         elevated: None,
         paused: false,
         code_fault: None,

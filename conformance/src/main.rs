@@ -13791,7 +13791,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // `runs_as=owner` switch, subject() reports the switched authority while
     // invoker() reports the REAL caller who triggered it — proving invoker is
     // NOT just another name for subject(), and that the grant is real (an
-    // otherwise-identical ungranted verb reads none for the same caller).
+    // otherwise-identical ungranted verb is refused for the same caller).
     if !has_js {
         r.skip("IDENT/INVOKER", "needs a JS source tier");
     } else if gate(r, "IDENT/INVOKER", "runs-as-owner") {
@@ -13821,7 +13821,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             deploy_replaced(
                 &c.send(
                     "POST",
-                    "/act/modules?verb=inv:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    "/act/modules?verb=inv:plain&exec=public&kind=action&invoker=1&lang=text/javascript&wall_ms=30000",
                     &ha,
                     Some(probe),
                 )?,
@@ -13843,9 +13843,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             if entry["verb"]["invoker"] != true {
                 return Err(format!("descriptor must advertise invoker:true: {entry}"));
             }
-            // Deny-by-default control: the SAME script, setuid but WITHOUT the
-            // grant, must read none for the SAME real caller — proving the
-            // null above is the grant working, not a broken accessor.
+            // Deny-by-default control: the same script without the grant is refused the read.
             deploy_replaced(
                 &c.send(
                     "POST",
@@ -13860,18 +13858,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 &[("authorization", bh.as_str())],
                 Some(b"x"),
             )?;
-            status(&resp2, 200)?;
-            let v: serde_json::Value = serde_json::from_str(&resp2.body).map_err(|e| format!("probe JSON: {e}: {}", truncate(&resp2.body)))?;
-            reading_of(real, v["subj"].as_str().unwrap_or(""), "alice")?;
-            if !v["inv"].is_null() {
-                return Err(format!("without the grant the invoker must read none: {}", truncate(&resp2.body)));
-            }
-            Ok(())
+            refused_read(&resp2)
         });
     }
 
     // The same contract from a Python guest (restact#264): `caller.invoker()` is the real
-    // caller under a `runs_as=owner` switch and `None` without the deploy-time grant.
+    // caller under a `runs_as=owner` switch and `403` without the deploy-time grant.
     if !has_py {
         r.skip("IDENT/INVOKER-PY", "text/x-python not advertised");
     } else if gate(r, "IDENT/INVOKER-PY", "runs-as-owner") {
@@ -13897,7 +13889,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             deploy_replaced(
                 &c.send(
                     "POST",
-                    "/act/modules?verb=invpy:plain&exec=public&kind=action&lang=text/x-python&wall_ms=30000",
+                    "/act/modules?verb=invpy:plain&exec=public&kind=action&invoker=1&lang=text/x-python&wall_ms=30000",
                     &ha,
                     Some(probe),
                 )?,
@@ -13907,7 +13899,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             if invoker_probe_reading(real, &plain.body, "bob", None)?.0 != got.1 {
                 return Err(format!("the invoker must read what bob reads of alice's verbs: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
             }
-            // Deny-by-default control: the same script without the grant reads None.
+            // Deny-by-default control: the same script without the grant is refused the read.
             deploy_replaced(
                 &c.send(
                     "POST",
@@ -13916,16 +13908,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     Some(probe),
                 )?,
             )?;
-            let resp2 = c.send("POST", "/act/invpy:whoUngranted", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp2, 200)?;
-            let v: serde_json::Value = serde_json::from_str(&resp2.body).map_err(|e| format!("probe JSON: {e}: {}", truncate(&resp2.body)))?;
-            reading_of(real, v["subj"].as_str().unwrap_or(""), "alice")?;
-            if !v["inv"].is_null() {
-                return Err(format!("without the grant the invoker must read none: {}", truncate(&resp2.body)));
-            }
-            Ok(())
+            refused_read(&c.send("POST", "/act/invpy:whoUngranted", &[("authorization", bh.as_str())], Some(b"x"))?)
         });
     }
+
+    invoker_chain_check(r, &ah, &bh, has_js);
 
     sub_read_gate_checks(r, &ah, &bh, has_js);
     ondelete_stream_gate_checks(r, &ah, &bh);
@@ -14160,6 +14147,73 @@ fn poll_body(c: &Client, auth: &str, path: &str, needle: &str, secs: u64) -> Res
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     Ok(false)
+}
+
+/// An invoker read the host refuses ends the verb with `403` `forbidden` (ADR-0084).
+fn refused_read(r: &Resp) -> Result<(), String> {
+    status(r, 403)?;
+    let v: serde_json::Value =
+        serde_json::from_str(&r.body).map_err(|e| format!("problem JSON: {e}: {}", truncate(&r.body)))?;
+    if v["restact_code"] != "forbidden" {
+        return Err(format!("want restact_code forbidden: {}", truncate(&r.body)));
+    }
+    Ok(())
+}
+
+/// ADR-0084: below another owner's `runs_as=owner` switch the read is refused unless the called verb lists
+/// that account in `invokerVia`. Bob calls, gina owns the composing verb, alice owns the reader.
+fn invoker_chain_check(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    if !has_js {
+        r.skip("IDENT/INVOKER-CHAIN", "needs a JS source tier");
+        return;
+    }
+    if !(gate(r, "IDENT/INVOKER-CHAIN", "runs-as-owner") && gate(r, "IDENT/INVOKER-CHAIN", "composition")) {
+        return;
+    }
+    let Some(gina) = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()) else {
+        r.skip("IDENT/INVOKER-CHAIN", "needs RESTACT_TOKEN_GROUPS");
+        return;
+    };
+    let gh = format!("Bearer {gina}");
+    let real = reads_real(&r.features);
+    r.run("IDENT/INVOKER-CHAIN", Level::Optional("identity-invoker"), |c| {
+        let probe = "function invoke(i){ return String(caller.invoker()); }";
+        let via = |callee: &str| format!("function invoke(i){{ return compose(\"{callee}\", i); }}");
+        // One object per owner: a strict-binding server refuses a verb on another's object.
+        let q = "&exec=public&runs_as=owner&invoker=1";
+        ident_deploy(c, ah, "invca:hook", "action", q, false, probe)?;
+        ident_deploy(c, &gh, "invcg:own", "action", q, false, probe)?;
+        for (route, callee) in [("invcg:site", "invca:hook"), ("invcg:mid", "invcg:own"), ("invcg:top", "invcg:mid")] {
+            let q = format!("&exec=public&runs_as=owner&calls={callee}");
+            ident_deploy(c, &gh, route, "action", &q, false, &via(callee))?;
+        }
+        ident_deploy(c, &gh, "invcg:run", "action", "&exec=public&calls=invca:hook", false, &via("invca:hook"))?;
+        let list = |c: &Client, accounts: serde_json::Value| -> Result<(), String> {
+            let h = [("authorization", ah), ("content-type", "application/json")];
+            let body = serde_json::json!({ "invokerVia": accounts }).to_string();
+            policy_written(&c.send("PUT", "/act/invca:hook/policy", &h, Some(body.as_bytes()))?)
+        };
+        let call =
+            |c: &Client, route: &str| c.send("POST", &format!("/act/{route}"), &[("authorization", bh)], Some(b"x"));
+        // A list left by an earlier run would answer the first refusal.
+        list(c, serde_json::json!([]))?;
+        let direct = ident_text(c, Some(bh), "invca:hook")?;
+        reading_of(real, &direct, "bob")?;
+        refused_read(&call(c, "invcg:site")?)?;
+        let reads = |c: &Client, route: &str, want: &str| -> Result<(), String> {
+            let got = ident_text(c, Some(bh), route)?;
+            if got != want {
+                return Err(format!("{route}: the invoker must be the caller, got {got:?}"));
+            }
+            Ok(())
+        };
+        reads(c, "invcg:run", &direct)?;
+        let own = ident_text(c, Some(bh), "invcg:own")?;
+        reading_of(real, &own, "bob")?;
+        reads(c, "invcg:top", &own)?;
+        list(c, serde_json::json!(["sub:gina"]))?;
+        reads(c, "invcg:site", &direct)
+    });
 }
 
 fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {

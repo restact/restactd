@@ -113,6 +113,7 @@ fn put(
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             elevated: None,
             paused: false,
             code_fault: None,

@@ -320,7 +320,7 @@ pub(crate) fn tools_for(
     if gates.allow_verb_admin {
         out.push(write_tool(
             SET_VERB_POLICY,
-            "Sets a verb's read/execute/write policy (PUT <object>:<verb>/policy). The merge is per action: an action you leave out keeps its current value, so {\"execute\": [\"owner\"]} changes only execute. A verb's owner is fixed (no ownership transfer), so an `owner` key is refused.",
+            "Sets a verb's read/execute/write policy (PUT <object>:<verb>/policy). The merge is per action: an action you leave out keeps its current value, so {\"execute\": [\"owner\"]} changes only execute. `invokerVia` lists the accounts whose verbs may call this one for somebody else and let it read who started the call; it admits nobody. A verb's owner is fixed (no ownership transfer), so an `owner` key is refused.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -328,13 +328,14 @@ pub(crate) fn tools_for(
                     "policy",
                     json!({
                         "type": "object",
-                        "description": "The actions to set; each is a matcher string or an array of matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"). Name only what should change.",
+                        "description": "The actions to set; each is a matcher string or an array of matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"), and invokerVia takes only \"sub:<id>\". Name only what should change.",
                         "additionalProperties": false,
                         "minProperties": 1,
                         "properties": {
                             "read": policy_action("Who may read the verb's descriptor, source and history."),
                             "execute": policy_action("Who may invoke the verb."),
                             "write": policy_action("Who may redeploy, roll back and edit the verb."),
+                            "invokerVia": policy_action("The accounts whose runs_as=owner verbs may call this verb for somebody else, so that its caller.invoker() answers there: \"sub:<id>\" only, at most 64. Only the verb's owner may set it. An empty array clears it."),
                         },
                     }),
                 ),

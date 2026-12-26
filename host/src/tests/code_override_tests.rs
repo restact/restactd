@@ -1228,6 +1228,7 @@ async fn an_override_of_a_fully_flagged_definition_stores_no_authority() {
             data_properties: Vec::new(),
             runs_as_owner: true,
             invoker_grant: true,
+            invoker_via: Vec::new(),
             elevated: Some(crate::store::DelegatedWrite {
                 grant: "g1".into(),
                 actor: "agent".into(),
@@ -1287,6 +1288,7 @@ async fn an_override_of_a_fully_flagged_definition_stores_no_authority() {
             data_properties: Vec::new(),
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             paused: false,
             deployed_by: Some(bob.clone()),
             first_deployed_at_unix: got.first_deployed_at_unix,

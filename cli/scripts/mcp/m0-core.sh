@@ -1226,12 +1226,15 @@ m5_run_suite() {
     bad "demo__greet inputSchema not enriched as expected ($BODY)"
   fi
 
-  # 3. demo__greet's outputSchema matches the doc's 200 response ({greeting: string}).
+  # 3. demo__greet's 200 response is only a $ref; a client of an older MCP version still gets it, with
+  # the object type at the root and the definition bundled.
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="demo__greet")) as $t
-      | ($t.outputSchema != null) and ($t.outputSchema.properties.greeting.type == "string")
+      | ($t.outputSchema.type == "object")
+      and ($t.outputSchema["$ref"] == "#/$defs/GreetResult")
+      and ($t.outputSchema["$defs"].GreetResult.properties.greeting.type == "string")
     ' >/dev/null 2>&1; then
-    ok "demo__greet outputSchema present, matches the doc's 200 response (greeting: string)"
+    ok "demo__greet outputSchema: a \$ref response has type object at the root and its definition bundled"
   else
     bad "demo__greet outputSchema missing/mismatched ($BODY)"
   fi

@@ -1684,7 +1684,9 @@ pub(crate) fn fire_hook(
         // nothing follows this field).
         let e_str = e.log_line();
         // A refusal's text names no principal, so the line names the registrant.
-        let registrant_field = if matches!(e, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_)) {
+        let registrant_field = if matches!(e, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_))
+            || matches!(&e, InvokeError::Refused { code, .. } if code == "forbidden")
+        {
             format!(" registrant='{}'", crate::egress::escape_field(&owner))
         } else {
             String::new()
@@ -1932,7 +1934,7 @@ struct HostState {
     /// once in `run_tree` and threaded UNCHANGED through every descendant frame,
     /// including through a nested `runs_as_owner` switch. In a tree with no
     /// authority switch this is always identical to `principal`. Read through
-    /// `identity.invoker()`, gated by `invoker_granted` below.
+    /// `identity.invoker()`, gated by `invoker_granted` and `invoker_known` below.
     invoker: Principal,
     /// The owner of the verb that runs in this frame: the other half of what a verb's pairwise
     /// identity is computed over (ADR-0173 D4).
@@ -1954,8 +1956,11 @@ struct HostState {
     /// Whether THIS frame's verb was deployed with the invoker grant
     /// (`?invoker=1`, ADR-0084) — evaluated per-frame from the resolved verb's
     /// own `invoker_grant`, not inherited down the tree. Deny-by-default:
-    /// `identity.invoker()` returns `none` unless this is true.
+    /// `identity.invoker()` is refused unless this is true.
     invoker_granted: bool,
+    /// Whether every call from the root down to this frame passes the originator on (ADR-0084 rule 6); the host
+    /// computes it per frame, never from anything a verb controls.
+    invoker_known: bool,
     /// This invocation's effective (attenuated) capability set (E-3).
     effective: CapSet,
     /// The verb's own granted set, before the caller's narrows it: a refusal says which deployment withheld.
@@ -3726,11 +3731,22 @@ impl HostState {
         self.ctx.identity.visible_subject(&self.owner, real).map(Some).ok_or(KeylessFault)
     }
 
-    /// The originator a verb in this frame sees (ADR-0084): none unless this frame holds the grant.
+    /// The host's refusal of a read of the originator in this frame (ADR-0084): no grant, else a call step on the
+    /// way down that does not pass it on. It ends a guest as a trap, which the guest cannot catch.
+    fn invoker_refusal(&self) -> Option<InvokeError> {
+        let detail = if !self.invoker_granted {
+            INVOKER_NOT_GRANTED_DETAIL
+        } else if !self.invoker_known {
+            INVOKER_CHAIN_DETAIL
+        } else {
+            return None;
+        };
+        Some(InvokeError::Refused { code: "forbidden".to_string(), detail: detail.to_string() })
+    }
+
+    /// The originator a verb in this frame sees, once [`Self::invoker_refusal`] has admitted the read; none is an
+    /// anonymous originator and nothing else.
     fn visible_invoker(&self) -> std::result::Result<Option<String>, KeylessFault> {
-        if !self.invoker_granted {
-            return Ok(None);
-        }
         self.visible_subject(&self.invoker.subject)
     }
 
@@ -3794,13 +3810,12 @@ impl rest_act::plugin::identity::Host for HostState {
     fn claim(&mut self, name: String) -> Option<String> {
         self.visible_claim(&name)
     }
-    // invoker() — ADR-0084, the ONE method on this interface that is NOT
-    // ambient: deny-by-default, gated on THIS frame's own deploy-time grant
-    // (`invoker_granted`, from `?invoker=1`), never on an ancestor's. Returns
-    // none for an ungranted verb (indistinguishable from an anonymous
-    // originator, by design — the descriptor is where the honest signal lives)
-    // and for an anonymous originator regardless of grant.
+    // invoker() (ADR-0084), the one method here that is not ambient: the frame needs its own grant and a chain
+    // that passes the originator on, else the verb ends as a trap, which guest code cannot catch.
     fn invoker(&mut self) -> wasmtime::Result<Option<String>> {
+        if let Some(refusal) = self.invoker_refusal() {
+            return Err(wasmtime::Error::new(StoreFaultTrap(refusal)));
+        }
         self.visible_invoker().map_err(KeylessFault::trap)
     }
     // actor() — ADR-0109 D11, AMBIENT (no deploy grant: its main consumer is a
@@ -3984,6 +3999,7 @@ impl HostState {
                 edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
                 owner_chain: self.owner_chain,
+                invoker_known: self.invoker_known,
                 lent: self.lent,
                 hook_root: false,
                 // Only an exact edge was resolved at the caller's write; a `*:` pattern pins no owner.
@@ -6471,9 +6487,10 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-/// The host error a store fault on an `object` read import (`get-at`, `shape`, `shape-at`,
-/// `get-bytes`, `get-bytes-at`) traps the guest with; carries the `InvokeError` the request is
-/// answered with (restact#999, restact#1011), or a frame with no identity key (ADR-0173 D4).
+/// The host error an import traps the guest with when the request's answer is the host's: a store fault on an
+/// `object` read (`get-at`, `shape`, `shape-at`, `get-bytes`, `get-bytes-at`; restact#999, restact#1011), a frame
+/// with no identity key (ADR-0173 D4), or a refused read of the originator (ADR-0084). It carries that
+/// `InvokeError`.
 #[derive(Debug)]
 struct StoreFaultTrap(InvokeError);
 
@@ -7124,6 +7141,8 @@ struct CallerCtx {
     under_http: bool,
     /// The calling frame's `owner_chain` bit; ignored at a root (ADR-0181).
     owner_chain: bool,
+    /// The calling frame's `invoker_known` bit; ignored at a root (ADR-0084 rule 6).
+    invoker_known: bool,
     /// The calling frame's `lent` bit, or at a root whether its tree is a firing of a real registrant (ADR-0196 D1).
     lent: bool,
     /// The root of a lifecycle hook tree, which switches to its registrant like a `runs_as=owner` verb (ADR-0196 D1).
@@ -7152,6 +7171,19 @@ enum TreeOrigin {
     Hook,
     /// A schedule or subscription firing, which runs as its registrant.
     Firing,
+}
+
+/// The refusals of `identity.invoker()` (ADR-0084). Fixed sentences, with no route and no principal.
+const INVOKER_NOT_GRANTED_DETAIL: &str = "this verb may not ask who started the call; deploy it with invoker=1";
+const INVOKER_CHAIN_DETAIL: &str = "this verb may not ask who started this call, because a verb of another owner made it; this verb's owner can allow that account with invokerVia in the verb's policy";
+
+/// One call step of ADR-0084 rule 6: whether a frame running as `caller` passes the originator on to `callee`.
+/// Two anonymous principals are the same one; the anonymous owner is nobody's account.
+fn passes_invoker(caller: &Principal, invoker: &Principal, callee: &DeployedVerb) -> bool {
+    caller.subject == invoker.subject
+        || caller.subject.as_deref().is_some_and(|s| {
+            (s == callee.policy.owner && s != "anonymous") || crate::policy::invoker_via_names(&callee.invoker_via, s)
+        })
 }
 
 /// Fixed sentences, with no route and no principal: on a composition hop the route is the guest's own string.
@@ -7295,11 +7327,8 @@ fn invoke_core_resolved(
     call_stack: &Arc<CallStack>,
     principal: &Principal,
     // The frame originator (ADR-0084): the tree's ROOT principal, set once by
-    // `run_tree` and passed down UNCHANGED by every recursive call in this
-    // function (including the one just below `principal`'s own runs_as_owner
-    // reassignment) — never re-derived, never switched. This is what makes
-    // "total within a granted frame, no re-anchor on nested switch" true by
-    // construction rather than by a separate bookkeeping pass.
+    // `run_tree` and passed down UNCHANGED across every hop and every
+    // `runs_as=owner` switch. Whether a frame may read it is `CallerCtx::invoker_known`.
     invoker: &Principal,
     // The delegation record (ADR-0109 D6 a): the actor whose grant bounds the
     // work, carried on the frame BESIDE `invoker`, set once by `run_tree`,
@@ -7452,6 +7481,9 @@ fn invoke_core_resolved(
         }
     }
 
+    // ADR-0084 rule 6, decided on the principal the calling frame runs as, so before this verb's own switch below.
+    let invoker_known = is_root || (caller.invoker_known && passes_invoker(principal, invoker, &dv));
+
     // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes
     // with its OWNER's authority — setuid-style; the owner opted in at deploy.
     // The execute check ABOVE ran against the REAL caller (policy still gates
@@ -7549,6 +7581,7 @@ fn invoke_core_resolved(
             &frame_actor,
             write_scope,
             owner_chain,
+            invoker_known,
             lent,
             effective,
             native_fn,
@@ -7709,6 +7742,7 @@ fn invoke_core_resolved(
                 actor: frame_actor.clone(),
                 write_scope: write_scope.clone(),
                 invoker_granted: dv.invoker_grant,
+                invoker_known,
                 effective,
                 own,
                 fan_out: 0,
@@ -8257,6 +8291,7 @@ fn invoke_native(
     actor: &Option<String>,
     write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     owner_chain: bool,
+    invoker_known: bool,
     lent: bool,
     effective: CapSet,
     native_fn: NativeHandler,
@@ -8337,6 +8372,7 @@ fn invoke_native(
         actor: actor.clone(),
         write_scope: write_scope.clone(),
         invoker_granted: dv.invoker_grant,
+        invoker_known,
         effective,
         own: effective,
         fan_out: 0,
@@ -8366,6 +8402,12 @@ fn invoke_native(
         if nctx.keyless_fault() {
             store_fault = Some(InvokeError::Internal(KEYLESS_MESSAGE.into()));
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
+        }
+        // So does a refused read of the originator (ADR-0084 rule 6).
+        if let Some(refusal) = nctx.invoker_fault() {
+            let g = invoke_error_to_ie(refusal);
+            store_fault = nctx.invoker_fault();
+            return Err(g);
         }
         // After the keyless check, any return past the wall, or after a refused call, is a timeout whatever it
         // holds, and commits nothing (ADR-0052).
@@ -9402,6 +9444,7 @@ fn run_tree(
         edge: None,
         under_http: false,
         owner_chain: false,
+        invoker_known: true,
         // A firing lends its registrant's authority to its target and everything below (ADR-0196 D1).
         lent: origin == TreeOrigin::Firing && !principal.is_anonymous(),
         hook_root: origin == TreeOrigin::Hook,
@@ -10176,6 +10219,7 @@ mod llm_call_site_tests {
             actor: None,
             write_scope: None,
             invoker_granted: false,
+            invoker_known: true,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             own: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,
@@ -10449,6 +10493,7 @@ mod script_blob_read_tests {
             actor: None,
             write_scope: None,
             invoker_granted: false,
+            invoker_known: true,
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
             own: CapSet { compose: false, data: object_grant, event: false, llm: false },
             fan_out: 0,

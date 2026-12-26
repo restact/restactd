@@ -135,7 +135,7 @@ without roles, scopes, groups or claims.
 | `caller.roles()` / `caller.scopes()` | `caller.roles()` / `caller.scopes()` | `identity.roles/scopes` | arrays/lists |
 | `caller.groups()` | `caller.groups()` | `identity.groups` | feature `caller-groups` |
 | `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None`; `null` unless the operator lists the name (`RESTACT_IDENTITY_CLAIMS`) or discloses |
-| `caller.invoker()` | `caller.invoker()` | `identity.invoker` | feature `identity-invoker`: the original caller under `runs_as=owner`; `null`/`None` unless the verb was deployed with `?invoker=1` |
+| `caller.invoker()` | `caller.invoker()` | `identity.invoker` | feature `identity-invoker`: the original caller under `runs_as=owner`; `undefined`/`None` only when nobody is signed in. Ends the verb with `403` (not catchable, so ask before you write) unless it was deployed with `?invoker=1`, and below another owner's `runs_as=owner` verb unless `invokerVia` in this verb's policy lists that owner |
 | `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the string `delegated` under a delegated token's bounds (the real actor id on a disclosing host), else `null` |
 
 **`publish(topic, name, data)`** (`event.publish`; action only, deploy with `event=allow`). The topic is an object path. The object's `$policy.publish` list, else the host default (the owner and the owner's code), must admit the publish: `forbidden`; a caller who may not read the topic can get `not-found`. Create the object first. A verb that publishes a topic and payload from its input is open to anyone who may run it.

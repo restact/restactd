@@ -1028,7 +1028,7 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm, and a script verb's answer lists `Accept` in `Vary`); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language); where the verb is only inherited, create your own definition ([below](#overriding-an-inherited-verb)) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |
-| `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner; `404` where no definition is stored at the route | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
+| `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner; `404` where no definition is stored at the route | — | `{owner, read, execute, write}`, and `invokerVia` when it is set; each action is one matcher or an OR-list |
 | `…/meta` | the verb's discovery entry and more: `route` and `verb` exactly as discovery gives them (kind, binding, limits, declared capabilities, call graph; a data property's `default` and `acl` are not in it, `…/props` has them), plus `owner`, `grants` (the gated capabilities the verb holds, `[]` when none), `limits`, `sourceMediaType` (only for a verb deployed from source), `boundVia` (only while the verb is stamped) and `paused: true` (only while a hook is paused); no `ownedByCaller`; every reader gets the same body | — | — | read-only |
 | `…/props` | declared data properties, a JSON object whose only member is `dataProperties`, an array of declarations (with its own `ETag`†) | replace every declaration with the same object (a bare array, a missing or non-array `dataProperties`, or a declaration or `acl` that is not an object is `400 invalid-input` and changes nothing; a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list 1 to 64 matchers of at most 512 bytes, each a known [matcher](concepts/identity-and-authority.md) for a property ACL, and `sub:`, `role:`, `group:`, `scope:` and `claim:` followed by a name (leave a list out for its default: `read` `public`, `write` `owner`), and a `default` at most 64 KiB (measured as a stored value), and the whole array at most 2 MiB once parsed (the same estimate as the per-object cap), else `400 invalid-input`, never truncated, and the old declarations stay (a stored set that breaks one of these rules still loads; `GET` shows a stored matcher the server does not know as it was stored, and sending that answer back is refused until it is corrected); a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a body member other than `dataProperties` is the same `400`, never ignored). A name that another verb's rule covers can be `409` ([below](#overlapping-declarations)) | — | the data-property profile |
 
@@ -1048,12 +1048,19 @@ Point `readers:` at an object with its own `$policy` or under a governing anchor
 
 A verb created through `POST /act/modules` starts owner-only for every action
 (feature `verb-private-default`). Use `exec=public` to open `execute`.
-`PUT …/policy` accepts a JSON object with only `owner`, `read`, `execute` and `write`.
+`PUT …/policy` accepts a JSON object with only `owner`, `read`, `execute`, `write` and `invokerVia`.
 Omitted actions keep their current values, so `{"execute":"owner"}` leaves `read` and
 `write` alone. Each action takes a matcher string or a nonempty array of up to
 **64 matchers**, each at most **512 bytes**. An unknown member, an invalid action value
 or matcher, or either limit exceeded returns `400 invalid-input` without changing the policy.
 `GET` returns a single matcher as a string and multiple matchers as an array.
+
+`invokerVia` (feature `identity-invoker`) names the accounts whose `runs_as=owner` verbs may call this
+verb for somebody else, so that it can still ask who that is with `invoker()`
+([Who started the call](authoring-verbs.md#who-started-the-call)). It takes one `sub:<id>` matcher or an array of
+them, within the same limits, and any other matcher is `400` `invalid-input`. It lets nobody call the verb:
+`execute` does that. A write that leaves it out keeps it and an empty array clears it. A redeploy, a code
+replacement and a rollback keep it. `GET` shows it only when it is set.
 
 A verb's owner is fixed. The `owner` member of a `PUT …/policy` body is read like this:
 
@@ -1871,7 +1878,7 @@ What moves, and what does not:
   lies under it) **and** whose stored owner is `from`, and a stored verb deployment whose route is
   anchored at `path` (or, with `subtree`, under it) **and** whose owner is `from`. A route's anchor
   is its leading run of literal segments, so `ws/acme/{id}:onCreate` is anchored at `ws/acme`. Native verbs are never selected.
-- A moved verb takes the new owner, loses `runs_as=owner` and the invoker grant, and, if it is a
+- A moved verb takes the new owner, loses `runs_as=owner`, the invoker grant and its `invokerVia` list, and, if it is a
   lifecycle hook (`onCreate`, `onChange`, `onDelete`), is **paused**: it does not fire until its new
   owner redeploys its code. The new owner re-opts in with their own credential. Policies are kept.
 - A moved verb's code still records its previous owner as its writer, so the verb is refused under another
