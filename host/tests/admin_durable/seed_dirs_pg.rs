@@ -2,9 +2,9 @@
 //! once converge on one record per entry, and a seed racing a tenant's deploy of the same route ends
 //! with exactly one owner, the same on both nodes.
 //!
-//! The database comes from `RESTACT_DATABASE_URL` in the test process's environment (the postgres legs
-//! of `scripts/postgres-test.sh` export it); without it the cases skip, and `RESTACT_REQUIRE_PG=1` turns
-//! the skip into a failure. Names carry a per-run suffix so a shared database needs no cleanup.
+//! The database comes from `RESTACT_DATABASE_URL` in the test process's environment (CI's postgres
+//! job sets it); without it the cases skip, and `RESTACT_TEST_REQUIRE_PG=1` turns the skip into a failure.
+//! Names carry a per-run suffix so a shared database needs no cleanup.
 //! Needs the JS runner. Run: `cargo test -p restactd --features postgres --test admin_durable -- seed_dirs_pg::`.
 
 #![cfg(feature = "postgres")]
@@ -43,9 +43,10 @@ fn database() -> Option<String> {
     match std::env::var("RESTACT_DATABASE_URL") {
         Ok(u) if !u.is_empty() => Some(u),
         _ => {
-            if std::env::var("RESTACT_REQUIRE_PG").as_deref() == Ok("1") {
-                panic!("RESTACT_REQUIRE_PG=1 but RESTACT_DATABASE_URL is not set");
-            }
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("(skip) RESTACT_DATABASE_URL is not set");
             None
         }
