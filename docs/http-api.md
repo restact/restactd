@@ -222,7 +222,7 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
   `unavailable` with `Retry-After: 1` there can mean that the property moved between `instance` and `shared` scope during
   the call: none of those writes commit, and the request can be sent again.
 - A call that read a `shared` property and writes a `shared` one answers `409` `conflict` when a value it read from the
-  same shared record has changed since. None of the writes it held are stored. Send it again
+  same shared record has changed since. None of the writes it still held are stored. Send it again
   ([Count in a shared property](guides/object-data.md#count-in-a-shared-property)).
 - Other policy discards at commit (a `$policy` veto, a size cap) are not store failures; the call answers
   as it would without them.

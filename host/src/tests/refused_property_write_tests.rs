@@ -1353,11 +1353,22 @@ async fn rp_overlapping_calls_do_not_both_count() {
         for atomic in [false, true] {
             let what = format!("[{} atomic={atomic}]", b.name);
             let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+            spec.granted_data = true;
+            spec.limits.wall_clock_ms = 60_000;
+            spec.data_properties = declared();
+            let both_read = std::sync::Barrier::new(2);
+            let count = move |ctx: &mut NativeCtx| {
+                let n = ctx.get("sh")?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
+                both_read.wait();
+                ctx.set("sh", &n.to_string())?;
+                Ok(n.to_string().into_bytes())
+            };
+            fx.exec.register_native_verb(&format!("{}/{{id}}:count", fx.root), spec, Arc::new(count));
             let (x, y) = (fx.p("x"), fx.p("y"));
             fx.seed(&x, json!({}), OPEN);
             fx.seed(&y, json!({}), OPEN);
-            let ops = "get sh\nsleep 300\nset sh 1";
-            let (one, two) = tokio::join!(fx.run(&x, "run", ops), fx.run(&y, "run", ops));
+            let (one, two) = tokio::join!(fx.run(&x, "count", ""), fx.run(&y, "count", ""));
             let ok = [&one, &two].iter().filter(|r| r.status == StatusCode::OK).count();
             check(&mut bad, ok == 1, || {
                 format!("{what}: {ok} calls counted to 1: {} {:?}, {} {:?}", one.status, one.body, two.status, two.body)
@@ -1427,6 +1438,7 @@ async fn rp_a_changed_shared_value_refuses_the_write() {
                 (format!("get sh\nmid\ngetat {x} sh\nset sh 9"), Some("1"), Some("2"), true),
                 (format!("mid\ngetat {x} sh\nget sh\nset sh 9"), Some("1"), Some("2"), true),
                 (format!("mid\ngetat {x} sh\nset sh 9"), Some("1"), Some("2"), false),
+                (format!("set sh 5\ngetat {y} sh\nmid\nset sh 9"), Some("1"), Some("2"), true),
                 ("get sh\nmid\nset sh 9".into(), Some("1"), Some("1"), false),
                 ("mid\nset sh 9".into(), Some("1"), Some("2"), false),
                 ("set sh 5\nget sh\nmid\nset sh 9".into(), Some("1"), Some("2"), false),
@@ -1460,6 +1472,31 @@ async fn rp_a_changed_shared_value_refuses_the_write() {
                 let want = (left, json!({"k":"0"}), json!({"k":"0"}));
                 check(&mut bad, got == want, || format!("{what}: stored {got:?}"));
                 check(&mut bad, fx.events(&x).len() == events, || format!("{what}: published {:?}", fx.events(&x)));
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// A composed verb of the same definition stores the shared value: `get` still answers from the parent's start, so the
+/// parent's write is refused; `get-at` reads the stored value, so its write is kept.
+async fn rp_a_composed_change_of_a_shared_value() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (x, y, rec) = (fx.p("x"), fx.p("y"), fx.shared_record());
+            for (read, refused) in [("get sh".to_string(), true), (format!("getat {x} sh"), false)] {
+                fx.seed(&x, json!({}), OPEN);
+                fx.seed(&y, json!({}), OPEN);
+                poke(&fx.st.store, &rec, "sh", "1");
+                let r = fx.run(&x, "run", &format!("call {y}:kid set sh 2\n{read}\nset sh 3")).await;
+                let what = format!("[{} atomic={atomic}] {read}: {} {}", b.name, r.status, r.body);
+                check(&mut bad, if refused { r.is(409, "conflict") } else { r.status == StatusCode::OK }, || {
+                    what.clone()
+                });
+                let want = json!({ "sh": if refused { "2" } else { "3" } });
+                check(&mut bad, fx.members(&rec) == want, || format!("{what}: stored {}", fx.members(&rec)));
             }
         }
     }
@@ -1563,6 +1600,7 @@ cases! {
     refused_property_write_delete_hook_order => rp_a_delete_hook_reads_the_shared_write,
     shared_update_two_callers => rp_overlapping_calls_do_not_both_count,
     shared_update_changed_value => rp_a_changed_shared_value_refuses_the_write,
+    shared_update_composed => rp_a_composed_change_of_a_shared_value,
     shared_update_hidden_value => rp_a_hidden_shared_value_refuses_nothing,
     shared_update_order_and_key => rp_a_shared_conflict_order_and_key,
     shared_update_counter => rp_a_shared_counter_never_repeats_a_number,

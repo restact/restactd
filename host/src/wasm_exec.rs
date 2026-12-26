@@ -2115,11 +2115,8 @@ struct ObjData {
 }
 
 impl ObjData {
-    /// Keeps a value read from the `@shared/<def>` record for the commit to compare. The frame's own write is none.
+    /// Keeps a value read from the `@shared/<def>` record for the commit to compare.
     fn note_shared(&mut self, name: &str, value: Option<serde_json::Value>) {
-        if self.wrote_shared.contains(name) {
-            return;
-        }
         match self.seen_shared.get(name) {
             Some(seen) => self.shared_reads_differ |= *seen != value,
             None => {
@@ -2306,12 +2303,13 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// invocation). Every record the commit reads or writes is locked once, in sorted order, and
 /// reloaded: just the keys this invocation wrote are applied (so a concurrent writer of OTHER keys
 /// on the same object is not clobbered). Locks are never held across guest execution or a nested
-/// invocation, so this cannot deadlock. Consistency is last-writer-wins per key (the host
-/// advertises only `conditional`; ADR-0013).
+/// invocation, so this cannot deadlock. An `instance` key is last-writer-wins (ADR-0013). A write of the
+/// shared record is refused when a value the frame read from that record has changed (ADR-0020).
 ///
 /// Returns `Err` when a bound delete's checks refuse, when a declared property's rule, as read at this commit,
 /// refuses a buffered write (`PropertyForbidden`, `PropertyFinal`) or keeps its value in another record than the one
-/// it was buffered for (`Busy`), when the ancestor-creation guard or the owner's object-count cap refused
+/// it was buffered for (`Busy`), when a shared value the frame read has changed (`Refused`, `conflict`), when the
+/// ancestor-creation guard or the owner's object-count cap refused
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
 /// `Unavailable`). A refusal discards the invocation's writes and the caller receives it. These drops stay
@@ -2488,7 +2486,7 @@ fn reload_records<'k>(
 const REDECLARED_DETAIL: &str = "the property's declaration changed during the call; send the request again";
 
 const SHARED_CHANGED_DETAIL: &str =
-    "another call changed a shared property this call read; nothing was stored, send the request again";
+    "a shared property this call read has changed; none of the writes it still held were stored, send the request again";
 
 /// A rule admits a buffered value but now keeps it in the other record: nothing is moved.
 fn redeclared() -> InvokeError {
@@ -4131,7 +4129,8 @@ impl HostState {
                 &this.principal,
                 &name,
                 d.pending_create,
-                &mut |v| seen = d.shared_loaded.then(|| v.cloned()),
+                // A name this frame wrote answers from its buffer, which is no read of the record.
+                &mut |v| seen = (d.shared_loaded && !d.wrote_shared.contains(&name)).then(|| v.cloned()),
             )
         };
         let mut found = read(self)?;
