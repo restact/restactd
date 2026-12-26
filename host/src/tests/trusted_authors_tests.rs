@@ -108,9 +108,11 @@ impl Site {
     /// As [`Self::host`], with the worker's value of the variable and the binding mode stated.
     fn host_with(&self, list: Option<&str>, worker_list: Option<&str>, binding: ObjectBinding) -> W {
         let mut exec = WasmtimeExecutor::new(self.store.clone()).expect("executor");
-        exec.set_trusted_authors(list.and_then(|v| {
-            crate::policy::parse_trusted_authors(Some(v.as_ref()), true).expect("a list a server accepts")
-        }));
+        exec.set_trusted_authors(
+            list.and_then(|v| {
+                crate::policy::parse_author_list(Some(v.as_ref()), true).expect("a list a server accepts")
+            }),
+        );
         let exec: Arc<dyn crate::executors::Executor> = match &self.worker {
             None => {
                 self.add_native(&exec);

@@ -228,9 +228,7 @@ pub(crate) async fn serve(
         auth_configured,
     )?;
     // ADR-0227 D1: judged with the allow lists. The executor reads the value itself, as a worker does.
-    if let Err(e) =
-        policy::parse_trusted_authors(std::env::var_os("RESTACT_TRUSTED_AUTHORS").as_deref(), auth_configured)
-    {
+    if let Err(e) = policy::parse_author_list(std::env::var_os("RESTACT_TRUSTED_AUTHORS").as_deref(), auth_configured) {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }
@@ -994,7 +992,7 @@ pub(crate) async fn serve(
     }
     // ADR-0227 D7: after the seeds, so the count holds every stored verb.
     if let Some((line, routes)) =
-        trusted_boot_line(state.exec.trusted_authors(), state.auth_configured(), &state.exec.descriptors())
+        author_boot_line(state.exec.trusted_authors(), state.auth_configured(), &state.exec.descriptors())
     {
         tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
         for route in routes {

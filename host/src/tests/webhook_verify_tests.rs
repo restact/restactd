@@ -240,9 +240,11 @@ impl Rig {
         let mut inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         inner.set_quotas(o.quotas.0, o.quotas.1);
         inner.set_atomic_invocation(o.atomic);
-        inner.set_trusted_authors(o.trusted.and_then(|v| {
-            crate::policy::parse_trusted_authors(Some(v.as_ref()), true).expect("a list a server accepts")
-        }));
+        inner.set_trusted_authors(
+            o.trusted.and_then(|v| {
+                crate::policy::parse_author_list(Some(v.as_ref()), true).expect("a list a server accepts")
+            }),
+        );
         if o.native_caller {
             let mut spec = crate::wasm_exec::NativeVerbSpec::new(
                 crate::wasm_exec::VerbKind::Action,
