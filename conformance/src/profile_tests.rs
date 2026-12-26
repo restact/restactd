@@ -469,6 +469,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/METH-06",
     "CORE/METH-07",
     "CORE/METH-08",
+    "CORE/METH-09",
     "CORE/OBJBIND-IMPLICIT-DELETE",
     "CORE/OBJBIND-TOKEN",
     "CORE/QINPUT-01",
@@ -646,6 +647,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/DEPLOY-UNKNOWN-PARAM",
     "OPT/DEPLOY-KIND-REQUIRED",
     "OPT/SECRETS-BIRTH-POLICY",
+    "OPT/SECRETS-LISTS-CONNECTORS",
+    "OPT/SECRETS-LISTS-VERIFIERS",
     "OPT/SECRETS-PUT-VALUE",
     "OPT/SECRETS-SEAL",
     "OPT/SECRETS-SEAL-COMPOSE",
@@ -669,6 +672,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/LEADSLASH-VERB",
     "OPT/MCP-GET-OPERATION",
     "OPT/MCP-RESULT-TEXT",
+    "OPT/MCP-RESULT-UNDECLARED",
     "OPT/MCP-TOOLS",
     "OPT/MCP-WRONG-KIND",
     "OPT/JS-OBJECT-DENY",
@@ -699,6 +703,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJDELETE-STRICT",
     "OPT/OBJLIST-01",
     "OPT/OBJLIST-PREFIX-01",
+    "OPT/OBJLIST-PREFIX-02",
     "OPT/OBJLIST-TOKEN-01",
     "OPT/OBJPOL-READ-01",
     "OPT/OBJPOL-READ-02",
@@ -709,6 +714,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJQUERY-ORDER-01",
     "OPT/OBJQUERY-ORDER-02",
     "OPT/OBJQUERY-PREFIX-01",
+    "OPT/OBJQUERY-PREFIX-02",
     "OPT/OBJREMOVE-01",
     "OPT/OBJREMOVEBYTES-01",
     "OPT/OBJSHAPE-COMMITTED-01",
@@ -978,7 +984,7 @@ fn document_and_section_mappings() {
 /// The checks whose rule the MCP draft states are labelled with it: the delegated-token cells under
 /// its own "Delegated tokens" section, the sub-token refusal under the "Requests" paragraph of the
 /// facet section. The HTTP-verb MCP cells test http-verbs' own paragraph and stay there.
-const MCP_ROWS: [(&str, &str); 13] = [
+const MCP_ROWS: [(&str, &str); 14] = [
     ("AUTHZ/DELEG-MCP-READONLY", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-REVOKE", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-WRITE", "Delegated tokens"),
@@ -990,6 +996,7 @@ const MCP_ROWS: [(&str, &str); 13] = [
     ("OPT/LEADSLASH-MCP", "Model Context Protocol Facet"),
     ("OPT/MCP-GET-OPERATION", "Model Context Protocol Facet"),
     ("OPT/MCP-RESULT-TEXT", "Model Context Protocol Facet"),
+    ("OPT/MCP-RESULT-UNDECLARED", "Model Context Protocol Facet"),
     ("OPT/MCP-TOOLS", "Model Context Protocol Facet"),
     ("OPT/MCP-WRONG-KIND", "Model Context Protocol Facet"),
 ];
@@ -1160,6 +1167,8 @@ const HTTP_VERB_ROWS: [(&str, &str); 30] = [
     ("OPT/HTTPV-STATUS-REFUSED", "Status"),
 ];
 
+const SECRETS_VERIFIERS_ROW: &str = "OPT/SECRETS-LISTS-VERIFIERS";
+
 /// The script guest contracts' `handle` checks, in `guest_contract.rs`.
 const SCRIPT_HANDLE_ROWS: [&str; 16] = [
     "OPT/JSG-ASYNC-HANDLE",
@@ -1240,7 +1249,8 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
         assert!(
             HTTP_VERB_ROWS.iter().any(|(i, _)| i == id)
                 || WEBHOOK_ROWS.iter().any(|(i, _)| i == id)
-                || SCRIPT_HANDLE_ROWS.contains(id),
+                || SCRIPT_HANDLE_ROWS.contains(id)
+                || *id == SECRETS_VERIFIERS_ROW,
             "{id} is a Doc::HttpVerbs row that this list does not pin"
         );
     }
@@ -1257,6 +1267,13 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
         let site = &src[at..at + 120];
         assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
     }
+
+    // A check of the secret reference, gated on the mount and on the webhook token.
+    let r = row(SECRETS_VERIFIERS_ROW);
+    assert_eq!((r.doc, r.section), (Doc::HttpVerbs, "The verifiers member"));
+    assert!(registered.contains(SECRETS_VERIFIERS_ROW));
+    assert!(!Profile::Core.includes(SECRETS_VERIFIERS_ROW));
+    assert!(src.contains("gate(r, \"OPT/SECRETS-LISTS-VERIFIERS\", \"webhook-verification\")"));
 
     // REC/IDEM-01 gating.
     assert!(
