@@ -2236,6 +2236,9 @@ impl Executor for ProcessExecutor {
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         self.inner.verb_registration_at(route)
     }
+    fn absent_delete_removes(&self, route: &str, principal: &Principal) -> bool {
+        self.inner.absent_delete_removes(route, principal)
+    }
     fn native_write_conflict(
         &self,
         route: &str,
