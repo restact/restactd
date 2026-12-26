@@ -98,6 +98,17 @@ fn validate_function_call_edges(
     Ok(())
 }
 
+/// The `request` and `response` imports do not make a verb an HTTP one; its deployment does (ADR-0161 D2).
+fn validate_http_imports(imports: &[String], is_http: bool) -> std::result::Result<(), DeployError> {
+    match imports.iter().find(|i| is_http_import(i)) {
+        Some(bad) if !is_http => Err(DeployError::InvalidInput(InputRefusal::new(
+            ParamCause::Always("http"),
+            format!("the component imports {bad} but is deployed without the http parameter (http=true)"),
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// An HTTP verb composes functions only (ADR-0161 D7): a declared call to a deployed action, or
 /// a `*:` pattern, is refused. A function is already held to this by the checks above.
 fn validate_http_calls(
@@ -499,6 +510,8 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
             PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => {
+                // Again: a redeploy may keep its declaration from the stored verb, which can change after the prepare.
+                validate_http_imports(&imports, opts.http.is_some())?;
                 self.commit_wasm(route, sha256_hex(bytes), Some(bytes), pre, charge, imports, opts, edges, inherited)
             }
             PreparedDeploy(Prepared::Source { runtime }) => {
@@ -644,14 +657,8 @@ impl WasmtimeExecutor {
             if !self.http_handlers_advertised() {
                 return Err(DeployError::DisallowedImport(bad.clone()));
             }
-            // The imports do not make a verb an HTTP one; its deployment does.
-            if opts.http.is_none() {
-                return Err(DeployError::InvalidInput(InputRefusal::new(
-                    ParamCause::Always("http"),
-                    format!("the component imports {bad} but is deployed without the http parameter (http=true)"),
-                )));
-            }
         }
+        validate_http_imports(&imports, opts.http.is_some())?;
         // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
         // typed-connector import — checked against the DECLARED set, beside
         // `validate_function_call_edges` above (same purity-contradiction shape,

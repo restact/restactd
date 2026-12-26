@@ -214,6 +214,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Fixed
 
+- A redeploy of a webhook verb that sends neither `http` nor `verify` is checked against the `http` declaration it keeps. A `produces` that names a type only the server writes (`application/problem+json`, `application/problem+xml`, `text/event-stream`) is refused `400`, and a component that imports `request` or `response` is accepted without `http=true`. A verb already stored with such a `produces` keeps running.
 - `restact mcp` takes a tool's `outputSchema` from an OpenAPI document only when the document describes an object response. The placeholder that a server's own document gives a verb with no declared schema no longer becomes one, so a client that validates results accepts a list or a string from such a verb.
 - `restact` and `restact mcp` treat an `application/problem+json` body that is not a JSON object as unreadable and make the problem from the HTTP status.
 - `Restact-Read-Set` also names each child that a verb's `shape` or `shape-at` lists, and the objects whose inherited values that child depends on. A verb's `get` now asks whether the caller may read the object before it searches for an inherited value that another verb declares.

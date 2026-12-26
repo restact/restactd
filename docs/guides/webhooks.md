@@ -319,7 +319,7 @@ Rotate per sender, and give each route its own secret. When one reference lists 
 
 - A verify-gated verb runs only as the root of a verified delivery. A composed call, a hook, a schedule, a subscription, accessor dispatch and the MCP facet are refused with `403`, and the `restact mcp` bridge lists it as no tool. Test it with signed requests, as above.
 - Only the verb's owner may set, keep or clear `verify`. Another principal with write access to the verb gets `403` for a replacement that keeps it.
-- A replacement that omits `verify` keeps the scheme and the secret. `verify=none` clears them, and for a verb that runs as its owner it is refused unless the same request states `runs_as`, so the deployer says whether the owner's authority stays.
+- A replacement that omits `verify` keeps the scheme and the secret, and one that also leaves out `http=true` keeps the verb's declared `http` settings. What is kept counts as if the request had stated it: the code may import `request` and `response`, and `produces` may not name a type only the server writes (`400`). `verify=none` clears them, and for a verb that runs as its owner it is refused unless the same request states `runs_as`, so the deployer says whether the owner's authority stays.
 - An HTTP verb cannot call `setAtIf`, and a verify-gated verb cannot hold `llm`: the deploy is refused with a detail that points here. A delivery that needs a model call writes a work item that a schedule drains.
 - The deploy result carries a warning when the secret's `verifiers` lists more than one route.
 

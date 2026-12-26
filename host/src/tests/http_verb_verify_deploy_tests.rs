@@ -74,6 +74,11 @@ const CEILING: [&str; 4] = ["x-a", "x-b", "x-github-event", "x-hub-signature-256
 /// A host over `store` with HTTP verbs `http` (and webhook verification when `webhooks`), a
 /// secrets mount over an in-memory backend and mediated egress, so a component may import `llm`.
 fn host_with(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool) -> Arc<AppState> {
+    host_on(store, http, auth, false)
+}
+
+/// As [`host_with`], on the process-isolation backend when `isolated`. Nothing is invoked, so no worker binary is set.
+fn host_on(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool, isolated: bool) -> Arc<AppState> {
     let cfg = match crate::egress::decide_egress_boot(
         Some("api.example.com:443"),
         Some("ws/{ws}/connectors"),
@@ -89,7 +94,14 @@ fn host_with(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool) -
     let backend: Arc<dyn SecretsBackend> = Arc::new(MemSecrets::default());
     exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
     exec.set_secrets_backend(backend.clone());
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), auth.then(|| SECRET.to_vec()), Default::default());
+    let exec: Arc<dyn crate::executors::Executor> = if isolated {
+        let mut pe = crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor");
+        pe.set_confinement(None);
+        Arc::new(pe)
+    } else {
+        Arc::new(exec)
+    };
+    let st = crate::tests::http_tests::mk_state(exec, auth.then(|| SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.egress = Some(cfg);
@@ -931,6 +943,147 @@ async fn a_rollback_keeps_verify() {
         assert_eq!(record_json(&st, &r).expect("record")["sha256"], first["sha256"], "[{}] rolled back", be.name);
         assert_eq!(verify_of(&st, &r), Some(before), "[{}] a rollback keeps verify", be.name);
     }
+}
+
+/// The two executor backends over one store, each with a tag for its routes and messages.
+fn both_executors(store: &Arc<dyn Store>) -> [(&'static str, Arc<AppState>); 2] {
+    let http = || Some(HttpVerbsConfig::for_test(&CEILING, &[], true));
+    [("inproc", host_on(store.clone(), http(), true, false)), ("isolated", host_on(store.clone(), http(), true, true))]
+}
+
+const SERVER_ONLY: [&str; 3] = ["application/problem%2Bjson", "application/problem%2Bxml", "text/event-stream"];
+
+/// A redeploy that keeps the HTTP declaration meets the `produces` rule a deploy that states it meets.
+async fn a_kept_declaration_refuses_a_produces_only_the_server_writes() {
+    for be in backends() {
+        for (x, st) in both_executors(&be.store) {
+            let at = format!("[{} {x}]", be.name);
+            let r = route("keptp");
+            gated_ok(&st, "alice", &r, "").await;
+            let before = record_json(&st, &r).expect("record");
+            for ty in SERVER_ONLY {
+                for http in ["", "&http=false"] {
+                    let q = format!("verb={r}&kind=action&exec=public&produces={ty}{http}");
+                    let resp = deploy_code(&st, "alice", &q, code_b()).await;
+                    assert_invalid(&resp, &format!("{at} produces={ty}{http} on a kept declaration"));
+                    assert!(resp.detail().contains("produces"), "{at} {ty}{http}: {}", resp.text);
+                    assert_eq!(
+                        resp.json["errors"][0]["source"]["parameter"], "produces",
+                        "{at} {ty}{http}: {}",
+                        resp.text
+                    );
+                    assert_eq!(record_json(&st, &r).expect("record"), before, "{at} {ty}{http}: nothing changed");
+                }
+            }
+            // Controls: another type deploys, and so does the same type once the declaration is gone.
+            let other = deploy(&st, "alice", &format!("verb={r}&kind=action&exec=public&produces=text/plain")).await;
+            assert_eq!(other.status, StatusCode::CREATED, "{at} {}", other.text);
+            let cleared =
+                format!("verb={r}&kind=action&exec=public&verify=none&runs_as=caller&produces={}", SERVER_ONLY[0]);
+            let plain = deploy(&st, "alice", &cleared).await;
+            assert_eq!(plain.status, StatusCode::CREATED, "{at} a verb that is no HTTP verb: {}", plain.text);
+        }
+    }
+}
+
+/// The kept declaration is what admits the `request` and `response` imports, so the redeploy need not restate it.
+async fn a_kept_declaration_admits_the_http_imports() {
+    for be in backends() {
+        for (x, st) in both_executors(&be.store) {
+            let at = format!("[{} {x}]", be.name);
+            let code = || {
+                crate::tests::link_at_deploy_tests::verb_component(
+                    r#"(import "rest-act:plugin/request@0.1.0" (instance)) (import "rest-act:plugin/response@0.1.0" (instance))"#,
+                )
+            };
+            for http in ["", "&http=false"] {
+                let r = route("kepti");
+                gated_ok(&st, "alice", &r, "").await;
+                let before = record_json(&st, &r).expect("record");
+                let q = format!("verb={r}&kind=action&exec=public{http}");
+                let resp = deploy_code(&st, "alice", &q, code()).await;
+                assert_eq!(resp.status, StatusCode::CREATED, "{at} {http}: {}", resp.text);
+                let after = record_json(&st, &r).expect("record");
+                assert_eq!(after["http"], before["http"], "{at} {http}: the declaration is kept");
+                assert_ne!(after["sha256"], before["sha256"], "{at} {http}: the code is the new one");
+            }
+            // Controls: with no declaration to keep, stored or not, the imports still need `http=true`.
+            let gated_route = route("keptc");
+            gated_ok(&st, "alice", &gated_route, "").await;
+            let plain = route("keptn");
+            let made = deploy(&st, "alice", &format!("verb={plain}&kind=action&exec=public&http=true")).await;
+            assert_eq!(made.status, StatusCode::CREATED, "{at} {}", made.text);
+            for q in [
+                format!("verb={}&kind=action&exec=public", route("keptx")),
+                format!("verb={plain}&kind=action&exec=public"),
+                format!("verb={gated_route}&kind=action&exec=public&verify=none&runs_as=caller"),
+            ] {
+                let resp = deploy_code(&st, "alice", &q, code()).await;
+                assert_invalid(&resp, &format!("{at} {q}"));
+                assert!(resp.detail().contains("without the http parameter"), "{at} {q}: {}", resp.text);
+            }
+        }
+    }
+}
+
+/// A refusal that depends on the stored verb comes after the owner check, so a principal who may not keep the gate
+/// learns nothing of the declaration.
+async fn a_kept_declaration_is_judged_after_the_owner_check() {
+    for be in backends() {
+        for (x, st) in both_executors(&be.store) {
+            let r = route("kepto");
+            gated_ok(&st, "alice", &r, "").await;
+            grant_write(&st, "alice", &r, "bob").await;
+            for who in ["bob", "carol"] {
+                let plain = deploy(&st, who, &format!("verb={r}&kind=action")).await;
+                assert_eq!(plain.status, StatusCode::FORBIDDEN, "[{} {x}] {who}: {}", be.name, plain.text);
+                let typed = deploy(&st, who, &format!("verb={r}&kind=action&produces={}", SERVER_ONLY[0])).await;
+                let imports = importing("rest-act:plugin/request@0.1.0");
+                let imported = deploy_code(&st, who, &format!("verb={r}&kind=action"), imports).await;
+                for got in [typed, imported] {
+                    assert_eq!(got.status, plain.status, "[{} {x}] {who}: {}", be.name, got.text);
+                    assert_eq!(got.detail(), plain.detail(), "[{} {x}] {who}", be.name);
+                }
+            }
+        }
+    }
+}
+
+/// A stored HTTP verb whose `produces` a deploy would refuse stays readable, and a policy write and a code
+/// replacement of it still pass.
+async fn a_stored_verb_with_such_a_produces_stays_usable() {
+    for be in backends() {
+        let r = route("kepts");
+        {
+            let st = host(be.store.clone(), true);
+            gated_ok(&st, "alice", &r, "").await;
+        }
+        let mut rec = record_json(&host(be.store.clone(), true), &r).expect("record");
+        rec["produces"] = json!("application/problem+json");
+        be.store.put_deployment(&serde_json::from_value(rec).expect("record")).expect("store the record");
+        for (x, st) in both_executors(&be.store) {
+            let at = format!("[{} {x}]", be.name);
+            let alice = token("alice");
+            let meta = send(&st, "GET", &format!("/act/{r}/meta"), Some(&alice), "application/json", Vec::new()).await;
+            assert_eq!(meta.status, StatusCode::OK, "{at} {}", meta.text);
+            assert!(meta.text.contains("application/problem+json"), "{at} {}", meta.text);
+            grant_write(&st, "alice", &r, "bob").await;
+            let code = send(&st, "PUT", &format!("/act/{r}/code"), Some(&alice), "application/wasm", code_b()).await;
+            assert!(code.status.is_success(), "{at} {} {}", code.status, code.text);
+            let kept = record_json(&st, &r).expect("record");
+            assert_eq!(kept["produces"], "application/problem+json", "{at}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_http_declaration_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_kept_declaration_refuses_a_produces_only_the_server_writes,
+        a_kept_declaration_admits_the_http_imports,
+        a_kept_declaration_is_judged_after_the_owner_check,
+        a_stored_verb_with_such_a_produces_stays_usable,
+    );
 }
 
 // ---- clearing the gate of a verb that runs as its owner (D22) -------------------------------------

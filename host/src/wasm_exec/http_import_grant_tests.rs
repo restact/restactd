@@ -130,6 +130,25 @@ fn a_component_importing_the_http_interfaces_needs_the_declaration() {
     }
 }
 
+/// The compile runs before the verb's lock, so the declaration it was checked against can be gone at the commit.
+#[test]
+fn a_declaration_gone_by_the_commit_refuses_the_http_imports() {
+    let e = exec(&[TOKEN_HANDLERS, "composition"]);
+    let bytes =
+        crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/request@0.1.0" (instance))"#);
+    let prepare = || match e.prepare_deploy("o:v", &bytes, true, &opts(Some(HttpDecl::default()))) {
+        Ok(p) => p,
+        Err(err) => panic!("the component prepares with the declaration: {err:?}"),
+    };
+    match e.commit_deploy("o:v", &bytes, prepare(), opts(None)) {
+        Err(DeployError::InvalidInput(d)) => assert!(d.contains("without the http parameter"), "{d}"),
+        Err(other) => panic!("wanted invalid-input, got {other:?}"),
+        Ok(_) => panic!("an undeclared HTTP verb deployed"),
+    }
+    let kept = e.commit_deploy("o:v", &bytes, prepare(), opts(Some(HttpDecl::default())));
+    assert!(kept.is_ok(), "control: {:?}", kept.err());
+}
+
 /// The `rest-act:plugin` interfaces a component imports, each with the functions it imports from it
 /// (the component type carries only the functions the guest uses, so a gated function shows here).
 fn plugin_imports(bytes: &[u8]) -> BTreeMap<String, BTreeSet<String>> {

@@ -1833,9 +1833,15 @@ async fn upload_module_inner(
         let prepared = if skip {
             None
         } else {
+            let kept = (opts.http.is_none() && verify_param == crate::http_verb::VerifyParam::Absent)
+                .then(|| kept_declaration(exec.verb_registration_at(&verb).as_ref()))
+                .flatten();
+            // The code is judged against the declaration the deployment leaves. The commit checks it again under the lock.
+            let with_kept = kept.map(|http| DeployOptions { http: Some(http), ..opts.clone() });
+            let opts = with_kept.as_ref().unwrap_or(&opts);
             match resolved {
-                None => Some(exec.prepare_deploy(&verb, &bytes, want_wasm, &opts).map_err(GateOrDeploy::Deploy)),
-                Some(r) => prepared_from(&*exec, &verb, &bytes, &opts, r),
+                None => Some(exec.prepare_deploy(&verb, &bytes, want_wasm, opts).map_err(GateOrDeploy::Deploy)),
+                Some(r) => prepared_from(&*exec, &verb, &bytes, opts, r),
             }
         };
         let run = || {
@@ -2226,6 +2232,11 @@ struct DeployExtras {
     http: Option<crate::http_verb::HttpDecl>,
 }
 
+/// The HTTP declaration a deployment that states neither `http=true` nor `verify` keeps: a verify-gated verb's (ADR-0161 D4).
+fn kept_declaration(prior: Option<&crate::executors::ExactRegistration>) -> Option<crate::http_verb::HttpDecl> {
+    prior.and_then(|r| r.http.clone()).filter(|h| h.verify.is_some())
+}
+
 /// Resolve `verify` against the stored record and check the result (ADR-0161 D4, D22): a verb
 /// that is verify-gated keeps its gate unless the deployment says `verify=none`, the record's
 /// invariants hold, and the secret reference passes its checks. Returns the warnings.
@@ -2252,7 +2263,13 @@ fn resolve_verify(
         VerifyParam::Absent => {
             if let Some(mut kept) = prior_verify {
                 kept.accepted_by = who.label().to_string();
-                let mut d = opts.http.take().or_else(|| prior_http.clone()).unwrap_or_default();
+                let mut d = match opts.http.take() {
+                    Some(stated) => stated,
+                    None => {
+                        crate::http_verb::check_own_produces(opts.produces.as_deref()).map_err(invalid)?;
+                        kept_declaration(prior).unwrap_or_default()
+                    }
+                };
                 d.verify = Some(kept);
                 opts.http = Some(d);
             }
