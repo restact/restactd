@@ -163,7 +163,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/ke
 
 No request returns the value. Another user asking for the same path gets `404`.
 
-A reference is born owner-only. A creating `PUT` at the mount may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner`; an omitted or empty `read` list falls back to the public default, so it counts as broader; an `inherit` mark is not judged. A broader policy is `400` `invalid-input` and nothing is created. A create with no `$policy` gets the owner-only one, and the owner can widen it afterwards with an ordinary `$policy` write.
+A reference is born owner-only. A creating `PUT` at the mount may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner`; `read` must be named, no list may be empty, and an `inherit` mark is not judged. Any other policy is `400` `invalid-input` and nothing is created. A create with no `$policy` gets the owner-only one, and the owner can widen it afterwards with an ordinary `$policy` write.
 
 ## 5. Create a connector
 
