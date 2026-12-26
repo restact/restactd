@@ -167,6 +167,18 @@ impl Fx {
     async fn delete(&self, who: &str, path: &str) -> Resp {
         self.send("DELETE", &format!("/act/{path}"), self.tok(who), None, "", &[]).await
     }
+    /// A marked write is refused with folder rules off, so the record is then planted as alice's.
+    async fn must_put_marked(&self, path: &str, body: &str) {
+        if self.st.policy_inheritance {
+            self.must_put(path, body).await;
+            return;
+        }
+        let mut record: crate::store::Attrs = serde_json::from_str(body).expect("json body");
+        let policy = record.remove("$policy").expect("a policy").to_string();
+        record.insert("$policy".to_string(), policy.into());
+        record.insert("$owner".to_string(), "alice".into());
+        self.st.store.put_attrs(path, &record).expect("plant");
+    }
     async fn must_put_tok(&self, tok: &str, path: &str, body: &str) {
         let r = self.send("PUT", &format!("/act/{path}"), Some(tok), Some("application/json"), body, &[]).await;
         assert!(
@@ -245,21 +257,21 @@ async fn seed(fx: &Fx, case: &str) -> String {
         "write-only" => fx.must_put(&obj, &with(pol(&["owner"], &["owner", "sub:edith"], &["owner"]))).await,
         "inherited" => {
             let anchor = format!("{root}/anc");
-            fx.must_put(&anchor, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
+            fx.must_put_marked(&anchor, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
             let obj = format!("{anchor}/obj");
             fx.must_put(&obj, r#"{"k":"v"}"#).await;
             return obj;
         }
         "own-policy-under-anchor" => {
             let anchor = format!("{root}/anc");
-            fx.must_put(&anchor, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
+            fx.must_put_marked(&anchor, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
             let obj = format!("{anchor}/obj");
             fx.must_put(&obj, &with(pol(&["public"], &["owner"], &["owner"]))).await;
             return obj;
         }
         "nested-anchors" => {
             let outer = format!("{root}/out");
-            fx.must_put(&outer, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
+            fx.must_put_marked(&outer, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
             let inner = format!("{outer}/in");
             fx.must_put(&inner, &format!(r#"{{"$policy":{INNER_ANCHOR}}}"#)).await;
             let obj = format!("{inner}/obj");
@@ -270,7 +282,7 @@ async fn seed(fx: &Fx, case: &str) -> String {
             // The outer anchor is alice's; edith owns the inner object, which alice (the outer owner) then marks. The probe
             // is the inner anchor itself: each member is compared with its real probe, whoever the host lets manage it.
             let outer = format!("{root}/out");
-            fx.must_put(&outer, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
+            fx.must_put_marked(&outer, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
             let inner = format!("{outer}/in");
             fx.must_put_tok(&fx.edith, &inner, r#"{"k":"v"}"#).await;
             let marked = fx.put("alice", &inner, &format!(r#"{{"$policy":{INNER_ANCHOR}}}"#)).await;
@@ -289,7 +301,7 @@ async fn seed(fx: &Fx, case: &str) -> String {
             // The anchor reads for everyone and writes for its owner only; the row below it has no owner.
             let anchor = format!("{root}/anc");
             let p = pol(&["public"], &["owner"], &["owner"]);
-            fx.must_put(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
+            fx.must_put_marked(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
             let obj = format!("{anchor}/obj");
             ownerless(fx, &obj);
             return obj;
@@ -298,7 +310,7 @@ async fn seed(fx: &Fx, case: &str) -> String {
             // The anchor's owner holds no role its `write` names, so a creating write under it is refused.
             let anchor = format!("{root}/anc");
             let p = pol(&["public"], &["role:editor"], &["owner"]);
-            fx.must_put(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
+            fx.must_put_marked(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
             let obj = format!("{anchor}/obj");
             ownerless(fx, &obj);
             return obj;
@@ -308,7 +320,7 @@ async fn seed(fx: &Fx, case: &str) -> String {
             // so a creating write by one is answered as for an absent path (the gate's `NotFound`).
             let anchor = format!("{root}/anc");
             let p = pol(&["owner"], &["owner"], &["owner"]);
-            fx.must_put(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
+            fx.must_put_marked(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;
             let obj = format!("{anchor}/obj");
             ownerless_with_policy(fx, &obj, &pol(&["public"], &["owner"], &["owner"]));
             return obj;
@@ -317,7 +329,8 @@ async fn seed(fx: &Fx, case: &str) -> String {
             // edith is on the anchor's `delete` list but may not write its `$policy`, which deleting an anchor also
             // needs (ADR-0199); the probe is the anchor itself.
             let p = pol(&["public"], &["owner"], &["owner", "sub:edith"]);
-            fx.must_put(&obj, &format!(r#"{{"k":"v","$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await
+            fx.must_put_marked(&obj, &format!(r#"{{"k":"v","$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1]))
+                .await
         }
         "ownerless-ungoverned" => ownerless(fx, &obj),
         "self-anchored" => fx.must_put(&obj, &with(pol(&["public"], &["owner"], &["owner"]))).await,
@@ -577,7 +590,8 @@ async fn oar_a_store_fault_is_503_as_meta_policy_is() {
     let store: Arc<dyn Store> = fs.clone();
     let fx = Fx::on(store, true);
     let root = fx.fresh();
-    fx.must_put(&root, r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await;
+    fx.must_put_marked(&root, r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#)
+        .await;
     let child = format!("{root}/p1");
     fx.must_put(&child, r#"{"k":"v"}"#).await;
     assert_eq!(fx.facet("alice", &child).await.bits(), Some([true; 4]), "control: the healthy answer");

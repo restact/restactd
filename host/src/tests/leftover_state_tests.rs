@@ -132,6 +132,7 @@ impl Fx {
         exec.set_atomic_invocation(cfg.atomic);
         exec.set_events_enabled(true);
         exec.set_object_binding(binding);
+        exec.set_policy_inheritance(true);
         let tag: String = uniq("ls").chars().filter(char::is_ascii_alphanumeric).collect();
         let root = format!("ls{}", tag.to_lowercase());
         let spec = || {
@@ -158,6 +159,7 @@ impl Fx {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = dynstore;
         st.events_enabled = true;
+        st.policy_inheritance = true;
         let st = Arc::new(st);
         if let Some(r) = runner {
             crate::bootstrap::bootstrap_js_runner(&st, r);
