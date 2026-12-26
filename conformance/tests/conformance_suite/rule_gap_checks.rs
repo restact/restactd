@@ -77,10 +77,13 @@ enum Method {
     UnadvertisedAbsentCode,
     /// Refuses a `PUT` and stores its content as the verb anyway.
     Replaces,
+    /// Refuses a `DELETE` of the action and removes it anyway.
+    Removes,
 }
 
 fn method_stub(mode: Method) -> stub::Stub {
     let replaced = Mutex::new(false);
+    let removed = Mutex::new(false);
     serve(move |req: &Req| {
         if req.path() == "/.well-known/restact" {
             let features: &[&str] = if mode == Method::AbsentCode { &["verb-not-deployed"] } else { &[] };
@@ -91,6 +94,8 @@ fn method_stub(mode: Method) -> stub::Stub {
             ("GET", "/act/conf:wc") => {
                 Reply::json(200, json!(if *replaced.lock().unwrap() { "replaced" } else { "3" }))
             }
+            ("POST", "/act/conf:run") if *removed.lock().unwrap() => problem(404, "not-found"),
+            ("POST", "/act/conf:run") => Reply::json(200, json!("hi")),
             (_, "/act/no:such") => match mode {
                 Method::AbsentIs405 => allow(problem(405, "method-not-allowed")),
                 Method::AbsentCode | Method::UnadvertisedAbsentCode => problem(404, "verb-not-deployed"),
@@ -100,6 +105,9 @@ fn method_stub(mode: Method) -> stub::Stub {
             (method, "/act/conf:wc" | "/act/conf:run") => {
                 if method == "PUT" && mode == Method::Replaces {
                     *replaced.lock().unwrap() = true;
+                }
+                if method == "DELETE" && req.path() == "/act/conf:run" && mode == Method::Removes {
+                    *removed.lock().unwrap() = true;
                 }
                 let code = if mode == Method::WrongCode { "invalid-input" } else { "method-not-allowed" };
                 allow(problem(405, code))
@@ -121,6 +129,7 @@ fn other_methods_on_a_verb_address() {
         (Method::AbsentIs405, "where no verb is"),
         (Method::UnadvertisedAbsentCode, "wanted restact_code 'not-found'"),
         (Method::Replaces, "conf:wc after the refusals"),
+        (Method::Removes, "conf:run after the refusals"),
     ] {
         assert_fail(&run(&method_stub(mode), METH, &[]), METH, words, &format!("{mode:?}"));
     }
@@ -135,8 +144,14 @@ enum Prefix {
     Refuses,
     /// Drops a prefix longer than its path limit and answers everything.
     Ignores,
-    /// The long prefix answers no rows under a token or cursor that never ends.
+    /// The long prefix answers no rows under the same cursor every time.
     Cursor,
+    /// Stops at its examination bound once: an empty page with a cursor, then the last page.
+    Bounded,
+    /// As `Bounded`, with a row on the last page.
+    BoundedThenRow,
+    /// Examines no more objects than its bound in one query.
+    TooMany,
     /// The short prefix lists nothing either.
     ListsNothing,
 }
@@ -147,10 +162,12 @@ fn prefix_stub(mode: Prefix) -> stub::Stub {
             let features = ["object-listing", "object-listing-prefix", "verb-object-query", "source-languages"];
             return Reply::json(200, doc(&features, vec![]));
         }
+        let mut resumed = false;
         let (stored, prefix) = match (req.method.as_str(), req.path()) {
             ("GET", "/act") => ("confpfxl/1", req.query("prefix").unwrap_or_default()),
             ("GET", "/act/confqpfxltool:q") => {
                 let input: Value = serde_json::from_str(&req.query("input").unwrap()).unwrap();
+                resumed = input["cursor"] == "more";
                 ("confqpfxl/1", input["prefix"].as_str().unwrap().to_string())
             }
             ("PUT", _) => return Reply::empty(204),
@@ -164,13 +181,21 @@ fn prefix_stub(mode: Prefix) -> stub::Stub {
         let shown = match mode {
             Prefix::ListsNothing => false,
             Prefix::Ignores if long => true,
+            Prefix::BoundedThenRow if long => resumed,
             _ => stored.starts_with(&prefix),
         };
         let rows: Vec<Value> = shown.then(|| json!({"path": stored})).into_iter().collect();
         if req.path() == "/act" {
             Reply::json(200, json!({"objects": rows}))
+        } else if long && mode == Prefix::TooMany {
+            problem(501, "unsupported-feature")
         } else {
-            let cursor = (long && mode == Prefix::Cursor).then_some("more");
+            let more = match mode {
+                Prefix::Cursor => long,
+                Prefix::Bounded | Prefix::BoundedThenRow => long && !resumed,
+                _ => false,
+            };
+            let cursor = more.then_some("more");
             Reply::json(200, json!({"objects": rows, "cursor": cursor}))
         }
     })
@@ -186,7 +211,10 @@ fn a_long_prefix() {
         assert_fail(&rep, id, "-byte prefix", "refuses");
         assert!(!rep.detail(id).contains(&"abcdefghijklmnopqrstuvwxyz012/".repeat(2)), "{}", rep.dump());
     }
-    assert_fail(&run(&prefix_stub(Prefix::Cursor), QUERY, &[]), QUERY, "no rows and no cursor", "cursor");
+    assert_fail(&run(&prefix_stub(Prefix::Cursor), QUERY, &[]), QUERY, "does not advance", "cursor");
+    assert_pass(&run(&prefix_stub(Prefix::Bounded), QUERY, &[]), QUERY, "bounded");
+    assert_fail(&run(&prefix_stub(Prefix::BoundedThenRow), QUERY, &[]), QUERY, "no rows", "bounded, then a row");
+    assert_skip(&run(&prefix_stub(Prefix::TooMany), QUERY, &[]), QUERY, "does not examine");
 }
 
 // ---- the lists of a secret reference -----------------------------------------------------------
@@ -202,6 +230,8 @@ enum Lists {
     /// Nothing is inherited.
     NoInheritance,
     PropsUnexposed,
+    /// The folder of the reference already holds an object.
+    FolderStored,
 }
 
 /// Objects and declarations over the secrets mount; `member` is the list the fault is about.
@@ -212,6 +242,10 @@ fn lists_stub(
     log: Arc<Mutex<Vec<String>>>,
 ) -> stub::Stub {
     let objects: Mutex<BTreeMap<String, Map<String, Value>>> = Mutex::default();
+    if mode == Lists::FolderStored {
+        let kept = json!({"note": "kept"}).as_object().unwrap().clone();
+        objects.lock().unwrap().insert("ws/1/secrets".into(), kept);
+    }
     let declared: Mutex<Vec<Value>> = Mutex::default();
     serve(move |req: &Req| {
         log.lock().unwrap().push(format!("{} {}", req.method, req.path()));
@@ -277,7 +311,8 @@ fn lists_stub(
     })
 }
 
-const MOUNTED: &[&str] = &["secrets-management", "webhook-verification", "data-properties", "source-languages"];
+const MOUNTED: &[&str] =
+    &["secrets-management", "webhook-verification", "data-properties", "property-inheritance", "source-languages"];
 
 #[test]
 fn the_lists_of_a_secret_reference() {
@@ -308,6 +343,10 @@ fn the_lists_of_a_secret_reference() {
             assert!(sent.iter().any(|l| l.starts_with("DELETE /act/ws/1/secrets/conf-lists-")), "{mode:?}: {sent:?}");
         }
         assert_skip(&go(Lists::PropsUnexposed).0, id, "props");
+        let (rep, sent) = go(Lists::FolderStored);
+        assert_skip(&rep, id, "already holds an object");
+        let wrote = |l: &&String| !l.starts_with("GET ") && l.contains(" /act/ws/1/secrets");
+        assert_eq!(sent.iter().find(wrote), None, "the check wrote under a folder in use");
     }
 }
 
@@ -317,10 +356,27 @@ type SkipCase<'a> = (&'static [&'static str], &'a [(&'a str, &'a str)], &'static
 #[test]
 fn the_lists_checks_say_what_they_miss() {
     let mount = [("RESTACT_CONFORMANCE_SECRETS_PATH", MOUNT)];
-    let cases: [SkipCase; 4] = [
-        (&["webhook-verification", "data-properties", "source-languages"], &mount, "secrets-management"),
-        (&["secrets-management", "webhook-verification", "source-languages"], &mount, "data-properties"),
-        (&["secrets-management", "webhook-verification", "data-properties"], &mount, "JavaScript"),
+    let cases: [SkipCase; 5] = [
+        (
+            &["webhook-verification", "data-properties", "property-inheritance", "source-languages"],
+            &mount,
+            "secrets-management",
+        ),
+        (
+            &["secrets-management", "webhook-verification", "property-inheritance", "source-languages"],
+            &mount,
+            "data-properties",
+        ),
+        (
+            &["secrets-management", "webhook-verification", "data-properties", "source-languages"],
+            &mount,
+            "property-inheritance",
+        ),
+        (
+            &["secrets-management", "webhook-verification", "data-properties", "property-inheritance"],
+            &mount,
+            "JavaScript",
+        ),
         (MOUNTED, &[], "RESTACT_CONFORMANCE_SECRETS_PATH"),
     ];
     for (features, env, words) in cases {
@@ -329,9 +385,16 @@ fn the_lists_checks_say_what_they_miss() {
             assert_skip(&run(&srv, id, env), id, words);
         }
     }
-    let unverified: &[&str] = &["secrets-management", "data-properties", "source-languages"];
-    let srv = lists_stub(Lists::Compliant, "verifiers", unverified, Arc::default());
-    assert_skip(&run(&srv, VERIFIERS, &mount), VERIFIERS, "webhook-verification");
+    let unlisted: &[&str] = &["secrets-management", "data-properties", "property-inheritance", "source-languages"];
+    for id in [CONNECTORS, VERIFIERS] {
+        let srv = lists_stub(Lists::ShowsDefault, "connectors", unlisted, Arc::default());
+        assert_skip(&run(&srv, id, &mount), id, "webhook-verification");
+    }
+    // One of the features that read the list is enough, whichever it is.
+    let egress: &[&str] =
+        &["secrets-management", "mediated-egress", "data-properties", "property-inheritance", "source-languages"];
+    let srv = lists_stub(Lists::Compliant, "connectors", egress, Arc::default());
+    assert_pass(&run(&srv, CONNECTORS, &mount), CONNECTORS, "mediated-egress");
 }
 
 // ---- an MCP result with no declared type -------------------------------------------------------
@@ -345,6 +408,10 @@ enum Facet {
     /// Structures nothing, a declared `application/json` result included.
     NeverStructures,
     OldRevisionsOnly,
+    /// A `400` that is not about the revision.
+    BadRequest,
+    /// A `400` for a revision header that disagrees with the body.
+    HeaderMismatch,
     DescriptorDefault,
 }
 
@@ -365,6 +432,15 @@ fn mcp_stub(mode: Facet, features: &'static [&'static str]) -> stub::Stub {
                     content_type: "text/plain",
                     ..Reply::json(400, json!("Unsupported MCP-Protocol-Version"))
                 };
+            }
+            let refusal = match mode {
+                Facet::BadRequest => Some((-32600, "Invalid Request")),
+                Facet::HeaderMismatch => Some((-32020, "MCP-Protocol-Version does not match the body")),
+                _ => None,
+            };
+            if let Some((code, message)) = refusal {
+                let error = json!({"code": code, "message": message});
+                return Reply::json(400, json!({"jsonrpc": "2.0", "id": 1, "error": error}));
             }
             let call: Value = serde_json::from_slice(&req.body).unwrap();
             assert_eq!(req.header("mcp-protocol-version"), Some("2026-07-28"));
@@ -390,6 +466,8 @@ fn an_mcp_result_with_no_declared_type() {
         (Facet::Sniffs, "declares no media type"),
         (Facet::Reformats, "exactly the response's bytes"),
         (Facet::NeverStructures, "control"),
+        (Facet::BadRequest, "-32600"),
+        (Facet::HeaderMismatch, "-32020"),
     ] {
         assert_fail(&run(&mcp_stub(mode, FACET), MCP, &[]), MCP, words, &format!("{mode:?}"));
     }

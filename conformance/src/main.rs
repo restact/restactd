@@ -504,7 +504,9 @@ fn other_methods(c: &Client, absent_code: bool) -> Result<(), String> {
         }
     }
     let got = c.send("GET", &qin("/act/conf:wc", "alpha beta gamma"), &[], None)?;
-    status(&got, 200).and_then(|_| contains(&got.body, "3")).map_err(|e| format!("conf:wc after the refusals: {e}"))
+    status(&got, 200).and_then(|_| contains(&got.body, "3")).map_err(|e| format!("conf:wc after the refusals: {e}"))?;
+    status(&c.send("POST", "/act/conf:run", &[], Some(b"echo hi"))?, 200)
+        .map_err(|e| format!("conf:run after the refusals: {e}"))
 }
 
 /// About 3,000 bytes of ordinary segments under `short`: past a server's path limit, well within a request's.
@@ -522,10 +524,11 @@ fn listing_long_prefix(c: &Client) -> Result<(), String> {
     let long = long_prefix("confpfxl/");
     let n = long.len();
     let found = listed_paths(c, &format!("/act?prefix={long}")).map_err(|e| {
+        let e = e.replace(&long, "<the prefix>");
         if e.starts_with(UNAVAILABLE) {
             return e;
         }
-        format!("a {n}-byte prefix must list nothing with 200: {}", e.replace(&long, "<the prefix>"))
+        format!("a {n}-byte prefix must list nothing with 200: {e}")
     })?;
     if found.is_empty() {
         Ok(())
@@ -544,25 +547,48 @@ fn query_long_prefix(c: &Client) -> Result<(), String> {
         &[("content-type", "text/javascript")],
         Some(br#"function invoke(i){ return JSON.stringify(obj.query(JSON.parse(i))); }"#),
     )?)?;
-    let page = |prefix: &str| -> Result<serde_json::Value, String> {
-        let input = serde_json::json!({"prefix": prefix, "limit": 50}).to_string();
-        let got = c.send("GET", &qin("/act/confqpfxltool:q", &input), &[], None)?;
+    let page = |prefix: &str, cursor: Option<&str>| -> Result<serde_json::Value, String> {
+        let mut input = serde_json::json!({"prefix": prefix, "limit": 50});
+        if let Some(cursor) = cursor {
+            input["cursor"] = cursor.into();
+        }
+        let got = c.send("GET", &qin("/act/confqpfxltool:q", &input.to_string()), &[], None)?;
+        if got.status == 501 && problem_code(&got) == "unsupported-feature" {
+            return Err(format!("{UNAVAILABLE}the server does not examine this many objects in one query"));
+        }
         status(&got, 200)?;
         serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
     };
-    let control = page("confqpfxl/")?;
+    let control = page("confqpfxl/", None)?;
     let rows = control["objects"].as_array().ok_or("`objects` must be an array")?;
     if !rows.iter().any(|o| o["path"] == "confqpfxl/1") {
         return Err(format!("control: confqpfxl/ must list confqpfxl/1: {}", truncate(&control.to_string())));
     }
     let long = long_prefix("confqpfxl/");
     let n = long.len();
-    let got = page(&long).map_err(|e| format!("a {n}-byte prefix must answer an empty page: {e}"))?;
-    if got["objects"].as_array().is_some_and(Vec::is_empty) && got["cursor"].is_null() {
-        Ok(())
-    } else {
-        Err(format!("a {n}-byte prefix must answer a page with no rows and no cursor: {}", truncate(&got.to_string())))
+    // A server that bounds the objects one call examines may answer an empty page with a cursor.
+    let mut cursor: Option<String> = None;
+    for _ in 0..LISTING_PAGE_CAP {
+        let got = page(&long, cursor.as_deref()).map_err(|e| {
+            if e.starts_with(UNAVAILABLE) {
+                return e;
+            }
+            format!("a {n}-byte prefix must answer an empty page: {e}")
+        })?;
+        if !got["objects"].as_array().is_some_and(Vec::is_empty) {
+            return Err(format!("a {n}-byte prefix must answer no rows: {}", truncate(&got.to_string())));
+        }
+        let next = match &got["cursor"] {
+            serde_json::Value::Null => return Ok(()),
+            serde_json::Value::String(next) => next.clone(),
+            other => return Err(format!("`cursor` must be a string or null: {}", truncate(&other.to_string()))),
+        };
+        if cursor.as_ref() == Some(&next) {
+            return Err(format!("a {n}-byte prefix answers a cursor that does not advance: {}", truncate(&next)));
+        }
+        cursor = Some(next);
     }
+    Err(format!("{UNAVAILABLE}the query of a {n}-byte prefix did not end within {LISTING_PAGE_CAP} pages"))
 }
 
 /// `path` with a function's input in `?input=`, percent-encoded; `GET` content is only a MAY.
@@ -1786,11 +1812,12 @@ fn mcp_call_any_value(c: &Client, route: &str) -> Result<Option<serde_json::Valu
         ("mcp-name", "call_function"),
     ];
     let got = c.send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))?;
+    // Only an answer about the revision means it is not negotiated; -32020 is a header that disagrees with the body.
+    let text = got.body.to_ascii_lowercase().replace("protocol-version", "protocol version");
+    let refused = text.contains("-32022") || (text.contains("protocol version") && !text.contains("-32020"));
     match mcp_tool_result(&got) {
         Ok(v) => Ok(Some(v)),
-        // MCP answers an unsupported revision with 400 or with a JSON-RPC error that says so.
-        Err(_) if got.status == 400 => Ok(None),
-        Err(_) if got.body.contains("-32022") || got.body.to_ascii_lowercase().contains("protocol version") => Ok(None),
+        Err(_) if refused => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -3522,7 +3549,6 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // '/') lists only objects whose path begins with P. A prefix that does not end in '/'
     // or that no object path can begin with is `400 invalid-input`. A page token is bound
     // to the prefix it was issued under. Gated on the object-listing-prefix feature.
-    r.run("OPT/OBJLIST-PREFIX-02", Optional("object-listing-prefix"), listing_long_prefix);
     r.run("OPT/OBJLIST-PREFIX-01", Optional("object-listing-prefix"), |c| {
         let h = [("content-type", "application/json")];
         for p in ["confpfx/a/1", "confpfx/a/2", "confpfx/ab/1", "confpfx/b/1"] {
@@ -3589,6 +3615,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+    r.run("OPT/OBJLIST-PREFIX-02", Optional("object-listing-prefix"), listing_long_prefix);
     // The verb tier's `query` prefix is empty or ends in '/', as the object-listing prefix; any other
     // prefix the object listing refuses fails the invocation with invalid-input (the Objects draft's
     // `query` rule). The control proves the probe verb reaches the query, so the refusals are the prefix
@@ -16101,12 +16128,16 @@ fn secrets_birth_checks(r: &mut Runner, ah: &str, bh: &str) {
     });
 }
 
-// The `connectors` and `verifiers` lists of a secret reference come only from what the reference itself stores, so no
-// read of it shows a declared default or an inherited value for either (connectors "Destination affinity", http-verbs
-// "The verifiers member").
+// A read of a secret reference shows `connectors` and `verifiers` only as the reference stores them, never a default or
+// an inherited value (connectors "Destination affinity", http-verbs "The verifiers member").
 fn secrets_lists_checks(r: &mut Runner, ah: &str, has_js: bool) {
     let path = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty());
-    if gate(r, "OPT/SECRETS-LISTS-CONNECTORS", "secrets-management")
+    // The features under which the drafts give `connectors` a meaning; without one it is an ordinary member.
+    let listed = ["mediated-egress", "llm-connector", "webhook-connector", "webhook-verification"];
+    if !listed.iter().any(|t| r.features.contains(*t)) {
+        r.skip("OPT/SECRETS-LISTS-CONNECTORS", &format!("needs one of {}", listed.join(", ")));
+    } else if gate(r, "OPT/SECRETS-LISTS-CONNECTORS", "secrets-management")
+        && gate(r, "OPT/SECRETS-LISTS-CONNECTORS", "property-inheritance")
         && js_gate(r, has_js, "OPT/SECRETS-LISTS-CONNECTORS", "data-properties")
     {
         match &path {
@@ -16120,6 +16151,7 @@ fn secrets_lists_checks(r: &mut Runner, ah: &str, has_js: bool) {
     }
     if gate(r, "OPT/SECRETS-LISTS-VERIFIERS", "secrets-management")
         && gate(r, "OPT/SECRETS-LISTS-VERIFIERS", "webhook-verification")
+        && gate(r, "OPT/SECRETS-LISTS-VERIFIERS", "property-inheritance")
         && js_gate(r, has_js, "OPT/SECRETS-LISTS-VERIFIERS", "data-properties")
     {
         match &path {
@@ -16142,13 +16174,23 @@ fn secrets_list_unstored(c: &Client, ah: &str, base: &str, member: &str) -> Resu
     let carrier = format!("{folder}/%7Bid%7D:lists{u}");
     let h = [("authorization", ah), ("content-type", "application/json")];
     let auth = [("authorization", ah)];
-    deploy_js_as(c, ah, &carrier, br#"function invoke(i){ return "{}"; }"#)?;
     let folder_uri = format!("/act/{folder}");
-    let existed = c.send("GET", &folder_uri, &auth, None)?.status != 404;
+    // Read before the deploy, which may create the folder's object. A stored one is the operator's: left alone.
+    if c.send("GET", &folder_uri, &auth, None)?.status != 404 {
+        return Err(format!("{UNAVAILABLE}{folder} already holds an object, which this check would change"));
+    }
+    deploy_js_as(c, ah, &carrier, br#"function invoke(i){ return "{}"; }"#)?;
     let res = (|| {
         props_exposed_as(c, ah, &carrier, &["PUT"])?;
         // Each value is the JSON text of a list, as the member holds it.
-        let list = |tag: &str| serde_json::json!([format!("{reference}-{tag}")]).to_string();
+        let list = |tag: &str| {
+            let name = format!("{reference}-{tag}");
+            if member == "verifiers" {
+                serde_json::json!([{"route": format!("{name}:hook"), "owner": "conformance"}]).to_string()
+            } else {
+                serde_json::json!([name]).to_string()
+            }
+        };
         let acl = serde_json::json!({"read": ["public"], "write": ["owner"]});
         let declare = |name: &str, default: String| serde_json::json!({"name": name, "inherit": true, "default": default, "acl": acl});
         let decls = serde_json::json!({"dataProperties": [
@@ -16190,12 +16232,7 @@ fn secrets_list_unstored(c: &Client, ah: &str, base: &str, member: &str) -> Resu
     })();
     // Other checks share this mount: the reference, the folder's values and the declarations all go.
     let _ = c.send("DELETE", &format!("/act/{reference}"), &auth, None);
-    if existed {
-        let nulls = serde_json::json!({ label.as_str(): null, member: null }).to_string();
-        let _ = c.send("PUT", &folder_uri, &h, Some(nulls.as_bytes()));
-    } else {
-        let _ = c.send("DELETE", &folder_uri, &auth, None);
-    }
+    let _ = c.send("DELETE", &folder_uri, &auth, None);
     let _ = c.send("PUT", &format!("/act/{carrier}/props"), &h, Some(br#"{"dataProperties":[]}"#));
     let _ = c.send("DELETE", &format!("/act/{carrier}/code"), &auth, None);
     res
