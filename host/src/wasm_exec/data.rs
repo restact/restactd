@@ -2941,7 +2941,7 @@ impl ExecCtx {
             } else {
                 false
             };
-            check_object_write(
+            let judged = check_object_write(
                 &self.registry,
                 object_path,
                 principal,
@@ -2949,8 +2949,26 @@ impl ExecCtx {
                 &with_removals(&incoming, &removals, false),
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
-            )
-            .or_else(|e| {
+            );
+            // ADR-0042: a verb's write, after its authority and before `final`. A `set-at-if` caller who may
+            // not read the property keeps its `precondition-failed`.
+            if matches!(origin, CreateOrigin::VerbFrame)
+                && !host_row
+                && matches!(judged, Ok(()) | Err(InvokeError::PropertyFinal(_)))
+            {
+                let unread = match precondition {
+                    Some(WritePrecondition::Cas { name, .. }) => {
+                        !self.may_read_property(object_path, name, principal, &fresh)?
+                    }
+                    _ => false,
+                };
+                if !unread {
+                    for name in incoming.keys().chain(&removals) {
+                        super::member_list::check(&fresh, name, incoming.get(name))?;
+                    }
+                }
+            }
+            judged.or_else(|e| {
                 Err(match (e, precondition) {
                     // A set-at-if on a final property would tell a non-reader the member is already set.
                     (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { name, .. })) => {

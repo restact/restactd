@@ -82,6 +82,7 @@ pub use lifecycle::StoreRole;
 pub(crate) use lifecycle::{deploy_error_of, refresh_failure};
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
+mod member_list;
 mod pre_cache;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
@@ -2253,8 +2254,9 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
 /// `Unavailable`). A refusal discards the invocation's writes and the caller receives it. These drops stay
-/// silent: by the object's `$policy`, the size caps, the path depth, the secrets mount, governed creation and the
-/// connector prefix. A stored object whose governing policy cannot be resolved fails with `Unavailable`.
+/// silent: by the object's `$policy` (a member list it names included), the size caps, the path depth, the
+/// secrets mount, governed creation and the connector prefix. A stored object whose governing policy cannot be
+/// resolved fails with `Unavailable`.
 fn persist_object_data_checked(
     ctx: &ExecCtx,
     d: &ObjData,
@@ -2329,6 +2331,8 @@ fn persist_object_data_checked(
         if moved {
             return Err(redeclared());
         }
+        // ADR-0042: judged again on the fresh row, and dropped as the object's `$policy` drops a write.
+        let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
         if let Some(checked) = delete {
             // Every name is judged and no shared value is stored yet, so a refusal above commits none of them.
             // `deleted` is set once the row is gone; it is marked and `onDelete` fires once the locks are released.
@@ -3161,7 +3165,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     // Before the property rules, so the mount's own gate is never answered as one of them.
                     .and_then(|()| ctx.mount_own_grant_gate(op, &merged, &effective, principal))
                     .and_then(|()| {
-                        data::check_object_write(
+                        let judged = data::check_object_write(
                             &ctx.registry,
                             op,
                             principal,
@@ -3169,7 +3173,15 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             &authz,
                             &effective,
                             data::WriteFlags::default(),
-                        )
+                        );
+                        // ADR-0042: judged again on the fresh row, after authority and before `final`.
+                        match judged {
+                            Ok(()) | Err(InvokeError::PropertyFinal(_)) => written
+                                .iter()
+                                .try_for_each(|n| member_list::check(&merged, n, p.src.get(*n)))
+                                .and(judged),
+                            _ => judged,
+                        }
                     })
                     // ADR-0094 D1 rule 1 / restact#327: the connector birth
                     // rule, AFTER the authorization gates (an unauthorized writer
@@ -4105,6 +4117,16 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
+        // ADR-0042: after the write's authority and before `final`. A `final` refusal of the object's own
+        // value means the authority passed.
+        let authorized = match &decision {
+            Ok(BoundDecision::Object) => true,
+            Err(Deny::PropertyFinal(_)) => d.stored_instance.contains_key(&name),
+            _ => false,
+        };
+        if authorized {
+            member_list::check(&d.stored_instance, &name, Some(&value)).map_err(invoke_error_to_ie)?;
+        }
         match decision {
             Ok(BoundDecision::Shared) => {
                 // restact#450: the per-object size caps apply to the shared scope too.
@@ -4741,6 +4763,13 @@ impl HostState {
                     }
                 })
         };
+        // ADR-0042: after the write's authority and before `final`.
+        let authorized = match authorized {
+            a @ (Ok(()) | Err(InvokeError::PropertyFinal(_))) => {
+                member_list::check(&buf.stored, &name, Some(&value)).and(a)
+            }
+            a => a,
+        };
         let checked = authorized
             .and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
                 Some(m) => Err(InvokeError::PropertyFinal(m)),
@@ -4858,6 +4887,13 @@ impl HostState {
                     })
                 })
                 .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, true, e));
+            // ADR-0042: after the removal's authority and before `final`, told to a non-reader too.
+            let checked = match checked {
+                a @ (Ok(()) | Err(InvokeError::PropertyFinal(_))) => {
+                    member_list::check(&buf.stored, &name, None).and(a)
+                }
+                a => a,
+            };
             if let Err(e) = checked {
                 return Err(self.write_error(e));
             }
@@ -5386,22 +5422,16 @@ impl rest_act::plugin::object::Host for HostState {
                 && !d.pending_create
                 && !d.stored_instance.is_empty()
                 && !this.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&this.principal);
-            Ok(if hidden_existing {
-                this.ctx
-                    .buffered_prop_write_decide(
-                        &d.object_path,
-                        &d.stored_instance,
-                        &d.shared_attrs,
-                        &d.def_path,
-                        &this.principal,
-                        &name,
-                        d.pending_create,
-                    )
-                    .map_err(|e| match e {
-                        // A store fault is not a hidden object: it must stay visible.
-                        Deny::Refused { ref code, .. } if code == "unavailable" => e,
-                        _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
-                    })
+            let decided = if hidden_existing {
+                this.ctx.buffered_prop_write_decide(
+                    &d.object_path,
+                    &d.stored_instance,
+                    &d.shared_attrs,
+                    &d.def_path,
+                    &this.principal,
+                    &name,
+                    d.pending_create,
+                )
             } else {
                 this.ctx.buffered_prop_write_check(
                     &d.object_path,
@@ -5412,6 +5442,24 @@ impl rest_act::plugin::object::Host for HostState {
                     &name,
                     d.pending_create,
                 )
+            };
+            // ADR-0042: after the removal's authority and before `final`, told to a non-reader too.
+            let authorized = match &decided {
+                Ok(shared) => !shared,
+                Err(Deny::PropertyFinal(_)) => d.stored_instance.contains_key(&name),
+                Err(_) => false,
+            };
+            if authorized {
+                member_list::check(&d.stored_instance, &name, None).map_err(invoke_error_to_ie)?;
+            }
+            Ok(if hidden_existing {
+                decided.map_err(|e| match e {
+                    // A store fault is not a hidden object: it must stay visible.
+                    Deny::Refused { ref code, .. } if code == "unavailable" => e,
+                    _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
+                })
+            } else {
+                decided
             })
         };
         let mut decision = decide(self)?;
