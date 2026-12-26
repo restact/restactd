@@ -37,7 +37,8 @@ advertised as `object-policy-inheritance`. `$policy` gains an OPTIONAL boolean m
 
 Resolution never turns "cannot tell" into "no restriction". An unparseable own `$policy`, and a
 store error or malformed `$policy` on any record the rule-2 ancestor walk visits, resolve to
-deny-all (empty `read`, `write` and `delete`). They never fall back to the `read=[public]` default.
+deny-all (empty `read`, `write`, `delete` and `publish`). They never fall back to the `read=[public]` default, nor to
+the default of `publish` ([ADR-0223](0223-who-may-publish-to-a-topic.md)).
 
 The surfaces split by what a caller can still learn:
 

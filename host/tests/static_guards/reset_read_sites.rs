@@ -259,6 +259,12 @@ const REVIEWED: &[Reviewed] = &[
     },
     Reviewed {
         file: "wasm_exec/data.rs",
+        function: "publish_verdict",
+        calls: &["effective_object_policy_checked"],
+        why: VERB,
+    },
+    Reviewed {
+        file: "wasm_exec/data.rs",
         function: "object_write_allowed_over",
         calls: &["effective_object_policy_checked"],
         why: "decides a write authority (deploy, cascade delete): answers no stored value",

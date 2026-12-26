@@ -66,7 +66,7 @@ echo '{"execute":["role:editor","role:admin"]}' |
   restact put docs:summarize/policy --content-type application/json   # → 204
 ```
 
-`PUT` accepts a JSON object with only `owner`, `read`, `execute` and `write`.
+`PUT` accepts a JSON object with only `owner`, `read`, `execute`, `write` and `invokerVia`.
 A policy write creates nothing: where no definition is stored at that exact route
 it is `404` (save the code there first, then set the policy).
 Omitted actions keep their current values. Omit `owner` or repeat its exact
@@ -79,6 +79,10 @@ owner, an invalid action value or matcher, or either limit exceeded returns
 code as a deploy does: calls a deploy now refuses are `400 invalid-call-graph`
 and an import the host no longer offers is `403 disallowed-import`, with no
 `Retry-After`. Deploy the verb again; retrying the write does not help.
+
+`invokerVia` (feature `identity-invoker`, `sub:<id>` matchers only) names the accounts whose `runs_as=owner`
+verbs may call this verb for somebody else, so that its `caller.invoker()` answers there and does not end it with `403`. It
+admits nobody: put the account in `execute` as well. Omitted keeps it, `[]` clears it.
 
 With `verb-private-default`, a new verb starts owner-only for every action
 unless you request `exec=public` to open execution. Older hosts default to

@@ -459,7 +459,11 @@ pub(crate) fn data_plane_op(
                 "the object data plane supports GET (read), PUT (write), and DELETE".into(),
                 object_path,
             );
-            if let Ok(hv) = HeaderValue::from_str(&data_plane_methods(state, object_path).join(", ")) {
+            let methods = match data_plane_methods(state, object_path) {
+                Ok(methods) => methods,
+                Err(unavailable) => return *unavailable,
+            };
+            if let Ok(hv) = HeaderValue::from_str(&methods.join(", ")) {
                 resp.headers_mut().insert(axum::http::header::ALLOW, hv);
             }
             resp
@@ -527,6 +531,10 @@ pub(crate) fn meta_op(
                     // governing anchor's path. Omitted otherwise → byte-identical output.
                     if let Some(src) = source {
                         body["source"] = serde_json::Value::String(src);
+                    }
+                    // The executor decides whether a list is shown (ADR-0223 D10).
+                    if let Some(publish) = rec.publish {
+                        body["publish"] = serde_json::json!(publish);
                     }
                     body
                 };
@@ -622,7 +630,10 @@ pub(crate) fn read_fault_problem(object_path: &str, e: InvokeError) -> Response 
 /// `POST` is advertised only when a `create` accessor resolves, and `PATCH` only
 /// when a `set` or `update` accessor resolves, since without one they `405`.
 pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Response {
-    let methods = data_plane_methods(state, object_path);
+    let methods = match data_plane_methods(state, object_path) {
+        Ok(methods) => methods,
+        Err(unavailable) => return *unavailable,
+    };
     let mut resp = empty_response(StatusCode::NO_CONTENT);
     if let Ok(hv) = HeaderValue::from_str(&methods.join(", ")) {
         resp.headers_mut().insert(axum::http::header::ALLOW, hv);
@@ -631,14 +642,14 @@ pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Re
 }
 
 /// The methods a bare object path supports: what `OPTIONS` reports and what the
-/// data plane's `405` carries as `Allow` (RFC 9110 15.5.6).
-pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Vec<&'static str> {
-    let resolves = |verb: &str| {
-        state.accessor_dispatch
-            && !crate::secrets::is_mount_path(state, object_path)
-            && !crate::secrets::is_below_mount_path(state, object_path)
-            && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
-    };
+/// data plane's `405` carries as `Allow` (RFC 9110 15.5.6). `Err` where a method would be left out on a look-up
+/// that does not count.
+pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Result<Vec<&'static str>, Box<Response>> {
+    let accessors = state.accessor_dispatch
+        && !crate::secrets::is_mount_path(state, object_path)
+        && !crate::secrets::is_below_mount_path(state, object_path);
+    let note = crate::invoke::lookup_note(state);
+    let resolves = |verb: &str| accessors && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some();
     let mut methods: Vec<&'static str> = vec!["GET", "HEAD"];
     if resolves("create") {
         methods.push("POST");
@@ -651,5 +662,10 @@ pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Ve
     }
     methods.push("DELETE");
     methods.push("OPTIONS");
-    methods
+    if accessors && !(methods.contains(&"POST") && methods.contains(&"PATCH")) {
+        if let Some(unavailable) = crate::invoke::miss_response(state, note, object_path) {
+            return Err(Box::new(unavailable));
+        }
+    }
+    Ok(methods)
 }

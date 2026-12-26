@@ -33,9 +33,24 @@ use crate::write_rules::WriteRules;
 
 // ------------------------------------------------------------------------------------------ rig
 
+pub(super) type Stop = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+fn run_stop(stop: &Stop) {
+    let hook = stop.lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 /// What the spy executor and the recording coordinator saw, in one place.
 #[derive(Default)]
-struct Probe {
+pub(super) struct Probe {
+    /// Runs before the next look-up of a verb's properties.
+    pub(super) before_props: Stop,
+    /// Runs before the next look-up of the route a verb is defined at.
+    pub(super) before_defining: Stop,
+    /// Runs after the next verb policy or property look-up that found nothing, before it returns.
+    pub(super) after_miss: Stop,
     /// Verb sections open right now, each with its lock keys.
     open: Mutex<Vec<Vec<String>>>,
     /// (route, sections open) at each prepare.
@@ -111,9 +126,9 @@ impl Coordinator for DepthCoord {
 }
 
 /// A real executor that reports each prepare, commit and object write to the probe.
-struct SpyExec {
-    inner: WasmtimeExecutor,
-    probe: Arc<Probe>,
+pub(super) struct SpyExec {
+    pub(super) inner: Arc<dyn Executor>,
+    pub(super) probe: Arc<Probe>,
 }
 
 impl Executor for SpyExec {
@@ -203,6 +218,7 @@ impl Executor for SpyExec {
         self.inner.resolve_kind(route)
     }
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
+        run_stop(&self.probe.before_defining);
         self.inner.resolve_defining_route(route)
     }
     fn query_refusal(
@@ -215,8 +231,21 @@ impl Executor for SpyExec {
     ) -> Option<crate::wasm_exec::InvokeError> {
         self.inner.query_refusal(route, required, principal, account, q)
     }
+    fn restore_refusal(&self) -> Option<InvokeError> {
+        self.inner.restore_refusal()
+    }
+    fn lookup_note(&self) -> u64 {
+        self.inner.lookup_note()
+    }
+    fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        self.inner.miss_refusal(note)
+    }
     fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> {
-        self.inner.verb_policy(route)
+        let found = self.inner.verb_policy(route);
+        if found.is_none() {
+            run_stop(&self.probe.after_miss);
+        }
+        found
     }
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> {
         self.inner.verb_registration_at(route)
@@ -314,7 +343,12 @@ impl Executor for SpyExec {
         self.inner.set_policy(route, policy, by, via)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> {
-        self.inner.verb_props(route)
+        run_stop(&self.probe.before_props);
+        let found = self.inner.verb_props(route);
+        if found.is_none() {
+            run_stop(&self.probe.after_miss);
+        }
+        found
     }
     fn set_properties(
         &self,
@@ -407,6 +441,7 @@ impl Executor for SpyExec {
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {
+        self.probe.on_object_put(p);
         self.inner.object_put_origin(p, who, incoming, removals, pre, origin)
     }
     fn query_objects(
@@ -453,9 +488,6 @@ impl Executor for SpyExec {
     ) -> Result<Option<(String, Vec<u8>)>, InvokeError> {
         self.inner.object_get_blob_checked(p, who)
     }
-    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool {
-        self.inner.object_directly_readable(p, who)
-    }
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_directly_readable_checked(p, who)
     }
@@ -497,7 +529,7 @@ impl Executor for SpyExec {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(p, who, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
+        self.inner.object_delete(p, who, cascade, pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)
@@ -536,13 +568,13 @@ fn rig(binding: ObjectBinding) -> Rig {
     rig_with(binding, |_| {})
 }
 
-/// A rig whose executor is set up by `setup` (native verbs) before the spy wraps it.
-fn rig_with(binding: ObjectBinding, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig {
+/// A rig whose executor is set up by `setup` (native verbs, engine switches) before the spy wraps it.
+fn rig_with(binding: ObjectBinding, setup: impl FnOnce(&mut WasmtimeExecutor)) -> Rig {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let probe = Arc::new(Probe::default());
-    let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
-    setup(&inner);
-    let exec = Arc::new(SpyExec { inner, probe: probe.clone() });
+    let mut inner = WasmtimeExecutor::new(store.clone()).expect("executor");
+    setup(&mut inner);
+    let exec = Arc::new(SpyExec { inner: Arc::new(inner), probe: probe.clone() });
     let st = crate::tests::http_tests::mk_state_bound(exec, None, Default::default(), binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
@@ -1135,6 +1167,30 @@ fn seed_apply_coupled_anchors_and_locking_cases() {
     );
 }
 
+/// Gives the executor the creation list read from `value`.
+fn allow(exec: &mut WasmtimeExecutor, value: &str) {
+    exec.set_creation_allow(crate::policy::allow_list_or_nobody("RESTACT_CREATION_ALLOW", Some(value.as_ref())));
+}
+
+/// Seeds are the operator's own writes: `RESTACT_CREATION_ALLOW` is not asked about them, nor about the objects
+/// made for seeded verbs.
+#[test]
+fn seeds_load_under_a_creation_list_naming_nobody_on_them() {
+    let r = rig_with(ObjectBinding::Strict, |e| allow(e, "sub:somebody"));
+    let attrs = std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]);
+    r.st.exec
+        .object_put("free/x", &crate::wasm_exec::registrant_principal("bob"), attrs, None)
+        .expect_err("control: the list is in force");
+    let d = bundle(
+        vec![verb("seeded/things:run", "v.wasm", false), json!({ "object": "seeded/o", "members": { "k": 1 } })],
+        &[("v.wasm", &wat_unique(960))],
+    );
+    apply(&r, &plan_for(&r, &d)).expect("the bundle applies");
+    assert!(registered(&r, "seeded/things:run"));
+    assert!(r.st.exec.object_owner("seeded/things").unwrap().is_some(), "the verb's object was made");
+    assert!(r.st.exec.object_owner("seeded/o").unwrap().is_some(), "the seeded object was made");
+}
+
 #[test]
 fn seed_apply_logging_targets_and_plan_limits() {
     crate::tests::test_support::run_cases!(
@@ -1145,4 +1201,174 @@ fn seed_apply_logging_targets_and_plan_limits() {
         the_plans_running_text_total_ends_the_read_before_a_later_missing_file,
         the_plans_member_count_check_counts_the_owner_stamp,
     );
+}
+
+// ------------------------------------------------------------------------------------------ list order
+
+const ORDER_CHILD: &str = "RESTACT_TEST_SEED_ORDER_CHILD";
+const ORDER_DONE: &str = "seed-order-child-done";
+
+/// An object entry; `policy` is its `$policy`, if any.
+fn object_entry(path: &str, policy: Option<Value>) -> Value {
+    let mut members = json!({ "v": 1 });
+    if let Some(p) = policy {
+        members["$policy"] = p;
+    }
+    json!({ "object": path, "members": members })
+}
+
+/// A `$policy` that covers the objects below it.
+fn covering() -> Option<Value> {
+    Some(json!({ "read": ["sub:alice"], "inherit": true }))
+}
+
+fn order_warning(object: &str, container: &str) -> String {
+    format!(
+        "warning: seed: '{object}' is listed before '{container}', whose $policy covers it; during a reset the object can \
+         be visible without that policy until the container is written; list the container first"
+    )
+}
+
+fn order_lines(layer: &CaptureLayer) -> Vec<String> {
+    lines(layer, TARGET_BOOT).into_iter().filter(|l| l.contains("is listed before")).collect()
+}
+
+fn warned(r: &Rig, dirs: &[&tempfile::TempDir], inherits: bool) -> Vec<String> {
+    let roots: Vec<_> = dirs.iter().map(|d| d.path().to_path_buf()).collect();
+    let plan = seed::plan(&WriteRules::from_state(&r.st), &roots).expect("the bundles plan");
+    let (layer, _guard) = capture();
+    seed::warn_order(&plan, inherits);
+    order_lines(&layer)
+}
+
+#[test]
+fn an_object_listed_before_its_container_is_warned_about_with_both_paths() {
+    let r = rig(ObjectBinding::Implicit);
+    let wrong =
+        bundle(vec![object_entry("box/a", None), object_entry("box/in/b", None), object_entry("box", covering())], &[]);
+    assert_eq!(warned(&r, &[&wrong], true), [order_warning("box/a", "box"), order_warning("box/in/b", "box")]);
+
+    // The list order runs through all directories.
+    let child = bundle(vec![object_entry("box/a", None)], &[]);
+    let container = bundle(vec![object_entry("box", covering())], &[]);
+    assert_eq!(warned(&r, &[&child, &container], true), [order_warning("box/a", "box")]);
+
+    // A nearer `$policy` that covers nothing is passed, as the walk passes it.
+    let past = bundle(
+        vec![
+            object_entry("box/in", Some(json!({ "read": ["public"] }))),
+            object_entry("box/in/a", None),
+            object_entry("box", covering()),
+        ],
+        &[],
+    );
+    assert_eq!(warned(&r, &[&past], true), [order_warning("box/in/a", "box")]);
+}
+
+#[test]
+fn an_order_that_leaves_no_object_uncovered_is_not_warned_about() {
+    let r = rig(ObjectBinding::Implicit);
+    let skipped = |path: &str, policy: Option<Value>| {
+        let mut e = object_entry(path, policy);
+        e["text"] = json!({ "b": "absent.txt" });
+        e["optional"] = json!(true);
+        e
+    };
+    let own = Some(json!({ "read": ["public"] }));
+    for (what, entries, inherits) in [
+        ("the container first", vec![object_entry("box", covering()), object_entry("box/a", None)], true),
+        ("its own $policy", vec![object_entry("box/a", own.clone()), object_entry("box", covering())], true),
+        ("a $policy that covers nothing", vec![object_entry("box/a", None), object_entry("box", own)], true),
+        ("inheritance off", vec![object_entry("box/a", None), object_entry("box", covering())], false),
+        ("a skipped container", vec![object_entry("box/a", None), skipped("box", covering())], true),
+        ("a skipped object", vec![skipped("box/a", None), object_entry("box", covering())], true),
+        (
+            "a nearer container first",
+            vec![object_entry("box/in", covering()), object_entry("box/in/a", None), object_entry("box", covering())],
+            true,
+        ),
+    ] {
+        assert_eq!(warned(&r, &[&bundle(entries, &[])], inherits), [""; 0], "{what}");
+    }
+}
+
+#[test]
+fn a_warned_order_is_applied_as_listed() {
+    let r = rig(ObjectBinding::Implicit);
+    let wrong = bundle(vec![object_entry("box/a", None), object_entry("box", covering())], &[]);
+    let plan = plan_for(&r, &wrong);
+    seed::warn_order(&plan, true);
+    apply(&r, &plan).expect("the bundle applies");
+    let child = r.store.get_attrs("box/a").expect("the object");
+    assert_eq!(child.get("v"), Some(&json!(1)));
+    assert!(!child.contains_key("$policy"), "nothing is added to the object");
+    assert!(r.store.get_attrs("box").expect("the container").contains_key("$policy"));
+}
+
+/// `RESTACT_SEED_DIRS` is read from the process environment, so this runs in a child of the test binary.
+#[test]
+fn planning_from_the_environment_warns_only_with_inheritance_on() {
+    let d = bundle(vec![object_entry("box/a", None), object_entry("box", covering())], &[]);
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "tests::seed_apply_tests::seed_order_child", "--nocapture", "--test-threads=1"])
+        .env(ORDER_CHILD, "1")
+        .env("RESTACT_SEED_DIRS", d.path())
+        .output()
+        .expect("run the child");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child: {:?}\n{text}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains(ORDER_DONE), "the child ran its body: {text}");
+}
+
+#[test]
+fn seed_order_child() {
+    if std::env::var_os(ORDER_CHILD).is_none() {
+        return;
+    }
+    for inherits in [false, true] {
+        let mut r = rig(ObjectBinding::Implicit);
+        Arc::get_mut(&mut r.st).expect("sole owner").policy_inheritance = inherits;
+        let (layer, _guard) = capture();
+        seed::plan_from_env(&r.st).expect("the bundle plans").expect("a directory is named");
+        let wanted = if inherits { vec![order_warning("box/a", "box")] } else { Vec::new() };
+        assert_eq!(order_lines(&layer), wanted, "inheritance {inherits}");
+    }
+    println!("{ORDER_DONE}");
+}
+
+// ------------------------------------------------------------------------------------------ the advised order
+
+/// A rig as a host with `RESTACT_POLICY_INHERITANCE=1`, and with `governed` also `RESTACT_GOVERNED_CREATION=1`.
+fn inheriting_rig(governed: bool) -> Rig {
+    let mut r = rig_with(ObjectBinding::Implicit, |e| {
+        e.set_policy_inheritance(true);
+        e.set_governed_creation(governed);
+    });
+    Arc::get_mut(&mut r.st).expect("sole owner").policy_inheritance = true;
+    r
+}
+
+/// A container whose inherited `write` list is `write`, then an object below it.
+fn container_first(write: &str) -> tempfile::TempDir {
+    let policy = json!({ "read": ["public"], "write": [write], "inherit": true });
+    bundle(vec![object_entry("box", Some(policy)), object_entry("box/a", None)], &[])
+}
+
+#[test]
+fn a_container_listed_first_admits_the_objects_below_it_only_where_the_seed_may_write() {
+    for governed in [false, true] {
+        let r = inheriting_rig(governed);
+        apply(&r, &plan_for(&r, &container_first("owner"))).expect("both are written");
+        let child = r.store.get_attrs("box/a").expect("the object");
+        assert_eq!(child.get("v"), Some(&json!(1)), "governed {governed}");
+
+        let r = inheriting_rig(governed);
+        let refused = apply(&r, &plan_for(&r, &container_first("role:x"))).expect_err("the object is refused");
+        assert!(refused.contains("may not create objects under governed prefix"), "governed {governed}: {refused}");
+        assert!(r.store.get_attrs("box/a").expect("read").is_empty(), "governed {governed}");
+        assert!(!r.store.get_attrs("box").expect("read").is_empty(), "the container was written");
+    }
+    // With inheritance off a container's `$policy` covers itself only.
+    let r = rig(ObjectBinding::Implicit);
+    apply(&r, &plan_for(&r, &container_first("role:x"))).expect("both are written");
 }

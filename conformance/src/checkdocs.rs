@@ -290,6 +290,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/METH-05" Core "HTTP Method Semantics";
     "CORE/METH-06" Core "HTTP Method Semantics";
     "CORE/METH-08" Core "HTTP Method Semantics";
+    "CORE/METH-09" Core "Verb invocation (the bare verb)";
     "CORE/QINPUT-01" Core "Verb invocation (the bare verb)";
     "CORE/QINPUT-02" Core "Verb invocation (the bare verb)";
     "CORE/RES-01" Core "Verb Resolution and Inheritance";
@@ -316,6 +317,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "IDENT/GROUPS" Core "Caller Identity";
     "IDENT/INVOKER" Core "Caller Identity";
     "IDENT/INVOKER-PY" Core "Caller Identity";
+    "IDENT/INVOKER-CHAIN" Core "Caller Identity";
     "IDENT/CLAIM-SUB" Core "Caller Identity";
     "IDENT/CLAIM-SUB-PY" Core "Caller Identity";
     "IDENT/INVOKER-PAIRWISE" Core "Caller Identity";
@@ -411,6 +413,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-ONDELETE-TOPIC-GATE" Restactd "event-subscriptions";
     "OPT/EVENT-PAYLOAD-OBJECT" Events "Publishing events";
     "OPT/EVENT-PUBLISH" Events "Publishing events";
+    "OPT/EVENT-PUBLISH-LIST-DEFAULT" Restactd "event-publish-policy";
+    "OPT/EVENT-PUBLISH-LIST-FORM" Restactd "event-publish-policy";
+    "OPT/EVENT-PUBLISH-LIST-REFUSES" Restactd "event-publish-policy";
+    "OPT/EVENT-PUBLISH-LIST-UNKNOWN" Restactd "event-publish-policy";
     "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
@@ -560,9 +566,12 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/LEADSLASH-VERB" Core "Composition";
     "OPT/MCP-GET-OPERATION" Mcp "Model Context Protocol Facet";
     "OPT/MCP-RESULT-TEXT" Mcp "Model Context Protocol Facet";
+    "OPT/MCP-RESULT-UNDECLARED" Mcp "Model Context Protocol Facet";
     "OPT/MCP-TOOLS" Mcp "Model Context Protocol Facet";
     "OPT/MCP-WRONG-KIND" Mcp "Model Context Protocol Facet";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-LISTS-CONNECTORS" Connectors "The mediated outbound call";
+    "OPT/SECRETS-LISTS-VERIFIERS" HttpVerbs "The verifiers member";
     "OPT/SECRETS-PUT-VALUE" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-COMPOSE" Connectors "The mediated secrets mount";
@@ -611,6 +620,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJLIST-QUERY-01" Objects "Object collection listing";
     "OPT/OBJLIST-01" Objects "Object collection listing";
     "OPT/OBJLIST-PREFIX-01" Objects "Object collection listing";
+    "OPT/OBJLIST-PREFIX-02" Objects "Object collection listing";
     "OPT/OBJLIST-TOKEN-01" Objects "Object collection listing";
     "OPT/OBJPOL-READ-01" Core "Native representation";
     "OPT/OBJPOL-READ-02" Core "Native representation";
@@ -621,6 +631,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJQUERY-ORDER-01" Objects "Object Data Access";
     "OPT/OBJQUERY-ORDER-02" Objects "Object Data Access";
     "OPT/OBJQUERY-PREFIX-01" Objects "Object Data Access";
+    "OPT/OBJQUERY-PREFIX-02" Objects "Object Data Access";
     "OPT/OBJREMOVE-01" Objects "Object Data Access";
     "OPT/OBJREMOVEBYTES-01" Objects "Object Data Access";
     "OPT/OBJSHAPE-COMMITTED-01" Objects "Object Data Access";

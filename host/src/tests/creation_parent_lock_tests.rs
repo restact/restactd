@@ -16,7 +16,8 @@ use crate::coordinator::{Coordinator, FileLockCoordinator};
 use crate::policy::Policy;
 use crate::store::{FsStore, Store};
 use crate::tests::anchor_create_race_tests::{
-    isolated_pair, nodes, report, spawn, tag, warm, Cfg, Chan, Ev, Fx, Kind, Node, Out, ATOMIC, CFG, KINDS,
+    isolated_pair, nodes, on_separate_stripes, report, spawn, tag, warm, Cfg, Chan, Ev, Fx, Kind, Node, Out, ATOMIC,
+    CFG, KINDS,
 };
 use crate::tests::grants_tests::token;
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec};
@@ -206,7 +207,8 @@ fn child_first_meeting(cf: &Arc<Fx>, pf: &Arc<Fx>, key: &str, x: &str, row: &str
     let target = x.to_string();
     let p = spawn("parent", pf, move |fx| alice_takes(fx, &target));
     // Without the lock nothing holds the parent back: let it finish, so the end state is stable.
-    pf.chan.until("the parent's lock request, or its end", |e| match e {
+    let what = format!("the creation of {x} on {} to ask for {key}, or to end", pf.st.store.backend_tag());
+    pf.chan.until(&what, |e| match e {
         Ev::Asked(k) => held && k.iter().any(|k| k == key) && (pf.tap.exclusive_asked(key) || !pf.tap.spans_nodes()),
         Ev::Done(who) => *who == "parent",
     });
@@ -227,7 +229,8 @@ fn parent_first(cf: &Arc<Fx>, pf: &Arc<Fx>, x: &str, row: &str, by: By) -> Raced
     cf.chan.drain();
     let target = row.to_string();
     let c = spawn("child", cf, move |fx| by.create(fx, &target));
-    let e = cf.chan.until("the child's request for the parent, or its end", |e| match e {
+    let what = format!("the {by:?} creation of {row} on {} to ask for {key}, or to end", cf.st.store.backend_tag());
+    let e = cf.chan.until(&what, |e| match e {
         Ev::Asked(k) => held && k.contains(&key),
         Ev::Done(who) => *who == "child",
     });
@@ -725,14 +728,11 @@ fn fx_over(node: &Node, cfg: Cfg, tag: &str, n: usize, rels: &[String]) -> Arc<F
 
 /// A fixture whose root keeps itself, the harness's own paths and `rels` on separate lock stripes.
 fn fx_apart(node: &Node, cfg: Cfg, tag: &str, n: usize, rels: &BTreeSet<&str>) -> Arc<Fx> {
-    let root = (0..100)
+    let mut paths = BTreeSet::from(["beside", "drv", "keep"]);
+    paths.extend(rels);
+    let root = (0..2_000)
         .map(|i| format!("{tag}y{n}r{i}"))
-        .find(|root| {
-            let mut paths =
-                BTreeSet::from([root.clone(), format!("{root}/beside"), format!("{root}/drv"), format!("{root}/keep")]);
-            paths.extend(rels.iter().map(|rel| format!("{root}/{rel}")));
-            paths.iter().map(|p| node.coord.stripe_of(p)).collect::<HashSet<_>>().len() == paths.len()
-        })
+        .find(|root| on_separate_stripes(node.coord.as_ref(), root, paths.iter().copied()))
         .expect("a root with the paths on separate stripes");
     Fx::on(node.store.clone(), node.coord.clone(), cfg, root, Chan::new(), true)
 }

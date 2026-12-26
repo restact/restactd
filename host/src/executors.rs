@@ -227,6 +227,14 @@ pub(crate) trait Executor: Send + Sync {
         None
     }
 
+    /// Taken before a look-up that may find no verb; [`miss_refusal`](Self::miss_refusal) reads it. No default:
+    /// a wrapper that kept one would count every miss.
+    fn lookup_note(&self) -> u64;
+
+    /// What a look-up that found nothing is answered with when it does not count: the registry was not ready at
+    /// `note`, or changed since. `None` means no verb was there.
+    fn miss_refusal(&self, note: u64) -> Option<InvokeError>;
+
     /// Does this executor offer `object.delete` and `object.delete-at` (feature `object-delete`)? The one
     /// switch discovery's token and the upload refusal both read.
     fn object_delete_supported(&self) -> bool {
@@ -262,6 +270,11 @@ pub(crate) trait Executor: Send + Sync {
 
     /// The resolved verb's authorization policy (`policy` property).
     fn verb_policy(&self, route: &str) -> Option<Policy>;
+
+    /// The accounts the resolved verb's policy lists in `invokerVia` (ADR-0084 rule 7).
+    fn invoker_via(&self, _route: &str) -> Vec<String> {
+        Vec::new()
+    }
 
     /// The verb registered EXACTLY at `route` (no ancestor walk) — `None` if the
     /// exact key has no registration (a fresh deploy target; ADR-0060 D1). Backs
@@ -379,16 +392,21 @@ pub(crate) trait Executor: Send + Sync {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
 
-    /// [`Self::set_policy`] with the component the write's plan compiled under the scheduler (ADR-0164 D4).
+    /// [`Self::set_policy`] with the component the write's plan compiled under the scheduler (ADR-0164 D4), and
+    /// with the `invokerVia` list the write sets (`None` keeps it). The default stores no list, so it refuses one.
     fn set_policy_hinted(
         &self,
         route: &str,
         policy: Policy,
+        invoker_via: Option<Vec<String>>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
         hint: Option<PreparedReplace>,
     ) -> Option<Result<(), DeployError>> {
         let _ = hint;
+        if invoker_via.is_some() {
+            return Some(Err(DeployError::Internal("this executor does not store invokerVia".into())));
+        }
         self.set_policy(route, policy, deployed_by, via)
     }
 
@@ -649,12 +667,8 @@ pub(crate) trait Executor: Send + Sync {
     /// DIRECTLY right now (a `GET /act/<object_path>` would `200`, not `404`)? A
     /// policy check only — no verb code runs — so it is safe for `ProcessExecutor`
     /// to answer from its own in-process `inner` rather than a worker round-trip,
-    /// exactly like `object_get_blob_checked`.
-    fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
-
-    /// [`object_directly_readable`](Self::object_directly_readable) that reports a store fault
-    /// from its own read (`Err`, `Unavailable`) instead of answering `false`. For a caller that
-    /// must tell "cannot read" from "could not check" (the deploy gate, restact#1082).
+    /// exactly like `object_get_blob_checked`. A store fault is `Err` (`Unavailable`), so a caller
+    /// can tell "cannot read" from "could not check" (restact#1082).
     fn object_directly_readable_checked(
         &self,
         object_path: &str,
@@ -674,7 +688,7 @@ pub(crate) trait Executor: Send + Sync {
     /// The authorization floor of `topic`'s event replay (ADR-0158 D5): events at or below it were published
     /// before the latest change to the authority governing reads of the object, and are never replayed. `Err`
     /// is a store fault or a governance walk that failed closed, which the caller answers `503`. A pure
-    /// stored-state read, so `ProcessExecutor` answers it in-process like `object_directly_readable`.
+    /// stored-state read, so `ProcessExecutor` answers it in-process like `object_directly_readable_checked`.
     /// Tests only: a request reads it through [`Self::judged_topic_read`].
     #[cfg(test)]
     fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError>;
@@ -702,7 +716,7 @@ pub(crate) trait Executor: Send + Sync {
     /// ADR-0108 D7: the `readers:<path>` resolver — may exactly `principal` read
     /// `object_path` right now? Live, `Unknown` on a store error (with a
     /// `warn`), and confined by the principal's path-scoped sub-token if it has
-    /// one. Not the same as [`object_directly_readable`](Self::object_directly_readable):
+    /// one. Not the same as [`object_directly_readable_checked`](Self::object_directly_readable_checked):
     /// that one is a disclosure filter whose anchor walk skips store errors.
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> Decision;
 
@@ -791,7 +805,7 @@ pub(crate) trait Executor: Send + Sync {
     /// check, which never returns the record — only whether it is owner-only —
     /// so this discloses nothing to any caller. A policy check over
     /// already-committed state, not verb execution, so a process-isolation
-    /// executor answers it in-process (the `object_directly_readable`
+    /// executor answers it in-process (the `object_directly_readable_checked`
     /// precedent).
     fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
 

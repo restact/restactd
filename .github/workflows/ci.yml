@@ -874,8 +874,8 @@ jobs:
     runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.postgres != 'false' }}
-    # Passing runs take up to 30 minutes.
-    timeout-minutes: 35
+    # Passing runs take 22 to 34 minutes, depending on the runner.
+    timeout-minutes: 50
     services:
       postgres:
         image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084

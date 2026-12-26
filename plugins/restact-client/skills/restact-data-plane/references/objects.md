@@ -27,6 +27,11 @@ the object and only its owner can write or delete it. Undeclared properties
 follow the effective object policy. A declared ACL can narrow access further.
 Create private objects with a restrictive `$policy.read` from the first write.
 
+An operator may limit who creates (`RESTACT_CREATION_ALLOW`): where no governing anchor reaches the path, an
+unlisted caller's create gets `403` `forbidden` (from a verb, an object error `forbidden`),
+`creating '<path>' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)`.
+A path holding an object the caller may neither read nor write answers the same.
+
 ## `$policy` and `$owner` (the only client-writable `$` fields)
 
 By default, only the object's owner can set `$policy`. Under policy inheritance,
@@ -35,6 +40,11 @@ itself a policy anchor. Other callers get `403` if they can read the object
 and `404` if they cannot. On an object somebody else owns, that anchor owner
 names `read`, `write` and `delete` (a list left out is `400`): `owner` there is
 the object's owner, so add your own `sub:` to the lists you want to stay in.
+
+`$policy.publish` (feature `event-publish-policy`) decides who publishes to the object's topic. Without it only the
+owner and verbs the owner wrote may, unless the operator sets another default. Create the object before a verb
+publishes to it. `{"$policy":{"read":["public"],"publish":["code:owner"]}}` admits the owner's verbs, whoever runs
+them; the entry forms are in `restact-auth-tokens`.
 
 ```sh
 # widen writes to a group. A $policy write REPLACES the whole rule, so name read too and keep owner:

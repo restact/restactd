@@ -330,6 +330,26 @@ If you do send a token and still get `401`, the body says why:
 
 Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. Custom routes give a token that fails verification the same `401` as `/act`; it is never served as anonymous.
 
+### `403 forbidden`, "may not publish to this topic"
+
+The verb holds the `event` grant, and the [publish list](../http-api.md#who-may-publish-to-a-topic) of the topic's
+object does not admit it. Read the list with `GET /act/<object>?meta=policy`, as whoever may set the object's
+`$policy`. Two causes are easy to miss:
+
+- **Nothing is stored at the topic.** A path with no object and no anchor above it has no owner, so `owner` and
+  `code:owner` match nobody there. Create the object before the verb publishes to it.
+- **The verb was redeployed with a delegated token.** Code saved that way matches no `code:` entry. Its owner saves
+  the code again with their own credential.
+
+### `403` limited to the accounts the operator allows
+
+| `detail` | Cause and fix |
+|---|---|
+| `creating '<path>' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)` | The caller is not on the list and no governing anchor reaches the path. Add an entry that admits the caller, or create below an anchor whose `write` policy admits them. A `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing are admitted only by a `sub:` entry or `public`. |
+| `registering schedules and subscriptions is limited to the accounts the operator allows (RESTACT_REGISTRATION_ALLOW)` | The caller is not on the list. Add an entry that admits them. |
+
+Both lists are read at startup, and each node reads its own environment, so set the same value on every node. See [Configuration](../configuration.md).
+
 ### `409 object-binding` when deleting an object
 
 Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. With no object at the path, create it again first. If that create is refused, clear the reason: for `ancestor-claim` the owners of what lies below remove it, under governed creation send a `$policy`, and for `quota` delete another object of yours. The list may be incomplete when it holds 16, so repeat until the object goes.
@@ -436,14 +456,14 @@ A call, a schedule or subscription create, or a `:verb` request answers `503` `u
 
 `POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with this `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does. A clear or a wipe that stopped unexpectedly leaves the same refusal.
 
-From the moment a reset clears the host until the store is wiped, the same requests answer `503` with `Retry-After: 1` and the detail "the host is being reset; retry", and so does a listing, a `?meta` read or an event subscription still running then. An ownership move other than a dry run, or a property write or a verb removal that would store something, answers the same from the time the reset has drained the running invocations until it returns. Send the request again.
+From the moment a reset clears the host until the store is wiped, the same requests answer `503` with `Retry-After: 1` and the detail "the host is being reset; retry", and so does a listing, a `?meta` read or an event subscription still running then. From there until the reset returns, a request that finds no verb where it looks for one, an object's accessor included, answers the same. An ownership move other than a dry run, or a property write or a verb removal that would store something, answers the same from the time the reset has drained the running invocations until it returns. Send the request again.
 
 ### A reset answers `500`, or a checkpoint refuses because of `store/state.wiped`
 
 `POST /admin/reset` answers `500` `internal` with the detail "the reset could not be completed". The reason is in the server log, on the `reset failed:` line. On the filesystem store it says one of two things:
 
 - `not reset:` this reset removed no object. Correct what the message names (permissions; a directory or a mount point in or at `store/state/` or `store/state.wiped/`; or one of the two on another filesystem than the store, which a btrfs subvolume counts as), keep the `store/state.wiped/` directory itself, then run the reset again.
-- `the objects are removed, but` the objects are gone and a later step failed; the message names the path. Verbs, schedules, grants and binary values can be partly removed, and object data can stay on disk in `store/state.wiped/`. Correct the cause, keep that directory itself, then restart the server, which removes the remaining object data. `POST /admin/reset` also clears the rest, and it deletes everything written since.
+- `the objects are removed, but` the objects are gone and a later step failed; the message names the path. Verbs, schedules, grants and binary values can be partly removed, and object data can stay on disk in `store/state.wiped/`. Event history is cleared and open event streams end. Correct the cause, keep that directory itself, then restart the server, which removes the remaining object data. `POST /admin/reset` also clears the rest, and it deletes everything written since.
 
 While `store/state/` cannot be made, as on a full disk, object writes fail.
 
@@ -592,6 +612,8 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `429` | `quota` | `per-tenant calls quota exhausted` | The caller used up a cap; the `detail` names the dimension. For calls and fuel (`RESTACT_QUOTA_CALLS`, `RESTACT_QUOTA_FUEL`), `RESTACT_QUOTA_WINDOW_SECS` makes the cap a per-window budget that resets with the window. Without a window the cap is a lifetime total: on the in-memory and filesystem stores it clears when the host restarts, on PostgreSQL it persists in the database until the state is reset. Storage bytes, the object count and the deployed-verb count (`RESTACT_QUOTA_STORAGE_BYTES`, `RESTACT_QUOTA_OBJECTS`, `RESTACT_QUOTA_VERBS`) are never windowed; they cap what an owner holds, so deleting or overwriting objects, blobs or verbs frees budget. A deploy of a new route over the verb cap gets this `429`; redeploying an existing route is never refused. |
 | `429` | `quota` | `too many of this caller's requests are running on this node; retry when one finishes` | The caller already has its maximum number of verbs or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`; `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` for anonymous callers when authentication is configured). It carries `Retry-After: 1`; retry when one of the caller's calls finishes, or raise the cap. |
 | `429` | `quota` | `too many of this caller's schedule or subscription writes are running on this node; retry when one finishes` | The caller already has its maximum number of schedule or subscription creates and deletes in progress on this node (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`, 4 by default). It carries `Retry-After: 1`; retry when one of them finishes, or raise the cap. |
+| `429` | `quota` | `this account has too many event streams open on this node; close one and retry` | The caller already holds its share of the node's event streams (`RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL`, a quarter of `RESTACT_MAX_SSE_STREAMS` by default). It carries `Retry-After: 1`. Close a stream, share one stream between tabs, or raise the share for an account that serves many users. |
+| `429` | `quota` | `too many event streams from unauthenticated callers are open on this node; retry later` | Authentication is configured and unauthenticated callers together hold their share of the event streams (`RESTACT_MAX_SSE_STREAMS_ANONYMOUS`, half by default). It carries `Retry-After: 1`. Sign in, or raise the share if your readers are unauthenticated. |
 | `504` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). Time spent sleeping or waiting on a WASI clock counts. In a call tree the root verb's `wall_ms` bounds the whole tree, so raise the root's. The same status covers `RESTACT_REQUEST_TIMEOUT_MS`. A request body that arrives too slowly is cut with `408`, also `timeout`. |
 | `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). A JavaScript verb also gets it when it exhausts the runner's own 24 MiB script heap, with `script heap limit exceeded` (or `memory limit exceeded` when the store limit binds first); raising `mem_mb` does not raise that heap, so shrink what the script holds. A refused heap allocation ends the call, so a script that catches the failure and returns still gets `507`. It also gets it when the script recurses past the runner's 192 KiB stack, with `script stack limit exceeded`; that error cannot be caught, so make the recursion shallower or iterate. |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
