@@ -197,7 +197,7 @@ impl Fx {
         // A shared property is no member of an object, so bob stores none.
         let body = if def["scope"] == "shared" { json!({"k": "v"}) } else { json!({PROP: "555"}) };
         self.verb(&route, def).await;
-        self.put(&self.id.bob, &format!("{o}/1"), body).await;
+        self.put(&self.id.bob, &format!("{o}/1"), public_read(body)).await;
         route
     }
 
@@ -247,6 +247,12 @@ impl Fx {
     async fn runs(&self, route: &str) -> bool {
         send(&self.st, "POST", &Fx::call_path(route), Some(&self.id.alice), None).await.status.is_success()
     }
+}
+
+/// `body` as an object anyone may read, so what a reader misses is the property rule's doing.
+fn public_read(mut body: Value) -> Value {
+    body["$policy"] = json!({"read": ["public"]});
+    body
 }
 
 fn enc(route: &str) -> String {
@@ -838,7 +844,7 @@ async fn a_rule_that_differs_beside_an_equal_one_does_not_hold_the_name() {
             let route = format!("{o}/1/{{id}}:x");
             fx.put(&fx.id.alice, &o, json!({"k": "v"})).await;
             fx.verb(&route, closed()).await;
-            fx.put(&fx.id.bob, &format!("{o}/1/2"), json!({PROP: "555"})).await;
+            fx.put(&fx.id.bob, &format!("{o}/1/2"), public_read(json!({PROP: "555"}))).await;
             fx.also_declares(&fx.id.alice, &format!("{o}/{{id}}/{{id}}:y"), closed()).await;
             if between {
                 let wider = read_by(&["owner", "role:staff"]);
@@ -1027,10 +1033,10 @@ async fn a_lower_owner_removes_a_verb_whose_rule_a_higher_owners_takes_over() {
             let (child, below) = (format!("{o}/1"), format!("{o}/1/a"));
             let theirs = format!("{child}:y");
             fx.put(&fx.id.alice, &o, json!({"k": "v"})).await;
-            fx.put(&fx.id.bob, &child, json!({PROP: "555"})).await;
+            fx.put(&fx.id.bob, &child, public_read(json!({PROP: "555"}))).await;
             fx.deploy(&fx.st, &fx.id.bob, &theirs).await;
             assert_ok(&n, &Fx::declare_on(&fx.st, Some(&fx.id.bob), &theirs, &[closed()]).await);
-            fx.put(&fx.id.bob, &below, json!({PROP: "666"})).await;
+            fx.put(&fx.id.bob, &below, public_read(json!({PROP: "666"}))).await;
 
             let route = format!("{o}/{{id}}:x");
             fx.deploy(&fx.st, &fx.id.alice, &route).await;
@@ -1180,6 +1186,8 @@ async fn a_caller_who_may_not_write_the_verb_gets_the_answer_of_a_verb_without_a
             let route = fx.guarded(&o, ":x", closed()).await;
             let plain = format!("{o}:plain");
             fx.deploy(&fx.st, &fx.id.alice, &plain).await;
+            // Public, so the binding gate meets carol with an object she may read.
+            fx.put(&fx.id.alice, &o, public_read(json!({"k": "v"}))).await;
             let before = fx.declared(&route);
 
             for tok in [None, Some(fx.id.carol.as_str())] {
@@ -1842,7 +1850,7 @@ async fn a_body_prepared_before_a_name_was_closed_does_not_open_it() {
         fx.deploy(&fx.imp, &fx.id.alice, route).await;
         assert_ok(n, &Fx::declare_on(&fx.imp, Some(&fx.id.alice), route, &[closed(), email("public")]).await);
         let o = fx.obj("o");
-        fx.put(&fx.id.bob, &o, json!({PROP: "555", "email": "b@example.test"})).await;
+        fx.put(&fx.id.bob, &o, public_read(json!({PROP: "555", "email": "b@example.test"}))).await;
         let op = fx.operated_by(&fx.id.bob_sub, Strict);
         let seen = props_tag(&op, &fx.id.bob, route).await;
         let prepared = [opened(), email("public")];

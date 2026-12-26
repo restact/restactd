@@ -319,7 +319,9 @@ async fn an_overrides_code_runs_with_its_callers_authority_only() {
         let (_b, bt) = person("bob");
         let (_c, ct) = person("carol");
         let (o, hers) = (uniq("co"), uniq("cohers"));
-        w.obj(&at, &hers).await;
+        // Public read, so the override's write is refused for want of write authority.
+        let public = json!({"$policy": {"read": ["public"]}});
+        created(&w.req("PUT", &format!("/act/{hers}"), Some(&at), Some(public)).await, "alice's object");
         parent(&w, &at, &o, "kind=action", &label("alice-v1")).await;
         let route = format!("{o}/42:view");
         let writes = format!(r#"function invoke(i){{ obj.setAt("{hers}","k","taken"); return "wrote"; }}"#);
