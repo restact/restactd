@@ -1094,34 +1094,47 @@ async fn a_stored_verb_with_such_a_produces_stays_usable() {
 /// a refusal from that asks for a retry, and the retry is judged against the stored one.
 async fn a_refusal_from_a_declaration_that_changed_asks_for_a_retry() {
     use crate::coordinator::InProcessCoordinator;
+    let http = || Some(HttpVerbsConfig::for_test(&CEILING, &[], true));
     for be in backends() {
-        let stripes = InProcessCoordinator::new(be.store.clone()).expect("coordinator");
-        let coord = Arc::new(crate::tests::multi_node_mem_tests::SpanningCoord(stripes));
-        let node = || {
-            let st = Arc::try_unwrap(host(be.store.clone(), true));
-            let mut st = st.unwrap_or_else(|_| panic!("state already shared"));
-            st.coordinator = coord.clone();
-            Arc::new(st)
-        };
-        let (a, b) = (node(), node());
-        let r = route("keptr");
-        let redeploy = |extra: &str| format!("verb={r}&kind=action&exec=public{extra}");
+        for on in [On::InProcess, On::CompileChild] {
+            let stripes = InProcessCoordinator::new(be.store.clone()).expect("coordinator");
+            let coord = Arc::new(crate::tests::multi_node_mem_tests::SpanningCoord(stripes));
+            let node = || {
+                let st = Arc::try_unwrap(host_on(be.store.clone(), http(), true, on));
+                let mut st = st.unwrap_or_else(|_| panic!("state already shared"));
+                st.coordinator = coord.clone();
+                Arc::new(st)
+            };
+            let (a, b) = (node(), node());
+            let r = route("keptr");
+            let redeploy = |extra: &str| format!("verb={r}&kind=action&exec=public{extra}");
 
-        gated_ok(&a, "alice", &r, "").await;
-        let before = record_json(&a, &r).expect("record");
-        let code = || importing("rest-act:plugin/request@0.1.0");
-        let added = deploy_code(&b, "alice", &redeploy(""), code()).await;
-        assert_eq!(added.status, StatusCode::CONFLICT, "[{}] the gate was added: {}", be.name, added.text);
-        assert_eq!(record_json(&a, &r).expect("record"), before, "[{}] nothing changed", be.name);
-        let again = deploy_code(&b, "alice", &redeploy(""), code()).await;
-        assert_eq!(again.status, StatusCode::CREATED, "[{}] the retry: {}", be.name, again.text);
+            gated_ok(&a, "alice", &r, "").await;
+            let before = record_json(&a, &r).expect("record");
+            let code = || importing("rest-act:plugin/request@0.1.0");
+            let added = deploy_code(&b, "alice", &redeploy(""), code()).await;
+            assert_eq!(added.status, StatusCode::CONFLICT, "[{}] the gate was added: {}", be.name, added.text);
+            assert_eq!(record_json(&a, &r).expect("record"), before, "[{}] nothing changed", be.name);
+            let again = deploy_code(&b, "alice", &redeploy(""), code()).await;
+            assert_eq!(again.status, StatusCode::CREATED, "[{}] the retry: {}", be.name, again.text);
 
-        let clear = deploy(&a, "alice", &redeploy("&verify=none&runs_as=caller")).await;
-        assert_eq!(clear.status, StatusCode::CREATED, "[{}] {}", be.name, clear.text);
-        let cleared = deploy(&b, "alice", &redeploy("&calls=*:x")).await;
-        assert_eq!(cleared.status, StatusCode::CONFLICT, "[{}] the gate was cleared: {}", be.name, cleared.text);
-        let again = deploy(&b, "alice", &redeploy("&calls=*:x")).await;
-        assert_eq!(again.status, StatusCode::CREATED, "[{}] the retry: {}", be.name, again.text);
+            let clear = deploy(&a, "alice", &redeploy("&verify=none&runs_as=caller")).await;
+            assert_eq!(clear.status, StatusCode::CREATED, "[{}] {}", be.name, clear.text);
+            let cleared = deploy(&b, "alice", &redeploy("&calls=*:x")).await;
+            assert_eq!(cleared.status, StatusCode::CONFLICT, "[{}] the gate was cleared: {}", be.name, cleared.text);
+            let again = deploy(&b, "alice", &redeploy("&calls=*:x")).await;
+            assert_eq!(again.status, StatusCode::CREATED, "[{}] the retry: {}", be.name, again.text);
+
+            // Code that passes only as an HTTP verb's is refused at the commit once the gate is gone.
+            gated_ok(&b, "alice", &r, "").await;
+            let clear = deploy(&a, "alice", &redeploy("&verify=none&runs_as=caller")).await;
+            assert_eq!(clear.status, StatusCode::CREATED, "[{}] {}", be.name, clear.text);
+            let before = record_json(&a, &r).expect("record");
+            let late = deploy_code(&b, "alice", &redeploy(""), code()).await;
+            assert_invalid(&late, &format!("[{}] the gate is gone", be.name));
+            assert!(late.detail().contains("without the http parameter"), "[{}] {}", be.name, late.text);
+            assert_eq!(record_json(&a, &r).expect("record"), before, "[{}] nothing changed", be.name);
+        }
     }
 }
 

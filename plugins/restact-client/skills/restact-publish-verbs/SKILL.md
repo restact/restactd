@@ -28,7 +28,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > and `redirects` for an HTTP verb (own status, `Location`, header fields), and `verify` and
 > `verify_secret` for a signed webhook receiver (feature `webhook-verification`; `references/verifiers.md`;
 > the deploy result says it is reachable by signed deliveries only). A
-> redeploy keeps the HTTP declaration, with or without other options; `http: false` drops it.
+> redeploy keeps the HTTP declaration, with or without other options; `http: false` drops it, except on a
+> verb with a `verify` gate, which keeps it until `verify: "none"`.
 > An HTTP verb's tool result is `{status, location?, body?}`: read what it returned
 > at `structuredContent.body`; a status of 400 or more is a tool error. The
 > `restact-mcp:guide/authoring` resource has an HTTP section. The HTTP workflow

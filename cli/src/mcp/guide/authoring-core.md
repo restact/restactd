@@ -109,7 +109,8 @@ anything). Without it a verb answers `200` with its output.
   the verb returned at `structuredContent.body`. A status of `400` or more is a tool
   error with the same shape, opening "the verb answered NNN". A redirect is reported,
   never followed.
-- **Redeploying** keeps the HTTP declaration, with or without other options; `http: false` drops it.
+- **Redeploying** keeps the HTTP declaration, with or without other options;
+  `http: false` drops it, except on a verb with a `verify` gate, which keeps it until `verify: "none"`.
 
 ```js
 function handle(input) {

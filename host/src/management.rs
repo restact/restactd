@@ -412,9 +412,9 @@ fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Resu
     Ok(toks.into_iter().collect())
 }
 
-/// The answer for a request whose preparation was skipped (it was expected to be refused by the
-/// gate) when a concurrent change lets the gate pass: a retryable conflict. Validation never
-/// runs under the lock, so the request is asked to retry rather than compiled late.
+/// The answer for a request a concurrent change left without a valid preparation: a retryable conflict. The
+/// preparation was skipped because the gate was expected to refuse, or it refused the code against an HTTP
+/// declaration that has since come or gone. Validation never runs under the lock, so the caller retries.
 fn skipped_prepare_error() -> DeployError {
     DeployError::Conflict("the verb changed while the request was being checked; retry".to_string())
 }
@@ -1819,8 +1819,8 @@ async fn upload_module_inner(
         // serialize, and no other writer takes the anchor between the gate and the write.
         // The slow half of the deploy (compile, validate, import check) runs here, before
         // any lock: it depends only on the uploaded bytes, the declared options and the HTTP
-        // declaration a redeploy keeps (read again under the lock), and a large module must not hold an object lock (or a pooled connection) while it
-        // compiles. A refusal waits for the gate below, so an unauthorized caller still
+        // declaration a redeploy keeps (read again under the lock), and a large module must
+        // not hold an object lock (or a pooled connection) while it compiles. A refusal waits for the gate below, so an unauthorized caller still
         // sees the authorization answer first.
         // A malformed precondition is refused below with no validation run, so nothing is
         // prepared (and nothing charged) for it.
@@ -2024,7 +2024,7 @@ async fn upload_module_inner(
         }
         let prepared = match prepared {
             // Refused against a declaration that has since come or gone: the refusal may not hold, so the caller retries.
-            Some(Err(_)) if may_keep && judged_as_kept != kept_declaration(prior.as_ref()).is_some() => {
+            Some(Err(GateOrDeploy::Deploy(_))) if may_keep && judged_as_kept != kept_declaration(prior.as_ref()).is_some() => {
                 return Err(GateOrDeploy::Deploy(skipped_prepare_error()));
             }
             Some(done) => done?,
