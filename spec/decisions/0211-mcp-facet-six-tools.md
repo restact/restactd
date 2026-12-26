@@ -19,7 +19,7 @@ restactd#2232, restactd#2233 · No `wit/`, x-restact schema or registry change.
 ## Context
 
 The facet had one tool, `invoke_verb`, for functions and actions alike. A client could not tell from the tool
-whether a call would change data, so it could not mark reads as safe or ask before a write. The draft now fixes six
+whether a call would change data, so it could not mark reads as safe or ask before a write. The draft fixes six
 tools, their annotations and the outcome of each.
 
 ## Decisions

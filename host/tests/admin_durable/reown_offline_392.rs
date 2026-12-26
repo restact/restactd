@@ -1611,7 +1611,7 @@ const MATRIX: &[Case] = &[
     ("dry run", "bob", "alice", "ws/acme", true, true),
 ];
 
-/// ADR-0131 D2 and Testing "Parity, byte for byte": one seeded store is copied twice; the HTTP
+/// ADR-0131 D2, parity byte for byte: one seeded store is copied twice; the HTTP
 /// route runs on a host over one copy, `restactd reown --json` on the other. The bodies match
 /// byte for byte; the stores match apart from the provenance stamp's `at` and `subject`.
 fn d2_the_command_and_the_http_route_answer_and_write_identically() {
@@ -2067,7 +2067,7 @@ mod pg {
     }
 }
 
-/// ADR-0131 D4 and Testing "PostgreSQL: the move and the parity cell": the command runs beside
+/// ADR-0131 D4 on PostgreSQL, the move and the parity: the command runs beside
 /// the database (no data directory, no lock), answers byte-identically to the HTTP route, leaves
 /// an equal store, and stamps `restactd:reown`.
 #[cfg(feature = "postgres")]

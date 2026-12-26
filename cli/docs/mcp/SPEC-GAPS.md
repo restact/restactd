@@ -252,8 +252,8 @@ shape/shapeAt results (only forged verb source, running host-side, ever does).
 
 ## (j) `GET /act` has no server-side path-prefix filter — SHIPPED (restact ADR-0028)
 
-`GET /act` had no `prefix=`, so `list_objects` narrowed bridge-side and a small `pageSize` could return empty pages
-while matches remained. The host now takes `prefix` (feature `object-listing-prefix`; ADR-0028 amendment, L10): on a
+Without a server-side prefix, `list_objects` narrows bridge-side and a small `pageSize` can return empty pages while
+matches remain. The host takes `prefix` (feature `object-listing-prefix`; ADR-0028 L10): on a
 host advertising it the bridge sends the prefix through its last `/` and matches only the remainder bridge-side; on
 any other host, or a prefix with no `/`, it keeps the fully bridge-side filter.
 

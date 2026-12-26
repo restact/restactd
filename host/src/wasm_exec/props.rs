@@ -43,7 +43,7 @@ pub(crate) fn is_reserved_property(name: &str) -> bool {
 /// PROPERTY-VALUE INHERITANCE (ADR-0031, feature `property-inheritance`): when a
 /// DECLARED `inherit` instance property has no stored value on this object, fall
 /// back to the declaration's `default` (a non-`inherit` or `shared` member reads
-/// absent; ADR-0040 amendment). Because the declaration is resolved up the ancestry,
+/// absent; ADR-0031 §2). Because the declaration is resolved up the ancestry,
 /// a default set on a prototype is inherited by every descendant until one stores
 /// its own value — the MOO "$thing has a default, a specific thing overrides it"
 /// idea. The fallback applies only to such properties (an undeclared property
