@@ -64,6 +64,8 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   `owner` in it if the owner should keep the right.
 - Set only by the object's owner (the anchor's owner when governed; a nested anchor's policy is managed by the anchor above it), who needs no `write` grant; read back, by the same principal only, with
   `GET /act/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
+- On an object somebody else owns (below an anchor), name all three lists: one left
+  out is `400`. `owner` there is the object's owner, not the anchor's.
 - `$owner` is separate and **fixed**: it can only restate the current owner
   (a no-op); any other value or caller is `403`. Lend access with `$policy`. An operator can recover ownership via `POST /admin/reown` (`RESTACT_ADMIN_REOWN`).
 
