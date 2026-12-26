@@ -673,9 +673,7 @@ impl HostClient {
     /// contain `:`/`/` (the route) or `/` (media types), so they are percent-encoded rather
     /// than interpolated, same posture as `list_objects`'s `pageToken`; `calls` is appended
     /// with each entry encoded on its own and the entries joined by a raw `,` (ADR-0043). The
-    /// `Content-Type` header carries `language` too (matching `put_code` and
-    /// `scripts/lib.sh deploy_js`'s existing convention) even though the host reads the
-    /// media type from `lang=`, so the request stays truthful about its own body.
+    /// `Content-Type` header carries `language` too; `lang=` decides when both are sent.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn post_module(

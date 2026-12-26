@@ -32243,9 +32243,9 @@ async fn management_write_retry_after_cases() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
         deploy_demo_as(&st, "verb=f/o:rec&kind=action", &alice, &version(1)).await;
         fs.fail_deployment_read("f/o:rec");
-        let upload = call(&st, "POST", "/act/modules?verb=f/o:rec&kind=action", &alice, &[], &version(2)).await;
-        assert_retryable("upload", &upload);
         let ct = [("content-type", "application/wasm")];
+        let upload = call(&st, "POST", "/act/modules?verb=f/o:rec&kind=action", &alice, &ct, &version(2)).await;
+        assert_retryable("upload", &upload);
         let replace = call(&st, "PUT", "/act/f/o:rec/code", &alice, &ct, &version(2)).await;
         assert_retryable("code replace", &replace);
         let props = call(&st, "PUT", "/act/f/o:rec/props", &alice, &[], br#"{"dataProperties":[]}"#).await;

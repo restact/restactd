@@ -597,7 +597,7 @@ Remove the wrongly named verb with `DELETE /act/things/id:poke/code` (answers `2
 | `409` | `object-binding` | Strict binding and the object does not exist; see above. |
 | `412` | `precondition-failed` | You sent `If-None-Match: *` and the route already holds a verb. |
 | `413` | `payload-too-large` | The upload is over the 10 MiB module limit (`module is N bytes; limit is 10485760`). A request body over 12 MiB is refused earlier by the HTTP layer; that is the same `413` problem document. |
-| `415` | `unsupported-language` | No runtime for that source language; see above. |
+| `415` | `unsupported-language` | No runtime for that source language (see above), or the upload names none. Send `Content-Type: application/wasm` for a component; `curl --data-binary` alone sends `application/x-www-form-urlencoded`, which is refused. |
 | `422` | `invalid-source` | The script has a syntax error. |
 
 Verb names are camelCase identifiers: letters and digits, starting with a lowercase letter, no underscores or hyphens.

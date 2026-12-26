@@ -464,8 +464,12 @@ async fn upload_kind_language_comes_from_the_content_type_when_lang_is_absent() 
     for b in backends() {
         let (st, forms) = host(b.store.clone());
         for form in &forms {
-            for suffix in ["", "; charset=utf-8", " ;charset=utf-8"] {
-                let sent = format!("{}{suffix}", form.media);
+            for sent in [
+                form.media.to_string(),
+                format!("{}; charset=utf-8", form.media),
+                format!("{} ;charset=utf-8", form.media),
+                form.media.to_uppercase(),
+            ] {
                 let at = format!("[{}] {sent}", b.name);
                 let route = format!("{}:v", tag());
                 let body = (form.body)(&route);
@@ -576,5 +580,8 @@ async fn upload_kind_language_of_a_code_put_without_a_type_is_wasm() {
         let uri = format!("/act/{route}/code");
         let put = send(&st, Some("alice"), "PUT", &uri, &[], &component("new")).await;
         assert_eq!(put.status, StatusCode::NO_CONTENT, "[{}] {}", b.name, put.shown());
+        let typed = [("content-type", "Application/WASM")];
+        let put = send(&st, Some("alice"), "PUT", &uri, &typed, &component("newer")).await;
+        assert_eq!(put.status, StatusCode::NO_CONTENT, "[{}] mixed case: {}", b.name, put.shown());
     }
 }
