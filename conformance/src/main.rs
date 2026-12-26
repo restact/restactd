@@ -8039,7 +8039,6 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     let has_token = r.features.contains(HTTPV_TOKEN);
     let has_mcp = r.features.contains("mcp-facet");
     let has_composition = r.features.contains("composition");
-    let has_js = r.features.contains("source-languages") && disc.body.contains("text/javascript");
     let has_webhooks = r.features.contains("webhook-verification");
     let ceiling = httpv_ceiling(&disc.body);
 
