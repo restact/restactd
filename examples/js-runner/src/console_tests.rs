@@ -24,6 +24,11 @@ pub(crate) fn log(level: LogLevel, message: &str) {
     LINES.with(|l| l.borrow_mut().push((level, message.to_string())));
 }
 
+/// Stands in for the `host.api-root` import: a prefixed root, so a hard-coded `/act` fails.
+pub(crate) fn api_root() -> String {
+    "/restact/act".to_string()
+}
+
 pub(crate) fn take() -> Lines {
     LINES.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }

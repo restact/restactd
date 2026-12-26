@@ -50,10 +50,10 @@ its deny-by-default capability manifest ([ADR-0009]), so the SDK must never sile
 world per feature set: *(none)* → `plugin`; `compose` → `plugin-compose`; `object`
 → `plugin-object`; `compose,object` → `plugin-object-compose`; and `event` (which implies `object`) →
 `plugin-object-event` / `plugin-object-compose-event`. Exactly one world is generated, each with the
-same `invoke` export. `log` is always available (ambient); `compose` only under the `compose` feature.
+same `invoke` export. `log` and `api_root` are always available (ambient); `compose` only under the `compose` feature.
 
-**4. The surface.** A `Verb` trait (`fn invoke(Payload) -> Result<Payload, Error>`), `log` +
-`compose` free functions, an `Error` alias for the generated `InvocationError` with an `ErrorExt`
+**4. The surface.** A `Verb` trait (`fn invoke(Payload) -> Result<Payload, Error>`), `log`,
+`api_root` and `compose` free functions, an `Error` alias for the generated `InvocationError` with an `ErrorExt`
 constructor trait (`invalid_input`/`not_found`/`new`), and `export_verb!(MyVerb)` — which wires a
 `Verb` impl to the generated `Guest` export macro, emitting the single component `invoke` shim. The
 gated `object` capability has an ergonomic `restact_sdk::object` module under the `object` feature
