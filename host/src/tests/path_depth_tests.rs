@@ -1242,8 +1242,10 @@ async fn a_caller_who_cannot_read_a_secret_slot_cannot_tell_absent_from_stored()
                         );
                     }
                 }
+                // Only a slot born within the limit reaches the backend.
                 let puts = r.seals.puts.load(Ordering::SeqCst);
-                assert_eq!(puts > 0, above == Above::Nothing, "{above:?} {segments}: {puts} backend writes");
+                let born = above == Above::Nothing && segments == LIMIT;
+                assert_eq!(puts > 0, born, "{above:?} {segments}: {puts} backend writes");
             }
         }
     }
