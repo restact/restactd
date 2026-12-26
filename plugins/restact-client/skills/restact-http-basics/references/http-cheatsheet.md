@@ -98,9 +98,9 @@ Rules that bite:
 - A query name the request does not take is `400`. Plain `GET`/`PUT`/`DELETE` take none; `?meta=policy` takes `raw` too;
   a stream takes `scope` and `after`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
   an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` of an object (check the feature token first). `…:verb/code` and the other verb properties take no parameter at all: any is `400` and nothing changes.
-- The first writer becomes `$owner`. By default anyone can read and only
-  the owner can write or delete. Undeclared properties follow the effective
-  object policy. Set `$policy.read` to keep data private.
+- The first writer becomes `$owner`. By default only the owner can read, write
+  or delete (an object `anonymous` owns is public-read). Undeclared properties follow
+  the effective object policy. Set `$policy.read` to share data.
 - Client-writable `$` fields: **only** `$policy` (`{read,write,delete,publish}`
   lists; `publish` says who publishes to the object's topic, feature `event-publish-policy`) and `$owner` (fixed: only a restatement of the current owner is accepted, else `403`).
   Any other `$`/`@` field → `400`.

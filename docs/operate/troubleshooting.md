@@ -387,7 +387,7 @@ A creation also gets this `409`, with the same detail, when a parent path change
 
 Two causes of `409` `conflict` involve no anchor or parent: a verb's write to a path it already deleted in the same invocation, and an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes, in which case nothing in the set was stored and the object remains. A write that a declared property's `final` or `acl` refuses at commit answers `property-final` (`409`) or `forbidden` (`403`) instead.
 
-Before sending the write again, check that the anchor is still there and still marked. A plain `GET` does not show the mark: `GET /act/<anchor>?meta=policy&raw=1` shows `inherit: true` to whoever may set the anchor's `$policy`, and anyone else gets `404` there and should ask that owner. With no marked anchor above the object, the same write stores it with no inherited policy, readable by anyone, unless `RESTACT_GOVERNED_CREATION` refuses it. The operator log names the object, the anchor and the caller (`governing anchor or parent changed: refused write of …`).
+Before sending the write again, check that the anchor is still there and still marked. A plain `GET` does not show the mark: `GET /act/<anchor>?meta=policy&raw=1` shows `inherit: true` to whoever may set the anchor's `$policy`, and anyone else gets `404` there and should ask that owner. With no marked anchor above the object, the same write stores it with no inherited policy, so it is read by its owner only, unless `RESTACT_GOVERNED_CREATION` refuses it. The operator log names the object, the anchor and the caller (`governing anchor or parent changed: refused write of …`).
 
 ### Recovering from `ancestor-claim`
 
