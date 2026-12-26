@@ -6742,13 +6742,12 @@ fn anchor_admits_read(
     anchor: &std::rc::Rc<crate::store::Attrs>,
     p: &Principal,
 ) -> bool {
-    policy.read.iter().any(|matcher| {
+    policy.allows_read_by(p, owner, anchor, |name, subject, compare| {
         let compare = || {
             #[cfg(test)]
             LIST_COMPARES.with(|c| c.set(c.get() + 1));
-            matcher.matches_ctx(p, owner, Some(anchor))
+            compare()
         };
-        let (Subject::Prop(name), Some(subject)) = (matcher, p.subject.as_deref()) else { return compare() };
         let long = anchor.get(name).and_then(serde_json::Value::as_array).is_some_and(|l| l.len() > LONG_MEMBER_LIST);
         if !long {
             return compare();
@@ -6762,7 +6761,7 @@ fn anchor_admits_read(
 
 #[cfg(test)]
 thread_local! {
-    /// Matchers an anchor's read verdict compared on this thread.
+    /// Named properties an anchor's read verdict compared on this thread.
     static LIST_COMPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

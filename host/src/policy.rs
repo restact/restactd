@@ -756,6 +756,23 @@ impl ObjectPolicy {
     pub fn allows_read_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
+    /// [`Self::allows_read_ctx`] for a caller that remembers verdicts: `named` gets each `prop:` name, the
+    /// subject and the comparison, and answers for it.
+    pub(crate) fn allows_read_by(
+        &self,
+        p: &Principal,
+        owner: &str,
+        attrs: &crate::store::Attrs,
+        named: impl Fn(&str, &str, &dyn Fn() -> bool) -> bool,
+    ) -> bool {
+        self.read.iter().any(|s| {
+            let compare = || s.matches_ctx(p, owner, Some(attrs));
+            match (s, p.subject.as_deref()) {
+                (Subject::Prop(name), Some(subject)) => named(name, subject, &compare),
+                _ => compare(),
+            }
+        })
+    }
     pub fn allows_write_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }

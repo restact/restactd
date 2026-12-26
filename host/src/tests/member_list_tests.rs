@@ -103,7 +103,8 @@ fn native(store: Arc<dyn Store>, atomic: bool) -> Nat {
     exec.set_policy_inheritance(true);
     let bus = exec.event_bus();
     let exec = Arc::new(exec);
-    let fx = Fx::over(store, exec.clone(), bus, true);
+    let mut fx = Fx::over(store, exec.clone(), bus, true);
+    Arc::get_mut(&mut fx.st).expect("the only holder").mcp_enabled = true;
     let mid = Mid::default();
     let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
     spec.granted_data = true;
@@ -543,9 +544,15 @@ async fn a_property_that_becomes_a_member_list_before_the_commit_drops_the_write
                         let target = n.fx.p(&format!("c{i}{foreign}{fires}"));
                         n.seed(&target, &rule, json!({ "members": stored, "note": "0" })).await;
                         let (verb, rest) = op.split_once(' ').unwrap();
+                        let on = match verb {
+                            "set" => "setat",
+                            "setj" => "setatj",
+                            "rm" => "rmat",
+                            other => panic!("no command writes elsewhere for {other}"),
+                        };
                         let (bound, note, write) = if foreign {
                             let note = format!("setat {target} note new");
-                            (n.fx.p(&format!("h{i}{fires}")), note, format!("{verb}at {target} {rest}"))
+                            (n.fx.p(&format!("h{i}{fires}")), note, format!("{on} {target} {rest}"))
                         } else {
                             (target.clone(), "set note new".to_string(), op.to_string())
                         };
@@ -601,11 +608,12 @@ async fn a_changed_list_ends_replay() {
         for (i, after) in [json!(["carol", "bob"]), json!(["bob", "dave"])].into_iter().enumerate() {
             let n = format!("{} change {i}", b.name);
             let (old, new) = (format!("old{i}"), format!("new{i}"));
+            let seen = fx.publish(&object, &format!("seen{i}"));
             fx.publish(&object, &old);
             fx.must_put(&fx.alice, &object, &json!({ "members": after }).to_string()).await;
             let floor = fx.mark(&object).unwrap_or_else(|| panic!("[{n}] a mark")).1;
             fx.publish(&object, &new);
-            let s = fx.sse(&fx.bob, &object, Cur::After(0), &new).await;
+            let s = fx.sse(&fx.bob, &object, Cur::After(seen), &new).await;
             assert_resume_withholds(&n, &s, &[&old], &new, floor);
         }
     }
