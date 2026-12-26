@@ -1089,6 +1089,45 @@ mod tests {
     }
 
     #[test]
+    fn prop_matcher_admits_each_text_element_of_a_list() {
+        use serde_json::json;
+        let m = Subject::Prop("members".to_string());
+        let with = |v: serde_json::Value| -> crate::store::Attrs { [("members".to_string(), v)].into_iter().collect() };
+        let user = |s: &str| principal(Some(s), &[], &[], &[]);
+        let list = with(json!(["bob", 5, ["carol"], {"dan": 1}, "anonymous", "group:team", "erin"]));
+
+        for name in ["bob", "erin", "group:team"] {
+            assert!(m.matches_ctx(&user(name), "alice", Some(&list)), "{name} is a text element");
+        }
+        for name in ["carol", "dan", "5", "team"] {
+            assert!(!m.matches_ctx(&user(name), "alice", Some(&list)), "{name} is not a text element");
+        }
+        // An element is a subject, never a matcher, and an anonymous caller never matches.
+        let member = principal_with_groups(Some("frank"), &["team"]);
+        assert!(!m.matches_ctx(&member, "alice", Some(&list)));
+        assert!(!m.matches_ctx(&anon(), "alice", Some(&list)));
+        assert!(!m.matches_ctx(&user("bob"), "alice", None));
+        for value in [json!([]), json!({"bob": "bob"}), json!(5), json!(true)] {
+            assert!(!m.matches_ctx(&user("bob"), "alice", Some(&with(value.clone()))), "{value} names nobody");
+        }
+
+        let attrs = with(json!(["carol", "bob"]));
+        let rule = ObjectPolicy { read: vec![m.clone()], write: vec![m.clone()], delete: vec![m.clone()] };
+        let prop = PropAcl { read: vec![m.clone()], write: vec![m] };
+        for (name, admitted) in [("bob", true), ("carol", true), ("dan", false)] {
+            let p = user(name);
+            let got = [
+                rule.allows_read_ctx(&p, "alice", Some(&attrs)),
+                rule.allows_write_ctx(&p, "alice", Some(&attrs)),
+                rule.allows_delete_ctx(&p, "alice", Some(&attrs)),
+                prop.allows_read_ctx(&p, "alice", Some(&attrs)),
+                prop.allows_write_ctx(&p, "alice", Some(&attrs)),
+            ];
+            assert_eq!(got, [admitted; 5], "{name}: read, write, delete, property read, property write");
+        }
+    }
+
+    #[test]
     fn prop_matcher_parsing_context_and_acls() {
         use std::collections::BTreeMap;
         assert_eq!(Subject::parse("prop:for"), Subject::Prop("for".to_string()));
@@ -1114,7 +1153,7 @@ mod tests {
         assert!(!m.matches_ctx(&bob, "alice", Some(&BTreeMap::new())));
         // No instance context (the context-free `matches`) → no match.
         assert!(!m.matches(&bob, "alice"));
-        // Exact, single-value match only: a list-ish value is not split.
+        // A text value is one subject: it is not split.
         let mut multi = BTreeMap::new();
         multi.insert("for".to_string(), serde_json::Value::from("bob,carol".to_string()));
         assert!(!m.matches_ctx(&bob, "alice", Some(&multi)));
@@ -1312,6 +1351,13 @@ mod read_gap_tests {
     }
     fn atoms(subjects: &[Subject], owner: &str) -> Vec<ReadAtom> {
         read_atoms(subjects, owner, None)
+    }
+
+    #[test]
+    fn read_atoms_names_each_text_element_of_a_list() {
+        let p = [Subject::Prop(s("members"))];
+        let a = attrs(&[("members", serde_json::json!(["bob", 7, ["dan"], "anonymous", "group:team"]))]);
+        assert_eq!(read_atoms(&p, "alice", Some(&a)), vec![Sub(s("bob")), Sub(s("group:team"))]);
     }
 
     #[test]

@@ -710,6 +710,9 @@ pub(crate) mod write_rules_char_tests;
 // The lists of an object `$policy`: refusals, the read-backs and stored records.
 #[cfg(test)]
 pub(crate) mod policy_list_tests;
+// `prop:` over a list, and the write ban on a list the object's own `$policy` names (ADR-0042).
+#[cfg(test)]
+pub(crate) mod member_list_tests;
 // The write core's `$policy` rule, as an embedder's route meets it.
 #[cfg(test)]
 pub(crate) mod policy_core_tests;
