@@ -326,7 +326,7 @@ fn pick_content<'a>(content: &'a Map<String, Value>, prefer: &[&str], fallback_t
 /// `$ref` to `#/$defs/<name>` (so the extracted schema is self-contained — a client
 /// never has to fetch the original OpenAPI document to resolve it). Returns `None` if
 /// ANY `$ref` anywhere in the (transitive) schema tree is non-local (doesn't start
-/// with `#/components/schemas/`) or points at a name the document doesn't define —
+/// with `#/components/schemas/`), points below a component or at a name the document doesn't define —
 /// the whole schema is untrustworthy at that point, not just the one bad pointer, so
 /// callers (`extract_input`/`extract_output`) discard it entirely rather than return a
 /// schema with a dangling reference.
@@ -357,6 +357,10 @@ fn collect_refs(doc: &Value, node: &mut Value, defs: &mut Map<String, Value>, vi
                 let Some(name) = ref_str.strip_prefix("#/components/schemas/") else {
                     return false;
                 };
+                // A pointer below a component, or an escaped name, has no `$defs` entry of that key.
+                if name.contains(['/', '~', '%']) {
+                    return false;
+                }
                 map.insert("$ref".to_string(), Value::String(format!("#/$defs/{name}")));
                 if visited.insert(name.to_string()) {
                     let Some(referenced) = doc.pointer(&format!("/components/schemas/{name}")) else {
@@ -368,10 +372,8 @@ fn collect_refs(doc: &Value, node: &mut Value, defs: &mut Map<String, Value>, vi
                     }
                     defs.insert(name.to_string(), referenced);
                 }
-                // A `$ref` node's siblings are ignored per JSON Schema (the ref
-                // replaces the whole node) — nothing else in `map` needs walking.
-                return true;
             }
+            // The members beside a `$ref` apply too (JSON Schema 2020-12), so they are walked as well.
             for value in map.values_mut() {
                 if !collect_refs(doc, value, defs, visited) {
                     return false;
@@ -885,6 +887,7 @@ mod tests {
                 }}},
                 "components": {"schemas": {
                     "Obj": {"type": "object", "properties": {"a": {"type": "string"}}},
+                    "Holder": {"type": "object", "properties": {"inner": {"type": "object"}}},
                     "List": {"type": "array", "items": {"type": "string"}},
                     "Alias": {"$ref": "#/components/schemas/Obj"},
                     "ListAlias": {"$ref": "#/components/schemas/List"},
@@ -904,6 +907,9 @@ mod tests {
             serde_json::json!({"$ref": "#/components/schemas/Loop"}),
             serde_json::json!({"$ref": "#/components/schemas/ListAlias"}),
             serde_json::json!({"$ref": "#/components/schemas/Missing"}),
+            serde_json::json!({"$ref": "#/components/schemas/Holder/properties/inner"}),
+            serde_json::json!({"type": "object", "properties": {"i": {"$ref": "#/components/schemas/Holder/properties/inner"}}}),
+            serde_json::json!({"$ref": "#/components/schemas/Obj", "properties": {"z": {"$ref": "#/components/schemas/Missing"}}}),
         ] {
             assert_eq!(output(none.clone()), None, "{none}");
         }
@@ -918,6 +924,13 @@ mod tests {
             assert_eq!(schema.get("type"), Some(&serde_json::json!("object")), "{some}");
             assert_eq!(schema.get("$ref").is_some(), some.get("$ref").is_some(), "the reference stays: {some}");
         }
+        let beside = output(serde_json::json!({
+            "$ref": "#/components/schemas/Obj",
+            "properties": {"z": {"$ref": "#/components/schemas/List"}}
+        }))
+        .unwrap();
+        assert_eq!(beside["properties"]["z"]["$ref"], "#/$defs/List", "a reference beside the root one is bundled too");
+        assert_eq!(beside["$defs"]["List"]["type"], "array");
     }
 
     #[test]

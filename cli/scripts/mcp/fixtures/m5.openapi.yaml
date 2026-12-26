@@ -4,7 +4,7 @@
 # route that IS described here. Trimmed from openapi/examples/docs.openapi.yaml's
 # shapes (same x-restact-verb / requestBody / response layout), scaled down to just what the
 # suite's enrichment asserts need: a function with a couple of requestBody properties plus one
-# local $ref (demo:greet). `demo:mystery` (a function) and `demo:record` (an action) are also
+# local $ref, and a 200 response that is only a $ref (demo:greet). `demo:mystery` (a function) and `demo:record` (an action) are also
 # deployed by the suite but deliberately absent from this doc, so the suite can assert
 # "doc-only enriches, host-only stays permissive" (DESIGN.md M5, D3/D4) and that an action tool
 # carries no `.annotations` (D5) independent of enrichment.
@@ -76,10 +76,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  greeting:
-                    type: string
+                $ref: "#/components/schemas/GreetResult"
         "404": { $ref: "#/components/responses/Problem" }
 
 components:
@@ -98,6 +95,12 @@ components:
         loud:
           type: boolean
           description: Shout the greeting in capitals.
+
+    GreetResult:
+      type: object
+      properties:
+        greeting:
+          type: string
 
     Problem:
       type: object
