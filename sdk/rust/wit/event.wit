@@ -28,7 +28,9 @@ interface event {
     /// control characters, and `onCreate`, `onChange`, `onDelete` and `gap` are the server's own
     /// and refused (`forbidden`). Returns an error if the verb is not granted the capability
     /// (`forbidden`), the topic is not an addressable object path, the name is not valid, or the
-    /// data breaks the rule above (`invalid-input`).
+    /// data breaks the rule above (`invalid-input`). On a host with the feature `event-publish-policy`
+    /// a publish that the publish list of the topic's object does not admit is an error too (`forbidden`
+    /// or `not-found`).
     publish: func(topic: string, name: string, data: string) -> result<_, invocation-error>;
 }
 
