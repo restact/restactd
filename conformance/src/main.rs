@@ -2884,6 +2884,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/EVENT-PURE-PUBLISH", Must, |c| {
             let hs = [("content-type", "text/javascript")];
             let src = br#"function invoke(i){ publish("confpurepub/1","ping","{}"); return "published"; }"#;
+            stored(&c.send(
+                "PUT",
+                "/act/confpurepub/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"k":"v"}"#),
+            )?)?;
             // The same source deployed as an ACTION must succeed, so the refusal
             // below is attributable to the verb's KIND and not to a missing grant,
             // a bad topic, or a disabled event plane.
@@ -5478,6 +5484,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/EVENT-PUBLISH", Optional("event-subscriptions"), |c| {
             let src = br#"function invoke(i){ publish("confpub/1","ping","{}"); return "ok"; }"#;
             let h = [("content-type", "text/javascript")];
+            // The topic is stored, so the refusals below are the missing grant and not an absent object.
+            stored(&c.send(
+                "PUT",
+                "/act/confpub/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"k":"v"}"#),
+            )?)?;
             deploy_replaced(&c.send(
                 "POST",
                 "/act/modules?verb=confpub:go&kind=action&event=allow&lang=text/javascript&wall_ms=30000",
