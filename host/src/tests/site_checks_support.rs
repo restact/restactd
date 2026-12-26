@@ -24,7 +24,7 @@ use crate::{HostBuilder, InvocationError, Principal};
 
 /// Every kind a check can leave out except errors.
 pub(super) const UNSERVED: [Skip; 5] = [Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
-/// For a check that is to judge stored objects: every other kind no hook can see yet.
+/// For a check that is to judge stored objects and no other kind but errors.
 pub(super) const JUDGES_OBJECTS: [Skip; 4] = [Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
 /// For a check that is to judge stored objects, listed ones included.
 pub(super) const JUDGES_STORED: [Skip; 3] = [Skip::Responses, Skip::Actions, Skip::Events];

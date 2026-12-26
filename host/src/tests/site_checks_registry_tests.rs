@@ -233,7 +233,7 @@ fn too_many_registrations_are_refused() {
 }
 
 #[test]
-fn each_reachable_kind_must_be_skipped() {
+fn no_reachable_kind_has_to_be_skipped() {
     let scopes = [
         ("under /", Scope::under("/")),
         ("under a path", Scope::under("club")),
@@ -241,26 +241,16 @@ fn each_reachable_kind_must_be_skipped() {
         ("get route", Scope::route("club:get")),
     ];
     for (what, scope) in scopes {
-        // `responses` and `events` are judged, so no list has to name them.
-        let required = [(Skip::Actions, "actions")];
-        let naming = |skips: Vec<Skip>| {
-            HostBuilder::new().register_site_check(scope.clone(), "r1", Hook::new(accept).skip(skips))
-        };
-        let all = naming(required.iter().map(|(k, _)| *k).collect());
-        assert!(matches!(build(&all, stock()), Ok(Some(_))), "{what}: {required:?} is enough");
-        for (missing, name) in &required {
-            let b = naming(required.iter().map(|(k, _)| *k).filter(|k| k != missing).collect());
-            let e = refused(&b, stock(), &format!("{what}, without {name}"));
-            assert!(e.to_lowercase().contains(name), "{what}: the message names {name}: {e}");
-        }
+        let b = HostBuilder::new().register_site_check(scope, "r1", accept);
+        assert!(matches!(build(&b, stock()), Ok(Some(_))), "{what}: a check with no skips builds");
     }
 }
 
 #[test]
-fn each_check_names_its_own_skips() {
+fn a_second_check_need_not_name_a_kind_either() {
     let b =
         check(HostBuilder::new(), Scope::under("club"), "r1").register_site_check(Scope::under("club"), "r2", accept);
-    refused(&b, stock(), "the second check names no kind");
+    assert!(matches!(build(&b, stock()), Ok(Some(_))));
 }
 
 #[test]

@@ -437,6 +437,9 @@ pub(crate) mod sec_principal_tests;
 /// RUSTSEC-2026-0650: nested RawValue members parse without overflowing the stack.
 #[cfg(test)]
 pub(crate) mod serde_json_nesting_tests;
+/// ADR-0221: site checks on the answers of plain actions.
+#[cfg(test)]
+pub(crate) mod site_checks_action_tests;
 /// Site checks on results and raised errors, in process.
 #[cfg(test)]
 pub(crate) mod site_checks_error_tests;
@@ -668,6 +671,9 @@ pub(crate) mod set_subject_consent_tests;
 #[cfg(test)]
 pub(crate) mod set_subject_tests;
 pub(crate) mod sse_event_gate_tests;
+/// ADR-0144: one account's and the anonymous callers' shares of the open event streams.
+#[cfg(test)]
+pub(crate) mod sse_share_tests;
 /// ADR-0206: the `meta` body (route/verb equal the discovery entry, grants, limits, owner) and `HEAD` on verb properties.
 #[cfg(test)]
 pub(crate) mod verb_meta_2229_tests;
