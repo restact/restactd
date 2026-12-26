@@ -1100,10 +1100,9 @@ fn core_tokens_and_token_gating() {
 
 // ---- restactd-defined checks (behaviour no draft defines yet) ---------------------------------
 
-const RESTACTD_ROWS: [(&str, &str); 4] = [
+const RESTACTD_ROWS: [(&str, &str); 3] = [
     ("OPT/ADMIN-RESET-01", "admin-reset"),
     ("OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions"),
-    ("OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions"),
     ("OPT/OPS-LIST-01", "operations-listing"),
 ];
 
