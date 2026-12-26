@@ -313,6 +313,8 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
                 && !l.starts_with("compile cache: ")
                 // ADR-0144: the per-principal and anonymous in-flight caps, one boot line.
                 && !l.starts_with("wasm in-flight caps: ")
+                // ADR-0144: the event-stream shares, one boot line.
+                && !l.starts_with("event stream shares: ")
                 // The per-principal registration-write cap, one boot line.
                 && !l.starts_with("registration writes in flight per principal: ")
                 // ADR-0164: the compile ceiling's one boot line, printed by the parent at boot.

@@ -660,8 +660,10 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
   `widget/{id}:notify`, never the concrete route. A client treats a frame whose `$publisher` `kind` it does not recognize as unattested, like one with no `$publisher`.
-- **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap, `503` when the retained replay does not fit `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, and `503` when the PostgreSQL event log cannot be read at subscribe) and each
-  stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
+- **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap, `429` `quota` past one account's or the anonymous callers' share of it, `503` when the retained replay does not fit `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, and `503` when the PostgreSQL event log cannot be read at subscribe) and each
+  stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`. A browser `EventSource`
+  does not retry after a refusal such as `429` or `503`, and it cannot see the status: watch for
+  `readyState` `EventSource.CLOSED` in its `error` handler and open a new one later, or read the stream with `fetch`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
   request falls through to the normal data-plane representation (the complete kill-switch), which refuses
   `after` and `scope`. A delete still

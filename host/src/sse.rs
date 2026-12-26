@@ -314,15 +314,23 @@ pub(crate) async fn sse_subscribe(
     // M5: bound concurrent subscriptions. The permit is held for the stream's
     // lifetime (captured in the stream below) and released when it ends; past the
     // cap a new subscribe is refused rather than accumulating long-lived streams.
+    // The caller's own share comes first (ADR-0144), and after the read gate, so an unreadable topic is a 404 at any
+    // count.
+    let share = match crate::principal_inflight::stream_slot(&state.sse_shares, state, principal, topic) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let permit = match state.sse_limiter.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            return problem(
+            let mut resp = problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "too many concurrent event subscriptions".into(),
                 topic,
-            )
+            );
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
+            return resp;
         }
     };
     // ADR-0100 review B4: `restact.events.subscribers` (D5: a host-wide
@@ -572,6 +580,7 @@ pub(crate) async fn sse_subscribe(
         // with the stream, decrementing `restact.events.subscribers`.
         let _keep = &permit;
         let _keep2 = &subscriber_guard;
+        let _keep3 = &share;
         ev
     });
     let mut resp = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
