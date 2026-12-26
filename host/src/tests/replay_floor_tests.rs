@@ -724,13 +724,14 @@ async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
         // Inheritance off: the ancestor does not govern a policy-less object, so its change is not one for it.
         let off = Fx::on(b.store.clone(), false);
         let (oa, ox) = (off.p("a"), off.p("a/x"));
-        off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob"], true)).await;
+        off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob"], false)).await;
         off.must_put(&off.alice, &ox, r#"{"k":"v"}"#).await;
         let c = off.publish(&ox, "Y0");
         off.publish(&ox, "Y1-kept");
-        off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob", "sub:carol"], true)).await;
+        off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob", "sub:carol"], false)).await;
         off.publish(&ox, "Y2");
-        let s = off.sse(&off.bob, &ox, Cur::Header(c), "Y2").await;
+        // `ox` states no `$policy`, so its owner is the reader.
+        let s = off.sse(&off.alice, &ox, Cur::Header(c), "Y2").await;
         assert!(
             s.has("Y1-kept") && s.has("Y2"),
             "[{n}] inheritance off: only the object's own mark counts: {}",
@@ -921,7 +922,8 @@ async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
         let fx = Fx::on(raced.clone(), true);
         let (a, x) = (fx.p("a"), fx.p("a/x"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
-        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
+        // `x` states public read, which counts once no anchor governs it.
+        fx.must_put(&fx.alice, &x, &format!(r#"{{"k":"v",{}"#, &policy(&["public"], false)[1..])).await;
         let e0 = fx.publish(&x, "T0");
         let e1 = fx.publish(&x, "T1-secret");
         assert_ne!(
@@ -1040,14 +1042,18 @@ async fn the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it
         let n = b.name;
         let fx = Fx::on(b.store.clone(), false);
         let (a, x) = (fx.p("a"), fx.p("a/x"));
-        fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
+        // A marked write is refused with folder rules off, so the stored record is planted.
+        let marked = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+        let record =
+            crate::store::Attrs::from([("$owner".to_string(), json!("alice")), ("$policy".to_string(), json!(marked))]);
+        fx.st.store.put_attrs(&a, &record).expect("plant");
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&x, "H0");
         fx.publish(&x, "H1-kept");
         fx.delete(&fx.alice, &a).await;
         assert!(fx.tomb(&a).is_some(), "[{n}] ADR-0158 D4: the tombstone is written with inheritance off");
         fx.publish(&x, "H2");
-        let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "H2").await;
+        let s = fx.sse(&fx.alice, &x, Cur::Header(e0), "H2").await;
         assert!(
             s.has("H1-kept") && s.has("H2") && s.gaps().is_empty(),
             "[{n}] inheritance off: the anchor never governed x, so nothing is cut: {}",
