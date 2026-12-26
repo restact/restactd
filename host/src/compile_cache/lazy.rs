@@ -7,6 +7,7 @@
 //! takes the lead.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,16 @@ fn cpu_detail(cpu_s: u32) -> String {
     format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
 }
 
+/// Why a stored component's bytes could not be had for a compile: the store's error, or `None` for a blob that is
+/// absent or is other bytes. Shared whole, so every waiter can still tell a damaged blob from a failing store.
+pub(crate) type ReadFault = Option<Arc<io::Error>>;
+
+/// What the store returned for the component named `digest`, checked against it.
+pub(crate) fn verified(read: io::Result<Option<Vec<u8>>>, digest: &[u8; 32]) -> Result<Vec<u8>, ReadFault> {
+    let bytes = read.map_err(|e| Some(Arc::new(e)))?;
+    bytes.filter(|b| Sha256::digest(b).as_slice() == digest).ok_or(None)
+}
+
 /// Why a first use has no component.
 pub(crate) enum Unbuilt<E> {
     Failed(LazyFailure),
@@ -99,18 +110,20 @@ pub(crate) type Built = (Component, Census, Option<PendingEntry>, bool, Option<L
 pub(crate) enum Reloaded {
     Built(Box<Built>),
     Failed(LazyFailure),
-    /// Another waiter's run ended with an outcome true of the bytes.
+    /// What the shared run came to, another waiter's or this caller's own (its entry was already there, or the
+    /// component could not be read).
     Shared(Shared),
 }
 
-struct Probe {
+/// What a compile needs besides the bytes, once the disk entry is known to be missing.
+pub(crate) struct Probe {
     digest: [u8; 32],
     hex: String,
     entry_path: Option<std::path::PathBuf>,
     seen: super::Seen,
 }
 
-enum Prepared {
+pub(crate) enum Prepared {
     Opened(Built),
     Compile(Probe),
 }
@@ -195,8 +208,7 @@ impl LazyCompiler {
 
     /// The cheap steps of a compile: a verified cache entry opens, a remembered refusal answers, a spent deadline
     /// ends it. Otherwise what the slot-holding step needs.
-    fn prepare(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Prepared, LazyFailure> {
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
+    fn prepare(&self, digest: [u8; 32], deadline: Option<Instant>) -> Result<Prepared, LazyFailure> {
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let mut seen = super::Seen::Miss;
         let mut entry_path = None;
@@ -230,7 +242,7 @@ impl LazyCompiler {
         lead: Option<&Lead>,
         reread: impl FnOnce() -> Result<Vec<u8>, E>,
     ) -> Result<Built, Unbuilt<E>> {
-        let probe = match self.prepare(&bytes, deadline).map_err(Unbuilt::Failed)? {
+        let mut probe = match self.prepare(Sha256::digest(&bytes).into(), deadline).map_err(Unbuilt::Failed)? {
             Prepared::Opened(b) => return Ok(b),
             Prepared::Compile(p) => p,
         };
@@ -250,7 +262,7 @@ impl LazyCompiler {
                     block_on(self.sched.acquire_first_use(wait)).flatten()
                 };
                 let Some(lease) = lease else {
-                    return Err(Unbuilt::Failed(self.no_slot(&probe, len, started, deadline)));
+                    return Err(Unbuilt::Failed(self.no_slot(&probe, Some(len), started, deadline)));
                 };
                 (lease, None)
             }
@@ -269,6 +281,9 @@ impl LazyCompiler {
                 bytes
             }
         };
+        if let Some(b) = self.look_again(&mut probe) {
+            return Ok(b);
+        }
         self.compile_under(probe, &bytes, deadline, lease, started).map_err(Unbuilt::Failed)
     }
 
@@ -282,50 +297,55 @@ impl LazyCompiler {
         })
     }
 
-    /// A reload's disk open alone (the caller holds the sha's flight): `None` when the entry must be compiled.
-    pub(crate) fn open_reload(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Option<Built>, LazyFailure> {
-        Ok(match self.prepare(bytes, deadline)? {
-            Prepared::Opened(b) => Some(b),
-            Prepared::Compile(_) => None,
-        })
+    /// A reload's disk open alone (ADR-0168 D6). It needs only the digest: a verified entry answers without the
+    /// stored component.
+    pub(crate) fn open_reload(&self, digest: &[u8; 32], deadline: Option<Instant>) -> Result<Prepared, LazyFailure> {
+        self.prepare(*digest, deadline)
     }
 
-    /// A reload (ADR-0168 D6): a verified cache entry opens, else the compile is the shared ring item for `sha`,
-    /// run in `key`'s turn. The run, when this caller had it, comes back to be finished once the entry is cached.
+    /// A reload that [`Self::open_reload`] found no entry for: the sha's shared ring item, run in `key`'s turn. The
+    /// run, when this caller had it, comes back to be finished once the entry is cached.
     pub(crate) fn compile_reload(
         &self,
-        bytes: &[u8],
+        mut probe: Probe,
         deadline: Option<Instant>,
-        sha: &str,
         key: &str,
         cached: &dyn Fn() -> bool,
+        load: &dyn Fn() -> io::Result<Option<Vec<u8>>>,
     ) -> (Reloaded, Option<Run>) {
-        let probe = match self.prepare(bytes, deadline) {
-            Ok(Prepared::Opened(b)) => return (Reloaded::Built(Box::new(b)), None),
-            Ok(Prepared::Compile(p)) => p,
-            Err(f) => return (Reloaded::Failed(f), None),
-        };
         let started = Instant::now();
-        match block_on(self.sched.join_reload(sha, key, deadline)) {
+        match block_on(self.sched.join_reload(&probe.hex, key, deadline)) {
             Some(Joined::Run(lease, run)) => {
+                // The lease drops first when a read panics: it wakes nobody itself, and the end of the run does.
+                let (run, lease) = (run, lease);
                 // A run that ended while this caller classified or queued has built it.
                 if cached() {
                     drop(lease);
                     return (Reloaded::Shared(Shared::Built), Some(run));
                 }
-                let out = match self.compile_under(probe, bytes, deadline, lease, started) {
-                    Ok(b) => Reloaded::Built(Box::new(b)),
-                    Err(f) => Reloaded::Failed(f),
+                if let Some(b) = self.look_again(&mut probe) {
+                    drop(lease);
+                    return (Reloaded::Built(Box::new(b)), Some(run));
+                }
+                let out = match verified(load(), &probe.digest) {
+                    Ok(bytes) => match self.compile_under(probe, &bytes, deadline, lease, started) {
+                        Ok(b) => Reloaded::Built(Box::new(b)),
+                        Err(f) => Reloaded::Failed(f),
+                    },
+                    Err(fault) => {
+                        drop(lease);
+                        Reloaded::Shared(Shared::Unread(fault))
+                    }
                 };
                 (out, Some(run))
             }
             Some(Joined::Shared(s)) => (Reloaded::Shared(s), None),
-            Some(Joined::Busy) | None => (Reloaded::Failed(self.no_slot(&probe, bytes.len(), started, deadline)), None),
+            Some(Joined::Busy) | None => (Reloaded::Failed(self.no_slot(&probe, None, started, deadline)), None),
         }
     }
 
     /// No slot in time: the request's deadline if it has passed, else busy.
-    fn no_slot(&self, probe: &Probe, bytes: usize, started: Instant, deadline: Option<Instant>) -> LazyFailure {
+    fn no_slot(&self, probe: &Probe, bytes: Option<usize>, started: Instant, deadline: Option<Instant>) -> LazyFailure {
         self.log(Class::Busy, &probe.hex, bytes, started, None);
         if deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()).is_zero()) {
             LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false }
@@ -334,7 +354,19 @@ impl LazyCompiler {
         }
     }
 
-    /// The compile itself, under the slot `lease`.
+    /// The disk entry once more, under the slot: a deploy or another request may have stored it during the wait.
+    fn look_again(&self, probe: &mut Probe) -> Option<Built> {
+        let (path, cache) = (probe.entry_path.as_ref()?, self.cache.as_ref()?);
+        match super::lookup_entry(&self.policy, cache, &self.engine, &probe.digest, path) {
+            Ok((c, census)) => Some((c, census, None, true, None)),
+            Err(s) => {
+                probe.seen = s;
+                None
+            }
+        }
+    }
+
+    /// The compile itself, under the slot `lease`, after [`Self::look_again`] found nothing.
     fn compile_under(
         &self,
         probe: Probe,
@@ -343,16 +375,9 @@ impl LazyCompiler {
         lease: Lease,
         started: Instant,
     ) -> Result<Built, LazyFailure> {
-        let Probe { digest, hex, entry_path, mut seen } = probe;
+        let Probe { digest, hex, entry_path, seen } = probe;
         let tuple = self.tuple(&digest);
         let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        // A deploy or another request may have stored the entry while this one waited for the slot.
-        if let (Some(path), Some(cache)) = (&entry_path, &self.cache) {
-            match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
-                Ok((c, census)) => return Ok((c, census, None, true, None)),
-                Err(s) => seen = s,
-            }
-        }
         let mut opts = self.cfg.drive_options();
         if let Some(d) = deadline {
             opts.deadline = opts.deadline.min(left(d));
@@ -402,7 +427,7 @@ impl LazyCompiler {
             }
             Err(f) => {
                 let remembered = self.negative.record(tuple, f.class);
-                self.log(f.class, &hex, bytes.len(), started, f.status.as_deref());
+                self.log(f.class, &hex, Some(bytes.len()), started, f.status.as_deref());
                 let mut failure = self.failure_of(f);
                 // The refusal that creates a stored entry tells the caller how long it will last.
                 if let (Class::Cpu, Some(r)) = (failure.class, remembered) {
@@ -431,14 +456,15 @@ impl LazyCompiler {
     }
 
     /// One warn line per outcome other than ok: no subject, route, stderr or engine text. `status` is the
-    /// child's own `sig:N` or `exit:N`.
-    fn log(&self, class: Class, hex: &str, bytes: usize, started: Instant, status: Option<&str>) {
+    /// child's own `sig:N` or `exit:N`. `bytes` is unknown to a reload that never got its turn.
+    fn log(&self, class: Class, hex: &str, bytes: Option<usize>, started: Instant, status: Option<&str>) {
         let (mem, cpu, _) = self.cfg.limits();
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_WASM,
-            "compile refused: class={} origin=lazy sha256={} bytes={bytes} limit_mb={mem} cpu_s={cpu} elapsed_ms={} status={}",
+            "compile refused: class={} origin=lazy sha256={} bytes={} limit_mb={mem} cpu_s={cpu} elapsed_ms={} status={}",
             class_name(class),
             &hex[..12],
+            bytes.map_or("unknown".to_string(), |n| n.to_string()),
             started.elapsed().as_millis(),
             status.unwrap_or("none")
         );
@@ -455,6 +481,9 @@ pub(crate) enum Shared {
     /// The component does not link; the message names the import.
     Link(String),
     Failed(LazyFailure),
+    /// The waiter that ran the reload could not read the stored component. True of the store at that moment, so it
+    /// answers the callers waiting on that run and is never remembered.
+    Unread(ReadFault),
 }
 
 /// Where a flight's leader is.

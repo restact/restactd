@@ -18,6 +18,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     body_budget = component "body_budget" "A per-node byte budget for buffered request bodies." "Rust module" "Component"
                     boot_error = component "boot_error" "The error run returns when the host cannot start or stops with a failure." "Rust module" "Component"
+                    civil = component "civil" "Gregorian dates in UTC, by day count (Howard Hinnant's algorithms), so that neither crate needs a date crate." "Rust module" "Component"
                     claim_limiter = component "claim_limiter" "The claim limiter: a node-local bound on the store hops of key claims, replay claims and async starts, so…" "Rust module" "Component"
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
@@ -125,6 +126,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
 
         cli = softwareSystem "restact client core" "The Rust library that talks to a REST:ACT host over HTTP. The MCP bridge builds on it." {
             core = container "Client core" "Discovery model, safe route builder, problem parsing and the HTTP client for one host." "Rust library" {
+                civil = component "civil" "Gregorian dates in UTC, by day count (Howard Hinnant's algorithms), so that neither crate needs a date crate." "Rust module" "Component"
                 client = component "client" "The command line's HTTP layer: no redirects, bodies capped while read, failures mapped to exit codes." "Rust module" "Component"
                 cmdargs = component "cmdargs" "Argument helpers for deploy, call, get, put and rm: source language, call method, URL paths." "Rust module" "Component"
                 commands = component "commands" "The deploy, call, ls, get, put and rm commands: argument checks, requests and output." "Rust module" "Component"
@@ -445,6 +447,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_shared_state_sync = restactd.host.shared_state -> restactd.host.sync "uses" "" "Minor"
         r_shared_state_webhook_replay = restactd.host.shared_state -> restactd.host.webhook_replay "uses"
         r_site_checks_auth = restactd.host.site_checks -> restactd.host.auth "uses" "" "Minor"
+        r_site_checks_http_verb = restactd.host.site_checks -> restactd.host.http_verb "uses" "" "Minor"
         r_site_checks_registry = restactd.host.site_checks -> restactd.host.registry "uses" "" "Minor"
         r_site_checks_store = restactd.host.site_checks -> restactd.host.store "uses" "" "Minor"
         r_site_checks_wasm_exec = restactd.host.site_checks -> restactd.host.wasm_exec "uses"
@@ -654,41 +657,47 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.app_state
             include restactd.host.body_budget
             include restactd.host.boot_error
+            include restactd.host.civil
             include restactd.host.claim_limiter
             include restactd.host.cron
             include restactd.host.custom_routes
             include restactd.host.data_plane
             include restactd.host.edge_auth
+            include restactd.host.server
+            exclude r_server_edge_auth
+            autoLayout tb
+        }
+        component restactd.host "HostHttpSurface2" {
+            include restactd.host.compile_cache
             include restactd.host.egress
             include restactd.host.events
             include restactd.host.grants
             include restactd.host.http_util
             include restactd.host.http_verb
             include restactd.host.invoke
-            include restactd.host.llm
-            include restactd.host.registrations
-            include restactd.host.server
-            include restactd.host.wasm_exec
-            exclude r_egress_wasm_exec
-            exclude r_grants_app_state
-            exclude r_http_util_wasm_exec
-            exclude r_http_verb_http_util
-            exclude r_llm_http_verb
-            exclude r_llm_wasm_exec
-            exclude r_registrations_app_state
-            exclude r_registrations_invoke
-            exclude r_server_edge_auth
-            exclude r_wasm_exec_http_util
-            autoLayout tb
-        }
-        component restactd.host "HostHttpSurface2" {
-            include restactd.host.compile_cache
-            include restactd.host.http_util
             include restactd.host.lib
+            include restactd.host.llm
             include restactd.host.management
             include restactd.host.object_list
             include restactd.host.principal_inflight
             include restactd.host.read_limiter
+            include restactd.host.registrations
+            include restactd.host.wasm_exec
+            exclude r_compile_cache_wasm_exec
+            exclude r_egress_wasm_exec
+            exclude r_http_util_wasm_exec
+            exclude r_http_verb_http_util
+            exclude r_lib_wasm_exec
+            exclude r_llm_http_verb
+            exclude r_llm_wasm_exec
+            exclude r_management_http_verb
+            exclude r_principal_inflight_http_verb
+            exclude r_registrations_invoke
+            exclude r_wasm_exec_http_util
+            autoLayout tb
+        }
+        component restactd.host "HostHttpSurface3" {
+            include restactd.host.http_util
             include restactd.host.registrations
             include restactd.host.replay_floor
             include restactd.host.response_budget
@@ -697,10 +706,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.ureq_tls
             include restactd.host.wasm_exec
             include restactd.host.write_scope
-            exclude r_compile_cache_wasm_exec
             exclude r_http_util_wasm_exec
-            exclude r_lib_http_util
-            exclude r_lib_wasm_exec
             exclude r_wasm_exec_http_util
             exclude r_wasm_exec_replay_floor
             autoLayout tb
@@ -760,6 +766,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_secrets_policy
             exclude r_secrets_store
             exclude r_site_checks_auth
+            exclude r_site_checks_http_verb
             exclude r_site_checks_store
             exclude r_store_wasm_exec
             exclude r_telemetry_auth

@@ -1,7 +1,7 @@
 //! A verb's `query` prefix is empty or ends in `/` and can begin an object path, as the object-listing
 //! prefix. Any other prefix fails the call as `invalid-input` with the listing's own text, which never
 //! carries the prefix value, and reads no store. This holds on the engine entry an uploaded verb reaches
-//! (`ExecCtx::verb_query`) and on the native entry. Each cell loops [`backends`] and first
+//! (`ExecCtx::verb_query`) and on the native entry. Each cell runs on every backend and first
 //! runs a control on the same store (the grammatical prefix finds the seeded rows and does read it),
 //! so a rename or a seeding change breaks it loudly instead of passing on an empty store.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -13,7 +13,7 @@ use serde_json::json;
 use crate::auth::Principal;
 use crate::store::{Attrs, Store};
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, uniq};
+use crate::tests::grants_tests::{backends, backends_own_db, uniq};
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
@@ -217,9 +217,10 @@ fn query_handler() -> NativeHandler {
 
 /// The native entry (`NativeCtx::query`) applies the same grammar: `invalid-input` for a prefix without
 /// the trailing `/` or that names no object path, and no read for either. One leading `/` is dropped first.
-#[test]
-fn query_prefix_grammar_native_entry_refuses_every_prefix_the_listing_refuses_and_reads_nothing() {
-    for b in backends() {
+#[tokio::test]
+async fn query_prefix_grammar_native_entry_refuses_every_prefix_the_listing_refuses_and_reads_nothing() {
+    // The empty prefix lists the whole store, so the listing's first page must hold this test's own object.
+    for b in backends_own_db().await {
         let root = format!("qp{}", tag());
         seed(&b.store, &root);
         let fault = FaultStore::new(b.store.clone());

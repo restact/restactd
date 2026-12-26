@@ -95,6 +95,23 @@ if [ "$DISPATCH" = 1 ]; then
 fi
 printf '%s' "$BODY" | grep -q '[^[:space:]]' || die "CHANGELOG.md has no non-empty [$SECTION] section"
 
+# GitHub refuses a Release body over 125,000 characters. The fixed parts below take about 6,000, so past BODY_MAX the longest
+# section is replaced by a link to the changelog at the tag.
+BODY_MAX=115000
+if [ "${#BODY}" -gt "$BODY_MAX" ]; then
+  BODY="$(printf '%s\n' "$BODY" | awk -v url="https://github.com/$REPO/blob/$TAG/CHANGELOG.md" '
+    /^### / { n++ }
+    { line[NR] = $0; sec[NR] = n + 0; if (n) size[n] += length($0) + 1 }
+    END {
+      for (i = 1; i <= n; i++) if (size[i] > size[big]) big = i
+      for (i = 1; i <= NR; i++) {
+        if (!big || sec[i] != big) print line[i]
+        else if (line[i] ~ /^### /) printf "%s\n\nThis section is too long for this page. Read it in [CHANGELOG.md](%s).\n\n", line[i], url
+      }
+    }')"
+  [ "${#BODY}" -le "$BODY_MAX" ] || die "the [$SECTION] section of CHANGELOG.md is too long for a GitHub Release, even without its longest part"
+fi
+
 # The compatibility baseline: what this release was built and checked against. Every input is committed in the tree.
 REV_FILE="$ROOT/release/protocol-revision"
 [ -f "$REV_FILE" ] || die "release/protocol-revision does not exist"

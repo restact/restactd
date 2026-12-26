@@ -13,6 +13,7 @@ use super::{
     AcceptFn, Answer, Registration, SiteKind, SiteResult, Skip, CHECK_FAILED_DETAIL, RAISED_DETAIL, REFUSED_DETAIL,
     RESULT_REFUSED_CODE,
 };
+use crate::http_verb::frame::HttpAnswer;
 use crate::store::Attrs;
 use crate::wasm_exec::InvokeError;
 use crate::Principal;
@@ -114,12 +115,23 @@ fn prepared_error(e: InvokeError, forged: Option<&'static str>) -> InvokeError {
     }
 }
 
+/// What a body is judged as; a response shows its status and header fields beside it.
+#[derive(Clone, Copy)]
+enum Shape<'a> {
+    Function,
+    Object,
+    Response(&'a HttpAnswer),
+}
+
 /// The checks covering one call.
 pub(crate) struct Judge<'a> {
     pub(crate) covering: Covering<'a>,
     /// Without a leading slash, never re-joined.
     pub(crate) route: &'a str,
+    /// The request's own principal, also below a `runs_as=owner` verb; a preparation reads with its permissions.
     pub(crate) caller: &'a Principal,
+    /// Who sent the webhook delivery this call serves: the caller a check sees instead (ADR-0221 D5).
+    pub(crate) sender: Option<&'a Principal>,
 }
 
 impl Judge<'_> {
@@ -155,7 +167,28 @@ impl Judge<'_> {
             return Err(refused());
         }
         let media_type = crate::invoke::served_media_type(media_type);
-        self.body(SiteKind::Function, None, bytes, media_type, deadline, prepared.accept)
+        self.body(Shape::Function, None, bytes, media_type, deadline, prepared.accept)
+    }
+
+    /// `Err` is what the caller gets instead of an HTTP verb's answer; `Ok(false)` when no check covers it.
+    pub(crate) fn response(
+        &self,
+        bytes: &[u8],
+        media_type: Option<&str>,
+        answer: &HttpAnswer,
+        deadline: Instant,
+    ) -> Result<bool, InvokeError> {
+        let skip = Some(Skip::Responses);
+        if self.covering.hooks(SiteKind::Response, skip).next().is_none() {
+            return Ok(false);
+        }
+        if bytes.len() > crate::MAX_REQUEST_BODY_BYTES {
+            return Err(check_failed());
+        }
+        in_time(deadline)?;
+        let media_type = crate::invoke::served_media_type(media_type);
+        self.body(Shape::Response(answer), skip, bytes, media_type, deadline, Vec::new())?;
+        Ok(true)
     }
 
     /// `Err` is what the reader gets instead of a stored object. The store bounds its size, not the cap on a result.
@@ -170,34 +203,58 @@ impl Judge<'_> {
         }
         let deadline = stored_deadline(crate::wasm_exec::request_deadline(), self.covering.extra());
         let media_type = crate::invoke::served_media_type(Some(media_type));
-        self.body(SiteKind::Object, skip, bytes, media_type, deadline, Vec::new())
+        self.body(Shape::Object, skip, bytes, media_type, deadline, Vec::new())
+    }
+
+    /// The caller a check sees.
+    fn seen_caller(&self) -> &Principal {
+        self.sender.unwrap_or(self.caller)
     }
 
     /// Parse a body as its type says and put it to the checks.
     fn body(
         &self,
-        kind: SiteKind,
+        shape: Shape<'_>,
         skip: Option<Skip>,
         bytes: &[u8],
         media_type: &str,
         deadline: Instant,
         accepts: Vec<(usize, AcceptFn)>,
     ) -> Result<(), InvokeError> {
+        let (kind, answer) = match shape {
+            Shape::Function => (SiteKind::Function, None),
+            Shape::Object => (SiteKind::Object, None),
+            Shape::Response(answer) => (SiteKind::Response, Some(answer)),
+        };
         let (json, utf8) = classify(media_type);
-        let value = if json { parse(bytes) } else { None };
+        // An answer with no body has no value and no text of its own, whatever its type says.
+        let bare = answer.is_some() && bytes.is_empty();
+        let value = if json && !bare { parse(bytes) } else { None };
         in_time(deadline)?;
         // A reader could parse what the strict parser does not, so it is refused unseen.
-        if json && value.is_none() {
+        if json && !bare && value.is_none() {
             tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "a value no check can parse is refused");
             return Err(refused());
         }
-        let text = if utf8 { std::str::from_utf8(bytes).ok() } else { None };
-        let strings = text.map(|text| {
+        let text = if utf8 && !bare { std::str::from_utf8(bytes).ok() } else { None };
+        let mut strings = text.map(|text| {
             let Some(value) = &value else { return vec![text] };
             let mut found = Vec::new();
             decoded(value, &mut found);
             found
         });
+        // The header values, then the name that an encoded `filename*` hides from a search of them.
+        let file_name = answer.and_then(|a| {
+            let disposition = a.headers.iter().find(|(name, _)| name == "content-disposition")?;
+            crate::http_verb::response::encoded_filename(&disposition.1)
+        });
+        if bare {
+            strings = Some(Vec::new());
+        }
+        if let (Some(found), Some(a)) = (&mut strings, answer) {
+            found.extend(a.headers.iter().map(|(_, value)| value.as_str()));
+            found.extend(file_name.as_deref());
+        }
         let result = SiteResult {
             kind,
             bytes,
@@ -206,8 +263,10 @@ impl Judge<'_> {
             strings: strings.as_deref(),
             code: None,
             message: None,
+            status: answer.map(|a| a.status),
+            headers: answer.map(|a| a.headers.as_slice()),
             route: self.route,
-            caller: self.caller,
+            caller: self.seen_caller(),
             deadline,
         };
         self.run(&result, skip, accepts)
@@ -231,8 +290,10 @@ impl Judge<'_> {
             strings: Some(&[code, message]),
             code: Some(code),
             message: Some(message),
+            status: None,
+            headers: None,
             route: self.route,
-            caller: self.caller,
+            caller: self.seen_caller(),
             deadline,
         };
         self.run(&result, skip, Vec::new())
@@ -317,7 +378,7 @@ impl<'a> PageChecks<'a> {
     {
         let covering = self.registry.covering(route, false)?;
         let judged = covering.hooks(SiteKind::Object, Some(Skip::Listings)).next().is_some();
-        (covering.prepares() || judged).then_some(Judge { covering, route, caller: self.caller })
+        (covering.prepares() || judged).then_some(Judge { covering, route, caller: self.caller, sender: None })
     }
 
     /// Puts `members`, all that the caller reads on the row, to the checks; `None` is a row past the size bound of
@@ -340,7 +401,7 @@ impl<'a> PageChecks<'a> {
             return RowVerdict::Withhold;
         };
         let skip = Some(Skip::Listings);
-        match judge.body(SiteKind::Object, skip, &bytes, "application/json", deadline, Vec::new()) {
+        match judge.body(Shape::Object, skip, &bytes, "application/json", deadline, Vec::new()) {
             Ok(()) => RowVerdict::Show,
             // Only the row a page must get past is withheld as late, so that no other is lost to its time.
             Err(InvokeError::Timeout) if !first || page_full => RowVerdict::EndPage,

@@ -6,6 +6,8 @@
 //! reaches the end of the fuel with no read after it is marked as a lower bound. The harness runs a second call after
 //! the first, so a stretch stops at the first call's `end` log; the teardown row alone runs on to that call's return.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "../src/civil.rs"]
+mod civil;
 mod js_runner_support;
 use js_runner_support::{run, shared, Opts, Outcome, Run};
 
@@ -246,15 +248,7 @@ fn measure(c: &'static Class) -> Row {
 
 fn civil_date() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-    let z = secs / 86400 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (y, m, d) = civil::date_from_days(secs / 86_400);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
