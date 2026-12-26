@@ -869,9 +869,9 @@ mod tests {
         // Non-object input & bare top-level $ref (object vs non-object).
         assert!(index.lookup("docs/{id}:bulkTag", VerbKind::Action).unwrap().input.is_none());
         let ref_obj = index.lookup("docs/{id}:refObject", VerbKind::Action).unwrap().input.as_ref().unwrap();
-        assert_eq!(ref_obj["$ref"], "#/$defs/RefObjectBody");
         assert_eq!(ref_obj["type"], "object", "MCP requires the type at the root of an inputSchema");
-        assert!(ref_obj["$defs"]["RefObjectBody"]["properties"]["tag"].is_object());
+        assert!(ref_obj["properties"]["tag"].is_object() && !ref_obj.contains_key("$ref"), "{ref_obj:?}");
+        assert!(!ref_obj.contains_key("$defs"), "a definition nothing refers to is not sent twice: {ref_obj:?}");
         assert!(index.lookup("docs/{id}:refNonObject", VerbKind::Action).unwrap().input.is_none());
 
         // Local $ref bundled into $defs and rewritten.
@@ -951,6 +951,63 @@ mod tests {
         .unwrap();
         assert_eq!(beside["properties"]["z"]["$ref"], "#/$defs/List", "a reference beside the root one is bundled too");
         assert_eq!(beside["$defs"]["List"]["type"], "array");
+    }
+
+    /// The bridge adds its own arguments at the root of an input schema, so the root holds the members of
+    /// the definition that a bare `$ref` body points to.
+    #[test]
+    fn a_ref_input_holds_the_members_of_its_definition_at_the_root() {
+        let input = |schema: Value| {
+            let doc = serde_json::json!({
+                "paths": {"/act/x:y": {"post": {
+                    "x-restact-verb": {"kind": "action"},
+                    "requestBody": {"content": {"application/json": {"schema": schema}}},
+                    "responses": {}
+                }}},
+                "components": {"schemas": {
+                    "Leaf": {"type": "string"},
+                    "Obj": {
+                        "type": "object", "description": "the body", "required": ["a"],
+                        "properties": {"a": {"$ref": "#/components/schemas/Leaf"}}, "additionalProperties": false
+                    },
+                    "Alias": {"$ref": "#/components/schemas/Obj", "description": "an alias"},
+                    "Tree": {"type": "object", "properties": {"kids": {
+                        "type": "array", "items": {"$ref": "#/components/schemas/Tree"}
+                    }}},
+                    "Own": {
+                        "type": "object", "properties": {"n": {"$ref": "#/components/schemas/Own/$defs/N"}},
+                        "$defs": {"N": {"type": "integer"}}
+                    },
+                    "Id": {"$id": "https://example.com/id", "type": "object"}
+                }}
+            });
+            let index = SchemaIndex::build(&doc);
+            Value::Object((*index.lookup("x:y", VerbKind::Action).unwrap().input.clone().unwrap()).clone())
+        };
+        let to = |name: &str| serde_json::json!({"$ref": format!("#/components/schemas/{name}")});
+        let obj = |description: &str| {
+            serde_json::json!({
+                "type": "object", "description": description, "required": ["a"],
+                "properties": {"a": {"$ref": "#/$defs/Leaf"}}, "additionalProperties": false,
+                "$defs": {"Leaf": {"type": "string"}}
+            })
+        };
+        assert_eq!(input(to("Obj")), obj("the body"));
+        assert_eq!(input(to("Alias")), obj("an alias"), "the text nearest the root wins");
+
+        let tree = input(to("Tree"));
+        assert_eq!(tree["properties"]["kids"]["items"]["$ref"], "#/$defs/Tree");
+        assert_eq!(tree["$defs"]["Tree"]["properties"], tree["properties"], "a definition still in use stays");
+        let own = input(to("Own"));
+        assert_eq!(own["properties"]["n"]["$ref"], "#/$defs/Own/$defs/N");
+        assert_eq!(own["$defs"]["Own"]["$defs"]["N"]["type"], "integer");
+
+        // Copying these would change what the schema means, so the reference stays.
+        let mut beside = to("Obj");
+        beside["required"] = serde_json::json!(["b"]);
+        for kept in [beside, to("Id")] {
+            assert!(input(kept.clone()).get("$ref").is_some(), "{kept}");
+        }
     }
 
     #[test]
