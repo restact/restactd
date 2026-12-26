@@ -932,7 +932,7 @@ other four parameters are refused without it: `request_query` names the query pa
 that only the server writes), and `redirects` the redirect grant (`none` by default; `none` only on an accessor).
 On a host that does not offer the token these are unknown parameters (`400`). The server adds `verb-http-handler` to
 the verb's `requires`. A code replacement and a rollback keep the declaration; a profile deployment states it again,
-and omitting it declares none, with a warning.
+and omitting it declares none, with a warning, unless the verb is verify-gated: that verb keeps its declaration until `verify=none`.
 
 #### A refused deploy parameter
 

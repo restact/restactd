@@ -1818,8 +1818,8 @@ async fn upload_module_inner(
         // always object lock, then verb key. So a deploy and a DELETE of its anchor
         // serialize, and no other writer takes the anchor between the gate and the write.
         // The slow half of the deploy (compile, validate, import check) runs here, before
-        // any lock: it depends only on the uploaded bytes and the declared options, and a
-        // large module must not hold an object lock (or a pooled connection) while it
+        // any lock: it depends only on the uploaded bytes, the declared options and the HTTP
+        // declaration a redeploy keeps (read again under the lock), and a large module must not hold an object lock (or a pooled connection) while it
         // compiles. A refusal waits for the gate below, so an unauthorized caller still
         // sees the authorization answer first.
         // A malformed precondition is refused below with no validation run, so nothing is
@@ -1830,12 +1830,12 @@ async fn upload_module_inner(
         // preparation, unless a concurrent change lets it pass (see `skipped_prepare_error`).
         let skip = bad_precondition.is_some()
             || *refusal_expected.get_or_init(|| write_refusal_expected(&*exec, &verb, &who));
+        let may_keep = opts.http.is_none() && verify_param == crate::http_verb::VerifyParam::Absent;
+        let kept = (may_keep && !skip).then(|| kept_declaration(exec.verb_registration_at(&verb).as_ref())).flatten();
+        let judged_as_kept = kept.is_some();
         let prepared = if skip {
             None
         } else {
-            let kept = (opts.http.is_none() && verify_param == crate::http_verb::VerifyParam::Absent)
-                .then(|| kept_declaration(exec.verb_registration_at(&verb).as_ref()))
-                .flatten();
             // The code is judged against the declaration the deployment leaves. The commit checks it again under the lock.
             let with_kept = kept.map(|http| DeployOptions { http: Some(http), ..opts.clone() });
             let opts = with_kept.as_ref().unwrap_or(&opts);
@@ -2023,6 +2023,10 @@ async fn upload_module_inner(
             Err(crate::quota::VerbCapRefusal::Store(d)) => return Err(GateOrDeploy::CountFailed(d)),
         }
         let prepared = match prepared {
+            // Refused against a declaration that has since come or gone: the refusal may not hold, so the caller retries.
+            Some(Err(_)) if may_keep && judged_as_kept != kept_declaration(prior.as_ref()).is_some() => {
+                return Err(GateOrDeploy::Deploy(skipped_prepare_error()));
+            }
             Some(done) => done?,
             None => return Err(GateOrDeploy::Deploy(skipped_prepare_error())),
         };

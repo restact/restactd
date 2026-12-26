@@ -126,7 +126,7 @@ Deploy with `http` (CLI `--http`; host feature `verb-http-handler`) when the cal
 returns `{status, headers, body}`; the status table, header rules and `request_headers`/`http_produces`/
 `redirects` are in `references/script-verb-contract.md` and `references/publish-options.md`. A refused response
 is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declaration; a `POST /act/modules` redeploy that omits `http`
-(or the bridge's `http: false`) drops it.
+(or the bridge's `http: false`) drops it, except on a verify-gated verb, which keeps it until `verify=none`.
 
 ## Choosing kind and declaring calls
 

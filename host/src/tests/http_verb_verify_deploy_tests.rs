@@ -74,11 +74,19 @@ const CEILING: [&str; 4] = ["x-a", "x-b", "x-github-event", "x-hub-signature-256
 /// A host over `store` with HTTP verbs `http` (and webhook verification when `webhooks`), a
 /// secrets mount over an in-memory backend and mediated egress, so a component may import `llm`.
 fn host_with(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool) -> Arc<AppState> {
-    host_on(store, http, auth, false)
+    host_on(store, http, auth, On::InProcess)
 }
 
-/// As [`host_with`], on the process-isolation backend when `isolated`. Nothing is invoked, so no worker binary is set.
-fn host_on(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool, isolated: bool) -> Arc<AppState> {
+/// Where a host runs its verbs, and whether an upload compiles in a child under the scheduler, as on a booted host.
+#[derive(Clone, Copy)]
+enum On {
+    InProcess,
+    CompileChild,
+    Isolated,
+}
+
+/// As [`host_with`], on `on`. Nothing is invoked, so no worker binary is set.
+fn host_on(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool, on: On) -> Arc<AppState> {
     let cfg = match crate::egress::decide_egress_boot(
         Some("api.example.com:443"),
         Some("ws/{ws}/connectors"),
@@ -94,7 +102,13 @@ fn host_on(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool, iso
     let backend: Arc<dyn SecretsBackend> = Arc::new(MemSecrets::default());
     exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
     exec.set_secrets_backend(backend.clone());
-    let exec: Arc<dyn crate::executors::Executor> = if isolated {
+    if let On::CompileChild = on {
+        let bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+        let child = crate::compile_child::ChildConfig::new(bin).memory_mb(512).cpu_seconds(60);
+        exec.set_compile_mode(crate::compile_child::CompileMode::Child(child));
+        exec.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(2, 60));
+    }
+    let exec: Arc<dyn crate::executors::Executor> = if let On::Isolated = on {
         let mut pe = crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor");
         pe.set_confinement(None);
         Arc::new(pe)
@@ -945,10 +959,10 @@ async fn a_rollback_keeps_verify() {
     }
 }
 
-/// The two executor backends over one store, each with a tag for its routes and messages.
-fn both_executors(store: &Arc<dyn Store>) -> [(&'static str, Arc<AppState>); 2] {
-    let http = || Some(HttpVerbsConfig::for_test(&CEILING, &[], true));
-    [("inproc", host_on(store.clone(), http(), true, false)), ("isolated", host_on(store.clone(), http(), true, true))]
+/// The executors a deploy can run on, over one store, each with a tag for its messages.
+fn each_executor(store: &Arc<dyn Store>) -> [(&'static str, Arc<AppState>); 3] {
+    [("inproc", On::InProcess), ("child", On::CompileChild), ("isolated", On::Isolated)]
+        .map(|(x, on)| (x, host_on(store.clone(), Some(HttpVerbsConfig::for_test(&CEILING, &[], true)), true, on)))
 }
 
 const SERVER_ONLY: [&str; 3] = ["application/problem%2Bjson", "application/problem%2Bxml", "text/event-stream"];
@@ -956,7 +970,7 @@ const SERVER_ONLY: [&str; 3] = ["application/problem%2Bjson", "application/probl
 /// A redeploy that keeps the HTTP declaration meets the `produces` rule a deploy that states it meets.
 async fn a_kept_declaration_refuses_a_produces_only_the_server_writes() {
     for be in backends() {
-        for (x, st) in both_executors(&be.store) {
+        for (x, st) in each_executor(&be.store) {
             let at = format!("[{} {x}]", be.name);
             let r = route("keptp");
             gated_ok(&st, "alice", &r, "").await;
@@ -989,7 +1003,7 @@ async fn a_kept_declaration_refuses_a_produces_only_the_server_writes() {
 /// The kept declaration is what admits the `request` and `response` imports, so the redeploy need not restate it.
 async fn a_kept_declaration_admits_the_http_imports() {
     for be in backends() {
-        for (x, st) in both_executors(&be.store) {
+        for (x, st) in each_executor(&be.store) {
             let at = format!("[{} {x}]", be.name);
             let code = || {
                 crate::tests::link_at_deploy_tests::verb_component(
@@ -1030,7 +1044,7 @@ async fn a_kept_declaration_admits_the_http_imports() {
 /// learns nothing of the declaration.
 async fn a_kept_declaration_is_judged_after_the_owner_check() {
     for be in backends() {
-        for (x, st) in both_executors(&be.store) {
+        for (x, st) in each_executor(&be.store) {
             let r = route("kepto");
             gated_ok(&st, "alice", &r, "").await;
             grant_write(&st, "alice", &r, "bob").await;
@@ -1061,7 +1075,7 @@ async fn a_stored_verb_with_such_a_produces_stays_usable() {
         let mut rec = record_json(&host(be.store.clone(), true), &r).expect("record");
         rec["produces"] = json!("application/problem+json");
         be.store.put_deployment(&serde_json::from_value(rec).expect("record")).expect("store the record");
-        for (x, st) in both_executors(&be.store) {
+        for (x, st) in each_executor(&be.store) {
             let at = format!("[{} {x}]", be.name);
             let alice = token("alice");
             let meta = send(&st, "GET", &format!("/act/{r}/meta"), Some(&alice), "application/json", Vec::new()).await;
@@ -1076,6 +1090,41 @@ async fn a_stored_verb_with_such_a_produces_stays_usable() {
     }
 }
 
+/// A node that has not yet seen another node add or clear the gate judges the code against the wrong declaration, so
+/// a refusal from that asks for a retry, and the retry is judged against the stored one.
+async fn a_refusal_from_a_declaration_that_changed_asks_for_a_retry() {
+    use crate::coordinator::InProcessCoordinator;
+    for be in backends() {
+        let stripes = InProcessCoordinator::new(be.store.clone()).expect("coordinator");
+        let coord = Arc::new(crate::tests::multi_node_mem_tests::SpanningCoord(stripes));
+        let node = || {
+            let st = Arc::try_unwrap(host(be.store.clone(), true));
+            let mut st = st.unwrap_or_else(|_| panic!("state already shared"));
+            st.coordinator = coord.clone();
+            Arc::new(st)
+        };
+        let (a, b) = (node(), node());
+        let r = route("keptr");
+        let redeploy = |extra: &str| format!("verb={r}&kind=action&exec=public{extra}");
+
+        gated_ok(&a, "alice", &r, "").await;
+        let before = record_json(&a, &r).expect("record");
+        let code = || importing("rest-act:plugin/request@0.1.0");
+        let added = deploy_code(&b, "alice", &redeploy(""), code()).await;
+        assert_eq!(added.status, StatusCode::CONFLICT, "[{}] the gate was added: {}", be.name, added.text);
+        assert_eq!(record_json(&a, &r).expect("record"), before, "[{}] nothing changed", be.name);
+        let again = deploy_code(&b, "alice", &redeploy(""), code()).await;
+        assert_eq!(again.status, StatusCode::CREATED, "[{}] the retry: {}", be.name, again.text);
+
+        let clear = deploy(&a, "alice", &redeploy("&verify=none&runs_as=caller")).await;
+        assert_eq!(clear.status, StatusCode::CREATED, "[{}] {}", be.name, clear.text);
+        let cleared = deploy(&b, "alice", &redeploy("&calls=*:x")).await;
+        assert_eq!(cleared.status, StatusCode::CONFLICT, "[{}] the gate was cleared: {}", be.name, cleared.text);
+        let again = deploy(&b, "alice", &redeploy("&calls=*:x")).await;
+        assert_eq!(again.status, StatusCode::CREATED, "[{}] the retry: {}", be.name, again.text);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_http_declaration_cases() {
     crate::tests::test_support::run_async_cases!(
@@ -1083,6 +1132,7 @@ async fn a_kept_http_declaration_cases() {
         a_kept_declaration_admits_the_http_imports,
         a_kept_declaration_is_judged_after_the_owner_check,
         a_stored_verb_with_such_a_produces_stays_usable,
+        a_refusal_from_a_declaration_that_changed_asks_for_a_retry,
     );
 }
 

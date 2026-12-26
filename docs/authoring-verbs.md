@@ -748,7 +748,7 @@ restact deploy make.js --verb 'demo:make' --kind action --exec public \
 ```
 
 The same deploy over HTTP is `POST /act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&request_query=tag,limit&http_produces=text/plain`.
-A code replacement and a rollback keep the declaration; a profile deployment states it again.
+A code replacement and a rollback keep the declaration; a profile deployment states it again, except that a verify-gated verb keeps it until `verify=none`.
 
 ### Read the request
 
