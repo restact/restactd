@@ -364,7 +364,7 @@ pub(crate) fn data_plane_op(
                 );
             }
             // Shared with every other write door (ADR-0193 D15).
-            let Members { incoming, removals } = match check_members(obj, object_path) {
+            let Members { incoming, removals } = match check_members(obj, object_path, state.policy_inheritance) {
                 Ok(m) => m,
                 Err(r) => return r.into_response(),
             };

@@ -2984,6 +2984,19 @@ impl ExecCtx {
             }
             governors
         };
+        // Below a governing anchor the anchor's policy decides, so a list handed down there would decide nothing
+        // (ADR-0226). After the authority decision, so only a writer learns that an anchor is above.
+        if self.policy_inheritance
+            && incoming.str_of("$policy").is_some_and(crate::store::object_policy_hands_read_down)
+            && self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))?.is_some()
+        {
+            return Err(InvokeError::Refused {
+                code: "invalid-input".to_string(),
+                detail: "'$policy' may not carry inherit [\"read\"] below a governing anchor, whose policy decides \
+                         there"
+                    .to_string(),
+            });
+        }
         // ADR-0127 D4: removing `$policy` leaves the object without a policy of its own, which
         // some paths never allow. Decided after the authority decision, on the path.
         if removes_policy {
@@ -3210,9 +3223,9 @@ impl ExecCtx {
                 }
                 // Every writer meets the data plane's `$policy` rule, so none stores one that cannot be evaluated.
                 let v = match (k.as_str(), v.as_str()) {
-                    ("$policy", Some(t)) => {
-                        crate::write_rules::canonical_policy_text(t).map_err(InvokeError::BadRequest)?.into()
-                    }
+                    ("$policy", Some(t)) => crate::write_rules::canonical_policy_text(t, self.policy_inheritance)
+                        .map_err(InvokeError::BadRequest)?
+                        .into(),
                     _ => v,
                 };
                 crate::canonical_json::normalize_value(v)
@@ -6514,14 +6527,15 @@ impl Governance {
         let Some(stored) = raw.as_str().and_then(crate::store::parse_object_policy) else {
             return (Governance::Malformed(POLICY), None);
         };
+        use crate::store::Inherit;
         let governance = match stored.inherit {
-            false => Governance::GovernsNothing,
+            Inherit::Off | Inherit::Read => Governance::GovernsNothing,
             // ADR-0136 D6: a marked anchor's non-string `$owner` is malformed too, so every gate (data plane
             // AND bound-verb creation) answers the same 503, never "anonymous".
-            true if record.get("$owner").is_some_and(|v| !v.is_string()) => {
+            Inherit::Folder if record.get("$owner").is_some_and(|v| !v.is_string()) => {
                 Governance::Malformed("an ancestor's stored $owner is malformed")
             }
-            true => Governance::Anchor(record.clone()),
+            Inherit::Folder => Governance::Anchor(record.clone()),
         };
         (governance, Some(std::rc::Rc::new(stored.to_policy())))
     }

@@ -77,6 +77,8 @@ pub(crate) struct WriteRules {
     pub(crate) secrets_mount: Option<String>,
     /// The object-binding mode.
     pub(crate) binding: ObjectBinding,
+    /// Whether the host applies folder rules (`RESTACT_POLICY_INHERITANCE`).
+    pub(crate) folder_rules: bool,
 }
 
 /// The grant flags a deploy stated; `None` is an omitted flag.
@@ -287,8 +289,9 @@ fn policy_shape_refusal(e: impl std::fmt::Display) -> String {
 }
 
 /// The `$policy` rule every writer meets (ADR-0031): known members, `read` named, and in each list sent 1 to 64 known
-/// matchers. `Ok` is the canonical text to store, `Err` the refusal detail, which names the list or member.
-fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
+/// matchers, and only an `inherit` this host applies (`folder_rules`: `RESTACT_POLICY_INHERITANCE`). `Ok` is the
+/// canonical text to store, `Err` the refusal detail, which names the list or member.
+fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String, String> {
     if let Some(m) = store::policy_unknown_member(v) {
         return Err(format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"));
     }
@@ -309,6 +312,12 @@ fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
             return Err(format!("'$policy' list '{name}' {fault}"));
         }
     }
+    // A marker the host does not apply would tell its writer that the folder's rule protects what is below.
+    if rec.inherit == store::Inherit::Folder && !folder_rules {
+        return Err("'$policy' inherit: true needs RESTACT_POLICY_INHERITANCE, which is off on this host; to let \
+                    the folder's readers read what is below it, send inherit [\"read\"]"
+            .to_string());
+    }
     Ok(serde_json::to_string(&rec).unwrap_or_default())
 }
 
@@ -316,7 +325,8 @@ fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
 fn mistyped_member(v: &serde_json::Value) -> Option<&'static str> {
     let strings = |x: &serde_json::Value| x.as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_string));
     let list = ["read", "write", "delete"].into_iter().find(|n| v.get(*n).is_some_and(|x| !strings(x)));
-    list.or_else(|| v.get("inherit").is_some_and(|x| !x.is_boolean()).then_some("inherit"))
+    let inherit = |x: &serde_json::Value| <store::Inherit as serde::Deserialize>::deserialize(x).is_err();
+    list.or_else(|| v.get("inherit").is_some_and(inherit).then_some("inherit"))
 }
 
 /// What is wrong with a list a `$policy` sends.
@@ -344,8 +354,9 @@ fn list_fault(list: &[String]) -> Option<String> {
 
 /// [`canonical_policy`] for the write core, which is handed JSON text. It is read as a request body is, so a
 /// repeated member or a U+0000 is refused as on the data plane.
-pub(crate) fn canonical_policy_text(text: &str) -> Result<String, String> {
-    canonical_policy(&crate::strict_json::from_slice(text.as_bytes()).map_err(policy_shape_refusal)?)
+pub(crate) fn canonical_policy_text(text: &str, folder_rules: bool) -> Result<String, String> {
+    let v = crate::strict_json::from_slice(text.as_bytes()).map_err(policy_shape_refusal)?;
+    canonical_policy(&v, folder_rules)
 }
 
 /// The members of an object write (the data plane's per-member rules): `$policy` validated and stored canonical
@@ -355,6 +366,7 @@ pub(crate) fn canonical_policy_text(text: &str) -> Result<String, String> {
 pub(crate) fn check_members(
     obj: &serde_json::Map<String, serde_json::Value>,
     object_path: &str,
+    folder_rules: bool,
 ) -> Result<Members, Refusal> {
     let mut incoming = BTreeMap::new();
     let mut removals = BTreeSet::new();
@@ -364,7 +376,7 @@ pub(crate) fn check_members(
             continue;
         }
         if k == "$policy" {
-            let stored = canonical_policy(v).map_err(|detail| Refusal::invalid(detail, object_path))?;
+            let stored = canonical_policy(v, folder_rules).map_err(|detail| Refusal::invalid(detail, object_path))?;
             incoming.insert(k.clone(), stored.into());
             continue;
         }
@@ -437,6 +449,7 @@ impl WriteRules {
             llm_connector: crate::egress::llm_connector_available(state.egress.as_ref()),
             secrets_mount: state.secrets_mount.clone(),
             binding: state.object_binding,
+            folder_rules: state.policy_inheritance,
         }
     }
 
@@ -451,6 +464,7 @@ impl WriteRules {
             llm_connector: true,
             secrets_mount: crate::secrets::secrets_mount_pattern_from_env(),
             binding,
+            folder_rules: crate::wasm_exec::policy_inheritance_from_env(),
         })
     }
 
@@ -463,6 +477,7 @@ impl WriteRules {
             llm_connector: false,
             secrets_mount: secrets_mount.map(String::from),
             binding,
+            folder_rules: false,
         }
     }
 

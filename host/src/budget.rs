@@ -1031,7 +1031,7 @@ fn birth_row(
         read: budget.row_read_matchers.clone(),
         write: vec!["owner".to_string()],
         delete: vec!["owner".to_string()],
-        inherit: false,
+        inherit: crate::store::Inherit::Off,
     };
     let policy_json = serde_json::to_string(&policy)
         .map_err(|e| InvokeError::Trap(format!("the row's birth `$policy` failed to serialize: {e}")))?;

@@ -639,7 +639,7 @@ fn plan_object(
     if raw_members.contains_key("$owner") {
         return Err("'$owner' cannot be set by a seed".into());
     }
-    let members = check_members(raw_members, path).map_err(refusal)?;
+    let members = check_members(raw_members, path, rules.folder_rules).map_err(refusal)?;
     if let Some(name) = members.removals.iter().next() {
         return Err(format!("member '{}' is null; a seed sets members and never removes one", field(name)));
     }
