@@ -331,16 +331,16 @@ async fn replacing_the_code_in_place_with_a_large_source_carries_no_warning() {
 #[tokio::test]
 async fn replacing_an_accessor_verbs_code_or_policy_carries_no_name_warning() {
     in_process(async |w, t, ctx| {
-        let first = w.deploy("notes/{id}:get", "function", t.media, &t.source(200), "exec=public", None).await;
+        let first = w.deploy("largesrc/{id}:get", "function", t.media, &t.source(200), "exec=public", None).await;
         assert_eq!(first.status, StatusCode::CREATED, "[{ctx}] {}", first.text());
-        let uri = "/act/notes/%7Bid%7D:get/code";
+        let uri = "/act/largesrc/%7Bid%7D:get/code";
         let put = w.send("PUT", uri, t.media, t.source(t.limit + 1).into_bytes(), None).await;
         assert_eq!(put.status, StatusCode::NO_CONTENT, "[{ctx}] {}", put.text());
         assert!(put.header_members().is_empty(), "[{ctx}] PUT code: no member: {:?}", put.headers);
         let pol = w
             .send(
                 "PUT",
-                "/act/notes/%7Bid%7D:get/policy",
+                "/act/largesrc/%7Bid%7D:get/policy",
                 "application/json",
                 br#"{"execute":"public"}"#.to_vec(),
                 None,

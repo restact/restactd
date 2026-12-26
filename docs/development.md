@@ -244,7 +244,8 @@ the heavy jobs again and cancels the earlier run, so a draft is a cheap place fo
 caches that pull requests restore. During a burst of merges one more run waits, and the newest push replaces it.
 
 The scheduled run (the cron in `ci.yml`) is the clean nightly: it runs every job and every gate, restores and saves no
-cache, builds cargo non-incrementally like every other hosted run, and has its own concurrency group, so it never
+cache, builds cargo non-incrementally like every other hosted run, repeats the conformance suite on the process-isolation
+host (`RESTACT_CONFORMANCE_REPEAT_ISO=1`), and has its own concurrency group, so it never
 cancels or waits behind a push to `main`. A red nightly is a real break on merged code, because no cache masks it.
 Its verdict is reported on its own: the last-green lookup behind the docs-only skip counts push runs only, so a
 nightly never becomes the base.
