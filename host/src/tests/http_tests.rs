@@ -27916,6 +27916,7 @@ async fn pc659_verb_route_function_cases() {
             let Some(mut fx) = pc_fx(b.store.clone(), b.name, false, true) else { return };
             Arc::get_mut(&mut fx.st).expect("sole owner").http_verbs =
                 Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], false));
+            crate::discovery::refresh_advertised_features(&fx.st);
             fx.seed(&fx.p("vh/1")).await;
             fx.deploy(&fx.p("vh/{id}:fn"), "function&http=true", "function handle(i){ return {body: 'x'}; }").await;
             let route = fx.p("vh/1:fn");
