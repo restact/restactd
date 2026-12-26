@@ -305,6 +305,13 @@ async fn delegated_principal(
     {
         return Err(unauthorized());
     }
+    // Either name of the grant: its token signs one in and is used by the other (ADR-0225 D4).
+    let refused = crate::refused_subjects::current();
+    if refused.contains(&g.subject) || refused.contains(g.actor_id()) {
+        let line = auth::SubjectRules::refusal_log("delegated", auth::SubjectRefusal::Refused);
+        tracing::warn!(target: telemetry::facade::TARGET_AUTH, "{line}");
+        return Err(unauthorized());
+    }
     let principal = Principal {
         subject: Some(g.subject.clone()),
         scopes: g.snapshot.scopes.clone(),
@@ -399,9 +406,13 @@ fn budget_class_subject(state: &AppState, p: Principal, mechanism: &'static str)
     Some(Verified { subject: sub.to_string(), actor: None })
 }
 
-/// A verified delegated token with all three claims and a subject other than `anonymous`, the
-/// shape `delegated_principal` accepts before it reads the grant.
+/// A verified delegated token with all three claims, a subject other than `anonymous` and no refused
+/// name: the shape `delegated_principal` accepts before it reads the grant.
 fn budget_class_delegated(dc: auth::DelegatedClaims) -> Option<Verified> {
     let (Some(sub), Some(act), Some(_grant)) = (dc.sub, dc.act_sub, dc.grant) else { return None };
-    (sub != ANONYMOUS_SUBJECT).then_some(Verified { subject: sub, actor: Some(act) })
+    let refused = crate::refused_subjects::current();
+    if sub == ANONYMOUS_SUBJECT || refused.contains(&sub) || refused.contains(&act) {
+        return None;
+    }
+    Some(Verified { subject: sub, actor: Some(act) })
 }

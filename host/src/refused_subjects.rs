@@ -1,5 +1,6 @@
 //! The subjects an operator refuses (ADR-0225): the list's document and rules, and the copy this process refuses by.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
@@ -142,8 +143,6 @@ impl Refused {
     }
 
     /// Byte by byte, as every subject comparison is.
-    // Asked by the places that refuse (ADR-0225 D4 to D6).
-    #[allow(dead_code)]
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.0.as_ref().is_some_and(|set| set.contains(name))
     }
@@ -154,7 +153,6 @@ impl Refused {
     }
 
     /// The names, in no order.
-    #[allow(dead_code)]
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         self.0.iter().flat_map(|set| set.iter().map(String::as_str))
     }
@@ -170,14 +168,37 @@ impl Refused {
 /// The names this process refuses now. Empty until the server's reader, or a worker's caller, sets it.
 static CURRENT: LazyLock<watch::Sender<Refused>> = LazyLock::new(|| watch::Sender::new(Refused::default()));
 
-/// The set to decide by. A call tree takes it once (ADR-0225 D6).
-#[allow(dead_code)]
+/// The set as this process has it now. Code inside a call tree asks [`of_tree`].
 pub(crate) fn current() -> Refused {
     CURRENT.borrow().clone()
 }
 
+thread_local! {
+    /// The set of the call tree this thread runs: its composed verbs and hooks run on it (ADR-0225 D6).
+    static HELD: RefCell<Option<Refused>> = const { RefCell::new(None) };
+}
+
+/// The set the running call tree took when it began, or the current one outside a tree.
+pub(crate) fn of_tree() -> Refused {
+    HELD.with(|held| held.borrow().clone()).unwrap_or_else(current)
+}
+
+/// Decide by `set` on this thread until the guard drops.
+pub(crate) fn hold(set: Refused) -> Held {
+    Held(HELD.with(|held| held.replace(Some(set))))
+}
+
+/// Puts back what [`hold`] replaced.
+pub(crate) struct Held(Option<Refused>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        HELD.with(|held| *held.borrow_mut() = before);
+    }
+}
+
 /// Woken when the set changes, for what is already open.
-#[allow(dead_code)]
 pub(crate) fn changes() -> watch::Receiver<Refused> {
     CURRENT.subscribe()
 }
@@ -274,6 +295,33 @@ mod tests {
         ] {
             assert!(List::parse(document.as_bytes()).is_err(), "{document}");
         }
+    }
+
+    #[test]
+    fn a_held_set_stands_until_its_guard_drops() {
+        let set = |name: &str| Refused::from_names([name.to_string()]);
+        let _outer = hold(set("held-outer"));
+        {
+            let _inner = hold(set("held-inner"));
+            assert!(of_tree().contains("held-inner"));
+            assert!(!of_tree().contains("held-outer"));
+        }
+        assert!(of_tree().contains("held-outer"));
+    }
+
+    /// The only test of this binary that publishes: it adds one name no other test uses and takes only that one back.
+    #[test]
+    fn the_subject_rules_read_the_list_as_it_is_now() {
+        let rules = crate::auth::SubjectRules::default();
+        let name = "refused-by-the-live-rules-test";
+        let judged = |mechanism: &str| rules.classify(name, mechanism, false);
+        assert_eq!(judged("hs256"), None);
+        publish(Refused::from_names(current().names().map(str::to_string).chain([name.to_string()])));
+        for mechanism in ["hs256", "oidc", "trusted-header"] {
+            assert_eq!(judged(mechanism), Some(crate::auth::SubjectRefusal::Refused), "{mechanism}");
+        }
+        publish(Refused::from_names(current().names().filter(|n| *n != name).map(str::to_string)));
+        assert_eq!(judged("hs256"), None);
     }
 
     #[test]

@@ -481,6 +481,67 @@ const PLACES: &[Place] = &[
     },
 ];
 
+/// What a function that asks holds, and how often at least. Every function an [`Asks`] entry names is here, and so are
+/// those that carry the set to where it is asked.
+const QUESTIONS: &[(&str, &str, usize)] = &[
+    ("auth.rs::classify", "refused_subjects::current().contains(sub)", 1),
+    ("edge_auth.rs::reserve_subject", ".classify(", 1),
+    ("edge_auth.rs::budget_class_subject", ".classify(", 1),
+    ("edge_auth.rs::delegated_principal", "refused.contains(", 2),
+    ("edge_auth.rs::budget_class_delegated", "refused.contains(", 2),
+    ("grants.rs::exchange", "refused.contains(", 2),
+    ("grants.rs::redeem", "refused.contains(", 2),
+    ("delegation.rs::grant_state_and_actor", "refused.contains(", 2),
+    ("registrations.rs::fire", "list.contains(&owner)", 2),
+    ("wasm_exec.rs::fire_hook", "refused.contains(", 1),
+    ("wasm_exec.rs::invoke_core_resolved", "refused_subjects::of_tree().contains(", 1),
+    // An open stream.
+    ("sse.rs::sse_subscribe", "opener_refused(crate::refused_subjects::changes()", 1),
+    ("sse.rs::opener_refused", "set.contains(", 1),
+    // One set for a call tree, and the parent's for a worker.
+    ("wasm_exec.rs::run_tree", "refused_subjects::hold(", 1),
+    ("process_exec.rs::wire_request", "refused_subjects::of_tree()", 1),
+    ("worker.rs::run_worker", "refused_subjects::hold(", 1),
+];
+
+/// The questions `files` no longer hold, and the asking functions with none written down.
+fn unasked(files: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (place, question, least) in QUESTIONS {
+        let held = place.split_once("::").map_or(0, |(file, function)| {
+            files
+                .iter()
+                .filter(|(f, _)| f == file)
+                .flat_map(|(_, code)| {
+                    // Without layout, so a line `rustfmt` wraps reads as one.
+                    functions(code)
+                        .into_iter()
+                        .filter(|(name, _)| *name == function)
+                        .map(|(_, body)| squeezed(&code[body]).matches(&squeezed(question)).count())
+                })
+                .max()
+                .unwrap_or(0)
+        });
+        if held < *least {
+            out.push(format!("`{place}` is to ask with `{question}` {least} time(s), {held} found"));
+        }
+    }
+    for p in PLACES {
+        let Asks(places) = p.class else { continue };
+        for place in places {
+            if !QUESTIONS.iter().any(|(q, _, _)| q == place) {
+                out.push(format!("`{place}` is to ask, and how it asks is not written down"));
+            }
+        }
+    }
+    out
+}
+
+/// `code` without its whitespace.
+fn squeezed(code: &str) -> String {
+    code.split_whitespace().collect()
+}
+
 /// One use of a token.
 struct Site {
     file: String,
@@ -712,6 +773,7 @@ fn every_place_that_builds_a_principal_or_reads_a_live_grant_is_classified() {
     let mut problems = unlisted(&files);
     problems.extend(stale(&files));
     problems.extend(unknown_constructors(&files));
+    problems.extend(unasked(&files));
     assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
 }
 
@@ -784,6 +846,19 @@ fn an_entry_whose_place_is_gone_fails() {
     let has = |s: &str| got.iter().any(|p| p.contains(s));
     assert!(has("bootstrap.rs: the entry for `ensure_backing_object`"), "{got:?}");
     assert!(has("`delegation.rs::grant_state_and_actor`, which does not exist"), "{got:?}");
+}
+
+#[test]
+fn a_place_that_stops_asking_fails() {
+    let mut files = src();
+    for (file, code) in &mut files {
+        if file == "sse.rs" {
+            *code = code.replace("refused_subjects::changes", "refused_subjects::unheard");
+        }
+    }
+    let got = unasked(&files);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].starts_with("`sse.rs::sse_subscribe` is to ask"), "{got:?}");
 }
 
 #[test]
