@@ -172,6 +172,6 @@ scales to dozens of verbs sharing one helper file).
   `setAtIf` and other refusals stay catchable.
 - Holding writes until success (`atomic-invocation`, HTTP verbs) does not prevent lost updates: two overlapping calls
   that read and write the same property can both succeed. Claim a numbered marker object first (delete turn `n`, create
-  turn `n+1`), as the object data guide shows, or give each item its own object.
+  turn `n+1`) under the conditions in `docs/guides/object-data.md`, or give each item its own object.
 - The source is re-parsed on **every invocation** (no bytecode cache) — keep
   hot verbs small.

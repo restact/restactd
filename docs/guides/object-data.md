@@ -315,16 +315,23 @@ function claim(account) {
   obj.setAt(account, "turn", turn + 1);
 }
 
+function path(id) {
+  if (!/^[a-z0-9-]+$/.test(id)) throw new Error("not an account id");
+  return `acct/${id}`;
+}
+
 function invoke(input) {
   const t = JSON.parse(input);
-  if (t.from === t.to) throw new Error("from and to are the same account");
-  claim(t.from);                                       // claim both before reading a balance
-  claim(t.to);
-  const from = Number(obj.getAt(t.from, "balance"));
-  const to = Number(obj.getAt(t.to, "balance"));
-  obj.setAt(t.from, "balance", from - t.amount);
+  const source = path(t.from), target = path(t.to);
+  if (source === target) throw new Error("from and to are the same account");
+  if (!Number.isFinite(t.amount) || t.amount <= 0) throw new Error("amount must be a positive number");
+  claim(source);                                       // claim both before reading a balance
+  claim(target);
+  const from = Number(obj.getAt(source, "balance"));
+  const to = Number(obj.getAt(target, "balance"));
+  obj.setAt(source, "balance", from - t.amount);
   if (from - t.amount < 0) throw new Error("insufficient funds");   // after the first write
-  obj.setAt(t.to, "balance", to + t.amount);
+  obj.setAt(target, "balance", to + t.amount);
   return { from: from - t.amount, to: to + t.amount };
 }
 ```
@@ -336,8 +343,8 @@ curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50,"turn":0}'
 curl -X PUT -H 'Content-Type: application/json' --data '{"open":true}' localhost:8080/act/acct/b/turn/0
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @transfer.js \
   'localhost:8080/act/modules?verb=bank:transfer&kind=action&lang=text/javascript'
-curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":30}' localhost:8080/act/bank:transfer
-curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":500}' localhost:8080/act/bank:transfer
+curl -gX POST --data '{"from":"a","to":"b","amount":30}' localhost:8080/act/bank:transfer
+curl -gX POST --data '{"from":"a","to":"b","amount":500}' localhost:8080/act/bank:transfer
 curl localhost:8080/act/acct/a
 ```
 
@@ -345,7 +352,7 @@ With `atomic-invocation`:
 
 ```json
 {"from":70,"to":80}
-{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"message":"Error: insufficient funds","line":17,"column":38,…},…}
+{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"message":"Error: insufficient funds","line":24,"column":38,…},…}
 {"balance":70,"turn":1}
 ```
 
@@ -357,12 +364,16 @@ The markers protect a balance only if:
 
 - the verb claims an account before it reads the balance, in the same call that writes it and not through a composed verb;
 - everything that writes the balance claims the account first, since a plain `PUT` of the balance skips the check;
-- every caller may delete the markers;
+- every caller may delete the markers, and nobody else can create them;
 - the host runs `atomic-invocation`, or the verb is an HTTP verb.
 
-On a host with authentication, the caller who creates a marker owns it, and by default only the owner may delete it. If several callers use the verb, deploy it with `runs_as=owner`, create the accounts and the first markers as that owner, and have the verb check who may transfer from which account.
+The example is written for one trusted caller. If several signed-in users call the verb:
 
-A `503` can mean that the outcome is unknown, so read the accounts before you send that transfer again. On the filesystem store, a host that crashes in the middle of a commit can leave some of the writes in place (see [Multi-key commits](../operate/storage.md#multi-key-commits)), so check the accounts and their markers after a crash.
+- Deploy it with `runs_as=owner`, and create the accounts and the first markers as that owner. The caller who creates a marker owns it, and by default only the owner may delete it.
+- Deploy it with `invoker=1` too, and have it check `caller.invoker()` against the account it debits (see [Who started the call](../authoring-verbs.md#who-started-the-call)). `caller.subject()` is the owner in such a verb. Refuse a call that has no invoker.
+- Reserve the paths, because any signed-in user may create an object where none exists, the next marker included. Turn on `RESTACT_POLICY_INHERITANCE` and create `acct` as the owner with `"inherit": true` and `"write": ["owner"]` in its `$policy` (see [Who owns a new object](../concepts/identity-and-authority.md#who-owns-a-new-object)).
+
+A `503` can mean that the outcome is unknown, so read the accounts before you send that transfer again. On the filesystem store, a host that crashes in the middle of a commit can leave some of the writes in place (see [Multi-key commits](../operate/storage.md#multi-key-commits)), so check the accounts after a crash. If the marker that an account's `turn` names is missing, every transfer on that account answers `404` until you create it.
 
 Each transfer also costs one delete and one create for each account, and calls that keep overlapping on one account have to be sent again many times. For a collection, such as the posts of a room, no marker is needed: store each item as its own object, under a name no other call uses, instead of keeping a list in one property.
 
