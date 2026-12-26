@@ -4,7 +4,7 @@ amends: [10]
 summary: >-
   Python verbs are interpreted like JS: a second trusted shared runner component (`examples/py-runner/`)
   embeds the pure-Rust `monty` interpreter under `text/x-python`, reusing the ADR-0024 frame and seam with
-  no host mechanism change. There is no Python preamble; `log`/`compose`/`publish` are external
+  no host mechanism change. There is no Python preamble; `log`/`api_root`/`compose`/`publish` are external
   functions and `obj`/`caller` are host dataclasses.
 ---
 # ADR-0025 — Python scripting tier: a second embed-and-interpret runner (monty)
