@@ -305,9 +305,11 @@ async fn pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object() {
         let attrs = fx.stored(&o).expect("stored object");
         assert_eq!(attrs.str_of("$owner"), Some("bob"), "[{n}] owned by the creator: {attrs:?}");
         assert!(!attrs.contains_key("a") && !attrs.contains_key("b"), "[{n}] {attrs:?}");
-        // Owned means the creator's write policy applies: alice (not the owner) cannot write it.
+        // Owned means the owner alone reads and writes it: to alice it looks like an empty path.
+        assert_eq!(fx.get(Some(&fx.alice), &o).await.status, StatusCode::NOT_FOUND, "[{n}]");
         let w = fx.put(&fx.alice, &o, r#"{"z":"1"}"#).await;
-        assert_eq!(w.status, StatusCode::FORBIDDEN, "[{n}] default policy: write is owner-only: {}", w.body);
+        assert_eq!(w.status, StatusCode::NOT_FOUND, "[{n}] a non-reader's write is refused: {}", w.body);
+        assert!(!fx.stored(&o).expect("stored object").contains_key("z"), "[{n}] nothing written");
     }
 }
 
@@ -685,20 +687,22 @@ async fn pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_def
 // $policy (D4)
 // ---------------------------------------------------------------------------------------------
 
-/// An owner removes an ungoverned object's policy; the default then applies (public read).
+/// An owner removes an ungoverned object's policy; the default then applies (the owner alone).
 async fn pn_policy_null_removes_an_ungoverned_policy_and_the_default_applies() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, None).await;
         let o = fx.p("pol");
-        fx.must_put(&fx.alice, &o, &format!(r#"{{"k":"v","$policy":{OWNER_ONLY}}}"#)).await;
-        assert_eq!(fx.get(None, &o).await.status, StatusCode::NOT_FOUND, "[{n}] control: owner-only before");
+        fx.must_put(&fx.alice, &o, &format!(r#"{{"k":"v","$policy":{PUBLIC_READ}}}"#)).await;
+        assert_eq!(fx.get(None, &o).await.status, StatusCode::OK, "[{n}] control: public before");
         let r = fx.put(&fx.alice, &o, r#"{"$policy":null}"#).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
         assert!(!fx.stored(&o).expect("stored").contains_key("$policy"), "[{n}] no policy of its own");
         let anon = fx.get(None, &o).await;
-        assert_eq!(anon.status, StatusCode::OK, "[{n}] the default (read: public) now applies: {}", anon.body);
-        assert!(anon.body.contains("\"k\""), "[{n}] {}", anon.body);
+        assert_eq!(anon.status, StatusCode::NOT_FOUND, "[{n}] the default applies: {}", anon.body);
+        let owner = fx.get(Some(&fx.alice), &o).await;
+        assert_eq!(owner.status, StatusCode::OK, "[{n}] its owner reads it: {}", owner.body);
+        assert!(owner.body.contains("\"k\""), "[{n}] {}", owner.body);
     }
 }
 
@@ -772,12 +776,14 @@ async fn pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descend
         .await;
         let (plain, own) = (format!("{ws}/plain"), format!("{ws}/own"));
         fx.must_put(&fx.alice, &plain, r#"{"k":"v"}"#).await;
-        fx.must_put(&fx.alice, &own, &format!(r#"{{"k":"v","$policy":{OWNER_ONLY}}}"#)).await;
+        fx.must_put(&fx.alice, &own, &format!(r#"{{"k":"v","$policy":{PUBLIC_READ}}}"#)).await;
         assert_eq!(
             fx.get(None, &plain).await.status,
             StatusCode::NOT_FOUND,
             "[{n}] control: the anchor governs `plain`"
         );
+        assert_eq!(fx.get(None, &own).await.status, StatusCode::NOT_FOUND, "[{n}] control: and `own`");
+        assert_eq!(fx.get(Some(&fx.bob), &plain).await.status, StatusCode::OK, "[{n}] control: the anchor admits bob");
         let rewrite = fx
             .put(&fx.bob, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#)
             .await;
@@ -794,15 +800,12 @@ async fn pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descend
         let ok = fx.put(&fx.alice, &ws, r#"{"$policy":null}"#).await;
         assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] its own owner may: {}", ok.body);
         assert_eq!(
-            fx.get(None, &plain).await.status,
-            StatusCode::OK,
-            "[{n}] `plain` is no longer governed: default read applies"
-        );
-        assert_eq!(
-            fx.get(None, &own).await.status,
+            fx.get(Some(&fx.bob), &plain).await.status,
             StatusCode::NOT_FOUND,
-            "[{n}] a descendant with its own policy keeps it"
+            "[{n}] the anchor's policy is gone from `plain`: its owner alone reads it"
         );
+        assert_eq!(fx.get(Some(&fx.alice), &plain).await.status, StatusCode::OK, "[{n}] the owner reads");
+        assert_eq!(fx.get(None, &own).await.status, StatusCode::OK, "[{n}] a descendant's own policy applies");
     }
 }
 
@@ -904,7 +907,8 @@ async fn pn_an_effective_removal_fires_on_change_only() {
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
         fx.hooks().await;
         let o = fx.p("onchange");
-        fx.must_put(&fx.alice, &o, r#"{"a":"1","b":"2"}"#).await;
+        // bob's hooks run only on an object bob may read.
+        fx.must_put(&fx.alice, &o, &format!(r#"{{"a":"1","b":"2","$policy":{PUBLIC_READ}}}"#)).await;
         let before = fx.trace(&o).await;
         assert_eq!(fx.put(&fx.alice, &o, r#"{"b":null}"#).await.status, StatusCode::NO_CONTENT, "[{n}]");
         let after = fx.trace(&o).await;
