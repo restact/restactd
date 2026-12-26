@@ -505,11 +505,13 @@ suite_precond() {
 
   # :get evaluates both headers against the output ETag.
   local GT; GT="$(etag_of "$B/act/pg/rd1")"
-  [ -n "$GT" ] && ok "[$m] :get output ETag ($GT)" || bad "[$m] no ETag on the :get response"
+  case "$GT" in 'W/"'*) ok "[$m] :get output ETag is weak ($GT)";; *) bad "[$m] :get output ETag is not weak: '$GT'";; esac
   code "[$m] :get If-Match stale -> 412"            412 "$B/act/pg/rd1" -H 'If-Match: "nope"'
-  code "[$m] :get If-Match current -> 200"          200 "$B/act/pg/rd1" -H "If-Match: $GT"
+  code "[$m] :get If-Match current -> 412"          412 "$B/act/pg/rd1" -H "If-Match: $GT"
+  code "[$m] :get If-Match strong form -> 412"      412 "$B/act/pg/rd1" -H "If-Match: ${GT#W/}"
+  code "[$m] :get If-Match * -> 200"                200 "$B/act/pg/rd1" -H 'If-Match: *'
   code "[$m] :get If-None-Match exact -> 304"       304 "$B/act/pg/rd1" -H "If-None-Match: $GT"
-  code "[$m] :get If-None-Match weak -> 304"        304 "$B/act/pg/rd1" -H "If-None-Match: W/$GT"
+  code "[$m] :get If-None-Match strong form -> 304" 304 "$B/act/pg/rd1" -H "If-None-Match: ${GT#W/}"
   code "[$m] :get If-None-Match list -> 304"        304 "$B/act/pg/rd1" -H "If-None-Match: \"other\", $GT"
   code "[$m] :get If-Match malformed -> 400"        400 "$B/act/pg/rd1" -H 'If-Match: abc'
   code "[$m] :get If-None-Match malformed -> 400"   400 "$B/act/pg/rd1" -H 'If-None-Match: abc'
@@ -529,10 +531,12 @@ suite_precond() {
   code "[$m] action + If-Match malformed -> 400"    400 -X POST -H 'If-Match: abc' -d x "$B/act/pcv/va3:act"
   for i in va1 va2 va3; do ran_absent "[$m] pcv/$i" "$B/act/pcv/$i"; done
   local FT; FT="$(etag_of "$B/act/pcv/vf1:fn")"
-  [ -n "$FT" ] && ok "[$m] function output ETag ($FT)" || bad "[$m] no ETag on the function response"
+  case "$FT" in 'W/"'*) ok "[$m] function output ETag is weak ($FT)";; *) bad "[$m] function output ETag is not weak: '$FT'";; esac
   code "[$m] fn If-None-Match exact -> 304"         304 "$B/act/pcv/vf1:fn" -H "If-None-Match: $FT"
-  code "[$m] fn If-Match current -> 200"            200 "$B/act/pcv/vf1:fn" -H "If-Match: $FT"
-  code "[$m] fn If-None-Match weak -> 304"          304 "$B/act/pcv/vf1:fn" -H "If-None-Match: W/$FT"
+  code "[$m] fn If-Match current -> 412"            412 "$B/act/pcv/vf1:fn" -H "If-Match: $FT"
+  code "[$m] fn If-Match strong form -> 412"        412 "$B/act/pcv/vf1:fn" -H "If-Match: ${FT#W/}"
+  code "[$m] fn If-Match * -> 200"                  200 "$B/act/pcv/vf1:fn" -H 'If-Match: *'
+  code "[$m] fn If-None-Match strong form -> 304"   304 "$B/act/pcv/vf1:fn" -H "If-None-Match: ${FT#W/}"
   code "[$m] fn If-Match stale -> 412"              412 "$B/act/pcv/vf1:fn" -H 'If-Match: "nope"'
   code "[$m] fn If-Match malformed -> 400"          400 "$B/act/pcv/vf1:fn" -H 'If-Match: abc'
   code "[$m] fn If-None-Match malformed -> 400"     400 "$B/act/pcv/vf1:fn" -H 'If-None-Match: abc'

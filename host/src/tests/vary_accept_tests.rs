@@ -97,6 +97,7 @@ async fn a_native_function_that_read_accept_varies_on_it_and_tags_the_media_type
         assert_eq!(activity[header::CONTENT_TYPE], ACTIVITY, "{uri}: control: negotiated");
         assert_eq!(vary(&activity), ["accept", "authorization"], "{uri}: 200");
         assert_ne!(etag(&plain), etag(&activity), "{uri}: same bytes, another media type");
+        assert!(etag(&activity).starts_with("W/\""), "{uri}: {}", etag(&activity));
 
         // The other type's validator does not match.
         let tag = etag(&plain);
@@ -115,7 +116,7 @@ async fn a_native_function_that_read_accept_varies_on_it_and_tags_the_media_type
 #[tokio::test]
 async fn a_native_function_that_never_read_accept_is_tagged_by_its_bytes_alone() {
     let state = natives();
-    let tag = format!("\"{}\"", crate::store::sha256_hex(BODY));
+    let tag = format!("W/\"{}\"", crate::store::sha256_hex(BODY));
     for (fields, status) in [
         (vec![(header::ACCEPT, ACTIVITY)], StatusCode::OK),
         (vec![(header::IF_NONE_MATCH, tag.as_str())], StatusCode::NOT_MODIFIED),
