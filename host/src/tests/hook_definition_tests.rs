@@ -154,15 +154,20 @@ async fn a_hook_runs_the_definition_its_authority_was_resolved_from() {
 
         let (o1, o2) = (format!("{root}/b/1"), format!("{root}/b/2"));
         for o in [&o1, &o2] {
-            let (code, text) =
-                raw(&st, "PUT", &format!("/act/{o}"), &alice, Some("application/json"), r#"{"k":"v"}"#).await;
+            // Both hook registrants have to read the object for their hooks to run.
+            let body = r#"{"k":"v","$policy":{"read":["public"]}}"#;
+            let (code, text) = raw(&st, "PUT", &format!("/act/{o}"), &alice, Some("application/json"), body).await;
             assert_eq!(code, StatusCode::CREATED, "{text}");
         }
-        // Each definition records on an object of its own, so the writer's ownership of it cannot matter.
+        // Each definition records on an object of its own, owned by whoever it ran as, so read each
+        // as both registrants.
+        let carol = token("carol");
         let hits = || async {
             let mut all = String::new();
             for label in ["orig", "swap"] {
-                all.push_str(&raw(&st, "GET", &format!("/act/mk{tag}{label}/hits"), &bob, None, "").await.1);
+                for who in [&bob, &carol] {
+                    all.push_str(&raw(&st, "GET", &format!("/act/mk{tag}{label}/hits"), who, None, "").await.1);
+                }
             }
             all
         };

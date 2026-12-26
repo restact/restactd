@@ -486,7 +486,15 @@ async fn a_throwing_hook_says_nothing_to_the_writer_and_keeps_its_text_in_the_lo
     use tracing_subscriber::layer::SubscriberExt;
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
     tracing::callsite::rebuild_interest_cache();
-    let r = stock(&st, "PUT", &format!("/act/{n}/1"), Some(&token("alice")), &[], Some(json!({"k": "v"}))).await;
+    let r = stock(
+        &st,
+        "PUT",
+        &format!("/act/{n}/1"),
+        Some(&token("alice")),
+        &[],
+        Some(json!({"k": "v", "$policy": {"read": ["public"]}})),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     assert_no_runtime_text("the writer of a hooked object", &r);
     let lines: Vec<String> = logs
