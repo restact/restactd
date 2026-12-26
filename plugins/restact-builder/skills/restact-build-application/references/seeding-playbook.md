@@ -72,7 +72,7 @@ A declared property's ACL lives on its **carrier verb**: `PUT /act/<obj>:<verb>/
 object `{"dataProperties": [{name, acl:{read:[...], write:[...]}, ...}]}` (a bare array is `400`). Matchers are the canonical vocabulary
 (`public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:k=v`, and per-instance `prop:<name>`).
 An object baseline `$policy` (`{read,write,delete}`) is written on the data plane; **a `$policy`
-dimension write REPLACES that dimension's list**, so include every matcher you still want.
+write REPLACES the whole rule**, so name every list and matcher you still want.
 
 ### 5. Register schedules/subscriptions + role config last
 
