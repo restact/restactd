@@ -22,6 +22,14 @@ fn exec() -> Arc<WasmtimeExecutor> {
     Arc::new(WasmtimeExecutor::new(store).expect("executor"))
 }
 
+/// Store the object a verb publishes on, owned by the anonymous principal the verb runs as. A store write
+/// announces nothing, so the rings hold the verb's events alone.
+fn store_topic(exec: &WasmtimeExecutor, topic: &str) {
+    let attrs: crate::store::Attrs =
+        [("k".to_string(), json!("v")), ("$owner".to_string(), json!("anonymous"))].into_iter().collect();
+    exec.ctx().store.put_attrs(topic, &attrs).expect("store the topic object");
+}
+
 /// Register `pubn/{id}:go`, a native action granted `event`, that publishes `{t, n, d}` from its JSON input
 /// and returns the refusal code (empty on success).
 fn register_publisher(exec: &WasmtimeExecutor, route: &str) {
@@ -51,6 +59,7 @@ fn native_publish(exec: &WasmtimeExecutor, route: &str, topic: &str, name: &str,
 fn native_publish_refuses_reserved_names_and_non_object_data() {
     let exec = exec();
     register_publisher(&exec, "pubn/{id}:go");
+    store_topic(&exec, "pubn/t");
     // Control: a valid publish succeeds, so the refusals below are the rules and not a dead harness.
     assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/t", "ping", "{}"), "");
     for name in ["onCreate", "onChange", "onDelete", "gap"] {
@@ -70,6 +79,7 @@ fn native_publish_refuses_reserved_names_and_non_object_data() {
 fn native_publish_stamps_the_route_pattern() {
     let exec = exec();
     register_publisher(&exec, "pubn/{id}:go");
+    store_topic(&exec, "pubn/t");
     assert_eq!(native_publish(&exec, "pubn/42:go", "pubn/t", "ping", r#"{"a":1}"#), "");
     let (replay, _rx) = exec.event_bus().subscribe("pubn/t", 0);
     assert_eq!(replay.len(), 1, "{replay:?}");
@@ -232,6 +242,7 @@ fn event_object_validation_streams_and_accepts_any_valid_json_values() {
 fn native_publish_refuses_event_data_over_the_byte_cap() {
     let exec = exec();
     register_publisher(&exec, "pubn/{id}:go");
+    store_topic(&exec, "pubn/big");
     let under = format!(r#"{{"p":"{}"}}"#, "u".repeat(60 * 1024));
     let over = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
     // Control: just under the cap is accepted, so the refusal below is the cap and not a dead harness.
@@ -248,6 +259,7 @@ fn native_publish_refuses_event_data_over_the_byte_cap() {
 fn a_verbs_publish_is_captured_marked_as_the_verbs() {
     let exec = exec();
     register_publisher(&exec, "pubn/{id}:go");
+    store_topic(&exec, "pubn/cap");
     exec.event_bus().start_capture();
     assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/cap", "say", "{}"), "");
     let captured = exec.event_bus().drain_captured();
@@ -262,6 +274,7 @@ fn native_publish_refuses_a_topic_over_the_length_cap() {
     register_publisher(&exec, "pubn/{id}:go");
     let at_cap = format!("pubn/{}", "t".repeat(1024 - "pubn/".len()));
     let over = format!("{at_cap}t");
+    store_topic(&exec, &at_cap);
     assert_eq!(native_publish(&exec, "pubn/1:go", &at_cap, "ok", "{}"), "", "a 1024-byte topic is accepted");
     assert_eq!(native_publish(&exec, "pubn/1:go", &over, "no", "{}"), "invalid-input");
     let (replay, _rx) = exec.event_bus().subscribe(&over, 0);
@@ -272,6 +285,7 @@ fn native_publish_refuses_a_topic_over_the_length_cap() {
 #[test]
 fn native_publish_refuses_once_the_invocation_total_is_crossed() {
     let exec = exec();
+    store_topic(&exec, "pubn/inv");
     let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
         let a: Value = serde_json::from_slice(ctx.input()).expect("json input");
         let data = format!(r#"{{"p":"{}"}}"#, "i".repeat(60 * 1024));
