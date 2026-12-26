@@ -24,6 +24,8 @@ The store is content-addressed: verb components and binary values are kept by ha
 
 The store's files live in `<data-dir>/store/`. Files that only the server process uses sit beside it: `locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json`, `webhook-replay.log` and `identity.key`. A data directory that holds the older layout (`format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/` at its top level) is refused at start, and nothing migrates it; see [Troubleshooting](troubleshooting.md#the-data-directory-has-the-old-layout).
 
+`POST /admin/reset` renames `store/state/` to `store/state.wiped/` before it removes the object data, so a reset that fails part-way leaves either every object or none. Objects that have been set aside are never put back: the next start or reset removes what is left. The client gets a fixed `500` and the reason is in the server log. It says `not reset:` when this reset removed no object, and `the objects are removed, but` when they are gone and a later step failed. After such a `500` object data can stay on disk in `store/state.wiped/` until that directory is removed. While it is there, `restactd checkpoint` with no server running refuses the data directory (exit 1); a checkpoint through the running server is not refused. First clear what blocks the directory, if anything (correct the permissions the start-up warning names, move away the directory it names, or unmount what is mounted there), and keep `store/state.wiped/` itself, which marks the interrupted reset. Then start the server and run the checkpoint. A start removes only the remaining object data. `POST /admin/reset` also clears verbs, schedules and grants, and it deletes everything written since the failed one. While `store/state/` cannot be made, as on a full disk, object writes fail. If the host stops before it has made a new `store/state/`, `restactd audit`, `reown` and `identity-key` also refuse the data directory until a server has been started. `store/state/` must be an ordinary directory inside the store, holding only files: a reset is refused, with nothing reset, when it is a link or a mount point, or when there is a directory inside it or inside `store/state.wiped/`. Neither a reset nor a start removes anything from a `store/state/` or `store/state.wiped/` that is on another filesystem than the store, which a btrfs subvolume at either counts as.
+
 If the directory cannot be opened (not writable, or a corrupt `store/deployments.json`, `store/registrations.json` or `store/format.json`), the host refuses to start. It never falls back to memory, because that would lose every write at the next restart.
 
 The filesystem store belongs to one host process. The host takes an exclusive lock on `locks/data-dir.lock` in the data directory before it opens the store and holds it until it exits, so a second host on the same directory refuses to start:
@@ -249,7 +251,7 @@ With OIDC, pipe in a token from your issuer instead. The command verifies what t
 | Exit | Meaning |
 |---|---|
 | 0 | Snapshot written and verified. |
-| 1 | Failed: an I/O error, a snapshot that fails verification, a server error. |
+| 1 | Failed: an I/O error, a snapshot that fails verification, a server error, or an interrupted restore or reset in the data directory. |
 | 2 | Usage or configuration: a bad flag, `--out` already exists, no `RESTACT_DATA_DIR`. |
 | 3 | Not available: PostgreSQL is configured, the server has no checkpoint endpoint, or the filesystem cannot lock. |
 | 4 | The server refused the bearer token (401 or 403). |

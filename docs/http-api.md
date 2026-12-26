@@ -1702,8 +1702,8 @@ From the moment a reset clears the host until the store is wiped, every request 
 `/openapi.json` and this route answers `503` `unavailable` with `Retry-After: 1` and the detail "the host is being
 reset; retry". So does a listing, a `?meta` read or an event subscription that is still running then.
 
-When the wipe fails, the host rebuilds its registry from what the store still holds, so property declarations keep
-applying. If it cannot list the store either, or the clear or the wipe stops unexpectedly, it answers every request
+When the wipe fails, this route answers `500` `internal`, with the reason in the server log only. The host
+rebuilds its registry from what the store still holds, so property declarations keep applying. If it cannot list the store either, or the clear or the wipe stops unexpectedly, it answers every request
 except the probes, discovery, `/openapi.json` and this route with `503` `unavailable` and `Retry-After: 1` until a reset
 wipes or a reconcile reads the store.
 

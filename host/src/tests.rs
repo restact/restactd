@@ -50,6 +50,8 @@ pub(crate) mod cors_registry_tests;
 #[cfg(test)]
 pub(crate) mod data_plane_query_tests;
 #[cfg(test)]
+pub(crate) mod fs_wipe_tests;
+#[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
 pub(crate) mod idem_lost_worker_tests;

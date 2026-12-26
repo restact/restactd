@@ -432,6 +432,17 @@ A call, a schedule or subscription create, or a `:verb` request answers `503` `u
 
 From the moment a reset clears the host until the store is wiped, the same requests answer `503` with `Retry-After: 1` and the detail "the host is being reset; retry", and so does a listing, a `?meta` read or an event subscription still running then. An ownership move other than a dry run, or a property write or a verb removal that would store something, answers the same from the time the reset has drained the running invocations until it returns. Send the request again.
 
+### A reset answers `500`, or a checkpoint refuses because of `store/state.wiped`
+
+`POST /admin/reset` answers `500` `internal` with the detail "the reset could not be completed". The reason is in the server log, on the `reset failed:` line. On the filesystem store it says one of two things:
+
+- `not reset:` this reset removed no object. Correct what the message names (permissions; a directory or a mount point in or at `store/state/` or `store/state.wiped/`; or one of the two on another filesystem than the store, which a btrfs subvolume counts as), keep the `store/state.wiped/` directory itself, then run the reset again.
+- `the objects are removed, but` the objects are gone and a later step failed; the message names the path. Verbs, schedules, grants and binary values can be partly removed, and object data can stay on disk in `store/state.wiped/`. Correct the cause, keep that directory itself, then restart the server, which removes the remaining object data. `POST /admin/reset` also clears the rest, and it deletes everything written since.
+
+While `store/state/` cannot be made, as on a full disk, object writes fail.
+
+`restactd checkpoint` with no server running refuses a data directory that holds `store/state.wiped/`. Clear what blocks inside that directory, if anything, keep the directory, which marks the interrupted reset, and start the server once. See [Storage and scaling](storage.md).
+
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 
 A call to a verb that worked before answers `503 unavailable` with `Retry-After`, or a write succeeds but its `onCreate`, `onChange` or `onDelete` hook logged a failure. The host keeps compiled components loaded only up to `RESTACT_LOADED_COMPONENTS_MAX_BYTES` and drops the least recently used for space, so a verb or hook that was dropped is loaded again at its next use. With the disk compile cache on that is a quick open that takes no compile slot. With `RESTACT_COMPILE_CACHE_DIR=off`, or the entry gone from disk, the reload compiles, takes a turn in the deploy queue and, if no slot comes free in time (its deadline less `RESTACT_COMPILE_CPU_SECONDS`, or half of the time it has left, whichever is longer), answers the same busy `503`; a hook that waited too long is logged and the write stays committed. Retry, then check the boot line `loaded components: up to N bytes per process; runners pinned: M bytes` against how many verbs you deploy and call (see [Performance](performance.md#sizing)); raise the variable, or turn the disk cache on. A reload is never charged to a fuel or call quota.

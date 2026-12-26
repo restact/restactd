@@ -1,7 +1,7 @@
 //! `restactd audit ancestry` (restact#392, ADR-0118 D11, ADR-0124): the read-only ancestry audit.
 //!
-//! The command opens the store the way an isolation worker does (`FsStore::open` or
-//! `pg::connect_worker`, which migrate nothing) but through `build_audit_executor`: the in-process
+//! The command opens the store without changing it (`FsStore::open_for_inspection` or
+//! `pg::connect_audit`, which migrate nothing) through `build_audit_executor`: the in-process
 //! coordinator whatever isolation the environment names, an in-memory page-token key, and no
 //! directory created. It takes no data-directory lock and starts no listener, so it runs beside a
 //! live server. A filesystem root is checked first, and a root missing `blobs/` or `state/` is
