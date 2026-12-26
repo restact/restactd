@@ -8382,9 +8382,7 @@ mod tests {
                 "edit",
                 verb_owned_by("alice", acl_pdef("title", PropScope::Instance, Subject::Public, Subject::Owner)),
             );
-            let mut attrs = BTreeMap::new();
-            attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-            exec.ctx.store.put_attrs("doc/1", &attrs).expect("seed");
+            put_protected(&exec, "doc/1", "alice", r#"{"read":["public"]}"#, &[]);
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
             let shared = BTreeMap::new();
             assert!(
@@ -12559,16 +12557,13 @@ mod tests {
         fn adr64_flag_off_editor_rewrite_of_marked_record_is_the_owners_alone() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor"); // inheritance OFF
-            seed(
-                &exec,
-                "ws",
-                "alice",
-                &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
-            );
+                                                                        // A marked write is refused with folder rules off, so the stored record is planted.
+            let marked = policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]);
+            put_protected(&exec, "ws", "alice", &marked, &[]);
             let mut rewrite = BTreeMap::new();
             rewrite.insert(
                 "$policy".to_string(),
-                serde_json::Value::from(policy_json(true, &["sub:bob"], &["sub:bob"], &["sub:bob"])),
+                serde_json::Value::from(policy_json(false, &["sub:bob"], &["sub:bob"], &["sub:bob"])),
             );
             assert!(matches!(exec.object_put("ws", &bob(), rewrite.clone(), None), Err(InvokeError::Forbidden(_))));
             exec.object_put("ws", &alice(), rewrite, None).expect("the owner may rewrite its record");
@@ -12688,10 +12683,15 @@ mod tests {
         fn object_directly_readable_matches_a_direct_get() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
+            // No `$policy`: readable by its owner alone.
+            let mut own_attrs = BTreeMap::new();
+            own_attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+            exec.object_put("own/1", &alice(), own_attrs, None).expect("put");
+            assert!(exec.ctx.object_directly_readable("own/1", &alice()));
+            assert!(!exec.ctx.object_directly_readable("own/1", &bob()));
+
             // Public object: readable by anyone.
-            let mut pub_attrs = BTreeMap::new();
-            pub_attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
-            exec.object_put("pub/1", &alice(), pub_attrs, None).expect("put");
+            put_protected(&exec, "pub/1", "alice", r#"{"read":["public"]}"#, &[("k", "v")]);
             assert!(exec.ctx.object_directly_readable("pub/1", &bob()));
 
             // Owner-only object: readable by its owner, not by a stranger.
@@ -12988,7 +12988,11 @@ mod tests {
                 let attrs = exec.ctx.store.get_attrs("dflt/x").unwrap();
                 exec.ctx.effective_object_policy("dflt/x", &attrs).pre_delete_read()
             };
-            assert_eq!(default_set.atoms(), [ReadAtom::Everyone], "the default policy's set names no one: [Everyone]");
+            assert_eq!(
+                default_set.atoms(),
+                [ReadAtom::Sub("alice".into())],
+                "the default policy's set names its owner"
+            );
         }
         /// Dedup and the `Everyone` collapse reach the set a policy produces.
         fn the_pre_delete_read_set_of_a_policy_is_deduplicated_and_collapses_on_public() {
@@ -13900,6 +13904,10 @@ mod tests {
         fn secret_seal_rule2_stamp_is_refused_for_a_non_owner_and_audited_restamped_for_the_owner() {
             let lines = capture_audit_lines(|| {
                 let (exec, backend) = exec_secrets();
+                // A folder that hands public read down, so alice reads the slot and is refused as a non-writer.
+                let folder = r#"{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":["read"]}"#;
+                let (parent, _) = MOUNT_PATH.rsplit_once('/').expect("nested");
+                put_protected(&exec, parent, "bob", folder, &[]);
                 seed(&exec, MOUNT_PATH, "bob", &[]); // legacy slot planted by bob
                 let err = seal_core(&exec, &alice(), MOUNT_PATH, b"v1").unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "got {err:?}");
@@ -14410,14 +14418,14 @@ mod tests {
         );
         match policy_json {
             Some(p) => put_protected(&exec, "doc/1", "alice", p, body),
-            None => {
-                let mut attrs = BTreeMap::new();
-                attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-                for (k, v) in body {
-                    attrs.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
-                }
-                exec.ctx.store.put_attrs("doc/1", &attrs).expect("seed");
-            }
+            // Anyone reads it, so a refused write is `forbidden`; only alice writes or deletes.
+            None => put_protected(
+                &exec,
+                "doc/1",
+                "alice",
+                r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#,
+                body,
+            ),
         }
         exec
     }

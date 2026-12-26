@@ -411,8 +411,10 @@ mod deploy_gate {
     fn gate_exec() -> (Arc<FaultStore>, WasmtimeExecutor) {
         let store = FaultStore::new(Arc::new(MemStore::new()));
         let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-        // alice owns an EXISTING object; bob owns nothing.
-        exec.object_put("gate/one", &principal("alice"), attrs(&[("k", "v")]), None).expect("seed");
+        // alice owns an EXISTING object; bob owns nothing and may read it, so a refusal to him is a 403.
+        let readers = r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+        let seeded = attrs(&[("k", "v"), ("$policy", readers)]);
+        exec.object_put("gate/one", &principal("alice"), seeded, None).expect("seed");
         (store, exec)
     }
 
