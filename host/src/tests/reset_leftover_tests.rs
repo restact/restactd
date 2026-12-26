@@ -1,5 +1,5 @@
-//! What a reset that failed after removing the objects, or before removing any, leaves of the registrations,
-//! and what a create or a sweep that waits for the wipe does. Fs and process isolation;
+//! What a reset that failed after removing the objects, or before removing any, leaves of the registrations
+//! and the event history, and what a create or a sweep that waits for the wipe does. Fs and process isolation;
 //! the fault is armed on the store under the host.
 //!
 //! One filter selects the file: `cargo test -p restactd --lib reset_leftover_tests`.
@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{oneshot, Semaphore};
 
+use crate::events::{Event, EventBus};
 use crate::registrations::SweepHook;
 use crate::store::{fs_store_root, FsStore, RegistrationRecord, Store, WipeFault};
 use crate::tests::reset_readiness_tests::{now, req, word_count, Ids, Spec, World, ENDS};
@@ -27,13 +29,18 @@ struct Rig {
 
 impl Rig {
     async fn new(name: &'static str, wc: &[u8]) -> Rig {
+        Self::with_log(name, wc, false).await
+    }
+
+    /// [`Rig::new`], with the event log on the store when `durable`.
+    async fn with_log(name: &'static str, wc: &[u8], durable: bool) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let fs = Arc::new(FsStore::open(fs_store_root(dir.path())).expect("open FsStore"));
         let isolated = (name == "proc").then(|| dir.path().to_path_buf());
         if isolated.is_some() {
             fs.page_token_key(&[7u8; 32]).expect("page token key");
         }
-        let spec = Spec { name, store: fs.clone(), isolated, inherit: false };
+        let spec = Spec { name, store: fs.clone(), isolated, inherit: false, durable };
         let w = World::host(spec, None, Ids::new(), wc);
         w.seed().await;
         Rig { w, fs, dir }
@@ -184,6 +191,76 @@ async fn a_subscription_is_gone_after_a_reset_that_failed_with_the_objects_remov
     none(problems);
 }
 
+// ---- event history ----------------------------------------------------------------------------------------
+
+/// The retained events of `topic` on `bus`.
+fn retained(bus: &EventBus, topic: &str) -> Vec<Event> {
+    bus.subscribe(topic, 0).0
+}
+
+fn seqs(events: &[Event]) -> Vec<u64> {
+    events.iter().map(|e| e.seq).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn event_history_is_cleared_by_a_reset_that_failed_with_the_objects_removed() {
+    let Some(wc) = word_count() else { return };
+    let mut problems = Vec::new();
+    for name in ["fs", "proc"] {
+        let r = Rig::new(name, &wc).await;
+        let (bus, topic) = (r.w.st.event_bus.clone(), r.w.path());
+        let before = bus.publish(&topic, "note", r#"{"m":"before"}"#);
+        let (replay, mut rx) = bus.subscribe(&topic, 0);
+        assert!(seqs(&replay).contains(&before.seq), "[{name}] precondition: retained");
+        r.failed_reset(WipeFault::Removal).await;
+        let left = seqs(&retained(&bus, &topic));
+        if !left.is_empty() {
+            problems.push(format!("[{name}] the topic still replays {left:?}"));
+        }
+        let open = rx.try_recv();
+        if !matches!(open, Err(TryRecvError::Closed)) {
+            problems.push(format!("[{name}] the receiver is not closed: {:?}", open.map(|e| e.seq)));
+        }
+        let after = bus.publish(&topic, "note", r#"{"m":"after"}"#);
+        assert!(after.seq > before.seq, "[{name}] sequence numbers go on: {} then {}", before.seq, after.seq);
+    }
+    none(problems);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_durable_event_log_is_cleared_by_a_reset_that_failed_with_the_objects_removed() {
+    let Some(wc) = word_count() else { return };
+    let r = Rig::with_log("fs", &wc, true).await;
+    let (bus, topic) = (r.w.st.event_bus.clone(), r.w.path());
+    let before = bus.publish(&topic, "note", r#"{"m":"before"}"#);
+    let reopened = EventBus::with_store(r.fs.clone());
+    assert!(seqs(&retained(&reopened, &topic)).contains(&before.seq), "precondition: the log is on the store");
+    r.failed_reset(WipeFault::Removal).await;
+    let after = bus.publish(&topic, "note", r#"{"m":"after"}"#);
+    let again = EventBus::with_store(r.fs.clone());
+    assert_eq!(seqs(&retained(&again, &topic)), [after.seq], "what a second bus on the store replays");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn event_history_stays_after_a_reset_that_removed_no_object() {
+    let Some(wc) = word_count() else { return };
+    for name in ["fs", "proc"] {
+        let r = Rig::new(name, &wc).await;
+        let (bus, topic) = (r.w.st.event_bus.clone(), r.w.path());
+        bus.publish(&topic, "note", r#"{"m":"before"}"#);
+        let (replay, mut rx) = bus.subscribe(&topic, 0);
+        assert!(!replay.is_empty(), "[{name}] precondition: retained");
+        r.failed_reset(WipeFault::SetAside).await;
+        assert_eq!(seqs(&retained(&bus, &topic)), seqs(&replay), "[{name}] the same replay");
+        let open = rx.try_recv();
+        assert!(
+            matches!(open, Err(TryRecvError::Empty)),
+            "[{name}] the receiver stays open: {:?}",
+            open.map(|e| e.seq)
+        );
+    }
+}
+
 // ---- a registry that cannot be read after the failure -----------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -296,4 +373,18 @@ async fn a_sweep_waiting_for_a_wipe_that_removes_the_schedule_fires_nothing() {
         r.held(&id, "schedule", &mut problems);
     }
     none(problems);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn requests_are_still_refused_when_a_failed_reset_clears_the_event_rings() {
+    let Some(wc) = word_count() else { return };
+    for name in ["fs", "proc"] {
+        let r = Rig::new(name, &wc).await;
+        let seen = Arc::new(Mutex::new(None));
+        let (exec, saw) = (r.w.st.exec.clone(), seen.clone());
+        r.w.st.event_bus.before_next_reset(move || *saw.lock().expect("seen") = Some(exec.restore_refusal().is_some()));
+        r.failed_reset(WipeFault::Removal).await;
+        assert_eq!(*seen.lock().expect("seen"), Some(true), "[{name}] cleared before requests are admitted again");
+        assert!(r.w.st.exec.restore_refusal().is_none(), "[{name}] the reset ends the refusal");
+    }
 }

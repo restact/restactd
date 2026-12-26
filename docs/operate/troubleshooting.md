@@ -443,7 +443,7 @@ From the moment a reset clears the host until the store is wiped, the same reque
 `POST /admin/reset` answers `500` `internal` with the detail "the reset could not be completed". The reason is in the server log, on the `reset failed:` line. On the filesystem store it says one of two things:
 
 - `not reset:` this reset removed no object. Correct what the message names (permissions; a directory or a mount point in or at `store/state/` or `store/state.wiped/`; or one of the two on another filesystem than the store, which a btrfs subvolume counts as), keep the `store/state.wiped/` directory itself, then run the reset again.
-- `the objects are removed, but` the objects are gone and a later step failed; the message names the path. Verbs, schedules, grants and binary values can be partly removed, and object data can stay on disk in `store/state.wiped/`. Correct the cause, keep that directory itself, then restart the server, which removes the remaining object data. `POST /admin/reset` also clears the rest, and it deletes everything written since.
+- `the objects are removed, but` the objects are gone and a later step failed; the message names the path. Verbs, schedules, grants and binary values can be partly removed, and object data can stay on disk in `store/state.wiped/`. Event history is cleared and open event streams end. Correct the cause, keep that directory itself, then restart the server, which removes the remaining object data. `POST /admin/reset` also clears the rest, and it deletes everything written since.
 
 While `store/state/` cannot be made, as on a full disk, object writes fail.
 

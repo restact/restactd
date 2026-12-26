@@ -79,7 +79,8 @@ process, delete the durable state, start the process"** — without restarting:
   FsStore index read-merge-write will faithfully re-index it. Closing this would need a global
   write lock the reference host deliberately does not have; the residue self-heals on the next
   reset and is acceptable for an operator/demo tool. After a 500 from a failed wipe step the store
-  serves either every object and `shared` value or none of them. On the filesystem store verbs,
+  serves either every object and `shared` value or none of them. When it serves none, the event rings
+  and the durable event log are empty and live SSE streams end. On the filesystem store verbs,
   schedules, grants and blobs may be partly removed, and the host runs only the schedules and
   subscriptions the store still holds; on PostgreSQL the whole wipe is one transaction. The operator
   corrects the cause the log names, then runs the reset again or, once the objects are gone, restarts

@@ -8509,6 +8509,12 @@ impl WasmtimeExecutor {
         self.ctx.event_bus.clone()
     }
 
+    /// Test seam: run on `bus`; a durable one is otherwise chosen from the environment at construction.
+    #[cfg(test)]
+    pub(crate) fn set_event_bus(&mut self, bus: Arc<crate::events::EventBus>) {
+        self.ctx.event_bus = bus;
+    }
+
     /// Both late-delivery terms for topics whose events were produced no earlier than `dated` (a run's reserved
     /// dispatch value): the deletion term against `deletion_mark` first, so a deleted topic gets no gap, then
     /// the authorization floor (ADR-0158 D7).
@@ -8906,9 +8912,9 @@ impl WasmtimeExecutor {
     }
 
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset
-    /// (ADR-0047). Order: registry, execution caches, store, then event rings. From the registry clear
-    /// until the rings are cleared every request but the exempt ones gets `503 unavailable` with
-    /// `Retry-After: 1`. The loaded-component cache drops every unpinned entry and ghost
+    /// (ADR-0047). Order: registry, execution caches, store, then event rings, which a failed wipe clears only when it
+    /// removed the objects. From the registry clear until the rings are cleared every request but the exempt ones
+    /// gets `503 unavailable` with `Retry-After: 1`. The loaded-component cache drops every unpinned entry and ghost
     /// but keeps the pinned runners; two caches deliberately SURVIVE: `runner_imports` (keyed by
     /// content hash of immutable bytes, so it can never serve wrong code, and it keeps the runners warm)
     /// and `locks` (an in-flight
@@ -8932,6 +8938,10 @@ impl WasmtimeExecutor {
             // The store may still hold records, and an empty registry applies none of their declarations
             // (ADR-0016): rebuild what is left while the reconcile guard is held.
             self.reindex_after_failed_wipe(floor);
+            // Events of removed objects go with them, before the refusal lifts.
+            if crate::store::objects_are_gone(&e) {
+                self.ctx.event_bus.reset();
+            }
             rebuild.settle();
             return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
         }

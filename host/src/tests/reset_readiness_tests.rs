@@ -143,6 +143,8 @@ pub(super) struct Spec {
     pub(super) isolated: Option<std::path::PathBuf>,
     /// Policy inheritance, through the test seam rather than the process environment.
     pub(super) inherit: bool,
+    /// Keep the event log on the host's store, as `RESTACT_DURABLE_EVENTS` does.
+    pub(super) durable: bool,
 }
 
 /// The shared parts of one PostgreSQL node; a local store makes its own.
@@ -183,7 +185,7 @@ impl World {
         if isolated.is_some() {
             store.page_token_key(&[7u8; 32]).expect("page token key");
         }
-        let mut w = Self::host(Spec { name, store, isolated, inherit }, None, Ids::new(), wc);
+        let mut w = Self::host(Spec { name, store, isolated, inherit, durable: false }, None, Ids::new(), wc);
         w._dir = dir;
         w.seed().await;
         w
@@ -206,6 +208,9 @@ impl World {
         )
         .expect("executor");
         exec.set_policy_inheritance(spec.inherit);
+        if spec.durable {
+            exec.set_event_bus(Arc::new(crate::events::EventBus::with_store(store.clone())));
+        }
         let bus = exec.event_bus();
         let isolated = spec.isolated.is_some();
         let exec: Arc<dyn Executor> = match spec.isolated {
@@ -1114,7 +1119,7 @@ async fn pg_nodes_with(wc: &[u8], inherit: bool) -> Option<(crate::pg::test_supp
     let node = |budget| {
         let pg = ts::connect_in(budget, &own_url).expect("connect the PostgreSQL test backend");
         let shared = Shared { coordinator: pg.coordinator, quotas: pg.quotas, shared: Some(pg.shared) };
-        let spec = Spec { name: "postgres", store: pg.store, isolated: None, inherit };
+        let spec = Spec { name: "postgres", store: pg.store, isolated: None, inherit, durable: false };
         World::host(spec, Some(shared), ids.clone(), wc)
     };
     let a = node(all.split(ts::POOLS_WEIGHT));
