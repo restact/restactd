@@ -10,7 +10,7 @@ summary: >-
 
 **Status.** Accepted. · **Amends:** ADR-0031, ADR-0062, ADR-0085, ADR-0087, ADR-0118, ADR-0158, ADR-0193, ADR-0199,
 ADR-0209 · **Feature token:** `object-read-inheritance` · **Driven by:** restactd#2707, restactd#2708 · **Relates to:**
-ADR-0027, ADR-0035, ADR-0099, ADR-0108, ADR-0159, ADR-0200, ADR-0201, ADR-0208, ADR-0224. The core draft (default, E6,
+ADR-0027, ADR-0035, ADR-0099, ADR-0108, ADR-0159, ADR-0200, ADR-0201, ADR-0208. The core draft (default, E6,
 `inherit`), the Objects and Events drafts, the feature registry and the token list of the x-restact schema change with
 it. No `wit/` and no stored-format change.
 
@@ -86,9 +86,7 @@ a create above another principal's object is refused `409` `ancestor-claim` when
 `readFrom`, the folder's path. `owner` in that list is the folder's owner. `&raw=1` shows what the object stores, as
 before. `?meta=access` answers for the caller and names no folder.
 
-**D9. `inherited`.** Where no marked anchor is above an object, the matcher `inherited` stands for the list that D2 would
-hand to it. The tokens `inherited-matcher` and `object-read-inheritance` are always advertised, and neither has a
-setting.
+**D9. Feature token.** `object-read-inheritance` is always advertised and has no setting.
 
 **D10. The host says what it does.** With authentication configured, one boot line states the default. A deploy that
 makes a verb a lifecycle hook answers with an entry in `warnings` when an object without a `$policy` at its pattern
