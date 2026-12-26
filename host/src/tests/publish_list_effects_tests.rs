@@ -501,11 +501,12 @@ impl World {
             panic!("[{}] control: {verb} never reached the meeting: {text}", self.name);
         }
         change.await;
-        assert!(!running.is_finished(), "[{}] control: {verb} still runs after the change", self.name);
+        let in_flight = !running.is_finished();
         let mut attrs = self.stored(&flag);
         attrs.insert("go".to_string(), "1".into());
         self.store.put_attrs(&flag, &attrs).expect("store write");
         self.gate.release(&flag);
+        assert!(in_flight, "[{}] control: {verb} still runs after the change", self.name);
         let out = lines(running.await.expect("call"));
         assert_eq!(out.last().map(String::as_str), Some("met"), "[{}] control: {verb} was held: {out:?}", self.name);
         out
@@ -721,10 +722,13 @@ async fn a_refused_publish_leaves_no_trace() {
             let mut tap = w.bus.tap_subscribe();
             let (_, mut live) = w.bus.subscribe(&room, 0);
 
-            // A run that commits its events late takes one number for itself (ADR-0158 D7), so the measure is an idle run.
+            // An isolated run and an HTTP verb each take one number for the run itself (ADR-0158 D7, ADR-0161 D10), so
+            // the measure is an idle run.
             let start = w.tick();
             assert_eq!(w.run("mal", forge, vec![]).await, Vec::<String>::new(), "{at} control: {forge} runs");
             let idle = w.tick() - start;
+            let own = u64::from(w.process || forge == "httpforge");
+            assert_eq!(idle, own, "{at} control: {forge}: what an idle run takes");
 
             let start = w.tick();
             let got = w.run("mal", forge, vec![publish(&room, "forged")]).await;
