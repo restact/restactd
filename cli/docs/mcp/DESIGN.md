@@ -835,8 +835,11 @@ likewise leaves `outputSchema` absent rather than fabricating one, and so does a
 with their `$ref`s rewritten to point into it (cycle-guarded, so a self-referential schema doesn't
 recurse forever), and a schema that is only a `$ref` to an object also gets `"type": "object"` at its root
 (MCP requires that of every `inputSchema`, and of an `outputSchema` before 2026-07-28); a `$ref` that
-points inside a component bundles the whole component; a non-local or otherwise-unresolvable `$ref` falls back to
-the permissive schema for that tool plus one stderr warning, rather than shipping a `tools/list` entry whose schema
+points inside a component bundles the whole component; the root of an `inputSchema` holds the members of the
+definition that a bare `$ref` leads to, because `__path` and `__query` are added there. A `$ref` with a constraint
+beside it, or to a definition that holds `$id`, `$anchor`, `$dynamicAnchor` or `$dynamicRef`, stays a reference; if
+that definition has `additionalProperties: false`, it still forbids `__path` and `__query`. A non-local or
+otherwise-unresolvable `$ref` falls back to the permissive schema for that tool plus one stderr warning, rather than shipping a `tools/list` entry whose schema
 silently doesn't validate. A non-object `requestBody` (an array or scalar input) also keeps the
 permissive schema: MCP's `tools/call` arguments are an object by construction, so there is no
 faithful way to advertise "the input is actually a bare array" through `inputSchema` — a genuine
