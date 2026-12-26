@@ -562,3 +562,83 @@ async fn pg_release_keeps_what_is_held_and_frees_what_is_not() {
     let _scope = scope(1);
     crate::tests::blob_gc_tests::release_guards(&|cap| node(&url, cap), &tag("gpg"));
 }
+
+/// The row version of the stored bytes: it changes whenever the row is written.
+async fn row_version(conn: &mut sqlx::PgConnection, sha: &str) -> String {
+    sqlx::query_scalar("SELECT xmin::text FROM blobs WHERE sha256 = $1").bind(sha).fetch_one(conn).await.unwrap()
+}
+
+async fn set_stored_bytes(conn: &mut sqlx::PgConnection, sha: &str, bytes: &[u8]) {
+    let done = sqlx::query("UPDATE blobs SET bytes = $2 WHERE sha256 = $1")
+        .bind(sha)
+        .bind(bytes)
+        .execute(conn)
+        .await
+        .expect("damage the row");
+    assert_eq!(done.rows_affected(), 1, "the row is there to damage");
+}
+
+fn reads_as(s: &dyn Store, sha: &str, want: &[u8]) -> bool {
+    matches!(s.get_blob_bounded(sha, 1 << 20), Ok(crate::store::BlobRead::Found(b)) if b == want)
+}
+
+/// Damaged forms of `bytes`, by name.
+fn damaged_forms(bytes: &[u8]) -> [(&'static str, Vec<u8>); 3] {
+    let mut same = bytes.to_vec();
+    same[0] ^= 1;
+    [
+        ("same length", same),
+        ("shorter", bytes[..bytes.len() - 1].to_vec()),
+        ("longer", [bytes, b"trailing".as_slice()].concat()),
+    ]
+}
+
+/// A second upload of the same bytes replaces a damaged row, and leaves a sound one unwritten.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_the_same_bytes_repair_a_damaged_data_blob() {
+    let Some(url) = url("pg_the_same_bytes_repair_a_damaged_data_blob") else { return };
+    let _scope = scope(1);
+    let t = tag("repair");
+    let s = node(&url, None);
+    let mut conn = raw(&url).await;
+    let mut failed = Vec::new();
+    for i in 0..3 {
+        let h = sc::blob(&t, &format!("h{i}"));
+        s.put_data_blob(&h.sha, &h.bytes, &sc::pin(&t, "first")).unwrap();
+        let version = row_version(&mut conn, &h.sha).await;
+        s.put_data_blob(&h.sha, &h.bytes, &sc::pin(&t, "sound")).unwrap();
+        assert_eq!(row_version(&mut conn, &h.sha).await, version, "the sound row was rewritten");
+
+        let (shape, damaged) = damaged_forms(&h.bytes)[i].clone();
+        set_stored_bytes(&mut conn, &h.sha, &damaged).await;
+        assert!(s.get_blob_bounded(&h.sha, 1 << 20).is_err(), "{shape}: setup: the row still reads");
+        s.put_data_blob(&h.sha, &h.bytes, &sc::pin(&t, "second")).unwrap();
+        if !reads_as(&*s, &h.sha, &h.bytes) {
+            failed.push(shape);
+        }
+    }
+    s.release_blob_pins(&sc::scope(&t), None).unwrap();
+    assert!(failed.is_empty(), "still damaged after the upload: {failed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_bytes_of_another_name_replace_no_data_blob() {
+    let Some(url) = url("pg_bytes_of_another_name_replace_no_data_blob") else { return };
+    let _scope = scope(1);
+    let t = tag("othername");
+    let s = node(&url, None);
+    let mut conn = raw(&url).await;
+    let h = sc::blob(&t, "h");
+    let other = sc::blob(&t, "other");
+    s.put_data_blob(&h.sha, &h.bytes, &sc::pin(&t, "first")).unwrap();
+    // Refusing and ignoring are both fine; only what is stored counts.
+    let _ = s.put_data_blob(&h.sha, &other.bytes, &sc::pin(&t, "second"));
+    assert!(reads_as(&*s, &h.sha, &h.bytes), "other bytes replaced a sound row");
+    for (shape, damaged) in damaged_forms(&h.bytes) {
+        set_stored_bytes(&mut conn, &h.sha, &damaged).await;
+        let version = row_version(&mut conn, &h.sha).await;
+        let _ = s.put_data_blob(&h.sha, &other.bytes, &sc::pin(&t, "third"));
+        assert_eq!(row_version(&mut conn, &h.sha).await, version, "{shape}: other bytes replaced a damaged row");
+    }
+    s.release_blob_pins(&sc::scope(&t), None).unwrap();
+}
