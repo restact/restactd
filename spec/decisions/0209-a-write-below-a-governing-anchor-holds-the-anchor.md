@@ -10,23 +10,22 @@ summary: >-
 # ADR-0209 — A write below a governing anchor holds the anchor (restactd#2262)
 
 **Status.** Accepted 2026-12-22 (Chris: the losing write is refused `409` `conflict` with nothing stored, and creations
-under one marked anchor take turns on the filesystem and in-memory stores; proposed 2026-12-21). Amended 2026-12-22 (restactd#2329): a creation also holds its missing parents, with a fold at 4
-segments; Chris Byrd approved the fix and the fold on 2026-12-22 · **Date:** 2026-12-21 · **Amends:** ADR-0199 (its open creation race), ADR-0118 (D1, D3, H7 and H7b) · **Feature token:** none;
+under one marked anchor take turns on the filesystem and in-memory stores; proposed 2026-12-21) · **Date:** 2026-12-21 · **Amends:** ADR-0199 (its open creation race), ADR-0118 (D1, D3, H7 and H7b) · **Feature token:** none;
 the rule is part of `object-policy-inheritance` · **Driven by:** restactd#2262, restactd#2329 · **Relates to:** ADR-0046, ADR-0050,
 ADR-0062, ADR-0072, ADR-0077, ADR-0085, ADR-0118, ADR-0185. No `wit/`, x-restact schema, draft or registry change.
 
 ## Context
 
 ADR-0199 refuses the `DELETE` of a marked anchor (`$policy` with `inherit: true`) while a stored descendant takes its
-policy from it. The delete walks the descendants and removes the anchor under the anchor's write lock. As ADR-0199 left
-it, two things let an object end up below a deleted anchor, with no policy, readable by anyone.
+policy from it. The delete walks the descendants and removes the anchor under the anchor's write lock. Without
+a lock on the anchor and a fresh index, two things let an object end up below a deleted anchor, with no policy, readable by anyone.
 
 - **The locks do not meet.** A creating write holds the new object's lock and not the anchor's. A creation that passed
   the anchor's `write` policy before the walk can store its object after the removal. Clearing a descendant's
   `$policy`, or removing the marker from an anchor nested below, races the delete the same way.
 - **The walk can read an old index.** The filesystem store caches the list of object paths and drops the cache when it
   writes, or when an isolation worker exits. A verb in a worker can create an object below the anchor and keep
-  running. Until that worker exits, the parent's walk does not see the object. No overlap of locks is involved, and the
+  running. Until that worker exits, a walk over the cached list in the parent does not see the object. No overlap of locks is involved, and the
   verb's author chooses how long the worker runs.
 
 The Objects draft says a server SHOULD make the check and the removal one step. It does not say what a write that
@@ -37,14 +36,14 @@ loses to the delete gets.
 These apply on a host with `RESTACT_POLICY_INHERITANCE` on. With it off, nothing changes.
 
 **D1. Which writes hold the anchor.** A write is newly governed when, comparing the stored attributes before and after
-it, either the object ends without a `$policy` and was absent or had one before, or the object was a marked anchor and
-no longer is. Such a write holds a lock on the nearest marked anchor above the object from before it re-checks that anchor
-until it is stored. Apart from a bound creation that ends up storing nothing (D2), no other write takes the anchor's lock: an
+it, either the object ends without a `$policy` and was absent or had one before, or the object was a marked anchor before
+and is not one after. Such a write holds a lock on the nearest marked anchor above the object from before it re-checks that anchor
+until it is stored. Apart from a bound creation that ends up storing nothing (D2), no other write takes the anchor's lock: not an
 ordinary update, a creation that carries its own `$policy`, a
-reown, and a creation with no marked anchor above it are as before. The rule covers the data plane, binary values, the
+reown, or a creation with no marked anchor above it. The rule covers the data plane, binary values, the
 `object` capability at both consistency levels, native verbs and seeding, in-process and in a worker.
 
-*Missing parents (restactd#2329).* On a host where the ancestor-creation guard (ADR-0118) is also on, a write that
+*Missing parents.* On a host where the ancestor-creation guard (ADR-0118) is also on, a write that
 creates an object also holds a shared lock on each parent path that has no stored object, up to its nearest marked
 anchor, or up to the root when there is none. A creation that carries its own `$policy` holds them too, without the
 anchor, and so does the first `seal` of a secret. The creation of such a parent holds the same lock exclusively, so the
@@ -80,7 +79,8 @@ neither the anchor nor any other object. A refusal the second pass finds on its 
 write made at the call answer it (`404`, `403`, `412`, governed creation's `403` included). At commit, an authorization
 refusal drops the write as any commit-time one does (the whole set under atomic invocation) and the call succeeds (a
 set holding a verb's delete answers `409` `conflict` instead, ADR-0208 D5). One by a declared property's `final` or
-`acl` ends the call instead, with `409` `property-final` or `403` `forbidden`, and none of the frame's buffered writes
+`acl` ends the call instead, with `409` `property-final` or `403` `forbidden`, and so does a property whose declaration
+moved between `instance` and `shared` during the call, with `503` `unavailable`; none of the frame's buffered writes
 commit (ADR-0046). A write made at the call gets the `409` as its own error, code `conflict`. When a verb's writes are committed after
 it returns, the `409` fails the invocation, as `ancestor-claim` does: the bound and `@shared` writes
 are dropped and an atomic set is discarded whole, while conditional writes that already landed stay. A native verb's
@@ -126,7 +126,7 @@ the index file on the filesystem store (two for a buffered verb delete) and noth
 - **Read the object before locking, then take both locks at once.** It adds a read to every update to save a pass on some
   creations.
 - **Lock every ancestor.** More locks, and no case that the anchor (D4) and the missing parents (D1) leave open.
-- **Take no parent lock,** as ADR-0118 D3 first decided. A marked parent and another principal's object below it could
+- **Take no parent lock.** A marked parent and another principal's object below it could
   both be stored, which no order of the two creations allows.
 - **Probe again after storing the parent.** The parent is readable and its event has gone out before it is undone.
 - **Refuse a path with too many segments or missing parents,** in place of the fold. To fit a stock PostgreSQL lock table

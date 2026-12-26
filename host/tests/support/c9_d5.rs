@@ -4,7 +4,7 @@
 //!
 //! **Label-key names are fixed HERE** (test-engineer decision, for the
 //! orchestrator to confirm): D5 names each label by concept ("verb route
-//! pattern", "topic class", "reason") and D4, amended per plan §6-5, admits
+//! pattern", "topic class", "reason") and D4 admits
 //! them. Where D4 already mints a key (`restact.verb.route`,
 //! `restact.caller.kind`, `restact.store.op`, …) that key is used verbatim;
 //! the §6-5 keys D4 did not yet spell are named `restact.<area>.<concept>`:

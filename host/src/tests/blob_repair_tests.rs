@@ -1,5 +1,5 @@
-//! Uploading code again repairs damaged stored bytes. The bytes are damaged in the filesystem store
-//! itself, so a repair is visible; the in-memory store checks no content address.
+//! Uploading code or a binary value again repairs damaged stored bytes. The bytes are damaged in the
+//! filesystem store itself, so a repair is visible; the in-memory store checks no content address.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use axum::http::StatusCode;
 
 use crate::coordinator::{Coordinator, InProcessCoordinator};
-use crate::store::{sha256_hex, BlobRead, FsStore, MemStore, Store};
+use crate::store::{sha256_hex, BlobPin, BlobRead, FsStore, MemStore, Store};
 use crate::tests::blob_read_tests::CountingStore;
 use crate::tests::multi_node_mem_tests::{comp, node, pair_on, send_full, stored_row, Node};
 use crate::wasm_exec::WasmtimeExecutor;
@@ -95,7 +95,7 @@ impl Write {
     }
 }
 
-fn store_at(dir: &Path) -> Arc<dyn Store> {
+pub(crate) fn store_at(dir: &Path) -> Arc<dyn Store> {
     Arc::new(FsStore::open(dir).expect("store"))
 }
 
@@ -104,27 +104,33 @@ fn lone_node(store: &Arc<dyn Store>) -> Node {
     node(store, &coord)
 }
 
-fn blob_file(dir: &Path, sha: &str) -> PathBuf {
+pub(crate) fn blob_file(dir: &Path, sha: &str) -> PathBuf {
     dir.join("blobs").join(format!("{sha}.wasm"))
 }
 
-/// How the stored file is damaged: other bytes in place, more bytes than the code, or a link to another file.
+/// How the stored file is damaged: fewer, as many or more bytes than the upload, or a link to another file.
 #[derive(Clone, Copy, Debug)]
-enum Shape {
+pub(crate) enum Shape {
     Short,
+    SameLength,
     Longer,
     Link,
 }
 
-const SHAPES: [Shape; 3] = [Shape::Short, Shape::Longer, Shape::Link];
+pub(crate) const SHAPES: [Shape; 4] = [Shape::Short, Shape::SameLength, Shape::Longer, Shape::Link];
 
 const LINK_TARGET: &[u8] = b"not a blob";
 
 /// Damage the stored file; the store must then refuse it.
-fn damage(dir: &Path, store: &Arc<dyn Store>, sha: &str, shape: Shape) {
+pub(crate) fn damage(dir: &Path, store: &Arc<dyn Store>, sha: &str, shape: Shape) {
     let path = blob_file(dir, sha);
     match shape {
         Shape::Short => std::fs::write(&path, b"damaged").expect("damage the blob"),
+        Shape::SameLength => {
+            let mut bytes = std::fs::read(&path).expect("read the blob");
+            bytes[0] ^= 1;
+            std::fs::write(&path, bytes).expect("damage the blob");
+        }
         Shape::Longer => {
             let mut bytes = std::fs::read(&path).expect("read the blob");
             bytes.extend_from_slice(b"trailing");
@@ -142,7 +148,7 @@ fn damage(dir: &Path, store: &Arc<dyn Store>, sha: &str, shape: Shape) {
 
 /// The repair replaced a planted link with a file and wrote nothing through it.
 #[track_caller]
-fn assert_replaced(dir: &Path, sha: &str, shape: Shape, label: &str) {
+pub(crate) fn assert_replaced(dir: &Path, sha: &str, shape: Shape, label: &str) {
     let meta = std::fs::symlink_metadata(blob_file(dir, sha)).expect("stat the blob");
     assert!(meta.is_file(), "{label}: the blob name is not a regular file");
     if matches!(shape, Shape::Link) {
@@ -151,7 +157,7 @@ fn assert_replaced(dir: &Path, sha: &str, shape: Shape, label: &str) {
 }
 
 #[track_caller]
-fn assert_stored(store: &Arc<dyn Store>, sha: &str, want: &[u8], label: &str) {
+pub(crate) fn assert_stored(store: &Arc<dyn Store>, sha: &str, want: &[u8], label: &str) {
     match store.get_blob_bounded(sha, 1 << 30) {
         Ok(BlobRead::Found(b)) => assert!(b == want, "{label}: the store holds other bytes"),
         other => panic!(
@@ -412,5 +418,166 @@ fn blob_repair_runner_cases() {
         registering_a_runner_replaces_its_damaged_bytes,
         one_start_brings_back_the_verbs_of_a_lost_runner,
         registering_a_sound_runner_leaves_its_file_alone,
+    );
+}
+
+/// The uploaded binary value. ASCII, so a response body compares byte for byte.
+const VALUE: &[u8] = b"a binary value, long enough for every damage shape to differ from it";
+
+fn put_value(n: &Node, who: &str, path: &str) -> (StatusCode, String) {
+    let uri = format!("/act/{path}");
+    let (s, _, body) = send_full(&n.st, who, "PUT", &uri, Some("application/octet-stream"), &[], VALUE.to_vec());
+    (s, body)
+}
+
+#[track_caller]
+fn assert_reads_back(n: &Node, path: &str, label: &str) {
+    let (s, _, body) = send_full(&n.st, "alice", "GET", &format!("/act/{path}"), None, &[], Vec::new());
+    assert_eq!(s, StatusCode::OK, "{label}: GET {path} after a successful upload");
+    assert!(body.as_bytes() == VALUE, "{label}: GET {path} answers other bytes");
+}
+
+/// alice stores the value at `bv/a`, and the stored file is damaged so that it no longer reads.
+fn damaged_value(shape: Shape) -> Damaged {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store_at(dir.path());
+    let node = lone_node(&store);
+    let (s, body) = put_value(&node, "alice", "bv/a");
+    assert_eq!(s, StatusCode::CREATED, "{shape:?}: setup upload: {body}");
+    let sha = sha256_hex(VALUE);
+    damage(dir.path(), &store, &sha, shape);
+    let (s, _, _) = send_full(&node.st, "alice", "GET", "/act/bv/a", None, &[], Vec::new());
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{shape:?}: control: the damaged value is served");
+    Damaged { dir, store, node, sha }
+}
+
+/// Runs `case` for every shape and names the ones that fail.
+fn every_shape(case: impl Fn(Shape)) {
+    let failed: Vec<Shape> = SHAPES
+        .into_iter()
+        .filter(|s| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case(*s))).is_err())
+        .collect();
+    assert!(failed.is_empty(), "failed shapes: {failed:?}");
+}
+
+fn the_same_value_over_a_damaged_copy_repairs_it() {
+    every_shape(|shape| {
+        let d = damaged_value(shape);
+        let (s, body) = put_value(&d.node, "alice", "bv/a");
+        assert_eq!(s, StatusCode::NO_CONTENT, "{shape:?}: {body}");
+        assert_reads_back(&d.node, "bv/a", &format!("{shape:?}"));
+        assert_replaced(d.dir.path(), &d.sha, shape, &format!("{shape:?}"));
+    });
+}
+
+fn the_same_value_on_another_object_repairs_both() {
+    every_shape(|shape| {
+        let d = damaged_value(shape);
+        let (s, body) = put_value(&d.node, "alice", "bv/b");
+        assert_eq!(s, StatusCode::CREATED, "{shape:?}: {body}");
+        assert_reads_back(&d.node, "bv/b", &format!("{shape:?}"));
+        assert_reads_back(&d.node, "bv/a", &format!("{shape:?}"));
+        assert_replaced(d.dir.path(), &d.sha, shape, &format!("{shape:?}"));
+    });
+}
+
+/// The store itself, with no write above it: the second upload's pin holds the repaired bytes, and they are
+/// reclaimed when it goes.
+fn a_repaired_blob_is_held_by_both_pins() {
+    every_shape(|shape| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_at(dir.path());
+        let sha = sha256_hex(VALUE);
+        store.put_data_blob(&sha, VALUE, &pin("first")).expect("first upload");
+        damage(dir.path(), &store, &sha, shape);
+        store.put_data_blob(&sha, VALUE, &pin("second")).expect("second upload");
+        store.release_blob_pins("repair", Some("first")).expect("release the first");
+        assert_stored(&store, &sha, VALUE, &format!("{shape:?}"));
+        assert_replaced(dir.path(), &sha, shape, &format!("{shape:?}"));
+        store.release_blob_pins("repair", Some("second")).expect("release the second");
+        assert!(!blob_file(dir.path(), &sha).exists(), "{shape:?}: an unreferenced, unpinned blob was kept");
+    });
+}
+
+fn pin(tree: &str) -> BlobPin {
+    BlobPin { scope: "repair".to_string(), tree: tree.to_string() }
+}
+
+#[test]
+fn blob_repair_value_cases() {
+    crate::tests::test_support::run_cases!(
+        the_same_value_over_a_damaged_copy_repairs_it,
+        the_same_value_on_another_object_repairs_both,
+        a_repaired_blob_is_held_by_both_pins,
+    );
+}
+
+/// An upload over a sound value rewrites nothing, and its pin still holds the bytes.
+fn the_same_value_over_a_sound_copy_leaves_the_file_alone() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store_at(dir.path());
+    let n = lone_node(&store);
+    assert_eq!(put_value(&n, "alice", "bv/a").0, StatusCode::CREATED);
+    let sha = sha256_hex(VALUE);
+    let path = blob_file(dir.path(), &sha);
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    std::fs::File::options().write(true).open(&path).expect("open").set_modified(old).expect("set mtime");
+    let ino = std::fs::metadata(&path).expect("stat").ino();
+    for (object, want) in [("bv/a", StatusCode::NO_CONTENT), ("bv/b", StatusCode::CREATED)] {
+        let (s, body) = put_value(&n, "alice", object);
+        assert_eq!(s, want, "{object}: {body}");
+        let now = std::fs::metadata(&path).expect("stat");
+        assert_eq!(now.ino(), ino, "{object}: the sound file was replaced");
+        assert_eq!(now.modified().expect("mtime"), old, "{object}: the sound file was rewritten");
+    }
+
+    store.put_data_blob(&sha, VALUE, &pin("held")).expect("a third upload");
+    for object in ["bv/a", "bv/b"] {
+        let (s, _, body) = send_full(&n.st, "alice", "DELETE", &format!("/act/{object}"), None, &[], Vec::new());
+        assert_eq!(s, StatusCode::NO_CONTENT, "{object}: {body}");
+    }
+    assert!(path.is_file(), "a pinned blob was reclaimed");
+    store.release_blob_pins("repair", Some("held")).expect("release");
+    assert!(!path.exists(), "an unreferenced, unpinned blob was kept");
+}
+
+/// A caller who may not write the object gets no repair out of it.
+fn a_caller_who_may_not_write_the_object_repairs_nothing() {
+    every_shape(|shape| {
+        let d = damaged_value(shape);
+        let before = std::fs::read(blob_file(d.dir.path(), &d.sha)).expect("read");
+        let (s, body) = put_value(&d.node, "bob", "bv/a");
+        assert_eq!(s, StatusCode::FORBIDDEN, "{shape:?}: {body}");
+        let after = std::fs::read(blob_file(d.dir.path(), &d.sha)).expect("read");
+        assert!(after == before, "{shape:?}: a refused caller changed the stored bytes");
+    });
+}
+
+/// Bytes that do not hash to the name never replace what is stored under it, sound or damaged.
+fn bytes_of_another_name_replace_nothing() {
+    every_shape(|shape| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_at(dir.path());
+        let sha = sha256_hex(VALUE);
+        let other = b"bytes that are not the named value";
+        store.put_data_blob(&sha, VALUE, &pin("first")).expect("first upload");
+        // Refusing and ignoring are both fine; only what is stored counts.
+        let _ = store.put_data_blob(&sha, other, &pin("second"));
+        assert_stored(&store, &sha, VALUE, &format!("{shape:?} sound"));
+        damage(dir.path(), &store, &sha, shape);
+        let before = std::fs::read(blob_file(dir.path(), &sha)).expect("read");
+        let _ = store.put_data_blob(&sha, other, &pin("third"));
+        let after = std::fs::read(blob_file(dir.path(), &sha)).expect("read");
+        assert!(after == before, "{shape:?}: other bytes replaced the damaged file");
+    });
+}
+
+#[test]
+fn blob_repair_value_guard_cases() {
+    crate::tests::test_support::run_cases!(
+        the_same_value_over_a_sound_copy_leaves_the_file_alone,
+        a_caller_who_may_not_write_the_object_repairs_nothing,
+        bytes_of_another_name_replace_nothing,
     );
 }

@@ -12,7 +12,7 @@ summary: >-
 **Status.** Accepted 2026-11-14 by Nathan Byrd, who also made the ruling it implements: option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. **Amends:** ADR-0024 sub-decision 4
 (the sentence that builtins looping natively never reach the handler, so a fuel-less host keeps its own
 wall-clock bound) and ADR-0167 (the residual risk "builtins that loop natively without polling still escape", and
-D1's unit: a tick now also counts native work, still deterministic for a script, an input, a runner build and a
+D1's unit: a tick also counts native work, still deterministic for a script, an input, a runner build and a
 hash seed ([a seeded engine](#a-seeded-engine))).
 **Feature token:** none (D9). **Driven by:** restactd#1349 and #906. **Relates to:** #207 (the weekly QuickJS
 watch), quickjs-ng PRs #1756, #1791, #1857 and #1871, and quickjs-ng issue #1856.
@@ -153,8 +153,8 @@ Facts the decision rests on:
 - **D10 — Both backends and every store are unaffected alike.** The in-process and process-isolation backends run
   the same runner component; no store is touched.
 - **D11 — The runner passes a pending exception through `js_to_pv`.** A failed `JSON.stringify` in the `object`
-  bindings propagates its exception; only a value with no JSON form is `invalid-input`. Today any failure,
-  including an uncatchable interrupt, becomes a catchable `invalid-input`.
+  bindings propagates its exception; only a value with no JSON form is `invalid-input`. Mapping every failure to
+  `invalid-input` would make an uncatchable interrupt catchable.
 - **D12 — Upstream is the exit.** The series is offered to quickjs-ng, coordinated on #1856 first, one PR per
   patch with `tests/bug1672`-style tests and callgrind numbers; a maintainer files them. A declined part stays in the series, rebased
   at each bump, with its reason in the README. When the series is empty, the vendored tree, the `[patch]` and the exclude go, and the check fails until they do.
@@ -226,7 +226,7 @@ names (ADR-0172 D5), so one deployed earlier keeps the unkeyed hash until it is 
 - **The uncatchable-stop guarantees matter on every host.** Allocation refusals and stack overflows are runner-level stops on
   restactd too, so patch 0104 and the runner's backstop (ADR-0179 D9) keep a stopped call from running on or acting through a host import.
 
-## Approval: named cost rows and controls
+## Named cost rows and controls
 
 The limits are held in `scripts/quickjs-differential-gate.sh`, gated as under Consequences. Each named row is over the
 default budget for the reason given:
@@ -293,7 +293,7 @@ Patch 0099's buffer grows by `realloc`, charged and polled per copy over 1 MiB (
   short-needle search, and for a global regexp replace with an empty replacement, whose matches unpatched QuickJS never
   charged; 2.5% on a 16-element input, where fixed per-call work dominates), except the named rows in `scripts/quickjs-differential-gate.sh`, up to 3.0%:
   `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6, `json_parse/2047` and `/2049` 2.5, `json_parse/100000`
-  2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 ([named rows](#approval-named-cost-rows-and-controls)). A row is gated on the
+  2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 ([named rows](#named-cost-rows-and-controls)). A row is gated on the
   overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses, so one layout
   moves a row's overhead by 1 to 1.5 points with no change to the code. The number of names in the runner moves the controls
   and the `json_parse` rows too, so those are measured with 32 counts of added names, 0 to 992 in steps of 32, at each

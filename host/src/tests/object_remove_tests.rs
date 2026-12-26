@@ -1,4 +1,4 @@
-//! ADR-0127 phase B: the verb tier. `object.remove(name)` and `object.remove-at(path, name)`
+//! ADR-0127, the verb tier. `object.remove(name)` and `object.remove-at(path, name)`
 //! (feature `object-remove`), the tombstones in both commit paths, and the `NativeCtx`
 //! equivalents. Written before the implementation.
 //!

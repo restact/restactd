@@ -380,7 +380,7 @@ impl NativeCtx {
     /// Ordered, prefix-scoped, ACL-filtered object query, run AS the caller. The
     /// platform's queryable surface for composing verbs (e.g. a native `feed:candidates`
     /// an uploaded `timeline:list` composes). Returns each readable object + an opaque,
-    /// SEALED continuation token when more remain (ADR-0071 amendment); pass it back as
+    /// SEALED continuation token when more remain (ADR-0071 A1); pass it back as
     /// `cursor` unchanged. A cursor this host did not issue for this exact query and caller
     /// is `InvocationError { code: "invalid-input" }`. So is a prefix the object listing refuses (a non-empty
     /// one without the trailing `/`, or one that cannot begin an object path); it reads nothing.

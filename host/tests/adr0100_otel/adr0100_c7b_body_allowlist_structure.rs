@@ -9,7 +9,7 @@
 //!   declared in `facade.rs` as `&[&str]`; every entry is a bare `TARGET_*`
 //!   identifier naming a `pub(crate) const` of that file — never a string
 //!   literal, never a path, never a macro; no duplicate; and each listed
-//!   const's doc comment records `body exported: path-free` (the amendment's
+//!   const's doc comment records `body exported: path-free` (D6's
 //!   listing rule). EXACT matching is pinned behaviourally in
 //!   `adr0100_c7b_inproc_appender.rs` (near-miss targets carry no body).
 //! - **Pin 4 (site inventory per listed target).** The set of listed

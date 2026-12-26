@@ -66,7 +66,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   ET="$(curl -gs -o /dev/null -D - -X GET "$B/act/users/alice/avatar" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
   code "[$label] conditional GET (If-None-Match → 304)" 304 -X GET -H "If-None-Match: $ET" "$B/act/users/alice/avatar"
   hdr  "[$label] 304 refreshes Cache-Control" "cache-control: private, max-age=3600" -X GET -H "If-None-Match: $ET" "$B/act/users/alice/avatar"
-  # ADR-0148 cell 9 (restact#252): a binary object's ETag is an opaque keyed tag covering its
+  # ADR-0148 (restact#252): a binary object's ETag is an opaque keyed tag covering its
   # `$policy` and content type, not the content hash.
   local eo="etag/bin" e0 e1 e2 asha
   asha="$(sha256sum "$TMP/avatar.png" | cut -d' ' -f1)"
@@ -637,7 +637,8 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
 
   printf 'tampered-bytes-that-do-not-hash-to-the-name' > "$f"
   reads "blob file corrupt (hash mismatch)" 500 500
-  cp "$TMP/dave.blob" "$f"
+  code "[$label] PUT the same bytes over the corrupt file" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/act/$obj"
+  reads "corrupt file replaced by the same upload" 200 200
 
   rm -f "$f"; mkdir "$f"
   # A directory in place of the blob file is not a stored blob: damage, like a link.

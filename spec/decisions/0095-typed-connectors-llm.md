@@ -118,7 +118,7 @@ used through a typed interface additionally carries (string values; JSON-encoded
 
 Absent means that the member has no value: the record does not store it, and no inherited value or declared default applies to it. A call is refused before anything is reserved, `egress-connector-invalid` for a connector and `budget-unconfigured` for a budget, when a member the host needs has a value the host may not read, whether the record stores it, an ancestor holds it or it is the declared default. The host never passes over such a value for a farther one or for the default. The answer does not name the member.
 
-**Budget binding is by owner equality** (amendment item 1). Both records carry their own `$policy` (D1 rule 1
+**Budget binding is by owner equality**. Both records carry their own `$policy` (D1 rule 1
 and D6's `budget-ungoverned` rule), so the effective `$owner` of each is its own stored `$owner`
 ([ADR-0062] resolution step 1), and the check is a **string equality on the two stored `$owner`
 values**. A connector with no `budget`, or whose budget `state` resolves to a different owner,
@@ -190,7 +190,7 @@ completion `text` is **opaque untrusted data** to the verb and to everything dow
 never interprets, parses or executes it, and a verb that renders it does so under the same
 presentation-catalog rules as any other string. The host stamps no provenance on a write that
 carries completion text, publishes nothing distinguishing about it, and cannot tell a later reader
-where the bytes came from (amendment item 5). Provenance and taint on the embedder's side of the boundary are
+where the bytes came from. Provenance and taint on the embedder's side of the boundary are
 the embedder's.
 
 ### D4 — Purity: the C2 rule extended to a new surface (ADR-0051 salvage 2)
@@ -212,7 +212,7 @@ applies to `object.set` and `event.publish`:
    by a later trap or refusal in the same invocation. The verb's object writes roll back; the spend
    does not, and the ledger row (D6) records it regardless.
 
-**The deploy-time refusal is a wasm-component-only mechanism** (amendment item 9). The 400 half applies only
+**The deploy-time refusal is a wasm-component-only mechanism**. The 400 half applies only
 to a **wasm-component module**, whose declared import set is a per-verb fact the deploy check
 (`validate_function_llm_purity`) can read. A **source-language (script) verb** compiles against a
 shared runner world: one binary's import set serves every verb of that language, so there is no
@@ -243,22 +243,21 @@ never an unrecorded spend.
 
 A connector's `budget` names a root path `<b>`. The host reads and writes exactly two things under
 it, both ordinary governed objects under the founding grammar: `<b>/state` (the CAS'd aggregate) and
-`<b>/ledger/<seq>` (rows). The reference implementation is `host/src/budget.rs`; code comments cite
-the rules below as "amendment item N" (items 1-9, marked where they appear) and "amendment §8"
-(the envelope and settlement rules; "§8 step N" and "§8 item N" both name the settlement steps).
+`<b>/ledger/<seq>` (rows). The reference implementation is `host/src/budget.rs`; code comments
+cite the settlement steps below as "D6 step N".
 
 **One shape, adopted by the embedder.** There is **one** `state` shape and **one** row shape, the
 ones below: usd micros as decimal-integer strings, the `totals` envelope, `subCeilings`, and rows at
-the pre-increment sequence (amendment item 2). An embedder that already keeps a ledger of another shape
+the pre-increment sequence. An embedder that already keeps a ledger of another shape
 (other member names, other units, another row-key discipline) **migrates to this shape** as the act
 of adopting the feature. "One spend plane" is a post-migration property, not an automatic
 consequence of turning the token on. The only latitude over the shape is that **the host places no
 meaning on `kind` values it did not write**; member names, units, the period discipline and the
 sequence discipline are host-read and not embedder-variable. One root with per-principal
 `subCeilings` is the anticipated layout, but the host neither knows nor enforces a budget's position
-in the tree (amendment item 7).
+in the tree.
 
-#### `<b>/state` and the `totals` envelope (§8)
+#### `<b>/state` and the `totals` envelope
 
 `<b>/state` is pre-created by the embedder (the host never creates it; absent is
 `budget-unconfigured`). It has two kinds of member, and the placement rule is the whole design: a
@@ -376,7 +375,7 @@ Reserve, reconcile, fold and release are each **one conditional merge of the sin
 representation the host just read, as `state`'s `$owner`, under the object write lock, [ADR-0061]),
 plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and retries from the top.
 
-1. **Reserve** (§8 item 1; the fold horizon's rationale is written once, at step 4). Read `state` as the owner; refuse `budget-unconfigured` if `totals` is
+1. **Reserve** (the fold horizon's rationale is written once, at step 4). Read `state` as the owner; refuse `budget-unconfigured` if `totals` is
    absent, not a JSON object, or lacks a usable `periodStart` or `nextLedgerSeq` (never defaulted: a
    defaulted `periodStart` invents a period and a defaulted sequence renumbers a ledger), or if a
    ceiling member is present but malformed (above), at every tier, or if the rollover arithmetic on
@@ -395,8 +394,8 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    cannot leak headroom. A reserve that cannot win its CAS within the call's wall budget is
    `unavailable` ([ADR-0094] D9, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): under the object write lock the two writers serialize, so this is
    starvation, not a new failure class.
-2. **Perform** (§8 item 2) the call ([ADR-0094] D5/D6/D7 machinery; the D3 adapter).
-3. **Reconcile** (§8 item 3). Before touching totals, read the row; if it is already terminal, return
+2. **Perform** the call ([ADR-0094] D5/D6/D7 machinery; the D3 adapter).
+3. **Reconcile**. Before touching totals, read the row; if it is already terminal, return
    with no CAS at all (this makes a released call's spend never re-examined, and closes two crash
    interleavings that would otherwise over-bill). Otherwise one CAS on `totals`, idempotent by the
    state that CAS itself commits, never by the row (which may be absent or whose write may fail),
@@ -415,7 +414,7 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    `cacheState`; `reconciledAt := now`). An upstream failure after the send with no usage block
    reconciles at the estimate: conservative, never zero. A folded row is not final: exactly one
    later reconcile overwrites its banked estimate with the real usage.
-4. **Fold** (§8 item 4; inside any reserve, before its own deltas). A reservation whose
+4. **Fold** (inside any reserve, before its own deltas). A reservation whose
    `reservedAt + 3 × RESTACT_EGRESS_MAX_WALL_MS ≤ now` is expired (a crash between steps 1 and 3).
    The 3× fold horizon is the send wall, plus reconcile's own CAS wall, plus one full wall of margin;
    a shorter horizon lets a concurrent fold and a landing reconcile double-bill the same call. For
@@ -428,7 +427,7 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    sets `reconciledAt`); a terminal row is not rewritten; a missing row leaves a ledger hole readers
    already tolerate. Fold never touches `calls`. Conservative by construction; the embedder's UI may
    show a folded row as such.
-5. **Release** (§8 item 5): the compensating path for a failure strictly *after* reserve opens a
+5. **Release**: the compensating path for a failure strictly *after* reserve opens a
    reservation but strictly *before* the first byte of the request leaves the socket (for example
    secret resolution failing). The call never happened as far as the counterparty is concerned, so
    it is released, not billed. The row is written terminal **first** (`usdMicros:"0"`, `calls:"0"`,
@@ -458,12 +457,12 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    ([ADR-0174](0174-llm-budget-keys-follow-the-owners-subject.md)). Because the
    use-grant is evaluated for the switched frame, an elevated verb that imports `llm` spends the
    *owner's* connector on behalf of **every principal its own `execute` list admits**: that list,
-   not the connector's `read` list, is the effective spend policy for calls through it (amendment item 4). An
+   not the connector's `read` list, is the effective spend policy for calls through it. An
    embedder deploys such verbs with an `execute` narrowed to exactly the principals it means to hand
    the credential to, and re-reads the list before adding an `llm` import to an existing elevated
    verb. Host behavior is the [ADR-0044] idiom working as designed.
 
-#### Rollover (amendment item 3)
+#### Rollover
 
 Rollover is a property of the object, so **every writer applies it**: the host on a reserve, and the
 embedder on any of its own CAS'd writes to `<b>/state`. Any writer that observes `now ≥ periodStart +
