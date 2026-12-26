@@ -754,7 +754,7 @@ async fn write_rules_char_put_members_exact() {
         (
             "$policy unknown matcher",
             r#"{"$policy":{"read":["zzz:x"]}}"#.into(),
-            "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)",
+            "'$policy' list 'read' holds an unrecognized subject matcher, or one without its name (use public/owner/sub:/role:/group:/scope:/claim:/prop:)",
             false,
         ),
         ("$owner empty", r#"{"$owner":""}"#.into(), "'$owner' must be a non-empty subject string", false),

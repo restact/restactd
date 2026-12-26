@@ -816,6 +816,7 @@ fn plan_cases() -> Vec<Case> {
             "malformed $policy",
             json!({ "object": "sdbad/o", "members": { "$policy": { "read": "not-a-matcher:" } } }),
         ),
+        entry("$policy without read", json!({ "object": "sdbad/o", "members": { "$policy": { "write": ["owner"] } } })),
         entry("bad produces", with(verb("sdbad:a"), "produces", json!("not a media type"))),
         entry("bad calls entry", with(verb("sdbad:a"), "calls", json!(["!!"]))),
         entry("empty calls element", with(verb("sdbad:a"), "calls", json!([""]))),

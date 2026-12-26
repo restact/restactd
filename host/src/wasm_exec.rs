@@ -495,6 +495,9 @@ pub(crate) struct ExecCtx {
     /// ungoverned branch byte-identical to before this ADR. Read once here (like
     /// `policy_inheritance`); the same env reaches the isolation worker at spawn.
     governed_creation: bool,
+    /// `RESTACT_CREATION_ALLOW` (ADR-0085 D8): who may create where no anchor governs; `None` is no limit. An
+    /// isolation worker reads the same variable.
+    creation_allow: Option<Vec<crate::policy::Subject>>,
     /// The ancestor-creation guard (restact#292): computed once by the server from
     /// `auth && (coupled binding || policy inheritance)` and handed to every isolation worker
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
@@ -2520,7 +2523,7 @@ fn instance_gates(
     // plane; a no-op without a governing anchor.
     let (mut anchor, mut missing) = (None, Vec::new());
     if !fresh.contains_key("$owner") {
-        let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false);
+        let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false, false);
         if let Err(e) = gate.map(|g| (anchor, missing) = g) {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
             // path (directly, or via a guest-composed route)
@@ -3152,7 +3155,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 if let Err(e) = ctx
                     .write_path_refusal(op, &authz)
                     .and_then(|()| {
-                        ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"))
+                        ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"), false)
                             .map(|g| (anchor, missing) = g)
                     })
                     // An unresolvable policy is a store fault, answered before the grant rules in the
@@ -8856,6 +8859,12 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_governed_creation(&mut self, on: bool) {
         self.ctx.governed_creation = on;
+    }
+
+    /// Test seam for `RESTACT_CREATION_ALLOW`, without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_creation_allow(&mut self, list: Option<Vec<crate::policy::Subject>>) {
+        self.ctx.creation_allow = list;
     }
 
     /// Override the per-tenant fuel/calls quota caps (ADR-0089's deploy-metering
