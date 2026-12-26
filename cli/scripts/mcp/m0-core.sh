@@ -1079,7 +1079,7 @@ run_forge_loop_demo
 # M3 update (ADR-0054, cli/scripts/mcp/m6-advertised-openapi.sh): "no RESTACT_MCP_OPENAPI" is no longer
 # a full regression to the fully-permissive schema — the reference host unconditionally serves
 # its own generated /openapi.json, which `openapi::resolve`'s chain now finds even with no env
-# override. Round 2 below was updated accordingly (outputSchema present, spec resource listed);
+# override. Round 2 below asserts what that document gives (no outputSchema, spec resource listed);
 # see m6-advertised-openapi.sh for the suite dedicated to the resolution chain itself.
 
 
@@ -1459,23 +1459,17 @@ m5_run_suite() {
   assert_openapi_startup_fails_fast "$garbage_file" "$garbage_file (unparseable file)"
   rm -f "$garbage_file"
 
-  ### Round 2 — no RESTACT_MCP_OPENAPI, same host, same route: NOT a regression to fully
-  ### permissive anymore (M3/ADR-0054 — see cli/scripts/mcp/m6-advertised-openapi.sh for the
-  ### suite dedicated to this): the reference host unconditionally advertises + serves its
-  ### own generated /openapi.json, so `openapi::resolve`'s chain finds THAT even with no
-  ### env override configured. demo__greet's inputSchema stays permissive-SHAPED (the
-  ### host's own generated document uses a permissive schema for every verb — ADR-0054's
-  ### own known, separately-tracked gap, SPEC-GAPS (a)), but outputSchema is now PRESENT
-  ### (the reliable enriched/unenriched signal — see m6's own module doc) where it used to
-  ### be absent pre-M3. ###################################################################
+  ### Round 2 — no RESTACT_MCP_OPENAPI, same host, same route: the host's own generated document
+  ### gives a verb that declares no schema a placeholder ("any object"), which says nothing about
+  ### the result, so the tool keeps the permissive inputSchema and advertises no outputSchema. ###
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="demo__greet")) as $t
-      | ($t.inputSchema.additionalProperties == true) and ($t.outputSchema != null)
+      | ($t.inputSchema.additionalProperties == true) and ($t.outputSchema == null)
     ' >/dev/null 2>&1; then
-    ok "no RESTACT_MCP_OPENAPI: demo__greet keeps a permissive-SHAPED schema, but outputSchema is now present (enriched from the host's own advertised /openapi.json, M3)"
+    ok "no RESTACT_MCP_OPENAPI: demo__greet keeps the permissive inputSchema and gets no outputSchema from the host's placeholder"
   else
     bad "no-RESTACT_MCP_OPENAPI schema check failed ($BODY)"
   fi
@@ -1631,20 +1625,12 @@ m5_run_suite
 # started while the host is down degrades gracefully and then picks up the document on its own,
 # lazily, the moment the host comes up and a client calls tools/list again — no restart needed.
 #
-# Distinguishing "enriched" from "not enriched" here is subtler than in m5-affordances.sh:
-# the reference host's OWN generated /openapi.json deliberately uses PERMISSIVE per-verb
-# schemas for every route (ADR-0054's known, separately-tracked gap — see openapi_doc.rs's
-# module doc), so an enriched tool's inputSchema can look identical in SHAPE to the bridge's
-# own unenriched fallback (`{"type":"object","additionalProperties":true}`). The reliable
-# signal is `outputSchema`: `tools::build_catalog` only ever sets it when SOME document (host-
-# generated or operator-supplied) described a 200 response for that route at all — the
-# unenriched fallback has no `outputSchema` key whatsoever (see tools.rs's
-# `discovered_route_falls_back_to_permissive_schema_when_lookup_misses` unit test). So round 1
-# below asserts `outputSchema != null` rather than a non-permissive shape. Round 2 (env
-# override) uses the SAME `fixtures/m5.openapi.yaml` fixture m5-affordances.sh already
-# relies on, whose demo:greet DOES have a non-permissive inputSchema (a real `name: string`
-# property) — a shape the host's own generated document could never produce, so seeing it
-# proves the env doc won, not the advertised one.
+# The reference host's generated document gives a verb that declares no schema a placeholder, from
+# which the bridge takes no `outputSchema`. So the hosts here start with RESTACT_OPENAPI_SPEC
+# (ADR-0055), a base document that describes demo:greet's and mine:priv's responses with an
+# `advertised` property: a tool whose `outputSchema` has it was enriched from the document the host
+# advertises. Round 2 (env override) uses `fixtures/m5.openapi.yaml`, whose demo:greet has a real
+# `name: string` input and no `advertised` output, so its shape proves the env document won.
 
 
 # Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
@@ -1666,12 +1652,18 @@ GREET_JS='function invoke(input) {
 
 m6_run_suite() {
   js_runner_or_fail || return 0
+  local spec
+  spec=$(mktemp "${TMPDIR:-/tmp}/m6-advertised.XXXXXX")
+  jq -n '
+    def op: {get: {responses: {"200": {description: "ok", content: {"application/json": {schema:
+      {type: "object", properties: {advertised: {type: "string"}}}}}}}}};
+    {openapi: "3.1.0", info: {title: "m6", version: "1"}, paths: {"/act/demo:greet": op, "/act/mine:priv": op}}' >"$spec"
   say "M6 — the bridge resolves its OpenAPI enrichment doc from the server itself (ADR-0054)"
 
   ### Round 1 — no RESTACT_MCP_OPENAPI at all: enrichment sourced from the host's own
   ### discovery-advertised /openapi.json ######################################################
 
-  start_host || { bad "start_host failed to start"; return 0; }
+  start_host RESTACT_OPENAPI_SPEC="$spec" || { bad "start_host failed to start"; return 0; }
   deploy_js "demo:greet" function "" "" "$GREET_JS"
   if [ "$RC" = 201 ]; then ok "seed demo:greet (201)"; else bad "seed demo:greet ($RC): $BODY"; fi
 
@@ -1696,15 +1688,12 @@ m6_run_suite() {
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   mcp_req tools/list '{}'
-  # 1. demo__greet carries an outputSchema even though NO RESTACT_MCP_OPENAPI is configured —
-  # the only source that could have produced one is the host's own discovery-advertised
-  # /openapi.json (see the module doc for why outputSchema-present, not schema shape, is the
-  # reliable enriched/unenriched signal here).
+  # 1. demo__greet carries the advertised document's outputSchema with NO RESTACT_MCP_OPENAPI configured.
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="demo__greet")) as $t
-      | $t.outputSchema != null
+      | $t.outputSchema.properties.advertised.type == "string"
     ' >/dev/null 2>&1; then
-    ok "no RESTACT_MCP_OPENAPI: demo__greet is enriched (outputSchema present) from the host's own advertised /openapi.json"
+    ok "no RESTACT_MCP_OPENAPI: demo__greet is enriched from the host's own advertised /openapi.json"
   else
     bad "no RESTACT_MCP_OPENAPI: demo__greet should be enriched from the discovery-advertised doc ($BODY)"
   fi
@@ -1716,8 +1705,7 @@ m6_run_suite() {
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_OPENAPI="$FIXTURE"
   mcp_req tools/list '{}'
   # 2. demo__greet's inputSchema matches the FIXTURE's real shape (a `name: string` property) —
-  # a shape the host's own generated document (permissive-only, by design) could never produce,
-  # so seeing it proves the env-configured doc took priority over the advertised one.
+  # a shape the advertised document does not have, so seeing it proves the env-configured doc took priority over the advertised one.
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="demo__greet")) as $t
       | ($t.inputSchema.additionalProperties != true)
@@ -1755,17 +1743,17 @@ m6_run_suite() {
   fi
 
   # Now bring the host up (fresh data dir/process — same as any other round) and seed it.
-  start_host || { bad "start_host failed to start"; return 0; }
+  start_host RESTACT_OPENAPI_SPEC="$spec" || { bad "start_host failed to start"; return 0; }
   deploy_js "demo:greet" function "" "" "$GREET_JS"
   if [ "$RC" = 201 ]; then ok "seed demo:greet on the now-up host (201)"; else bad "seed demo:greet ($RC): $BODY"; fi
 
   mcp_req tools/list '{}'
   # 5. THE SAME bridge session's SECOND tools/list call now succeeds AND shows demo__greet
-  # enriched (outputSchema present) — lazy re-resolution picked up the document the moment the
+  # enriched — lazy re-resolution picked up the document the moment the
   # host came up, with no bridge restart in between.
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="demo__greet")) as $t
-      | $t.outputSchema != null
+      | $t.outputSchema.properties.advertised.type == "string"
     ' >/dev/null 2>&1; then
     ok "host-up-late: the SAME bridge session's next tools/list lazily resolves and enriches demo__greet"
   else
@@ -1781,7 +1769,7 @@ m6_run_suite() {
 
   local owner_jwt
   owner_jwt=$(mint_sub alice)
-  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
+  start_host RESTACT_OPENAPI_SPEC="$spec" RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
   req PUT "$BASE/act/mine" '{"s":"anchor"}' "$owner_jwt"
   is_2xx || bad "create mine object as alice ($RC): $BODY"
   deploy_js "mine:priv" function "" "$owner_jwt" 'function invoke() { return { ok: true }; }'
@@ -1791,9 +1779,9 @@ m6_run_suite() {
   mcp_req tools/list '{}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="mine__priv")) as $t
-      | $t.outputSchema != null
+      | $t.outputSchema.properties.advertised.type == "string"
     ' >/dev/null 2>&1; then
-    ok "owner bearer: mine__priv is listed AND enriched (outputSchema present) from the caller's own /openapi.json"
+    ok "owner bearer: mine__priv is listed AND enriched from the caller's own /openapi.json"
   else
     bad "owner bearer: mine__priv should be enriched from the owner's own document ($BODY)"
   fi
@@ -1808,6 +1796,7 @@ m6_run_suite() {
   fi
   mcp_stop
   stop_host
+  rm -f "$spec"
   section_done m6_run_suite
 }
 

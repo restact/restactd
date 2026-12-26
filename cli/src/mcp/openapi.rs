@@ -265,6 +265,9 @@ fn resolved_schema_is_object(resolved: &Value) -> bool {
 /// always plain `application/json`. No "first entry" fallback for output (brief: "else
 /// None") — an unrecognized-media-type response is common (any `produces` value) and
 /// not worth guessing at.
+///
+/// A client may check a result against this schema, so a response that is not an object, and the
+/// host's own placeholder for a verb that declares no output, give none.
 fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>> {
     let content = op.get("responses")?.get("200")?.get("content")?.as_object()?;
     let schema = pick_content(content, &["application/restact+json", "application/json"], false)?;
@@ -276,7 +279,16 @@ fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>
         );
         None
     })?;
+    if !resolved_schema_is_object(&resolved) || is_undeclared_placeholder(&resolved) {
+        return None;
+    }
     resolved.as_object().map(|obj| Arc::new(obj.clone()))
+}
+
+/// The schema a host's generated document gives every verb that declares none (ADR-0054). The verb
+/// may return any value, so it is not a promise of an object.
+fn is_undeclared_placeholder(schema: &Value) -> bool {
+    *schema == serde_json::json!({"type": "object", "additionalProperties": true})
 }
 
 /// Pick a `{content}` map's schema by media-type preference, falling back to the first
@@ -843,6 +855,42 @@ mod tests {
         let wc = index.lookup("docs/{id}:wordCount", VerbKind::Function).unwrap().input.as_ref().unwrap();
         assert_eq!(wc["properties"]["options"]["$ref"], "#/$defs/CountOptions");
         assert!(wc["$defs"]["CountOptions"]["properties"]["caseSensitive"].is_object());
+    }
+
+    /// An `outputSchema` is a promise a client may check a result against, so only a response the
+    /// document really describes as an object gives one.
+    #[test]
+    fn only_a_described_object_response_gives_an_output_schema() {
+        let output = |schema: Value| {
+            let doc = serde_json::json!({
+                "paths": {"/act/x:y": {"get": {
+                    "x-restact-verb": {},
+                    "responses": {"200": {"content": {"application/json": {"schema": schema}}}}
+                }}},
+                "components": {"schemas": {
+                    "Obj": {"type": "object", "properties": {"a": {"type": "string"}}},
+                    "List": {"type": "array", "items": {"type": "string"}}
+                }}
+            });
+            SchemaIndex::build(&doc).lookup("x:y", VerbKind::Function).and_then(|s| s.output.clone())
+        };
+        for none in [
+            serde_json::json!({"type": "object", "additionalProperties": true}),
+            serde_json::json!({"type": "array", "items": {}}),
+            serde_json::json!({"type": "string"}),
+            serde_json::json!({"type": ["object", "null"]}),
+            serde_json::json!({}),
+            serde_json::json!({"$ref": "#/components/schemas/List"}),
+        ] {
+            assert_eq!(output(none.clone()), None, "{none}");
+        }
+        for some in [
+            serde_json::json!({"type": "object"}),
+            serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}),
+            serde_json::json!({"$ref": "#/components/schemas/Obj"}),
+        ] {
+            assert!(output(some.clone()).is_some(), "{some}");
+        }
     }
 
     #[test]
