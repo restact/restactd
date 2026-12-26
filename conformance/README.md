@@ -96,7 +96,9 @@ applies only to the table.
   fails in every case.
 - **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
   missing `errors` entry is a warning); an upload without `kind` is refused and deploys nothing, for a new verb and
-  over a deployed one (`OPT/DEPLOY-KIND-REQUIRED`); a verb property refuses and names a query parameter nobody defined
+  over a deployed one (`OPT/DEPLOY-KIND-REQUIRED`); an upload without `lang` is in the language of its
+  `Content-Type`, and one with neither is refused `415` and deploys nothing (`OPT/DEPLOY-LANGUAGE`, whose script
+  leg needs `text/javascript` in `acceptedSourceLanguages`); a verb property refuses and names a query parameter nobody defined
   (`CORE/VPROP-QUERY`: a `GET` of each property whose `OPTIONS` lists it and that answers `200`, and, with
   `code-management` and `verb-reference-deployment`, where `OPTIONS` lists them, the `PUT` of a verb's policy, which
   must stay as it was where it can be read, and the `DELETE` of its code, after which the verb must still run; a

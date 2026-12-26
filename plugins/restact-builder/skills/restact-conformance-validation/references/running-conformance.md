@@ -131,7 +131,8 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   fails in every case.
 - **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
   missing `errors` entry is a WARN); an upload without `kind` is refused and deploys nothing
-  (`OPT/DEPLOY-KIND-REQUIRED`); a verb property refuses and names a query parameter nobody defined, on the `GET` of
+  (`OPT/DEPLOY-KIND-REQUIRED`); an upload without `lang` is in the language of its `Content-Type`, and one with
+  neither is refused `415` (`OPT/DEPLOY-LANGUAGE`); a verb property refuses and names a query parameter nobody defined, on the `GET` of
   each property the server serves and, with the reference upload and where `OPTIONS` lists them, on the `PUT` of a
   verb's policy, which must not change, and the `DELETE` of its code
   (`CORE/VPROP-QUERY`; a missing `errors` entry is a WARN); on the verb-property plane `%7Bid%7D` names the wildcard

@@ -155,7 +155,7 @@ return one declares itself an HTTP verb and answers `400` or `422` with a JSON b
 cargo component build --release
 # component lands in target/wasm32-wasip1/release/<crate>.wasm
 
-curl -X POST --data-binary @target/wasm32-wasip1/release/word_count.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip1/release/word_count.wasm \
   'localhost:8080/act/modules?verb=docs:wordCount&kind=function'        # -> 201
 ```
 
@@ -455,7 +455,7 @@ let counted = call_verb("docs:wordCount", text.as_bytes())
 
 ```sh
 # declare the call graph with ?calls=
-curl -X POST --data-binary @summarize.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @summarize.wasm \
   'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount'
 ```
 
@@ -536,9 +536,8 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 
 The JavaScript runner also provides `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto.getRandomValues`, `crypto.randomUUID`, `self`, `navigator.userAgent` and `reportError`, which bridge to nothing and need no grant; [Write verbs in JavaScript](guides/javascript.md#web-platform-globals) has their limits and the names left out (`fetch`, timers, `Buffer`, `crypto.subtle`, streams).
 
-Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
-declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
-the `Content-Type` selects it:
+Deploy the source the same way as a component. The `Content-Type` declares the
+language. On `POST /act/modules` a `lang` query parameter, when sent, decides instead:
 
 ```sh
 # As a new route (POST /act/modules), declaring the source language:
@@ -730,9 +729,8 @@ it must be a string, and `None` is not a string: unlike `set_at_if` and `query`,
 object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
 also throws on a missing or non-string argument.
 
-Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
-declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
-the `Content-Type` selects it:
+Deploy the source the same way as a component. The `Content-Type` declares the
+language. On `POST /act/modules` a `lang` query parameter, when sent, decides instead:
 
 ```sh
 # As a new route (POST /act/modules), declaring the source language:
@@ -1032,7 +1030,7 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
 
 ## Language-agnostic uploads
 
-WASM is the substrate, but the upload declares the source language (`?lang=` on `POST /act/modules`, `Content-Type` on a `PUT …/code`) and the host
+WASM is the substrate, but the upload declares the source language (its `Content-Type`, or `?lang=` on `POST /act/modules`) and the host
 decides how to store and run it: either compiling the source to a component, or storing it and
 interpreting it through a host-provided runtime component:
 

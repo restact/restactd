@@ -10350,6 +10350,47 @@ fn deploy_kind_required(c: &Client, ns: &str) -> Result<(), String> {
     Ok(())
 }
 
+const NO_LANGUAGE: &str = "When both are absent, the server MUST refuse the upload with `415` (`unsupported-language`)";
+
+/// Core "The reference upload": without `lang` the `Content-Type` declares the source language, and an upload with
+/// neither deploys nothing.
+fn deploy_language_check(c: &Client) -> Result<(), String> {
+    let ns = format!("conflang{}", run_uid());
+    let outcome = deploy_language(c, &ns);
+    // `none` is held only by a server that wrongly accepted the deploy.
+    let made = ["wasm", "js", "none"].map(|v| format!("/act/{ns}:{v}/code"));
+    remove_fixtures(c, &[], &made.each_ref().map(String::as_str));
+    outcome
+}
+
+fn deploy_language(c: &Client, ns: &str) -> Result<(), String> {
+    let wc = fixture("RESTACT_FIX_WC")?;
+    let upload = |verb: &str, headers: &[(&str, &str)], body: &[u8]| {
+        c.send("POST", &format!("/act/modules?verb={ns}:{verb}&kind=function&wall_ms=30000"), headers, Some(body))
+    };
+    let call = |verb: &str| c.send("GET", &qin(&format!("/act/{ns}:{verb}"), "one two"), &[], None);
+
+    let wasm = upload("wasm", &[("content-type", "application/wasm")], &wc)?;
+    deploy_replaced(&wasm).map_err(|e| format!("a component sent as application/wasm without lang: {e}"))?;
+
+    let discovery = c.send("GET", "/.well-known/restact", &[], None)?;
+    let languages = json_of(&discovery)["service"]["acceptedSourceLanguages"].clone();
+    if languages.as_array().is_some_and(|a| a.iter().any(|l| l == "text/javascript")) {
+        let source = br#"function invoke(i){ return "typed"; }"#;
+        let js = upload("js", &[("content-type", "text/javascript")], source)?;
+        deploy_replaced(&js).map_err(|e| format!("a script sent as text/javascript without lang: {e}"))?;
+        let got = call("js")?;
+        status(&got, 200)
+            .and_then(|_| contains(&got.body, "typed"))
+            .map_err(|e| format!("the script deployed by its Content-Type does not run: {e}"))?;
+    }
+
+    let none = upload("none", &[], &wc)?;
+    vnd_problem(&none, 415, "unsupported-language")
+        .map_err(|e| format!("an upload with neither lang nor a Content-Type: \"{NO_LANGUAGE}\"; {e}"))?;
+    status(&call("none")?, 404).map_err(|e| format!("an upload refused for its language still deployed the verb: {e}"))
+}
+
 /// Core "Grammar": on the verb-property plane `%7Bid%7D` names a definition pattern's wildcard. Only a write tells
 /// the two readings apart, since an object named `{id}` resolves through the wildcard under either.
 fn wildcard_property_write_check(c: &Client) -> Result<(), String> {
@@ -10930,6 +10971,7 @@ fn draft_rule_checks(r: &mut Runner) {
     use Level::{Must, Optional};
     r.run("OPT/DEPLOY-UNKNOWN-PARAM", Optional("verb-reference-deployment"), unknown_deploy_parameter_check);
     r.run("OPT/DEPLOY-KIND-REQUIRED", Optional("verb-reference-deployment"), deploy_kind_required_check);
+    r.run("OPT/DEPLOY-LANGUAGE", Optional("verb-reference-deployment"), deploy_language_check);
     if gate(r, "OPT/WILDCARD-PROP-01", "code-management")
         && gate(r, "OPT/WILDCARD-PROP-01", "verb-reference-deployment")
     {

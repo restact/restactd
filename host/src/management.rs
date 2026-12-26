@@ -52,9 +52,7 @@ pub(crate) struct UploadParams {
     fuel: Option<u64>,
     mem_mb: Option<usize>,
     wall_ms: Option<u64>,
-    /// Source language the verb was authored in (MIME; ADR-0010). The compiled
-    /// wasm is uploaded either way; this records provenance (e.g.
-    /// `text/javascript` for a JS source verb). Default `application/wasm`.
+    /// The body's source language, a media type (ADR-0010). Absent, the `Content-Type` declares it.
     lang: Option<String>,
     /// Execution authority (ADR-0044): `caller` (default — runs-as-caller) or
     /// `owner` (setuid-style: the verb executes with its OWNER's authority; the
@@ -1593,7 +1591,12 @@ async fn upload_module_inner(
             return r.into_upload_response();
         }
     }
-    let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
+    let Some(source_media_type) = p.lang.as_deref().or_else(|| content_media(&headers)) else {
+        let detail = "the upload names no source language: send its Content-Type (application/wasm for a component) \
+                      or the lang parameter"
+            .to_string();
+        return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported-language", detail, &p.verb);
+    };
     // Runs-as-owner (ADR-0044): an explicit setuid-style opt-in by the uploader
     // (who IS the owner at deploy). Only the two canonical tokens are accepted.
     let runs_as_owner = match p.runs_as.as_deref() {
@@ -2669,9 +2672,14 @@ fn code_write_target(state: &AppState, route: &str) -> Result<CodeTarget, Respon
 
 /// The source language a `PUT :verb/code` body is in; `None` for a component (ADR-0010).
 fn code_source_media(headers: &HeaderMap) -> Option<&str> {
-    let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
+    content_media(headers).filter(|media| *media != "application/wasm")
+}
+
+/// The media type of a request's `Content-Type` without its parameters; `None` when absent or blank.
+fn content_media(headers: &HeaderMap) -> Option<&str> {
+    let ct = header_str(headers, CONTENT_TYPE)?;
     let media = ct.split(';').next().unwrap_or(ct).trim();
-    (!(media.is_empty() || media == "application/wasm")).then_some(media)
+    (!media.is_empty()).then_some(media)
 }
 
 /// What an override takes from its caller.

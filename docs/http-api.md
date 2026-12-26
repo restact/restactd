@@ -967,20 +967,22 @@ the only precondition this endpoint accepts: any other `If-None-Match` value, or
 it accepts `POST /act/modules` as described here. A host without the token may still accept it, so a client may try; if the host refuses it as unsupported (`404`, `405` or `501`), it does not accept verb deployment this way; do not retry.
 
 ```sh
-curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&exec=public'
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&exec=public'
 # create-only: 412 if docs:summarize already exists
-curl -X POST -H 'If-None-Match: *' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action'
+curl -X POST -H 'If-None-Match: *' -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action'
 ```
 
-**Source languages.** The `?lang=` query parameter declares a *source* language; the
-`Content-Type` header alone does not. Without `?lang=`, the body is treated as a WebAssembly
-component, and a script sent that way is refused `400` (`invalid-component`). With the optional
-`source-languages` feature the host accepts `lang=text/javascript`: the script is stored as the verb's source and **interpreted**
+**Source languages.** The upload names the language of its body. The `?lang=` query parameter decides when it is
+sent, whatever the `Content-Type` says. Without it the `Content-Type` decides, its parameters ignored:
+`application/wasm` is a WebAssembly component. An upload with neither is refused `415` (`unsupported-language`)
+and nothing is stored, so with `curl --data-binary`, which sends `application/x-www-form-urlencoded` by default,
+always name the type. With the optional
+`source-languages` feature the host accepts `text/javascript`: the script is stored as the verb's source and **interpreted**
 server-side by the shared QuickJS runner (no client compile, no per-upload compilation). The upload
 is syntax-checked at deploy by a compile-only parse; a script that does not parse is rejected
 **`422` (`restact_code: invalid-source`)**, carrying the engine's message — instead of a `201` that
 only fails at first invoke. A check that outruns the operator's window (`RESTACT_SOURCE_VALIDATE_WALL_MS`) is
-not a verdict on the script: it is **`503` `unavailable`** with `Retry-After`, and nothing is stored. Runtime faults still surface at invoke (`script-error`). A `?lang=` value with
+not a verdict on the script: it is **`503` `unavailable`** with `Retry-After`, and nothing is stored. Runtime faults still surface at invoke (`script-error`). A language with
 no registered runtime returns `415` (`unsupported-language`).
 
 ```sh
@@ -1288,10 +1290,10 @@ A client acts on `true` only when it resolves the request path over the listed r
 the request is not on an object's data, and the path holds no percent-encoded octet. `true` says nothing about the verbs
 an entry composes (its `callGraph`), which resolve at call time and can be another principal's.
 
-`service.acceptedSourceLanguages` lists the values accepted for `?lang=` on upload. It always
+`service.acceptedSourceLanguages` lists the source languages an upload may name, in `?lang=` or its `Content-Type`. It always
 includes `application/wasm`. Each registered runner adds its language, `text/javascript` or
 `text/x-python`. Either runner enables `source-languages`. A host with only the Python runner
-advertises the token and refuses `?lang=text/javascript` with `415`.
+advertises the token and refuses `text/javascript` with `415`.
 
 `service.openapi` (always `/openapi.json` on the reference host, feature token `openapi-document`) points at a generated OpenAPI 3.1 description of the server's live surface — every
 verb route the caller may read or invoke as a path (the same filter as discovery), `x-restact` carried through. `GET /openapi.json` serves it
@@ -1430,7 +1432,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
-| `415` | unsupported source language |
+| `415` | unsupported source language, or an upload that names none |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail, or an embedding application's [site check](building-applications.md#site-checks) refused the result or a stored object (`result-refused`) |
 | `429` | quota / rate / fuel budget exhausted, a deploy or code write that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or its share of the keyed calls and `respond-async` starts a node is starting (`Retry-After: 1`, after a wait of a second; nothing was claimed), or of schedule and subscription creates and deletes (`Retry-After: 1`), or of open event streams (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots, of the body budget or of the open event streams is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |

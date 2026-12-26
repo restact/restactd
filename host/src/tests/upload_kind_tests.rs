@@ -1,5 +1,6 @@
-//! An upload must state `kind` (core, "Kind"), and a refused `PUT` on a bare verb address says how a verb is
-//! created (core, "Other methods"). Run with `cargo test -p restactd --lib upload_kind`.
+//! An upload must state `kind` (core, "Kind") and its source language (core, "Source language"), and a refused
+//! `PUT` on a bare verb address says how a verb is created (core, "Other methods"). Run with
+//! `cargo test -p restactd --lib upload_kind`.
 
 use std::sync::Arc;
 
@@ -438,4 +439,142 @@ async fn upload_kind_bare_address_refusals_add_nothing_about_a_hidden_verb() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+const NO_HEADERS: &[(&str, &str)] = &[];
+
+/// What the refusal of an upload in no supported language gets wrong, if anything.
+fn language_refusal_faults(st: &Arc<AppState>, store: &dyn Store, route: &str, body: &[u8], a: &Answer) -> Vec<String> {
+    let mut out = Vec::new();
+    if a.status != StatusCode::UNSUPPORTED_MEDIA_TYPE || a.code() != "unsupported-language" {
+        out.push(format!("want 415 unsupported-language, got {}", a.shown()));
+    }
+    if st.exec.verb_info(route).is_some() || record(store, route).is_some() {
+        out.push("the verb is deployed".into());
+    }
+    if blob_stored(store, body) {
+        out.push("the code blob is stored".into());
+    }
+    out
+}
+
+#[tokio::test]
+async fn upload_kind_language_comes_from_the_content_type_when_lang_is_absent() {
+    let mut failed = Vec::new();
+    for b in backends() {
+        let (st, forms) = host(b.store.clone());
+        for form in &forms {
+            for suffix in ["", "; charset=utf-8", " ;charset=utf-8"] {
+                let sent = format!("{}{suffix}", form.media);
+                let at = format!("[{}] {sent}", b.name);
+                let route = format!("{}:v", tag());
+                let body = (form.body)(&route);
+                let uri = format!("/act/modules?verb={route}&kind=action&wall_ms=30000");
+                let a = send(&st, Some("alice"), "POST", &uri, &[("content-type", &sent)], &body).await;
+                if a.status != StatusCode::CREATED {
+                    failed.push(format!("{at}: {}", a.shown()));
+                    continue;
+                }
+                let code = [("accept", form.media)];
+                let code = send(&st, Some("alice"), "GET", &format!("/act/{route}/code"), &code, b"").await;
+                if code.bytes != body {
+                    failed.push(format!("{at}: the stored code is not the upload: {}", code.shown()));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[tokio::test]
+async fn upload_kind_language_named_by_neither_is_refused_and_stores_nothing() {
+    let mut failed = Vec::new();
+    for b in backends() {
+        let (st, forms) = host(b.store.clone());
+        for form in &forms {
+            for (label, headers) in [
+                ("no Content-Type", NO_HEADERS),
+                ("an empty Content-Type", &[("content-type", "")]),
+                ("a Content-Type of parameters only", &[("content-type", "; charset=utf-8")]),
+            ] {
+                let at = format!("[{}] {} with {label}", b.name, form.label);
+                let route = format!("{}:v", tag());
+                let body = (form.body)(&route);
+                let uri = format!("/act/modules?verb={route}&kind=action&wall_ms=30000");
+                let a = send(&st, Some("alice"), "POST", &uri, headers, &body).await;
+                let mut faults = language_refusal_faults(&st, b.store.as_ref(), &route, &body, &a);
+                for word in ["Content-Type", "lang"] {
+                    if !a.detail().contains(word) {
+                        faults.push(format!("detail lacks {word:?}: {:?}", a.detail()));
+                    }
+                }
+                failed.extend(faults.into_iter().map(|f| format!("{at}: {f}")));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The error names `lang` only when the request sent it.
+#[tokio::test]
+async fn upload_kind_language_the_host_does_not_run_is_refused() {
+    let mut failed = Vec::new();
+    for b in backends() {
+        let (st, _) = host(b.store.clone());
+        for (query, sent, names_lang) in [
+            ("", "text/x-ruby", false),
+            ("", "application/x-www-form-urlencoded", false),
+            ("", "application/octet-stream", false),
+            ("&lang=text/x-ruby", WASM, true),
+        ] {
+            let at = format!("[{}] {query:?} as {sent}", b.name);
+            let route = format!("{}:v", tag());
+            let body = component(&route);
+            let uri = format!("/act/modules?verb={route}&kind=action{query}");
+            let a = send(&st, Some("alice"), "POST", &uri, &[("content-type", sent)], &body).await;
+            let mut faults = language_refusal_faults(&st, b.store.as_ref(), &route, &body, &a);
+            let named = a.json.get("errors") == Some(&json!([{ "source": { "parameter": "lang" } }]));
+            if named != names_lang {
+                faults.push(format!("errors {:?}", a.json.get("errors")));
+            }
+            failed.extend(faults.into_iter().map(|f| format!("{at}: {f}")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[tokio::test]
+async fn upload_kind_language_in_lang_wins_over_the_content_type() {
+    let mut failed = Vec::new();
+    for b in backends() {
+        let (st, forms) = host(b.store.clone());
+        for form in &forms {
+            for sent in [NO_HEADERS, &[("content-type", "text/x-ruby")]] {
+                let at = format!("[{}] lang={} with {sent:?}", b.name, form.media);
+                let route = format!("{}:v", tag());
+                let body = (form.body)(&route);
+                let uri = format!("/act/modules?verb={route}&kind=action&lang={}&wall_ms=30000", form.media);
+                let a = send(&st, Some("alice"), "POST", &uri, sent, &body).await;
+                if a.status != StatusCode::CREATED {
+                    failed.push(format!("{at}: {}", a.shown()));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A code replacement keeps its own default: no `Content-Type` means a component.
+#[tokio::test]
+async fn upload_kind_language_of_a_code_put_without_a_type_is_wasm() {
+    for b in backends() {
+        let (st, _) = host(b.store.clone());
+        let route = format!("{}:v", tag());
+        let form = Form { label: "wasm", media: WASM, body: component };
+        let first = upload(&st, &form, &format!("verb={route}&kind=action"), &component("old")).await;
+        assert_eq!(first.status, StatusCode::CREATED, "[{}] setup: {}", b.name, first.shown());
+        let uri = format!("/act/{route}/code");
+        let put = send(&st, Some("alice"), "PUT", &uri, &[], &component("new")).await;
+        assert_eq!(put.status, StatusCode::NO_CONTENT, "[{}] {}", b.name, put.shown());
+    }
 }
