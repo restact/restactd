@@ -12,7 +12,7 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 
 | World | Imports | Exports | Use |
 |---|---|---|---|
-| `plugin` | `host` | `invoke` | the minimal, deny-by-default verb: structured logging only |
+| `plugin` | `host` | `invoke` | the minimal, deny-by-default verb: structured logging and the API root's path |
 | `plugin-compose` | `host`, `compose` | `invoke` | a verb that composes other verbs (`plugin` ⊕ gated `compose`) |
 | `plugin-identity` | `host`, `identity` | `invoke` | a verb that reads its caller (`plugin` ⊕ ambient `identity`) |
 | `plugin-object` | `host`, `object`, `identity` | `invoke` | a verb that reads/writes its object's data (`plugin` ⊕ gated `object`) |
@@ -36,7 +36,8 @@ so already-compiled components keep linking. These are same-package
 additions rather than a version bump or a sibling package.
 
 - **`invoke(payload) -> result<payload, invocation-error>`** — the verb entry point (all worlds).
-- **`host`** — structured `log`; ambient.
+- **`host`** — structured `log`, and `api-root`, the path of the API root as a client reaches it (feature
+  `host-api-root`); ambient.
 - **`compose`** — `invoke` another verb; **gated**. A host links it *only* for components built
   against a compose world, and MUST refuse to link `compose` to a verb without it. Because
   Wasmtime wires only the imports a component declares, deny-by-default falls out for free: a
@@ -67,8 +68,8 @@ additions rather than a version bump or a sibling package.
   worlds.
 
 The `request` and `response` interfaces and the four `*-http-handler` worlds are defined additively
-in [`http.wit`](http.wit): `request` reads the method, the declared request headers, the declared
-query parameters (`query` and `query-all`, feature `verb-http-query`) and the API root's path, `response`
+in [`http.wit`](http.wit): `request` reads the method, the declared request headers and the declared
+query parameters (`query` and `query-all`, feature `verb-http-query`), `response`
 sets the status, a header and the content type. Both are **gated** by feature `verb-http-handler`;
 the last world is the one the reference host binds.
 
