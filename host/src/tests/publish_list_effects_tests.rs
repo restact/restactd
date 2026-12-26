@@ -727,7 +727,8 @@ async fn a_refused_publish_leaves_no_trace() {
             let start = w.tick();
             assert_eq!(w.run("mal", forge, vec![]).await, Vec::<String>::new(), "{at} control: {forge} runs");
             let idle = w.tick() - start;
-            let own = u64::from(w.process || forge == "httpforge");
+            // The second tick takes one too.
+            let own = 1 + u64::from(w.process || forge == "httpforge");
             assert_eq!(idle, own, "{at} control: {forge}: what an idle run takes");
 
             let start = w.tick();
