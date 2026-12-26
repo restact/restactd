@@ -12482,6 +12482,47 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 .map_err(|e| format!("the refused `$policy` write changed who may write the object: {e}"))
         });
     }
+    // A `$policy` on somebody else's object names all three lists (core draft, "Authorization policy").
+    if gate(r, "AUTHZ/OBJPOL-FOREIGN-LISTS", "object-policy") {
+        r.run("AUTHZ/OBJPOL-FOREIGN-LISTS", Level::Optional("object-policy-inheritance"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let b_only = [("authorization", bh.as_str())];
+            let folder = format!("/act/conflists{uid}");
+            let theirs = format!("{folder}/theirs");
+            let marked = br#"{"$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &folder, &aj, Some(marked))?)?;
+            stored(&c.send("PUT", &theirs, &bj, Some(br#"{"k":"v"}"#))?)
+                .map_err(|e| format!("setup: the writer creates the object: {e}"))?;
+            for (missing, policy) in [
+                ("write", r#"{"read":["owner"],"delete":["owner"]}"#),
+                ("delete", r#"{"read":["owner"],"write":["owner"]}"#),
+            ] {
+                let body = format!(r#"{{"note":"n","$policy":{policy}}}"#);
+                let got = c.send("PUT", &theirs, &aj, Some(body.as_bytes()))?;
+                status(&got, 400).map_err(|e| format!("without `{missing}`: {e}"))?;
+                if json_of(&got)["restact_code"] != "invalid-input" {
+                    return Err(format!("without `{missing}`: wanted invalid-input, got {}", truncate(&got.body)));
+                }
+                // The stored rule would have hidden the object from everyone but its owner.
+                let after = c.send("GET", &theirs, &b_only, None)?;
+                status(&after, 200).map_err(|e| format!("control: the object after the refusal: {e}"))?;
+                if after.body.contains("\"note\"") {
+                    return Err(format!("without `{missing}`: the refused write stored a property"));
+                }
+                let public = c.anonymous().send("GET", &theirs, &[], None)?;
+                status(&public, 200).map_err(|e| format!("without `{missing}`: the refused rule was stored: {e}"))?;
+            }
+            let all = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+            policy_written(&c.send("PUT", &theirs, &aj, Some(all))?).map_err(|e| format!("all three named: {e}"))?;
+            status(&c.anonymous().send("GET", &theirs, &[], None)?, 404)
+                .map_err(|e| format!("the accepted rule is in force: {e}"))?;
+            let own = format!("{folder}/own");
+            stored(&c.send("PUT", &own, &aj, Some(br#"{"k":"v","$policy":{"read":["owner"]}}"#))?)
+                .map_err(|e| format!("the writer's own object takes `read` alone: {e}"))
+        });
+    }
     // A caller who may write an object and may not read it has no representation and so no entity tag:
     // it is sent no `ETag`, its `If-Match` fails `412` whatever it carries (`*` included), and an
     // `If-None-Match` tag list never matches. Controls: the owner's real tag and `*` match.

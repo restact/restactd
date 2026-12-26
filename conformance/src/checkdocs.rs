@@ -217,6 +217,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
     "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
     "AUTHZ/OBJPOL-ENFORCE" Core "Authorization policy";
+    "AUTHZ/OBJPOL-FOREIGN-LISTS" Core "Authorization policy";
     "AUTHZ/OTHER-403" Core "Authorization and Identity";
     "AUTHZ/OWNER-01" Core "Authorization and Identity";
     "AUTHZ/OWNER-CLIENT-SUBJECT" Core "Ownership is fixed";
