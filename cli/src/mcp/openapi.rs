@@ -233,30 +233,52 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
 /// Replace a root `$ref` with the members of the definition it leads to. The bridge adds its own
 /// arguments (`__path`, `__query`) at the root, and a definition with `additionalProperties: false`
 /// behind a reference would forbid them. The reference stays where a copy would change the meaning:
-/// a constraint beside it, or a definition with an identifier of its own.
+/// a constraint beside it, or an identifier in the definition, which a copy would declare twice.
+///
+/// Call it only on a schema that `resolved_schema_is_object` accepted: that check rules out a cycle.
 fn definition_at_root(resolved: Value) -> Value {
-    const TEXT: [&str; 7] = ["$ref", "$defs", "$comment", "title", "description", "type", "deprecated"];
+    // `type` constrains, but the definition is an object and so is every tool input.
+    const COPIED_BESIDE: [&str; 13] = [
+        "$ref",
+        "$defs",
+        "$comment",
+        "type",
+        "title",
+        "description",
+        "deprecated",
+        "default",
+        "example",
+        "examples",
+        "readOnly",
+        "writeOnly",
+        "externalDocs",
+    ];
     let mut root = Map::new();
     let mut components = Vec::new();
     let mut target = &resolved;
     while let Some(reference) = target.get("$ref").and_then(Value::as_str) {
         let (Some(members), Some(pointer)) = (target.as_object(), reference.strip_prefix('#')) else { return resolved };
         let Some(definition) = resolved.pointer(pointer) else { return resolved };
-        if members.keys().any(|key| !TEXT.contains(&key.as_str()))
-            || ["$id", "$anchor", "$dynamicAnchor"].iter().any(|key| definition.get(key).is_some())
+        let Some(component) = pointer.strip_prefix("/$defs/").and_then(|rest| rest.split('/').next()) else {
+            return resolved;
+        };
+        if members.keys().any(|key| !COPIED_BESIDE.contains(&key.as_str()) && !key.starts_with("x-"))
+            || resolved.get("$defs").and_then(|defs| defs.get(component)).is_some_and(holds_identifier)
         {
             return resolved;
         }
         for (key, value) in members.iter().filter(|(key, _)| !matches!(key.as_str(), "$ref" | "$defs")) {
             root.entry(key.clone()).or_insert_with(|| value.clone());
         }
-        components.extend(pointer.strip_prefix("/$defs/").and_then(|rest| rest.split('/').next()).map(str::to_string));
+        components.push(component.to_string());
         target = definition;
     }
     if components.is_empty() {
         return resolved;
     }
-    for (key, value) in target.as_object().into_iter().flatten().filter(|(key, _)| *key != "$defs") {
+    for (key, value) in
+        target.as_object().into_iter().flatten().filter(|(key, _)| !matches!(key.as_str(), "$defs" | "$schema"))
+    {
         root.entry(key.clone()).or_insert_with(|| value.clone());
     }
     let mut defs = resolved.get("$defs").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -270,6 +292,21 @@ fn definition_at_root(resolved: Value) -> Value {
         root.insert("$defs".to_string(), Value::Object(defs));
     }
     Value::Object(root)
+}
+
+/// Whether `node` names itself, or refers by such a name, at any depth. The value has to be a string, so
+/// a property called `$id` does not count.
+fn holds_identifier(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => {
+            ["$id", "$anchor", "$dynamicAnchor", "$dynamicRef"]
+                .iter()
+                .any(|key| map.get(*key).is_some_and(Value::is_string))
+                || map.values().any(holds_identifier)
+        }
+        Value::Array(items) => items.iter().any(holds_identifier),
+        _ => false,
+    }
 }
 
 /// Whether a `$ref` anywhere in `node` points at the bundled `component` or inside it.
@@ -1036,7 +1073,17 @@ mod tests {
                         "type": "object", "properties": {"n": {"$ref": "#/components/schemas/Own/$defs/N"}},
                         "$defs": {"N": {"type": "integer"}}
                     },
-                    "Id": {"$id": "https://example.com/id", "type": "object"}
+                    "Need": {"$ref": "#/components/schemas/Obj", "required": ["b"]},
+                    "Noted": {"$ref": "#/components/schemas/Obj", "examples": [{"a": "x"}], "x-note": 1},
+                    "Node": {"type": "object", "properties": {"next": {"$ref": "#/components/schemas/Link"}}},
+                    "Link": {"type": "object", "properties": {"node": {"$ref": "#/components/schemas/Node"}}},
+                    "Hold": {"properties": {"body": {"type": "object", "title": "inner"}}},
+                    "Draft7": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object"},
+                    "NamedId": {"type": "object", "properties": {"$id": {"type": "string"}}},
+                    "Id": {"$id": "https://example.com/id", "type": "object"},
+                    "Anchor": {"type": "object", "properties": {"leaf": {"$anchor": "leaf"}}},
+                    "Dynamic": {"type": "object", "$defs": {"T": {"$dynamicAnchor": "T"}}},
+                    "DynamicRef": {"type": "object", "properties": {"t": {"$dynamicRef": "#T"}}}
                 }}
             });
             let index = SchemaIndex::build(&doc);
@@ -1060,10 +1107,24 @@ mod tests {
         assert_eq!(own["properties"]["n"]["$ref"], "#/$defs/Own/$defs/N");
         assert_eq!(own["$defs"]["Own"]["$defs"]["N"]["type"], "integer");
 
+        let noted = input(to("Noted"));
+        assert_eq!(
+            noted["required"],
+            serde_json::json!(["a"]),
+            "an annotation beside the reference constrains nothing"
+        );
+        assert_eq!((&noted["examples"], &noted["x-note"]), (&serde_json::json!([{"a": "x"}]), &serde_json::json!(1)));
+        let node = input(to("Node"));
+        assert_eq!(node["properties"]["next"]["$ref"], "#/$defs/Link");
+        assert!(node["$defs"]["Node"].is_object(), "another definition still refers to it: {node}");
+        assert_eq!(input(to("Hold/properties/body")), serde_json::json!({"type": "object", "title": "inner"}));
+        assert_eq!(input(to("Draft7")), serde_json::json!({"type": "object"}), "a copy keeps the root's dialect");
+        assert!(input(to("NamedId"))["properties"]["$id"].is_object());
+
         // Copying these would change what the schema means, so the reference stays.
         let mut beside = to("Obj");
         beside["required"] = serde_json::json!(["b"]);
-        for kept in [beside, to("Id")] {
+        for kept in [beside, to("Need"), to("Id"), to("Anchor"), to("Dynamic"), to("DynamicRef")] {
             assert!(input(kept.clone()).get("$ref").is_some(), "{kept}");
         }
     }

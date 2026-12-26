@@ -4569,6 +4569,27 @@ mod tests {
     }
 
     #[test]
+    fn a_ref_body_takes_the_query_argument_of_an_http_verb() {
+        let doc = query_doc(&["verb-http-handler", "verb-http-query"], Some(&["a"]));
+        let body = json!({"type": "object", "properties": {"n": {"type": "integer"}}, "additionalProperties": false});
+        let input = |schema: Value| {
+            let index = SchemaIndex::build(&json!({
+                "paths": {"/act/demo:go": {"post": {
+                    "x-restact-verb": {"kind": "action"},
+                    "requestBody": {"content": {"application/json": {"schema": schema}}},
+                    "responses": {}
+                }}},
+                "components": {"schemas": {"Body": body.clone()}}
+            }));
+            let hosts = [HostDiscovery { host: 0, name: "default", doc: &doc, schemas: Some(&index) }];
+            tool_input(find_tool(&build_catalog(&hosts, false, true, true), "demo__go"))
+        };
+        let by_ref = input(json!({"$ref": "#/components/schemas/Body"}));
+        assert!(by_ref["properties"]["n"].is_object() && by_ref["properties"]["__query"].is_object(), "{by_ref}");
+        assert_eq!(by_ref, input(body.clone()));
+    }
+
+    #[test]
     fn a_star_only_verb_gets_no_query_argument() {
         let on = ["verb-http-handler", "verb-http-query"];
         assert_eq!(query_arg(&query_doc(&on, Some(&["*"])), "demo__go"), None);
