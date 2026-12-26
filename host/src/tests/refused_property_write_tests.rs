@@ -42,7 +42,7 @@ fn def(name: &str, scope: PropScope, final_: bool, write: Subject) -> PropertyDe
 }
 
 /// `locked`/`slocked` admit no writer; `once`/`sonce`/`who` are write-once; `gated`/`sgated` admit whom `keeper` names;
-/// `s*` are shared.
+/// `s*` are shared, and nobody reads `shid`.
 fn declared() -> Vec<PropertyDef> {
     let nobody = || Subject::Sub("nobody".into());
     vec![
@@ -54,6 +54,10 @@ fn declared() -> Vec<PropertyDef> {
         def("slocked", PropScope::Shared, false, nobody()),
         def("sonce", PropScope::Shared, true, Subject::Public),
         def("sgated", PropScope::Shared, false, Subject::Prop("keeper".into())),
+        PropertyDef {
+            acl: PropAcl { read: vec![nobody()], write: vec![Subject::Public] },
+            ..def("shid", PropScope::Shared, false, Subject::Public)
+        },
     ]
 }
 
@@ -90,6 +94,7 @@ fn interpreter(seen: Seen) -> NativeHandler {
                 "get" => ctx.get(a(1)).unwrap().unwrap_or_else(|| "<none>".into()),
                 "big" => line(ctx.set(a(1), &"x".repeat(2 << 20))),
                 "rm" => line(ctx.remove(a(1))),
+                "getat" => ctx.get_at(a(1), a(2)).unwrap().unwrap_or_else(|| "<none>".into()),
                 "setat" => line(ctx.set_at(a(1), a(2), a(3))),
                 "rmat" => line(ctx.remove_at(a(1), a(2))),
                 "subj" => line(ctx.set_subject(a(1))),
@@ -1399,6 +1404,120 @@ async fn rp_a_shared_counter_never_repeats_a_number() {
     none(&bad);
 }
 
+/// A value of the shared record changes while the call is open: the call is refused if it read that value and writes the
+/// record, and then nothing of it is stored.
+async fn rp_a_changed_shared_value_refuses_the_write() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (x, y, rec) = (fx.p("x"), fx.p("y"), fx.shared_record());
+            // (the script, the value before, the value another call leaves, whether the call is refused)
+            let mut cells: Vec<(String, Option<&str>, Option<&str>, bool)> = vec![
+                ("get sh\nmid\nset sh 9".into(), Some("1"), Some("2"), true),
+                ("get sh\nmid\nset sh 9".into(), None, Some("2"), true),
+                ("get sh\nmid\nset sh 9".into(), Some("1"), None, true),
+                ("get sh\nmid\nrm sh".into(), Some("1"), Some("2"), true),
+                ("get sh\nmid\nset sonce 9".into(), Some("1"), Some("2"), true),
+                ("get sh\nmid\nset k 7\nset sh 9".into(), Some("1"), Some("2"), true),
+                ("get sh\nmid\nset sh 9\ndel".into(), Some("1"), Some("2"), true),
+                (format!("getat {x} sh\nmid\nset sh 9"), Some("1"), Some("2"), true),
+                (format!("getat {y} sh\nmid\nset sh 9"), Some("1"), Some("2"), true),
+                (format!("getat {y} sh\nmid\nset sh 9"), None, Some("2"), true),
+                (format!("get sh\nmid\ngetat {x} sh\nset sh 9"), Some("1"), Some("2"), true),
+                ("get sh\nmid\nset sh 9".into(), Some("1"), Some("1"), false),
+                ("mid\nset sh 9".into(), Some("1"), Some("2"), false),
+                ("set sh 5\nget sh\nmid\nset sh 9".into(), Some("1"), Some("2"), false),
+                ("get sonce\nmid\nset sh 9".into(), Some("1"), Some("2"), false),
+                ("get sh\nmid\nset k 7".into(), Some("1"), Some("2"), false),
+            ];
+            if atomic {
+                cells.push((format!("get sh\nmid\nsetat {y} k 7\nset sh 9"), Some("1"), Some("2"), true));
+            }
+            for (ops, before, after, refused) in cells {
+                let what = format!("[{} atomic={atomic}] {before:?} to {after:?}: {}", b.name, ops.replace('\n', "; "));
+                for o in [&x, &y] {
+                    fx.seed(o, json!({"k":"0"}), OPEN);
+                }
+                let put = |store: &Arc<dyn Store>, rec: &str, v: Option<&str>| {
+                    let row = v.map(|v| ("sh".to_string(), Value::from(v))).into_iter().collect();
+                    store.put_attrs(rec, &row).expect("the shared record");
+                };
+                put(&fx.st.store, &rec, before);
+                let (store, key) = (fx.st.store.clone(), rec.clone());
+                fx.mid(move || put(&store, &key, after));
+                let events = fx.events(&x).len();
+                let r = fx.run(&x, "run", &ops).await;
+                if !refused {
+                    check(&mut bad, r.status == StatusCode::OK, || format!("{what}: {} {}", r.status, r.body));
+                    continue;
+                }
+                check(&mut bad, r.is(409, "conflict"), || format!("{what}: {} {}", r.status, r.body));
+                let left = after.map_or(json!({}), |v| json!({ "sh": v }));
+                let got = (fx.members(&rec), fx.members(&x), fx.members(&y));
+                let want = (left, json!({"k":"0"}), json!({"k":"0"}));
+                check(&mut bad, got == want, || format!("{what}: stored {got:?}"));
+                check(&mut bad, fx.events(&x).len() == events, || format!("{what}: published {:?}", fx.events(&x)));
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// A caller who may not read a shared value is not told by a refusal that it changed.
+async fn rp_a_hidden_shared_value_refuses_nothing() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (x, y, rec) = (fx.p("x"), fx.p("y"), fx.shared_record());
+            fx.seed(&y, json!({}), OPEN);
+            for read in ["get shid".to_string(), format!("getat {x} shid"), format!("getat {y} shid")] {
+                fx.seed(&x, json!({}), OPEN);
+                poke(&fx.st.store, &rec, "shid", "1");
+                let (store, key) = (fx.st.store.clone(), rec.clone());
+                fx.mid(move || poke(&store, &key, "shid", "2"));
+                let r = fx.run(&x, "run", &format!("{read}\nmid\nset sh 9")).await;
+                let ok = r.status == StatusCode::OK && r.body.starts_with("<none>");
+                check(&mut bad, ok, || format!("[{} atomic={atomic}] {read}: {} {}", b.name, r.status, r.body));
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// A declared refusal answers before the conflict, and the conflict releases the call's `Idempotency-Key`.
+async fn rp_a_shared_conflict_order_and_key() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let what = format!("[{} atomic={atomic}]", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (x, rec) = (fx.p("x"), fx.shared_record());
+            fx.seed(&x, json!({}), OPEN);
+            poke(&fx.st.store, &rec, "sh", "1");
+            let (store, key) = (fx.st.store.clone(), rec.clone());
+            fx.mid(move || poke(&store, &key, "sh", "2"));
+            let idem = format!("\"shared-{}\"", fx.root);
+            let headers = [("Idempotency-Key", idem.as_str())];
+            let ops = "get sh\nmid\nset sh 9";
+            let first = fx.run_as("bob", &x, "run", &headers, ops).await;
+            check(&mut bad, first.is(409, "conflict"), || format!("{what}: {} {}", first.status, first.body));
+            let second = fx.run_as("bob", &x, "run", &headers, ops).await;
+            let ran = second.status == StatusCode::OK && fx.seen.runs.load(Ordering::SeqCst) == 2;
+            check(&mut bad, ran, || format!("{what} again: {} {}", second.status, second.body));
+            let (store, key) = (fx.st.store.clone(), rec.clone());
+            fx.mid(move || {
+                poke(&store, &key, "sh", "3");
+                poke(&store, &key, "sonce", "theirs");
+            });
+            let r = fx.run(&x, "run", "get sh\nmid\nset sonce mine\nset sh 9").await;
+            check(&mut bad, r.is(409, "property-final"), || format!("{what} order: {} {}", r.status, r.body));
+        }
+    }
+    none(&bad);
+}
+
 macro_rules! cases {
     ($($name:ident => $case:ident,)+) => {
         $(
@@ -1441,6 +1560,9 @@ cases! {
     refused_property_write_at_commit_key => rp_a_redeclared_answer_releases_the_key,
     refused_property_write_delete_hook_order => rp_a_delete_hook_reads_the_shared_write,
     shared_update_two_callers => rp_overlapping_calls_do_not_both_count,
+    shared_update_changed_value => rp_a_changed_shared_value_refuses_the_write,
+    shared_update_hidden_value => rp_a_hidden_shared_value_refuses_nothing,
+    shared_update_order_and_key => rp_a_shared_conflict_order_and_key,
     shared_update_counter => rp_a_shared_counter_never_repeats_a_number,
     refused_property_write_delete_then_fault => rp_a_shared_put_that_fails_after_a_delete,
 }
