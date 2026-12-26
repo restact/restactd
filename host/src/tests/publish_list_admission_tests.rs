@@ -36,30 +36,37 @@ const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_
 const DEFAULT_VAR: &str = "RESTACT_EVENT_PUBLISH_DEFAULT";
 /// What a verb reads when the list refuses its publish and its principal may read the object (D8).
 const REFUSED: &str = "forbidden|may not publish to this topic";
+/// The topic every run publishes on last, open to everyone.
+const END: &str = "end";
 
 // ---- verb sources -----------------------------------------------------------------------------------
 
-/// Publishes `name` on `topic`, both from its input, and returns "ok" or "code|detail".
-const SAY: &str = r#"function invoke(i){ var a=JSON.parse(i);
-  try { publish(a.topic, a.name, "{}"); return "ok"; }
-  catch(e) { return String(e.message).split("\x01").slice(2).join("|") || "error "+e.message; } }"#;
+/// Publishes `name` on `topic`, both from its input, and returns "ok" or "code|detail". Its last publish is the same
+/// name on `end`, a topic open to everyone: see [`Rig::kept`].
+const SAY: &str = r#"function invoke(i){ var a=JSON.parse(i), r="ok";
+  try { publish(a.topic, a.name, "{}"); }
+  catch(e) { r=String(e.message).split("\x01").slice(2).join("|") || "error "+e.message; }
+  publish(a.end, a.name, "{}"); return r; }"#;
 
 /// As [`SAY`], after setting `speaker` on the bound object in the same call.
-const TAKE: &str = r#"function invoke(i){ var a=JSON.parse(i); obj.set("speaker", a.speaker);
-  try { publish(a.topic, a.name, "{}"); return "ok"; }
-  catch(e) { return String(e.message).split("\x01").slice(2).join("|") || "error "+e.message; } }"#;
+const TAKE: &str = r#"function invoke(i){ var a=JSON.parse(i), r="ok"; obj.set("speaker", a.speaker);
+  try { publish(a.topic, a.name, "{}"); }
+  catch(e) { r=String(e.message).split("\x01").slice(2).join("|") || "error "+e.message; }
+  publish(a.end, a.name, "{}"); return r; }"#;
 
-/// Publishes on every topic of a fixed list, keeps the answers by topic on a mark object where one is named, and
-/// returns them: a hook, a schedule and a subscription have no caller to answer.
+/// Publishes on every topic of a fixed list and last on the end topic, keeps the answers by topic on a mark object where
+/// one is named, and returns them: a hook, a schedule and a subscription have no caller to answer.
 const EACH: &str = r#"function invoke(i){ var t=@TOPICS@, mark=@MARK@, r={};
   for (var k=0; k<t.length; k++) {
     try { publish(t[k], @NAME@, "{}"); r[t[k]]="ok"; }
     catch(e) { r[t[k]]=String(e.message).split("\x01").slice(2).join("|") || "error "+e.message; }
   }
+  publish(@END@, @NAME@, "{}");
   var out=JSON.stringify(r); if (mark) { obj.setAt(mark, "answers", out); } return out; }"#;
 
-fn each_src(topics: &[String], name: &str, mark: Option<&str>) -> String {
+fn each_src(topics: &[String], end: &str, name: &str, mark: Option<&str>) -> String {
     EACH.replace("@TOPICS@", &json!(topics).to_string())
+        .replace("@END@", &json!(end).to_string())
         .replace("@NAME@", &json!(name).to_string())
         .replace("@MARK@", &json!(mark).to_string())
 }
@@ -178,6 +185,8 @@ fn native_say() -> NativeHandler {
             Ok(()) => "ok".to_string(),
             Err(e) => format!("{}|{}", e.code, e.message),
         };
+        // Refused, the end topic stays empty and the case fails.
+        let _ = ctx.publish(a["end"].as_str().unwrap(), a["name"].as_str().unwrap(), "{}");
         Ok(said.into_bytes())
     })
 }
@@ -370,25 +379,29 @@ impl Rig {
 
     // ---- publishing
 
-    /// Whether the topic's ring holds an event of this name. An expected one may still be on its way from a worker.
-    async fn kept(&self, topic: &str, name: &str, expected: bool) -> bool {
+    fn holds(&self, topic: &str, name: &str) -> bool {
+        self.bus.subscribe(topic, 0).0.iter().any(|e| e.name == name)
+    }
+
+    /// Whether the topic's ring holds the event of this name, looked at once the run's last publish is in: the parent
+    /// takes over a worker's events in the order they were published, so nothing of that run is still to come. `None`
+    /// when that last one never arrived, which says nothing about the topic.
+    async fn kept(&self, topic: &str, name: &str) -> Option<bool> {
+        let end = self.at(END);
         for _ in 0..100 {
-            if self.bus.subscribe(topic, 0).0.iter().any(|e| e.name == name) {
-                return true;
-            }
-            if !expected {
-                return false;
+            if self.holds(&end, name) {
+                return Some(self.holds(topic, name));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        false
+        None
     }
 
     /// Runs `route` as `who` with an event name of its own; `more` joins the verb's input. Returns the answer and the
     /// name.
     async fn say(&self, who: &Person, route: &str, topic: &str, more: &Value) -> (String, String) {
         let name = format!("say-{}", self.next());
-        let mut input = json!({"topic": topic, "name": name});
+        let mut input = json!({"topic": topic, "name": name, "end": self.at(END)});
         for (k, v) in more.as_object().into_iter().flatten() {
             input[k.as_str()] = v.clone();
         }
@@ -404,9 +417,10 @@ impl Rig {
     /// Compares one publish with what the list says, on both sides: the verb's answer and the ring.
     async fn check(&self, fails: &mut Vec<String>, what: &str, topic: &str, said: (&str, &str), admitted: bool) {
         let (answer, name) = said;
-        let kept = self.kept(topic, name, admitted).await;
+        let kept = self.kept(topic, name).await;
         let want = if admitted { "ok" } else { REFUSED };
-        if answer != want || kept != admitted {
+        if answer != want || kept != Some(admitted) {
+            let kept = kept.map_or("unknown, the run's last publish never arrived".to_string(), |k| k.to_string());
             fails.push(format!(
                 "[{}] {what}: want {want:?} and kept={admitted}, got {answer:?} and kept={kept}",
                 self.name
@@ -445,12 +459,13 @@ impl Rig {
         let base = self.at(&format!("frames-{}", self.next()));
         let named = |frame: &str| format!("by-{frame}-{}", self.next());
         let mark = |frame: &str| format!("{base}/mark-{frame}");
+        let end = self.at(END);
         let mut out = Vec::new();
 
         for (frame, extra) in [("call", ""), ("owner-run", "&runs_as=owner")] {
             let name = named(frame);
             let verb = format!("{base}/{frame}:go");
-            self.deploy(author, &verb, extra, &each_src(topics, &name, None)).await;
+            self.deploy(author, &verb, extra, &each_src(topics, &end, &name, None)).await;
             let r = self.req(runner, "POST", &format!("/act/{verb}"), Some(json!({}))).await;
             assert_eq!(r.status, StatusCode::OK, "[{}] control: the {frame} runs: {}", self.name, r.text);
             let answers = match &r.json {
@@ -465,7 +480,7 @@ impl Rig {
         }
 
         let (name, at) = (named("hook"), mark("hook"));
-        let source = each_src(topics, &name, Some(at.as_str()));
+        let source = each_src(topics, &end, &name, Some(at.as_str()));
         self.deploy(author, &format!("{base}/hooked/{{id}}:onCreate"), "", &source).await;
         // Readable by the hook's registrant, or the hook is skipped (ADR-0120 D8).
         self.object(runner, &format!("{base}/hooked/1"), json!({"k": "v", "$policy": {"read": ["public"]}})).await;
@@ -474,7 +489,7 @@ impl Rig {
 
         let (name, at) = (named("schedule"), mark("schedule"));
         let verb = format!("{base}/timed:go");
-        self.deploy(author, &verb, "", &each_src(topics, &name, Some(at.as_str()))).await;
+        self.deploy(author, &verb, "", &each_src(topics, &end, &name, Some(at.as_str()))).await;
         let id = self.register(author, "/act/schedules", json!({"target": verb, "intervalSeconds": 10})).await;
         let now = self.clock.fetch_add(100_000, Ordering::SeqCst) + 100_000;
         crate::registrations::fire_due_schedules(&self.st, now).await;
@@ -486,7 +501,7 @@ impl Rig {
         let (name, at) = (named("subscription"), mark("subscription"));
         let (verb, feed) = (format!("{base}/fed:go"), format!("{base}/feed"));
         self.object(author, &feed, json!({"k": "v"})).await;
-        self.deploy(author, &verb, "", &each_src(topics, &name, Some(at.as_str()))).await;
+        self.deploy(author, &verb, "", &each_src(topics, &end, &name, Some(at.as_str()))).await;
         let id = self.register(author, "/act/subscriptions", json!({"topic": feed, "target": verb})).await;
         let ev = Event {
             seq: self.seq.fetch_add(1, Ordering::SeqCst),
@@ -519,15 +534,12 @@ impl Rig {
     async fn judge_frames(&self, fails: &mut Vec<String>, author: &Person, runner: &Person, cases: &[Case]) {
         let topics: Vec<String> = cases.iter().filter_map(|c| c.topic.path.clone()).collect();
         for ran in self.frames(author, runner, &topics).await {
-            // The admitted ones first: once they are in the ring, a refused event that was kept would be too.
-            for admitted in [true, false] {
-                for c in cases {
-                    let want = if ran.frame == "call" { c.called } else { c.lent };
-                    let Some(path) = c.topic.path.as_deref().filter(|_| want == admitted) else { continue };
-                    let answer = ran.answers[path].as_str().unwrap_or("no answer");
-                    let what = format!("{} from the {}", c.topic.what, ran.frame);
-                    self.check(fails, &what, path, (answer, ran.name.as_str()), admitted).await;
-                }
+            for c in cases {
+                let admitted = if ran.frame == "call" { c.called } else { c.lent };
+                let Some(path) = &c.topic.path else { continue };
+                let answer = ran.answers[path.as_str()].as_str().unwrap_or("no answer");
+                let what = format!("{} from the {}", c.topic.what, ran.frame);
+                self.check(fails, &what, path, (answer, ran.name.as_str()), admitted).await;
             }
         }
     }
@@ -555,7 +567,7 @@ struct Case {
 }
 
 /// The rigs of a test, or `None` without the runner artifact. The backends are returned to be kept alive.
-fn rigs(cfg: &Cfg) -> Option<(Vec<Backend>, Vec<Rig>)> {
+async fn rigs(cfg: &Cfg) -> Option<(Vec<Backend>, Vec<Rig>)> {
     let runner = runner_path()?;
     let stores = backends();
     let mut out = Vec::new();
@@ -579,6 +591,10 @@ fn rigs(cfg: &Cfg) -> Option<(Vec<Backend>, Vec<Rig>)> {
             eprintln!("  (skip) restactd binary not built: no process rig");
         }
     }
+    for r in &out {
+        let policy = json!({"read": ["public"], "publish": ["public"]});
+        r.object(&r.kim, &r.at(END), json!({"k": "v", "$policy": policy})).await;
+    }
     Some((stores, out))
 }
 
@@ -593,7 +609,7 @@ fn report(fails: Vec<String>) {
 /// its own `$policy` and no `publish` is no different.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_list_only_the_owner_and_the_owners_code_publish() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let bare_path = r.at("bare");
@@ -624,7 +640,7 @@ async fn without_a_list_only_the_owner_and_the_owners_code_publish() {
 /// claims; a `runs_as=owner` frame, a hook, a schedule and a subscription carry a subject and nothing else.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_principal_entry_is_judged_on_the_principal_the_frame_runs_as() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         // The author owns this one: every frame but the call is the owner, and the call runs the owner's code.
@@ -669,7 +685,7 @@ async fn a_principal_entry_is_judged_on_the_principal_the_frame_runs_as() {
 /// else still publishes under the value it found.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prop_entry_reads_the_stored_value_and_not_one_set_in_the_call() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         r.deploy(&r.kim, &r.at("chair/{id}:take"), "", TAKE).await;
@@ -703,7 +719,7 @@ async fn a_prop_entry_reads_the_stored_value_and_not_one_set_in_the_call() {
 /// What a stranger who may deploy verbs can try against `["code:owner"]` and against an entry that also names the verb.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_strangers_code_never_matches_a_code_entry() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let say = r.at("rooms/{id}:say");
@@ -757,7 +773,7 @@ async fn a_strangers_code_never_matches_a_code_entry() {
 /// again, and neither does the code of whoever takes the route over. ADR-0196 still answers first for lent authority.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_entry_follows_who_wrote_the_current_code() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let say = r.at("rooms/{id}:say");
@@ -778,7 +794,9 @@ async fn a_code_entry_follows_who_wrote_the_current_code() {
         r.judge(&mut fails, "code saved through a write grant", &r.mallory, &room, &no).await;
         let path = r.at("control");
         let (answer, name) = r.say(&r.mallory, &lent, &path, &json!({})).await;
-        let kept = r.kept(&path, &name, false).await;
+        // The child never ran, so no last publish follows. The parent takes over a worker's events before it answers the
+        // call, so the answer bounds the wait.
+        let kept = r.holds(&path, &name);
         if answer != "503 Service Unavailable unavailable" || kept {
             fails.push(format!(
                 "[{}] a grantee's code on lent authority: want 503 unavailable and nothing kept, got {answer:?} and kept={kept}",
@@ -808,7 +826,7 @@ async fn a_code_entry_follows_who_wrote_the_current_code() {
 /// A verb an operator moved matches neither owner until the new one writes the code.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verb_moved_to_another_owner_matches_once_that_owner_saves_it() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let (say, desk) = (r.at("desk/{id}:say"), r.at("desk/1:say"));
@@ -830,7 +848,7 @@ async fn a_verb_moved_to_another_owner_matches_once_that_owner_saves_it() {
 /// the principal that runs it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_native_verb_matches_principal_entries_and_no_code_entry() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in rigs.iter().filter(|r| r.native) {
         let route = r.at("native/1:say");
@@ -853,7 +871,7 @@ async fn a_native_verb_matches_principal_entries_and_no_code_entry() {
 /// host without authentication `code:owner` admits what `owner` admits, and with sign-in it admits seeded verbs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verb_without_a_recorded_writer_counts_as_its_owners() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let (say, seeded) = (r.at("seeded/{id}:say"), r.at("seeded/1:say"));
@@ -890,7 +908,7 @@ async fn a_verb_without_a_recorded_writer_counts_as_its_owners() {
 /// while its author owns it and wrote its code.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_entry_names_one_definition_of_one_author() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let (say, room) = (r.at("rooms/{id}:say"), r.at("rooms/1:say"));
@@ -951,7 +969,7 @@ async fn a_route_entry_names_one_definition_of_one_author() {
 /// to match.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_principal_in_an_entry_narrows_the_code_in_every_kind_of_frame() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let control = r.plain(&r.ops, "control").await;
@@ -991,7 +1009,7 @@ async fn a_principal_in_an_entry_narrows_the_code_in_every_kind_of_frame() {
 /// A board for one team: the application's code, run by someone in the group. Neither half is enough.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_team_board_takes_the_applications_code_run_by_a_member() {
-    let Some((_stores, rigs)) = rigs(&Cfg::default()) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let (post, own) = (r.at("boards/1:post"), r.at("member/1:post"));
@@ -1033,7 +1051,7 @@ fn nothing(r: &Rig) -> Topic {
 /// authentication. Below an anchor the owner is the anchor's.
 #[tokio::test(flavor = "multi_thread")]
 async fn where_nothing_is_stored_the_owner_is_the_anchors_or_nobody() {
-    let Some((_stores, rigs)) = rigs(&Cfg { inherit: true, default: None }) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg { inherit: true, default: None }).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let (ops, mallory, open) = three_verbs(r).await;
@@ -1079,11 +1097,82 @@ async fn where_nothing_is_stored_the_owner_is_the_anchors_or_nobody() {
     report(fails);
 }
 
+/// An anchor of ops, with this list or without one.
+async fn anchor(r: &Rig, rest: &str, publish: Option<Value>) {
+    let mut policy = json!({"inherit": true, "read": ["public"], "write": ["public"], "delete": ["owner"]});
+    if let Some(list) = publish {
+        policy["publish"] = list;
+    }
+    r.object(&r.ops, &r.at(rest), json!({"k": "v", "$policy": policy})).await;
+}
+
+/// An object without a `$policy`.
+async fn bare(r: &Rig, who: &Person, rest: &str) -> Topic {
+    let path = r.at(rest);
+    r.object(who, &path, json!({"k": "v"})).await;
+    Topic { what: format!("{rest} without $policy"), path: Some(path) }
+}
+
+/// Below an anchor, an object without a `$policy` follows the anchor's record whole, its owner included; one with its
+/// own takes nothing from the anchor, whose list it does not see.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_object_follows_its_anchors_record_or_its_own_and_never_a_mix() {
+    let Some((_stores, rigs)) = rigs(&Cfg { inherit: true, default: None }).await else { return };
+    let mut fails = Vec::new();
+    for r in &rigs {
+        let (ops, mallory, _) = three_verbs(r).await;
+        let kim = r.at("kim/1:say");
+        r.deploy(&r.kim, &kim, "", SAY).await;
+        anchor(r, "box", None).await;
+        anchor(r, "listed-box", Some(json!([format!("sub:{}", r.kim.sub)]))).await;
+        // Kim stores both children without a policy, so an owner taken from the child would admit her or her code.
+        let child = bare(r, &r.kim, "box/child").await;
+        let listed = bare(r, &r.kim, "listed-box/child").await;
+        let own = r.plain(&r.ops, "listed-box/own").await;
+        for (what, who, route, on_child, on_listed, on_own) in [
+            ("kim runs her own verb", &r.kim, &kim, false, true, false),
+            ("kim runs a stranger's verb", &r.kim, &mallory, false, true, false),
+            ("a stranger runs kim's verb", &r.mallory, &kim, false, false, false),
+            ("a stranger runs the anchor owner's verb", &r.mallory, &ops, true, false, true),
+            ("the anchor's owner runs a stranger's verb", &r.ops, &mallory, true, false, true),
+        ] {
+            r.judge(&mut fails, what, who, route, &[(&child, on_child), (&listed, on_listed), (&own, on_own)]).await;
+        }
+    }
+    report(fails);
+}
+
+/// With inheritance off no anchor governs: an object without a `$policy` has the host's default and its own owner, and
+/// an empty path has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_inheritance_off_an_anchors_list_reaches_nothing_below_it() {
+    let Some((_stores, rigs)) = rigs(&Cfg::default()).await else { return };
+    let mut fails = Vec::new();
+    for r in &rigs {
+        let (ops, mallory, _) = three_verbs(r).await;
+        anchor(r, "listed-box", Some(json!([format!("sub:{}", r.kim.sub)]))).await;
+        let above = Topic { what: "the anchor itself".into(), path: Some(r.at("listed-box")) };
+        let same = bare(r, &r.ops, "listed-box/ops").await;
+        let other = bare(r, &r.member, "listed-box/member").await;
+        let empty = Topic { what: "an empty path below it".into(), path: Some(r.at("listed-box/none")) };
+        for (what, who, route, on_above, on_same, on_other) in [
+            ("a principal the list names", &r.kim, &mallory, true, false, false),
+            ("the anchor's owner", &r.ops, &mallory, false, true, false),
+            ("the anchor owner's verb", &r.mallory, &ops, false, true, false),
+            ("the other child's owner", &r.member, &mallory, false, false, true),
+        ] {
+            let wants = [(&above, on_above), (&same, on_same), (&other, on_other), (&empty, false)];
+            r.judge(&mut fails, what, who, route, &wants).await;
+        }
+    }
+    report(fails);
+}
+
 /// `public` in the host's default needs no owner, so it opens an empty path and every topic without a list. A list
 /// still closes its own topic.
 #[tokio::test(flavor = "multi_thread")]
 async fn public_as_the_hosts_default_admits_everyone_where_nothing_is_stored() {
-    let Some((_stores, rigs)) = rigs(&Cfg { inherit: false, default: Some("public") }) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg { inherit: false, default: Some("public") }).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let (ops, mallory, open) = three_verbs(r).await;
@@ -1106,7 +1195,7 @@ async fn public_as_the_hosts_default_admits_everyone_where_nothing_is_stored() {
 /// it, and nobody else's does. The variable replaces the built-in default, so an owner without a list is not admitted.
 #[tokio::test(flavor = "multi_thread")]
 async fn code_in_the_hosts_default_admits_that_authors_verbs_where_nothing_is_stored() {
-    let Some((_stores, rigs)) = rigs(&Cfg { inherit: false, default: Some("code:sub:{ops}") }) else { return };
+    let Some((_stores, rigs)) = rigs(&Cfg { inherit: false, default: Some("code:sub:{ops}") }).await else { return };
     let mut fails = Vec::new();
     for r in &rigs {
         let (ops, mallory, open) = three_verbs(r).await;
