@@ -11,7 +11,7 @@ use crate::wasm_exec::{
     is_addressable_object_path, is_verb_name, split_route, without_leading_slash, MAX_OBJECT_PATH_BYTES,
 };
 
-const MAX_REGISTRATIONS: usize = 256;
+pub(crate) const MAX_REGISTRATIONS: usize = 256;
 const MAX_REVISION_BYTES: usize = 128;
 const MAX_CHECK_TIME_MS: u32 = 30_000;
 

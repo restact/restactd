@@ -10,14 +10,33 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::frames::site::{
+    decode_checked_request, decode_judge, decode_prepare, encode_checked_request, encode_judge, encode_prepare,
+    judge_answer, prepare_answer, read_judge_answer, read_prepare_answer, CoveredScope, HookCaller, HookType,
+    JudgeHead, PrepareHead, PrepareVerdict, ScopeKind, Verdict, CHECKED_REQUEST_CAP, MAX_SCOPES, MAX_SCOPE_BYTES,
+    SCOPES_HEAD_CAP, SITE_FRAME_CAP, SITE_HEAD_CAP,
+};
 use crate::frames::{
     answer_query, decode_answer, decode_query, encode_answer, encode_query, read_frame, serve_exchange, write_frame,
     Answer, DecodedAnswer, ExchangeError, ExchangeLimits, Frame, FrameError, FrameType, Query, QueryBudget, QueryKind,
     ARTIFACT_QUERY_CAP, PAIRWISE_QUERY_CAP,
 };
+use crate::http_verb::response::MAX_HEADER_BYTES;
+use crate::process_exec::{WORKER_CODE_MAX_BYTES, WORKER_DETAIL_MAX_BYTES, WORKER_REQUEST_CAP};
+use crate::server::listen::MAX_REQUEST_HEAD_BYTES;
+use crate::site_checks::{SiteKind, Skip};
+use crate::MAX_REQUEST_BODY_BYTES;
 
-const ALL_TYPES: [FrameType; 5] =
-    [FrameType::Request, FrameType::Query, FrameType::Answer, FrameType::Reply, FrameType::Commit];
+const ALL_TYPES: [FrameType; 8] = [
+    FrameType::Request,
+    FrameType::Query,
+    FrameType::Answer,
+    FrameType::Reply,
+    FrameType::Commit,
+    FrameType::CheckedRequest,
+    FrameType::Judge,
+    FrameType::Prepare,
+];
 
 fn cap(n: usize) -> impl Fn(FrameType) -> usize {
     move |_| n
@@ -137,10 +156,15 @@ fn frame_round_trips_every_type() {
 }
 
 fn type_bytes_are_the_agreed_wire_values() {
-    assert_eq!(ALL_TYPES.map(|t| t.byte()), [0, 1, 2, 3, 4], "request 0, query 1, answer 2, reply 3, commit 4");
+    assert_eq!(ALL_TYPES.map(|t| t.byte()), [0, 1, 2, 3, 4, 7, 8, 9]);
+    assert_eq!(FrameType::from_byte(5), Some(FrameType::Forfeit));
+    assert_eq!(FrameType::Forfeit.byte(), 5);
     assert_eq!(FrameType::from_byte(6), Some(FrameType::Mark));
     assert_eq!(FrameType::Mark.byte(), 6);
-    assert_eq!(FrameType::from_byte(7), None);
+    for t in ALL_TYPES {
+        assert_eq!(FrameType::from_byte(t.byte()), Some(t));
+    }
+    assert_eq!(FrameType::from_byte(10), None);
 }
 
 fn empty_payload_round_trips() {
@@ -182,7 +206,7 @@ fn the_cap_is_chosen_per_frame_type() {
 }
 
 fn unknown_type_byte_is_an_error() {
-    for b in [7u8, 8, 0x7f, 0xff] {
+    for b in [10u8, 11, 0x7f, 0xff] {
         let mut wire = header(1, b);
         wire.truncate(5);
         let err = read_frame(&mut Cursor::new(wire), cap(1024)).unwrap_err();
@@ -694,7 +718,7 @@ fn an_answer_finished_dies_query_halfway_cases() {
 fn an_unknown_frame_type_from_the_worker_ends_the_exchange() {
     let (r, mut w) = pipe();
     let (_stdin_r, stdin_w) = pipe();
-    w.write_all(&header(1, 9)).unwrap();
+    w.write_all(&header(1, 10)).unwrap();
     let out = bounded(move || {
         let res = serve_exchange(
             r,
@@ -706,12 +730,13 @@ fn an_unknown_frame_type_from_the_worker_ends_the_exchange() {
         drop(w);
         res
     });
-    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::UnknownType(9)))), "{out:?}");
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::UnknownType(10)))), "{out:?}");
 }
 
 fn a_worker_may_not_send_a_request_or_answer_frame_to_the_parent() {
     // Only query and reply travel worker to parent; anything else is a protocol violation.
-    for ty in [FrameType::Request, FrameType::Answer] {
+    let parent_only = [FrameType::Request, FrameType::Answer, FrameType::CheckedRequest];
+    for ty in parent_only.into_iter().chain([FrameType::Judge, FrameType::Prepare]) {
         let (r, mut w) = pipe();
         let (_stdin_r, stdin_w) = pipe();
         write_frame(&mut w, ty, b"{}").unwrap();
@@ -736,7 +761,8 @@ fn a_worker_may_not_send_a_request_or_answer_frame_to_the_parent() {
 
 fn an_empty_parent_only_frame_from_the_worker_is_a_violation() {
     // An empty payload passes the header cap of 0, so only the type check can refuse it.
-    for ty in [FrameType::Request, FrameType::Answer] {
+    let parent_only = [FrameType::Request, FrameType::Answer, FrameType::CheckedRequest];
+    for ty in parent_only.into_iter().chain([FrameType::Judge, FrameType::Prepare]) {
         let (r, mut w) = pipe();
         let (_stdin_r, stdin_w) = pipe();
         write_frame(&mut w, ty, b"").unwrap();
@@ -1934,5 +1960,326 @@ fn a_forfeit_frame_before_eight_refused_cases() {
         an_oversized_forfeit_frame_is_refused_from_its_header_alone,
         the_worker_writes_a_forfeit_as_one_eight_byte_frame_and_a_closed_pipe_changes_nothing,
         the_reader_stops_tallying_a_forfeit_flood_shortly_after_the_exchange_ends,
+    );
+}
+
+// ================= the site exchange payloads =================
+
+/// The payload as sent: the head prefix, then the raw tail.
+fn join(prefix: Vec<u8>, tail: &[u8]) -> Vec<u8> {
+    [prefix, tail.to_vec()].concat()
+}
+
+/// `u32 json_len | json | tail`, built by hand so a test can send what an encoder would refuse.
+fn raw_payload(json: &str, tail: &[u8]) -> Vec<u8> {
+    [&u32::try_from(json.len()).unwrap().to_be_bytes(), json.as_bytes(), tail].concat()
+}
+
+fn scope(at: String) -> CoveredScope {
+    CoveredScope {
+        scope: ScopeKind::Under,
+        at,
+        hook: HookType::Check,
+        skip: vec![Skip::Errors, Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events],
+    }
+}
+
+fn a_judge_head() -> JudgeHead {
+    JudgeHead {
+        id: 7,
+        route: "club/rules:pick".into(),
+        root: true,
+        kind: SiteKind::Response,
+        media_type: "application/json".into(),
+        status: Some(201),
+        headers: Some(vec![("location".into(), "/act/x".into())]),
+        code: None,
+        message: None,
+        caller: HookCaller::Request,
+        left_ms: 1500,
+        ticket: Some(9),
+    }
+}
+
+fn a_prepare_head() -> PrepareHead {
+    PrepareHead { id: 8, route: "club/rules:pick".into(), root: false, caller: HookCaller::Registrant, left_ms: 1 }
+}
+
+fn a_checked_request_round_trips_at_both_caps() {
+    assert_eq!((MAX_SCOPES, MAX_SCOPE_BYTES), (256, 1024));
+    let mut scopes: Vec<_> = (0..MAX_SCOPES).map(|_| scope("a".repeat(MAX_SCOPE_BYTES))).collect();
+    scopes[0] = CoveredScope { scope: ScopeKind::Route, at: "a:b".into(), hook: HookType::Prepare, skip: Vec::new() };
+    // The ordinary request is the raw tail, never re-encoded: bytes that are no JSON and no UTF-8 survive.
+    let request = [0u8, 0xff, b'{', 0x80];
+    let sent = join(encode_checked_request(&scopes, &request).unwrap(), &request);
+    assert!(sent.len() <= CHECKED_REQUEST_CAP);
+    let (got, tail) = decode_checked_request(sent).unwrap();
+    assert_eq!(got, scopes);
+    assert_eq!(tail, request);
+    let empty = join(encode_checked_request(&[], &request).unwrap(), &request);
+    assert_eq!(decode_checked_request(empty).unwrap(), (Vec::new(), request.to_vec()));
+}
+
+fn a_checked_request_over_a_cap_is_refused_both_ways() {
+    let many: Vec<_> = (0..=MAX_SCOPES).map(|_| scope("a".into())).collect();
+    let long = vec![scope("a".repeat(MAX_SCOPE_BYTES + 1))];
+    for bad in [&many, &long] {
+        assert!(encode_checked_request(bad, b"r").is_err(), "{} scopes", bad.len());
+    }
+    let entry = |at: &str| format!(r#"{{"scope":"under","at":"{at}","hook":"check","skip":[]}}"#);
+    let entries = vec![entry("a"); MAX_SCOPES + 1].join(",");
+    let long = entry(&"a".repeat(MAX_SCOPE_BYTES + 1));
+    for json in [format!("[{entries}]"), format!("[{long}]")] {
+        assert!(decode_checked_request(raw_payload(&json, b"r")).is_err());
+    }
+    // The head's own cap, and the ordinary request's.
+    let head = format!("[{}]", " ".repeat(SCOPES_HEAD_CAP));
+    let got = decode_checked_request(raw_payload(&head, b"r"));
+    assert!(matches!(got, Err(FrameError::TooLarge { cap: SCOPES_HEAD_CAP, .. })), "{:?}", got.err());
+    let request = vec![0u8; WORKER_REQUEST_CAP + 1];
+    assert!(encode_checked_request(&[], &request).is_err());
+    let got = decode_checked_request(raw_payload("[]", &request));
+    assert!(matches!(got, Err(FrameError::TooLarge { cap: WORKER_REQUEST_CAP, .. })), "{:?}", got.err());
+}
+
+fn a_judge_frame_round_trips_at_the_tail_cap() {
+    let head = a_judge_head();
+    let tail = vec![b'x'; MAX_REQUEST_BODY_BYTES];
+    let sent = join(encode_judge(&head, &tail).unwrap(), &tail);
+    assert!(sent.len() <= SITE_FRAME_CAP);
+    let (got, bytes) = decode_judge(sent).unwrap();
+    assert_eq!((got, bytes.len()), (head, MAX_REQUEST_BODY_BYTES));
+    // No ticket, no status, no headers: a function's answer.
+    let bare = JudgeHead { kind: SiteKind::Function, status: None, headers: None, ticket: None, ..a_judge_head() };
+    let sent = join(encode_judge(&bare, b"").unwrap(), b"");
+    assert_eq!(decode_judge(sent).unwrap(), (bare, Vec::new()));
+}
+
+fn every_judged_kind_and_caller_round_trips() {
+    use SiteKind as K;
+    for kind in [K::Function, K::Error, K::Object, K::Response, K::Event, K::Action] {
+        for caller in [HookCaller::Request, HookCaller::Registrant] {
+            let head = JudgeHead { kind, caller, ..a_judge_head() };
+            let sent = join(encode_judge(&head, b"b").unwrap(), b"b");
+            assert_eq!(decode_judge(sent).unwrap().0, head);
+        }
+    }
+}
+
+fn the_root_flag_round_trips_both_ways() {
+    for root in [true, false] {
+        let head = JudgeHead { root, ..a_judge_head() };
+        let sent = join(encode_judge(&head, b"b").unwrap(), b"b");
+        assert_eq!(decode_judge(sent).unwrap().0.root, root);
+        let head = PrepareHead { root, ..a_prepare_head() };
+        let sent = join(encode_prepare(&head, b"i").unwrap(), b"i");
+        assert_eq!(decode_prepare(sent).unwrap().0.root, root);
+    }
+}
+
+fn a_prepare_frame_round_trips_at_the_tail_cap() {
+    let head = a_prepare_head();
+    let tail = vec![b'x'; MAX_REQUEST_BODY_BYTES];
+    let sent = join(encode_prepare(&head, &tail).unwrap(), &tail);
+    assert!(sent.len() <= SITE_FRAME_CAP);
+    let (got, bytes) = decode_prepare(sent).unwrap();
+    assert_eq!((got, bytes.len()), (head, MAX_REQUEST_BODY_BYTES));
+}
+
+fn a_judge_or_prepare_tail_over_the_cap_is_refused_both_ways() {
+    let tail = vec![0u8; MAX_REQUEST_BODY_BYTES + 1];
+    assert!(encode_judge(&a_judge_head(), &tail).is_err());
+    assert!(encode_prepare(&a_prepare_head(), &tail).is_err());
+    let prepare = r#"{"id":1,"route":"a:b","root":true,"caller":"request","left_ms":1}"#;
+    let got = decode_prepare(raw_payload(prepare, &tail));
+    assert!(matches!(got, Err(FrameError::TooLarge { cap: MAX_REQUEST_BODY_BYTES, .. })), "{:?}", got.err());
+    let judge =
+        r#"{"id":1,"route":"a:b","root":true,"kind":"function","media_type":"a/b","caller":"request","left_ms":1}"#;
+    let got = decode_judge(raw_payload(judge, &tail));
+    assert!(matches!(got, Err(FrameError::TooLarge { cap: MAX_REQUEST_BODY_BYTES, .. })), "{:?}", got.err());
+}
+
+/// A frame claiming more than its cap is refused from the 5-byte header, before a buffer of the claimed size.
+fn a_site_frame_over_its_cap_is_refused_from_the_header() {
+    let cases = [
+        (FrameType::CheckedRequest, CHECKED_REQUEST_CAP),
+        (FrameType::Judge, SITE_FRAME_CAP),
+        (FrameType::Prepare, SITE_FRAME_CAP),
+    ];
+    for (ty, limit) in cases {
+        let taken = Arc::new(Mutex::new(0usize));
+        let claimed = u32::try_from(limit + 2).unwrap();
+        let mut r = Counting { inner: Cursor::new(header(claimed, ty.byte())), taken: taken.clone() };
+        let got = read_frame(&mut r, cap(limit));
+        assert!(matches!(got, Err(FrameError::TooLarge { .. })), "{ty:?}: {got:?}");
+        assert_eq!(*taken.lock().unwrap(), 5, "{ty:?}");
+    }
+    assert_eq!(SITE_FRAME_CAP, 4 + SITE_HEAD_CAP + MAX_REQUEST_BODY_BYTES);
+    assert_eq!(CHECKED_REQUEST_CAP, 4 + SCOPES_HEAD_CAP + WORKER_REQUEST_CAP);
+}
+
+/// The largest legal head fits, every byte at JSON's widest escape.
+fn the_largest_legal_head_fits() {
+    let wide = |n: usize| "\u{1}".repeat(n);
+    let head = JudgeHead {
+        id: u64::MAX,
+        route: wide(MAX_REQUEST_HEAD_BYTES),
+        root: false,
+        kind: SiteKind::Response,
+        media_type: wide(MAX_REQUEST_HEAD_BYTES),
+        status: Some(u16::MAX),
+        headers: Some(vec![(wide(1), String::new()); MAX_HEADER_BYTES]),
+        code: Some(wide(WORKER_CODE_MAX_BYTES)),
+        message: Some(wide(WORKER_DETAIL_MAX_BYTES)),
+        caller: HookCaller::Registrant,
+        left_ms: u64::MAX,
+        ticket: Some(u64::MAX),
+    };
+    let prefix = encode_judge(&head, b"").unwrap();
+    assert!(prefix.len() <= 4 + SITE_HEAD_CAP);
+    assert_eq!(decode_judge(prefix).unwrap().0, head);
+}
+
+fn a_head_over_the_cap_is_refused_both_ways() {
+    let head = JudgeHead { route: "a".repeat(SITE_HEAD_CAP), ..a_judge_head() };
+    assert!(matches!(encode_judge(&head, b""), Err(FrameError::TooLarge { cap: SITE_HEAD_CAP, .. })));
+    let head = PrepareHead { route: "a".repeat(SITE_HEAD_CAP), ..a_prepare_head() };
+    assert!(matches!(encode_prepare(&head, b""), Err(FrameError::TooLarge { cap: SITE_HEAD_CAP, .. })));
+    let json = "x".repeat(SITE_HEAD_CAP + 1);
+    let got = decode_judge(raw_payload(&json, b""));
+    assert!(matches!(got, Err(FrameError::TooLarge { cap: SITE_HEAD_CAP, .. })), "{:?}", got.err());
+}
+
+/// Each refused head carries `MARK` somewhere, and no error text repeats it.
+fn a_malformed_head_is_refused_and_never_echoed() {
+    const MARK: &str = "s3cr3t-mark";
+    let judge = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut v = json!({"id":1,"route":MARK,"root":true,"kind":"function","media_type":"a/b","caller":"request",
+            "left_ms":1,"headers":[["h", MARK]],"message":MARK});
+        change(&mut v);
+        decode_judge(raw_payload(&v.to_string(), MARK.as_bytes())).map(drop)
+    };
+    judge(&|_| {}).unwrap();
+    let prepare = |v: serde_json::Value| decode_prepare(raw_payload(&v.to_string(), MARK.as_bytes())).map(drop);
+    let scopes = |v: serde_json::Value| decode_checked_request(raw_payload(&v.to_string(), b"")).map(drop);
+    let bad = [
+        judge(&|v| v["kind"] = json!(MARK)),
+        judge(&|v| v["caller"] = json!(MARK)),
+        judge(&|v| v[MARK] = json!(1)),
+        judge(&|v| v["subject"] = json!(MARK)),
+        judge(&|v| v["token"] = json!(MARK)),
+        judge(&|v| v["id"] = json!(MARK)),
+        judge(&|v| {
+            v.as_object_mut().unwrap().remove("id");
+        }),
+        judge(&|v| v["status"] = json!(70000)),
+        judge(&|v| v["root"] = json!(MARK)),
+        judge(&|v| v["root"] = json!(1)),
+        judge(&|v| v["root"] = json!(null)),
+        judge(&|v| {
+            v.as_object_mut().unwrap().remove("root");
+        }),
+        decode_judge(raw_payload(&format!("{{{MARK}"), b"")).map(drop),
+        // A length past the payload, and a payload shorter than the length itself.
+        decode_judge([&100u32.to_be_bytes()[..], MARK.as_bytes()].concat()).map(drop),
+        decode_judge(vec![0, 0]).map(drop),
+        prepare(json!({"id":1,"route":MARK,"root":true,"caller":"request"})),
+        prepare(json!({"id":1,"route":MARK,"root":true,"caller":"request","left_ms":1,"principal":MARK})),
+        prepare(json!({"route":MARK,"root":true,"caller":"request","left_ms":1})),
+        prepare(json!({"id":1,"route":MARK,"caller":"request","left_ms":1})),
+        prepare(json!({"id":1,"route":MARK,"root":"yes","caller":"request","left_ms":1})),
+        prepare(json!({"id":1,"route":MARK,"root":0,"caller":"request","left_ms":1})),
+        decode_checked_request(raw_payload(MARK, b"")).map(drop),
+        scopes(json!([{"scope":"under","at":MARK,"hook":MARK,"skip":[]}])),
+        scopes(json!([{"scope":MARK,"at":"a","hook":"check","skip":[]}])),
+        scopes(json!([{"scope":"under","at":"a","hook":"check","skip":[MARK]}])),
+        scopes(json!([{"scope":"under","at":"a","hook":"check","skip":[],"revision":MARK}])),
+    ];
+    for (i, got) in bad.into_iter().enumerate() {
+        let Err(e) = got else { panic!("case {i} was accepted") };
+        assert!(!format!("{e} {e:?}").contains(MARK), "case {i}: {e}");
+    }
+}
+
+/// The answer as the worker reads it: encoded, then decoded.
+fn over_the_wire(a: Answer) -> DecodedAnswer {
+    decode_answer(encode_answer(a, SITE_FRAME_CAP).unwrap().to_vec()).unwrap()
+}
+
+fn every_judge_answer_round_trips() {
+    for verdict in [Verdict::Accepted, Verdict::Refused, Verdict::Failed, Verdict::Late] {
+        let got = over_the_wire(judge_answer(3, verdict));
+        assert!(matches!(got, DecodedAnswer::Ok { id: 3, .. }), "{got:?}");
+        assert_eq!(read_judge_answer(got).unwrap(), verdict);
+    }
+}
+
+fn every_prepare_answer_round_trips() {
+    let big: Arc<[u8]> = vec![b'i'; MAX_REQUEST_BODY_BYTES].into();
+    let accepted = [(Some(big), Some(7usize)), (Some(Arc::from(&b"null"[..])), None), (None, Some(1)), (None, None)];
+    for (input, max_bytes) in accepted {
+        let sent = PrepareVerdict::Accepted { input: input.clone(), max_bytes, ticket: 11 };
+        let got = read_prepare_answer(over_the_wire(prepare_answer(4, sent))).unwrap();
+        let input = input.map(|i| i.to_vec());
+        assert_eq!(got, PrepareVerdict::Accepted { input, max_bytes, ticket: 11 });
+    }
+    fn unaccepted<B>() -> [PrepareVerdict<B>; 3] {
+        [PrepareVerdict::Refused, PrepareVerdict::Failed, PrepareVerdict::Late]
+    }
+    for (sent, want) in unaccepted::<Arc<[u8]>>().into_iter().zip(unaccepted::<Vec<u8>>()) {
+        assert_eq!(read_prepare_answer(over_the_wire(prepare_answer(5, sent))).unwrap(), want);
+    }
+}
+
+fn an_answer_of_another_shape_is_refused() {
+    let ok = |mut fields: serde_json::Value, tail: &[u8]| {
+        fields["id"] = json!(1);
+        fields["ok"] = json!(true);
+        DecodedAnswer::Ok { id: 1, fields, tail: tail.to_vec() }
+    };
+    let refused = || DecodedAnswer::Err { id: 1, code: "internal".into() };
+    for bad in [
+        refused(),
+        ok(json!({}), b""),
+        ok(json!({"verdict":"maybe"}), b""),
+        ok(json!({"verdict":"accepted","subject":"a"}), b""),
+        ok(json!({"verdict":"accepted"}), b"x"),
+        ok(json!({"verdict":"accepted","ticket":1}), b""),
+    ] {
+        assert!(read_judge_answer(bad).is_err());
+    }
+    let over = vec![0u8; MAX_REQUEST_BODY_BYTES + 1];
+    for bad in [
+        refused(),
+        ok(json!({"verdict":"accepted"}), b""),
+        ok(json!({"verdict":"accepted","ticket":1}), b"x"),
+        ok(json!({"verdict":"accepted","ticket":1,"input":true}), &over),
+        ok(json!({"verdict":"accepted","ticket":1,"x":1}), b""),
+        ok(json!({"verdict":"refused","ticket":1}), b""),
+        ok(json!({"verdict":"failed","max_bytes":1}), b""),
+        ok(json!({"verdict":"late","input":true}), b""),
+        ok(json!({"verdict":"late"}), b"x"),
+    ] {
+        assert!(read_prepare_answer(bad).is_err());
+    }
+}
+
+#[test]
+fn site_payload_cases() {
+    crate::tests::test_support::run_cases!(
+        a_checked_request_round_trips_at_both_caps,
+        a_checked_request_over_a_cap_is_refused_both_ways,
+        a_judge_frame_round_trips_at_the_tail_cap,
+        every_judged_kind_and_caller_round_trips,
+        the_root_flag_round_trips_both_ways,
+        a_prepare_frame_round_trips_at_the_tail_cap,
+        a_judge_or_prepare_tail_over_the_cap_is_refused_both_ways,
+        a_site_frame_over_its_cap_is_refused_from_the_header,
+        the_largest_legal_head_fits,
+        a_head_over_the_cap_is_refused_both_ways,
+        a_malformed_head_is_refused_and_never_echoed,
+        every_judge_answer_round_trips,
+        every_prepare_answer_round_trips,
+        an_answer_of_another_shape_is_refused,
     );
 }

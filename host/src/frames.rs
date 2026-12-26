@@ -6,6 +6,7 @@
 //!
 //! Wire: `u32` big-endian length (counting the type byte and the payload), a type byte, the payload.
 //! Worker to parent carries `query`, `commit`, `forfeit`, `mark` and `reply`; parent to worker carries `request` and `answer`.
+//! The site checks add `checked request` from the parent and `judge` and `prepare` from the worker ([`site`]).
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -65,6 +66,12 @@ pub(crate) enum FrameType {
     /// Worker to parent, an object path: the worker is about to store a `pending` mark on that object, which the
     /// parent replaces if the worker ends with no usable reply (ADR-0158 D11).
     Mark,
+    /// Parent to worker: the scopes the site's rules cover, then the ordinary request ([`site`]).
+    CheckedRequest,
+    /// Worker to parent, answered: a result for the parent's checks.
+    Judge,
+    /// Worker to parent, answered: a call for the parent's preparation.
+    Prepare,
 }
 
 impl FrameType {
@@ -77,6 +84,9 @@ impl FrameType {
             FrameType::Commit => 4,
             FrameType::Forfeit => 5,
             FrameType::Mark => 6,
+            FrameType::CheckedRequest => 7,
+            FrameType::Judge => 8,
+            FrameType::Prepare => 9,
         }
     }
 
@@ -89,6 +99,9 @@ impl FrameType {
             4 => Some(FrameType::Commit),
             5 => Some(FrameType::Forfeit),
             6 => Some(FrameType::Mark),
+            7 => Some(FrameType::CheckedRequest),
+            8 => Some(FrameType::Judge),
+            9 => Some(FrameType::Prepare),
             _ => None,
         }
     }
@@ -377,6 +390,339 @@ pub(crate) fn decode_answer(mut raw: Vec<u8>) -> Result<DecodedAnswer, FrameErro
     let code =
         v.get("code").and_then(Value::as_str).ok_or(FrameError::Malformed("ok:false answer has no code"))?.to_string();
     Ok(DecodedAnswer::Err { id, code })
+}
+
+// ---- the site checks' payloads ----
+
+/// The payloads of `checked request`, `judge` and `prepare`, and the verdicts that answer the last two (ADR-0221). Each
+/// payload is `u32 head_len | JSON head | raw tail`. None carries a hook, a subject or a credential.
+#[allow(dead_code, reason = "neither end of an exchange calls these yet")]
+pub(crate) mod site {
+    use std::sync::Arc;
+
+    use serde::de::{DeserializeOwned, IgnoredAny};
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+
+    use super::{Answer, DecodedAnswer, FrameError, FrameType};
+    use crate::http_verb::response::MAX_HEADER_BYTES;
+    use crate::process_exec::{WORKER_CODE_MAX_BYTES, WORKER_DETAIL_MAX_BYTES, WORKER_REQUEST_CAP};
+    use crate::server::listen::MAX_REQUEST_HEAD_BYTES;
+    use crate::site_checks::{SiteKind, Skip};
+    use crate::MAX_REQUEST_BODY_BYTES;
+
+    pub(crate) const MAX_SCOPES: usize = crate::site_checks::registry::MAX_REGISTRATIONS;
+    pub(crate) const MAX_SCOPE_BYTES: usize = crate::wasm_exec::MAX_OBJECT_PATH_BYTES;
+    /// Every scope at its cap and at JSON's widest escape, with room for its other members.
+    pub(crate) const SCOPES_HEAD_CAP: usize = MAX_SCOPES * (6 * MAX_SCOPE_BYTES + 256);
+    pub(crate) const CHECKED_REQUEST_CAP: usize = 4 + SCOPES_HEAD_CAP + WORKER_REQUEST_CAP;
+    /// At JSON's widest escape: a route and a media type, each as long as a request head; the header fields a verb may
+    /// set; an error's code and message as a reply carries them. Then one header pair's punctuation per header byte, and
+    /// the other members.
+    pub(crate) const SITE_HEAD_CAP: usize = 6
+        * (2 * MAX_REQUEST_HEAD_BYTES + MAX_HEADER_BYTES + WORKER_CODE_MAX_BYTES + WORKER_DETAIL_MAX_BYTES)
+        + 8 * MAX_HEADER_BYTES
+        + 1024;
+    pub(crate) const SITE_FRAME_CAP: usize = 4 + SITE_HEAD_CAP + MAX_REQUEST_BODY_BYTES;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub(crate) enum ScopeKind {
+        Route,
+        Under,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub(crate) enum HookType {
+        Check,
+        Prepare,
+    }
+
+    /// [`Skip`] as the scope list names it.
+    #[derive(Serialize, Deserialize)]
+    #[serde(remote = "Skip", rename_all = "lowercase")]
+    enum SkipName {
+        Errors,
+        Objects,
+        Listings,
+        Responses,
+        Actions,
+        Events,
+    }
+
+    mod skips {
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        use super::{Skip, SkipName};
+
+        #[derive(Serialize, Deserialize)]
+        struct Named(#[serde(with = "SkipName")] Skip);
+
+        pub(super) fn serialize<S: Serializer>(skips: &[Skip], to: S) -> Result<S::Ok, S::Error> {
+            to.collect_seq(skips.iter().map(|skip| Named(*skip)))
+        }
+
+        pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Skip>, D::Error> {
+            Ok(Vec::<Named>::deserialize(from)?.into_iter().map(|named| named.0).collect())
+        }
+    }
+
+    /// One registration as a worker needs it, to decide whether to ask the parent.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct CoveredScope {
+        pub(crate) scope: ScopeKind,
+        pub(crate) at: String,
+        pub(crate) hook: HookType,
+        #[serde(with = "skips")]
+        pub(crate) skip: Vec<Skip>,
+    }
+
+    /// Whose principal the hooks see. The parent looks it up itself, so a worker cannot name one.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub(crate) enum HookCaller {
+        /// The request's principal.
+        Request,
+        /// The registrant of the hook route the head's `route` names.
+        Registrant,
+    }
+
+    /// [`SiteKind`] as a head names it.
+    #[derive(Serialize, Deserialize)]
+    #[serde(remote = "SiteKind", rename_all = "lowercase")]
+    enum KindName {
+        Function,
+        Error,
+        Object,
+        Response,
+        Event,
+        Action,
+    }
+
+    /// The head of a `judge` payload; the tail is the result's bytes.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct JudgeHead {
+        pub(crate) id: u64,
+        pub(crate) route: String,
+        /// Whether this is the request's root frame. It is the worker's claim: check it against the request's route
+        /// before relying on it.
+        pub(crate) root: bool,
+        #[serde(with = "KindName")]
+        pub(crate) kind: SiteKind,
+        pub(crate) media_type: String,
+        pub(crate) status: Option<u16>,
+        pub(crate) headers: Option<Vec<(String, String)>>,
+        pub(crate) code: Option<String>,
+        pub(crate) message: Option<String>,
+        pub(crate) caller: HookCaller,
+        pub(crate) left_ms: u64,
+        /// Set when a preparation ran for this call.
+        pub(crate) ticket: Option<u64>,
+    }
+
+    /// The head of a `prepare` payload; the tail is the input's bytes.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct PrepareHead {
+        pub(crate) id: u64,
+        pub(crate) route: String,
+        /// Whether this is the request's root frame. It is the worker's claim: check it against the request's route
+        /// before relying on it.
+        pub(crate) root: bool,
+        pub(crate) caller: HookCaller,
+        pub(crate) left_ms: u64,
+    }
+
+    fn within(ty: FrameType, len: usize, cap: usize) -> Result<(), FrameError> {
+        if len > cap {
+            return Err(FrameError::TooLarge { ty, len, cap });
+        }
+        Ok(())
+    }
+
+    /// The head with its length prefix. The caller writes the tail after it, so it is never copied.
+    fn prefix<T: Serialize + ?Sized>(
+        ty: FrameType,
+        head: &T,
+        head_cap: usize,
+        tail: &[u8],
+        tail_cap: usize,
+    ) -> Result<Vec<u8>, FrameError> {
+        within(ty, tail.len(), tail_cap)?;
+        let mut out = vec![0u8; 4];
+        serde_json::to_writer(&mut out, head).map_err(|_| FrameError::Malformed("a frame head is not JSON"))?;
+        let len = out.len() - 4;
+        within(ty, len, head_cap)?;
+        let len = u32::try_from(len).map_err(|_| FrameError::Malformed("a frame head is too long"))?;
+        out[..4].copy_from_slice(&len.to_be_bytes());
+        Ok(out)
+    }
+
+    /// The head, and the tail left in the buffer that arrived.
+    fn split<T: DeserializeOwned>(
+        ty: FrameType,
+        mut raw: Vec<u8>,
+        head_cap: usize,
+        tail_cap: usize,
+    ) -> Result<(T, Vec<u8>), FrameError> {
+        let len = raw
+            .first_chunk::<4>()
+            .map(|b| u32::from_be_bytes(*b) as usize)
+            .ok_or(FrameError::Malformed("a payload shorter than its length prefix"))?;
+        within(ty, len, head_cap)?;
+        let end = 4 + len;
+        let json = raw.get(4..end).ok_or(FrameError::Malformed("a head length past the payload"))?;
+        within(ty, raw.len() - end, tail_cap)?;
+        // The parser's message can quote the peer's bytes, so it is dropped.
+        let head = serde_json::from_slice(json).map_err(|_| FrameError::Malformed("a frame head does not parse"))?;
+        raw.drain(..end);
+        Ok((head, raw))
+    }
+
+    fn check_scopes(scopes: &[CoveredScope]) -> Result<(), FrameError> {
+        if scopes.len() > MAX_SCOPES {
+            return Err(FrameError::Malformed("too many scopes"));
+        }
+        if scopes.iter().any(|s| s.at.len() > MAX_SCOPE_BYTES) {
+            return Err(FrameError::Malformed("a scope is over its cap"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_checked_request(scopes: &[CoveredScope], request: &[u8]) -> Result<Vec<u8>, FrameError> {
+        check_scopes(scopes)?;
+        prefix(FrameType::CheckedRequest, scopes, SCOPES_HEAD_CAP, request, WORKER_REQUEST_CAP)
+    }
+
+    pub(crate) fn decode_checked_request(raw: Vec<u8>) -> Result<(Vec<CoveredScope>, Vec<u8>), FrameError> {
+        let (scopes, request): (Vec<CoveredScope>, _) =
+            split(FrameType::CheckedRequest, raw, SCOPES_HEAD_CAP, WORKER_REQUEST_CAP)?;
+        check_scopes(&scopes)?;
+        Ok((scopes, request))
+    }
+
+    pub(crate) fn encode_judge(head: &JudgeHead, result: &[u8]) -> Result<Vec<u8>, FrameError> {
+        prefix(FrameType::Judge, head, SITE_HEAD_CAP, result, MAX_REQUEST_BODY_BYTES)
+    }
+
+    pub(crate) fn decode_judge(raw: Vec<u8>) -> Result<(JudgeHead, Vec<u8>), FrameError> {
+        split(FrameType::Judge, raw, SITE_HEAD_CAP, MAX_REQUEST_BODY_BYTES)
+    }
+
+    pub(crate) fn encode_prepare(head: &PrepareHead, input: &[u8]) -> Result<Vec<u8>, FrameError> {
+        prefix(FrameType::Prepare, head, SITE_HEAD_CAP, input, MAX_REQUEST_BODY_BYTES)
+    }
+
+    pub(crate) fn decode_prepare(raw: Vec<u8>) -> Result<(PrepareHead, Vec<u8>), FrameError> {
+        split(FrameType::Prepare, raw, SITE_HEAD_CAP, MAX_REQUEST_BODY_BYTES)
+    }
+
+    /// What answers a `judge`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub(crate) enum Verdict {
+        Accepted,
+        Refused,
+        Failed,
+        Late,
+    }
+
+    /// What answers a `prepare`. `B` holds the replacement input.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum PrepareVerdict<B> {
+        Accepted { input: Option<B>, max_bytes: Option<usize>, ticket: u64 },
+        Refused,
+        Failed,
+        Late,
+    }
+
+    /// An answer's members: a verdict's own, and the two every answer has.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct VerdictFields {
+        #[serde(rename = "id")]
+        _id: IgnoredAny,
+        #[serde(rename = "ok")]
+        _ok: IgnoredAny,
+        verdict: Verdict,
+        /// The tail is a replacement input.
+        #[serde(default)]
+        input: bool,
+        max_bytes: Option<usize>,
+        ticket: Option<u64>,
+    }
+
+    impl VerdictFields {
+        fn read(answer: DecodedAnswer) -> Result<(Self, Vec<u8>), FrameError> {
+            let DecodedAnswer::Ok { fields, tail, .. } = answer else {
+                return Err(FrameError::Malformed("a verdict is never an error answer"));
+            };
+            let fields =
+                serde_json::from_value(fields).map_err(|_| FrameError::Malformed("a verdict answer does not parse"))?;
+            Ok((fields, tail))
+        }
+
+        /// Whether the answer holds more than the verdict.
+        fn has_more(&self, tail: &[u8]) -> bool {
+            self.input || self.max_bytes.is_some() || self.ticket.is_some() || !tail.is_empty()
+        }
+    }
+
+    pub(crate) fn judge_answer(id: u64, verdict: Verdict) -> Answer {
+        Answer::Ok { id, fields: json!({ "verdict": verdict }), tail: Arc::from(Vec::new()) }
+    }
+
+    pub(crate) fn read_judge_answer(answer: DecodedAnswer) -> Result<Verdict, FrameError> {
+        let (fields, tail) = VerdictFields::read(answer)?;
+        if fields.has_more(&tail) {
+            return Err(FrameError::Malformed("a judge answer carries a verdict alone"));
+        }
+        Ok(fields.verdict)
+    }
+
+    pub(crate) fn prepare_answer(id: u64, verdict: PrepareVerdict<Arc<[u8]>>) -> Answer {
+        match verdict {
+            PrepareVerdict::Accepted { input, max_bytes, ticket } => Answer::Ok {
+                id,
+                fields: json!({
+                    "verdict": Verdict::Accepted,
+                    "input": input.is_some(),
+                    "max_bytes": max_bytes,
+                    "ticket": ticket,
+                }),
+                tail: input.unwrap_or_else(|| Arc::from(Vec::new())),
+            },
+            PrepareVerdict::Refused => judge_answer(id, Verdict::Refused),
+            PrepareVerdict::Failed => judge_answer(id, Verdict::Failed),
+            PrepareVerdict::Late => judge_answer(id, Verdict::Late),
+        }
+    }
+
+    pub(crate) fn read_prepare_answer(answer: DecodedAnswer) -> Result<PrepareVerdict<Vec<u8>>, FrameError> {
+        let (fields, tail) = VerdictFields::read(answer)?;
+        let alone = || FrameError::Malformed("a preparation that did not accept carries a verdict alone");
+        match fields.verdict {
+            Verdict::Accepted => {
+                let ticket = fields.ticket.ok_or(FrameError::Malformed("an accepted preparation has a ticket"))?;
+                if !fields.input && !tail.is_empty() {
+                    return Err(FrameError::Malformed("bytes that are no replacement input"));
+                }
+                within(FrameType::Answer, tail.len(), MAX_REQUEST_BODY_BYTES)?;
+                Ok(PrepareVerdict::Accepted {
+                    input: fields.input.then_some(tail),
+                    max_bytes: fields.max_bytes,
+                    ticket,
+                })
+            }
+            _ if fields.has_more(&tail) => Err(alone()),
+            Verdict::Refused => Ok(PrepareVerdict::Refused),
+            Verdict::Failed => Ok(PrepareVerdict::Failed),
+            Verdict::Late => Ok(PrepareVerdict::Late),
+        }
+    }
 }
 
 // ---- the per-kind count ----
@@ -756,7 +1102,12 @@ where
         FrameType::Reply => reply_cap,
         FrameType::Forfeit => FORFEIT_PAYLOAD,
         FrameType::Mark => crate::wasm_exec::MAX_OBJECT_PATH_BYTES,
-        FrameType::Request | FrameType::Answer | FrameType::Commit => 0,
+        FrameType::Request
+        | FrameType::Answer
+        | FrameType::Commit
+        | FrameType::CheckedRequest
+        | FrameType::Judge
+        | FrameType::Prepare => 0,
     };
     let tally = deadline.clone();
     let _end = EndOnDrop(deadline.clone());
@@ -806,8 +1157,11 @@ where
         };
         match frame.ty {
             FrameType::Reply => return Ok(frame.payload),
-            FrameType::Request | FrameType::Answer => {
+            FrameType::Request | FrameType::CheckedRequest | FrameType::Answer => {
                 return Err(ExchangeError::Violation("worker sent a parent-only frame type"));
+            }
+            FrameType::Judge | FrameType::Prepare => {
+                return Err(ExchangeError::Violation("worker asked for a site verdict this exchange does not give"));
             }
             // The reader tallies these and never queues one.
             FrameType::Forfeit | FrameType::Mark => continue,
