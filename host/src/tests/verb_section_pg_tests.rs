@@ -823,6 +823,49 @@ async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
     }
 }
 
+/// Removing a verb's code on one node waits for the declaration key of its path's segment count, held elsewhere.
+async fn pg_vcr_code_delete_waits_for_the_declaration_key_across_nodes() {
+    let Some((_g, a, b, spare)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else { return };
+    let _scope = crate::pg::test_support::scope(spare);
+    let (a, alice) = (Arc::new(a), token("alice"));
+    // Eight segments, a count no other test declares at, so only this test holds the key.
+    let route = format!("{}/a/b/c/d/e/f/{{id}}:go", obj());
+    let (s, body) = deploy(&a, &route, &alice, false, unique_component()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+
+    let mut other = raw_conn().await;
+    lock_key(&mut other, "props:8").await;
+    let w = {
+        let (a, route, alice) = (a.clone(), route.clone(), alice.clone());
+        tokio::spawn(async move {
+            let (s, _, body) = send(&a, "DELETE", &format!("/act/{route}/code"), &alice, None, &[], vec![]).await;
+            (s, body)
+        })
+    };
+    let deadline = tokio::time::Instant::now() + RELEASE_WAIT;
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'advisory' \
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        )
+        .fetch_one(&mut other)
+        .await
+        .expect("read pg_locks");
+        if waiting > 0 {
+            break;
+        }
+        assert!(!w.is_finished(), "the code delete answered while the key was held");
+        assert!(tokio::time::Instant::now() < deadline, "the code delete never waited for the key");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(b.store.deployment(&route).expect("store read").is_some(), "removed while the key was held");
+
+    unlock_key(&mut other, "props:8").await;
+    let (s, body) = tokio::time::timeout(RELEASE_WAIT, w).await.expect("finishes once released").expect("join");
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert!(b.store.deployment(&route).expect("store read").is_none(), "the verb is gone");
+}
+
 /// A create-only deploy racing a DELETE of its anchor object, from two nodes: both finish, and a
 /// definition never outlives the object it hangs from.
 async fn pg_vcr_strict_create_only_races_a_delete_of_the_anchor() {
@@ -1148,6 +1191,7 @@ async fn pg_vcr_stale_peer_and_cluster_lock_cases() {
         pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change,
         pg_vcr_verb_lock_is_cluster_wide,
         pg_vcr_strict_management_write_waits_for_its_anchor,
+        pg_vcr_code_delete_waits_for_the_declaration_key_across_nodes,
     );
 }
 

@@ -69,7 +69,7 @@ use creation::{BlobCharge, Creation, SizedRow, ADMISSION, AUTHORITY};
 pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
-pub(crate) use manage::owner_only_reasons;
+pub(crate) use manage::{only_opens, owner_only_reasons};
 pub use manage::{CodeTarget, InheritedDefinition, Overridden, OverrideWrite};
 mod executor_impl;
 // A wasm-runner pair input: unformatted until the pair's next calibration (#1743).
@@ -99,7 +99,7 @@ pub use native::{NativeCtx, SubjectForm};
 #[allow(unused_imports)]
 pub use native::{NativeVerbSpec, Shadow};
 pub use types::*;
-// ADR-0095 amendment §8's budget plane (`budget.rs`) drives its two-writer
+// ADR-0095 D6's budget plane (`budget.rs`) drives its two-writer
 // CAS discipline directly over `ExecCtx::write_host_row` (it only ever holds
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
@@ -529,7 +529,7 @@ pub(crate) struct ExecCtx {
     /// `WasmtimeExecutor::set_secrets_backend` AFTER construction, once `serve()`
     /// has boot-verified the backend — the executor already exists by then.
     secrets_backend: Option<Arc<dyn crate::secrets::SecretsBackend>>,
-    /// ADR-0094's creating-write rule (amendment item 6): the declared connector
+    /// ADR-0094's creating-write rule (D1 rule 1): the declared connector
     /// prefix, or `None` when the mediated-egress feature does not exist — which
     /// is every host that has not set `RESTACT_EGRESS_ALLOW`, and which makes
     /// the rule inert with no extra store read anywhere. Enforced INSIDE the
@@ -603,9 +603,9 @@ impl ExecCtx {
     /// data; [`crate::store::UNMATCHABLE_OWNER`] when it is stored as a non-string
     /// (ADR-0136 D6, matches no caller). Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
     /// exactly (that method now delegates here) — added for ADR-0095
-    /// amendment §8's budget plane (`budget.rs`): [`resolve_budget`]
-    /// reads a budget root's own `$owner` for ADR-0095 amendment item 1's owner-
-    /// equality check (B1), and only ever holds an `ExecCtx` (the same
+    /// D6's budget plane (`budget.rs`): [`resolve_budget`]
+    /// reads a budget root's own `$owner` for ADR-0095 D2's owner-
+    /// equality check, and only ever holds an `ExecCtx` (the same
     /// `host::llm::complete` seam this accessor block exists for).
     ///
     /// [`resolve_budget`]: crate::budget::resolve_budget
@@ -670,7 +670,7 @@ impl ExecCtx {
     }
 
     /// The fault of the code `dv` runs, read on its first use in an isolation worker, whose restore skips the
-    /// read (ADR-0016 amendment). `None` in any other role, for a native entry and for healthy code.
+    /// read (ADR-0016). `None` in any other role, for a native entry and for healthy code.
     fn unchecked_code_fault(&self, route: &str, dv: &DeployedVerb) -> Option<CodeFault> {
         let memo = self.code_checks.as_ref()?;
         if dv.native.is_some() {
@@ -2028,8 +2028,11 @@ struct ObjData {
     /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
     /// against this, as the commit and the data plane decide against stored state.
     stored_instance: crate::store::Attrs,
-    /// `shared`-scoped snapshot, overlaid with this invocation's writes.
+    /// `shared`-scoped snapshot, overlaid with this invocation's writes. Empty until `shared_loaded`.
     shared_attrs: crate::store::Attrs,
+    /// Whether `shared_attrs` was read: at the start if a rule kept a value there, else when one first does
+    /// (`load_shared_late`).
+    shared_loaded: bool,
     /// Names written this invocation (per scope), merged back on success.
     wrote_instance: HashSet<String>,
     wrote_shared: HashSet<String>,
@@ -2055,7 +2058,7 @@ struct ObjData {
     /// asked yet, `Some(None)` = admitted, `Some(Some(detail))` = refused with that detail.
     ancestry_checked: Option<Option<String>>,
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
-    /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
+    /// A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
     /// A write this frame makes to another object forgets them all (`forget_inherited`).
     /// Together at most one read's bound, parsed (`keep_inherited`).
@@ -2616,7 +2619,7 @@ fn commit_instance(
 ) -> std::result::Result<bool, InvokeError> {
     let created = fresh.is_empty();
     if created {
-        // ADR-0094 amendment item 6: the connector birth
+        // ADR-0094 D1 rule 1: the connector birth
         // rule, after the admission gate above. A bound `set` never
         // carries `$policy` (R2), so a create under the declared
         // connector prefix always refuses: drop the write, best-effort
@@ -3168,7 +3171,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             data::WriteFlags::default(),
                         )
                     })
-                    // ADR-0094 amendment item 6 / restact#327: the connector birth
+                    // ADR-0094 D1 rule 1 / restact#327: the connector birth
                     // rule, AFTER the authorization gates (an unauthorized writer
                     // never learns the prefix). A verb never carries `$policy`, so
                     // a create under the prefix always refuses and discards the set.
@@ -3991,10 +3994,26 @@ impl HostState {
 }
 
 impl HostState {
+    /// Reads the `@shared/<def>` record of a frame that started when no rule kept a value there. `true` if it did,
+    /// so what was decided without the record is decided again.
+    fn load_shared_late(&mut self) -> std::result::Result<bool, InvokeError> {
+        let Some(d) = self.data.as_mut().filter(|d| !d.shared_loaded) else { return Ok(false) };
+        let key = SharedRecord::of(&d.def_path).row;
+        d.shared_attrs = self.ctx.store.get_attrs(&key).map_err(|e| store_fault_def_key(&key, "read", &e))?;
+        d.shared_loaded = true;
+        Ok(true)
+    }
+
     fn get_value(&mut self, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
             return Ok(None);
+        }
+        {
+            let Some(d) = self.data.as_ref() else { return Ok(None) };
+            if !self.ctx.bound_read_allowed(&d.object_path, &d.instance_attrs, &self.principal, &name)? {
+                return Ok(None);
+            }
         }
         // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
         // included) so repeated gets agree and do not re-walk. One that does not fit is resolved again each time.
@@ -4022,17 +4041,29 @@ impl HostState {
                 }
             }
         }
-        let Some(d) = self.data.as_ref() else { return Ok(None) };
-        self.ctx.buffered_prop_read_checked(
-            &d.object_path,
-            &d.instance_attrs,
-            &d.shared_attrs,
-            if unkept.is_empty() { &d.inherited } else { &unkept },
-            &d.def_path,
-            &self.principal,
-            &name,
-            d.pending_create,
-        )
+        let read = |this: &Self| {
+            let Some(d) = this.data.as_ref() else { return Ok(None) };
+            this.ctx.buffered_prop_read_checked(
+                &d.object_path,
+                &d.instance_attrs,
+                &d.shared_attrs,
+                if unkept.is_empty() { &d.inherited } else { &unkept },
+                &d.def_path,
+                &this.principal,
+                &name,
+                d.pending_create,
+            )
+        };
+        let found = read(self)?;
+        // Asked after the read, so a declaration that turned shared before it is not missed.
+        let turned_shared = found.is_none()
+            && self.data.as_ref().is_some_and(|d| {
+                !d.shared_loaded && self.ctx.registry.rules_if_shared_at(&d.object_path, &d.def_path).is_some()
+            });
+        if turned_shared && self.load_shared_late()? {
+            return read(self);
+        }
+        Ok(found)
     }
 
     fn set_value(
@@ -4051,21 +4082,25 @@ impl HostState {
         }
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
-        let decision = {
-            let d = match self.data.as_ref() {
+        let decide = |this: &Self| {
+            let d = match this.data.as_ref() {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
-            self.ctx.buffered_set_check(
+            Ok(this.ctx.buffered_set_check(
                 &d.object_path,
                 &d.stored_instance,
                 &d.shared_attrs,
                 &d.def_path,
-                &self.principal,
+                &this.principal,
                 &name,
                 d.pending_create,
-            )
+            ))
         };
+        let mut decision = decide(self)?;
+        if matches!(decision, Ok(BoundDecision::Shared)) && self.load_shared_late().map_err(invoke_error_to_ie)? {
+            decision = decide(self)?;
+        }
         let d = match self.data.as_mut() {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
@@ -4147,7 +4182,7 @@ impl HostState {
         if self.path_closed(&path) {
             return Ok(None);
         }
-        // The bound object's own path: this call's writes over a fresh store read (ADR-0080 amendment). An
+        // The bound object's own path: this call's writes over a fresh store read (ADR-0080). An
         // unaddressable path never matches, so it still reads the store's refusal.
         if self.data.as_ref().is_some_and(|d| !d.object_path.is_empty() && d.object_path == path)
             && is_addressable_object_path(&path)
@@ -4167,7 +4202,7 @@ impl HostState {
 
     /// `get-at` of the bound path: names this call has a buffered write or removal of come from the buffer, the
     /// rest (a swapped one included) from a fresh store read, so a `set-at-if` loop on `path()` sees committed
-    /// values (ADR-0080 amendment). Until the store holds an object this call created, `get`'s existence rule
+    /// values (ADR-0080). Until the store holds an object this call created, `get`'s existence rule
     /// decides the unwritten instance names (restact#539), so an inherited member reads as `get` does and a swap
     /// on it cannot match before the object is stored. A `shared` name is the definition's state, not the
     /// object's, so it is always a fresh read.
@@ -4281,7 +4316,7 @@ impl HostState {
             refuse_unstorable(None, "", &[e])?;
         }
         self.refuse_past_wall()?;
-        // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
+        // ADR-0046 ("`set-at-if` at this level"): `set-at-if` is REFUSED while this
         // invocation executes at the `atomic-invocation` level — no compare, no
         // write. A CAS against committed state cannot join a buffered frame:
         // ADR-0061's always-synchronous commit would otherwise durably land a
@@ -5317,13 +5352,13 @@ impl rest_act::plugin::object::Host for HostState {
         if self.bound_member_closed(&name) {
             return Err(removal_after_delete_refusal());
         }
-        let decision = {
-            let d = match self.data.as_ref() {
+        let decide = |this: &Self| {
+            let d = match this.data.as_ref() {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
             if crate::secrets::is_mount_reserved_member(
-                self.ctx.secrets_mount_pattern.as_deref(),
+                this.ctx.secrets_mount_pattern.as_deref(),
                 &d.object_path,
                 &name,
             ) {
@@ -5334,7 +5369,7 @@ impl rest_act::plugin::object::Host for HostState {
             }
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
-            let own_shared = self
+            let own_shared = this
                 .ctx
                 .registry
                 .resolve_property(&d.object_path, &name)
@@ -5350,15 +5385,15 @@ impl rest_act::plugin::object::Host for HostState {
             let hidden_existing = !own_shared
                 && !d.pending_create
                 && !d.stored_instance.is_empty()
-                && !self.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&self.principal);
-            if hidden_existing {
-                self.ctx
+                && !this.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&this.principal);
+            Ok(if hidden_existing {
+                this.ctx
                     .buffered_prop_write_decide(
                         &d.object_path,
                         &d.stored_instance,
                         &d.shared_attrs,
                         &d.def_path,
-                        &self.principal,
+                        &this.principal,
                         &name,
                         d.pending_create,
                     )
@@ -5368,17 +5403,21 @@ impl rest_act::plugin::object::Host for HostState {
                         _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
                     })
             } else {
-                self.ctx.buffered_prop_write_check(
+                this.ctx.buffered_prop_write_check(
                     &d.object_path,
                     &d.stored_instance,
                     &d.shared_attrs,
                     &d.def_path,
-                    &self.principal,
+                    &this.principal,
                     &name,
                     d.pending_create,
                 )
-            }
+            })
         };
+        let mut decision = decide(self)?;
+        if matches!(decision, Ok(true)) && self.load_shared_late().map_err(invoke_error_to_ie)? {
+            decision = decide(self)?;
+        }
         let d = match self.data.as_mut() {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
@@ -5784,7 +5823,7 @@ fn llm_refusal(in_worker: bool, granted: bool, own: bool, kind: VerbKind, verb: 
         // somehow bypassed. For a SOURCE-LANGUAGE (script) verb it is the SOLE
         // D4.1 producer: the shared runner's imports are a world superset, not
         // a per-verb fact, so `deploy_source` has no deploy-time refusal to
-        // give (ADR-0095 amendment item 9) — this arm fires unconditionally
+        // give (ADR-0095 D4) — this arm fires unconditionally
         // for `Function` kind, before `granted` is even consulted, which is
         // why it must sit ahead of the `!granted` arm below rather than after
         // it (an earlier revision of this comment had it the other way
@@ -5960,7 +5999,7 @@ pub(crate) fn record_frame_rules(
 // fix round 1/I-1: for a wasm-COMPONENT verb this is belt-and-braces, since
 // deploy's `validate_function_llm_purity` already refuses a `function` that
 // DECLARES `llm`; for a SOURCE-LANGUAGE verb, whose shared runner world
-// carries no per-verb deploy-time signal — ADR-0095 amendment item 9 — this
+// carries no per-verb deploy-time signal — ADR-0095 D4 — this
 // arm is the sole D4.1 producer, firing unconditionally for `Function` kind
 // regardless of the grant), refused under process isolation (D7), refused
 // past the D3 per-tree call cap, and otherwise dispatched for real through
@@ -8054,7 +8093,7 @@ fn try_load_frame_snapshot(
     } else {
         BTreeMap::new()
     };
-    // Value inheritance (ADR-0031, ADR-0112 Amendment): for each property the verb
+    // Value inheritance (ADR-0031, ADR-0112 A1): for each property the verb
     // declares that this concrete object lacks locally, and whose rule at the object
     // inherits, keep the nearest ancestor value the caller
     // could read on that ancestor; past the bound, none, and each `get` resolves its
@@ -8091,6 +8130,7 @@ fn try_load_frame_snapshot(
         stored_instance: instance_attrs.clone(),
         instance_attrs,
         shared_attrs,
+        shared_loaded: needs_shared,
         wrote_instance: HashSet::new(),
         wrote_shared: HashSet::new(),
         blob_holds: HashMap::new(),
@@ -8505,7 +8545,7 @@ impl WasmtimeExecutor {
 
     /// The backing store — the SAME `Arc` `ExecCtx` holds. `ProcessExecutor` needs
     /// it to announce a reaped worker's writes (`Store::note_foreign_write`,
-    /// ADR-0077 amendment 2): a worker is a separate process writing the same data
+    /// ADR-0077 item 2): a worker is a separate process writing the same data
     /// dir, so the parent's cached object-index parse must be retired when one exits.
     pub(crate) fn store(&self) -> &Arc<dyn VerbStore> {
         &self.store
@@ -10321,6 +10361,7 @@ mod script_blob_read_tests {
                 def_path: p.to_string(),
                 instance_attrs: BTreeMap::new(),
                 shared_attrs: BTreeMap::new(),
+                shared_loaded: true,
                 wrote_instance: HashSet::new(),
                 wrote_shared: HashSet::new(),
                 blob_holds: HashMap::new(),
@@ -10678,6 +10719,9 @@ mod write_scope_site_tests;
 
 #[cfg(test)]
 mod below_slot_site_tests;
+
+#[cfg(test)]
+mod blob_repair_site_tests;
 
 #[cfg(test)]
 mod component_charge_tests;

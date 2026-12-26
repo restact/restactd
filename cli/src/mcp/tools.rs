@@ -896,7 +896,7 @@ pub(crate) fn built_in_tools(
             verb_conditional,
             has_feature(restact::host::VERB_HTTP_QUERY),
         ));
-        tools.push(delete_verb_tool(multi_host, host_names, verb_conditional));
+        tools.push(delete_verb_tool(multi_host, host_names, verb_conditional, gates.allow_verb_admin));
     }
 
     // M8: the static generic invoker — ALWAYS present, gated by NEITHER `allow_deploy`
@@ -919,7 +919,7 @@ pub(crate) fn built_in_tools(
     if gates.allow_data_writes {
         let create_only = has_feature(restact::host::CONDITIONAL_REQUESTS);
         tools.push(put_object_tool(multi_host, host_names, create_only));
-        tools.push(delete_object_tool(multi_host, host_names, gates.allow_deploy));
+        tools.push(delete_object_tool(multi_host, host_names, gates.allow_deploy, gates.allow_verb_admin));
     }
 
     // M9: the read tools and whichever opt-in tools their flags open.
@@ -1448,10 +1448,26 @@ fn deploy_verb_tool(
     .annotate(forge_tool_annotations())
 }
 
+/// What opening a closed data property lets others read.
+const OPENED_READERS: &str = "everyone who may read an object can then read a value it holds under that name";
+
+/// Where opening is not the next step; the host's refusal says which is.
+const OVERLAP_EXCEPTION: &str =
+    "where that write is refused because another verb's rule overlaps, the host's detail says what to do instead";
+
 /// `delete_verb`'s input schema — see `exact_schema`'s doc comment for why this is a
 /// real (not permissive) schema, and `deploy_verb_tool`'s doc comment for
 /// `multi_host`/`host_names`.
-fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: bool) -> Tool {
+fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: bool, verb_admin: bool) -> Tool {
+    let open = if verb_admin {
+        "declare that property open with `set_verb_props` first, with `if_match` set to the tag of the current list, \
+         keeping every other declaration because that write replaces the whole list (that tool needs \
+         RESTACT_MCP_ALLOW_VERB_ADMIN)"
+    } else {
+        "that property has to be opened first (declared with scope instance and read [\"public\"], by a props write \
+         that sends the tag of the current list as `if_match` and keeps every other declaration because it replaces \
+         the whole list; this bridge lists no tool for that unless RESTACT_MCP_ALLOW_VERB_ADMIN is set)"
+    };
     let mut properties = serde_json::Map::new();
     properties.insert(
         "object".to_string(),
@@ -1479,10 +1495,13 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: boo
 
     Tool::new(
         DELETE_VERB_TOOL_NAME,
-        "Deletes a verb's code from the REST:ACT host as the caller (DELETE the \
-         route's code endpoint). On success the corresponding MCP tool disappears once \
-         a notifications/tools/list_changed notification arrives — call tools/list \
-         again to see the updated catalog.",
+        format!(
+            "Deletes a verb's code from the REST:ACT host as the caller (DELETE the \
+             route's code endpoint). Refused while the verb declares a data property that is shared or not \
+             readable by public and objects it may cover are stored: {open}; {OPENED_READERS}; {OVERLAP_EXCEPTION}. On success the \
+             corresponding MCP tool disappears once a notifications/tools/list_changed notification arrives — call \
+             tools/list again to see the updated catalog."
+        ),
         exact_schema(properties, &["object", "verb"]),
     )
     .annotate(forge_tool_annotations())
@@ -1731,18 +1750,32 @@ fn put_object_tool(multi_host: bool, host_names: &[&str], create_only: bool) -> 
 
 /// `delete_object`'s input schema — see `list_objects_tool`'s doc comment for the shared
 /// rationale.
-fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool) -> Tool {
+fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool, verb_admin: bool) -> Tool {
+    let open = if verb_admin {
+        "First declare each such property with scope instance and read [\"public\"] with `set_verb_props`, with \
+         `if_match` set to the tag of the current list, keeping every other declaration because that write replaces \
+         the whole list (that tool needs RESTACT_MCP_ALLOW_VERB_ADMIN)"
+    } else {
+        "Each such property has to be opened first (declared with scope instance and read [\"public\"], by a props \
+         write that sends the tag of the current list as `if_match` and keeps every other declaration because it \
+         replaces the whole list; this bridge lists no tool for that unless RESTACT_MCP_ALLOW_VERB_ADMIN is set)"
+    };
     // With deploys off the bridge asks the host to remove no verb, and never points the model at a tool
     // it does not list.
     let verbs = if allow_deploy {
-        "On a host with strict object binding this also deletes every verb stored on the object, with its \
-         shared state. It is refused while the object has a verb that runs as its owner or has the invoker \
-         grant; `restact_blocking_verbs` lists them: remove each with `delete_verb` first."
+        format!(
+            "On a host with strict object binding this also deletes every verb stored on the object, with its \
+             shared state. It is refused while the object has a verb that runs as its owner or has the invoker \
+             grant, or, with objects stored below it, a verb with a data property that is shared or not readable \
+             by public; `restact_blocking_verbs` lists them. {open}; {OPENED_READERS}; {OVERLAP_EXCEPTION}. Then remove each verb that \
+             runs as its owner or has the invoker grant with `delete_verb`."
+        )
     } else {
         "On a host with strict object binding it is refused while any verb is stored on the object, and \
          refused altogether where the host cannot be asked to keep verbs; nothing is deleted then. \
          `restact_blocking_verbs` lists the verbs in the way. This bridge has no tool that deletes a verb \
          directly: a person must remove those first."
+            .to_string()
     };
     let mut properties = serde_json::Map::new();
     properties.insert(
@@ -2006,7 +2039,7 @@ fn non_object_sentence(route: &str) -> String {
     )
 }
 
-/// An HTTP verb's tool result (ADR-0161 Channel reach, the ADR-0137 D8 amendment). Whether the
+/// An HTTP verb's tool result (ADR-0161 Channel reach, ADR-0137 D8). Whether the
 /// verb's own answer is a success or an error is applied here, using the rule in `restact::http_verb`: a 2xx and a
 /// redirect the verb is granted are successes, an error answer in a type the verb produces is a
 /// tool error with the same envelope, and anything else keeps the host's problem shape (it may
@@ -2190,7 +2223,7 @@ pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, rou
 
 /// Split a `list_objects` prefix at its last `/` into the head (through the slash, what a
 /// host advertising `object-listing-prefix` can take as `prefix`) and the tail (the
-/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 amendment L10).
+/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 L10).
 pub(crate) fn split_prefix(prefix: &str) -> (&str, &str) {
     match prefix.rfind('/') {
         Some(i) => prefix.split_at(i + 1),
@@ -2710,6 +2743,28 @@ mod tests {
             assert_eq!(description.contains("no tool that deletes a verb directly"), !allow_deploy, "{description}");
             if !allow_deploy {
                 assert!(description.to_lowercase().contains("refused"), "{description}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_delete_tools_name_set_verb_props_only_where_the_bridge_lists_it() {
+        let doc = doc_with_features(&[]);
+        for allow_verb_admin in [true, false] {
+            let gates = Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin, ..all_closed() };
+            let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+            for tool in ["delete_object", "delete_verb"] {
+                let description = find_tool(&catalog, tool).description.clone().unwrap_or_default();
+                assert_eq!(description.contains("set_verb_props"), allow_verb_admin, "{tool}: {description}");
+                assert_eq!(description.contains("has to be opened first"), !allow_verb_admin, "{tool}: {description}");
+                assert!(description.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"), "{tool}: {description}");
+                let readers = "everyone who may read an object can then read a value it holds under that name";
+                assert!(description.contains(readers), "{tool}: {description}");
+                assert!(description.contains("replaces the whole list"), "{tool}: {description}");
+                assert!(description.contains("tag of the current list"), "{tool}: {description}");
+                assert!(description.contains("`if_match`"), "{tool}: {description}");
+                let exception = "where that write is refused because another verb's rule overlaps";
+                assert!(description.contains(exception), "{tool}: {description}");
             }
         }
     }

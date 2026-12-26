@@ -3341,7 +3341,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Ok(())
         });
     }
-    // Listing by prefix (ADR-0028 amendment, restact#456): `prefix=P` (empty or ending in
+    // Listing by prefix (ADR-0028 L2 and L4, restact#456): `prefix=P` (empty or ending in
     // '/') lists only objects whose path begins with P. A prefix that does not end in '/'
     // or that no object path can begin with is `400 invalid-input`. A page token is bound
     // to the prefix it was issued under. Gated on the object-listing-prefix feature.
@@ -11300,7 +11300,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("GET", "/act/fkdel:v/meta", &[("authorization", ah.as_str())], None)?, 200)
             .map_err(|e| format!("the verb survives a refused cascade: {e}"))
     });
-    // restact#407 (ADR-0112 amendment): an inherited value is gated at the HOLDING
+    // restact#407 (ADR-0112 A1): an inherited value is gated at the HOLDING
     // ancestor. Bob owns the child `cinh/1`, yet must not read alice's owner-only value
     // through it. The draft's rule (§Declared Data Properties: inheritance "never
     // reveals more than a direct read") fixes the bob half; alice's read through bob's
@@ -12690,6 +12690,75 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // Control: the caller may write the object, so the refusal above is the property rule's.
         stored(&c.send("PUT", &path, &hb_json, Some(br#"{"free":"bobs"}"#))?)
     });
+    // A data property not readable by `public` is kept while objects it may cover are stored: a `props` write that
+    // leaves the name out and a code delete are `409`, and go through once the rule is opened.
+    {
+        let manages = r.features.contains("code-management");
+        r.run("OPT/DATAPROP-KEPT-01", Level::Optional("data-properties"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let ns = format!("ckept{}", run_uid());
+            let route = format!("{ns}/%7Bid%7D:op");
+            let (props, code) = (format!("/act/{route}/props"), format!("/act/{route}/code"));
+            let object = format!("/act/{ns}/1");
+            stored(&c.send("PUT", &format!("/act/{ns}"), &h_json, Some(br#"{"seed":"0"}"#))?)?;
+            status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &h_wasm, Some(&demo))?, 201)?;
+            props_exposed_as(c, &ah, &route, &["PUT"])?;
+            status(&c.send("PUT", &props, &h_json, Some(KEPT_CLOSED))?, 204)?;
+            stored(&c.send("PUT", &object, &h_json, Some(br#"{"note":"kept"}"#))?)?;
+            refused_as(&c.send("PUT", &props, &h_json, Some(br#"{"dataProperties":[]}"#))?, "conflict")
+                .map_err(|e| format!("a props write that leaves the name out: {e}"))?;
+            if manages {
+                let del = c.send("DELETE", &code, &[("authorization", ah.as_str())], None)?;
+                refused_as(&del, "conflict").map_err(|e| format!("a code delete: {e}"))?;
+            }
+            status(&c.send("PUT", &props, &h_json, Some(KEPT_OPENED))?, 204)
+                .map_err(|e| format!("the write that opens the rule: {e}"))?;
+            status(&c.send("PUT", &props, &h_json, Some(br#"{"dataProperties":[]}"#))?, 204)
+                .map_err(|e| format!("removing the opened rule: {e}"))?;
+            let got = c.send("GET", &object, &[("authorization", ah.as_str())], None)?;
+            status(&got, 200).and_then(|_| contains(&got.body, "kept"))?;
+            for path in [code, object, format!("/act/{ns}")] {
+                let _ = c.send("DELETE", &path, &[("authorization", ah.as_str())], None);
+            }
+            Ok(())
+        });
+    }
+    // The same rule on an object `DELETE` that would take the verb with the object (strict binding).
+    if gate(r, "OPT/OBJBIND-KEPT-RULE", "object-binding") && gate(r, "OPT/OBJBIND-KEPT-RULE", "data-properties") {
+        r.run("OPT/OBJBIND-KEPT-RULE", Level::Optional("object-binding"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let owner = [("authorization", ah.as_str())];
+            let ns = format!("ckeptb{}", run_uid());
+            let route = format!("{ns}/%7Bid%7D:op");
+            let props = format!("/act/{route}/props");
+            let (anchor, object) = (format!("/act/{ns}"), format!("/act/{ns}/1"));
+            stored(&c.send("PUT", &anchor, &h_json, Some(br#"{"seed":"0"}"#))?)?;
+            status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &h_wasm, Some(&demo))?, 201)?;
+            props_exposed_as(c, &ah, &route, &["PUT"])?;
+            status(&c.send("PUT", &props, &h_json, Some(KEPT_CLOSED))?, 204)?;
+            stored(&c.send("PUT", &object, &h_json, Some(br#"{"note":"kept"}"#))?)?;
+            let del = c.send("DELETE", &anchor, &owner, None)?;
+            refused_as(&del, "object-binding")?;
+            let listed = format!("{ns}/{{id}}:op");
+            let problem: serde_json::Value =
+                serde_json::from_str(&del.body).map_err(|e| format!("not a problem document: {e}"))?;
+            if !problem["restact_blocking_verbs"].as_array().is_some_and(|a| a.iter().any(|v| *v == listed)) {
+                return Err(format!("restact_blocking_verbs must list {listed}: {}", truncate(&del.body)));
+            }
+            status(&c.send("GET", &anchor, &owner, None)?, 200)
+                .map_err(|e| format!("the object survives the refusal: {e}"))?;
+            status(&c.send("PUT", &props, &h_json, Some(KEPT_OPENED))?, 204)
+                .map_err(|e| format!("the write that opens the rule: {e}"))?;
+            status(&c.send("DELETE", &anchor, &owner, None)?, 204)
+                .map_err(|e| format!("with the rule opened the object deletes: {e}"))?;
+            let _ = c.send("DELETE", &object, &owner, None);
+            Ok(())
+        });
+    }
     // The verb plane: bob invokes alice's public-execute verb bound to a
     // `cnarv` object (bound `set`) and his own verb (`set-at`); both are refused.
     r.run("OPT/DATAPROP-NARROW-03", Level::Optional("source-languages"), |c| {
@@ -13653,6 +13722,20 @@ fn route_listed(c: &Client, route: &str) -> Result<bool, String> {
         .is_some_and(|a| a.iter().any(|e| e.get("route").and_then(|r| r.as_str()) == Some(route))))
 }
 
+/// One data property that `public` cannot read, and the same one opened.
+const KEPT_CLOSED: &[u8] = br#"{"dataProperties":[{"name":"note","acl":{"read":["owner"],"write":["owner"]}}]}"#;
+const KEPT_OPENED: &[u8] =
+    br#"{"dataProperties":[{"name":"note","scope":"instance","acl":{"read":["public"],"write":["owner"]}}]}"#;
+
+/// A `409` problem carrying `code`.
+fn refused_as(r: &Resp, code: &str) -> Result<(), String> {
+    status(r, 409)?;
+    match problem_code(r) == code {
+        true => Ok(()),
+        false => Err(format!("restact_code must be {code}: {}", truncate(&r.body))),
+    }
+}
+
 fn problem_code(r: &Resp) -> String {
     serde_json::from_str::<serde_json::Value>(&r.body)
         .ok()
@@ -14113,7 +14196,7 @@ fn deleg_grant_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64) {
     });
 
     // Gated on the base token AND on `delegated-prefixes` being absent: a server
-    // that advertises the later amendment accepts a list, so the refusal does not apply.
+    // that advertises `delegated-prefixes` accepts a list, so the refusal does not apply.
     if r.features.contains("delegated-prefixes") {
         r.skip("AUTHZ/DELEG-PREFIXES-REFUSED", "delegated-prefixes is advertised");
         return;
@@ -14731,7 +14814,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     };
 
     // A guest-returned `delegation-bound` is honoured only when the server really refused
-    // somewhere in the invocation tree (restact#266, ADR-0109 D7's amendment): a verb that merely
+    // somewhere in the invocation tree (restact#266, ADR-0109 D5): a verb that merely
     // throws the code is an ordinary application error (`422`) that does not carry it, a verb
     // that propagates a real refusal gets `403 delegation-bound` in the server's words even when
     // it rewrote the message.

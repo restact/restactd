@@ -167,7 +167,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
 `Executor::query_refusal` (ADR-0207) keeps the undeclared-query refusal in step: the in-process executor answers it from its registry and quota ledger, and `ProcessExecutor` delegates to its parent-side `inner`, so no worker round trip is made and both backends answer alike.
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
-(`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
+(`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/` (a reset renames it to `state.wiped/` in one step before it removes it, and an open by the server or by an offline command that writes removes what an interrupted one set aside), the
 `objects.log` path index, an append-only log (`host/src/object_log.rs`, ADR-0218): a write appends one checksummed record under the index lock, a parent and its workers read only the new lines, and only the server's store rewrites a log that deletes dominate or whose appended creates have outgrown the part last rewritten, also checking when it reaps a worker), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
 fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store/locks/stripe.key` under
@@ -216,7 +216,7 @@ implementations, so it has the same bound.
 ## Blob reference counting and reclamation (ADR-0151)
 
 Binary object values are deleted when nothing references them. The `Store` trait carries the pieces:
-`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores; `put_blob` stays the
+`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores, and replaces stored bytes that fail their hash check; `put_blob` stays the
 code path and marks the blob as code), `repair_code_blob(sha, bytes)` (replaces stored bytes that fail their hash check, on a
 redeploy of the same code and when a runner is registered; `put_blob` never checks what is stored), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
 and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op

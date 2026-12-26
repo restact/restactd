@@ -229,7 +229,7 @@ check-verb-types: ## Guard: sdk/bindings.json == wit/ == the JS/Python runners =
 	python3 -I scripts/check-verb-types.py
 
 .PHONY: check-cargo-manifests
-check-cargo-manifests: ## Guard: every Cargo.toml is a workspace member, excluded or its own workspace, and no name collides (cargo install --git)
+check-cargo-manifests: ## Guard: every Cargo.toml is a workspace member, excluded or its own workspace, no name collides (cargo install --git), and version floors hold
 	./scripts/check-cargo-manifests-selftest.sh
 	python3 scripts/check-cargo-manifests.py
 

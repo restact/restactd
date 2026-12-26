@@ -3044,7 +3044,7 @@ async fn reown_under_coupled_implicit_cases() {
     );
 }
 
-// ---- ADR-0148 cell 5 (restactd#252): the object ETag covers `$owner` ---------------------------
+// ---- ADR-0148, `etag_policy_tests` cell 5 (restactd#252): the object ETag covers `$owner` ------
 
 /// Reassigning a public-read object's `$owner` from alice to carol moves bob's tag, and the new
 /// owner's `PUT` with the pre-move tag is `412`, then succeeds with a fresh tag. Fails today: the

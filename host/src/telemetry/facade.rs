@@ -32,7 +32,7 @@ const HTTP_REQUEST_METHOD: &str = "http.request.method";
 /// consumer is `telemetry.rs`'s hand-written log appender, which reads this
 /// SAME constant — never a second `"http.route"` literal — to find the
 /// field name on the `http.server` span whose value it copies onto a log
-/// record's attribute (D6 amendment §6-6).
+/// record's attribute (ADR-0100 D6).
 pub(crate) const HTTP_ROUTE: &str = "http.route";
 const HTTP_RESPONSE_STATUS_CODE: &str = "http.response.status_code";
 const URL_SCHEME: &str = "url.scheme";

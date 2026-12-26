@@ -108,7 +108,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # ADR-0216: a native accessor declares no parameters, so a function takes input only.
   body "[$label] native :get takes input" '"path":"notes/5"' -X GET "$B/act/notes/5?input=x"
   refused "[$label] native :get refuses zz" zz -X GET "$B/act/notes/5?zz=1"
-  # ADR-0077 amendment 2 (the object-index cache's freshness bargain), end to end.
+  # ADR-0077 item 2 (the object-index cache's freshness bargain), end to end.
   # `GET /act` is served by the PARENT's own store — under isolation it is the ONE
   # index read that does not happen inside the worker — so listing it BEFORE the
   # worker creates `ctr/1` warms the parent's cached view of `objects.log`. If the
@@ -168,7 +168,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # here we confirm the verb is registered and returns ordered rows).
   body "[$label] native sys:query returns ordered rows" '"path":"rooms/' \
        -X GET -G --data-urlencode 'input={"prefix":"rooms/","orderBy":"name"}' "$B/act/sys:query"
-  # restact#291 (ADR-0071 amendment): the native query cursor is a sealed token string, the
+  # restact#291 (ADR-0071 A1): the native query cursor is a sealed token string, the
   # same as the verb tier's. `next` is a string; threading it back as `cursor` continues the
   # walk; a cursor the host did not issue fails the invocation 422 `invalid-input`.
   local nq out c nxt

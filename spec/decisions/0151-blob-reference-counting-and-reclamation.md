@@ -63,7 +63,7 @@ boot rebuild repairs Fs, and on PostgreSQL the row stays until an operator inspe
 - **Rule C (commit).** A row that gains `$blob = H` commits only while holding H's lock, after seeing H's
   bytes present, and counts the reference in the same critical section or transaction.
 - **Rule P (pin before bytes).** `put_data_blob` takes H's lock, records the pin, and only then writes the
-  bytes if they are absent. If a reclaimer won the lock first, the writer rewrites the bytes; if the writer
+  bytes if they are absent or the stored copy does not match its hash. If a reclaimer won the lock first, the writer rewrites the bytes; if the writer
   won, the reclaimer sees the pin.
 
 C and D together make "a committed row's blob is present" an invariant whatever the pins do, and whichever
@@ -174,8 +174,9 @@ Order inside `put_row`: owner-count increments, the new blob's count, the state 
 blob's count and its reclaim, then owner-count decrements. A crash leaves each counter high, never low, and
 a failed state write restores both.
 
-`put_data_blob` pins under the flock, then, if the bytes are absent, lets go of it and writes them outside
-(an 8 MiB fsync stays out of the global lock; the pin protects them). `put_blob`, the code path, marks `code`
+`put_data_blob` pins under the flock, lets go of it, and outside it writes the bytes if they are absent or
+the stored copy does not match its hash (reading, hashing and an 8 MiB fsync stay out of the global lock; the
+pin protects the bytes). `put_blob`, the code path, marks `code`
 under the flock first.
 
 **Boot.** Opening the store removes `blob-refs/`, `blob-pins/` and any stale hold, then one walk of

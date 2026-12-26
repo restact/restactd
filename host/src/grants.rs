@@ -58,12 +58,6 @@ const PAGE_SIZE_MAX: usize = 200;
 /// The route name `problem()` reports; no `:` so `restact_verb` is empty.
 const ROUTE: &str = "tokens/grants";
 
-/// Excess requests (D2): a per-principal fixed window over the write routes,
-/// the same limiter the sub-token mint uses, as its own instance so one
-/// budget never spends the other.
-static WRITE_RATE: LazyLock<crate::sub_tokens::MintRateLimiter> =
-    LazyLock::new(crate::sub_tokens::MintRateLimiter::new);
-
 // ---- routing ------------------------------------------------------------
 
 /// The live grants routes (D2). Mounted when delegation is live, and by [`test_router`].
@@ -461,8 +455,9 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn rate_limited(subject: &str) -> Option<Response> {
-    if WRITE_RATE.allow(subject) {
+/// Excess requests (D2): a per-principal fixed window over `POST` and `PATCH`.
+fn rate_limited(state: &AppState, subject: &str) -> Option<Response> {
+    if state.grant_write_rate.allow(subject) {
         return None;
     }
     let mut resp = problem(
@@ -517,7 +512,7 @@ async fn create_grant(
     if let Err(r) = refuse_nul_snapshot(&principal) {
         return r;
     }
-    if let Some(r) = rate_limited(&subject) {
+    if let Some(r) = rate_limited(&state, &subject) {
         return r;
     }
     let now = now_unix();
@@ -697,7 +692,7 @@ async fn patch_grant(
     if let Err(r) = refuse_nul_snapshot(&principal) {
         return r;
     }
-    if let Some(r) = rate_limited(&subject) {
+    if let Some(r) = rate_limited(&state, &subject) {
         return r;
     }
     let snapshot = snapshot_of(&principal);

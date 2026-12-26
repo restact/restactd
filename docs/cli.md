@@ -33,7 +33,7 @@ The examples below use a host on the default address, `http://127.0.0.1:8080`.
 | `restact put PATH [FILE] [--content-type T] [--if-match ETAG] [--write-scope P]... [--write-scope-none]` | Store a file (or stdin) as an object. |
 | `restact rm PATH [--yes] [--write-scope P]... [--write-scope-none]` | Remove an object, or a verb when the path is `ROUTE:VERB`. |
 | `restact history ROUTE:VERB` | List a verb's superseded versions. |
-| `restact rollback ROUTE:VERB --to N\|HASH [--yes]` | Restore an earlier version of a verb's code. |
+| `restact rollback ROUTE:VERB --to N\|HASH [--yes]` | Restore an earlier version of a verb's code. Refused if the code changes meanwhile, except that when the server lost the stored code it warns that it cannot detect such a change. |
 | `restact events tail PATH [--after ID]` | Follow an object's event stream. |
 | `restact admin reset --yes` | Wipe all tenant state. |
 | `restact admin checkpoint` | Ask the server for a durable checkpoint. |
@@ -154,7 +154,7 @@ restact ls objects --prefix notes/ --limit 20
 restact rm notes/x --yes
 ```
 
-`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. When the server refuses to delete an object because of verbs that run as their owner or have the invoker grant, `rm` lists them; remove each with `restact rm ROUTE:VERB`, then the object. `ls objects` needs the server to advertise `object-listing`, `--prefix` also needs `object-listing-prefix`, and `--filter` needs `object-query`; otherwise the command exits 3.
+`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. When the server refuses to delete an object because of verbs that run as their owner or have the invoker grant, `rm` lists them; remove each with `restact rm ROUTE:VERB`, then the object. It is refused the same way, with objects stored below, for a verb with a data property that is `shared` or not readable by `public`: declare that property open first ([HTTP API](http-api.md#keeping-a-closed-data-property)). `restact rm ROUTE:VERB` is refused too while the verb has such a property and objects it may cover are stored. `ls objects` needs the server to advertise `object-listing`, `--prefix` also needs `object-listing-prefix`, and `--filter` needs `object-query`; otherwise the command exits 3.
 
 ## Choosing the server
 

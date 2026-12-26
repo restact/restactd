@@ -61,7 +61,7 @@ pub(crate) fn configure_host() -> HostBuilder {
                 val: Option<String>,
                 limit: usize,
                 // The opaque, sealed token a previous call returned as `next` (ADR-0071
-                // amendment); a cursor this host did not issue is `invalid-input`.
+                // A1); a cursor this host did not issue is `invalid-input`.
                 cursor: Option<String>,
             }
             // A demo is also an exemplar an embedder copies: surface malformed input as a

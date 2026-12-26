@@ -917,6 +917,7 @@ pub(crate) async fn serve(
                 .with_write_cap(registration_write_cap),
         ),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,
         // ADR-0087 D3 / ADR-0094 D4: the SAME boot-verified backend handle the

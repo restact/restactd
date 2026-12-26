@@ -75,9 +75,9 @@ The audit never creates or stamps a store. Before it opens a filesystem store it
 - A directory that is not a store root (missing, empty, or without a `format.json` naming a format
   this binary reads) is exit 2, a configuration error.
 
-It then opens the store the way the isolation worker does (`build_worker_executor`:
-`pg::connect_worker`, which runs no migrations, or `FsStore::open`), not through `open_backends`,
-which migrates and takes the lock. It takes no data-directory lock (ADR-0125 D1), because it
+It then opens the store through `build_audit_executor` (`pg::connect_audit`, which runs no migrations,
+or `FsStore::open_for_inspection`, which leaves an unfinished reset as it finds it), not through
+`open_backends`, which migrates and takes the lock. It takes no data-directory lock (ADR-0125 D1), because it
 writes no store data and is meant to run beside a live server.
 
 Embedders keep calling `restactd::run(builder)`. The commands belong to the stock binary's

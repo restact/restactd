@@ -779,7 +779,7 @@ const WORKER_POLL_MS: u64 = 5;
 pub(crate) const WORKER_REQUEST_CAP: usize = (crate::MAX_REQUEST_BODY_BYTES / 3 + 1) * 4 + 16 * 1024 * 1024;
 
 /// Retires the parent's cached parse of shared on-disk state the moment a worker
-/// subprocess is gone (ADR-0077 amendment 2). A worker opens its own `Store` over
+/// subprocess is gone (ADR-0077 item 2). A worker opens its own `Store` over
 /// the SAME data dir, so anything it wrote must become visible to the parent
 /// (review OPS-1) — and process exit is the parent's *provable* signal that such a
 /// write COMPLETED, where the file-metadata fingerprint the first attempt reached
@@ -1511,7 +1511,7 @@ impl ProcessExecutor {
         self.spawned_pids.lock().unwrap().push(child.id());
         // From here on a worker process EXISTS and may write the shared store, so
         // every exit from this function must retire the parent's cached parse of it
-        // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
+        // (ADR-0077 item 2). The guard covers the early I/O failures and the
         // timeout kill below; the happy path fires it explicitly, earlier.
         let mut reap = ReapGuard {
             store: self.inner.store().as_ref(),
@@ -2235,6 +2235,9 @@ impl Executor for ProcessExecutor {
     }
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         self.inner.verb_registration_at(route)
+    }
+    fn absent_delete_removes(&self, route: &str, principal: &Principal) -> bool {
+        self.inner.absent_delete_removes(route, principal)
     }
     fn native_write_conflict(
         &self,
@@ -4476,7 +4479,7 @@ mod tests {
 
     #[test]
     fn reaping_a_worker_retires_cases() {
-        /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
+        /// ADR-0077 item 2, through the REAL subprocess path: reaping a worker
         /// must retire the parent's cached parse of the shared object index, because a
         /// worker opens its own `FsStore` over the same data dir and may have written
         /// it (review OPS-1 — the freshness requirement the companion cache was

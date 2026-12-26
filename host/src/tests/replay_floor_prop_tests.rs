@@ -371,7 +371,7 @@ async fn an_in_process_verb_commit_that_changes_the_named_property_records_a_mar
                 fx.must_put(&fx.alice, &inv, r#"{"k":"v"}"#).await;
                 let (epoch, created) = fx.mark(&o).expect("the creation mark");
 
-                // `set-at-if` is refused outright at the atomic-invocation level (ADR-0046 amendment): no compare,
+                // `set-at-if` is refused outright at the atomic-invocation level (ADR-0046): no compare,
                 // no write, so no mark.
                 if atomic && op.verb == "setatif" {
                     let st = run(&fx, &fx.alice, &op, &o, &inv, "team", "carol", "bob").await;
