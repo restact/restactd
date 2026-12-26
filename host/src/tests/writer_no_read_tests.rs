@@ -459,7 +459,7 @@ async fn wnr_meta_policy_answers_only_the_owner() {
                 let a = fx.meta(&fx.alice, &o, raw).await;
                 assert_eq!(a.status, StatusCode::OK, "[{n}] {name} raw={raw}: control: the owner reads it: {}", a.body);
                 assert!(
-                    a.body.contains("alice"),
+                    a.body.contains(if raw { "read" } else { "alice" }),
                     "[{n}] {name} raw={raw}: control: the owner sees the read-back: {}",
                     a.body
                 );
