@@ -874,7 +874,7 @@ jobs:
     runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.postgres != 'false' }}
-    # Passing runs take up to 25 minutes.
+    # Passing runs take up to 30 minutes.
     timeout-minutes: 35
     services:
       postgres:
@@ -1020,7 +1020,7 @@ jobs:
       # must be built first (cargo-component, installed above).
       - name: Build JS runner (TCB)
         run: bash scripts/build-js-runner.sh
-      # Two cells call psql and pg_dump from PATH. pg_dump refuses a server newer than itself, and the service is version 16.
+      # The reown cells call psql and pg_dump from PATH. pg_dump refuses a server newer than itself, and the service is version 16.
       - name: psql and pg_dump are version 16 or newer
         run: |
           for tool in psql pg_dump; do
@@ -1029,15 +1029,14 @@ jobs:
             echo "$v"
             [ "$major" -ge 16 ] || { echo "::error::$tool must be version 16 or newer, got: $v"; exit 1; }
           done
-      # The whole target: its PostgreSQL cells skip without a URL, so both REQUIRE_ names for the database are set (the modules read
-      # different ones). The demo and word-count verbs are built above.
+      # The whole target: its PostgreSQL cells skip without a URL, so the database is required. The demo and word-count verbs are
+      # built above; the audit cells that need the Python runner or the render examples skip here and run in the black-box suites job.
       - name: durable admin tests with PostgreSQL (JS required)
         timeout-minutes: 15
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-          RESTACT_REQUIRE_PG: "1"
           RESTACT_REQUIRE_JS: "1"
           RESTACT_REQUIRE_DEMO: "1"
         run: cargo test -p restactd --features postgres --test admin_durable

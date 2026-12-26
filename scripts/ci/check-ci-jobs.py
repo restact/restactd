@@ -51,7 +51,7 @@ HEAVY_TEST = "needs.classify.outputs.heavy!='false'"
 VERDICT_RUN = 'scripts/ci/ci-result.sh "$NEEDS"'
 PG_LIB_RUN = "cargo test -p restactd --features postgres --lib --no-fail-fast"
 PG_ADMIN_RUN = "cargo test -p restactd --features postgres --test admin_durable"
-PG_ADMIN_REQUIRE = ("RESTACT_TEST_REQUIRE_PG", "RESTACT_REQUIRE_PG", "RESTACT_REQUIRE_JS", "RESTACT_REQUIRE_DEMO")
+PG_ADMIN_REQUIRE = ("RESTACT_TEST_REQUIRE_PG", "RESTACT_REQUIRE_JS", "RESTACT_REQUIRE_DEMO")
 PG_LIB_IF = ("${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && "
              "github.event_name != 'pull_request' && github.event_name != 'push' }}")
 PG_LIB_REQUIRE = ("RESTACT_TEST_REQUIRE_PG", "RESTACT_REQUIRE_JS", "RESTACT_REQUIRE_PY", "RESTACT_REQUIRE_DEMO", "RESTACT_REQUIRE_SDK")
@@ -542,7 +542,8 @@ def mutations():
     def m_admin_coe(w): admin_step(w)["continue-on-error"] = True
     def m_admin_no_url(w): admin_step(w)["env"].pop("RESTACT_DATABASE_URL")
     def m_admin_no_require(w): admin_step(w)["env"].pop("RESTACT_TEST_REQUIRE_PG")
-    def m_admin_no_seed_require(w): admin_step(w)["env"].pop("RESTACT_REQUIRE_PG")
+    def m_admin_no_js(w): admin_step(w)["env"].pop("RESTACT_REQUIRE_JS")
+    def m_admin_no_demo(w): admin_step(w)["env"].pop("RESTACT_REQUIRE_DEMO")
     def lib_run(change):
         def m(w): lib_step(w)["run"] = change(str(lib_step(w)["run"]).strip())
         return m

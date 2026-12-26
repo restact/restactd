@@ -148,7 +148,6 @@ jobs:
       - env:
           RESTACT_DATABASE_URL: postgres://localhost/x
           RESTACT_TEST_REQUIRE_PG: "1"
-          RESTACT_REQUIRE_PG: "1"
           RESTACT_REQUIRE_JS: "1"
           RESTACT_REQUIRE_DEMO: "1"
         run: cargo test -p restactd --features postgres --test admin_durable
