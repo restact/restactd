@@ -23,6 +23,14 @@
         },
         "type": "object"
       },
+      "GreetResult": {
+        "properties": {
+          "greeting": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Problem": {
         "properties": {
           "detail": {
@@ -103,12 +111,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "properties": {
-                    "greeting": {
-                      "type": "string"
-                    }
-                  },
-                  "type": "object"
+                  "$ref": "#/components/schemas/GreetResult"
                 }
               }
             },

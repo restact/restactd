@@ -834,9 +834,9 @@ likewise leaves `outputSchema` absent rather than fabricating one, and so does a
 `#/components/schemas/...` `$ref`s inside either schema are bundled into a top-level `$defs` map
 with their `$ref`s rewritten to point into it (cycle-guarded, so a self-referential schema doesn't
 recurse forever), and a schema that is only a `$ref` to an object also gets `"type": "object"` at its root
-(MCP requires that of every `inputSchema`, and of an `outputSchema` before 2026-07-28); a non-local `$ref`, one that
-points inside a component or an otherwise-unresolvable one falls back to the permissive schema
-for that tool plus one stderr warning, rather than shipping a `tools/list` entry whose schema
+(MCP requires that of every `inputSchema`, and of an `outputSchema` before 2026-07-28); a `$ref` that
+points inside a component bundles the whole component; a non-local or otherwise-unresolvable `$ref` falls back to
+the permissive schema for that tool plus one stderr warning, rather than shipping a `tools/list` entry whose schema
 silently doesn't validate. A non-object `requestBody` (an array or scalar input) also keeps the
 permissive schema: MCP's `tools/call` arguments are an object by construction, so there is no
 faithful way to advertise "the input is actually a bare array" through `inputSchema` — a genuine
