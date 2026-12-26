@@ -209,7 +209,7 @@ gate_checks() {
   local HL="${B_URL}/act/hooklog" mark=0
   if [ "$via" = verb ]; then
     code "[$p] alice deploys the writer verb" 201 -X POST -H "$A" --data-binary @"$PROBE" "${B_URL}/act/modules?verb=poke:probe&kind=action&exec=public&object=allow&$WALL"
-    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/act/widget/open"
+    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "${B_URL}/act/widget/open"
     code "[$p] alice creates widget/closed (owner-only read)" 201 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/act/widget/closed"
     code "[$p] verb set-at widget/open -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/open color blue' "${B_URL}/act/poke:probe"
     body "[$p] control: the verb's write to the open object reached bob's hooklog" '"event\":\"onChange\",\"object\":\"widget/open' -H "$B" "$HL"
@@ -219,7 +219,7 @@ gate_checks() {
     code "[$p] verb set-at widget/closed -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/closed color blue' "${B_URL}/act/poke:probe"
     nbody "[$p] the verb's write to the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
   else
-    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/act/widget/open"
+    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "${B_URL}/act/widget/open"
     body "[$p] control: onCreate of the open object reached bob's hooklog" "widget/open" -H "$B" "$HL"
     code "[$p] alice re-PUTs widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"blue"}' "${B_URL}/act/widget/open"
     body "[$p] control: onChange of the open object reached bob's hooklog" '"onChange' -H "$B" "$HL"
