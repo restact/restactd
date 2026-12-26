@@ -5903,7 +5903,7 @@ impl ExecCtx {
         let effective = self.effective_object_policy_checked(topic, attrs).map_err(|_| unreadable())?;
         let list = effective.publish_list().map_err(|_| unreadable())?;
         let list = list.as_ref().unwrap_or(&self.publish_default);
-        // With nothing stored and no anchor the path has no owner, unless this frame is creating it (ADR-0223 D5).
+        // With nothing stored and no anchor the path has no owner, unless this frame is creating it (ADR-0223 D6).
         let ownerless = attrs.is_empty() && matches!(effective.source, PolicySource::Default);
         let owner: &str = match (ownerless, creating) {
             (false, _) => &effective.owner,

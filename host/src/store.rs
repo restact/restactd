@@ -592,7 +592,7 @@ impl DeploymentRecord {
         }
     }
 
-    /// Does anonymous own the verb with no named principal having replaced its code (ADR-0223 D4)? An
+    /// Does anonymous own the verb with no named principal having replaced its code (ADR-0223 D3)? An
     /// anonymous write records no writer.
     pub fn anonymous_code(&self) -> bool {
         self.owner == "anonymous" && self.code_written_by.is_none()

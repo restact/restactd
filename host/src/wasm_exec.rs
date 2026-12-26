@@ -1985,7 +1985,7 @@ struct HostState {
     publisher: PublisherFacts,
 }
 
-/// The publisher a frame presents to a publish list (ADR-0223 D4), built at its first publish.
+/// The publisher a frame presents to a publish list (ADR-0223 D3), built at its first publish.
 #[derive(Default)]
 struct PublisherFacts {
     /// The definition's owner wrote its current code. False for a native verb.

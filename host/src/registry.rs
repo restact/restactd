@@ -260,7 +260,7 @@ pub struct DeployedVerb {
     /// lent-authority check never reads.
     pub code_writer: CodeWriter,
     /// Anonymous owns it and no named principal replaced its code, so a `code:` publish entry takes it as
-    /// the owner's (ADR-0223 D4). The lent-authority check never reads this.
+    /// the owner's (ADR-0223 D3). The lent-authority check never reads this.
     pub anonymous_code: bool,
     /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
     /// but its code could not be read, so it never runs (ADR-0016).
