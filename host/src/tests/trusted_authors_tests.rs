@@ -85,7 +85,6 @@ impl Site {
             if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
                 panic!("RESTACT_REQUIRE_JS=1 but the restactd binary could not be built");
             }
-            eprintln!("  (skip) restactd binary not built");
             return None;
         };
         let dir = tempfile::tempdir().expect("tempdir");
