@@ -470,6 +470,8 @@ pub(crate) struct ExecCtx {
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
     /// gated guest `event.publish` capability is unaffected. Default on.
     events_enabled: bool,
+    /// What governs publishing where the governing `$policy` has no `publish` list (ADR-0223 D5).
+    publish_default: std::sync::Arc<crate::policy::PublishList>,
     /// `RESTACT_CONSISTENCY=atomic-invocation` (ADR-0013/ADR-0046): when true, a
     /// verb invocation's ENTIRE write set — bound instance + bound shared + every
     /// foreign `set-at` target (buffered instead of committing mid-invocation) —
@@ -8620,6 +8622,19 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_events_enabled(&mut self, enabled: bool) {
         self.ctx.events_enabled = enabled;
+    }
+
+    /// Override the default publish list, parsed as `RESTACT_EVENT_PUBLISH_DEFAULT` is, without touching
+    /// process-global env.
+    #[cfg(test)]
+    pub fn set_publish_default(&mut self, text: &str) -> Result<(), String> {
+        self.install_publish_default(crate::policy::PublishList::parse_default(text)?);
+        Ok(())
+    }
+
+    /// The list the server and each worker read at boot (ADR-0223 D5).
+    pub(crate) fn install_publish_default(&mut self, list: crate::policy::PublishList) {
+        self.ctx.publish_default = std::sync::Arc::new(list);
     }
 
     /// Override the consistency level (ADR-0046). Production derives it from

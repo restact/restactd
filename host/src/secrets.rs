@@ -876,6 +876,7 @@ pub(crate) fn birth_policy_json() -> String {
         write: vec!["owner".to_string()],
         delete: vec!["owner".to_string()],
         inherit: false,
+        publish: None,
     };
     serde_json::to_string(&rec).unwrap_or_default()
 }
@@ -1290,6 +1291,8 @@ mod tests {
         no(r#"{"read":[],"write":["owner"],"delete":["owner"]}"#);
         no(r#"{"read":["owner","sub:bob"]}"#);
         no(r#"{"read":["owner"],"delete":["public"]}"#);
+        // Who may publish on the reference is not access to it.
+        ok(r#"{"read":["owner"],"publish":["public"]}"#);
         ok(r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#);
         no("not json");
     }
