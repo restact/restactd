@@ -728,6 +728,7 @@ pub(crate) mod seed_apply_tests;
 /// `Allow` on a verb path names the methods the path serves.
 #[cfg(test)]
 mod allow_head_tests;
+mod creation_allow_tests;
 /// Which forms of `$policy.inherit` a write may carry.
 #[cfg(test)]
 mod inherit_form_tests;
@@ -740,3 +741,4 @@ mod policy_write_graph_tests;
 /// Who may read an object without a rule, one table over every read interface.
 #[cfg(test)]
 mod read_resolver_tests;
+mod registration_allow_tests;
