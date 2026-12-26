@@ -1188,6 +1188,20 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_policy_with_a_faulty_list_is_refused() {
+        let mut failed = Vec::new();
+        for (case, policy, member) in crate::tests::policy_list_tests::faults() {
+            let m = manifest(vec![json!({ "object": "plano/o", "members": { "$policy": policy } })]);
+            match plan_of(&dir_with(&m, &[])) {
+                Ok(_) => failed.push(format!("{case}: planned")),
+                Err(e) if !e.to_string().contains(member) => failed.push(format!("{case}: {e}")),
+                Err(_) => {}
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
     fn a_valid_bundle_plans_with_the_documented_defaults() {
         let m = manifest(vec![
             json!({ "verb": "plan:a", "module": "ok.js" }),

@@ -323,7 +323,7 @@ pub(crate) struct BudgetRef {
     /// `<b>/state`'s own stored `$owner` — every host write on this plane runs
     /// AS this principal (the [ADR-0044] setuid idiom).
     pub(crate) owner: String,
-    /// `<b>/state`'s own `$policy.read` matchers, captured at resolve time —
+    /// `<b>/state`'s own `$policy.read` matchers (`["owner"]` when it names none), captured at resolve time —
     /// stamped verbatim onto a row's birth `$policy` (the [ADR-0087] birth
     /// idiom: a row inherits the aggregate's read matchers as of when it is
     /// born, not a live re-resolution).
@@ -419,7 +419,10 @@ pub(crate) fn resolve_budget(
         )));
     }
 
-    Ok(BudgetRef { state_path, ledger_prefix, owner, row_read_matchers: policy.read })
+    // A stored list that is absent or empty admits the owner alone, and the row's birth `$policy` must name `read`.
+    let row_read_matchers = if policy.read.is_empty() { vec!["owner".to_string()] } else { policy.read };
+
+    Ok(BudgetRef { state_path, ledger_prefix, owner, row_read_matchers })
 }
 
 /// What a reserve bills, before the call is performed.
@@ -2011,6 +2014,41 @@ mod tests {
             reserve_refuses_root_call_ceiling,
             reserve_refuses_root_usd_ceiling,
         );
+    }
+
+    /// A stored `state` policy that names no reader admits its owner alone, and its rows say so.
+    #[test]
+    fn a_ledger_row_of_a_state_without_readers_is_born_owner_only() {
+        use crate::store::Store;
+        let owner_only = vec!["owner".to_string()];
+        let listed = vec!["sub:a".to_string(), "owner".to_string()];
+        let cases = [
+            ("read left out", json!({"write": ["owner"], "delete": ["owner"]}), &owner_only),
+            ("read empty", json!({"read": [], "write": ["owner"], "delete": ["owner"]}), &owner_only),
+            ("read listed", json!({"read": ["sub:a", "owner"], "write": ["owner"], "delete": ["owner"]}), &listed),
+        ];
+        let mut failed = Vec::new();
+        for (case, state_policy, row_read) in cases {
+            let store = Arc::new(MemStore::new());
+            let e = WasmtimeExecutor::new(store.clone()).expect("executor");
+            let attrs = BTreeMap::from([
+                ("$owner".to_string(), Value::from("alice")),
+                ("$policy".to_string(), Value::from(state_policy.to_string())),
+                ("totals".to_string(), Value::from(totals_str(&base_totals(0)))),
+            ]);
+            store.put_attrs("ws/b/state", &attrs).expect("plant state");
+            let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+            if let Err(err) = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER) {
+                failed.push(format!("{case}: not reserved: {err:?}"));
+                continue;
+            }
+            let raw = e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("readable").expect("the row has a $policy");
+            let row: ObjectPolicyRecord = serde_json::from_str(&raw).expect("the row's $policy parses");
+            if row.read != *row_read || row.write != owner_only || row.delete != owner_only {
+                failed.push(format!("{case}: the row holds {raw}"));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     #[test]

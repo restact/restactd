@@ -226,8 +226,8 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "read": { "type": "array", "items": { "$ref": "#/$defs/subjectMatcher" } },
-        "write": { "type": "array", "items": { "$ref": "#/$defs/subjectMatcher" } }
+        "read": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/subjectMatcher" } },
+        "write": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/subjectMatcher" } }
       }
     },
     "dataProperty": {

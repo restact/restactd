@@ -519,11 +519,9 @@ impl WasmtimeExecutor {
                 return Ok(None);
             }
             let record = if raw {
-                // `raw=1` (ADR-0034): the STORED `$policy` verbatim — only the
-                // dimensions an owner explicitly set (plus the `inherit` marker if
-                // present); unset ones stay empty. Lets a manager distinguish a
-                // default-by-omission from an explicit default. Absent/unparseable
-                // `$policy` → an all-empty record (everything default).
+                // `raw=1` (ADR-0034): the members the object's own `$policy` sets, so a
+                // manager can tell a default from a value somebody chose. Without a
+                // parseable `$policy` of its own the record is empty.
                 attrs
                     .get("$policy")
                     .and_then(serde_json::Value::as_str)
@@ -11846,13 +11844,10 @@ mod tests {
                 &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"])), ("body", "x")],
             );
             assert!(exec.object_get("ws/open", &bob()).is_some(), "own public-read policy wins over the anchor");
-            // The `{}` opt-out (own empty policy) restores the DEFAULT (public read) for
-            // that child, escaping the governing anchor.
-            seed(&exec, "ws/optout", "alice", &[("$policy", "{}"), ("body", "y")]);
-            assert!(
-                exec.object_get("ws/optout", &bob()).is_some(),
-                "an explicit `{{}}` own policy opts the child out of governance (back to default public-read)"
-            );
+            // A stored own policy that names no `read` still beats the anchor, and admits only the child's owner.
+            seed(&exec, "ws/closed", "bob", &[("$policy", "{}"), ("body", "y")]);
+            assert!(exec.object_get("ws/closed", &bob()).is_some(), "the child's own owner reads it");
+            assert!(exec.object_get("ws/closed", &alice()).is_none(), "the anchor's owner does not");
         }
         fn creation_gate_admits_editor_denies_stranger() {
             let exec = exec_inherit();
@@ -12061,7 +12056,7 @@ mod tests {
             exec.object_put("zzz/pre-existing", &alice(), a, None)
                 .expect("a write to an already-owned object skips the creation gate entirely");
         }
-        /// (a) The anchor's own owner may rewrite AND clear (`{}`) its marked `$policy`.
+        /// (a) The anchor's own owner may rewrite its marked `$policy` AND clear the mark.
         fn adr64_anchor_owner_may_rewrite_and_clear_marked_policy() {
             let exec = exec_inherit();
             seed(
@@ -12078,10 +12073,10 @@ mod tests {
             );
             exec.object_put("ws", &alice(), rewrite, None)
                 .expect("the anchor's own owner may rewrite its marked $policy");
-            // Clear: alice may also `{}`-clear it.
+            // Clear: alice may also drop the mark.
             let mut clear = BTreeMap::new();
-            clear.insert("$policy".to_string(), serde_json::Value::from("{}".to_string()));
-            exec.object_put("ws", &alice(), clear, None).expect("the anchor's own owner may clear its marked $policy");
+            clear.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
+            exec.object_put("ws", &alice(), clear, None).expect("the anchor's own owner may clear its mark");
         }
         crate::tests::test_support::run_cases!(
             governed_creation_blob_create_refuses_ungoverned_under_gate,
@@ -12120,9 +12115,9 @@ mod tests {
                     "a write-admitted non-owner must be Forbidden from rewriting the anchor's own $policy, got {other:?}"
                 ),
             }
-            // bob attempts to `{}`-clear it — also denied.
+            // bob attempts to clear it — also denied.
             let mut clear = BTreeMap::new();
-            clear.insert("$policy".to_string(), serde_json::Value::from("{}".to_string()));
+            clear.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
             match exec.object_put("ws", &bob(), clear, None) {
                 Err(InvokeError::Forbidden(_)) => {}
                 other => panic!(

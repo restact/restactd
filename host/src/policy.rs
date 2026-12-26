@@ -400,8 +400,9 @@ impl Subject {
         }
     }
 
-    /// Whether a `PUT …/props` may hold the matcher `word`.
-    pub(crate) fn accepted_in_props(word: &str) -> bool {
+    /// Whether a written property list or object `$policy` list may hold `word`: a known matcher with its name.
+    /// `readers:` is verb policy only.
+    pub(crate) fn accepted_in_list(word: &str) -> bool {
         Subject::try_parse(word).is_some_and(|s| !s.has_blank_name())
     }
 
