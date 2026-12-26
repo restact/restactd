@@ -396,6 +396,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-03" Objects "Declared Data Properties";
+    "OPT/DATAPROP-SHARED-RACE" Objects "Declared Data Properties";
     "OPT/DATAPROP-ABORT-JS" Objects "Declared Data Properties";
     "OPT/DATAPROP-ABORT-PY" Objects "Declared Data Properties";
     "OPT/DATAPROP-ADDUP-01" Objects "Declared Data Properties";

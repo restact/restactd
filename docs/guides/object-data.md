@@ -298,11 +298,49 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 `setSubject(name)` (Python `set_subject`, Rust `object::set_subject`) stores the caller's **real** subject as the text value of `name` on the bound object, and `setSubjectAt(path, name)` does the same on another object. Each is a `set` of that value, but on a host that gives verbs pairwise subjects it is refused with `forbidden` unless the caller's credential carries the `identity:disclose` scope (a delegated credential never counts; see [Authentication](authentication.md#what-a-verb-sees-of-the-caller)). Past that check the same authorization, `final`, quota, hook, event and atomic-invocation rules apply, and the call returns nothing. Use it to fill a property that a `prop:<name>` matcher then names, which is how a verb grants its real caller access when `caller.subject()` is pairwise. Where the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a schedule or subscription on its registrant's own verb, an owner calling their own verb, or the owner's own verbs composed below those), the value is that owner's own subject and no scope is needed, delegated or not, and an anonymous caller is refused ("the anonymous caller has no subject to write"). Reading the property back with `get` yields the real subject, so a verb granted `object` can learn it that way. Feature `object-set-subject`.
 
+### Count in a shared property
+
+A property declared with `"scope": "shared"` has one value for all objects of the verb's pattern, such as the last ticket number of `tickets/{id}`. A verb counts by reading it and writing the next value:
+
+```js
+// number.js
+function invoke(input) {
+  const n = Number(obj.get("last") || 0) + 1;
+  obj.set("last", n);
+  return { number: n };
+}
+```
+
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @number.js \
+  'localhost:8080/act/modules?verb=tickets/{id}:number&kind=action&lang=text/javascript'
+curl -gX PUT -H 'Content-Type: application/json' \
+  --data '{"dataProperties":[{"name":"last","scope":"shared"}]}' 'localhost:8080/act/tickets/{id}:number/props'
+curl -X PUT -H 'Content-Type: application/json' --data '{"title":"Printer is stuck"}' localhost:8080/act/tickets/a
+curl -X POST localhost:8080/act/tickets/a:number
+```
+
+If two calls overlap, one is stored and the other answers `409` `conflict`, because the value it read has changed. The host stores nothing the refused call still held, so the caller sends it again after a short random wait:
+
+```js
+async function takeNumber(url) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const res = await fetch(url, { method: "POST" });
+    if (res.ok) return (await res.json()).number;
+    if (res.status !== 409) throw new Error(`the call failed with ${res.status}`);
+    await new Promise((done) => setTimeout(done, Math.random() * 50 * 2 ** attempt));
+  }
+  throw new Error("too many calls at once");
+}
+```
+
+The host compares only the `shared` values that this verb's own code read with `get` or `getAt`, and only when they belong to the same definition as the one it writes. It does not compare a value the verb got from a composed verb, and it never refuses a write of a value the verb did not read. Below `atomic-invocation`, a `setAt` to another object has already committed when the `409` comes, so a repeat does it again.
+
 ## Make an invocation atomic
 
 By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `removeAt`, `deleteAt` and `removeBytesAt`, commits together when the verb returns, and is discarded if it fails.
 
-The level does not check that a value the verb read is still current when its writes commit. If two overlapping calls read the same property and each writes a new value based on what it read, both can answer `200` and one of the updates is lost. With a verb that only reads two balances and writes two new ones, the balances would no longer add up.
+The level does not check that a value the verb read is still current when its writes commit, except for a [`shared` property](#count-in-a-shared-property). If two overlapping calls read the same property of an object and each writes a new value based on what it read, both can answer `200` and one of the updates is lost. With a verb that only reads two balances and writes two new ones, the balances would no longer add up.
 
 This transfer verb guards against that with a numbered marker object for each account. Each call deletes the current marker and creates the next one. If two calls claim the same turn of an account, at most one of them commits, and the other stores nothing. The verb writes the source account before it checks for enough funds, to show that a failed call keeps none of its writes:
 

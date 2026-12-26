@@ -239,7 +239,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `set-at(path, name, value)` writes a property on another object. The host checks the same
   permissions as for `PUT /act/<path>`. Each `set-at` commits immediately unless the host uses
   `atomic-invocation` or the verb is an HTTP verb, in which case the host buffers it. Buffering does not prevent lost updates: two
-  overlapping calls that read and write the same property can both succeed, and one update is lost
+  overlapping calls that read and write the same `instance` property can both succeed, and one update is lost
   ([a pattern that prevents it](guides/object-data.md#make-an-invocation-atomic)). A write that has committed stays when an
   embedding application's [site check](building-applications.md#what-is-checked-and-what-you-can-skip) refuses the action's answer.
 - `remove(name)` removes a property of the bound object and `remove-at(path, name)` removes one
