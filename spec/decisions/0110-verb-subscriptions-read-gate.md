@@ -51,7 +51,7 @@ gate exists to prevent exactly this.
 
 ### What the host already has (reused here, not reinvented)
 
-- `Executor::object_directly_readable(path, principal)` asks whether a `GET /act/<path>` by this
+- `Executor::object_directly_readable_checked(path, principal)` asks whether a `GET /act/<path>` by this
   principal would return `200` rather than `404`, meaning the object exists and its effective object
   read policy admits the principal. The effective policy is the object's own `$policy`, else the
   nearest marked anchor's, else the default. This function is already the per-delivery gate for
