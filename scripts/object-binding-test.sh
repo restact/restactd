@@ -194,7 +194,9 @@ fresh_key_gate() {
   AH="Authorization: Bearer $ALICE"; BH="Authorization: Bearer $BOB"
 
   # --- a concrete route: gated on the object it binds to --------------------
-  code "[$L] alice creates+owns hq/one"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/hq/one"
+  # others read it, so a refusal about it is a 403 and not the hidden 409
+  local SHARED='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  code "[$L] alice creates+owns hq/one"          201 -H "$AH" -X PUT -H "$JA" -d "$SHARED" "$B/act/hq/one"
   code "[$L] bob fresh key on alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/one:evil&kind=action&$WALL"
   body "[$L] 403 carries forbidden code"         '"restact_code":"forbidden"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/one:evil&kind=action&$WALL"
   code "[$L] bob squats an absent deeper object -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hq/one/pages/p1:evil&kind=action&$WALL"
@@ -203,7 +205,7 @@ fresh_key_gate() {
 
   # --- wildcard-rooted engine verbs: gated on the CONCRETE ancestor ---------
   code "[$L] wildcard before its root exists -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}:pageView&kind=action&$WALL"
-  code "[$L] alice creates+owns the root ws"     201 -H "$AH" -X PUT -H "$JA" -d '{"kind":"root"}' "$B/act/ws"
+  code "[$L] alice creates+owns the root ws"     201 -H "$AH" -X PUT -H "$JA" -d '{"kind":"root","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/ws"
   code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}:pageView&kind=action&exec=public&$WALL"
   code "[$L] bob's wildcard on the same root -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}:evilView&kind=action&$WALL"
   code "[$L] bob's DEEP wildcard, same ancestor -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ws/{id}/pages/{id}/blocks/{id}:evilCell&kind=action&$WALL"
@@ -341,7 +343,7 @@ store_fault_gate() {
   start_host "$m" RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   local AH BH sha f
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
-  code "[$L] alice creates and owns sf/one"        201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/sf/one"
+  code "[$L] alice creates and owns sf/one"        201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/sf/one"
   sha="$(printf '%s' 'sf/one' | openssl dgst -sha256 -r | cut -d' ' -f1)"
   f="$DATA/store/state/$sha.json"
   if [ ! -f "$f" ]; then bad "[$L] the state file of sf/one is not at $f (the fault cannot be injected)"; stop_host; return 0; fi
@@ -561,6 +563,7 @@ ancestry_guard() {
   code "[$L] ownerless descendant: bob may not create above it" 409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/leg"
   code "[$L] ownerless descendant: nor may alice"              409 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/leg"
   code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/act/leg"
+  code "[$L] ... as bob, who would own it, sees too"           404 -H "$BH" -X GET "$B/act/leg"
 
   # --- the rule and its fixed refusal ----------------------------------------------------------
   code "[$L] alice creates ag/a/b"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ag/a/b"
@@ -570,7 +573,7 @@ ancestry_guard() {
   body "[$L] ... that says it is not retryable"                "This is not retryable" -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ag/a"
   nbody "[$L] ... never naming the owner"                      'alice' -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ag/a"
   nbody "[$L] ... nor the foreign object"                      'ag/a/b' -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ag/a"
-  code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/act/ag/a"
+  code "[$L] the refused create stored nothing"                404 -H "$BH" -X GET "$B/act/ag/a"
   code "[$L] a non-JSON create is refused alike"               409 -H "$BH" -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'raw' "$B/act/ag/a"
   code "[$L] the descendant's owner creates the ancestor"      201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ag/a"
   code "[$L] control: bob creates where nothing lies below"    201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ag/free"
@@ -609,11 +612,12 @@ ancestry_guard() {
   code "[$L] the operator without the signal -> 409"           409 -H "$OH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ex/a"
   code "[$L] the operator with another value -> 409"           409 -H "$OH" -H "X-Restact-Operator-Exempt: yes" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ex/a"
   code "[$L] a non-operator with the signal -> 409"            409 -H "$BH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ex/a"
-  code "[$L] nothing was stored by a refused attempt"          404 -H "$AH" -X GET "$B/act/ex/a"
+  code "[$L] nothing was stored by a refused attempt"          404 -H "$OH" -X GET "$B/act/ex/a"
+  code "[$L] ... nor for the non-operator"                     404 -H "$BH" -X GET "$B/act/ex/a"
   log_has2 "[$L] the log says the signal was absent"           "ancestor-claim: " "'ex/a'" "signal"
   code "[$L] the operator with the signal is admitted"         201 -H "$OH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/ex/a"
   log_has "[$L] the exempt create is logged"                   "ancestor-claim: exempt create of 'ex/a' by sub:op"
-  body "[$L] the exempt object is the operator's own"          '"subject":"op"' -H "$AH" -X GET "$B/act/ex/a?meta=provenance"
+  body "[$L] the exempt object is the operator's own"          '"subject":"op"' -H "$OH" -X GET "$B/act/ex/a?meta=provenance"
   code "[$L] the exemption covers ownerless legacy data too"   201 -H "$OH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/leg"
   stop_host
 }
@@ -645,15 +649,15 @@ ancestry_guard_verbs() {
   code "[$L] alice's object below the set-at target"           201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/vtx/shared/c"
   # controls: the same verbs where nothing foreign lies below
   body "[$L] control: bob's bound set creates vt/9"            "ok" -H "$BH" -X POST "$B/act/vt/9:mk"
-  body "[$L] control: the caller owns what it created"         '"subject":"bob"' -H "$AH" -X GET "$B/act/vt/9?meta=provenance"
+  body "[$L] control: the caller owns what it created"         '"subject":"bob"' -H "$BH" -X GET "$B/act/vt/9?meta=provenance"
   code "[$L] bob's bound set creating vt/7 above alice's -> 409" 409 -H "$BH" -X POST "$B/act/vt/7:mk"
   body "[$L] ... uncaught, with the ancestor-claim code"       "$CLAIM" -H "$BH" -X POST "$B/act/vt/7:mk"
-  code "[$L] the refused bound create stored nothing"          404 -H "$AH" -X GET "$B/act/vt/7"
+  code "[$L] the refused bound create stored nothing"          404 -H "$BH" -X GET "$B/act/vt/7"
   body "[$L] a verb that catches sees the code"                "caught:ancestor-claim" -H "$BH" -X POST "$B/act/vt/7:try"
   code "[$L] bob's set-at above alice's -> 409"                409 -H "$BH" -X POST "$B/act/vt/8:at"
   body "[$L] ... with the ancestor-claim code"                 "$CLAIM" -H "$BH" -X POST "$B/act/vt/8:at"
   body "[$L] set-at: a verb that catches sees the code"        "caught:ancestor-claim" -H "$BH" -X POST "$B/act/vt/8:atry"
-  code "[$L] the refused set-at stored nothing"                404 -H "$AH" -X GET "$B/act/vtx/shared"
+  code "[$L] the refused set-at stored nothing"                404 -H "$BH" -X GET "$B/act/vtx/shared"
   body "[$L] the descendant's owner may create above it"       "ok" -H "$AH" -X POST "$B/act/vt/7:mk"
   # the same refusal through accessor dispatch: a PATCH is turned into a :set verb call
   code "[$L] deploy the :set accessor"                         201 -H "$AH" -X POST -H "$JS" --data-binary "$SET" "$DEP?verb=vt/{id}:set$Q&$WALL"
@@ -676,7 +680,7 @@ ancestry_guard_verbs() {
       code "[$L] the outer create is refused at commit"        409 -H "$BH" -X POST "$B/act/vt/12:bk"
       body "[$L] ... with the ancestor-claim code"             "$CLAIM" -H "$BH" -X POST "$B/act/vt/12:bk"
       code "[$L] control: the callee ran and created vt/12/c"  200 -H "$AH" -X GET "$B/act/vt/12/c"
-      code "[$L] the refused commit left no vt/12"             404 -H "$AH" -X GET "$B/act/vt/12"
+      code "[$L] the refused commit left no vt/12"             404 -H "$BH" -X GET "$B/act/vt/12"
       log_has "[$L] the discard is logged"                     "warning: ancestry guard discarded"
       ;;
   esac
@@ -696,7 +700,7 @@ ancestry_guard_defs() {
   KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   code "[$L] strict: bob creating the anchor of alice's definition -> 409" 409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/or/p"
   body "[$L] ... with the ancestor-claim code" '"restact_code":"ancestor-claim"' -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/or/p"
-  code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/act/or/p"
+  code "[$L] the refused create stored nothing"                404 -H "$BH" -X GET "$B/act/or/p"
   code "[$L] the definition's owner creates its anchor"        201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/or/p"
   start_host implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 "$@" || return 0
   code "[$L] implicit+inheritance: alice's pattern"            201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=or2/p/{id}:v&kind=action&exec=public&$WALL"
@@ -704,27 +708,30 @@ ancestry_guard_defs() {
   stop_host
 }
 
-# ancestry_guard_switch <label> [extra KEY=VAL env...] — the guard follows its premise and nothing
-# else, and discovery says so.
+# ancestry_guard_switch <label> [extra KEY=VAL env...] — the guard is on wherever authentication is
+# configured, since a folder's $policy can hand reading down in every mode (ADR-0226), and discovery
+# says so.
 ancestry_guard_switch() {
   local L="$1"; shift
   command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
   local AH BH
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
-  # off: authenticated, explicitly implicit, inheritance off
+  # on: authenticated, explicitly implicit, inheritance off
   start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
-  nbody "[$L] implicit, inheritance off: the token is not advertised" '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
-  log_has "[$L] the boot line says why" "ancestor-creation guard: off (implicit binding, policy inheritance off)"
+  body "[$L] implicit, inheritance off: the token is advertised" '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
+  log_has "[$L] the boot line names the binding" "ancestor-creation guard: on (implicit binding, objects only)"
   code "[$L] alice creates sw/a/b"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/sw/a/b"
-  code "[$L] bob creates sw/a: the guard is off"               201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/sw/a"
+  code "[$L] bob creating sw/a -> 409"                         409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/sw/a"
   # off: no authentication
   start_host strict "$@" || return 0
   nbody "[$L] no authentication: the token is not advertised"  '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
   log_has "[$L] the boot line says why" "ancestor-creation guard: off (no authentication configured)"
-  # on through inheritance alone
+  code "[$L] open host: a descendant"                          201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/sw/a/b"
+  code "[$L] open host: then its parent"                       201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/sw/a"
+  # with policy inheritance and an operator
   start_host implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
   body "[$L] implicit + inheritance: the token is advertised"  '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
-  log_has "[$L] the boot line names the operator exemption" "ancestor-creation guard: on (implicit binding, policy inheritance on); operator exemption: [sub:op] (RESTACT_ADMIN_REOWN)"
+  log_has "[$L] the boot line names the operator exemption" "ancestor-creation guard: on (implicit binding, objects only); operator exemption: [sub:op] (RESTACT_ADMIN_REOWN)"
   code "[$L] alice creates sw/a/b"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/sw/a/b"
   code "[$L] bob creating sw/a -> 409"                         409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/sw/a"
   # on without an operator
@@ -744,8 +751,8 @@ audit_run() {
 
 # ancestry_audit <label> [extra KEY=VAL env...] — `restactd audit ancestry` (ADR-0118 D11,
 # restact#392): exit 3 on a seeded claim, exit 0 on a clean store, and it writes nothing. The claim
-# is seeded the way an upgrade from a pre-guard host leaves it: an authenticated host with
-# implicit binding (the guard is off), bob below, alice above.
+# is seeded by an operator with the exemption: bob below, alice (a RESTACT_ADMIN_REOWN subject on the
+# host, not in the audit's environment) above.
 ancestry_audit() {
   local L="$1"; shift
   command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
@@ -769,9 +776,9 @@ ancestry_audit() {
     *) bad "[$L] clean done line wrong: '$AUDIT_OUT'";;
   esac
   # a seeded claim: bob writes below, then alice writes the ancestor above him
-  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_REOWN=sub:alice "$@" || return 0
   code "[$L] claim: bob writes cl/x/leaf"    201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/cl/x/leaf"
-  code "[$L] claim: alice writes cl/x (guard off)" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/cl/x"
+  code "[$L] claim: alice writes cl/x with the exemption" 201 -H "$AH" -H "X-Restact-Operator-Exempt: ancestor-claim" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/cl/x"
   stop_host
   before="$(find "$DATA" -type f -exec sha256sum {} + | sort -k2)"
   audit_run $AENV "$@"
@@ -901,11 +908,13 @@ if command -v openssl >/dev/null 2>&1; then
   # ADR-0113 §2.4 matrix under the default (two principals): foreign 403, a
   # leading-wildcard route 403 for a non-operator, DELETE cascade, and bob's declaration refused.
   BH="Authorization: Bearer $(mint bob)"
-  code "[default/auth] alice creates+owns dflt/one"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/dflt/one"
+  # bob reads both, so his refusals are 403s and not the hidden answer
+  SHARED='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  code "[default/auth] alice creates+owns dflt/one"          201 -H "$AH" -X PUT -H "$JA" -d "$SHARED" "$B/act/dflt/one"
   code "[default/auth] bob deploys onto alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dflt/one:evil&kind=action&$WALL"
   code "[default/auth] alice (owner) deploys -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dflt/one:ok&kind=action&$WALL"
   code "[default/auth] leading-wildcard route -> 403 for a non-operator" 403 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb={id}:x&kind=action&$WALL"
-  code "[default/auth] alice creates+owns dflt/two"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/dflt/two"
+  code "[default/auth] alice creates+owns dflt/two"          201 -H "$AH" -X PUT -H "$JA" -d "$SHARED" "$B/act/dflt/two"
   code "[default/auth] alice deploys dflt/two:v -> 201"      201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dflt/two:v&kind=action&$WALL"
   code "[default/auth] bob's PUT props under alice's tree -> 403" 403 -H "$BH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/act/dflt/two:v/props"
   code "[default/auth] alice DELETEs dflt/one -> 204"        204 -H "$AH" -X DELETE "$B/act/dflt/one"
