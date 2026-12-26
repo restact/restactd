@@ -21,6 +21,9 @@ use crate::InvocationError;
 
 /// Public read; bob (and the owner) may write.
 const OPEN: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"]}"#;
+/// `OPEN` for a topic anyone may publish to.
+const OPEN_TOPIC: &str =
+    r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"],"publish":["public"]}"#;
 /// `OPEN` without bob's delete.
 const SHUT: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
 const OWNER_WRITES: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
@@ -791,7 +794,7 @@ async fn rp_an_http_verbs_buffered_events_are_not_sent() {
         fx.seed(&home, json!({"locked":"x"}), OPEN);
         for (verb, name, refused) in [("pubok", "open", false), ("pubno", "locked", true)] {
             let topic = fx.p(&format!("topic-{verb}"));
-            fx.seed(&topic, json!({"k":"0"}), OPEN);
+            fx.seed(&topic, json!({"k":"0"}), OPEN_TOPIC);
             let src = format!(
                 r#"function invoke(i){{ publish("{topic}","before","{{}}"); var saw="ok"; try{{ obj.set("{name}","z"); }}catch(e){{ saw="caught"; }} try{{ publish("{topic}","after","{{}}"); }}catch(e){{}} return saw; }}"#
             );
