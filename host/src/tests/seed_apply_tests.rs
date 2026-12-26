@@ -1133,7 +1133,7 @@ fn seed_apply_coupled_anchors_and_locking_cases() {
     );
 }
 
-/// Gives the executor the creation list read from `value`; unset while the host has no such setting.
+/// Gives the executor the creation list read from `value`.
 fn allow(exec: &mut WasmtimeExecutor, value: &str) {
     exec.set_creation_allow(crate::policy::allow_list_or_nobody("RESTACT_CREATION_ALLOW", Some(value.as_ref())));
 }

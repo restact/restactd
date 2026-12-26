@@ -571,11 +571,13 @@ pub(crate) fn parse_allow_list(
     let mut subs = Vec::new();
     for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
         let sub = Subject::parse(token);
+        // A value with a space at either end would match nobody, so the slip is refused, not carried.
+        let named = |v: &str| !v.is_empty() && v.trim() == v;
         let usable = match &sub {
             Subject::Public => true,
-            Subject::Sub(id) => !id.is_empty() && id != "anonymous",
-            Subject::Role(v) | Subject::Group(v) | Subject::Scope(v) => !v.is_empty(),
-            Subject::Claim(k, v) => !k.is_empty() && !v.is_empty(),
+            Subject::Sub(id) => named(id) && id != "anonymous",
+            Subject::Role(v) | Subject::Group(v) | Subject::Scope(v) => named(v),
+            Subject::Claim(k, v) => named(k) && named(v),
             Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never => false,
         };
         if !usable {

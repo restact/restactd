@@ -21,8 +21,7 @@ const SAID: &str = "registering schedules and subscriptions is limited to the ac
                     (RESTACT_REGISTRATION_ALLOW)";
 const KINDS: [&str; 2] = ["schedules", "subscriptions"];
 
-/// Gives the state the registration list read from `value`. Every case sets the list here; it leaves it unset
-/// while the host has no such setting.
+/// Gives the state the registration list read from `value`. Every case sets the list here.
 fn with_registration_allow(mut st: Arc<AppState>, value: &str) -> Arc<AppState> {
     let app = Arc::get_mut(&mut st).expect("state not yet shared");
     let regs = Arc::get_mut(&mut app.regs).expect("registrations not yet shared");
@@ -119,7 +118,8 @@ async fn an_unlisted_caller_is_refused_before_a_write_slot_is_taken() {
     report(failures);
 }
 
-/// The answers that come first: anonymous, the surface switched off, a repeated member, a sub-token.
+/// The answers that come first: anonymous, the surface switched off, a repeated member, a sub-token, a
+/// read-only delegation.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_earlier_refusals_keep_their_answers() {
     let on = state("sub:somebody", |_| {});
@@ -130,6 +130,7 @@ async fn the_earlier_refusals_keep_their_answers() {
     let bob = token("bob");
     let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_secs() + 600;
     let narrow = token_with("bob", json!({"aud": "restact-subtoken", "prefix": "tgt", "exp": exp}));
+    let reader = crate::tests::failure_authority_tests::delegated(&on, "ra-owner", true).await;
     let mut failures = Vec::new();
     for kind in KINDS {
         let got = post(&on, kind, None, &valid(kind)).await;
@@ -148,6 +149,10 @@ async fn the_earlier_refusals_keep_their_answers() {
         let detail = got.json["detail"].as_str().unwrap_or_default();
         if got.status != StatusCode::FORBIDDEN || !detail.contains("sub-token") {
             failures.push(format!("{kind}, sub-token: {}", brief(&got)));
+        }
+        let got = post(&on, kind, Some(&reader), &valid(kind)).await;
+        if got.status != StatusCode::FORBIDDEN || got.json["restact_code"] != "delegation-bound" {
+            failures.push(format!("{kind}, read-only delegation: {}", brief(&got)));
         }
     }
     report(failures);

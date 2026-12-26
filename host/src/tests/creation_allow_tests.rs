@@ -25,7 +25,7 @@ const HIDING: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"
 const TEXT: &str = "text/plain";
 
 /// Gives the executor the creation list read from `value`, as a server or worker holding that value would.
-/// Every case sets the list here; it leaves it unset while the host has no such setting.
+/// Every case sets the list here.
 fn allow(exec: &mut WasmtimeExecutor, value: &str) {
     exec.set_creation_allow(crate::policy::allow_list_or_nobody("RESTACT_CREATION_ALLOW", Some(value.as_ref())));
 }
@@ -446,33 +446,77 @@ async fn only_the_birth_of_an_object_is_asked_about() {
     report(failures);
 }
 
-/// A free path and an object the caller may neither read nor write get one answer from an unlisted caller.
+/// A free path and an object the caller may neither read nor write get one answer from an unlisted caller; so do
+/// paths below them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_free_path_and_an_unreadable_object_are_answered_alike() {
+    let wasm = have_probe();
     let mut failures = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
             let (root, home) = (name("al"), name("hm"));
             let _scratch = (scratch(&b, &root), scratch(&b, &home));
             let bob = token(&name("bob"));
-            let rig = listed(&b, "sub:somebody", atomic);
-            for pattern in [format!("{root}/{{id}}"), format!("{home}/{{id}}")] {
-                Verb::Native.deploy_as(&rig, &pattern, "run", spec(&rig.owner)).await;
+            let mount = format!("{root}/secrets/{{name}}");
+            let mut rig = rig_with(b.store.clone(), atomic, Some(&mount), None, |e| {
+                allow(e, &format!("sub:{}", name("somebody")));
+                e.pin_secret_seal(&mount);
+            });
+            Arc::get_mut(&mut rig.st).expect("state not shared yet").secrets_backend = Some(Arc::new(Seals::default()));
+            let patterns = [format!("{root}/{{id}}"), format!("{root}/{{id}}/c"), format!("{home}/{{id}}")];
+            for pattern in &patterns {
+                Verb::Native.deploy_as(&rig, pattern, "run", spec(&rig.owner)).await;
             }
-            for channel in [Channel::PutJson, Channel::PutBinary, Channel::Set, Channel::SetAt] {
-                let cell = format!("[{} atomic={atomic}] {channel:?}", b.name);
-                let [absent, hidden, _] = leaves(&root);
+            // A guest's deployment makes its own object, so only the two patterns with an id are used.
+            for pattern in [&patterns[0], &patterns[2]] {
+                if let Some(w) = wasm.as_deref() {
+                    Verb::Guest(w).deploy_as(&rig, pattern, "bytes", spec(&rig.owner)).await;
+                }
+            }
+            for (channel, below) in [
+                (Channel::PutJson, false),
+                (Channel::PutBinary, false),
+                (Channel::Set, false),
+                (Channel::SetAt, false),
+                (Channel::SetBytes, false),
+                (Channel::SetBytesAt, false),
+                (Channel::Seal, false),
+                (Channel::PutJson, true),
+                (Channel::PutBinary, true),
+                (Channel::Set, true),
+                (Channel::SetAt, true),
+            ] {
+                if channel.needs_guest() && wasm.is_none() {
+                    continue;
+                }
+                let cell = format!("[{} atomic={atomic}] {channel:?} below={below}", b.name);
+                let dir = if channel == Channel::Seal { format!("{root}/secrets") } else { root.clone() };
+                let [absent, hidden, _] = leaves(&dir);
                 let stored = row(Some("someone"), Some(HIDING));
                 seed(&rig, &hidden, &stored);
                 let mut answers = Vec::new();
-                for path in [&absent, &hidden] {
+                for object in [&absent, &hidden] {
+                    let path = &if below { format!("{object}/c") } else { object.clone() };
                     let (method, uri, ctype, body) = match channel {
                         Channel::PutJson => ("PUT", format!("/act/{path}"), JSON, r#"{"k":"v"}"#.to_string()),
                         Channel::PutBinary => ("PUT", format!("/act/{path}"), TEXT, "bytes".to_string()),
                         Channel::Set => ("POST", format!("/act/{path}:run"), TEXT, "multi\nset k v".to_string()),
+                        Channel::SetBytes => {
+                            ("POST", format!("/act/{path}:bytes"), TEXT, "multi\nsetbytes text/plain x".to_string())
+                        }
+                        Channel::SetBytesAt => (
+                            "POST",
+                            format!("/act/{home}/x:bytes"),
+                            TEXT,
+                            format!("multi\nsetbytesat {path} text/plain x"),
+                        ),
+                        Channel::Seal => ("POST", format!("/act/{path}:seal"), JSON, r#"{"value":"v"}"#.to_string()),
                         _ => ("POST", format!("/act/{home}/x:run"), TEXT, format!("multi\nsetat {path} k v")),
                     };
                     answers.push(answer(&rig, &bob, path, (method, &uri, ctype, body), false).await);
+                    if below && !rig.stored(path).is_empty() {
+                        failures.push(format!("{cell}: stored below {object}"));
+                    }
                 }
                 let said = refusal_text("{p}");
                 if !answers[0].body.contains(&said) {
@@ -572,10 +616,13 @@ async fn a_value_that_cannot_be_parsed_admits_nobody() {
     let tok = token_with(&who, json!({"roles": ["editor"]}));
     let good = format!("sub:{who}");
     let mut values: Vec<String> =
-        ["", " ", ",", "owner", "prop:x", "readers:a", "sub:", "sub:anonymous", "claim:x", "x"]
+        ["", " ", ",", "owner", "prop:x", "readers:a", "sub:", "sub:anonymous", "sub: anonymous", "claim:x", "x"]
             .map(str::to_string)
             .to_vec();
-    values.extend(["bogus", "owner", "sub:", "sub:anonymous"].map(|bad| format!("{good},role:editor,{bad}")));
+    values.extend(
+        ["bogus", "owner", "sub:", "sub:anonymous", "role: editor", "claim:dept= eng"]
+            .map(|bad| format!("{good},role:editor,{bad}")),
+    );
     let mut failures = Vec::new();
     for b in backends() {
         let root = name("bad");
