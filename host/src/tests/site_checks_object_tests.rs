@@ -937,7 +937,7 @@ async fn a_function_that_reads_an_object_is_judged_on_its_own_answer() {
 
 #[test]
 fn the_host_starts_when_no_check_names_objects() {
-    let served = Served { events: true, process_isolation: false };
+    let served = Served { process_isolation: false };
     for scope in [Scope::under("/"), Scope::route("pets:get")] {
         let hook =
             Hook::new(|_: &SiteResult<'_>| true).skip([Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]);
