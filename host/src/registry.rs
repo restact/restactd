@@ -243,9 +243,11 @@ pub struct DeployedVerb {
     /// The invoker grant (ADR-0084): this verb may read `identity.invoker()` —
     /// the frame originator of an authority-switched invocation — opted in at
     /// deploy with `?invoker=1`. Deny-by-default: false means `invoker()`
-    /// returns none in every frame this verb runs in, regardless of whether an
+    /// is refused in every frame this verb runs in, regardless of whether an
     /// ancestor frame switched authority.
     pub invoker_grant: bool,
+    /// The accounts the verb's owner lets call it in another's name (`invokerVia`, ADR-0084 rule 7).
+    pub invoker_via: Vec<String>,
     /// ADR-0109 D6 c: the elevated-code stamp (`elevatedUnderGrant`) -- the
     /// delegation under which this verb was last written while running as its
     /// owner (or as a lifecycle hook). Checked at every authority switch into
@@ -259,6 +261,9 @@ pub struct DeployedVerb {
     /// Who wrote the current code (ADR-0196 D3), from the record's writer fields. `NotOwner` for a native verb, which the
     /// lent-authority check never reads.
     pub code_writer: CodeWriter,
+    /// Anonymous owns it and no named principal replaced its code, so a `code:` publish entry takes it as
+    /// the owner's (ADR-0223 D3). The lent-authority check never reads this.
+    pub anonymous_code: bool,
     /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
     /// but its code could not be read, so it never runs (ADR-0016).
     pub code_fault: Option<CodeFault>,
@@ -271,6 +276,22 @@ pub struct DeployedVerb {
 }
 
 impl DeployedVerb {
+    /// What the trusted-authors rule reads (ADR-0227).
+    pub(crate) fn author_facts(&self) -> crate::policy::AuthorFacts<'_> {
+        crate::policy::AuthorFacts {
+            owner: &self.policy.owner,
+            code_writer: self.code_writer,
+            anonymous_code: self.anonymous_code,
+            compose: self.granted_compose,
+            data: self.granted_data,
+            event: self.granted_event,
+            llm: self.granted_llm,
+            runs_as_owner: self.runs_as_owner,
+            native: self.native.is_some(),
+            verifies: self.http.as_ref().is_some_and(|h| h.verify.is_some()),
+        }
+    }
+
     /// The output media type a response carries when the verb sets none.
     pub(crate) fn effective_produces(&self) -> Option<String> {
         crate::write_rules::effective_produces(self.produces.as_deref(), &self.source_media_type)
@@ -360,6 +381,36 @@ pub struct VerbInfo {
     pub owner_authored: bool,
     /// A lifecycle hook paused by an operator reown (ADR-0111 D4); `meta` shows it, the descriptor never does.
     pub paused: bool,
+    /// Who wrote the current code, `anonymous`'s code that nobody replaced, and a host-implemented verb: what the
+    /// trusted-authors rule reads beside the fields above (ADR-0227).
+    pub code_writer: CodeWriter,
+    pub anonymous_code: bool,
+    pub native: bool,
+}
+
+impl VerbInfo {
+    /// Is this verb refused to signed-in callers other than its owner (ADR-0227 D7)? A hook's root and a delivery to a
+    /// verifying verb never are.
+    pub(crate) fn refused_to_others(&self, trusted: &crate::policy::TrustedAuthors) -> bool {
+        let facts = self.author_facts();
+        !(facts.verifies || crate::wasm_exec::is_lifecycle_hook(&self.name) || trusted.runs_for_others(&facts))
+    }
+
+    /// What the trusted-authors rule reads (ADR-0227).
+    pub(crate) fn author_facts(&self) -> crate::policy::AuthorFacts<'_> {
+        crate::policy::AuthorFacts {
+            owner: &self.policy.owner,
+            code_writer: self.code_writer,
+            anonymous_code: self.anonymous_code,
+            compose: self.granted_compose,
+            data: self.granted_data,
+            event: self.granted_event,
+            llm: self.granted_llm,
+            runs_as_owner: self.runs_as_owner,
+            native: self.native,
+            verifies: self.http.as_ref().is_some_and(|h| h.verify.is_some()),
+        }
+    }
 }
 
 /// How a definition write collides with a native verb (ADR-0052 sub-decision 2).
@@ -785,22 +836,34 @@ impl Registry {
     /// Run `read`, which judges stored objects against the registry. It is refused when the registry is not
     /// ready before it, or changed while it ran.
     pub(crate) fn judged<T>(&self, read: impl FnOnce() -> T) -> Result<T, Unready> {
-        let before = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        let before = self.note();
         if let Some(why) = Unready::of(before) {
             return Err(why);
         }
         let out = read();
-        let after = self.state.load(std::sync::atomic::Ordering::SeqCst);
-        if after == before {
-            Ok(out)
-        } else {
-            Err(Unready::of(after).unwrap_or(Unready::Rebuilding))
-        }
+        self.since(before).map_or(Ok(out), Err)
     }
 
     /// Why the registry may not describe the store right now.
     pub(crate) fn unready(&self) -> Option<Unready> {
         Unready::of(self.state.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// What [`since`](Self::since) compares against. Take it before a look-up.
+    pub(crate) fn note(&self) -> u64 {
+        self.state.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Why a look-up made after `note` may have missed what the store holds: `None` if the registry was ready
+    /// then and has not changed.
+    pub(crate) fn since(&self, note: u64) -> Option<Unready> {
+        let after = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        Unready::of(note).or_else(|| (after != note).then(|| Unready::of(after).unwrap_or(Unready::Rebuilding)))
+    }
+
+    /// Whether the registry was ready at `note` and is ready now, changed in between or not.
+    pub(crate) fn ready_since(&self, note: u64) -> bool {
+        Unready::of(note).is_none() && self.unready().is_none()
     }
 
     /// Whether the list fault is set, a rebuild in progress or not.
@@ -1316,16 +1379,22 @@ impl Registry {
 
     /// [`resolvable_verbs`](Self::resolvable_verbs), keeping a name only when the verb that
     /// resolves for it at `object_path` (the most specific, as invocation picks) is visible to
-    /// `principal` (ADR-0139 D4).
+    /// `principal` (ADR-0139 D4) and, under `trusted`, is one the principal is told of (ADR-0227 D6).
     pub fn visible_resolvable_verbs(
         &self,
         object_path: &str,
         principal: &crate::auth::Principal,
         readers: &dyn crate::policy::ReadersResolver,
+        trusted: Option<&crate::policy::TrustedAuthors>,
     ) -> Vec<String> {
         self.resolvable_verbs(object_path)
             .into_iter()
-            .filter(|name| self.resolve(object_path, name).is_some_and(|dv| dv.policy.visible_to(principal, readers)))
+            .filter(|name| {
+                self.resolve(object_path, name).is_some_and(|dv| {
+                    dv.policy.visible_to(principal, readers)
+                        && crate::policy::trusted_author_lists(trusted, principal, &dv.author_facts())
+                })
+            })
             .collect()
     }
 
@@ -1466,6 +1535,9 @@ fn verb_info_of(e: &Entry) -> VerbInfo {
         policy: e.dv.policy.clone(),
         owner_authored: e.dv.owner_authored,
         paused: e.dv.paused,
+        code_writer: e.dv.code_writer,
+        anonymous_code: e.dv.anonymous_code,
+        native: e.dv.native.is_some(),
     }
 }
 
@@ -1948,6 +2020,7 @@ mod tests {
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
+            anonymous_code: false,
             http: None,
             sha256: "deadbeef".into(),
             kind,
@@ -1969,6 +2042,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             elevated: None,
             paused: false,
             code_fault: None,

@@ -495,6 +495,7 @@ impl WasmtimeExecutor {
                 .unwrap_or(true),
             // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
             events_enabled: crate::events_enabled(),
+            publish_default: std::sync::Arc::new(crate::policy::PublishList::builtin()),
             // Atomic-invocation consistency (ADR-0046): opt-in via
             // RESTACT_CONSISTENCY. The variable is on the worker allowlist, so both
             // backends commit identically.
@@ -514,6 +515,9 @@ impl WasmtimeExecutor {
             creation_allow: crate::policy::allow_list_or_nobody(
                 "RESTACT_CREATION_ALLOW",
                 std::env::var_os("RESTACT_CREATION_ALLOW").as_deref(),
+            ),
+            trusted_authors: crate::policy::trusted_authors_or_nobody(
+                std::env::var_os("RESTACT_TRUSTED_AUTHORS").as_deref(),
             ),
             // The ancestor-creation guard (restact#292): a server overrides this with its
             // computed value; an isolation worker sets the one its parent handed it
@@ -557,6 +561,22 @@ impl WasmtimeExecutor {
     /// or on a node whose failed reset could not list what was left (its next reconcile lifts it).
     pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
         self.ctx.registry.unready().map(InvokeError::from)
+    }
+
+    /// See [`Executor::lookup_note`](crate::executors::Executor::lookup_note).
+    pub(crate) fn lookup_note(&self) -> u64 {
+        self.ctx.registry.note()
+    }
+
+    /// See [`Executor::miss_refusal`](crate::executors::Executor::miss_refusal).
+    pub(crate) fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        let why = self.ctx.registry.since(note)?;
+        // Ready then and now, so no rebuild is running: a reload dropped a verb, or a rebuild has come and gone.
+        Some(if self.ctx.registry.ready_since(note) {
+            InvokeError::Busy { detail: CHANGED_DETAIL.to_string(), retry_after_secs: 1 }
+        } else {
+            why.into()
+        })
     }
 
     /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.
@@ -1109,11 +1129,8 @@ impl WasmtimeExecutor {
             .collect();
         let policy = rec.policy();
         let held = held_grants(rec);
-        let granted_compose = rec.granted_compose && declares_compose(&imports);
-        let granted_data = rec.granted_data && declares_data(&imports);
-        let granted_event = effective_event_grant(rec.kind, rec.granted_event && declares_event(&imports));
-        // The record holds the declared grant; `llm` is also never effective for a function (ADR-0095 D4).
-        let granted_llm = effective_llm_grant(rec.kind, &imports, rec.granted_llm);
+        let ScriptGrants { compose: granted_compose, object: granted_data, event: granted_event, llm: granted_llm } =
+            effective_grants(rec);
         // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API
         // refuses new declarations of them, and a legacy stored one is dropped
         // here (inert) so it can never govern a data-plane write.
@@ -1173,10 +1190,12 @@ impl WasmtimeExecutor {
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
                 invoker_grant: rec.invoker_grant,
+                invoker_via: rec.invoker_via.clone(),
                 elevated: rec.delegation.stamp.clone(),
                 paused: rec.paused,
                 owner_authored: rec.owner_authored(),
                 code_writer: rec.code_writer(),
+                anonymous_code: rec.anonymous_code(),
                 code_fault,
                 native: None,
             },

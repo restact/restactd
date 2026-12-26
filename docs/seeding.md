@@ -73,6 +73,11 @@ only what you would publish.
    the object-binding gate admits its anchor. An object write goes through the ordinary write path as the anonymous principal, so
    the policy, the creation gate, hooks and events apply.
 
+List a container whose `$policy` covers other objects before those objects, and an accessor before the object it serves:
+during a reset, and on another server of the same store, an entry can be visible as soon as it is written. With policy
+inheritance on, the host logs a warning for an object listed before such a container, and the container's `$policy` must
+let the anonymous principal write, as `owner` does, or the objects below it are refused.
+
 Nothing records a deployer for a seeded verb. A seeded verb belongs to the anonymous owner and shares its pairwise namespace.
 
 A restart applies the same entries again, so a seed is idempotent: it overwrites a seeded route and object with the manifest's

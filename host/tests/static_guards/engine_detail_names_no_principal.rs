@@ -145,6 +145,13 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         1,
         "ACL owner resolution input",
     ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "(true, true) => who.principal.label(),",
+        1,
+        "publish list owner input for an object this frame creates; the refusal text is fixed",
+    ),
 ];
 
 fn src_root() -> PathBuf {

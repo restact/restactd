@@ -1589,6 +1589,168 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
     }
 }
 
+const PUBLISH_POLICY: &str = "event-publish-policy";
+
+/// A `PUT` body with this `publish` list in its `$policy`. Anyone may read, so a refusal is never a hidden object.
+fn publish_list_body(publish: &serde_json::Value) -> String {
+    serde_json::json!({"k": "v", "$policy": {"read": ["public"], "publish": publish}}).to_string()
+}
+
+/// Whether `list` admits a publish by `owner`, through a verb `owner` wrote, to an object `owner` owns. `None` where
+/// that depends on roles, claims or routes the runner cannot see.
+fn publish_list_admits_owner(list: &[serde_json::Value], owner: &str) -> Option<bool> {
+    let entry = |e: &serde_json::Value| -> Option<bool> {
+        match e.as_str() {
+            Some("public" | "owner" | "code:owner") => Some(true),
+            Some(s) => s.strip_prefix("code:sub:").or_else(|| s.strip_prefix("sub:")).map(|sub| sub == owner),
+            None => match e["code"].as_str() {
+                Some(code) if code != "owner" && code.strip_prefix("sub:") != Some(owner) => Some(false),
+                _ => None,
+            },
+        }
+    };
+    let verdicts: Vec<Option<bool>> = list.iter().map(entry).collect();
+    if verdicts.contains(&Some(true)) {
+        Some(true)
+    } else if verdicts.iter().all(|v| *v == Some(false)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Runs `publish` (which names its event `ping`) with a subscriber on the topic and says whether `ping` arrived. When
+/// the list refuses it, the list is then opened and `after` published: `after` must arrive, or the stream proves nothing.
+/// An admitted `ping` is awaited with the list unchanged, because a server may withhold it once the policy changes.
+fn publish_list_ping_arrives(
+    c: &Client,
+    e: &Evt,
+    admits: bool,
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let last = if admits { "ping" } else { "after" };
+    let frames = evt_stream(
+        c,
+        &e.topic,
+        &[],
+        move |fs| evt_has(fs, last),
+        || {
+            publish()?;
+            if admits {
+                return Ok(());
+            }
+            let open = publish_list_body(&serde_json::json!(["public"]));
+            let json = [("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{}", e.topic), &json, Some(open.as_bytes()))?)?;
+            status(&evt_publish(c, e, "after", "{}")?, 200).map_err(|x| format!("control: a public topic: {x}"))
+        },
+    )?;
+    if !admits && !evt_has(&frames, "after") {
+        return Err("the event published to the opened topic never arrived, so the stream proves nothing".into());
+    }
+    Ok(evt_has(&frames, "ping"))
+}
+
+/// The `publish` list of an object's `$policy`: who may publish to its topic. A server's default is its own, so it is read
+/// from the effective policy and never assumed.
+fn publish_policy_checks(r: &mut Runner, has_js: bool) {
+    let json = [("content-type", "application/json")];
+    if gate(r, "OPT/EVENT-PUBLISH-LIST-DEFAULT", PUBLISH_POLICY)
+        && gate(r, "OPT/EVENT-PUBLISH-LIST-DEFAULT", "object-policy-read")
+        && js_gate(r, has_js, "OPT/EVENT-PUBLISH-LIST-DEFAULT", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-PUBLISH-LIST-DEFAULT", Level::Optional("event-publish-policy"), |c| {
+            let e = evt_setup(c, "confpld")?;
+            let got = c.send("GET", &format!("/act/{}?meta=policy", e.topic), &[], None)?;
+            status(&got, 200)?;
+            let view: serde_json::Value = serde_json::from_str(&got.body).map_err(|x| x.to_string())?;
+            let list = view["publish"].as_array().filter(|l| !l.is_empty()).ok_or_else(|| {
+                format!(
+                    "the effective policy of an object without a list must name the default: {}",
+                    truncate(&got.body)
+                )
+            })?;
+            let Some(owner) = view["owner"].as_str() else {
+                return Err(format!("{UNAVAILABLE}the effective policy names no owner: {}", truncate(&got.body)));
+            };
+            let Some(admits) = publish_list_admits_owner(list, owner) else {
+                return Err(format!("{UNAVAILABLE}the runner cannot judge this server's default list: {list:?}"));
+            };
+            let arrived = publish_list_ping_arrives(c, &e, admits, || {
+                let resp = evt_publish(c, &e, "ping", "{}")?;
+                let judged = if admits { status(&resp, 200) } else { evt_refused(&resp, 403, "forbidden") };
+                judged.map_err(|x| format!("the owner's publish under the default {list:?}: {x}"))
+            })?;
+            if arrived != admits {
+                return Err(format!("the default {list:?} admits the owner: {admits}; the event arrived: {arrived}"));
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/EVENT-PUBLISH-LIST-REFUSES", PUBLISH_POLICY)
+        && js_gate(r, has_js, "OPT/EVENT-PUBLISH-LIST-REFUSES", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-PUBLISH-LIST-REFUSES", Level::Optional("event-publish-policy"), |c| {
+            let e = evt_setup(c, "confplr")?;
+            let nobody = publish_list_body(&serde_json::json!([format!("sub:nobody-{}", run_uid())]));
+            stored(&c.send("PUT", &format!("/act/{}", e.topic), &json, Some(nobody.as_bytes()))?)?;
+            let arrived = publish_list_ping_arrives(c, &e, false, || {
+                evt_refused(&evt_publish(c, &e, "ping", "{}")?, 403, "forbidden")
+                    .map_err(|x| format!("a publish the list does not admit: {x}"))
+            })?;
+            if arrived {
+                return Err("a refused publish was delivered".into());
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/EVENT-PUBLISH-LIST-FORM", PUBLISH_POLICY) {
+        r.run("OPT/EVENT-PUBLISH-LIST-FORM", Level::Optional("event-publish-policy"), |c| {
+            let ns = format!("confplf{}", run_uid());
+            let subs = |n: usize| serde_json::json!((0..n).map(|i| format!("sub:u{i}")).collect::<Vec<_>>());
+            let route = "confplf/{id}:pub";
+            for (i, list) in [subs(64), serde_json::json!([{"code": "owner", "verb": route}])].iter().enumerate() {
+                let put =
+                    c.send("PUT", &format!("/act/{ns}/ok{i}"), &json, Some(publish_list_body(list).as_bytes()))?;
+                stored(&put).map_err(|x| format!("control: a list of the right form: {x}"))?;
+            }
+            let code_in_read = serde_json::json!({"k": "v", "$policy": {"read": ["code:owner"]}}).to_string();
+            let refused = [
+                ("an empty list", publish_list_body(&serde_json::json!([]))),
+                ("65 entries", publish_list_body(&subs(65))),
+                ("a route without its author", publish_list_body(&serde_json::json!([route]))),
+                ("an entry object without 'code'", publish_list_body(&serde_json::json!([{"verb": route}]))),
+                ("a 'code:' entry in 'read'", code_in_read),
+            ];
+            for (what, body) in &refused {
+                let put = c.send("PUT", &format!("/act/{ns}/bad"), &json, Some(body.as_bytes()))?;
+                evt_refused(&put, 400, "invalid-input").map_err(|x| format!("{what}: {x}"))?;
+                let got = c.send("GET", &format!("/act/{ns}/bad"), &[], None)?;
+                status(&got, 404).map_err(|x| format!("{what} must store nothing: {x}"))?;
+            }
+            Ok(())
+        });
+    }
+    // A server that takes the member and does not judge it tells an owner a topic is limited when it is not.
+    if r.features.contains(PUBLISH_POLICY) {
+        r.skip("OPT/EVENT-PUBLISH-LIST-UNKNOWN", "the server has the 'publish' list");
+    } else if gate(r, "OPT/EVENT-PUBLISH-LIST-UNKNOWN", "event-subscriptions")
+        && gate(r, "OPT/EVENT-PUBLISH-LIST-UNKNOWN", "object-policy")
+    {
+        r.run("OPT/EVENT-PUBLISH-LIST-UNKNOWN", Level::Optional("event-subscriptions"), |c| {
+            let ns = format!("confplu{}", run_uid());
+            let plain = br#"{"k":"v","$policy":{"read":["public"]}}"#;
+            stored(&c.send("PUT", &format!("/act/{ns}/ok"), &json, Some(plain))?)
+                .map_err(|x| format!("control: a policy without the member: {x}"))?;
+            let body = publish_list_body(&serde_json::json!(["owner"]));
+            let put = c.send("PUT", &format!("/act/{ns}/bad"), &json, Some(body.as_bytes()))?;
+            status(&put, 400).map_err(|x| format!("a list the server does not judge: {x}"))?;
+            status(&c.send("GET", &format!("/act/{ns}/bad"), &[], None)?, 404)
+                .map_err(|x| format!("the refused policy must store nothing: {x}"))
+        });
+    }
+}
+
 /// Core "API root", "A leading / in a name": a route or object path a server is given with one leading '/' is the
 /// name without it, a second '/' is refused, and nothing stored or returned carries one. These are the places no
 /// other check reaches; the listing and query prefix, the `readers:` path and the write-scope member are pinned in
@@ -3104,6 +3266,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/EVENT-PURE-PUBLISH", Must, |c| {
             let hs = [("content-type", "text/javascript")];
             let src = br#"function invoke(i){ publish("confpurepub/1","ping","{}"); return "published"; }"#;
+            stored(&c.send(
+                "PUT",
+                "/act/confpurepub/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"k":"v"}"#),
+            )?)?;
             // The same source deployed as an ACTION must succeed, so the refusal
             // below is attributable to the verb's KIND and not to a missing grant,
             // a bad topic, or a disabled event plane.
@@ -5701,6 +5869,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/EVENT-PUBLISH", Optional("event-subscriptions"), |c| {
             let src = br#"function invoke(i){ publish("confpub/1","ping","{}"); return "ok"; }"#;
             let h = [("content-type", "text/javascript")];
+            // The topic is stored, so the refusals below are the missing grant and not an absent object.
+            stored(&c.send(
+                "PUT",
+                "/act/confpub/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"k":"v"}"#),
+            )?)?;
             deploy_replaced(&c.send(
                 "POST",
                 "/act/modules?verb=confpub:go&kind=action&event=allow&lang=text/javascript&wall_ms=30000",
@@ -5750,6 +5925,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Event integrity: reserved names, the name and payload rules, the `$publisher` stamp on the
     // stream and in subscription deliveries. Most probes are JS source, so they need that tier.
     event_integrity_checks(r, disc.body.contains("text/javascript"));
+    publish_policy_checks(r, disc.body.contains("text/javascript"));
     leading_slash_checks(r, disc.body.contains("text/javascript"));
     mcp_tool_checks(r, disc.body.contains("text/javascript"));
 
@@ -12707,6 +12883,47 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 .map_err(|e| format!("the refused `$policy` write changed who may write the object: {e}"))
         });
     }
+    // A `$policy` on somebody else's object names all three lists (core draft, "Authorization policy").
+    if gate(r, "AUTHZ/OBJPOL-FOREIGN-LISTS", "object-policy") {
+        r.run("AUTHZ/OBJPOL-FOREIGN-LISTS", Level::Optional("object-policy-inheritance"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let b_only = [("authorization", bh.as_str())];
+            let folder = format!("/act/conflists{uid}");
+            let theirs = format!("{folder}/theirs");
+            let marked = br#"{"$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &folder, &aj, Some(marked))?)?;
+            stored(&c.send("PUT", &theirs, &bj, Some(br#"{"k":"v"}"#))?)
+                .map_err(|e| format!("setup: the writer creates the object: {e}"))?;
+            for (missing, policy) in [
+                ("write", r#"{"read":["owner"],"delete":["owner"]}"#),
+                ("delete", r#"{"read":["owner"],"write":["owner"]}"#),
+            ] {
+                let body = format!(r#"{{"note":"n","$policy":{policy}}}"#);
+                let got = c.send("PUT", &theirs, &aj, Some(body.as_bytes()))?;
+                status(&got, 400).map_err(|e| format!("without `{missing}`: {e}"))?;
+                if json_of(&got)["restact_code"] != "invalid-input" {
+                    return Err(format!("without `{missing}`: wanted invalid-input, got {}", truncate(&got.body)));
+                }
+                // The stored rule would have hidden the object from everyone but its owner.
+                let after = c.send("GET", &theirs, &b_only, None)?;
+                status(&after, 200).map_err(|e| format!("control: the object after the refusal: {e}"))?;
+                if after.body.contains("\"note\"") {
+                    return Err(format!("without `{missing}`: the refused write stored a property"));
+                }
+                let public = c.anonymous().send("GET", &theirs, &[], None)?;
+                status(&public, 200).map_err(|e| format!("without `{missing}`: the refused rule was stored: {e}"))?;
+            }
+            let all = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+            policy_written(&c.send("PUT", &theirs, &aj, Some(all))?).map_err(|e| format!("all three named: {e}"))?;
+            status(&c.anonymous().send("GET", &theirs, &[], None)?, 404)
+                .map_err(|e| format!("the accepted rule is in force: {e}"))?;
+            let own = format!("{folder}/own");
+            stored(&c.send("PUT", &own, &aj, Some(br#"{"k":"v","$policy":{"read":["owner"]}}"#))?)
+                .map_err(|e| format!("the writer's own object takes `read` alone: {e}"))
+        });
+    }
     // A caller who may write an object and may not read it has no representation and so no entity tag:
     // it is sent no `ETag`, its `If-Match` fails `412` whatever it carries (`*` included), and an
     // `If-None-Match` tag list never matches. Controls: the owner's real tag and `*` match.
@@ -13615,7 +13832,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // `runs_as=owner` switch, subject() reports the switched authority while
     // invoker() reports the REAL caller who triggered it — proving invoker is
     // NOT just another name for subject(), and that the grant is real (an
-    // otherwise-identical ungranted verb reads none for the same caller).
+    // otherwise-identical ungranted verb is refused for the same caller).
     if !has_js {
         r.skip("IDENT/INVOKER", "needs a JS source tier");
     } else if gate(r, "IDENT/INVOKER", "runs-as-owner") {
@@ -13645,7 +13862,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             deploy_replaced(
                 &c.send(
                     "POST",
-                    "/act/modules?verb=inv:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    "/act/modules?verb=inv:plain&exec=public&kind=action&invoker=1&lang=text/javascript&wall_ms=30000",
                     &ha,
                     Some(probe),
                 )?,
@@ -13667,9 +13884,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             if entry["verb"]["invoker"] != true {
                 return Err(format!("descriptor must advertise invoker:true: {entry}"));
             }
-            // Deny-by-default control: the SAME script, setuid but WITHOUT the
-            // grant, must read none for the SAME real caller — proving the
-            // null above is the grant working, not a broken accessor.
+            // Deny-by-default control: the same script without the grant is refused the read.
             deploy_replaced(
                 &c.send(
                     "POST",
@@ -13684,18 +13899,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 &[("authorization", bh.as_str())],
                 Some(b"x"),
             )?;
-            status(&resp2, 200)?;
-            let v: serde_json::Value = serde_json::from_str(&resp2.body).map_err(|e| format!("probe JSON: {e}: {}", truncate(&resp2.body)))?;
-            reading_of(real, v["subj"].as_str().unwrap_or(""), "alice")?;
-            if !v["inv"].is_null() {
-                return Err(format!("without the grant the invoker must read none: {}", truncate(&resp2.body)));
-            }
-            Ok(())
+            refused_read(&resp2)
         });
     }
 
     // The same contract from a Python guest (restact#264): `caller.invoker()` is the real
-    // caller under a `runs_as=owner` switch and `None` without the deploy-time grant.
+    // caller under a `runs_as=owner` switch and `403` without the deploy-time grant.
     if !has_py {
         r.skip("IDENT/INVOKER-PY", "text/x-python not advertised");
     } else if gate(r, "IDENT/INVOKER-PY", "runs-as-owner") {
@@ -13721,7 +13930,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             deploy_replaced(
                 &c.send(
                     "POST",
-                    "/act/modules?verb=invpy:plain&exec=public&kind=action&lang=text/x-python&wall_ms=30000",
+                    "/act/modules?verb=invpy:plain&exec=public&kind=action&invoker=1&lang=text/x-python&wall_ms=30000",
                     &ha,
                     Some(probe),
                 )?,
@@ -13731,7 +13940,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             if invoker_probe_reading(real, &plain.body, "bob", None)?.0 != got.1 {
                 return Err(format!("the invoker must read what bob reads of alice's verbs: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
             }
-            // Deny-by-default control: the same script without the grant reads None.
+            // Deny-by-default control: the same script without the grant is refused the read.
             deploy_replaced(
                 &c.send(
                     "POST",
@@ -13740,16 +13949,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     Some(probe),
                 )?,
             )?;
-            let resp2 = c.send("POST", "/act/invpy:whoUngranted", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp2, 200)?;
-            let v: serde_json::Value = serde_json::from_str(&resp2.body).map_err(|e| format!("probe JSON: {e}: {}", truncate(&resp2.body)))?;
-            reading_of(real, v["subj"].as_str().unwrap_or(""), "alice")?;
-            if !v["inv"].is_null() {
-                return Err(format!("without the grant the invoker must read none: {}", truncate(&resp2.body)));
-            }
-            Ok(())
+            refused_read(&c.send("POST", "/act/invpy:whoUngranted", &[("authorization", bh.as_str())], Some(b"x"))?)
         });
     }
+
+    invoker_chain_check(r, &ah, &bh, has_js);
 
     sub_read_gate_checks(r, &ah, &bh, has_js);
     ondelete_stream_gate_checks(r, &ah, &bh);
@@ -13984,6 +14188,73 @@ fn poll_body(c: &Client, auth: &str, path: &str, needle: &str, secs: u64) -> Res
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     Ok(false)
+}
+
+/// An invoker read the host refuses ends the verb with `403` `forbidden` (ADR-0084).
+fn refused_read(r: &Resp) -> Result<(), String> {
+    status(r, 403)?;
+    let v: serde_json::Value =
+        serde_json::from_str(&r.body).map_err(|e| format!("problem JSON: {e}: {}", truncate(&r.body)))?;
+    if v["restact_code"] != "forbidden" {
+        return Err(format!("want restact_code forbidden: {}", truncate(&r.body)));
+    }
+    Ok(())
+}
+
+/// ADR-0084: below another owner's `runs_as=owner` switch the read is refused unless the called verb lists
+/// that account in `invokerVia`. Bob calls, gina owns the composing verb, alice owns the reader.
+fn invoker_chain_check(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    if !has_js {
+        r.skip("IDENT/INVOKER-CHAIN", "needs a JS source tier");
+        return;
+    }
+    if !(gate(r, "IDENT/INVOKER-CHAIN", "runs-as-owner") && gate(r, "IDENT/INVOKER-CHAIN", "composition")) {
+        return;
+    }
+    let Some(gina) = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()) else {
+        r.skip("IDENT/INVOKER-CHAIN", "needs RESTACT_TOKEN_GROUPS");
+        return;
+    };
+    let gh = format!("Bearer {gina}");
+    let real = reads_real(&r.features);
+    r.run("IDENT/INVOKER-CHAIN", Level::Optional("identity-invoker"), |c| {
+        let probe = "function invoke(i){ return String(caller.invoker()); }";
+        let via = |callee: &str| format!("function invoke(i){{ return compose(\"{callee}\", i); }}");
+        // One object per owner: a strict-binding server refuses a verb on another's object.
+        let q = "&exec=public&runs_as=owner&invoker=1";
+        ident_deploy(c, ah, "invca:hook", "action", q, false, probe)?;
+        ident_deploy(c, &gh, "invcg:own", "action", q, false, probe)?;
+        for (route, callee) in [("invcg:site", "invca:hook"), ("invcg:mid", "invcg:own"), ("invcg:top", "invcg:mid")] {
+            let q = format!("&exec=public&runs_as=owner&calls={callee}");
+            ident_deploy(c, &gh, route, "action", &q, false, &via(callee))?;
+        }
+        ident_deploy(c, &gh, "invcg:run", "action", "&exec=public&calls=invca:hook", false, &via("invca:hook"))?;
+        let list = |c: &Client, accounts: serde_json::Value| -> Result<(), String> {
+            let h = [("authorization", ah), ("content-type", "application/json")];
+            let body = serde_json::json!({ "invokerVia": accounts }).to_string();
+            policy_written(&c.send("PUT", "/act/invca:hook/policy", &h, Some(body.as_bytes()))?)
+        };
+        let call =
+            |c: &Client, route: &str| c.send("POST", &format!("/act/{route}"), &[("authorization", bh)], Some(b"x"));
+        // A list left by an earlier run would answer the first refusal.
+        list(c, serde_json::json!([]))?;
+        let direct = ident_text(c, Some(bh), "invca:hook")?;
+        reading_of(real, &direct, "bob")?;
+        refused_read(&call(c, "invcg:site")?)?;
+        let reads = |c: &Client, route: &str, want: &str| -> Result<(), String> {
+            let got = ident_text(c, Some(bh), route)?;
+            if got != want {
+                return Err(format!("{route}: the invoker must be the caller, got {got:?}"));
+            }
+            Ok(())
+        };
+        reads(c, "invcg:run", &direct)?;
+        let own = ident_text(c, Some(bh), "invcg:own")?;
+        reading_of(real, &own, "bob")?;
+        reads(c, "invcg:top", &own)?;
+        list(c, serde_json::json!(["sub:gina"]))?;
+        reads(c, "invcg:site", &direct)
+    });
 }
 
 fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {

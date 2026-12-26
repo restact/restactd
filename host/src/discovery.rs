@@ -150,23 +150,31 @@ pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Ve
     let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
     let readers = RequestReaders::new(&exec_readers);
     let advertised = state.exec.advertised_features();
+    let trusted = state.exec.trusted_authors();
     state
         .exec
         .descriptors()
         .into_iter()
-        .filter(|vi| listed_to(&vi.requires, &vi.policy, advertised.as_deref(), principal, &readers))
+        .filter(|vi| {
+            let author = vi.author_facts();
+            listed_to(&vi.requires, &vi.policy, advertised.as_deref(), principal, &readers, trusted, &author)
+        })
         .collect()
 }
 
-/// Whether discovery lists a verb with these `requires` and this policy to `principal`.
+/// Whether discovery lists a verb with these `requires`, this policy and this author to `principal`.
 pub(crate) fn listed_to(
     requires: &[String],
     policy: &crate::policy::Policy,
     advertised: Option<&std::collections::BTreeSet<String>>,
     principal: &Principal,
     readers: &dyn crate::policy::ReadersResolver,
+    trusted: Option<&crate::policy::TrustedAuthors>,
+    author: &crate::policy::AuthorFacts<'_>,
 ) -> bool {
-    requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str()))) && policy.visible_to(principal, readers)
+    requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str())))
+        && policy.visible_to(principal, readers)
+        && crate::policy::trusted_author_lists(trusted, principal, author)
 }
 
 /// [`visible_descriptors`] plus the secrets mount's server-provided `seal`, for the callers its HTTP edge does not
@@ -448,6 +456,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // suppressible so the optional-feature contract is provable.
     if state.events_enabled {
         features.push("event-subscriptions");
+        // The publish list of `$policy` (ADR-0223 D10).
+        features.push("event-publish-policy");
         // Verb subscriptions (ADR-0045): a registered resource binding a topic to
         // a target action, fired under registrant authority. Distinct from the
         // SSE `event-subscriptions` token above; killed by the same switch (no
@@ -884,7 +894,7 @@ pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
     // The invoker grant (ADR-0084): advertised so a caller can inspect, BEFORE
     // invoking, that this verb reads the frame originator — the descriptor-
     // visibility half of the deny-by-default contract. Absent/false = not
-    // granted (identity.invoker() returns none in every frame this verb runs).
+    // granted (identity.invoker() is refused in every frame this verb runs).
     if vi.invoker_grant {
         desc["invoker"] = serde_json::Value::Bool(true);
     }
@@ -1100,6 +1110,9 @@ mod tests {
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
             paused: false,
+            code_writer: Default::default(),
+            anonymous_code: false,
+            native: false,
         };
         let desc = super::verb_descriptor_json(&vi);
         let keys: Vec<&str> = desc.as_object().expect("descriptor is an object").keys().map(String::as_str).collect();
@@ -1326,6 +1339,9 @@ mod tests {
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
             paused: false,
+            code_writer: Default::default(),
+            anonymous_code: false,
+            native: false,
         }
     }
 

@@ -28,10 +28,10 @@ use crate::wasm_exec::{StoreRole, WasmtimeExecutor, LIST_FAULT_DETAIL};
 
 const WC_REL: &str = "../examples/word-count/target/wasm32-wasip1/release/word_count.wasm";
 /// The bound on everything that must finish.
-const ENDS: Duration = Duration::from_secs(60);
+pub(super) const ENDS: Duration = Duration::from_secs(60);
 const RESET_DETAIL: &str = "the host is being reset; retry";
 
-fn word_count() -> Option<Vec<u8>> {
+pub(super) fn word_count() -> Option<Vec<u8>> {
     let b = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(WC_REL)).ok();
     if b.is_none() {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "word_count.wasm");
@@ -39,32 +39,38 @@ fn word_count() -> Option<Vec<u8>> {
     b
 }
 
-struct Req {
+pub(super) struct Req {
     method: &'static str,
     uri: String,
     who: Option<String>,
     headers: Vec<(&'static str, &'static str)>,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
-fn req(method: &'static str, uri: impl Into<String>, who: &str) -> Req {
+pub(super) fn req(method: &'static str, uri: impl Into<String>, who: &str) -> Req {
     Req { method, uri: uri.into(), who: Some(who.to_string()), headers: Vec::new(), body: Vec::new() }
 }
 
 impl Req {
-    fn body(mut self, content_type: &'static str, body: impl Into<Vec<u8>>) -> Req {
+    pub(super) fn body(mut self, content_type: &'static str, body: impl Into<Vec<u8>>) -> Req {
         self.headers.push(("content-type", content_type));
         self.body = body.into();
         self
     }
 
-    fn header(mut self, name: &'static str, value: &'static str) -> Req {
+    pub(super) fn header(mut self, name: &'static str, value: &'static str) -> Req {
         self.headers.push((name, value));
         self
     }
 }
 
-async fn respond(st: Arc<AppState>, r: Req) -> Response<Body> {
+async fn respond(st: Arc<AppState>, mut r: Req) -> Response<Body> {
+    let body = Body::from(std::mem::take(&mut r.body));
+    respond_with(st, r, body).await
+}
+
+/// [`respond`] with `body` in place of the request's own bytes.
+pub(super) async fn respond_with(st: Arc<AppState>, r: Req, body: Body) -> Response<Body> {
     let mut b = Request::builder().method(r.method).uri(r.uri).header(header::HOST, "localhost");
     if let Some(t) = r.who {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -72,17 +78,20 @@ async fn respond(st: Arc<AppState>, r: Req) -> Response<Body> {
     for (name, value) in r.headers {
         b = b.header(name, value);
     }
-    crate::grants::test_router(&st).oneshot(b.body(Body::from(r.body)).expect("request")).await.expect("response")
+    crate::grants::test_router(&st).oneshot(b.body(body).expect("request")).await.expect("response")
 }
 
-struct Answer {
-    status: StatusCode,
-    retry_after: bool,
-    text: String,
+pub(super) struct Answer {
+    pub(super) status: StatusCode,
+    pub(super) retry_after: bool,
+    pub(super) text: String,
 }
 
 async fn send(st: Arc<AppState>, r: Req) -> Answer {
-    let resp = respond(st, r).await;
+    answer(respond(st, r).await).await
+}
+
+pub(super) async fn answer(resp: Response<Body>) -> Answer {
     let status = resp.status();
     let retry_after = resp.headers().contains_key(header::RETRY_AFTER);
     let stream = resp.headers().get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes() == b"text/event-stream");
@@ -96,12 +105,12 @@ async fn send(st: Arc<AppState>, r: Req) -> Answer {
     Answer { status, retry_after, text }
 }
 
-async fn now(st: &Arc<AppState>, r: Req) -> Answer {
+pub(super) async fn now(st: &Arc<AppState>, r: Req) -> Answer {
     tokio::time::timeout(ENDS, send(st.clone(), r)).await.expect("the request ends")
 }
 
 impl Answer {
-    fn refused(&self) -> bool {
+    pub(super) fn refused(&self) -> bool {
         self.status == StatusCode::SERVICE_UNAVAILABLE && self.retry_after && self.text.contains("unavailable")
     }
 
@@ -112,55 +121,57 @@ impl Answer {
 
 /// The subjects and the object root of one test; two PostgreSQL nodes share them.
 #[derive(Clone)]
-struct Ids {
-    owner: String,
-    other: String,
+pub(super) struct Ids {
+    pub(super) owner: String,
+    pub(super) other: String,
     ops: String,
-    root: String,
+    pub(super) root: String,
 }
 
 impl Ids {
-    fn new() -> Ids {
+    pub(super) fn new() -> Ids {
         let tag: String = uniq("rr").chars().filter(char::is_ascii_alphanumeric).collect();
         Ids { owner: uniq("alice"), other: uniq("bob"), ops: uniq("ops"), root: tag.to_lowercase() }
     }
 }
 
 /// What a host is built over.
-struct Spec {
-    name: &'static str,
-    store: Arc<dyn Store>,
+pub(super) struct Spec {
+    pub(super) name: &'static str,
+    pub(super) store: Arc<dyn Store>,
     /// `Some` runs the process-isolation executor over this data directory.
-    isolated: Option<std::path::PathBuf>,
+    pub(super) isolated: Option<std::path::PathBuf>,
     /// Policy inheritance, through the test seam rather than the process environment.
-    inherit: bool,
+    pub(super) inherit: bool,
+    /// Keep the event log on the host's store, as `RESTACT_DURABLE_EVENTS` does.
+    pub(super) durable: bool,
 }
 
 /// The shared parts of one PostgreSQL node; a local store makes its own.
-struct Shared {
+pub(super) struct Shared {
     coordinator: Arc<dyn crate::coordinator::Coordinator>,
     quotas: Arc<crate::quota::Quotas>,
     shared: Option<Arc<dyn crate::shared_state::SharedState>>,
 }
 
 /// One authenticated host.
-struct World {
-    name: &'static str,
-    st: Arc<AppState>,
-    fault: Arc<FaultStore>,
-    ids: Ids,
-    owner: String,
-    other: String,
+pub(super) struct World {
+    pub(super) name: &'static str,
+    pub(super) st: Arc<AppState>,
+    pub(super) fault: Arc<FaultStore>,
+    pub(super) ids: Ids,
+    pub(super) owner: String,
+    pub(super) other: String,
     ops: String,
-    root: String,
-    wc: Vec<u8>,
+    pub(super) root: String,
+    pub(super) wc: Vec<u8>,
     _dir: Option<tempfile::TempDir>,
     _snapshots: tempfile::TempDir,
 }
 
 impl World {
     /// A seeded host over `mem`, `fs` or `proc` (Fs under process isolation).
-    async fn new(name: &'static str, wc: &[u8]) -> World {
+    pub(super) async fn new(name: &'static str, wc: &[u8]) -> World {
         Self::local(name, wc, false).await
     }
 
@@ -174,14 +185,14 @@ impl World {
         if isolated.is_some() {
             store.page_token_key(&[7u8; 32]).expect("page token key");
         }
-        let mut w = Self::host(Spec { name, store, isolated, inherit }, None, Ids::new(), wc);
+        let mut w = Self::host(Spec { name, store, isolated, inherit, durable: false }, None, Ids::new(), wc);
         w._dir = dir;
         w.seed().await;
         w
     }
 
     /// A host with nothing seeded through it.
-    fn host(spec: Spec, shared: Option<Shared>, ids: Ids, wc: &[u8]) -> World {
+    pub(super) fn host(spec: Spec, shared: Option<Shared>, ids: Ids, wc: &[u8]) -> World {
         let fault = FaultStore::new(spec.store);
         let store: Arc<dyn Store> = fault.clone();
         let shared = shared.unwrap_or_else(|| Shared {
@@ -197,6 +208,9 @@ impl World {
         )
         .expect("executor");
         exec.set_policy_inheritance(spec.inherit);
+        if spec.durable {
+            exec.set_event_bus(Arc::new(crate::events::EventBus::with_store(store.clone())));
+        }
         let bus = exec.event_bus();
         let isolated = spec.isolated.is_some();
         let exec: Arc<dyn Executor> = match spec.isolated {
@@ -244,7 +258,7 @@ impl World {
         }
     }
 
-    async fn seed(&self) {
+    pub(super) async fn seed(&self) {
         let r = now(&self.st, self.deploy(&self.root)).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] deploy: {}", self.name, r.text);
         let r = now(&self.st, self.declare()).await;
@@ -259,7 +273,7 @@ impl World {
         }
     }
 
-    fn path(&self) -> String {
+    pub(super) fn path(&self) -> String {
         format!("{}/1", self.root)
     }
 
@@ -267,7 +281,7 @@ impl World {
         format!("{}/blob", self.root)
     }
 
-    fn object(&self) -> String {
+    pub(super) fn object(&self) -> String {
         format!("/act/{}", self.path())
     }
 
@@ -311,12 +325,12 @@ impl World {
             .body("application/json", call.to_string())
     }
 
-    fn reset(&self) -> JoinHandle<Answer> {
+    pub(super) fn reset(&self) -> JoinHandle<Answer> {
         tokio::spawn(send(self.st.clone(), req("POST", "/admin/reset", &self.ops)))
     }
 
     /// Start a reset and hold it inside the store wipe.
-    async fn pause_reset(&self) -> Paused {
+    pub(super) async fn pause_reset(&self) -> Paused {
         let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel::<()>();
         self.fault.before_next_wipe(Box::new(move || {
@@ -331,9 +345,9 @@ impl World {
     }
 }
 
-struct Paused {
-    release: std::sync::mpsc::Sender<()>,
-    reset: JoinHandle<Answer>,
+pub(super) struct Paused {
+    pub(super) release: std::sync::mpsc::Sender<()>,
+    pub(super) reset: JoinHandle<Answer>,
 }
 
 impl Paused {
@@ -1105,7 +1119,7 @@ async fn pg_nodes_with(wc: &[u8], inherit: bool) -> Option<(crate::pg::test_supp
     let node = |budget| {
         let pg = ts::connect_in(budget, &own_url).expect("connect the PostgreSQL test backend");
         let shared = Shared { coordinator: pg.coordinator, quotas: pg.quotas, shared: Some(pg.shared) };
-        let spec = Spec { name: "postgres", store: pg.store, isolated: None, inherit };
+        let spec = Spec { name: "postgres", store: pg.store, isolated: None, inherit, durable: false };
         World::host(spec, Some(shared), ids.clone(), wc)
     };
     let a = node(all.split(ts::POOLS_WEIGHT));

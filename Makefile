@@ -743,6 +743,10 @@ lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PU
 schedule-test: ## Schedules + topic subscriptions as registered resources, both backends (ADR-0045)
 	./scripts/schedule-test.sh
 
+.PHONY: publish-policy-test
+publish-policy-test: build ## Who may publish to a topic (ADR-0223): an object's publish list, its code: entries and the host's default, both backends
+	./scripts/publish-policy-test.sh
+
 .PHONY: object-delete-test
 object-delete-test: build ## Verb-side object delete and remove-bytes over HTTP, both backends and binding modes
 	./scripts/object-delete-test.sh

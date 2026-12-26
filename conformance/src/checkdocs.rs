@@ -217,6 +217,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
     "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
     "AUTHZ/OBJPOL-ENFORCE" Core "Authorization policy";
+    "AUTHZ/OBJPOL-FOREIGN-LISTS" Core "Authorization policy";
     "AUTHZ/OTHER-403" Core "Authorization and Identity";
     "AUTHZ/OWNER-01" Core "Authorization and Identity";
     "AUTHZ/OWNER-CLIENT-SUBJECT" Core "Ownership is fixed";
@@ -316,6 +317,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "IDENT/GROUPS" Core "Caller Identity";
     "IDENT/INVOKER" Core "Caller Identity";
     "IDENT/INVOKER-PY" Core "Caller Identity";
+    "IDENT/INVOKER-CHAIN" Core "Caller Identity";
     "IDENT/CLAIM-SUB" Core "Caller Identity";
     "IDENT/CLAIM-SUB-PY" Core "Caller Identity";
     "IDENT/INVOKER-PAIRWISE" Core "Caller Identity";
@@ -411,6 +413,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-ONDELETE-TOPIC-GATE" Restactd "event-subscriptions";
     "OPT/EVENT-PAYLOAD-OBJECT" Events "Publishing events";
     "OPT/EVENT-PUBLISH" Events "Publishing events";
+    "OPT/EVENT-PUBLISH-LIST-DEFAULT" Restactd "event-publish-policy";
+    "OPT/EVENT-PUBLISH-LIST-FORM" Restactd "event-publish-policy";
+    "OPT/EVENT-PUBLISH-LIST-REFUSES" Restactd "event-publish-policy";
+    "OPT/EVENT-PUBLISH-LIST-UNKNOWN" Restactd "event-publish-policy";
     "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";

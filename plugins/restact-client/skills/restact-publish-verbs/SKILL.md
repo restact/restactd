@@ -15,7 +15,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > (descriptor, policy, and with `source: true` the source text),
 > `verb_history`, `rollback_verb` (`sha256`, plus `sourceSha256` and
 > `sourceMediaType` from the history entry for a source verb),
-> `set_verb_policy` (`read`/`execute`/`write` only; an absent action keeps its
+> `set_verb_policy` (`read`/`execute`/`write`/`invokerVia` only; an absent key keeps its
 > value) and `set_verb_props` (an array); the last two need the operator's
 > `RESTACT_MCP_ALLOW_VERB_ADMIN`. On a host advertising
 > `verb-conditional-requests`, `delete_verb`, `rollback_verb`, `set_verb_policy`
@@ -28,7 +28,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > and `redirects` for an HTTP verb (own status, `Location`, header fields), and `verify` and
 > `verify_secret` for a signed webhook receiver (feature `webhook-verification`; `references/verifiers.md`;
 > the deploy result says it is reachable by signed deliveries only). A
-> redeploy keeps the HTTP declaration, with or without other options; `http: false` drops it.
+> redeploy keeps the HTTP declaration, with or without other options; `http: false` drops it, except on a
+> verb with a `verify` gate, which keeps it until `verify: "none"`.
 > An HTTP verb's tool result is `{status, location?, body?}`: read what it returned
 > at `structuredContent.body`; a status of 400 or more is a tool error. The
 > `restact-mcp:guide/authoring` resource has an HTTP section. The HTTP workflow
@@ -126,7 +127,7 @@ Deploy with `http` (CLI `--http`; host feature `verb-http-handler`) when the cal
 returns `{status, headers, body}`; the status table, header rules and `request_headers`/`http_produces`/
 `redirects` are in `references/script-verb-contract.md` and `references/publish-options.md`. A refused response
 is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declaration; a `POST /act/modules` redeploy that omits `http`
-(or the bridge's `http: false`) drops it.
+(or the bridge's `http: false`) drops it, except on a verify-gated verb, which keeps it until `verify=none`.
 
 ## Choosing kind and declaring calls
 

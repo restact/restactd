@@ -722,20 +722,22 @@ async function objectGet() {
   if (r.status === 200) {
     // The representation is data values only — the host keeps reserved system
     // fields (`$owner`, `$policy`) out of reads (concepts §13). The object-level
-    // `$policy` is read back through the manage-gated metadata channel
-    // (`?meta=policy`): if the caller may manage the object, fold the
-    // policy into the editor as `$policy` so it's visible and round-trips on Save.
+    // `$policy` is read back through the manage-gated metadata channel, in its
+    // stored form (`?meta=policy&raw=1`): if the caller may manage the object, fold
+    // it into the editor as `$policy` so it's visible and round-trips on Save.
     // A 404 there just means it's not the caller's to manage — omit it silently.
     let doc;
     try { doc = JSON.parse(r.text); } catch (_) { doc = null; }
     if (doc && typeof doc === "object" && !Array.isArray(doc)) {
       try {
-        const pr = await api("GET", "/act/" + encPath(path) + "?meta=policy");
+        const pr = await api("GET", "/act/" + encPath(path) + "?meta=policy&raw=1");
         if (pr.status === 200) {
           const pol = JSON.parse(pr.text);
-          doc.$policy = { read: pol.read, write: pol.write, delete: pol.delete };
+          const stored = storedPolicy(pol);
+          if (stored) doc.$policy = stored;
           out.innerHTML +=
-            `\n<span class="ok">policy</span> readable — owner <b>${esc(pol.owner)}</b> (folded into the editor as $policy)`;
+            `\n<span class="ok">policy</span> readable — owner <b>${esc(pol.owner)}</b> ` +
+            (stored ? "(folded into the editor as $policy)" : "(the object sets no $policy of its own)");
         }
       } catch (_) { /* leave $policy out of the editor */ }
       $("o-body").value = JSON.stringify(doc, null, 2);
@@ -745,6 +747,13 @@ async function objectGet() {
   } else if (r.status === 404) {
     $("o-body").value = "{\n  \n}";
   }
+}
+
+// The `$policy` to edit, from the raw view: every member but the two that describe the object, so one this page
+// does not know survives Save. Null when nothing is set, since saving empty lists would give the object a policy.
+function storedPolicy(view) {
+  const { owner, source, ...policy } = view;
+  return Object.values(policy).some((v) => !Array.isArray(v) || v.length > 0) ? policy : null;
 }
 
 // Normalize the parsed object-editor body into the PUT payload, returning

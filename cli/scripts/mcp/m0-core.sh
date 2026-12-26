@@ -1090,7 +1090,7 @@ FIXTURE="fixtures/m5.openapi.yaml"
 
 # -- JS verb sources (same "parse input, fall back to {}" idiom as m0-bridge.sh's GREET_JS) ----
 
-# demo:greet is the ONE route scripts/fixtures/m5.openapi.yaml describes: a requestBody with a
+# demo:greet is described by scripts/fixtures/m5.openapi.yaml (so is demo/{id}:greet, same source): a requestBody with a
 # plain `name` property plus a local $ref (`GreetOptions.loud`), and a `{greeting}` 200
 # response — so tools/list enrichment (assert 2/3 below) has both an inline property and a
 # bundled $defs entry to check.
@@ -1174,7 +1174,10 @@ m5_run_suite() {
   # -- seed: the fixture-described verb, a host-only verb, an action, and one plain data
   # object (so resources/list has a real host object to sit alongside the guide) -------------
   deploy_js "demo:greet" function "" "" "$GREET_JS"
-  if [ "$RC" = 201 ]; then ok "seed demo:greet (201; the one route $FIXTURE describes)"; else bad "seed demo:greet ($RC): $BODY"; fi
+  if [ "$RC" = 201 ]; then ok "seed demo:greet (201; described by $FIXTURE)"; else bad "seed demo:greet ($RC): $BODY"; fi
+
+  deploy_js "demo/%7Bid%7D:greet" function "" "" "$GREET_JS"
+  if [ "$RC" = 201 ]; then ok "seed demo/{id}:greet (201; described by $FIXTURE, its body only a \$ref)"; else bad "seed demo/{id}:greet ($RC): $BODY"; fi
 
   deploy_js "demo:mystery" function "" "" "$MYSTERY_JS"
   if [ "$RC" = 201 ]; then ok "seed demo:mystery (201; NOT in $FIXTURE)"; else bad "seed demo:mystery ($RC): $BODY"; fi
@@ -1239,6 +1242,23 @@ m5_run_suite() {
     bad "demo__greet outputSchema missing/mismatched ($BODY)"
   fi
 
+  # 3b. A route with a placeholder whose body is only a $ref to a closed schema: __path and the body's
+  # own properties stand together at the root, so arguments that satisfy the schema exist.
+  local item_tool
+  item_tool=$(printf '%s' "$BODY" | jq -r '
+      [.result.tools[] | select(.inputSchema.properties.__path != null)] | if length == 1 then .[0].name else "" end' 2>/dev/null)
+  if [ -n "$item_tool" ] && printf '%s' "$BODY" | jq -e --arg t "$item_tool" '
+      (.result.tools[] | select(.name==$t) | .inputSchema) as $s
+      | ($s | has("$ref") | not)
+      and ($s.type == "object") and ($s.additionalProperties == false)
+      and (($s.properties | keys) == ["__path", "name"])
+      and (($s.required | sort) == ["__path", "name"])
+    ' >/dev/null 2>&1; then
+    ok "demo/{id}:greet inputSchema: the \$ref body's properties and __path stand together at the root"
+  else
+    bad "demo/{id}:greet inputSchema should hold name and __path at the root ($BODY)"
+  fi
+
   # 4. demo__greet (function): annotations readOnlyHint + idempotentHint true.
   if printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="demo__greet") | .annotations) as $a
@@ -1285,6 +1305,16 @@ m5_run_suite() {
     ok "demo__mystery (not in $FIXTURE) keeps the permissive schema, no outputSchema"
   else
     bad "demo__mystery should stay permissive ($BODY)"
+  fi
+
+  # 7b. The arguments that schema asks for reach the verb.
+  mcp_req tools/call "$(jq -nc --arg t "$item_tool" '{name: $t, arguments: {__path: "demo/one", name: "ada"}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      (.result.isError != true) and (.result.structuredContent.greeting == "hello ada")
+    ' >/dev/null 2>&1; then
+    ok "tools/call demo/{id}:greet with __path and name: greets"
+  else
+    bad "tools/call demo/{id}:greet ($BODY)"
   fi
 
   # 8. resources/list: the guide resource is listed (uri + mimeType) alongside a real host
@@ -2039,5 +2069,5 @@ run_gated_bridge_round
 
 force_stop_host
 MCP_SECTIONS="m0_run_anonymous_round m0_run_auth_round m1_run_anonymous_round m1_run_auth_round run_gated_round run_forge_loop_round run_forge_loop_demo m5_run_suite m6_run_suite run_invoke_loop_round run_gated_bridge_round"
-MCP_EXPECT_ROWS=131
+MCP_EXPECT_ROWS=134
 summary

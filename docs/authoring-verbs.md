@@ -238,7 +238,9 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   bound object before the verb runs.
 - `set-at(path, name, value)` writes a property on another object. The host checks the same
   permissions as for `PUT /act/<path>`. Each `set-at` commits immediately unless the host uses
-  `atomic-invocation` or the verb is an HTTP verb, in which case the host buffers it. A write that has committed stays when an
+  `atomic-invocation` or the verb is an HTTP verb, in which case the host buffers it. Buffering does not prevent lost updates: two
+  overlapping calls that read and write the same property can both succeed, and one update is lost
+  ([a pattern that prevents it](guides/object-data.md#make-an-invocation-atomic)). A write that has committed stays when an
   embedding application's [site check](building-applications.md#what-is-checked-and-what-you-can-skip) refuses the action's answer.
 - `remove(name)` removes a property of the bound object and `remove-at(path, name)` removes one
   from another object (feature `object-remove`). Each is authorized exactly as the matching
@@ -344,7 +346,8 @@ A verb reads and writes data through the capability. The data is stored through 
 
 The read-only `identity` interface describes the principal the host uses for authorization.
 For example, `subject()` identifies the owner inside a `runs_as=owner` verb. To identify
-the original caller across that switch, deploy with `invoker=1` and use `invoker()`.
+the original caller across that switch, deploy with `invoker=1` and use `invoker()`
+([Who started the call](#who-started-the-call)).
 In Rust, choose `plugin-identity` or an object world.
 
 ```rust
@@ -386,9 +389,58 @@ access to the property can then read the real value.
   verbs owned by the same principal. A third party calling your verb from their own code
   does not start your chain just because you invoked their code.
 
+### Who started the call
+
+`invoker()` names the principal for whom the whole call tree runs: the caller of its first verb, or the
+owner of the hook, schedule or subscription that started it. It is the one function of this interface
+that can end your verb.
+
+- Deploy the verb with `invoker=1`. Without it the call ends the verb with `403` `forbidden`. Discovery shows
+  the grant to your callers.
+- No value means that nobody is signed in, and nothing else. A verb that keeps a list of blocked people
+  has to decide what it does then.
+- Another owner's `runs_as=owner` verb may call yours. The person who started that call did not choose
+  yours, and may not know about it, so `invoker()` ends your verb with `403` there as well, unless you list that owner's
+  account in `invokerVia` in your verb's policy.
+
+Your own verbs pass the name on to each other, and so does a verb that runs as its caller.
+
+For example, a site asks a hook of each member whether a visitor may enter, from a `runs_as=owner` verb.
+The member's hook is deployed with `runs_as=owner` and `invoker=1`, so it reads the member's own list whoever
+calls it:
+
+```js
+function invoke(input) {
+  const visitor = caller.invoker();
+  if (visitor === undefined) return "no";           // not signed in
+  const blocked = obj.get("blocked") ?? [];         // identifiers this hook stored earlier
+  return blocked.includes(visitor) ? "no" : "yes";
+}
+```
+
+The member lets the site's account call the hook, and lets it call for others:
+
+```sh
+echo '{"execute":["sub:site"],"invokerVia":["sub:site"]}' |
+  restact put mel/room:accept/policy --content-type application/json
+```
+
+Without `invokerVia` every call from the site ends with `403`, so a forgotten entry shows at once and
+lets nobody in. List only accounts you trust: the entry covers every `runs_as=owner` verb the account has
+or will have. The verb cannot catch the refusal, so ask for the name before you write anything. A verb that
+composed yours gets an ordinary `forbidden` error.
+
 ### When the caller scopes your writes
 
 A caller can send `Restact-Write-Scope` (feature `invocation-write-scope`) to bound every write of a call to a list of object path prefixes, or to none. A verb sees nothing new: a write outside the scope, in the verb or in any verb it composes, comes back as the ordinary `forbidden` error, decided from the path alone, so an existing and an absent object answer alike. This covers `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, the byte and subject writes, object creation and `event.publish` (the topic is the target). The verb cannot read, widen or drop the scope. Two more refusals follow from it, both `forbidden`: a scoped caller does not enter a `runs_as=owner` verb owned by someone else (a function included), and a typed connector call (`llm`) is refused unless the caller owns the connector. A verb that needs either has to be called without the scope. Lifecycle hooks and scheduled runs are not bound. See [Write scope](http-api.md#write-scope-invocation-write-scope).
+
+### Publishing to a topic
+
+The event grant lets a verb publish. The owner of the topic's object decides whether it may publish there, and without
+a [publish list](http-api.md#who-may-publish-to-a-topic) only the owner and code the owner wrote may. Create the object
+before you publish to it. A redeploy with a delegated token stops the code from matching a `code:` entry until its
+owner saves it again. A verb that publishes a topic and a payload taken from its input lets anyone who may run it
+publish wherever its code is admitted, so fix the topic in the code and check the payload.
 
 ## Composition
 
@@ -431,6 +483,8 @@ A `runs_as=owner` verb lends its owner's authority to every verb it composes. So
 The verb does not start, nothing of it is charged, and the answer is the same whoever sent the request. The error text names no route, so to find the verb, look at the verbs the call reaches. `ownedByCaller` `false` in discovery on a verb you own is one sign that you did not write all of it (discovery has no owner filter, and it shows `false` on other principals' verbs too), and `GET <route>/history` shows `deployedBy` and `deployedVia` for each save. Neither is complete, since a verb reowned to its writer and an agent that saves unchanged bytes again show neither, so when in doubt save again, with your own credential, each verb you own that the call reaches. Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it your authority. Your own `runs_as=owner` verb composing your own helpers works as long as you wrote the helpers' code yourself; after anyone else replaces a helper, or an agent working under your grant writes one, save the code again with your own credential (`GET :verb/code`, then `PUT :verb/code` with the same bytes, or deploy it again). A policy or props write does not end it. A helper another owner shares as a library runs when that owner wrote it. Native verbs are exempt; a verb that itself runs as its owner starts its own lending for what it composes. A call made directly, as its caller, is not affected.
 
 The verb must also belong to an owner the lender chose. In such a tree a composed verb that does not run as its owner starts only when its owner is you (the principal whose authority is lent) or the owner that the calling verb recorded for that exact call when you last wrote it. Writing a verb records, for each route in its `calls` that has no `*`, the owner of the definition the route reaches at that moment. A `*:name` pattern records nothing, so it reaches only your own verbs, and a shared library you reach that way is held to the same rule: its own `*:name` calls reach only your verbs, not its owner's. Another principal's verb, whether a pattern found it or the owner of an object defined a more specific one at a route you declared, is refused with `503` `unavailable`. To reach another principal's helper, declare its exact route and write the calling verb after the helper exists, or have the helper run as its owner. Writing the calling verb again records the owners its routes reach then, so first check who owns the verb each route reaches: if another principal deployed a verb at a more specific route (a shadow), naming it would lend it your authority, so change the route instead, which also ends the refusal. A policy or props write keeps the old record, and a verb written before this rule records nothing until it is written again. A schedule or subscription records its target's owner when it is created.
+
+An operator can limit whose code runs with a caller's authority (`RESTACT_TRUSTED_AUTHORS`). If you are not on the list, signed-in callers other than you get `403` from your verb, and your deploy answers with a warning that says so. The verb runs for everyone its policy admits when you deploy it with `runs_as=owner`, or without `object`, `compose`, `event` and `llm`. With `runs_as=owner` it acts with your permissions, so check its inputs and its `execute` policy first.
 
 ## JavaScript (server-side, no toolchain)
 
@@ -478,8 +532,8 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | string arrays (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
-| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
-| `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
+| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `undefined` when nobody is signed in |
+| `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
@@ -664,10 +718,10 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | store the effective principal's real subject as text under the [identity disclosure rules](#reading-the-caller-identity) |
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
-| `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant, raises when denied |
+| `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), raises when denied |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 | `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |
-| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `None` unless the verb was deployed with `?invoker=1` |
+| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `None` when nobody is signed in |
 
 The `obj` and `caller` methods, `compose`, `publish` and `llm.complete` check their arguments
 before they call the host. A missing argument, a value that is not a string where one is
@@ -749,7 +803,7 @@ restact deploy make.js --verb 'demo:make' --kind action --exec public \
 ```
 
 The same deploy over HTTP is `POST /act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&request_query=tag,limit&http_produces=text/plain`.
-A code replacement and a rollback keep the declaration; a profile deployment states it again.
+A code replacement and a rollback keep the declaration; a profile deployment states it again, except that a verify-gated verb keeps it until `verify=none`.
 
 ### Read the request
 
