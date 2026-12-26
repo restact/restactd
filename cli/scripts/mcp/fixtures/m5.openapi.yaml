@@ -5,9 +5,9 @@
 # shapes (same x-restact-verb / requestBody / response layout), scaled down to just what the
 # suite's enrichment asserts need: a function with a couple of requestBody properties plus one
 # local $ref, and a 200 response that is only a $ref (demo:greet). `demo:mystery` (a function)
-# and `demo:record` (an action) are also deployed by the suite but deliberately absent from this doc, so the suite can assert
-# "doc-only enriches, host-only stays permissive" (DESIGN.md M5, D3/D4) and that an action tool
-# carries no `.annotations` (D5) independent of enrichment.
+# and `demo:record` (an action) are also deployed by the suite but deliberately absent from this
+# doc, so the suite can assert "doc-only enriches, host-only stays permissive" (DESIGN.md M5,
+# D3/D4) and that an action tool carries no `.annotations` (D5) independent of enrichment.
 openapi: 3.1.0
 info:
   title: M5 black-box fixture service
