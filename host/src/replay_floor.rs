@@ -109,6 +109,12 @@ pub(crate) const PENDING: &str = "pending";
 /// `pending` qualified by the parent's epoch: `pending:<epoch>`.
 pub(crate) const PENDING_PREFIX: &str = "pending:";
 
+/// Whether `v` is a mark that [`mark_seq`] places among the seqs of `epoch`.
+pub(crate) fn dated_in(v: &serde_json::Value, epoch: &str) -> bool {
+    let Some(v) = v.as_str().filter(|v| !is_pending(v)) else { return false };
+    v.rsplit_once(':').is_some_and(|(e, seq)| e == epoch && seq.parse::<u64>().is_ok())
+}
+
 /// Whether `v` is a worker's `pending` mark, qualified or not.
 pub(crate) fn is_pending(v: &str) -> bool {
     v == PENDING || v.starts_with(PENDING_PREFIX)

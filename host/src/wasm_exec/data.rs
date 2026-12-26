@@ -1032,6 +1032,15 @@ enum Above {
     Nothing,
 }
 
+/// What a delete writes at `@replay-floor/<path>` (ADR-0158 D4).
+enum Tombstone {
+    Nothing,
+    /// A mark of the moment of the delete.
+    Fresh,
+    /// The object's own mark, which withholds what it already did.
+    Own(serde_json::Value),
+}
+
 /// The reading the folder at `path`, the nearest ancestor that stores a `$policy`, hands down, if it does.
 fn hand_down(path: String, found: Ancestor) -> std::result::Result<Option<HandDown>, AnchorWalkError> {
     use crate::store::Inherit;
@@ -5612,8 +5621,8 @@ impl ExecCtx {
         let mut marked = own.contains_key(crate::replay_floor::ATTR);
         let mut floor = crate::replay_floor::mark_seq(&own, &epoch, boot_seq);
         if !own.contains_key("$policy") {
-            // A deleted anchor or folder leaves a tombstone at its path (ADR-0158 D4), read at every path the
-            // walk crosses, present or not, so a re-created one cannot lift it.
+            // A deleted object's tombstone (ADR-0158 D4) is read at every path the walk crosses, present or not,
+            // so a re-created one cannot lift it.
             let mut fault: Option<std::io::Error> = None;
             let mut visit = |anc: &str, a: &crate::store::Attrs| {
                 marked |= a.contains_key(crate::replay_floor::ATTR);
@@ -5715,39 +5724,51 @@ impl ExecCtx {
         true
     }
 
-    /// Whether deleting the object with these attributes can change who reads what is, or will be, below it: its
-    /// `$policy` carries `inherit`, or it stands below a folder that hands reading down and has a `$policy`, or a
-    /// mark that its removed one left.
-    fn leaves_tombstone(
+    /// What deleting the object with these attributes leaves at its path. A fresh mark where the delete can change
+    /// who reads what is, or will be, below it: its `$policy` carries `inherit`, or it stands below a folder that
+    /// hands reading down and has a `$policy` or a mark. Elsewhere a marked object leaves its own mark.
+    fn tombstone_for(
         &self,
         object_path: &str,
         attrs: &crate::store::Attrs,
-    ) -> std::result::Result<bool, InvokeError> {
+    ) -> std::result::Result<Tombstone, InvokeError> {
         let stored = attrs.str_of("$policy").and_then(crate::store::parse_object_policy);
         if stored.is_some_and(|r| r.inherit != crate::store::Inherit::Off) {
-            return Ok(true);
+            return Ok(Tombstone::Fresh);
         }
-        if !attrs.contains_key("$policy") && !attrs.contains_key(crate::replay_floor::ATTR) {
-            return Ok(false);
+        let mark = attrs.get(crate::replay_floor::ATTR);
+        if !attrs.contains_key("$policy") && mark.is_none() {
+            return Ok(Tombstone::Nothing);
         }
         let above = self.folder_above(object_path, None).map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
         // A folder that cannot be judged may hand down.
-        Ok(matches!(above, FolderAbove::Folder { hands: Ok(true) | Err(_), .. }))
+        if matches!(above, FolderAbove::Folder { hands: Ok(true) | Err(_), .. }) {
+            return Ok(Tombstone::Fresh);
+        }
+        let Some(mark) = mark else { return Ok(Tombstone::Nothing) };
+        let key = crate::replay_floor::tombstone_key(object_path);
+        let held = self.store.get_attrs(&key).map_err(|e| store_fault(object_path, "read", &e))?;
+        // Carried only where it replaces no tombstone and reads as a seq of this epoch: else the carried value
+        // could withhold less than what stands.
+        let dated = self.event_bus.mark_epoch().is_some_and(|epoch| crate::replay_floor::dated_in(mark, &epoch));
+        Ok(if held.is_empty() && dated { Tombstone::Own(mark.clone()) } else { Tombstone::Fresh })
     }
 
-    /// Leave the tombstone of an anchor or folder about to be deleted (ADR-0158 D4): the events up to now below
-    /// its path were published under authority that is going away, and the path may be re-created. Written before
-    /// anything is removed, so a fault refuses the delete; one left by a delete that then fails only withholds
-    /// history.
+    /// Leave the tombstone of an object about to be deleted (ADR-0158 D4): its path may be re-created, and what was
+    /// published below it stays held as it was. Written before anything is removed, so a fault refuses the delete;
+    /// one left by a delete that then fails only withholds history.
     fn write_tombstone(&self, object_path: &str, attrs: &crate::store::Attrs) -> std::result::Result<(), InvokeError> {
-        if !self.leaves_tombstone(object_path, attrs)? {
-            return Ok(());
-        }
         let mut t = crate::store::Attrs::new();
-        // A worker's bus cannot read the counter, so its tombstone is `pending` and the parent dates it
-        // after the run (ADR-0158 D11); one the worker neither reports nor names in a `mark` frame stays
-        // `pending`, which withholds all.
-        self.stamp_prop_replay_floor(object_path, &mut t)?;
+        match self.tombstone_for(object_path, attrs)? {
+            Tombstone::Nothing => return Ok(()),
+            Tombstone::Own(mark) => {
+                t.insert(crate::replay_floor::ATTR.to_string(), mark);
+            }
+            // A worker's bus cannot read the counter, so its fresh mark is `pending` and the parent dates it
+            // after the run (ADR-0158 D11); one the worker neither reports nor names in a `mark` frame stays
+            // `pending`, which withholds all.
+            Tombstone::Fresh => self.stamp_prop_replay_floor(object_path, &mut t)?,
+        }
         if t.is_empty() {
             return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
         }

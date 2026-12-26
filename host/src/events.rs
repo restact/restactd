@@ -1059,6 +1059,15 @@ impl EventBus {
         }
     }
 
+    /// The epoch whose marks this bus places among its own seqs; a worker's is its parent's. `None` when it cannot
+    /// be named.
+    pub(crate) fn mark_epoch(&self) -> Option<String> {
+        if self.is_capturing() {
+            return self.pending.lock_safe().epoch.clone();
+        }
+        self.floor_basis().map(|(epoch, _)| epoch)
+    }
+
     /// The retained events a tombstone sweep checks (ADR-0158 D4): this bus's rings and durable log, and the
     /// transport's log. `None` in capture mode and when a transport cannot name its epoch.
     pub(crate) fn retained(&self) -> Option<Retained> {
