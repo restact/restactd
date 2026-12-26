@@ -1497,27 +1497,33 @@ fn publish_list_admits_owner(list: &[serde_json::Value], owner: &str) -> Option<
     }
 }
 
-/// Runs `publish` (which names its event `ping`) with a subscriber on the topic, then opens the list and publishes
-/// `after`, and says whether `ping` arrived. `after` must arrive, or the stream proves nothing.
+/// Runs `publish` (which names its event `ping`) with a subscriber on the topic and says whether `ping` arrived. When
+/// the list refuses it, the list is then opened and `after` published: `after` must arrive, or the stream proves nothing.
+/// An admitted `ping` is awaited with the list unchanged, because a server may withhold it once the policy changes.
 fn publish_list_ping_arrives(
     c: &Client,
     e: &Evt,
+    admits: bool,
     publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<bool, String> {
+    let last = if admits { "ping" } else { "after" };
     let frames = evt_stream(
         c,
         &e.topic,
         &[],
-        |fs| evt_has(fs, "after"),
+        move |fs| evt_has(fs, last),
         || {
             publish()?;
+            if admits {
+                return Ok(());
+            }
             let open = publish_list_body(&serde_json::json!(["public"]));
             let json = [("content-type", "application/json")];
             stored(&c.send("PUT", &format!("/act/{}", e.topic), &json, Some(open.as_bytes()))?)?;
             status(&evt_publish(c, e, "after", "{}")?, 200).map_err(|x| format!("control: a public topic: {x}"))
         },
     )?;
-    if !evt_has(&frames, "after") {
+    if !admits && !evt_has(&frames, "after") {
         return Err("the event published to the opened topic never arrived, so the stream proves nothing".into());
     }
     Ok(evt_has(&frames, "ping"))
@@ -1542,11 +1548,13 @@ fn publish_policy_checks(r: &mut Runner, has_js: bool) {
                     truncate(&got.body)
                 )
             })?;
-            let owner = view["owner"].as_str().unwrap_or("anonymous");
+            let Some(owner) = view["owner"].as_str() else {
+                return Err(format!("{UNAVAILABLE}the effective policy names no owner: {}", truncate(&got.body)));
+            };
             let Some(admits) = publish_list_admits_owner(list, owner) else {
                 return Err(format!("{UNAVAILABLE}the runner cannot judge this server's default list: {list:?}"));
             };
-            let arrived = publish_list_ping_arrives(c, &e, || {
+            let arrived = publish_list_ping_arrives(c, &e, admits, || {
                 let resp = evt_publish(c, &e, "ping", "{}")?;
                 let judged = if admits { status(&resp, 200) } else { evt_refused(&resp, 403, "forbidden") };
                 judged.map_err(|x| format!("the owner's publish under the default {list:?}: {x}"))
@@ -1564,7 +1572,7 @@ fn publish_policy_checks(r: &mut Runner, has_js: bool) {
             let e = evt_setup(c, "confplr")?;
             let nobody = publish_list_body(&serde_json::json!([format!("sub:nobody-{}", run_uid())]));
             stored(&c.send("PUT", &format!("/act/{}", e.topic), &json, Some(nobody.as_bytes()))?)?;
-            let arrived = publish_list_ping_arrives(c, &e, || {
+            let arrived = publish_list_ping_arrives(c, &e, false, || {
                 evt_refused(&evt_publish(c, &e, "ping", "{}")?, 403, "forbidden")
                     .map_err(|x| format!("a publish the list does not admit: {x}"))
             })?;
