@@ -24,13 +24,13 @@ use crate::process_exec::ProcessExecutor;
 use crate::store::{Attrs, FsStore, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, Backend, Scratch, SECRET};
-use crate::tests::replay_floor_tests::{Cur, Fx};
+use crate::tests::replay_floor_tests::{Cur, Fx, Stream};
 use crate::tests::require_artifact::{missing, Artifact};
 use crate::wasm_exec::WasmtimeExecutor;
 
 const JS_RUNNER: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_RUNNER: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
-const TOKEN: &str = "event-publish-policy";
+const FEATURE: &str = "event-publish-policy";
 /// The refusal a reader of the topic gets, as the verbs below report it.
 const CLOSED: &str = "forbidden|may not publish to this topic";
 /// Longer than any test runs, so a subscription fires at most once.
@@ -147,9 +147,12 @@ struct Cfg {
     /// Put a `FaultStore` in front of the in-process stores. A worker opens its own store, so it has none.
     fault: bool,
     py: bool,
+    /// The host's default publish list, where a test sets another one.
+    default: Option<&'static str>,
 }
 
-const PLAIN: Cfg = Cfg { inherit: false, atomic: false, events: true, gap_ms: 0, fault: false, py: false };
+const PLAIN: Cfg =
+    Cfg { inherit: false, atomic: false, events: true, gap_ms: 0, fault: false, py: false, default: None };
 
 struct Out {
     status: StatusCode,
@@ -187,6 +190,9 @@ fn worker_script(dir: &Path, host: &Path, cfg: Cfg) -> PathBuf {
     if !cfg.events {
         vars.push(("RESTACT_DISABLE_EVENTS", "1"));
     }
+    if let Some(list) = cfg.default {
+        vars.push(("RESTACT_EVENT_PUBLISH_DEFAULT", list));
+    }
     let exports: String = vars.iter().map(|(k, v)| format!("{k}='{v}'\nexport {k}\n")).collect();
     let script = dir.join("worker.sh");
     std::fs::write(&script, format!("#!/bin/sh\n{exports}exec '{}' \"$@\"\n", host.display())).unwrap();
@@ -199,6 +205,9 @@ fn executor(store: &Arc<dyn Store>, cfg: Cfg) -> WasmtimeExecutor {
     exec.set_policy_inheritance(cfg.inherit);
     exec.set_atomic_invocation(cfg.atomic);
     exec.set_events_enabled(cfg.events);
+    if let Some(list) = cfg.default {
+        exec.set_publish_default(list).expect("the host's default is valid");
+    }
     exec
 }
 
@@ -331,14 +340,18 @@ impl World {
     }
 
     async fn deploy(&self, who: &str, verb: &str, lang: &str, extra: &str, src: &str) {
+        let r = self.try_deploy(who, verb, lang, extra, src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] control: deploy {verb}: {}", self.name, r.text);
+    }
+
+    async fn try_deploy(&self, who: &str, verb: &str, lang: &str, extra: &str, src: &str) -> Out {
         let limits = "wall_ms=30000&fuel=50000000000";
         let uri = format!(
             "/act/modules?verb={}/%7Bid%7D:{verb}&lang={lang}&kind=action&exec=public&event=allow&{limits}{extra}",
             self.tag
         );
         let headers = vec![("content-type", lang.to_string())];
-        let r = send(self.st.clone(), "POST", uri, who.to_string(), headers, src.as_bytes().to_vec()).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{}] control: deploy {verb}: {}", self.name, r.text);
+        send(self.st.clone(), "POST", uri, who.to_string(), headers, src.as_bytes().to_vec()).await
     }
 
     async fn put(&self, who: &str, path: &str, body: &Value) -> Out {
@@ -390,13 +403,12 @@ impl World {
         self.must_put(who, &flag, &readable_by(&["public"])).await;
         ops.push(compose(&self.path("home:meet"), &flag));
         let running = self.call(who, path, verb, None, Value::from(ops).to_string());
+        // The verb's wall limit starts when it runs, so the wait before that is the call's own and has a wide bound.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         let mut met = false;
-        for _ in 0..1000 {
+        while !met && !running.is_finished() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
             met = self.stored(&flag).contains_key("started");
-            if met || running.is_finished() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         if !met {
             let text =
@@ -414,6 +426,19 @@ impl World {
 
     fn stored(&self, path: &str) -> Attrs {
         self.store.get_attrs(path).expect("store read")
+    }
+
+    /// How many `onChange` events the server has kept on `topic`.
+    fn changes(&self, topic: &str) -> usize {
+        let (ring, _live) = self.bus.subscribe(topic, 0);
+        ring.iter().filter(|e| e.name == "onChange").count()
+    }
+
+    /// What a reader who resumes `topic` after `cursor` is sent, up to an event whose data holds `until`.
+    async fn replay(&self, topic: &str, cursor: u64, until: &str) -> Stream {
+        let (alice, bob, op) = (token("alice"), token("bob"), token("op"));
+        let fx = Fx { st: self.st.clone(), root: self.tag.clone(), alice, bob, op };
+        fx.sse(&fx.bob, topic, Cur::After(cursor), until).await
     }
 
     /// The names of the retained events verbs published on `topic`.
@@ -721,6 +746,35 @@ async fn a_refused_publish_tells_a_non_reader_only_what_an_empty_path_would() {
     report(bad);
 }
 
+/// D8: where the host's default would admit the publish at an empty path, a non-reader is told the object is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_an_empty_path_would_not_give_reads_as_not_found() {
+    let Some((_stores, all)) = worlds(Cfg { default: Some("public"), ..PLAIN }).await else { return };
+    let mut bad = Vec::new();
+    for w in &all {
+        let (hidden, room, empty) = (w.path("hidden"), w.path("room"), w.path("empty"));
+        let policy = json!({"read": ["owner"], "write": ["owner"], "delete": ["owner"], "publish": ["owner"]});
+        w.must_put("ops", &hidden, &json!({"k": "v", "$policy": policy})).await;
+        w.must_put("ops", &room, &with_list(&["owner"])).await;
+        for forge in ["forge", "httpforge"] {
+            let at = format!("[{}] {forge}", w.name);
+            let got = w.run("mal", forge, vec![publish(&empty, "forged")]).await;
+            assert_eq!(got, ["ok"], "{at} control: the default admits everyone at an empty path");
+            let got = w.run("mal", forge, vec![publish(&hidden, "forged")]).await;
+            check(&mut bad, first(&got).starts_with("not-found|"), || format!("{at}: a hidden object: {got:?}"));
+            let got = w.run("mal", forge, vec![publish(&room, "forged")]).await;
+            check(&mut bad, got == [CLOSED], || format!("{at}: a readable object: {got:?}"));
+            for topic in [&hidden, &room] {
+                check(&mut bad, !w.has(topic, "forged"), || format!("{at}: {topic} kept the event"));
+            }
+        }
+        let got = w.run("ops", "say", vec![publish(&hidden, "real")]).await;
+        assert_eq!(got, ["ok"], "[{}] control: the owner publishes to the hidden object", w.name);
+        assert!(w.has(&hidden, "real"), "[{}] control: the event is kept", w.name);
+    }
+    report(bad);
+}
+
 /// D8: a list that cannot be read is neither open nor the default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_policy_that_cannot_be_judged_answers_unavailable() {
@@ -870,9 +924,80 @@ async fn a_list_narrowed_while_a_worker_runs_withholds_its_events() {
     report(bad);
 }
 
+/// D9: a property only `publish` names decides the next publish and withholds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_property_only_the_publish_list_names_withholds_nothing() {
+    let Some((_stores, all)) = worlds(PLAIN).await else { return };
+    let mut bad = Vec::new();
+    for w in &all {
+        for verb in ["forge", "httpforge"] {
+            let at = format!("[{} {verb}]", w.name);
+            let room = w.path(&format!("room-{verb}"));
+            let mut body = with_list(&["code:owner", "prop:speaker"]);
+            body["speaker"] = "mia".into();
+            w.must_put("ops", &room, &body).await;
+            let start = w.tick();
+            let (_, mut live) = w.bus.subscribe(&room, 0);
+            // The verb is a stranger's, so only the property admits what mia publishes through it.
+            let ops = vec![publish_data(&room, "held", r#"{"m":"HELD"}"#)];
+            let next = json!({"speaker": "zoe"});
+            let got = w.held("mia", &w.path("home"), verb, ops, w.must_put("ops", &room, &next)).await;
+            assert_eq!(got, ["ok", "met"], "{at} control: the speaker was admitted at the call");
+            let row = w.stored(&room);
+            assert_eq!(row["speaker"], "zoe", "{at} control: the property changed");
+            assert!(row["$policy"].to_string().contains("prop:speaker"), "{at} control: the list did not");
+
+            let got = w.run("mia", verb, vec![publish(&room, "after")]).await;
+            check(&mut bad, got == [CLOSED], || format!("{at} the next publish: {got:?}"));
+            check(&mut bad, !w.has(&room, "after"), || format!("{at} the refused event was kept"));
+            check(&mut bad, w.has(&room, "held"), || format!("{at} the event held across the change was dropped"));
+            let names = live_names(&mut live);
+            let whole = names.iter().any(|n| n == "held") && !names.iter().any(|n| n == "gap");
+            check(&mut bad, whole, || format!("{at} the stream was sent {names:?}"));
+
+            let last = publish_data(&room, "last", r#"{"m":"LAST"}"#);
+            assert_eq!(w.run("mia", "say", vec![last]).await, ["ok"], "{at} control: the owner's code publishes");
+            let replay = w.replay(&room, start, "LAST").await;
+            assert!(replay.has("LAST"), "{at} control: the replay reaches the end: {}", replay.status);
+            let whole = replay.has("HELD") && replay.gaps().is_empty();
+            check(&mut bad, whole, || format!("{at} the replay is not whole: {}", replay.text));
+        }
+    }
+    report(bad);
+}
+
+/// D9: the server's own events are not subject to the list, so a writer it refuses still causes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_servers_own_events_reach_a_topic_whose_list_refuses_the_writer() {
+    let Some((_stores, all)) = worlds(PLAIN).await else { return };
+    let mut bad = Vec::new();
+    for w in &all {
+        let room = w.path("room");
+        let policy = json!({"read": ["public"], "write": ["public"], "delete": ["owner"], "publish": ["owner"]});
+        w.must_put("ops", &room, &json!({"k": "v", "$policy": policy})).await;
+        let before = w.changes(&room);
+        w.must_put("mal", &room, &json!({"k": "put"})).await;
+        let kept = w.changes(&room) - before;
+        check(&mut bad, kept == 1, || format!("[{}] a write by request: {kept} onChange events", w.name));
+        for forge in ["forge", "httpforge"] {
+            let at = format!("[{}] {forge}", w.name);
+            let before = w.changes(&room);
+            let got = w.run("mal", forge, vec![set_at(&room, "k", forge), publish(&room, "forged")]).await;
+            assert_eq!(first(&got), "ok", "{at} control: the write is admitted: {got:?}");
+            assert_eq!(w.stored(&room)["k"], forge, "{at} control: the write is stored");
+            check(&mut bad, got == ["ok", CLOSED], || format!("{at}: the writer's own event: {got:?}"));
+            check(&mut bad, !w.has(&room, "forged"), || format!("{at}: the writer's own event was kept"));
+            let kept = w.changes(&room) - before;
+            check(&mut bad, kept == 1, || format!("{at}: a write by a verb: {kept} onChange events"));
+        }
+    }
+    report(bad);
+}
+
 // ---- eventing off -----------------------------------------------------------------------------------
 
-/// D10: with eventing off there is no list to judge: no feature token, no store read, and a publish that does nothing.
+/// D10: with eventing off there is no list to judge: no feature token, no verb that requires it, no store read, and a
+/// publish that does nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn with_eventing_off_a_publish_judges_no_list() {
     let mut bad = Vec::new();
@@ -882,8 +1007,12 @@ async fn with_eventing_off_a_publish_judges_no_list() {
             let at = format!("[{} events={events}]", w.name);
             let room = w.path("room");
             w.must_put("ops", &room, &readable_by(&["public"])).await;
-            let listed = crate::discovery::advertised_features(&w.st).contains(TOKEN);
+            let listed = crate::discovery::advertised_features(&w.st).contains(FEATURE);
             check(&mut bad, listed == events, || format!("{at} the feature token is listed: {listed}"));
+            let requires = format!("&requires={FEATURE}");
+            let r = w.try_deploy("ops", "needs", "text/javascript", &requires, STEPS).await;
+            let want = if events { StatusCode::CREATED } else { StatusCode::NOT_IMPLEMENTED };
+            check(&mut bad, r.status == want, || format!("{at} a verb that requires it: {} {}", r.status, r.text));
             for forge in ["forge", "httpforge"] {
                 let reads = || w.fault.as_ref().map_or(0, |f| f.get_attrs_log().iter().filter(|p| **p == room).count());
                 let before = reads();
@@ -938,9 +1067,7 @@ async fn a_members_verb_cannot_forge_a_rooms_events() {
         }
         let real = publish_data(&room, "message", r#"{"m":"REAL"}"#);
         assert_eq!(w.run("mia", "say", vec![real]).await, ["ok"], "{at} control: through the application's verb");
-        let fx =
-            Fx { st: w.st.clone(), root: w.tag.clone(), alice: token("alice"), bob: token("bob"), op: token("op") };
-        let replay = fx.sse(&fx.bob, &room, Cur::After(start), "REAL").await;
+        let replay = w.replay(&room, start, "REAL").await;
         assert!(replay.text.contains("REAL"), "{at} control: the replay holds the real message: {}", replay.status);
         let kept = replay.text.matches("event: message").count() + replay.text.matches("event: arrival").count();
         check(&mut bad, kept == 1, || format!("{at} the replay holds {kept} events, not the real one alone"));
