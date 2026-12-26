@@ -80,7 +80,7 @@ pub enum CreateOrigin {
 }
 
 impl CreateOrigin {
-    /// A request write with no exemption: embedders and bootstrap.
+    /// A request write with no exemption: embedders among them.
     pub const REQUEST: CreateOrigin = CreateOrigin::Request { operator_exempt: false, signal_absent: false };
 }
 

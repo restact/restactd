@@ -407,6 +407,7 @@ impl Executor for SpyExec {
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {
+        self.probe.on_object_put(p);
         self.inner.object_put_origin(p, who, incoming, removals, pre, origin)
     }
     fn query_objects(

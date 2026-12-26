@@ -742,7 +742,10 @@ pub(crate) async fn serve(
         }
     };
     if creation_allow.is_some() && !wasm_exec::policy_inheritance_from_env() {
-        println!("creation list: policy inheritance is off, so RESTACT_CREATION_ALLOW decides every creation");
+        tracing::info!(
+            target: telemetry::facade::TARGET_BOOT,
+            "creation list: policy inheritance is off, so RESTACT_CREATION_ALLOW decides every creation"
+        );
     }
     // The ancestor-creation guard's posture (restact#292), one line beside the binding and reown ones.
     if ancestry_guard.is_on() {
