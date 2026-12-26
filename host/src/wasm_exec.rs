@@ -501,6 +501,9 @@ pub(crate) struct ExecCtx {
     /// `RESTACT_CREATION_ALLOW` (ADR-0085 D8): who may create where no anchor governs; `None` is no limit. An
     /// isolation worker reads the same variable.
     creation_allow: Option<Vec<crate::policy::Subject>>,
+    /// `RESTACT_TRUSTED_AUTHORS` (ADR-0227): whose verbs may run with another caller's authority; `None` is no limit.
+    #[allow(dead_code)]
+    trusted_authors: Option<crate::policy::TrustedAuthors>,
     /// The ancestor-creation guard (restact#292): computed once by the server from
     /// `auth && (coupled binding || policy inheritance)` and handed to every isolation worker
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
@@ -8977,6 +8980,12 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub(crate) fn set_creation_allow(&mut self, list: Option<Vec<crate::policy::Subject>>) {
         self.ctx.creation_allow = list;
+    }
+
+    /// Test seam for `RESTACT_TRUSTED_AUTHORS`, without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_trusted_authors(&mut self, list: Option<crate::policy::TrustedAuthors>) {
+        self.ctx.trusted_authors = list;
     }
 
     /// Override the per-tenant fuel/calls quota caps (ADR-0089's deploy-metering

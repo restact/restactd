@@ -516,6 +516,7 @@ impl WasmtimeExecutor {
                 "RESTACT_CREATION_ALLOW",
                 std::env::var_os("RESTACT_CREATION_ALLOW").as_deref(),
             ),
+            trusted_authors: None,
             // The ancestor-creation guard (restact#292): a server overrides this with its
             // computed value; an isolation worker sets the one its parent handed it
             // (`run_worker`). The constructor reads no environment variable for it.

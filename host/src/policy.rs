@@ -660,6 +660,25 @@ pub(crate) fn allow_list_or_nobody(var: &str, raw: Option<&std::ffi::OsStr>) -> 
     parse_allow_list(var, raw, true).unwrap_or_else(|_| Some(Vec::new()))
 }
 
+/// The authors whose verbs may run with another caller's authority: `RESTACT_TRUSTED_AUTHORS` (ADR-0227).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrustedAuthors {
+    /// The listed accounts, without the `sub:` prefix.
+    subjects: Vec<String>,
+    /// Verbs nobody signed in has written run too.
+    seeded: bool,
+}
+
+/// The value of `RESTACT_TRUSTED_AUTHORS` (ADR-0227 D1). Unset is `None`: every author is trusted.
+#[allow(dead_code)]
+pub(crate) fn parse_trusted_authors(
+    _raw: Option<&std::ffi::OsStr>,
+    _auth_configured: bool,
+) -> Result<Option<TrustedAuthors>, String> {
+    Ok(None)
+}
+
 /// Does an operator allow list admit `p`? No list admits everybody.
 pub(crate) fn allow_list_admits(list: Option<&[Subject]>, p: &Principal) -> bool {
     list.is_none_or(|l| l.iter().any(|s| s.matches(p, "")))
@@ -1588,6 +1607,77 @@ mod tests {
             (Some("IMPLICIT"), true, (Strict, UnrecognizedAuthenticated)),
         ] {
             assert_eq!(resolve_object_binding(raw, auth), want, "resolve({raw:?}, {auth})");
+        }
+    }
+
+    // ---- RESTACT_TRUSTED_AUTHORS (ADR-0227 D1)
+
+    fn trusted(value: &str, auth: bool) -> Result<Option<TrustedAuthors>, String> {
+        parse_trusted_authors(Some(value.as_ref()), auth)
+    }
+
+    #[test]
+    fn trusted_authors_unset_is_off() {
+        assert_eq!(parse_trusted_authors(None, true), Ok(None));
+        assert_eq!(parse_trusted_authors(None, false), Ok(None), "without authentication too");
+    }
+
+    #[test]
+    fn trusted_authors_accepts_subjects_the_word_seeded_and_none() {
+        for value in ["sub:ci", "sub:ci,sub:alice", "seeded", "sub:ci,seeded", "seeded,sub:ci", "none"] {
+            assert!(matches!(trusted(value, true), Ok(Some(_))), "{value:?}: {:?}", trusted(value, true));
+        }
+        assert_ne!(trusted("none", true), trusted("sub:ci", true), "the lists differ");
+        assert_ne!(trusted("sub:ci", true), trusted("sub:ci,seeded", true), "the lists differ");
+    }
+
+    #[test]
+    fn trusted_authors_refuses_every_other_value_and_names_the_variable() {
+        let bad = [
+            "",
+            "none,sub:ci",
+            "sub:ci,none",
+            "none,seeded",
+            "sub:anonymous",
+            "sub:ci,sub:anonymous",
+            "sub:",
+            "sub:ci,sub:",
+            "sub:ci,",
+            "ci",
+            "anonymous",
+            "*",
+            "public",
+            "owner",
+            "role:editor",
+            "group:eng",
+            "scope:deploy",
+            "claim:dept=eng",
+            "prop:author",
+            "sub:ci,role:editor",
+        ];
+        let mut found = Vec::new();
+        for value in bad {
+            match trusted(value, true) {
+                Err(e) if e.contains("RESTACT_TRUSTED_AUTHORS") => {}
+                other => found.push(format!("{value:?}: {other:?}")),
+            }
+        }
+        assert!(found.is_empty(), "accepted, or refused without the variable's name:\n{}", found.join("\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_authors_refuses_a_value_that_is_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let got = parse_trusted_authors(Some(std::ffi::OsStr::from_bytes(b"sub:c\xff")), true);
+        assert!(matches!(&got, Err(e) if e.contains("RESTACT_TRUSTED_AUTHORS")), "{got:?}");
+    }
+
+    #[test]
+    fn trusted_authors_refuses_a_list_on_a_host_without_authentication() {
+        for value in ["sub:ci", "seeded", "none"] {
+            let got = trusted(value, false);
+            assert!(matches!(&got, Err(e) if e.contains("RESTACT_TRUSTED_AUTHORS")), "{value:?}: {got:?}");
         }
     }
 }

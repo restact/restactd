@@ -874,7 +874,7 @@ pub struct ProcessExecutor {
     /// Variables this executor's workers are handed, so a test sets them for one executor and not for the test
     /// process.
     #[cfg(test)]
-    worker_env: Vec<(&'static str, usize)>,
+    worker_env: Vec<(&'static str, String)>,
     /// Every worker pid this executor spawned, so a test can signal its own worker: a non-dumpable worker's
     /// `/proc/<pid>/environ` is unreadable, so nothing else tells it apart from a concurrent test's.
     #[cfg(test)]
@@ -1115,6 +1115,11 @@ impl ProcessExecutor {
 
     #[cfg(test)]
     pub(crate) fn set_worker_env(&mut self, name: &'static str, value: usize) {
+        self.set_worker_var(name, value.to_string());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_worker_var(&mut self, name: &'static str, value: String) {
         self.worker_env.push((name, value));
     }
 
@@ -1213,7 +1218,7 @@ impl ProcessExecutor {
         }
         #[cfg(test)]
         for (name, value) in &self.worker_env {
-            cmd.env(name, value.to_string());
+            cmd.env(name, value);
         }
         cmd.env("RESTACT_WORKER", "1")
             // ADR-0109 D12: the worker cannot see the signing secret, so it is told the parent's computed
@@ -9093,6 +9098,16 @@ mod tests {
         assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: the worker command");
         assert_eq!(seen.get("RESTACT_CREATION_ALLOW").map(String::as_str), Some("role:editor"));
         assert!(!seen.contains_key("RESTACT_REGISTRATION_ALLOW"));
+    }
+
+    /// A worker judges each frame itself, so it reads the list of trusted authors.
+    #[test]
+    fn trusted_authors_reach_a_worker() {
+        let Some((seen, _)) = env_seen_by_worker(false, &[("RESTACT_TRUSTED_AUTHORS", "sub:ci,seeded")]) else {
+            return;
+        };
+        assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: the worker command");
+        assert_eq!(seen.get("RESTACT_TRUSTED_AUTHORS").map(String::as_str), Some("sub:ci,seeded"));
     }
 
     #[test]

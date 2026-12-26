@@ -148,6 +148,8 @@ pub(crate) struct Opts {
     read_limit: Option<(usize, Option<usize>, Duration)>,
     /// Register this builder's site checks.
     checks: Option<crate::HostBuilder>,
+    /// The host's `RESTACT_TRUSTED_AUTHORS`.
+    trusted: Option<&'static str>,
 }
 
 impl Opts {
@@ -163,7 +165,13 @@ impl Opts {
             native_caller: false,
             read_limit: None,
             checks: None,
+            trusted: None,
         }
+    }
+
+    /// A rig whose `RESTACT_TRUSTED_AUTHORS` is `list`.
+    pub(crate) fn trusting(be: Be, list: &'static str) -> Self {
+        Opts { trusted: Some(list), ..Opts::new(be) }
     }
 
     /// An in-process rig with `b`'s site checks.
@@ -232,6 +240,9 @@ impl Rig {
         let mut inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         inner.set_quotas(o.quotas.0, o.quotas.1);
         inner.set_atomic_invocation(o.atomic);
+        inner.set_trusted_authors(o.trusted.and_then(|v| {
+            crate::policy::parse_trusted_authors(Some(v.as_ref()), true).expect("a list a server accepts")
+        }));
         if o.native_caller {
             let mut spec = crate::wasm_exec::NativeVerbSpec::new(
                 crate::wasm_exec::VerbKind::Action,
@@ -271,6 +282,9 @@ impl Rig {
                         .expect("process executor");
                 pe.set_confinement(None);
                 pe.with_test_compile_child();
+                if let Some(v) = o.trusted {
+                    pe.set_worker_var("RESTACT_TRUSTED_AUTHORS", v.to_string());
+                }
                 match o.worker {
                     Some((make, kill_ms)) => {
                         pe.set_exe(make(dir.path()));
@@ -482,7 +496,7 @@ async fn deploy_gated(
     scheme: &str,
     src: &str,
     extra: &str,
-) {
+) -> R {
     let wall = if extra.contains("wall_ms=") { "" } else { "&wall_ms=30000" };
     let q = format!("verb={route}&kind=action&exec=public&http=true&request_headers=x-github-event&verify={scheme}&verify_secret={reference}&llm=deny&lang=text/javascript{wall}{extra}");
     let r = send(
@@ -496,6 +510,12 @@ async fn deploy_gated(
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "setup: a verify-gated deploy: {}", r.text);
+    r
+}
+
+/// Deploy `g` again with the source `src`: the `201`.
+pub(crate) async fn redeploy(st: &Arc<AppState>, who: &str, g: &Gated, scheme: &str, src: &str) -> R {
+    deploy_gated(st, who, &g.route, &g.reference, scheme, src, "").await
 }
 
 /// A plain (not verify-gated) JS verb at `route`.

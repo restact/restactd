@@ -11,6 +11,9 @@
 # when its owner is the lender or the one the caller's record pinned for that exact edge: 503 unavailable with a fixed detail.
 # A Python switching parent is checked like a JS one when the Python runner is built (scripts/build-py-runner.sh).
 #
+# RESTACT_TRUSTED_AUTHORS (ADR-0227) puts the same question for a caller's own authority: 403 forbidden, fixed detail, and
+# the verb is left out of the caller's discovery. A value the server does not accept stops the boot with exit code 1.
+#
 # Runs without a discovery gate on a filesystem data dir, in-process and under RESTACT_ISOLATION=process, with HS256
 # auth, delegation on and the JS runner. RESTACT_LENT_PG_ONLY=1 (scripts/postgres-test.sh, with RESTACT_DATABASE_URL)
 # runs only the grantee-replacement and delegated-write cells against PostgreSQL, in both modes.
@@ -41,6 +44,7 @@ SECRET="lent-authority-test-secret-$$-padding-to-32-bytes"
 D503="a verb in this request would run with lent authority, but its code was not written by its owner; this lasts until its owner saves the code again"
 D403="a verb in this request would run with lent authority, but its code was written under a delegation; this lasts until its owner saves the code again with their own credential"
 FORGE=$'\x01restact-host-error\x01unavailable\x01FORGED'
+DTRUST="a verb in this request would run with the authority of someone who did not save its code, and this server allows that only for authors its operator trusts"
 DREACH="a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -530,6 +534,85 @@ r7_override() {
   callv "$A" "$p-op:run"; rreach "[$p] alice's verb reaches bob's override"
 }
 
+listed() { # TOKEN ROUTE: does this caller's discovery list the verb?
+  curl -gs -H "$(auth "$1")" "$B/.well-known/restact" | jq -e --arg r "$2" 'any(.verbs[]; .route==$r)' >/dev/null
+}
+shows() { if listed "$2" "$3"; then ok "$1"; else bad "$1: not in discovery"; fi; }
+hides() { if listed "$2" "$3"; then bad "$1: still in discovery"; else ok "$1"; fi; }
+rtrust() { refusal "$1" 403 forbidden "$DTRUST"; case "$BODY" in *"$2"*) bad "$1: the refused verb answered";; *) ok "$1: nothing of the refused verb in the body";; esac; }
+
+# trusted_verbs P: alice's verb, bob's action and function, and alice's verb that composes bob's action.
+trusted_verbs() {
+  local p="$1"
+  dep "$A" "$p-ta:run" "kind=action" "$(fn_src alice-code)"
+  dep "$BT" "$p-tb:run" "kind=action" "$(fn_src bob-code)"
+  dep "$BT" "$p-tb:peek" "kind=function" "$(fn_src bob-code)"
+  dep "$A" "$p-tp:run" "kind=action&calls=$p-tb:run" "$(pass_src "$p-tb:run")"
+}
+
+t1_trusted_authors() { # LABEL [KEY=VAL...]
+  local p="$1" sd="$RUN_DIR/trust-seed-$1"; shift
+  say "[$p] T1 RESTACT_TRUSTED_AUTHORS decides whose code runs with a caller's authority"
+  mkdir -p "$sd"
+  printf '%s' "$(fn_src seeded-code)" >"$sd/f.js"
+  printf '%s' '{"restact_seed":1,"entries":[{"verb":"trustseed/x:run","module":"f.js","kind":"action","exec":"public"}]}' >"$sd/restact-seed.json"
+
+  start_host "$@" RESTACT_SEED_DIRS="$sd" || return
+  trusted_verbs "$p"
+  callv "$CT" "$p-tb:run"; want "[$p] control: unset, carol runs bob's action" 200 bob-code
+  req -H "$(auth "$CT")" "$B/act/$p-tb:peek"; want "[$p] control: unset, carol runs bob's function" 200 bob-code
+  callv "$CT" "$p-tp:run"; want "[$p] control: unset, alice's verb composes bob's" 200 bob-code
+  callv "$CT" trustseed/x:run; want "[$p] control: unset, carol runs the seeded verb" 200 seeded-code
+  shows "[$p] control: unset, carol's discovery lists bob's action" "$CT" "$p-tb:run"
+  if grep -aq RESTACT_TRUSTED_AUTHORS "$LOG"; then ok "[$p] the boot log says the variable is unset"; else bad "[$p] the boot log does not name the unset variable"; fi
+
+  start_host "$@" RESTACT_SEED_DIRS="$sd" RESTACT_TRUSTED_AUTHORS=sub:alice || return
+  if grep -aq RESTACT_TRUSTED_AUTHORS "$LOG"; then ok "[$p] the boot log names the list"; else bad "[$p] the boot log does not name the list"; fi
+  trusted_verbs "$p"
+  callv "$CT" "$p-ta:run"; want "[$p] carol runs a listed author's action" 200 alice-code
+  callv "$BT" "$p-tb:run"; want "[$p] bob runs his own action" 200 bob-code
+  callv "" "$p-tb:run"; want "[$p] a signed-out caller runs bob's action" 200 bob-code
+  callv "$CT" "$p-tb:run"; rtrust "[$p] carol calls an unlisted author's action" bob-code
+  req -H "$(auth "$CT")" "$B/act/$p-tb:peek"; rtrust "[$p] carol calls an unlisted author's function" bob-code
+  callv "$CT" "$p-tp:run"; rtrust "[$p] a listed author's verb composing an unlisted one" bob-code
+  callv "$CT" trustseed/x:run; rtrust "[$p] the seeded verb without the word seeded" seeded-code
+  shows "[$p] carol's discovery lists alice's action" "$CT" "$p-ta:run"
+  hides "[$p] carol's discovery leaves out bob's action" "$CT" "$p-tb:run"
+  hides "[$p] carol's discovery leaves out the seeded verb" "$CT" trustseed/x:run
+  shows "[$p] bob's discovery lists his own action" "$BT" "$p-tb:run"
+  shows "[$p] a signed-out caller's discovery lists bob's action" "" "$p-tb:run"
+
+  start_host "$@" RESTACT_SEED_DIRS="$sd" RESTACT_TRUSTED_AUTHORS=sub:alice,seeded || return
+  trusted_verbs "$p"
+  callv "$CT" trustseed/x:run; want "[$p] with the word seeded, carol runs the seeded verb" 200 seeded-code
+  shows "[$p] and her discovery lists it" "$CT" trustseed/x:run
+  callv "$CT" "$p-tb:run"; rtrust "[$p] the word seeded admits no named author" bob-code
+}
+
+# trust_boot LABEL VALUE [KEY=VAL...]: a host with this list exits 1 and names the variable.
+trust_boot() {
+  local what="$1" val="$2" log="$RUN_DIR/trust-boot.log" dir pid; shift 2
+  stop_host
+  dir="$(mktemp -d "$RUN_DIR/trust-boot.XXXXXX")"
+  env RESTACT_DATA_DIR="$dir" RESTACT_SEED_DIRS= "$@" RESTACT_TRUSTED_AUTHORS="$val" ./target/debug/restactd >"$log" 2>&1 &
+  pid=$!
+  if ! test_host_wait_exit "$pid" 60 curl -sf -m 2 "$B/healthz"; then
+    bad "$what must refuse to boot: $(test_host_not_refused "$log")"
+  elif [ "$TEST_HOST_EXIT" = 1 ] && grep -aq RESTACT_TRUSTED_AUTHORS "$log"; then
+    ok "$what refuses to boot with exit 1"
+  else
+    bad "$what: exit $TEST_HOST_EXIT, or the refusal does not name the variable ($log)"
+  fi
+}
+t2_trusted_boot() { # LABEL [KEY=VAL...]
+  local p="$1"; shift
+  say "[$p] T2 a list the server does not accept stops the boot"
+  trust_boot "[$p] an empty list" "" RESTACT_JWT_SECRET="$SECRET" "$@"
+  trust_boot "[$p] the matcher public" public RESTACT_JWT_SECRET="$SECRET" "$@"
+  trust_boot "[$p] none beside another entry" none,sub:alice RESTACT_JWT_SECRET="$SECRET" "$@"
+  trust_boot "[$p] a list without authentication" sub:alice "$@"
+}
+
 [ -x ./target/debug/restactd ] || { echo "build first: cargo build -p restactd" >&2; exit 1; }
 
 legs() { # LABEL [KEY=VAL...]
@@ -543,6 +626,8 @@ legs() { # LABEL [KEY=VAL...]
   c14_natives "$p"; c15_accessor "$p"; c16_hooks "$p"; c17_firings "$p"; p6_python_parent "$p"; r6_python_reach "$p"
   r1_pattern "$p"; r2_shadow "$p"; r3_hook "$p"; r4_firing "$p"; r5_native_and_library "$p"; r7_override "$p"
   c13_seeded "$p" "$@"
+  t1_trusted_authors "$p" "$@"
+  t2_trusted_boot "$p" "$@"
 }
 
 if [ -n "$PG_ONLY" ]; then
