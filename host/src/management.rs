@@ -412,9 +412,9 @@ fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Resu
     Ok(toks.into_iter().collect())
 }
 
-/// The answer for a request whose preparation was skipped (it was expected to be refused by the
-/// gate) when a concurrent change lets the gate pass: a retryable conflict. Validation never
-/// runs under the lock, so the request is asked to retry rather than compiled late.
+/// The answer for a request a concurrent change left without a valid preparation: a retryable conflict. The
+/// preparation was skipped because the gate was expected to refuse, or it refused the code against an HTTP
+/// declaration that has since come or gone. Validation never runs under the lock, so the caller retries.
 fn skipped_prepare_error() -> DeployError {
     DeployError::Conflict("the verb changed while the request was being checked; retry".to_string())
 }
@@ -1818,9 +1818,9 @@ async fn upload_module_inner(
         // always object lock, then verb key. So a deploy and a DELETE of its anchor
         // serialize, and no other writer takes the anchor between the gate and the write.
         // The slow half of the deploy (compile, validate, import check) runs here, before
-        // any lock: it depends only on the uploaded bytes and the declared options, and a
-        // large module must not hold an object lock (or a pooled connection) while it
-        // compiles. A refusal waits for the gate below, so an unauthorized caller still
+        // any lock: it depends only on the uploaded bytes, the declared options and the HTTP
+        // declaration a redeploy keeps (read again under the lock), and a large module must
+        // not hold an object lock (or a pooled connection) while it compiles. A refusal waits for the gate below, so an unauthorized caller still
         // sees the authorization answer first.
         // A malformed precondition is refused below with no validation run, so nothing is
         // prepared (and nothing charged) for it.
@@ -1830,12 +1830,18 @@ async fn upload_module_inner(
         // preparation, unless a concurrent change lets it pass (see `skipped_prepare_error`).
         let skip = bad_precondition.is_some()
             || *refusal_expected.get_or_init(|| write_refusal_expected(&*exec, &verb, &who));
+        let may_keep = opts.http.is_none() && verify_param == crate::http_verb::VerifyParam::Absent;
+        let kept = (may_keep && !skip).then(|| kept_declaration(exec.verb_registration_at(&verb).as_ref())).flatten();
+        let judged_as_kept = kept.is_some();
         let prepared = if skip {
             None
         } else {
+            // The code is judged against the declaration the deployment leaves. The commit checks it again under the lock.
+            let with_kept = kept.map(|http| DeployOptions { http: Some(http), ..opts.clone() });
+            let opts = with_kept.as_ref().unwrap_or(&opts);
             match resolved {
-                None => Some(exec.prepare_deploy(&verb, &bytes, want_wasm, &opts).map_err(GateOrDeploy::Deploy)),
-                Some(r) => prepared_from(&*exec, &verb, &bytes, &opts, r),
+                None => Some(exec.prepare_deploy(&verb, &bytes, want_wasm, opts).map_err(GateOrDeploy::Deploy)),
+                Some(r) => prepared_from(&*exec, &verb, &bytes, opts, r),
             }
         };
         let run = || {
@@ -2017,6 +2023,10 @@ async fn upload_module_inner(
             Err(crate::quota::VerbCapRefusal::Store(d)) => return Err(GateOrDeploy::CountFailed(d)),
         }
         let prepared = match prepared {
+            // Refused against a declaration that has since come or gone: the refusal may not hold, so the caller retries.
+            Some(Err(GateOrDeploy::Deploy(_))) if may_keep && judged_as_kept != kept_declaration(prior.as_ref()).is_some() => {
+                return Err(GateOrDeploy::Deploy(skipped_prepare_error()));
+            }
             Some(done) => done?,
             None => return Err(GateOrDeploy::Deploy(skipped_prepare_error())),
         };
@@ -2246,6 +2256,11 @@ struct DeployExtras {
     http: Option<crate::http_verb::HttpDecl>,
 }
 
+/// The HTTP declaration a deployment that states neither `http=true` nor `verify` keeps: a verify-gated verb's (ADR-0161 D4).
+fn kept_declaration(prior: Option<&crate::executors::ExactRegistration>) -> Option<crate::http_verb::HttpDecl> {
+    prior.and_then(|r| r.http.clone()).filter(|h| h.verify.is_some())
+}
+
 /// Resolve `verify` against the stored record and check the result (ADR-0161 D4, D22): a verb
 /// that is verify-gated keeps its gate unless the deployment says `verify=none`, the record's
 /// invariants hold, and the secret reference passes its checks. Returns the warnings.
@@ -2272,7 +2287,13 @@ fn resolve_verify(
         VerifyParam::Absent => {
             if let Some(mut kept) = prior_verify {
                 kept.accepted_by = who.label().to_string();
-                let mut d = opts.http.take().or_else(|| prior_http.clone()).unwrap_or_default();
+                let mut d = match opts.http.take() {
+                    Some(stated) => stated,
+                    None => {
+                        crate::http_verb::check_own_produces(opts.produces.as_deref()).map_err(invalid)?;
+                        kept_declaration(prior).unwrap_or_default()
+                    }
+                };
                 d.verify = Some(kept);
                 opts.http = Some(d);
             }

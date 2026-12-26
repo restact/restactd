@@ -57,7 +57,7 @@ once a site preparation replaced the input of a frame of the request
   `Access-Control-Expose-Headers`.
 - **Disclosure filter, applied first.** The emitted set contains only paths the **requesting
   principal** could read directly (the same existence plus object-level `$policy.read` gate the
-  data plane's `GET` uses, `Executor::object_directly_readable`) — not the runtime principal of a
+  data plane's `GET` uses, `Executor::object_directly_readable_checked`) — not the runtime principal of a
   `runs_as=owner` invocation ([ADR-0044](0044-runs-as-owner.md)). Otherwise the header would
   disclose the existence and path of objects the view read under the owner's authority. Cost: for
   such a caller the view under-invalidates and rides the coarse ladder (reconnect, `gap`, poll) —
