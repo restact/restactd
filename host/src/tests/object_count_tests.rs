@@ -1400,6 +1400,12 @@ async fn run_hook_case(case: &HookCase, b: &Be, atomic: bool, runner: &str) {
     let store: Arc<dyn Store> = if case.hook_reads.is_some() { spy.clone() } else { b.store.clone() };
     let st = plain(store, Cfg::PLAIN.atomic(atomic), Some(runner));
     let t = tag();
+    // A hook runs only for an object its registrant may read, whoever created it.
+    for folder in ["h", "g"] {
+        let open = r#"{"read":["public"],"write":["public"],"delete":["owner"],"inherit":["read"]}"#;
+        let m = BTreeMap::from([("$policy".to_string(), Value::from(open))]);
+        st.store.put_attrs(&format!("{t}/{folder}"), &m).expect("seed the folder");
+    }
     for (path, owner) in case.seeded {
         seed_for_hook(&st, &t, path, owner);
     }
@@ -1987,7 +1993,13 @@ async fn h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_tr
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
 
         // Control: carol has room (1 of 2), so the hook's creation lands and is charged to her.
-        assert_created(&put_json(&st, &bob, &format!("{t}/in/a")).await, &format!("[{n}] bob's triggering write"));
+        // carol's hook runs only on an object carol may read.
+        let open = r#"{"k":"v","$policy":{"read":["public"]}}"#;
+        let put_open = |path: String| {
+            let (st, bob) = (st.clone(), bob.clone());
+            async move { req(&st, "PUT", &format!("/act/{path}"), Some(&bob), Some("application/json"), open).await }
+        };
+        assert_created(&put_open(format!("{t}/in/a")).await, &format!("[{n}] bob's triggering write"));
         let h1 = format!("{t}/hooked1");
         assert!(wait_for("the hook's creation", || exists(&st, &h1)).await, "[{n}] control: the hook ran and created");
         assert_eq!(
@@ -2008,7 +2020,7 @@ async fn h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_tr
         .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] redeploy: {}", r.text);
         assert_created(
-            &put_json(&st, &bob, &format!("{t}/in/b")).await,
+            &put_open(format!("{t}/in/b")).await,
             &format!("[{n}] the triggering write still succeeds at the registrant's cap"),
         );
         assert!(exists(&st, &format!("{t}/in/b")), "[{n}] and is stored");
