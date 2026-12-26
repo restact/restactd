@@ -232,6 +232,9 @@ pub(crate) mod hook_definition_tests;
 /// restact#307 (ADR-0120 D8): the hook read-gate tests.
 #[cfg(test)]
 pub(crate) mod hook_read_gate_tests;
+/// The deploy warning for a lifecycle hook its owner could not run.
+#[cfg(test)]
+mod hook_warning_tests;
 #[cfg(test)]
 pub(crate) mod idem_runtime_thread_tests;
 #[cfg(test)]
