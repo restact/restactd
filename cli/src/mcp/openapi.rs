@@ -227,8 +227,7 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
         );
         return None;
     }
-    let obj = resolved.as_object()?;
-    Some(Arc::new(obj.clone()))
+    object_rooted(resolved)
 }
 
 /// Whether a `resolve_refs`-resolved schema describes a JSON object at the top level —
@@ -290,7 +289,15 @@ fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>
         );
         return None;
     }
-    resolved.as_object().map(|obj| Arc::new(obj.clone()))
+    object_rooted(resolved)
+}
+
+/// State `"type": "object"` at the root of a schema that `resolved_schema_is_object` accepted: MCP
+/// requires it there, and a bare `$ref` has it only on the definition it points to.
+fn object_rooted(resolved: Value) -> Option<Arc<JsonObject>> {
+    let Value::Object(mut root) = resolved else { return None };
+    root.insert("type".to_string(), Value::String("object".to_string()));
+    Some(Arc::new(root))
 }
 
 /// The schema a host's generated document gives every verb that declares none (ADR-0054). The verb
