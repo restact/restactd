@@ -264,6 +264,12 @@ pub(crate) mod publish_integrity_tests;
 /// ADR-0223: the `publish` list of an object's `$policy`, as stored and read back.
 #[cfg(test)]
 mod publish_list_record_tests;
+/// ADR-0223: which publishes the `publish` list admits.
+#[cfg(test)]
+mod publish_list_admission_tests;
+/// ADR-0223: what a refused publish answers and leaves behind.
+#[cfg(test)]
+mod publish_list_effects_tests;
 #[cfg(test)]
 pub(crate) mod registration_blocking_tests;
 pub(crate) mod registration_churn_tests;
