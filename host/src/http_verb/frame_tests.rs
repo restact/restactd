@@ -382,7 +382,7 @@ fn a_long_undeclared_name_is_cut_in_the_detail() {
     assert!(e.contains(&"é".repeat(32)) && !e.contains(&"é".repeat(33)), "{e}");
 }
 
-// ---- relative Location and the API root (features `verb-relative-location`, `request-api-root`) ----
+// ---- relative Location (feature `verb-relative-location`) ----
 
 use crate::http_verb::response::RedirectGrant;
 
@@ -545,13 +545,4 @@ fn an_entrys_frame_target_is_the_requests_for_a_route_entry_and_the_encoded_rout
     );
     assert_eq!(HttpEntry::accessor("GET").frame_target("a?b/c:get"), "/act/a%3Fb/c:get");
     assert_eq!(HttpEntry::facet("POST").frame_target("a b/c:run"), "/act/a%20b/c:run");
-}
-
-#[test]
-fn api_root_is_act_in_the_root_frame_and_in_a_synthetic_frame() {
-    assert_eq!(HttpFrame::root(&entry("POST")).api_root(), "/act");
-    assert_eq!(HttpFrame::root(&entry("GET").with_target("/act/orders:place?a=1")).api_root(), "/act");
-    assert_eq!(HttpFrame::root(&HttpEntry::accessor("PUT")).api_root(), "/act");
-    assert_eq!(HttpFrame::synthetic(VerbKind::Function).api_root(), "/act");
-    assert_eq!(HttpFrame::synthetic(VerbKind::Action).with_route("/act/deep/x:y").api_root(), "/act");
 }

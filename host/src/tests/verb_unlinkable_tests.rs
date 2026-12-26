@@ -161,6 +161,30 @@ fn process_isolation_answers_the_same_500_verb_unlinkable() {
     }
 }
 
+/// A stored component that imports `api-root` from `request`, which has none: the answer names the import.
+#[test]
+fn a_stored_verb_importing_request_api_root_is_500_verb_unlinkable_naming_it() {
+    let case = Case {
+        label: "function request does not have",
+        import: "rest-act:plugin/request@0.1.0",
+        wasm: crate::tests::link_at_deploy_tests::verb_component(
+            r#"(import "rest-act:plugin/request@0.1.0" (instance (export "api-root" (func (result string)))))"#,
+        ),
+        known_at_boot: false,
+    };
+    let check = |exec: &dyn Executor, route: &str, ctx: &str| {
+        let got = call(exec, route);
+        assert_unlinkable(&got, route, &case, ctx);
+        assert!(got.2.contains("api-root"), "{ctx}: the detail names the function: {}", got.2);
+    };
+    each_inprocess_backend(&case, |ctx, route, store| {
+        check(&WasmtimeExecutor::new(store).unwrap(), route, ctx);
+    });
+    let route = format!("{}:probe", tag());
+    let (_store, exec, _keep) = process_over_fs(&case, &route);
+    check(exec.as_ref(), &route, "process-isolation");
+}
+
 // ---- 2. cached: no second load ---------------------------------------------------------------
 
 fn loads(e: &WasmtimeExecutor) -> u64 {

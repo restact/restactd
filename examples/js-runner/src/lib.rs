@@ -2307,7 +2307,8 @@ mod tests {
     }
 
     /// The ECMAScript built-ins `Context::full` installs plus the runner's own `install_globals`
-    /// (`log`, `compose`, `obj`, `caller`, `publish`, `llm`, `request`, `response`) and the script's own `invoke`.
+    /// (`log`, `apiRoot`, `compose`, `obj`, `caller`, `publish`, `llm`, `request`, `response`) and the script's own
+    /// `invoke`.
     const PINNED_GLOBALS: &[&str] = &[
         "AggregateError",
         "Array",
@@ -2366,6 +2367,7 @@ mod tests {
         "WeakMap",
         "WeakRef",
         "WeakSet",
+        "apiRoot",
         "atob",
         "btoa",
         "caller",
@@ -2638,11 +2640,20 @@ mod http_mode_tests {
         );
 
         let probe =
-            "function invoke(i){ return [typeof request.method, typeof request.apiRoot, typeof request.header, typeof response.setStatus, \
+            "function invoke(i){ return [typeof request.method, typeof request.header, typeof response.setStatus, \
                      typeof response.setHeader, typeof response.setContentType].join(','); }";
-        let want = b"function,function,function,function,function,function";
+        let want = b"function,function,function,function,function";
         assert_eq!(call(super::FRAME_RUN, probe).unwrap(), want);
         assert_eq!(call(HTTP, probe).unwrap(), want);
+
+        // `apiRoot` is a bare function in both modes, not a member of `request`.
+        let root = "function invoke(i){ return [typeof apiRoot, typeof request.apiRoot].join(','); }";
+        assert_eq!(call(super::FRAME_RUN, root).unwrap(), b"function,undefined");
+        assert_eq!(call(HTTP, root).unwrap(), b"function,undefined");
+        let own = "function apiRoot(){ return 'mine'; } function invoke(i){ return apiRoot(); } \
+                   function handle(i){ return { body: apiRoot() }; }";
+        assert_eq!(call(super::FRAME_RUN, own).unwrap(), b"mine");
+        assert_eq!(call(HTTP, own).unwrap(), b"mine");
 
         let shadow = "const response = { setStatus: 'mine' }; let request = 5; \
                       function invoke(i){ return typeof response.setStatus + ':' + request; } \

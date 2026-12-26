@@ -1669,7 +1669,9 @@ mod tests {
     fn verb_surface_dispatch_guards_and_stubs_are_pinned() {
         // restact#198: the names a Python verb can resolve are exactly the externals plus the
         // `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
-        assert_eq!(EXTERNALS, &["log", "compose", "publish"]);
+        let mut externals = EXTERNALS.to_vec();
+        externals.sort_unstable();
+        assert_eq!(externals, ["api_root", "compose", "log", "publish"]);
         // restact#558: `llm` resolves as a global, like `obj` and `caller`.
         assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
 
@@ -1843,6 +1845,7 @@ mod tests {
             "compose",
             "publish",
             "log",
+            "api_root",
             "obj",
             "caller",
             "request",
@@ -1923,7 +1926,6 @@ mod tests {
         names.sort();
         let mut expected_names: Vec<String> = [
             "actor",
-            "api_root",
             "claim",
             "complete",
             "delete",
@@ -1981,7 +1983,7 @@ mod tests {
         pairs.sort();
         let mut expected_pairs: Vec<(String, String)> = [
             ("actor", "on(CALLER_INSTANCE)"),
-            ("api_root", "on(REQUEST_INSTANCE)"),
+            ("api_root", "bare"),
             ("claim", "on(CALLER_INSTANCE)"),
             ("complete", "on(LLM_INSTANCE)"),
             ("compose", "bare"),
@@ -2039,18 +2041,18 @@ mod tests {
             "set_header",
             "set_content_type",
             "def method",
-            "def api_root",
+            "\ndef api_root",
             "def header",
         ] {
             assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
         }
-        for g in ["request", "response"] {
+        for g in ["import api_root", "request", "response"] {
             assert!(BUILTINS.contains(g), "__builtins__.pyi lacks the global {g}");
         }
     }
 
     /// monty 1.1.0 builtins and exception types that resolve for a verb, plus the runner's
-    /// `log`/`compose`/`publish` and the `obj`/`caller`/`llm` host dataclasses.
+    /// `log`/`api_root`/`compose`/`publish` and the `obj`/`caller`/`llm` host dataclasses.
     const PINNED_NAMES: &[&str] = &[
         "ArithmeticError",
         "AssertionError",
@@ -2152,6 +2154,7 @@ mod tests {
         "caller",
         "llm",
         "log",
+        "api_root",
         "compose",
         "publish",
         "request",
@@ -2566,6 +2569,10 @@ mod tests {
             ("obj_method", "obj.method()"),
             ("caller_header", "caller.header('a')"),
             ("request_dot_response", "request.response"),
+            // `api_root` is a bare function of every verb, and a method of no host object.
+            ("request_api_root", "request.api_root()"),
+            ("obj_api_root", "obj.api_root()"),
+            ("caller_api_root", "caller.api_root()"),
             ("response_dot_request", "response.request"),
         ];
         for (label, call) in cases {
@@ -2588,6 +2595,7 @@ mod tests {
 
         // The same methods on their own receiver do reach the import.
         let valid: &[(&str, &str, Call)] = &[
+            ("api_root", "api_root()", call("host::api_root", &[])),
             ("obj_get", "obj.get('a')", call("object::get", &["a"])),
             ("obj_set", "obj.set('k', 'v')", call("object::set", &["k", "v"])),
             ("obj_path", "obj.path()", call("object::path", &[])),
@@ -3248,6 +3256,30 @@ mod tests {
         assert!(e.message.contains("not an int"), "{}", e.message);
     }
 
+    /// `api_root()` is a bare function in a plain frame and an HTTP frame, answers what the host does, and a
+    /// script's own name wins.
+    #[test]
+    fn api_root_is_a_bare_function_in_every_mode() {
+        use super::test_host::set_text;
+
+        // Not "/act", so a runner that answers the value itself fails.
+        set_text(Some("/restact/act"));
+        let s =
+            "def invoke(i):\n    return api_root() + '/orders/17'\n\ndef handle(i):\n    return {'body': invoke(i)}\n";
+        for mode in [super::FRAME_RUN, FRAME_HTTP] {
+            let out = framed(mode, s, "").unwrap_or_else(|e| panic!("mode {mode}: {e:?}"));
+            assert_eq!(String::from_utf8(out).unwrap(), "/restact/act/orders/17", "mode {mode}");
+            assert_eq!(take_calls(), vec![call("host::api_root", &[])], "mode {mode}");
+        }
+        set_text(None);
+
+        let own = "def api_root():\n    return 'mine'\n\ndef invoke(i):\n    return api_root()\n\ndef handle(i):\n    return {'body': api_root()}\n";
+        for mode in [super::FRAME_RUN, FRAME_HTTP] {
+            assert_eq!(framed(mode, own, "").unwrap(), b"mine", "mode {mode}");
+            assert_eq!(take_calls(), vec![], "mode {mode}");
+        }
+    }
+
     /// `request`/`response` globals: reach host in both modes, shadowing, strict argument checks,
     /// and host error propagation.
     #[test]
@@ -3299,6 +3331,8 @@ mod tests {
             ("req_header_none", "request.header()"),
             ("req_header_int", "request.header(1)"),
             ("req_method_arg", "request.method(1)"),
+            ("api_root_arg", "api_root('/x')"),
+            ("api_root_kwarg", "api_root(prefix='/x')"),
         ] {
             take_calls();
             let e = run(format!("def invoke(i):\n    {call_src}\n    return 'ok'\n").as_bytes(), b"").expect_err(label);

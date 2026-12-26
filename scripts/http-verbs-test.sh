@@ -772,19 +772,24 @@ query_off() { # query_off <label> [KEY=VAL...]: handlers off
   stop_host
 }
 
-# ---- (6) Relative Location and the API root (verb-relative-location, request-api-root) -----------------
+# ---- (6) Relative Location (verb-relative-location) and the API root (host-api-root) --------------------
+deploy_plain() { # deploy_plain <verb> <kind> <query> <src>: a JavaScript verb without http=true
+  curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary "$4" \
+    "$B/act/modules?verb=$1&kind=$2&lang=text/javascript&exec=public&wall_ms=30000$3"
+}
 loc_header() { # loc_header <route> [curl args]: the Location header the verb's response carries, empty when none
   curl -gs -D - -o /dev/null -X POST -H 'Content-Type: application/json' "$@" -d '{}' "$B/act/$1" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p'
 }
 
 relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
   local p="$1"; shift
-  say "[$p] relative Location (form 3) and request.apiRoot()"
+  say "[$p] relative Location (form 3) and apiRoot()"
   start_host "$@" || return 1
   local r h disc
   disc="$(curl -gs "$B/.well-known/restact")"
   case "$disc" in *'"verb-relative-location"'*) ok "[$p] discovery advertises verb-relative-location";; *) bad "[$p] discovery lacks verb-relative-location";; esac
-  case "$disc" in *'"request-api-root"'*) ok "[$p] discovery advertises request-api-root";; *) bad "[$p] discovery lacks request-api-root";; esac
+  case "$disc" in *'"host-api-root"'*) ok "[$p] discovery advertises host-api-root";; *) bad "[$p] discovery lacks host-api-root";; esac
+  case "$disc" in *'"request-api-root"'*) bad "[$p] discovery still advertises request-api-root";; *) ok "[$p] discovery does not advertise request-api-root";; esac
 
   local v want n=0
   for row in 'orders/17|/act/orders/17' './orders:view|/act/orders:view' '../../x|/x' 'evil.example/x|/act/evil.example/x'; do
@@ -849,21 +854,69 @@ relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
   h="$(loc_header rl303s:make)"
   [ "$h" = "/act/x" ] && ok "[$p] a same-origin 303 sends the resolved value" || bad "[$p] 303: wanted /act/x, got '$h'"
 
-  # request.apiRoot(): /act in the root frame and in a composed child.
-  r="$(deploy_src ar:kid function '' 'function invoke(i){ return request.apiRoot(); }')"
-  expect "[$p] deploy the api-root child" 201 '' '' "$r"
-  r="$(deploy_src ar:root action '&calls=ar:kid' "function handle(i){ return {body: 'p=' + request.apiRoot() + ';c=' + compose('ar:kid', '')}; }")"
-  expect "[$p] deploy the api-root root" 201 '' '' "$r"
+  # apiRoot(): /act in every verb, with no http=true. deploy_src always sends http=true, so these state their own query.
+  r="$(deploy_plain ar:kid function '' 'function invoke(i){ return apiRoot(); }')"
+  expect "[$p] deploy the api-root function" 201 '' '' "$r"
+  r="$(call GET /act/ar:kid)"
+  expect "[$p] a function called with GET reads /act" 200 '/act' '' "$r"
+  r="$(deploy_plain ar:act action '' 'function invoke(i){ return apiRoot(); }')"
+  expect "[$p] deploy the api-root action" 201 '' '' "$r"
+  r="$(call POST /act/ar:act -d '{}')"
+  expect "[$p] an action reads /act" 200 '/act' '' "$r"
+  r="$(deploy_plain ar:parent action '&calls=ar:kid' "function invoke(i){ return 'p=' + apiRoot() + ';c=' + compose('ar:kid', ''); }")"
+  expect "[$p] deploy the api-root parent" 201 '' '' "$r"
+  r="$(call POST /act/ar:parent -d '{}')"
+  case "$(body_of "$r")" in *'p=/act;c='*'/act'*) ok "[$p] the composed child reads /act";; *) bad "[$p] parent and child must read /act: $r";; esac
+  r="$(deploy_src ar:root action '&calls=ar:kid' "function handle(i){ return {body: 'p=' + apiRoot() + ';c=' + compose('ar:kid', '')}; }")"
+  expect "[$p] deploy the api-root HTTP root" 201 '' '' "$r"
   r="$(call POST /act/ar:root -d '{}')"
-  expect "[$p] the root frame reads /act" 200 'p=/act;c=' '' "$r"
-  case "$(body_of "$r")" in 'p=/act;c='*'/act'*) ok "[$p] the composed frame reads /act";; *) bad "[$p] the composed frame must read /act: $r";; esac
-  # deploy_src always sends http=true, and a repeated parameter keeps the first, so this deploy states its own query.
-  r="$(curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ request.apiRoot(); return "RAN_OK"; }' \
-    "$B/act/modules?verb=ar:plain&kind=action&lang=text/javascript&exec=public&wall_ms=30000")"
-  expect "[$p] deploy the verb without http=true" 201 '' '' "$r"
-  r="$(call POST /act/ar:plain -d '{}')"
-  expect "[$p] a verb without http=true cannot read the API root" 500 'trap' 'RAN_OK' "$r"
-  case "$r" in *apiRoot*) ok "[$p] the trap names request.apiRoot";; *) bad "[$p] the trap must name request.apiRoot: $r";; esac
+  case "$(body_of "$r")" in 'p=/act;c='*'/act'*) ok "[$p] an HTTP verb and its child read /act";; *) bad "[$p] HTTP root and child must read /act: $r";; esac
+
+  r="$(deploy_plain 'arh/%7Bid%7D:onCreate' action '&object=allow' "function invoke(i){ obj.setAt('arhlog', 'seen', apiRoot()); return 'ok'; }")"
+  expect "[$p] deploy the hook that reads the root" 201 '' '' "$r"
+  code "[$p] create the hook's log object" 201 -X PUT -H "$JA" -d '{"seen":"none"}' "$B/act/arhlog"
+  code "[$p] the write that fires the hook" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/arh/1"
+  r="$(call GET /act/arhlog)"
+  expect "[$p] a verb run by a hook reads /act (the hook ran)" 200 '"seen":"/act"' '"none"' "$r"
+
+  r="$(deploy_plain ars:tick action '&object=allow' "function invoke(i){ obj.set('seen', apiRoot()); return 'ok'; }")"
+  expect "[$p] deploy the scheduled verb" 201 '' '' "$r"
+  local sid out
+  sid="$(curl -gs -X POST -H "$JA" -d '{"target":"ars:tick","intervalSeconds":1}' "$B/act/schedules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+  [ -n "$sid" ] && ok "[$p] the schedule registers" || bad "[$p] the schedule did not register"
+  out="$(wait_outcome schedules "$sid")"
+  case "$out" in *'"lastOutcome":"ok"'*) ok "[$p] the schedule fired ok";; *) bad "[$p] the schedule did not fire ok: $out";; esac
+  r="$(call GET /act/ars)"
+  expect "[$p] a verb run by a schedule reads /act" 200 '"seen":"/act"' '' "$r"
+  curl -gs -X DELETE "$B/act/schedules/$sid" >/dev/null
+
+  # `request` has no apiRoot: calling it is an ordinary script error.
+  r="$(deploy_plain ar:old action '' 'function invoke(i){ request.apiRoot(); return "RAN_OK"; }')"
+  expect "[$p] deploy the verb calling request.apiRoot()" 201 '' '' "$r"
+  r="$(call POST /act/ar:old -d '{}')"
+  expect "[$p] request.apiRoot() is a script error" 422 'script-error' 'RAN_OK' "$r"
+
+  if [ "$have_py" = 1 ]; then
+    dep "[$p] deploy the Python api-root function" 'arpy:view' function "def invoke(i):
+    return api_root()" '&exec=public'
+    r="$(call GET /act/arpy:view)"
+    expect "[$p] a Python verb reads /act" 200 '/act' '' "$r"
+  fi
+  stop_host
+}
+
+api_root_off() { # api_root_off <label> [KEY=VAL...]: the HTTP switch takes neither the token nor the function
+  local p="$1"; shift
+  say "[$p] the API root with HTTP verbs off"
+  start_host RESTACT_VERB_HTTP_HANDLERS=0 "$@" || return 1
+  local r disc
+  disc="$(curl -gs "$B/.well-known/restact")"
+  case "$disc" in *'"verb-http-handler"'*) bad "[$p] the switch is off but verb-http-handler is advertised";; *) ok "[$p] control: verb-http-handler is not advertised";; esac
+  case "$disc" in *'"host-api-root"'*) ok "[$p] host-api-root is advertised with HTTP verbs off";; *) bad "[$p] discovery lacks host-api-root with HTTP verbs off";; esac
+  r="$(deploy_plain ar:off function '' 'function invoke(i){ return apiRoot(); }')"
+  expect "[$p] deploy a plain api-root function" 201 '' '' "$r"
+  r="$(call GET /act/ar:off)"
+  expect "[$p] a plain script reads /act with HTTP verbs off" 200 '/act' '' "$r"
   stop_host
 }
 
@@ -946,6 +999,8 @@ if [ "$have_js" = 1 ]; then
   relative_location_matrix in-proc
   say "Relative Location and API root: process isolation"
   relative_location_matrix iso RESTACT_ISOLATION=process
+  api_root_off off-inproc
+  api_root_off off-iso RESTACT_ISOLATION=process
 fi
 
 if command -v openssl >/dev/null 2>&1; then

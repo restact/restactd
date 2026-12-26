@@ -175,6 +175,11 @@ impl host::Host for Doubles {
     fn log(&mut self, level: types::LogLevel, message: String) {
         self.note(format!("host.log({level:?}, {message:?})"));
     }
+    // Not "/act", so a runner that answers the value itself fails.
+    fn api_root(&mut self) -> String {
+        self.note("host.api-root()".into());
+        "/restact/act".to_string()
+    }
 }
 
 impl compose::Host for Doubles {
@@ -423,10 +428,6 @@ impl request::Host for Doubles {
     fn method(&mut self) -> String {
         self.note("request.method()".into());
         self.method.clone()
-    }
-    fn api_root(&mut self) -> String {
-        self.note("request.api-root()".into());
-        "/act".to_string()
     }
     fn header(&mut self, name: String) -> Result<Option<String>, types::InvocationError> {
         self.note(format!("request.header({name})"));

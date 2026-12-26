@@ -14,7 +14,7 @@ info:
       - verb-http-query
       - webhook-verification
       - verb-relative-location
-      - request-api-root
+      - host-api-root
     httpVerbs:
       requestHeaders:
         - accept

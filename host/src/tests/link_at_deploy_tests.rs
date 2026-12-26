@@ -684,6 +684,36 @@ async fn http_deploy_of_a_missing_function_answers_403_disallowed_import_with_th
     }
 }
 
+/// `api-root` is a function of `host`: a component that imports it from `request` is refused like any missing function.
+/// The HTTP switch is on, else the `request` import itself would be refused and the case would prove nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_component_importing_request_api_root_is_403_disallowed_import_naming_it() {
+    let importing = |func: &str| {
+        verb_component(&format!(
+            r#"(import "rest-act:plugin/request@0.1.0" (instance (export "{func}" (func (result string)))))"#
+        ))
+    };
+    let alice = token("alice");
+    for (ctx, st, store, _keep) in states() {
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&["x-a"], &[], false));
+        let st = Arc::new(st);
+        crate::discovery::refresh_advertised_features(&st);
+        let deploy = |route: &str| format!("/act/modules?verb={route}&kind=function&http=true&wall_ms=30000");
+
+        let control = format!("{}:probe", tag());
+        let (s, _, text) = req(&st, "POST", &deploy(&control), Some(&alice), Some(&importing("method"))).await;
+        assert_eq!(s, StatusCode::CREATED, "{ctx}: control, `request.method` still links: {text}");
+
+        let route = format!("{}:probe", tag());
+        let (s, body, text) = req(&st, "POST", &deploy(&route), Some(&alice), Some(&importing("api-root"))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: {text}");
+        assert_eq!(body["restact_code"], "disallowed-import", "{ctx}: {text}");
+        assert_names(&text, "rest-act:plugin/request@0.1.0 (function 'api-root')", &ctx);
+        assert!(recorded(&store, &route).is_empty(), "{ctx}: nothing stored");
+    }
+}
+
 #[test]
 fn link_at_deploy_unit_and_runner_registration_cases() {
     crate::tests::test_support::run_cases!(

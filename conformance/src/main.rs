@@ -2164,6 +2164,47 @@ fn cors_checks(r: &mut Runner) {
     });
 }
 
+/// `api-root` is the base URL's path prefix and `/act`, for a plain script verb and, where the server has them, an
+/// HTTP verb. The expectation comes from the base URL given to the run.
+fn api_root_checks(r: &mut Runner, disc: &Resp) {
+    use Level::Optional;
+    let api_tok = "host-api-root";
+    let has_js = r.features.contains("source-languages") && disc.body.contains("text/javascript");
+    let has_http = r.features.contains(HTTPV_TOKEN);
+    if js_gate(r, has_js, "OPT/HOST-API-ROOT", api_tok) {
+        r.run("OPT/HOST-API-ROOT", Optional(api_tok), |c| {
+            let prefix = base_prefix(c.base());
+            let want = if prefix.is_empty() { "/act".to_string() } else { format!("/{prefix}/act") };
+            let check = |route: &str, params: &str, src: &[u8], what: &str| -> Result<(), String> {
+                let up = c.send(
+                    "POST",
+                    &format!("/act/modules?verb={route}&kind=action{params}&lang=text/javascript&wall_ms=30000"),
+                    &[("content-type", "text/javascript")],
+                    Some(src),
+                )?;
+                deploy_replaced(&up)?;
+                let r =
+                    c.send("POST", &format!("/act/{route}"), &[("content-type", "application/json")], Some(b"{}"))?;
+                status(&r, 200)?;
+                if r.body != want {
+                    return Err(format!("{what} returned {:?}, the base URL's path and /act is {want:?}", r.body));
+                }
+                Ok(())
+            };
+            check("host-ar:plain", "", b"function invoke(i){ return apiRoot(); }", "apiRoot() in a plain verb")?;
+            if has_http {
+                check(
+                    "host-ar:http",
+                    "&http=true",
+                    b"function handle(i){ return {body: apiRoot()}; }",
+                    "apiRoot() in an HTTP verb",
+                )?;
+            }
+            Ok(())
+        });
+    }
+}
+
 /// The checks a base URL with a path prefix turns on (core, Base URL). At the root they are not recorded.
 fn base_url_checks(r: &mut Runner, disc: &Resp) {
     use Level::*;
@@ -2625,6 +2666,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let has_py = disc.body.contains("text/x-python");
 
     base_url_checks(r, disc);
+    api_root_checks(r, disc);
     cors_checks(r);
 
     // OPTIONAL data plane (draft §Object data), a bare path is the object noun
@@ -8679,30 +8721,6 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
-
-    // The API root: `api-root()` is the base URL's path prefix and `/act`, in the root frame. A script verb
-    // reads it, so the check needs a JavaScript tier; the expectation comes from the base URL given to the run.
-    let api_tok = "request-api-root";
-    if js_gate(r, has_js, "OPT/HTTPV-API-ROOT", api_tok) {
-        r.run("OPT/HTTPV-API-ROOT", Optional(api_tok), |c| {
-            let prefix = base_prefix(c.base());
-            let want = if prefix.is_empty() { "/act".to_string() } else { format!("/{prefix}/act") };
-            let src = b"function handle(i){ return {body: request.apiRoot()}; }";
-            let up = c.send(
-                "POST",
-                "/act/modules?verb=httpv-ar:act&kind=action&http=true&lang=text/javascript&wall_ms=30000",
-                &[("content-type", "text/javascript")],
-                Some(src),
-            )?;
-            deploy_replaced(&up)?;
-            let r = httpv_act(c, "httpv-ar:act", &serde_json::json!({}), &[])?;
-            httpv_status(&r, 200, "a verb returning api-root()")?;
-            if r.body != want {
-                return Err(format!("api-root() returned {:?}, the base URL's path and /act is {want:?}", r.body));
-            }
-            Ok(())
-        });
-    }
 
     // Content type and body: a type the verb sets is one it declared, and exactly one media type.
     r.run("OPT/HTTPV-CONTENT-TYPE", tok, |c| {

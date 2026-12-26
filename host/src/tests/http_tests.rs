@@ -8557,6 +8557,7 @@ async fn js_runner_verb_globals_cases() {
         got.sort();
         let mut want: Vec<String> = [
             "AggregateError",
+            "apiRoot",
             "Array",
             "ArrayBuffer",
             "AsyncDisposableStack",

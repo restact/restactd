@@ -5,13 +5,13 @@ wit_bindgen::generate!({
     path: "../../../../../wit",
 });
 
-use rest_act::plugin::request;
+use rest_act::plugin::{host, request};
 
 struct HttpCalls;
 
 impl Guest for HttpCalls {
     fn invoke(_input: Payload) -> Result<Payload, InvocationError> {
-        let root = request::api_root();
+        let root = host::api_root();
         let first = request::query("tag")?.unwrap_or_default();
         let all = request::query_all("tag")?.join("|");
         Ok(format!("{root};{first};{all}").into_bytes())
