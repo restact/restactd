@@ -325,9 +325,9 @@ coproc GMCP {
       "$BOOTSTRAP" mcp 2>"$GMCP_STDERR_LOG"
 }
 MCP_SRV_PID=$!
-# Copies, since bash unsets GMCP when the bridge exits.
-GIN="${GMCP[1]}"
-GOUT="${GMCP[0]}"
+# Copies, since bash unsets GMCP when the bridge exits; empty when it already has.
+GIN="${GMCP[1]:-}"
+GOUT="${GMCP[0]:-}"
 
 # gmcp ID METHOD PARAMS: one request; GREPLY is the reply with that id, empty when none came.
 gmcp() {
