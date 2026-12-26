@@ -275,7 +275,7 @@ The options, all optional:
 | `orderBy` | A property name to sort by. Default: path order. A row the caller may read the property on sorts on its stored value (not an inherited one); a row where the caller may not read it sorts as if the property were absent, and reports `orderValue` `text("")`, so a hidden value never shows in the order or the cursor. Rows that tie, hidden ones included, sort by path, and `descending` reverses the whole order, the path tie-break included. A declaration by any verb counts. If the order needs every row examined (the property's read access depends on the object, as `owner` and `prop:` do) and the prefix holds more rows than one call may examine, the call fails `501` `unsupported-feature`; narrow the prefix, for instance one prefix per owner (`tasks/<owner>/`), since the count is of every row under the prefix before any filter. |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
-| `limit` | Page size. The host clamps it to its per-call maximum. A page also ends when its returned values reach 64 MiB. |
+| `limit` | Page size. The host clamps it to its per-call maximum. A page also ends when its rows reach a quarter of the memory your verb has for data: 6 MiB in a script, 8 MiB in a compiled verb with the default memory limit. Go on until there is no cursor. A page can be short, or empty, before the end. |
 | `cursor` | The `cursor` of the previous page. |
 
 Ordering by a property costs a pass over the whole prefix on every store; see [Query cost](../operate/storage.md#query-cost).

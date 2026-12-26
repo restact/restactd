@@ -678,8 +678,9 @@ queryable. The same primitive backs `GET /act` object listing
 > [!TIP]
 > Paginate via the cursor and don't infer "done" from a short page. To bound per-request
 > work (a low-privilege query over a large store would otherwise scan everything), `query()` caps the
-> candidates it examines per call, and ends a page whose returned values reach 64 MiB. At either it
-> returns a short page, possibly an empty one, plus a continuation
+> candidates it examines per call, and ends a page whose rows reach 64 MiB, or, in an uploaded verb's
+> `object.query`, a quarter of the memory the verb has for data: 6 MiB in a script, 8 MiB in a compiled verb with
+> the default memory limit. At either it returns a short page, possibly an empty one, plus a continuation
 > cursor. So a `next` of `Some(cursor)` means "call again from here," even when fewer than `limit`
 > rows came back; only `next == None` means the collection is exhausted. The exception is an
 > ordering by a property whose read access depends on the object (an `owner` or `prop:` ACL): placing

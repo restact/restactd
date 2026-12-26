@@ -86,21 +86,25 @@ fn query_prefix_grammar_verb_entry_refuses_every_prefix_the_listing_refuses() {
         seed(&b.store, &root);
         let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
 
-        let (rows, cur) =
-            exec.ctx().verb_query(&format!("{root}/"), None, false, None, 50, None, &alice(), None).expect("control");
+        let (rows, cur) = exec
+            .ctx()
+            .verb_query(&format!("{root}/"), None, false, None, 50, None, &alice(), None, 64 << 20)
+            .expect("control");
         assert_eq!(rows.len(), 3, "[{}] control: {root}/ lists a, ab and b/c, not the sibling tree", b.name);
         assert!(cur.is_none(), "[{}] control: one page", b.name);
         // A page smaller than the tree still pages with a cursor, so the empty answers below are not
         // simply "this query never paginates".
-        let (rows, cur) =
-            exec.ctx().verb_query(&format!("{root}/"), None, false, None, 1, None, &alice(), None).expect("control");
+        let (rows, cur) = exec
+            .ctx()
+            .verb_query(&format!("{root}/"), None, false, None, 1, None, &alice(), None, 64 << 20)
+            .expect("control");
         assert_eq!((rows.len(), cur.is_some()), (1, true), "[{}] control: a one-row page has a cursor", b.name);
 
         for (what, prefix) in outside_the_rule(&root) {
             for limit in [0u32, 1, 50] {
                 let err = exec
                     .ctx()
-                    .verb_query(&prefix, None, false, None, limit, None, &alice(), None)
+                    .verb_query(&prefix, None, false, None, limit, None, &alice(), None, 64 << 20)
                     .err()
                     .unwrap_or_else(|| panic!("[{}] {what} (limit {limit}): must be refused, not paged", b.name));
                 assert_eq!(
@@ -131,12 +135,12 @@ fn query_prefix_grammar_holds_with_order_and_predicate() {
         let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
         let ctrl = exec
             .ctx()
-            .verb_query(&format!("{root}/"), Some("v"), true, Some(("v", "x")), 50, None, &alice(), None)
+            .verb_query(&format!("{root}/"), Some("v"), true, Some(("v", "x")), 50, None, &alice(), None, 64 << 20)
             .expect("control");
         assert_eq!(ctrl.0.len(), 3, "[{}] control", b.name);
         let err = exec
             .ctx()
-            .verb_query(&root, Some("v"), true, Some(("v", "x")), 50, None, &alice(), None)
+            .verb_query(&root, Some("v"), true, Some(("v", "x")), 50, None, &alice(), None, 64 << 20)
             .err()
             .unwrap_or_else(|| panic!("[{}] order + predicate over '{root}' must be refused", b.name));
         assert_eq!(err.to_string(), rule_text(&root), "[{}] the refusal is the rule text", b.name);
@@ -150,11 +154,12 @@ fn query_prefix_grammar_keeps_the_empty_prefix_and_the_slash_prefix() {
         let root = format!("qp{}", tag());
         seed(&b.store, &root);
         let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
-        let (all, _) = exec.ctx().verb_query("", None, false, None, 1000, None, &alice(), None).expect("empty prefix");
+        let (all, _) =
+            exec.ctx().verb_query("", None, false, None, 1000, None, &alice(), None, 64 << 20).expect("empty prefix");
         assert!(!all.is_empty(), "[{}] the empty prefix lists the whole tree", b.name);
         let (sub, _) = exec
             .ctx()
-            .verb_query(&format!("{root}/b/"), None, false, None, 50, None, &alice(), None)
+            .verb_query(&format!("{root}/b/"), None, false, None, 50, None, &alice(), None, 64 << 20)
             .expect("nested prefix");
         let got: Vec<&str> = sub.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(got, vec![format!("{root}/b/c")], "[{}] a nested prefix ending in /", b.name);
@@ -172,8 +177,10 @@ fn query_prefix_grammar_reads_no_store() {
         let exec = WasmtimeExecutor::new(fault.clone()).expect("executor");
 
         let q0 = fault.query_calls();
-        let ctrl =
-            exec.ctx().verb_query(&format!("{root}/"), None, false, None, 50, None, &alice(), None).expect("control");
+        let ctrl = exec
+            .ctx()
+            .verb_query(&format!("{root}/"), None, false, None, 50, None, &alice(), None, 64 << 20)
+            .expect("control");
         assert_eq!(ctrl.0.len(), 3, "[{}] control", b.name);
         assert!(
             fault.query_calls() > q0,
@@ -183,7 +190,7 @@ fn query_prefix_grammar_reads_no_store() {
 
         let (q1, g1) = (fault.query_calls(), fault.get_attrs_log().len());
         for (what, prefix) in outside_the_rule(&root) {
-            let _ = exec.ctx().verb_query(&prefix, None, false, None, 50, None, &alice(), None);
+            let _ = exec.ctx().verb_query(&prefix, None, false, None, 50, None, &alice(), None, 64 << 20);
             assert_eq!(
                 fault.query_calls(),
                 q1,

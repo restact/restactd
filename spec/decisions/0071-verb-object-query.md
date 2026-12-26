@@ -437,7 +437,7 @@ depends on the rows the caller receives and on two counts, not on the size of a 
 **B1. What ends a page.** Rows are examined in the order of the query. A page ends at the first of these:
 
 - it holds `limit` rows and another readable row exists;
-- it holds at least one row, and the next readable row would take it past 64 MiB;
+- it holds at least one row, and the next readable row would take it past the page's size limit (B6);
 - 10,000 rows have been examined, or 20,000 ancestor reads counted;
 - no row is left.
 
@@ -445,9 +445,9 @@ In every case but the last the page carries a token, so a page can be shorter th
 Page by the token, never by a short page. A row larger than the limit is returned on a page of its own.
 
 A row weighs the estimated in-memory size of what the page holds for it: the properties the caller may read
-(inherited values and used defaults included), its path, and its order value when that is a string. The estimate
-is ADR-0136's parsed-size limit estimate, so Mem, Fs and PostgreSQL end a page
-at the same row. A row the caller may not read, and a property withheld from the caller, weigh nothing.
+(inherited values and used defaults included), its path, and its order value: the text of a string, and the
+estimated in-memory size of an array or object. The estimate is ADR-0136's parsed-size limit estimate, so Mem, Fs
+and PostgreSQL end a page at the same row. A row the caller may not read, and a property withheld from the caller, weigh nothing.
 
 **B2. How a page is built.** The store first returns the keys of the next rows (type rank, sort key, path), then
 the records behind them, up to 4 MiB at a time in path order and 16 MiB in property order, and at least one. The
@@ -466,7 +466,7 @@ visible.
   property changed, is skipped. It counts as examined, and if it now sorts after the page's end a later
   page returns it. Rows that did not change are neither lost nor repeated.
 
-**B3. Tokens of capped pages.** A page that ends at a full count or at 64 MiB carries the `0x02` token of
+**B3. Tokens of capped pages.** A page that ends at a full count or at its size limit carries the `0x02` token of
 ADR-0136 D4, whose position is the last row returned. A page that ends at one of the two caps carries a token of
 version `0x03`, whose position is the last row examined. Its plaintext is a flag byte, the type rank, the first
 1,024 bytes of the sort key, the key's digest when it was cut, and the path, zero-padded to 1,088 bytes in path
@@ -477,14 +477,22 @@ When a `0x03` token holds a cut key, the next page reads that row again to conti
 has changed or is gone, the page starts at the first row that shares the key's first 1,024 bytes. No row is
 skipped; rows sharing those bytes may be returned a second time.
 
-**B4. Placed ordering.** A query ordered by a property whose read access depends on the row keeps at most 64 MiB
-of readable rows while it examines the prefix. If more qualify, the page is shorter and carries a token at its
-last row, which is where a page of the same rows under an ordinary property ends. The `unsupported-feature`
+**B4. Placed ordering.** A query ordered by a property whose read access depends on the row keeps at most the page's
+size limit (B6) of readable rows while it examines the prefix. If more qualify, the page is shorter and carries a
+token at its last row, which is where a page of the same rows under an ordinary property ends. The `unsupported-feature`
 failure (`501`) is unchanged: it answers the two counts, never the bytes.
 
 **B5. The listing stops with its request.** `GET /act` and the `/mcp` listing pass the request's deadline
 (`RESTACT_REQUEST_TIMEOUT_MS`) to the scan. When it passes, the client receives `504` `timeout`, and
 the scan ends and returns its read permit. The native `query` capability passes no deadline.
+
+**B6. The size limit of a page.** The object listing and the native `query` capability end a page at 64 MiB. A
+verb's `query` ends it at a quarter of the memory the page has to fit in, and never above 64 MiB: the script heap
+of 24 MiB for a script verb, so 6 MiB, and the verb's memory limit for a compiled one, so 8 MiB at the default. The
+rest is for the copy that crosses into the guest, for values that take more room in a script engine than the
+estimate says, and for the verb's own data. The limit follows from the deployment, so it has no setting, and it is
+the same on both executor backends. It never makes a page empty: a page holds its first row whatever that weighs. A
+single row larger than the verb's memory still ends the verb with `memory-limit`.
 
 ### Alternatives considered
 
@@ -503,6 +511,8 @@ the scan ends and returns its read permit. The native `query` capability passes 
 
 - A client that follows the token needs no change. One that takes a short page for the last one loses rows, as it
   does at the two caps.
+- A verb that stops at a short page, or reads one page only, misses rows. A page can also be empty with a token, when
+  one of the two counts ended it.
 - An embedder's `query_objects` can return a short page with a token, also for `limit = 0`.
 - Property order reads every examined row twice, and an ancestor may be read more than once, so a query that runs
   close to its deadline can pass it.
