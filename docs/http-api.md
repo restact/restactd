@@ -1252,7 +1252,7 @@ the presentation verbs in [the REST:ACT specification](https://github.com/restac
 ## Cross-cutting semantics
 
 An embedding application may register [site checks](building-applications.md#site-checks) on addresses. An answer from a covered
-verb or object, or from `GET /act` with a `filter` or `readMask` under a prefix a rule reaches, is `private` or stricter in `Cache-Control` (verb properties are not marked), a function result, HTTP verb answer, raised error or plainly read stored object it refuses is `422` `result-refused`, a listed object it refuses shows no values, an event it refuses is left out of the stream, and
+verb or object, or from `GET /act` with a `filter` or `readMask` under a prefix a rule reaches, is `private` or stricter in `Cache-Control` (verb properties are not marked), a function result, action answer, HTTP verb answer, raised error or plainly read stored object it refuses is `422` `result-refused`, a listed object it refuses shows no values, an event it refuses is left out of the stream, and
 a response carries no `Restact-Read-Set` where the application replaced a function's input. Discovery does not advertise them.
 
 A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
@@ -1527,7 +1527,7 @@ a failed operation. Anonymous callers share one identity, so their valid key is 
 A synchronous run that ended in an error normally releases the key, so a repeat runs the action again. The exception is a
 write refused by a declared property's `acl` or `final`, which
 [ends the call](authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call): that `403` or `409` is the stored
-result and a repeat replays it, unless an embedder's [site check](building-applications.md#what-is-checked-and-what-you-must-skip)
+result and a repeat replays it, unless an embedder's [site check](building-applications.md#what-is-checked-and-what-you-can-skip)
 refused it, which releases the key. A verb deployed with `http=true` stores only an answer below `400`, and one that a site check refuses releases the key.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
 meanwhile answers `409` `request-in-flight`, then replays the result. Under `RESTACT_ISOLATION=process`, a worker lost without a reply (killed, or no readable output) may have committed, so its key keeps answering `409` `conflict` with the detail "lost before it answered" until the entry ages out and the action is not run again: read back the state the call would have changed, and send a new key only if the write is missing. A store fault at the commit of an atomic invocation does the same, in process or isolated, because the host can't tell what was written. A host without PostgreSQL bounds the keys it holds: a

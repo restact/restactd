@@ -2,10 +2,10 @@
 status: accepted
 amends: [52, 83, 147, 175, 214]
 summary: >-
-  An embedding application registers checks on HostBuilder. Every function result, raised error, plainly read stored
-  object, listed value, HTTP response and event that leaves a covered address is judged before a commit, a parent or
-  the edge sees it. A refusal is 422 result-refused, a code only the server attests while a registration exists. Other
-  result kinds must be skipped by name.
+  An embedding application registers checks on HostBuilder. Unless a check skips its kind, every function result, action
+  answer, raised error, plainly read stored object, listed value, HTTP response and event that leaves a covered address
+  is judged before a commit, a parent or the edge sees it. A refusal is 422 result-refused, a code only the server
+  attests while a registration exists.
 ---
 # ADR-0221 — Site-owned checks on what leaves an address (restactd#2373)
 
@@ -48,13 +48,8 @@ the server's own route parser would not take as one concrete address (a pattern,
 an invisible character (a format character, white space other than U+0020, or any other default-ignorable code point
 except a variation selector), `\`, `?`, `#`, a `:` in the path, a segment that is empty, `.`, `..`, starts with `@` or
 starts or ends with a space, a path over 1024 bytes); a route whose verb name is not `[a-z][a-zA-Z0-9]*`; a revision
-that is empty, over 128 bytes or not visible ASCII; two preparations on one route; more than 256 registrations; a kind
-the scope can reach, this host serves and no hook can see yet, unless the check names it in `skip`; and any registration under
-`RESTACT_ISOLATION=process`. An empty list is the same as none.
-
-| Scope | Must name in `skip` until its step lands |
-|---|---|
-| any | `Actions` |
+that is empty, over 128 bytes or not visible ASCII; two preparations on one route; more than 256 registrations; and any
+registration under `RESTACT_ISOLATION=process`. No kind has to be named in `skip`. An empty list is the same as none.
 
 **D3. Coverage follows the called address.** The lookup takes the concrete route the frame was called on, after the alias
 `/a/:v` is joined, and splits it with the registry's own segment splitter. It never looks at the definition, so
@@ -74,20 +69,20 @@ and message the caller would get. A script runner rewrites a forged `cpu-budget`
 naming the code.
 
 An error is *raised* when the guest or native returned it, a parent passed a child's failure on, the host refused a
-response the verb set (`invalid-verb-response`), a declared property refused
-the verb's write and so ended the call, or the commit refused a write the verb chose. The frame's own trap, deadline,
-fuel or memory limit, a failed runner and a store fault are the host ending the call: hooks are skipped and the existing
-path stays. A raised error is judged for actions and HTTP verbs too, since `errors` is a kind this step serves.
-A composed HTTP verb's answer of 400 or more is judged once as a `response`. What its parent gets is then an error,
-judged at the parent's address if the parent passes it on.
+response the verb set (`invalid-verb-response`), a declared property refused the verb's write and so ended the call, or
+the commit refused a write the verb chose. The frame's own trap, deadline, fuel or memory limit, a failed runner and a
+store fault are the host ending the call: hooks are skipped and the existing path stays. A raised error is judged for
+actions and HTTP verbs too. A composed HTTP verb's answer of 400 or more is judged once as a `response`. What its parent
+gets is then an error, judged at the parent's address if the parent passes it on.
 
-**D5. What a hook sees.** The contract's fields. A response also has its status and headers, as they are sent.
-An event also has its name. The media type is the one the server sends, so an illegal or undeclared type is
-`application/octet-stream`. A JSON result must pass the repository's strict parser plus a limit of 64 nesting levels.
-The caller is the frame's originator (ADR-0084): the request's principal with its real subject and claims, also below a
-`runs_as=owner` parent, and the registrant for a hook, a schedule or a subscription. A verified webhook delivery runs as
-the anonymous sender, but the caller a check sees is the principal that sent the request. For an event the caller is
-the subscriber. Nothing of the caller a check sees is written to a guest, a response or a record.
+**D5. What a hook sees.** The contract's fields. A response also has its status and headers, as they are sent. An event
+also has its name. An action that answers with no body is judged without a value, whatever its declared type. The media
+type is the one the server sends, so an illegal or undeclared type is `application/octet-stream`. A JSON result must
+pass the repository's strict parser plus a limit of 64 nesting levels. The caller is the frame's originator (ADR-0084):
+the request's principal with its real subject and claims, also below a `runs_as=owner` parent, and the registrant for a
+hook, a schedule or a subscription. A verified webhook delivery runs as the anonymous sender, but the caller a check
+sees is the principal that sent the request. For an event the caller is the subscriber. Nothing of the caller a check
+sees is written to a guest, a response or a record.
 
 The declared type decides what is JSON (restact/restact#375). A result with no declared type is not JSON: `value` is
 `None` and `strings` holds the text as written, never its decoded strings. A script that declares no type is declared
@@ -112,13 +107,14 @@ On such a route an accepted error keeps its code if it is `invalid-input`, `forb
 only the server attests that the host did raise in this tree, `script-error` apart. Any other becomes `422 invalid-input`. The message becomes
 fixed text, which names the raised code only when it is one the server attests.
 
-**D7. Outcomes.** A refusal, a malformed answer or a passed byte limit is `422 result-refused` with one fixed detail. A hook
-that returns an error or panics is `500 internal` with a fixed detail and one log line. A passed deadline is `504 timeout`,
-even after an accept. A covered function's answer or HTTP response over 12 MiB is `500 internal`, which takes precedence
-over a prepared limit. A stored object is bounded when it is written. A failure keeps its `restact_failure` member for a caller who may replace the code, so `Failure` carries an outward code and
-detail beside its own kind. A listed value or an event has no status of its own:
-a refused, failed or late one is left out and logged. A listed value that is late but is not the first the page judged is
-not left out: it is on the next page.
+**D7. Outcomes.** A refusal, a malformed answer or a passed byte limit is `422 result-refused` with one fixed detail. A
+hook that returns an error or panics is `500 internal` with a fixed detail and one log line. A passed deadline is `504
+timeout`, even after an accept. A judged answer of a function or an action, or a judged HTTP response, over 12 MiB is
+`500 internal`, which takes precedence over a prepared limit. A stored object is bounded when it is written. A failure
+keeps its `restact_failure` member for a caller who may replace the code, so `Failure` carries an outward code and
+detail beside its own kind. A listed value or an event has no status of its own: a refused, failed or late one is left
+out and logged. A listed value that is late but is not the first the page judged is not left out: it is on the next
+page.
 
 **D8. `result-refused` is reserved while a registration exists.** The tree's refusal record carries the flag, and
 `gate_guest_codes` and the native check read it. A verb that raises the code itself gets `invalid-input`, at covered and
@@ -132,20 +128,21 @@ is what was judged. And when a preparation replaced the input of any frame of a 
 falls back to an untargeted refresh.
 
 **D10. Threads, time and panics.** Hooks run on the invocation's blocking thread, holding its wasm permit and principal
-slot, with no host lock held. A stored read holds the same two. A listing and an event hold a read permit.
-Checks on events hold at most half of the read permits, and at most half of the anonymous share, but at least one of
-each. So slow ones cannot use up what listings and discovery need, unless the limit or the share is 1: then a check and a
-listing cannot hold it at the same time.
-`HostBuilder::site_check_time_ms` gives judging more time: an integer from 0 to 30,000, 0 by default. A larger value
-refuses to start. Without registrations it has no effect. A stored read gives its hooks 2,000 ms plus that time, a listing
-page the same in all, and never more than the request has left. An event gives its hooks 2,000 ms and none of that time.
-Hooks burn no fuel. In a call, their time counts against the frame's wall limit, the tree's deadline and
-the wall of every frame that called it, so a hook's time ends with the earliest of them: preparation starts the clock, the guest is armed with what is left, and the clock is read before and
-after each hook. In a call, a check or a predicate may run that much past the frame's wall limit, but never past the
-request deadline or the wall of a frame around it. The guest and `prepare` get nothing more.
-The commit of an accepted HTTP answer may run in the same extra time; a lifecycle hook that the commit fires gets none of
-it, so one that would start after the wall limit of the outermost verb of the call does not run. The epoch interrupts guest code only, so a hook that blocks is not cut short; its late result is dropped.
-Each hook runs under `catch_unwind`. A panic is a hook failure, and no shared state is held that it could poison.
+slot, with no host lock held. A stored read holds the same two. A listing and an event hold a read permit. Checks on
+events hold at most half of the read permits, and at most half of the anonymous share, but at least one of each. So slow
+ones cannot use up what listings and discovery need, unless the limit or the share is 1: then a check and a listing
+cannot hold it at the same time. `HostBuilder::site_check_time_ms` gives judging more time: an integer from 0 to 30,000,
+0 by default. A larger value refuses to start. Without registrations it has no effect. A stored read gives its hooks
+2,000 ms plus that time, a listing page the same in all, and never more than the request has left. An event gives its
+hooks 2,000 ms and none of that time. Hooks burn no fuel. In a call, their time counts against the frame's wall limit,
+the tree's deadline and the wall of every frame that called it, so a hook's time ends with the earliest of them:
+preparation starts the clock, the guest is armed with what is left, and the clock is read before and after each hook. In
+a call, a check or a predicate may run that much past the frame's wall limit, but never past the request deadline or the
+wall of a frame around it. The guest and `prepare` get nothing more. The commit of an accepted action or HTTP answer may
+run in the same extra time; a lifecycle hook that the commit fires gets none of it, so one that would start after the
+wall limit of the outermost verb of the call does not run. The epoch interrupts guest code only, so a hook that blocks
+is not cut short; its late result is dropped. Each hook runs under `catch_unwind`. A panic is a hook failure, and no
+shared state is held that it could poison.
 
 **D11. Caching.** Every answer to a call of a covered verb, or to a request for a covered object, has
 `Cache-Control: private` or stricter, for every method, status and kind, skipped ones included. Verb properties,
@@ -192,7 +189,7 @@ Differences from restact-js, all deliberate:
 
 | Point | restact-js | restactd |
 |---|---|---|
-| Kinds served | no listings of values and no events | all but actions, which a later step lifts |
+| Kinds served | no listings of values and no events | all |
 | Hook failure of the wrong type | checked at run time | mostly impossible in Rust's types; `Err`, a panic and a byte limit of 0 remain |
 | Input that cannot be serialized | `500` | cannot occur: the input is a `serde_json::Value` |
 | Integers above 2^53 | rounded | exact |
@@ -232,10 +229,14 @@ blob read of a binary value, so the memory, file and PostgreSQL stores behave al
 - With a **request**, an attacker gains nothing new: the read uses that caller's own permissions.
 - A scope at a deeper address leaves the caller able to choose the text of the address below it, and a function bound to
   `{id}` learns that path through `obj.path()`, so it can read caller text even where a preparation replaced the input.
-- A skipped kind is unchecked. Whoever can deploy at, below or above the scope can choose an action to say
-  anything. A verb outside the scope can return content stored under it, and a skip outlives the step that lifts it.
-  The time a filtered listing takes, or a token after it, can tell a caller that a refused value matched. A paid check runs once
-  for each open stream and event, and again when a reconnect replays the event.
+- A refused action that is not an HTTP verb has run, as has one whose check failed or was late. Only the writes held
+  until its end are dropped. At the `conditional` level, writes to other objects, and a `set-at-if` on any object, are
+  made at the call and stay, with the lifecycle hooks they fired. At every level, what a finished child action wrote, a
+  published event, an outbound call and anything a native handler changed in the host stay.
+- A skipped kind is unchecked. Whoever can deploy at, below or above the scope can choose a kind that a check skips and
+  say anything. A verb outside the scope can return content stored under it. The time a filtered listing takes, or a
+  token after it, can tell a caller that a refused value matched. A paid check runs once for each open stream and event,
+  and again when a reconnect replays the event.
 - A hook that blocks for ever holds a thread and a permit until the process ends.
 - A panicking hook prints its message on standard error through Rust's panic hook, before the host logs it.
 

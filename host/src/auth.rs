@@ -385,7 +385,7 @@ pub(crate) const MINT_RESERVED_CLAIMS: [&str; 12] =
 
 /// The claims `restactd token mint` signs (restact#505), built with the names the verifier reads
 /// (`sub`, `exp`, `roles`, `groups`, the space-joined `scope`), so the command and
-/// [`authenticate`] cannot disagree. `exp` is `now + ttl_secs`. An `extra` pair whose name is in
+/// [`authenticate`] cannot disagree. `iat` is `now` and `exp` is `now + ttl_secs`. An `extra` pair whose name is in
 /// [`MINT_RESERVED_CLAIMS`] is dropped: it never displaces an identity, time, sub-token or
 /// delegation claim. Values are strings, which the verifier exposes by name to `claim:K=V`.
 pub(crate) fn mint_cli_claims(
@@ -404,6 +404,7 @@ pub(crate) fn mint_cli_claims(
         }
     }
     m.insert("sub".into(), serde_json::Value::String(sub.to_string()));
+    m.insert("iat".into(), serde_json::json!(now));
     m.insert("exp".into(), serde_json::json!(now.saturating_add(ttl_secs)));
     if !roles.is_empty() {
         m.insert("roles".into(), serde_json::json!(roles));
@@ -969,6 +970,7 @@ mod tests {
             3600,
         );
         assert_eq!(claims["exp"], serde_json::json!(4600), "exp = now + ttl_secs");
+        assert_eq!(claims["iat"], serde_json::json!(1000), "iat = now");
         let token = mint_hs256(&claims, SECRET);
         let p = authenticate(Some(&token), Some(SECRET), 1001, None).unwrap();
         assert_eq!(p.subject.as_deref(), Some("bob"));
@@ -979,17 +981,23 @@ mod tests {
         assert_eq!(p.claims.get("level").map(String::as_str), Some("7"));
         assert!(p.sub_scope.is_none(), "an ordinary bearer, never a sub-token");
         assert!(authenticate(Some(&token), Some(SECRET), 4600, None).is_err(), "expires at now + ttl");
-        // An extra claim never displaces sub, exp, aud, prefix, act or grant.
+        // An extra claim never displaces sub, exp, iat, aud, prefix, act or grant.
         let c = mint_cli_claims(
             "bob",
             &[],
             &[],
             &[],
-            &[("sub".into(), "root".into()), ("exp".into(), "9999999999".into()), ("aud".into(), SUBTOKEN_AUD.into())],
+            &[
+                ("sub".into(), "root".into()),
+                ("exp".into(), "9999999999".into()),
+                ("iat".into(), "1".into()),
+                ("aud".into(), SUBTOKEN_AUD.into()),
+            ],
             1000,
             60,
         );
         assert_eq!(c["sub"], "bob");
+        assert_eq!(c["iat"], serde_json::json!(1000));
         assert_eq!(c["exp"], serde_json::json!(1060));
         assert!(c.get("aud").is_none());
     }
