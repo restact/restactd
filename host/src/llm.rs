@@ -11,7 +11,7 @@
 //! refusal and D4's function-purity refusal before this is ever reached, and
 //! owns the D3 per-invocation-tree call counter.
 //!
-//! ## The budget plane (ADR-0095 amendment §8)
+//! ## The budget plane (ADR-0095 D6)
 //!
 //! Every call reserves against and reconciles to the connector's `budget`
 //! root — [`budget::resolve_budget`] (reads `budget`/B1's owner-equality over
@@ -27,7 +27,7 @@
 //! `reserve` — runs BEFORE `plane_out` is ever set. Such a failure calls
 //! [`budget::release`] itself (a compensating, guarded totals write plus a
 //! terminal `released` row) rather than leaving the reservation open for
-//! §8 step 4's fold to rediscover minutes later; `dispatch` only sets
+//! D6 step 4's fold to rediscover minutes later; `dispatch` only sets
 //! `plane_out` immediately before the send, so `complete`'s post-parse
 //! reconcile runs ONLY for a call that actually reached the network — a
 //! post-send failure (timeout, upstream error, scrub failure) still
@@ -127,10 +127,10 @@ pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4096;
 /// pool; this is the cap it is checked against.
 pub(crate) const MAX_CALLS_PER_TREE: u32 = 4;
 
-/// The fold horizon (amendment §8 step 4), as a multiplier of the call's own
+/// The fold horizon (ADR-0095 D6 step 4), as a multiplier of the call's own
 /// wall budget — the ONE place this NUMBER lives; the ONE place its
 /// rationale is written out is `spec/decisions/0095-typed-connectors-llm.md`
-/// §8 item 1 (fix round 1, 2026-09-02, C1) — read there, not
+/// D6 step 1 (fix round 1, 2026-09-02, C1) — read there, not
 /// restated here (m-4, fix round 2: it used to be, verbatim, in both
 /// places, so changing the multiplier meant editing two prose sites that
 /// could drift against each other).
@@ -276,7 +276,7 @@ pub(crate) fn complete_for(
         metered.tokens =
             usage.has_usage_block.then_some((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens));
     }
-    // ADR-0095 amendment §8: reconcile the reservation `dispatch`
+    // ADR-0095 D6: reconcile the reservation `dispatch`
     // opened, if any — see the module doc's budget-plane note for why this
     // runs exactly once, here, after the parse.
     let settled = plane.map(|plane| {
@@ -307,7 +307,7 @@ pub(crate) fn complete_for(
     if let Some((plane, outcome_for_row)) = settled {
         // Best-effort: a reconcile failure (unavailable on its own CAS) must
         // never mask the call's own real result — an unreconciled
-        // reservation is exactly what §8 step 4's fold exists to recover.
+        // reservation is exactly what D6 step 4's fold exists to recover.
         let _ = budget::reconcile(
             ctx,
             &plane.budget,
@@ -633,8 +633,8 @@ fn dispatch(
             ),
         )
     })?;
-    // ADR-0095 amendment §8: resolve the budget root (D2 amendment
-    // item 1 + B1's owner-equality) and reserve, right before the D4
+    // ADR-0095 D6: resolve the budget root (D2's
+    // owner-equality) and reserve, right before the D4
     // credential splice — quota/in-flight above are routine, expected
     // refusals that must never open a reservation; everything below this
     // point (secret resolution, splice, send) is confined to what's left once
@@ -1127,7 +1127,7 @@ fn validate_llm_record(connector: &str, record: &crate::store::Attrs) -> Result<
         invalid("secret-refs", "internal: secretRefs length was checked == 1 but is now empty".into())
     })?;
 
-    // ADR-0095 amendment §8: `budget`/`meterTier`/`pricing`/
+    // ADR-0095 D6: `budget`/`meterTier`/`pricing`/
     // `estimateUsdMicrosPerCall`, read by name only: this validator rejects a
     // MALFORMED member and never resolves anything against the store. `resolve_budget`
     // (`budget.rs`) checks the root's state, owner and policy but not its path's shape,
@@ -1394,7 +1394,7 @@ mod tests {
     const SECRET: &str = "ws/1/secrets/key";
     const MOUNT: &str = "ws/{ws}/secrets/{name}";
     const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
-    /// ADR-0095 amendment §8: every `llm` connector requires a
+    /// ADR-0095 D6: every `llm` connector requires a
     /// `budget` (D2), so every test fixture seeds one — `executor_with` seeds
     /// this root, owned by the SAME principal (`alice`) as `CONN` (B1's
     /// owner-equality), and `llm_connector`'s default attrs point at it.
@@ -2099,7 +2099,7 @@ mod tests {
         // ---- (1b) the RUNTIME posture on a token-less host -----------
         //
         // `deploy_source` never gates a JS-source verb's `llm` grant on egress
-        // availability (ADR-0095 amendment item 9 — the shared runner's world is
+        // availability (ADR-0095 D4 — the shared runner's world is
         // a superset, not a per-verb fact, so there is no upload-time refusal for
         // that verb class; that's `wasm_exec::deploy`'s (component-only) job,
         // covered by `discovery.rs`'s `llm_connector_token_advertised_iff_the_feature_exists`
@@ -3236,7 +3236,7 @@ mod tests {
     }
 
     // ---- (D6) the budget plane, end to end through a real stub -------------
-    // ---- (ADR-0095 amendment §8) -----------------------------------
+    // ---- (ADR-0095 D6) -----------------------------------
 
     fn budget_row(exec: &WasmtimeExecutor, seq: u128) -> crate::store::Attrs {
         exec.object_get(&format!("{BUDGET}/ledger/{seq}"), &alice()).expect("ledger row exists")

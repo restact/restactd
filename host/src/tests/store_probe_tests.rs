@@ -1,4 +1,4 @@
-//! ADR-0118 D3, step 1b-i: `Store::probe_foreign_descendant(prefix, owner, bound)`, the
+//! ADR-0118 D3: `Store::probe_foreign_descendant(prefix, owner, bound)`, the
 //! foreign-descendant probe, on the Mem and Fs stores. `prefix` is X without a trailing slash;
 //! `owner` is the writer's subject (`None` = no owner to compare, every descendant is foreign);
 //! `bound` is K. The PostgreSQL override is covered by `pg_a_ancestry_*` in `pg/store.rs`.

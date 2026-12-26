@@ -1,8 +1,8 @@
-//! ADR-0127 phase A: a `null` member in a data-plane `PUT` removes that property
+//! ADR-0127: a `null` member in a data-plane `PUT` removes that property
 //! (feature `put-null-removes`). Written before the implementation: every test here that
 //! sends a `null` fails against a host that still answers `400` for it.
 //!
-//! The ADR's rules covered (data plane only; the verb tier is a later phase):
+//! The ADR's rules covered (data plane only; the verb tier is in `object_remove_tests.rs`):
 //! D2 authority exactly as for setting, one write for mixed bodies, a missing property and a
 //! missing object, `$owner` and other `$` names; D4 `$policy` removal and its refusals on the
 //! secrets mount and the connector prefix (those two live in `http_tests.rs`, which owns their

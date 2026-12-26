@@ -1042,7 +1042,7 @@ pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
 /// and `adr0100_c7a_d1_confinement.rs` pin both). ADR-0100 D6
 /// adds the log signal HERE too: a hand-written appender layer
 /// (`log_layer`/`LogAppenderLayer`, below) — never
-/// `opentelemetry-appender-tracing`, which D1's 2026-09-24 amendment
+/// `opentelemetry-appender-tracing`, which ADR-0100
 /// declines because its bridge copies every event field and the message body
 /// verbatim, and the SDK's own `SdkLogRecord` offers no removal.
 #[cfg(feature = "otel")]
@@ -3038,7 +3038,7 @@ mod otlp {
                 if v.contains(['?', '#']) {
                     return Err(TelemetryError::EndpointQuery(var));
                 }
-                // Follow-up (2026-09-29), amended 2026-09-30: only `http://`
+                // ADR-0100 D12: only `http://`
                 // and `https://` are exporter endpoints (TLS is the optional
                 // `https://`); anything else would export nothing while the
                 // boot line said `export=ok`. Refused, naming the variable
@@ -3250,8 +3250,8 @@ mod otlp {
     /// is UNREACHABLE from this call site (M-1, ADR-0100 C.10, 2026-09-29):
     /// D3(iv)'s misconfigured-endpoint control proved this live against a
     /// closed port, and this ADR's C.10 ruling explicitly declined to add a
-    /// reachability probe to make `failed(…)` reachable here — see D3(iv)'s
-    /// own amendment for the operator-visible consequence. `<class>` is a
+    /// reachability probe to make `failed(…)` reachable here — see ADR-0100 D3
+    /// for the operator-visible consequence. `<class>` is a
     /// closed enum, never an error string: `timeout` or `error`.
     fn boot_flush(provider: Option<&SdkTracerProvider>) -> &'static str {
         let Some(p) = provider.cloned() else {
@@ -3372,7 +3372,7 @@ mod otlp {
     /// automatically from the ambient context when the record doesn't
     /// already carry one, so this layer never has to read a span id itself).
     ///
-    /// **The body** (§3 of the D6 amendment) is set if and only if the
+    /// **The body** (ADR-0100 D6) is set if and only if the
     /// event's target is an EXACT entry of `facade::EXPORT_BODY_TARGETS` —
     /// default-deny, `==` only, never `starts_with`.
     ///

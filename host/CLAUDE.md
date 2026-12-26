@@ -101,7 +101,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `invoke_core` AFTER the execute check against the real caller, and billing stays the caller's —
   the synthesis is the shared `registrant_principal`, also used by lifecycle hooks). Below that switch, below a hook's root and in a registration firing a frame runs on lent authority: `invoke_core_resolved` refuses a non-native verb that does not switch itself unless `DeployedVerb.code_writer` (from the record's `code_full_authority` and `code_written_delegated`) says its owner wrote the code with full authority (ADR-0196: `503 unavailable`, or `403 delegation-bound` only when the record says the owner wrote it under a delegation; the three fixed details `LENT_NOT_OWNER_DETAIL`, `LENT_DELEGATED_DETAIL` and `LENT_REACH_DETAIL` in `wasm_exec.rs` say which condition applies and how long the refusal lasts, and name no route or verb; the docs say how to find the verb), before the switch, with `CallerCtx.lent`/`hook_root` carrying the origin and `WireRequest.firing` the firing across to a worker. Before that check, a lent frame also refuses (`503 unavailable`) a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`DeploymentRecord.call_owners`, written beside `action_calls` and kept the same way; a firing's root is pinned by `RegistrationRecord.target_owner`, carried to a worker as `WireRequest.firing_target_owner`), so a shadow or a `*:` pattern never runs a stranger's code on lent authority (ADR-0197). Then the
   ambient `identity` capability
-  (ADR-0027, amended by ADR-0173: `subject`/`subject-kind`/`is-anonymous`/`roles`/`scopes`/`groups`/`claim` —
+  (ADR-0027, ADR-0173: `subject`/`subject-kind`/`is-anonymous`/`roles`/`scopes`/`groups`/`claim` —
   `identity::Host` answers pairwise values over the frame's `HostState.owner` via `identity.rs`, real only when the
   operator discloses, ungated like `host.log`), and data-property enforcement
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
@@ -173,7 +173,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `canonical_json.rs` = RFC 8785 (JCS) canonical JSON and `normalize_value`, the one number rule and the U+0000 string rule
   (ADR-0136 D2: integers within ±(2^53−1), integral doubles fold, `-0` → `0`, no top-level `null`, no member named `$serde_json::private::RawValue`)
   that every writer (data plane, verb tier, defaults) and the ETag, `filter=` and typed keyset order share.
-  `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
+  `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 A1 to A8:
   ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
   compile cache's default key, the Fs page-token key (`store/page-token.key`) and the identity key beside `store/` (`<data-dir>/identity.key`, with `store/identity.key-id` and `store/identity.mode`). `identity.rs` = the pairwise derivation, the key id, the stored mode and the `RESTACT_IDENTITY_*` settings (ADR-0173).

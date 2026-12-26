@@ -139,7 +139,7 @@ fn validate_http_calls(
 /// (see its own scope note) means there is no deploy-time refusal for that
 /// verb class at all, so `llm_refusal`'s runtime purity arm (`wasm_exec.rs`,
 /// ordered AHEAD of the grant check as of fix round 1/I-1) is the D4.1
-/// PRODUCER for it. ADR-0095 amendment item 9 records this split: the
+/// PRODUCER for it. ADR-0095 D4 records this split: the
 /// deploy-time (400) half is a wasm-component-only mechanism by construction
 /// (a source verb cannot declare an import individually), the runtime (403)
 /// half covers both verb classes.
@@ -152,7 +152,7 @@ fn validate_http_calls(
 /// declared-import check to `deploy_source` would refuse EVERY function-kind
 /// source-language verb outright, not just ones that actually call
 /// `llm.complete`. The resolution is NOT a deploy-time check for that verb
-/// class at all (ADR-0095 amendment item 9): the deploy-time (400) half of
+/// class at all (ADR-0095 D4): the deploy-time (400) half of
 /// D4.1 is recorded as a wasm-component-only mechanism, and the runtime
 /// (403) half — `llm_refusal`'s purity arm, ordered ahead of the grant check
 /// — is the sole D4.1 producer for a source-language `function`/`view`
@@ -618,7 +618,7 @@ impl WasmtimeExecutor {
         // world SUPERSET, not this verb's own, so applying an import-level
         // refusal there would refuse EVERY script verb outright on a
         // token-less host, not just ones that import `llm` (ADR-0095
-        // amendment item 9's precedent). Ahead of the D4 function-purity
+        // D4's precedent). Ahead of the D4 function-purity
         // check below: on a token-less host EVERY kind is refused for this
         // import, not just `function`.
         if declares_llm(&imports) && !crate::egress::llm_connector_available(self.ctx.egress_config()) {
@@ -1098,7 +1098,7 @@ impl WasmtimeExecutor {
         // declares. The genuine D4.1 producer for a source `function`/`view`
         // is `llm::Host::complete`'s runtime `forbidden-side-effect` check
         // (`llm_refusal`'s purity arm, ordered ahead of the grant check as of
-        // fix round 1/I-1, ADR-0095 amendment item 9) — load-bearing for that
+        // fix round 1/I-1, ADR-0095 D4) — load-bearing for that
         // verb class, and belt-and-braces for a wasm-component verb (already
         // refused at deploy by `validate_function_llm_purity`).
         let runtime = match bound {

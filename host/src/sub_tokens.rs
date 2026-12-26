@@ -8,10 +8,8 @@
 //! attenuation gate every `/act`-family handler consults before doing its
 //! ordinary work.
 //!
-//! **Enforcement scope — v1 AMENDMENT (see the dated addendum in
-//! `spec/decisions/0092-path-scoped-sub-tokens.md`; this replaces the original
-//! "GET passes, POST is denied" reading below a security fix pass found
-//! insufficient).** A sub-token's ENTIRE v1 authority is exactly one
+//! **Enforcement scope (ADR-0092 D4,
+//! `spec/decisions/0092-path-scoped-sub-tokens.md`).** A sub-token's ENTIRE v1 authority is exactly one
 //! operation: a direct GET/HEAD read of the stored representation of an
 //! object strictly within `sub_scope.prefix`. Nothing else — no verb
 //! invocation (function OR action), no management-plane read (`:verb/code`,
@@ -19,8 +17,8 @@
 //! SSE subscribe, no accessor-verb-mediated dispatch, no custom
 //! embedder-registered route (`HostBuilder::register_route`) — regardless of
 //! HTTP method, regardless of the minting principal's own rights. This is
-//! enforced STRUCTURALLY, not just at the same layer the original method-only
-//! gate lived at:
+//! enforced STRUCTURALLY, not just at the same layer a method-only
+//! gate would live at:
 //!
 //! - [`enforce_object_scope`]: the bare-object arm of `handle_act` — GET/HEAD
 //!   only, in-prefix only, AND refuses the SSE/`?meta=` sub-branches of that
@@ -47,9 +45,8 @@
 //!   sub-token has no authority on any surface an embedder controls, and an
 //!   embedder cannot be trusted to individually re-derive that rule.
 //!
-//! A later version MAY add scope-checked verb reads additively (the amendment
-//! is explicit that this is a narrowing, reversible posture) — see the ADR
-//! addendum for the full reasoning on why v1 draws the line here.
+//! A later version MAY add scope-checked verb reads additively (this is a
+//! narrowing, reversible posture): see ADR-0092 D4 for why v1 draws the line here.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -95,7 +92,7 @@ const ROUTE: &str = "tokens/sub";
 
 // ---- D4/D5: the deny-only enforcement pre-gate -----------------------------
 
-/// Deny-only pre-gate (ADR-0092 D4, v1-amended) for the bare-object arm of
+/// Deny-only pre-gate (ADR-0092 D4) for the bare-object arm of
 /// `handle_act` — the ONE operation a v1 sub-token may ever perform: a direct
 /// GET/HEAD read of the stored representation of an in-scope object. `None`
 /// for an ordinary principal (unaffected — this can only ever turn an allow
@@ -620,7 +617,7 @@ mod tests {
         assert!(enforce_object_scope(&scoped("ws/1/"), &GET, "ws/1/pages/2", false, false, "r").is_none());
     }
 
-    /// The v1 amendment: SSE and `?meta=` reads are refused for a sub-token
+    /// ADR-0092 D4: SSE and `?meta=` reads are refused for a sub-token
     /// even fully in-scope on a GET — only the plain stored representation
     /// read is the one permitted operation.
     #[test]
