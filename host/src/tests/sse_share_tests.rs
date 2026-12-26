@@ -121,7 +121,10 @@ async fn a_head_and_a_failed_replay_give_the_place_back() {
     drop(r);
     assert_eq!(held(&st), (4, 0), "after a refused replay");
     drop(full);
-    drop(open(&st, OBJECT, Some("alice")).await);
+    // Control: a stream that opens does hold the places.
+    let stream = open(&st, OBJECT, Some("alice")).await;
+    assert_eq!(held(&st), (3, 1), "an open stream");
+    drop(stream);
 }
 
 async fn anonymous_callers_share_their_own_places_and_an_open_host_has_no_share() {

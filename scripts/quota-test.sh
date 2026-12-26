@@ -732,7 +732,7 @@ pi_junk RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS junk
 sse_open() { # sse_open <dir> <name> <token|-> <uri>: hold a stream open in the background; fails unless it opened
   local out="$1" n="$2" tok="$3" uri="$4" auth=()
   [ "$tok" = - ] || auth=(-H "Authorization: Bearer $tok")
-  curl -gsN -m 120 -o /dev/null -D "$out/$n.hdr" -H 'Accept: text/event-stream' "${auth[@]}" "$B$uri" &
+  curl -gsN -m 120 -o /dev/null -D "$out/$n.hdr" -H 'Accept: text/event-stream' ${auth[@]+"${auth[@]}"} "$B$uri" &
   SSE_PID=$!
   SSE_PIDS+=("$SSE_PID")
   for _ in $(seq 1 100); do [ -s "$out/$n.hdr" ] && break; sleep 0.1; done
@@ -741,7 +741,7 @@ sse_open() { # sse_open <dir> <name> <token|-> <uri>: hold a stream open in the 
 sse_refused() { # sse_refused <dir> <desc> <want> <restact_code> <token|-> <uri>
   local out="$1" desc="$2" want="$3" rc="$4" tok="$5" uri="$6" c auth=()
   [ "$tok" = - ] || auth=(-H "Authorization: Bearer $tok")
-  c="$(curl -gs -m 3 -o "$out/r.body" -D "$out/r.hdr" -w '%{http_code}' -H 'Accept: text/event-stream' "${auth[@]}" "$B$uri")"
+  c="$(curl -gs -m 3 -o "$out/r.body" -D "$out/r.hdr" -w '%{http_code}' -H 'Accept: text/event-stream' ${auth[@]+"${auth[@]}"} "$B$uri")"
   [ "$c" = "$want" ] && grep -q "\"restact_code\":\"$rc\"" "$out/r.body" && ok "$desc -> $want $rc" || bad "$desc: wanted $want $rc, got $c $(head -c 300 "$out/r.body")"
   grep -qi '^retry-after: 1' "$out/r.hdr" && ok "... with Retry-After: 1" || bad "$desc: no Retry-After: 1"
 }
