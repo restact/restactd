@@ -1265,7 +1265,9 @@ pub mod rest_act {
             /// control characters, and `onCreate`, `onChange`, `onDelete` and `gap` are the server's own
             /// and refused (`forbidden`). Returns an error if the verb is not granted the capability
             /// (`forbidden`), the topic is not an addressable object path, the name is not valid, or the
-            /// data breaks the rule above (`invalid-input`).
+            /// data breaks the rule above (`invalid-input`). On a host with the feature `event-publish-policy`
+            /// a publish that the publish list of the topic's object does not admit is an error too (`forbidden`
+            /// or `not-found`).
             pub fn publish(
                 topic: &str,
                 name: &str,
@@ -4318,15 +4320,22 @@ pub mod rest_act {
             /// or the synthesized registrant for a server-initiated tree), threaded
             /// unchanged through every descendant frame including a nested switch. In a
             /// tree with no authority switch, equals `subject()`. Returned in the same
-            /// form as `subject()`.
+            /// form as `subject()`. None when the frame originator is anonymous, and
+            /// for no other reason.
             ///
-            /// UNLIKE every other method on this interface, this one is NOT ambient: it
-            /// is deny-by-default and returns none unless the READING verb was deployed
-            /// with the `?invoker=1` grant (set by the verb's own owner, at deploy time,
-            /// advertised in that verb's descriptor as `invoker: true`). Also none when
-            /// the frame originator is anonymous. Host-asserted; never derived from
-            /// request input — safe to use as an authorization or accounting input,
-            /// unlike any in-band field. Advertised as the `identity-invoker` feature.
+            /// UNLIKE every other method on this interface, this one is NOT ambient and
+            /// can end the verb. The READING verb needs the `?invoker=1` grant (set by
+            /// the verb's own owner, at deploy time, advertised in that verb's
+            /// descriptor as `invoker: true`), and the call chain must be one it can
+            /// rely on: every calling frame above it runs as the principal the tree
+            /// started as, as the owner of the verb it calls (an anonymous owner does
+            /// not count), or as an account that the policy of the verb it calls lists
+            /// in `invokerVia`. Otherwise this call does not return: the invocation
+            /// ends with `forbidden`, and a calling verb gets that as the code of its
+            /// `invocation-error`. Read it before you write anything. Host-asserted;
+            /// never derived from request input — safe to use as an authorization or
+            /// accounting input, unlike any in-band field. Advertised as the
+            /// `identity-invoker` feature.
             pub fn invoker() -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
