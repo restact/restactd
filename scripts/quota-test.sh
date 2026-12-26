@@ -725,6 +725,66 @@ say "Per-principal in-flight cap: junk values refuse boot"
 pi_junk RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL junk
 pi_junk RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS junk
 
+# --- Shares of the open event streams (ADR-0144) -------------------------------------------
+# A node with 4 stream places, 2 per account and 1 for anonymous callers under HS256: alice's third stream and
+# the second anonymous one are 429 quota while bob still subscribes, a full node is 503, both with Retry-After: 1,
+# and closing a stream frees its place.
+sse_open() { # sse_open <dir> <name> <token|-> <uri>: hold a stream open in the background; fails unless it opened
+  local out="$1" n="$2" tok="$3" uri="$4" auth=()
+  [ "$tok" = - ] || auth=(-H "Authorization: Bearer $tok")
+  curl -gsN -m 120 -o /dev/null -D "$out/$n.hdr" -H 'Accept: text/event-stream' ${auth[@]+"${auth[@]}"} "$B$uri" &
+  SSE_PID=$!
+  SSE_PIDS+=("$SSE_PID")
+  for _ in $(seq 1 100); do [ -s "$out/$n.hdr" ] && break; sleep 0.1; done
+  grep -q '^HTTP/1.1 200' "$out/$n.hdr"
+}
+sse_refused() { # sse_refused <dir> <desc> <want> <restact_code> <token|-> <uri>
+  local out="$1" desc="$2" want="$3" rc="$4" tok="$5" uri="$6" c auth=()
+  [ "$tok" = - ] || auth=(-H "Authorization: Bearer $tok")
+  c="$(curl -gs -m 3 -o "$out/r.body" -D "$out/r.hdr" -w '%{http_code}' -H 'Accept: text/event-stream' ${auth[@]+"${auth[@]}"} "$B$uri")"
+  [ "$c" = "$want" ] && grep -q "\"restact_code\":\"$rc\"" "$out/r.body" && ok "$desc -> $want $rc" || bad "$desc: wanted $want $rc, got $c $(head -c 300 "$out/r.body")"
+  grep -qi '^retry-after: 1' "$out/r.hdr" && ok "... with Retry-After: 1" || bad "$desc: no Retry-After: 1"
+}
+sse_share_matrix() { # sse_share_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  pi_start "$p" RESTACT_MAX_SSE_STREAMS=4 RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL=2 RESTACT_MAX_SSE_STREAMS_ANONYMOUS=1 "$@" || return 1
+  local A Bo out first c
+  A="$(mint alice)"; Bo="$(mint bob)"
+  out="$(mktemp -d "${TMPDIR:-/tmp}/restact-sse-share.XXXXXX")"
+  SSE_PIDS=()
+  grep -q 'event stream shares: per principal 2, anonymous .* 1$' "$LOG" && ok "[$p] the start line names both shares" || bad "[$p] no start line with the shares"
+  curl -gsf -o /dev/null -X PUT -H "Authorization: Bearer $A" -H 'Content-Type: application/json' --data-binary '{"a":1}' "$B/act/sse-share/obj" && ok "[$p] alice seeds an object" || bad "[$p] seeding the object failed"
+  sse_open "$out" a1 "$A" /act/sse-share/obj && ok "[$p] alice opens a stream" || bad "[$p] alice's first stream"
+  first="$SSE_PID"
+  sse_open "$out" a2 "$A" /act/@host/checkpoint && ok "[$p] alice opens a second one, on a host topic" || bad "[$p] alice's second stream"
+  sse_refused "$out" "[$p] alice's third stream" 429 quota "$A" "/act/sse-share/obj?scope=subtree"
+  sse_open "$out" n1 - /act/sse-share/obj && ok "[$p] an anonymous stream opens" || bad "[$p] the anonymous stream"
+  sse_refused "$out" "[$p] a second anonymous stream" 429 quota - /act/sse-share/obj
+  sse_open "$out" b1 "$Bo" /act/sse-share/obj && ok "[$p] bob subscribes while alice is at her share" || bad "[$p] bob's stream"
+  sse_refused "$out" "[$p] bob's second stream on the full node" 503 unavailable "$Bo" /act/sse-share/obj
+  kill "$first" 2>/dev/null; wait "$first" 2>/dev/null
+  c=
+  for _ in $(seq 1 50); do
+    c="$(curl -gs -m 1 -o /dev/null -w '%{http_code}' -H 'Accept: text/event-stream' -H "Authorization: Bearer $A" "$B/act/sse-share/obj")"
+    [ "$c" = 200 ] && break
+    sleep 0.1
+  done
+  [ "$c" = 200 ] && ok "[$p] closing a stream frees alice's place" || bad "[$p] alice after closing a stream: wanted 200, got '$c'"
+  kill "${SSE_PIDS[@]}" 2>/dev/null; wait "${SSE_PIDS[@]}" 2>/dev/null
+  rm -rf "$out"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$PI_DATA"
+}
+say "Event stream shares: in-process backend"
+sse_share_matrix "sse-inproc"
+say "Event stream shares: process isolation"
+sse_share_matrix "sse-iso" RESTACT_ISOLATION=process
+say "Event stream limits: junk values refuse boot"
+pi_junk RESTACT_MAX_SSE_STREAMS off
+pi_junk RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL junk
+pi_junk RESTACT_MAX_SSE_STREAMS_ANONYMOUS junk
+
 # --- Idempotency-Key claim outlives a dropped request (restactd#1306) ----------------------
 # A client that times out while its keyed verb still runs and retries at once must be refused
 # 409, not start a second run; once the run ends the key replays the first result. Keys are
