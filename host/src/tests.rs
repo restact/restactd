@@ -715,3 +715,6 @@ pub(crate) mod leftover_state_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;
+/// Who may read an object without a rule, one table over every read interface.
+#[cfg(test)]
+mod read_resolver_tests;
