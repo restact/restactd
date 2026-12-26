@@ -213,7 +213,7 @@ workerd's, can stop a runaway instance.
   - `403 disallowed-import`, "module imports forbidden interface '<name>'", when the host does not
     advertise `verb-http-handler`;
   - `400 invalid-input`, "the component imports <name> but is deployed without the http parameter
-    (http=true)", when the deploy does not declare `http`.
+    (http=true)", when the deploy neither declares `http` nor keeps a stored declaration.
 
   It applies the rule at every write that sets a verb's code or its `http` declaration.
 - H17 MUST send mode `0x03` for a verb whose record carries `http`, and `0x01` otherwise, on every entry
