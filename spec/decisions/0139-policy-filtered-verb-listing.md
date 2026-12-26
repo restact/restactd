@@ -71,6 +71,8 @@ live `ExecutorReaders` resolver for the principal the request authenticated as.
   so `deny_change` and `deny_surface` do not apply, and the actor sees no more than it can reach.
 - **Path-scoped sub-tokens** (ADR-0092) get `verbs: []` and the full `service` object. Their
   authority reaches no verb route.
+- **Untrusted authors.** With `RESTACT_TRUSTED_AUTHORS` set, a verb that the host would refuse to run with the principal's
+  authority is not listed to that principal, unless they own it (ADR-0227).
 - **Paused** verbs (ADR-0111 D4) are unaffected; pausing changes hook firing only. **A shadowed
   native and its upload** at one route are two entries, each decided on its own policy.
 - **`readers:<path>`** is decided per request, so a revoked read takes effect at the next one. A store

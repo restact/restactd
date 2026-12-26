@@ -9,7 +9,8 @@ summary: >-
 # ADR-0196 — Lent authority runs only code its owner wrote (restactd#2137)
 
 Which owners a lent frame may reach at all is
-[ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md).
+[ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md). With `RESTACT_TRUSTED_AUTHORS` set, the author
+must also be the lender or one the operator trusts (ADR-0227).
 
 **Status.** Accepted 2026-12-14; choices 1 to 4 below approved by Chris Byrd, 2026-12-14 · **Date:** 2026-12-14 · **Amends:** ADR-0039,
 ADR-0044, ADR-0045, ADR-0052, ADR-0060, ADR-0109, ADR-0191 · **Feature token:** none · **Driven by:** restactd#2137;
