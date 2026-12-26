@@ -5,8 +5,7 @@ summary: >-
   One principal holds at most RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL (default a quarter of the global
   wasm cap) concurrent wasm invocations per node; anonymous callers on an authenticated host share
   RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS (default half). Over the cap: 429 quota, Retry-After 1.
-  Compose, schedules and subscriptions are exempt. Open event streams have their own pair of caps under the
-  same rules. No feature token, WIT or standard change.
+  Compose, schedules and subscriptions are exempt. Event streams have their own caps under the same rules.
 ---
 # ADR-0144 - Per-principal in-flight wasm cap (restactd#1026)
 
