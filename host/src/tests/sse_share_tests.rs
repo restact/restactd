@@ -14,18 +14,13 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::principal_inflight::PrincipalInflight;
 use crate::response_budget::ResponseBudget;
-use crate::tests::read_limiter_tests::built;
+use crate::tests::read_limiter_tests::{built, mint};
 
-const SECRET: &[u8] = b"read-limiter-secret";
 const OBJECT: &str = "/act/doc";
 const HOST: &str = "/act/@host/probe";
 const SUBTREE: &str = "/act/doc?scope=subtree";
 const ACCOUNT_FULL: &str = "this account has too many event streams open on this node; close one and retry";
 const ANONYMOUS_FULL: &str = "too many event streams from unauthenticated callers are open on this node; retry later";
-
-fn mint(sub: &str) -> String {
-    crate::auth::mint_hs256(&serde_json::json!({"sub": sub, "exp": 9_999_999_999u64}), SECRET)
-}
 
 /// A state with room for `node` streams and the given shares. `authed`: HS256 configured.
 fn state(authed: bool, node: usize, account: Option<u32>, anonymous: Option<u32>) -> Arc<AppState> {
