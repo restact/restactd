@@ -50,6 +50,14 @@ test("clickable rows use data-* attributes + delegated listeners, not inline onc
   assert.ok(!/onclick="loadObject\(/.test(src), "no inline onclick=loadObject(");
 });
 
+test("an empty ACL field leaves its list out of the declaration", () => {
+  // The host refuses an empty list; a list left out keeps the default the placeholder names.
+  const acl = (read, write) => JSON.stringify(sandbox.aclFrom(read, write));
+  assert.strictEqual(acl("", " , "), "{}");
+  assert.strictEqual(acl("public, role:ed", ""), '{"read":["public","role:ed"]}');
+  assert.strictEqual(acl("", "owner"), '{"write":["owner"]}');
+});
+
 test("property-definition rows escape server-supplied values (no attribute break-out)", () => {
   // The property editor renders server-controlled declaration values (name,
   // type, default, ACL tokens) into value="" attributes; each must pass through
