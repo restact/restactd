@@ -1416,13 +1416,13 @@ nested_anchor_suite() {
 JS_FP_DROP='function invoke(i){ obj.setAt("fpd/1","k","v"); return "made"; }'
 
 foreign_policy_suite() {
-  local m="$1" AH BH c st out tag0 p all none
+  local m="$1" AH BH st tag0 all none
   AH=(-H "Authorization: Bearer $(mint alice)")
   BH=(-H "Authorization: Bearer $(mint bob)")
   all='{"read":["sub:alice"],"write":["sub:alice"],"delete":["sub:alice"]}'
   none='{"read":["sub:alice"]}'
   say "[$m] a rule on somebody else's object names all three lists"
-  # fp_refused WHAT OBJECT RULE LIST...: alice's RULE is refused, naming each LIST and not bob.
+  # fp_refused WHAT OBJECT RULE LIST...: alice's RULE is refused, naming each LIST, no list it holds, and not bob.
   fp_refused() {
     local d="$1" obj="$2" rule="$3" got det list; shift 3
     got="$(curl -gs -w '\n%{http_code}' -X PUT "${AH[@]}" -H "$JA" -d "{\"note\":\"n\",\"\$policy\":$rule}" "$B/act/$obj")"
@@ -1430,7 +1430,11 @@ foreign_policy_suite() {
     [ "$st" = 400 ] && ok "[$m] $d -> 400" || bad "[$m] $d wanted 400, got $st: $got"
     want_sub "[$m] $d: invalid-input" '"restact_code":"invalid-input"' "$got"
     det="$(jf detail <<<"$got" 2>/dev/null)"
-    for list in "$@" owner; do want_sub "[$m] $d: the detail names $list" "$list" "$det"; done
+    for list in "$@" owner; do want_sub "[$m] $d: the detail names $list" "'$list'" "$det"; done
+    for list in read write delete; do
+      case " $* " in *" $list "*) continue;; esac
+      case "$det" in *"'$list'"*) bad "[$m] $d: the detail names $list, which was sent: $det";; *) ok "[$m] $d: $list is not named";; esac
+    done
     case "$det" in *bob*) bad "[$m] $d: the detail names the object's owner: $det";; *) ok "[$m] $d: the owner is not named";; esac
   }
   code "[$m] alice creates the folder fpf" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/act/fpf"

@@ -12,7 +12,8 @@ use crate::executors::Executor;
 use crate::store::{Attrs, Store};
 use crate::tests::anchor_create_race_tests::{self as race, Ev, Out, CFG};
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, token};
+use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
+use crate::tests::grants_tests::{backends, create, token};
 use crate::tests::replay_floor_tests::{Fx, Resp};
 use crate::wasm_exec::WasmtimeExecutor;
 
@@ -61,16 +62,18 @@ fn body_of(r: &Resp) -> Value {
     serde_json::from_slice(&r.body).unwrap_or(Value::Null)
 }
 
-/// `None` when `r` is the refusal of a rule that left `lists` out on an object of `owner`'s.
+/// `None` when `r` is the refusal of a rule that left out `lists`, and only those, on an object of `owner`'s.
 fn not_the_refusal(r: &Resp, lists: &[&str], owner: &str) -> Option<String> {
     let v = body_of(r);
     let detail = v["detail"].as_str().unwrap_or_default();
     let ok = r.status == StatusCode::BAD_REQUEST
         && v["restact_code"] == "invalid-input"
-        && lists.iter().all(|l| detail.contains(l))
+        && ["read", "write", "delete"].iter().all(|l| detail.contains(&format!("'{l}'")) == lists.contains(l))
         && detail.contains("owner")
         && !detail.contains(owner);
-    (!ok).then(|| format!("wanted 400 invalid-input naming {lists:?} and not the owner, got {} {}", r.status, r.text()))
+    (!ok).then(|| {
+        format!("wanted 400 invalid-input naming only {lists:?} and not the owner, got {} {}", r.status, r.text())
+    })
 }
 
 fn written(r: &Resp) -> bool {
@@ -314,6 +317,46 @@ async fn read_alone_still_does_for_the_writers_own_object() {
         assert!(!written(&short), "[{n}] rules off, not its owner: {}", short.status);
         assert_eq!((short.status, short.text()), (full.status, full.text()), "[{n}] rules off, not its owner");
     }
+}
+
+/// A delegate is judged as the principal it acts for, not as itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegate_follows_the_rule_of_whom_it_acts_for() {
+    let mut failed = Vec::new();
+    for b in backends() {
+        let fx = fx_on(b.store.clone(), true);
+        let _scratch = b.scratch(&fx.root);
+        let folder = fx.p("folder");
+        fx.must_put(&fx.alice, &folder, &folder_rule().to_string()).await;
+        let (bobs, own) = (format!("{folder}/bobs"), format!("{folder}/own"));
+        fx.must_put(&fx.bob, &bobs, r#"{"k":"v"}"#).await;
+        fx.must_put(&fx.alice, &own, r#"{"k":"v"}"#).await;
+        // Bob acts for Alice, so the object that is his own is somebody else's here.
+        let grant = create(&fx.st, &fx.alice, BOB, json!({ "read_only": false })).await;
+        let answer = ok(xchg(&fx.st, grant["id"].as_str().expect("grant id"), &fx.bob, ACCESS_TYPE).await);
+        let delegate = answer.json["access_token"].as_str().expect("access_token").to_string();
+
+        let before = fx.stored(&bobs);
+        for (case, rule, lists) in incomplete() {
+            let r = fx.put(&delegate, &bobs, &policy_body(&rule)).await;
+            if let Some(f) = not_the_refusal(&r, lists, BOB) {
+                failed.push(format!("[{}] another's object, {case}: {f}", b.name));
+            }
+        }
+        if fx.stored(&bobs) != before {
+            failed.push(format!("[{}] another's object: the stored object changed", b.name));
+        }
+        let short = policy_body(&json!({ "read": only_alice() }));
+        for (case, path, body) in
+            [("another's object, the complete rule", &bobs, policy_body(&complete())), ("her own object", &own, short)]
+        {
+            let r = fx.put(&delegate, path, &body).await;
+            if r.status != StatusCode::NO_CONTENT {
+                failed.push(format!("[{}] {case}: {} {}", b.name, r.status, r.text()));
+            }
+        }
+    }
+    none_failed(failed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
