@@ -300,6 +300,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 - Deleting a governing anchor under `RESTACT_POLICY_INHERITANCE` reads the objects below it a few megabytes at a time. The check could hold 500 whole objects at once.
 - A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.
 - A verb reads a `shared` property that another verb of its pattern declares.
+- A verb that is running when a property's declaration changes from `instance` to `shared` reads the stored shared value. It got no value until the call ended.
 - A read of an object with many declared properties goes through the deployed verbs once, not once or twice for each property, so it takes less time on a server with many verbs.
 - With `RESTACT_QUOTA_STORAGE_BYTES` set, bytes that a call tree wrote stay charged until the call ends after a native verb deletes their object or removes the binary value, as they do after a Wasm or script verb.
 - A compile-cache write is no longer skipped because a child process that was just starting still held a copy of the released lock. A compile slot is freed at once for the same reason.

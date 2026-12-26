@@ -301,6 +301,11 @@ object, the default) or `shared` (one value on the definition ancestor). A decla
 set `final` to make a property write-once and restrict reads and writes with an ACL. When another verb declares the
 same name for the same objects, the save can be refused ([Overlapping declarations](http-api.md#overlapping-declarations)).
 
+A declaration can change while a verb runs. If the running verb meets a property that has become `shared`, `get` answers
+the stored shared value from then on, not the object's own, and a `set` or `remove` follows the new declaration. A
+write that it made to the property before the change is refused when the call commits
+([Store failures at commit](http-api.md#store-failures-at-commit)).
+
 ### A refused write of a declared property ends the call
 
 A write or removal that a declared property's `acl` (`forbidden`) or `final` (`property-final`) refuses ends
