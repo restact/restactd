@@ -16,7 +16,8 @@ use crate::tests::secret_seal_tests::{attrs, rig_with, seal_req, send, who, Opts
 use crate::tests::set_subject_tests as guest;
 use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
-/// The writes of an object, each as one request or one verb command.
+/// The writes of an object, each as one request or one verb command. The deletes are controls: an object's own
+/// `$policy` decides them whether or not it has an owner.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Op {
     Put,
@@ -184,6 +185,7 @@ async fn an_object_with_no_rule_and_no_owner_is_still_decided_as_a_creation() {
     none_failed(failed);
 }
 
+/// Control: the rule is not too strict for a host with no sign-in, where `owner` is the anonymous caller.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_sign_in_owner_admits_the_anonymous_caller_and_no_owner_is_recorded() {
     let rule = json!({ "read": ["owner"], "write": ["owner"], "delete": ["owner"] }).to_string();
@@ -362,23 +364,28 @@ async fn a_secret_slot_with_a_rule_follows_it_and_one_with_neither_is_born_close
     none_failed(failed);
 }
 
-/// The member decides, whatever it holds: a `$policy` that is no rule admits nobody.
+/// The member decides, whatever it holds: a `$policy` that is no rule answers `unavailable` to every write, below
+/// an anchor that refuses the caller too, so the anchor is not asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_object_with_no_owner_and_an_unusable_policy_admits_no_write() {
     let mut failed = Vec::new();
     for b in backends() {
-        for atomic in [false, true] {
+        for (atomic, anchored) in [(false, false), (false, true), (true, false), (true, true)] {
             let n = native(b.store.clone(), atomic);
             let _scratch = b.scratch(&n.fx.root);
+            if anchored {
+                let body = json!({ "$policy": anchor() }).to_string();
+                n.fx.must_put(&n.alice, &n.fx.root, &body).await;
+            }
             let mut i = 0;
             for policy in [Value::Null, json!(5), json!("{")] {
                 for op in OPS {
                     i += 1;
-                    let at = format!("[{} atomic={atomic}] $policy {policy}, {op:?}", b.name);
+                    let at = format!("[{} atomic={atomic} anchored={anchored}] $policy {policy}, {op:?}", b.name);
                     let target = n.fx.p(&format!("t{i}"));
                     let before = plant(n.fx.st.store.as_ref(), &target, &json!({ "$policy": policy, "note": "0" }));
                     let got = write(&n, op, "bob", &target, &n.fx.p(&format!("h{i}"))).await;
-                    if got.0 {
+                    if got.0 || !got.1.contains("unavailable") {
                         failed.push(format!("{at}: {got:?}"));
                     }
                     effect(&at, op, false, &before, &n.fx.stored(&target), &mut failed);
@@ -389,6 +396,7 @@ async fn an_object_with_no_owner_and_an_unusable_policy_admits_no_write() {
     none_failed(failed);
 }
 
+/// Control: an administrative reown records an owner and keeps the rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_administrative_reown_gives_an_object_with_a_rule_an_owner() {
     for b in backends() {
