@@ -350,18 +350,27 @@ impl Fx {
     async fn get(&self, who: Option<&str>, path: &str) -> Resp {
         self.call("GET", path, who, None, "").await
     }
+    /// The token that reads `path`: its owner's, since an object without a rule is read by no one else.
+    fn reader(&self, path: &str) -> &str {
+        let owner = self.stored(path).and_then(|m| m.get("$owner").cloned());
+        if owner.as_ref().and_then(Value::as_str) == Some("bob") {
+            &self.bob
+        } else {
+            &self.alice
+        }
+    }
     async fn members(&self, path: &str) -> Value {
-        let r = self.get(Some(&self.alice), path).await;
+        let r = self.get(Some(self.reader(path)), path).await;
         assert_eq!(r.status, StatusCode::OK, "GET {path}: {}", r.body);
         serde_json::from_str(&r.body).unwrap_or_else(|e| panic!("GET {path} is not JSON ({e}): {}", r.body))
     }
     async fn prov(&self, path: &str) -> Value {
-        let r = self.get(Some(&self.alice), &format!("{path}?meta=provenance")).await;
+        let r = self.get(Some(self.reader(path)), &format!("{path}?meta=provenance")).await;
         assert_eq!(r.status, StatusCode::OK, "provenance {path}: {}", r.body);
         serde_json::from_str(&r.body).expect("provenance json")
     }
     async fn etag(&self, path: &str) -> String {
-        let r = self.get(Some(&self.alice), path).await;
+        let r = self.get(Some(self.reader(path)), path).await;
         assert_eq!(r.status, StatusCode::OK, "GET {path}: {}", r.body);
         r.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from).expect("an ETag")
     }
@@ -405,7 +414,7 @@ impl Fx {
             serde_json::from_str(&self.get(Some(&self.alice), &self.p("hits")).await.body).unwrap_or(Value::Null);
         let key = path.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         let n = |p: &str| hits[format!("{p}{key}")].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let exists = self.get(Some(&self.alice), path).await.status == StatusCode::OK;
+        let exists = self.get(Some(self.reader(path)), path).await.status == StatusCode::OK;
         Trace {
             change_events: count("onChange"),
             create_events: count("onCreate"),
@@ -658,7 +667,7 @@ async fn vr_remove_on_a_free_path_is_not_found_and_creates_nothing() {
         let foreign = fx.run("bob", "run", &seed, &format!("rmat {there} a"));
         assert_eq!(code(&foreign[0]), "not-found", "[{n}] remove-at with no object: {foreign:?}");
         for p in [&here, &there] {
-            assert_eq!(fx.get(Some(&fx.alice), p).await.status, StatusCode::NOT_FOUND, "[{n}] {p} was not created");
+            assert_eq!(fx.get(Some(&fx.bob), p).await.status, StatusCode::NOT_FOUND, "[{n}] {p} was not created");
             assert!(fx.stored(p).is_none(), "[{n}] {p} has no stored record");
         }
     }
@@ -681,11 +690,7 @@ async fn vr_set_then_remove_on_a_fresh_object_creates_nothing() {
                 ["ok", "ok", "<none>"],
                 "[{n}] the removal sees the buffered set and the read sees it gone"
             );
-            assert_eq!(
-                fx.get(Some(&fx.alice), &fresh).await.status,
-                StatusCode::NOT_FOUND,
-                "[{n}] nothing was created"
-            );
+            assert_eq!(fx.get(Some(&fx.bob), &fresh).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
             assert!(fx.stored(&fresh).is_none(), "[{n}]");
             let t = fx.trace(&fresh).await;
             assert_eq!((t.change_events, t.create_events), (0, 0), "[{n}] no event: {t:?}");
@@ -720,7 +725,7 @@ async fn vr1487_a_bound_set_then_remove_leaves_no_object_in_view() {
                 "[{n}] control: an untouched free path answers not-found: {control:?}"
             );
             for p in [&tomb, &untouched] {
-                assert_eq!(fx.get(Some(&fx.alice), p).await.status, StatusCode::NOT_FOUND, "[{n}] {p} was not created");
+                assert_eq!(fx.get(Some(&fx.bob), p).await.status, StatusCode::NOT_FOUND, "[{n}] {p} was not created");
                 assert!(fx.stored(p).is_none(), "[{n}] {p} has no stored record");
             }
         }
@@ -749,7 +754,7 @@ async fn vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creat
             assert_eq!(&out[..4], ["ok", "ok", "ok", "ok"], "[{n}] {out:?}");
             assert_eq!(code(&out[4]), "not-found", "[{n}] every buffered property was removed: {out:?}");
             assert_eq!(out[5], "<none>", "[{n}] {out:?}");
-            assert_eq!(fx.get(Some(&fx.alice), &o).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
+            assert_eq!(fx.get(Some(&fx.bob), &o).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
             assert!(fx.stored(&o).is_none(), "[{n}]");
             let t = fx.trace(&o).await;
             assert_eq!((t.change_events, t.create_events), (0, 0), "[{n}] no event: {t:?}");
@@ -787,7 +792,7 @@ async fn vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view(
         assert_eq!(code(&out[2]), "not-found", "[{n}] the buffered set and removal cancel: {out:?}");
         assert_eq!(code(&out[3]), "not-found", "[{n}] control: an untouched free path: {out:?}");
         for q in [&p, &untouched] {
-            assert_eq!(fx.get(Some(&fx.alice), q).await.status, StatusCode::NOT_FOUND, "[{n}] {q} was not created");
+            assert_eq!(fx.get(Some(&fx.bob), q).await.status, StatusCode::NOT_FOUND, "[{n}] {q} was not created");
             assert!(fx.stored(q).is_none(), "[{n}] {q}");
         }
     }
@@ -817,7 +822,7 @@ async fn vr1487_atomic_a_foreign_path_follows_its_remaining_properties() {
         );
         assert_eq!(&out[..4], ["ok", "ok", "ok", "ok"], "[{n}] {out:?}");
         assert_eq!(code(&out[4]), "not-found", "[{n}] every buffered property was removed: {out:?}");
-        assert_eq!(fx.get(Some(&fx.alice), &gone).await.status, StatusCode::NOT_FOUND, "[{n}] the commit creates none");
+        assert_eq!(fx.get(Some(&fx.bob), &gone).await.status, StatusCode::NOT_FOUND, "[{n}] the commit creates none");
         assert!(fx.stored(&gone).is_none(), "[{n}]");
     }
 }
@@ -866,7 +871,7 @@ async fn vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create() {
         );
         assert_eq!(fx.members(&foreign).await, json!({"a":"1"}), "[{n}]");
         assert_eq!(
-            fx.get(Some(&fx.alice), &bound).await.status,
+            fx.get(Some(&fx.bob), &bound).await.status,
             StatusCode::NOT_FOUND,
             "[{n}] the bound path was not created"
         );
@@ -881,7 +886,7 @@ async fn vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create() {
     assert_eq!(&out[..2], ["ok", "ok"], "{out:?}");
     assert_eq!(out[2], "ok", "a later foreign creation fits the cap: {out:?}");
     assert_eq!(fx.members(&q).await, json!({"a":"1"}));
-    assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND, "the cancelled path was not created");
+    assert_eq!(fx.get(Some(&fx.bob), &p).await.status, StatusCode::NOT_FOUND, "the cancelled path was not created");
 }
 
 /// The same cancelled foreign path, then the bound creation.
@@ -942,7 +947,7 @@ async fn vr1487_cap_a_recreated_bound_path_is_counted_again() {
         assert_eq!(code(&out[3]), "quota", "[{n}] the re-creation is the second creation: {out:?}");
         assert_eq!(fx.members(&foreign).await, json!({"a":"1"}), "[{n}] the foreign creation commits");
         assert_eq!(
-            fx.get(Some(&fx.alice), &bound).await.status,
+            fx.get(Some(&fx.bob), &bound).await.status,
             StatusCode::NOT_FOUND,
             "[{n}] the bound path was not created"
         );
@@ -956,7 +961,7 @@ async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bou
     assert_eq!(&out[..3], ["ok", "ok", "ok"], "{out:?}");
     assert_eq!(code(&out[3]), "quota", "{out:?}");
     assert_eq!(fx.members(&bound).await, json!({"n":"1"}));
-    assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(fx.get(Some(&fx.bob), &p).await.status, StatusCode::NOT_FOUND);
 }
 
 async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_another_foreign_creation() {
@@ -966,7 +971,7 @@ async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_anoth
     assert_eq!(&out[..3], ["ok", "ok", "ok"], "{out:?}");
     assert_eq!(code(&out[3]), "quota", "{out:?}");
     assert_eq!(fx.members(&q).await, json!({"a":"1"}));
-    assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(fx.get(Some(&fx.bob), &p).await.status, StatusCode::NOT_FOUND);
 }
 
 #[test]
@@ -999,11 +1004,7 @@ async fn vr_bound_remove_of_a_shared_name_clears_the_shared_state() {
             "[{n}] the shared value is gone for every instance"
         );
         assert_eq!(fx.run("bob", "run", &o2, "get cnt"), ["<none>"], "[{n}]");
-        assert_eq!(
-            fx.get(Some(&fx.alice), &free).await.status,
-            StatusCode::NOT_FOUND,
-            "[{n}] and no object was created"
-        );
+        assert_eq!(fx.get(Some(&fx.bob), &free).await.status, StatusCode::NOT_FOUND, "[{n}] and no object was created");
         // Removing a shared name that holds nothing is a no-op success.
         assert_eq!(fx.run("bob", "run", &free, "rm cnt"), ["ok"], "[{n}]");
     }
@@ -1545,7 +1546,7 @@ async fn vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal() {
         res.expect("the invocation succeeds: a deleted target is not a refusal");
         assert_eq!(fx.members(&home).await, json!({"k":"v0"}), "[{n}] the rest of the write set committed");
         assert_eq!(
-            fx.get(Some(&fx.alice), &other).await.status,
+            fx.get(Some(&fx.bob), &other).await.status,
             StatusCode::NOT_FOUND,
             "[{n}] and the removal did not resurrect the object"
         );

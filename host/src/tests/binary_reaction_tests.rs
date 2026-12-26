@@ -172,6 +172,10 @@ impl Fx {
                 r.body
             );
         }
+        // Public read handed down, so bob's hooks may read objects stored without a rule of their own.
+        let folder =
+            r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":["read"]}}"#;
+        fx.must_put_json(&fx.alice, &fx.root, folder).await;
         fx.hooks().await;
         fx
     }

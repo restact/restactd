@@ -263,7 +263,10 @@ impl Fx {
 
     /// Carol creates `path`, which fires the `onCreate` hook if one resolves and is not paused.
     async fn create(&self, path: &str) {
-        assert_eq!(self.put_obj("carol", path).await, StatusCode::CREATED, "carol creates {path}");
+        // Public read, because a hook runs only for an object its registrant may read.
+        let body = r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        let r = raw(&self.st, "PUT", &format!("/act/{path}"), Some(&self.carol), Some("application/json"), body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "carol creates {path}: {}", r.text);
     }
 
     /// What a verb owned by `owner` sees for `caller` under this fixture's key.
@@ -1077,7 +1080,11 @@ async fn reown_unblocks_a_strict_binding_root() {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = b.store.clone();
         let fx = Fx::with_state(with_reown_policy(Arc::new(st), &["sub:op"]), &runner, None);
-        assert_eq!(fx.put_obj("bob", &fx.acme).await, StatusCode::CREATED, "[{n}] bob creates the root");
+        // Public read, so alice's refusal is the binding's and not a hidden object.
+        let body = r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        let url = format!("/act/{}", fx.acme);
+        let made = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), body).await;
+        assert_eq!(made.status, StatusCode::CREATED, "[{n}] bob creates the root: {}", made.text);
         let route = format!("{}:av", fx.acme);
         let before = fx.deploy("alice", &route, &marker(&fx.tag, "a", 1), "").await;
         assert_eq!(
@@ -3052,7 +3059,9 @@ async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
         let st = with_reown_policy(state_on(b.store.clone()), &["sub:op"]);
         let (alice, bob, carol, op) = (token("alice"), token("bob"), token("carol"), token("op"));
         let path = format!("ws{}/c5", new_tag());
-        let r = raw(&st, "PUT", &format!("/act/{path}"), Some(&alice), Some("application/json"), r#"{"k":"v"}"#).await;
+        // Bob and carol read it before they own it.
+        let made = r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        let r = raw(&st, "PUT", &format!("/act/{path}"), Some(&alice), Some("application/json"), made).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         let tag_of = |who: String| {
             let (st, path) = (st.clone(), path.clone());

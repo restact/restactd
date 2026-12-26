@@ -58,11 +58,11 @@ impl Cfg {
         Cfg { atomic: on, ..self }
     }
     fn guard_expected(&self) -> bool {
-        self.auth && (self.binding.is_coupled() || self.inheritance)
+        self.auth
     }
 }
 
-/// The guard-on configurations: the two ways the switch comes on.
+/// Implicit binding and folder rules on or off both guard; so does strict binding.
 const ON: [Cfg; 2] = [Cfg::INHERIT, Cfg::STRICT];
 
 struct Sink;
@@ -269,7 +269,7 @@ async fn discovery_advertises_the_guard_token_exactly_when_the_switch_is_on() {
     let cases = [
         (Cfg::INHERIT, true),
         (Cfg::STRICT, true),
-        (Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, false),
+        (Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, true),
         (Cfg { binding: ObjectBinding::Strict, inheritance: false, atomic: false, auth: false }, false),
         (Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: false }, false),
     ];
@@ -374,13 +374,12 @@ fn discovery_advertises_guard_create_anonymous_cases() {
     );
 }
 
-async fn the_guard_is_off_when_its_premise_is_gone() {
-    // Implicit binding with inheritance off: anyone may already deploy anywhere, so nothing is closed.
-    let off = Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true };
+async fn the_guard_follows_authentication_alone() {
+    // Implicit binding with folder rules off: an object without a rule is its owner's, so a claim above it is refused.
+    let flat = Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true };
     // No authentication: every writer is the same principal.
     let anon = Cfg { binding: ObjectBinding::Strict, inheritance: true, atomic: false, auth: false };
-    for cfg in [off, anon] {
-        assert!(!cfg.guard_expected());
+    for (cfg, want) in [(flat, StatusCode::CONFLICT), (anon, StatusCode::CREATED)] {
         for b in backends() {
             let n = b.name;
             let st = state(b.store.clone(), cfg, None);
@@ -391,7 +390,7 @@ async fn the_guard_is_off_when_its_premise_is_gone() {
             } else {
                 raw(&st, "PUT", &format!("/act/{t}/a"), None, Some("application/json"), r#"{"k":"v"}"#).await
             };
-            assert_eq!(r.status, StatusCode::CREATED, "[{n}] guard off (auth {}): {}", cfg.auth, r.text);
+            assert_eq!(r.status, want, "[{n}] auth {}: {}", cfg.auth, r.text);
         }
     }
 }
@@ -438,7 +437,7 @@ async fn a_secret_mount_create_above_a_foreign_descendant_is_refused() {
 fn the_guard_premise_create_mount_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
-        the_guard_is_off_when_its_premise_is_gone,
+        the_guard_follows_authentication_alone,
         a_blob_create_above_a_foreign_descendant_is_refused,
         a_secret_mount_create_above_a_foreign_descendant_is_refused,
     );
@@ -1291,8 +1290,9 @@ async fn a_hook_fired_by_an_exempt_create_is_not_itself_exempt() {
         // The operator's own create is exempt (alice owns something below it).
         let x = format!("{t}/x");
         seed(&st, &format!("{x}/c"), Some("alice"));
-        let r = call(&st, "PUT", &format!("/act/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#)
-            .await;
+        // Public read, because carol's hook runs only for an object she may read.
+        let body = r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        let r = call(&st, "PUT", &format!("/act/{x}"), Some("op"), &[SIGNAL], Some("application/json"), body).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] the exempt create: {}", r.text);
         let mut seen = String::new();
         for _ in 0..100 {

@@ -289,7 +289,9 @@ impl Fx {
     /// An object of alice's with two verbs, each declaring one of its members.
     async fn fixture(&self) -> Object {
         let path = format!("{}/o", self.root);
-        self.put(&self.who.alice, &path, content()).await;
+        let mut body = content();
+        body["$policy"] = json!({"read": ["public"], "write": ["owner"], "delete": ["owner"]});
+        self.put(&self.who.alice, &path, body).await;
         let verbs = [(format!("{path}:first"), "secret"), (format!("{path}:second"), "other")];
         for (route, member) in &verbs {
             self.verb(route, member).await;
@@ -1049,7 +1051,8 @@ async fn an_object_created_again_is_deleted_by_the_rules_for_an_existing_object(
         assert_eq!(r.json["restact_code"], json!("ancestor-claim"), "[{n}] {}", r.text);
         assert!(!fx.exists(&path), "[{n}] a refused create stores nothing");
         // A create under implicit binding, without the guard, leaves the object and the verbs with two owners.
-        let r = send(&fx.imp, "PUT", &uri, &fx.who.bob, body_json(&json!({"k": "w"}))).await;
+        let body = json!({"k": "w", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}});
+        let r = send(&fx.imp, "PUT", &uri, &fx.who.bob, body_json(&body)).await;
         assert!(r.status.is_success(), "[{n}] setup create: {} {}", r.status, r.text);
         for (who, tok) in [("alice", &fx.who.alice), ("bob", &fx.who.bob)] {
             let r = send(&guarded, "DELETE", &uri, tok, None).await;
