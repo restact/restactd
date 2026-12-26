@@ -51,6 +51,7 @@ fn build_worker_executor(
         open_worker_executor(location, hook_allowance, object_cap, storage_cap, wasi_limits, identity, loaded_bound)?;
     // A worker holds no cache key and compiles nothing; without a channel its loads answer `internal` (ADR-0180 D5).
     exec.require_artifact_channel();
+    exec.install_publish_default(crate::policy::PublishList::default_from_env().map_err(anyhow::Error::msg)?);
     Ok(exec)
 }
 
@@ -608,6 +609,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let unknown_outcome = marks.unknown_outcome;
         let property_refused = marks.property_refused;
         let store_fault = reply_store_fault(restore_fault, marks.store_fault, &req.root, result.is_err());
+        exec.judge_held_publishes();
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();

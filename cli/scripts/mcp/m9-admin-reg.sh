@@ -879,7 +879,21 @@ run_verb_admin_round() {
     bad "a second partial policy write clobbered another action. before=$PBEFORE after=$PAFTER: $BODY"
   fi
 
-  # --- a key the host would silently ignore is refused, never reported as success ---
+  # --- invokerVia: set, shown by get_verb, and no other key moves ---
+  PBEFORE=$PAFTER
+  call set_verb_policy '{"object":"demo","verb":"adm","policy":{"invokerVia":["sub:site"]}}'
+  if tool_ok; then call get_verb '{"object":"demo","verb":"adm"}'; fi
+  if printf '%s' "$BODY" | jq -e --argjson p "$PBEFORE" '
+      .result.isError != true and (.result.structuredContent.policy
+        | ([.invokerVia]|flatten) == ["sub:site"] and ([.read]|flatten) == $p.read
+          and ([.execute]|flatten) == $p.execute and ([.write]|flatten) == $p.write)
+    ' >/dev/null 2>&1; then
+    ok "set_verb_policy {invokerVia} is stored, get_verb shows it, and the actions are unchanged"
+  else
+    bad "invokerVia should round-trip through set_verb_policy and get_verb: $BODY"
+  fi
+
+  # --- a key outside the closed set is refused, never reported as success ---
   PBEFORE=$(npolicy_of demo:adm)
   local BADKEY
   for BADKEY in exec executes Execute 'execute '; do
@@ -1530,5 +1544,5 @@ run_deploys_off_delete_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_override_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round run_deploys_off_delete_round"
-MCP_EXPECT_ROWS=181
+MCP_EXPECT_ROWS=182
 summary

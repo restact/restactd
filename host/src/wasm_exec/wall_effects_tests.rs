@@ -187,6 +187,8 @@ fn set_subject_at_after_the_wall_writes_nothing() {
 #[test]
 fn publish_after_the_wall_emits_no_event() {
     let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    // The topic is stored before the tap opens, so the tap never sees its onCreate.
+    seed(&exec, "ws/topic", &[("k", "v")]);
     let mut tap = exec.ctx().event_bus.tap_subscribe();
     let mut st = bound_frame(&exec);
     st.effective.event = true;
@@ -382,6 +384,8 @@ fn a_native_remove_at_after_the_wall_is_a_timeout_and_removes_nothing() {
 #[test]
 fn a_native_publish_after_the_wall_is_a_timeout_and_emits_no_event() {
     let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    // The topic is stored before the tap opens, so the tap never sees its onCreate.
+    seed(&exec, "ws/topic", &[("k", "v")]);
     let mut tap = exec.ctx().event_bus.tap_subscribe();
     let mut st = bound_frame(&exec);
     st.effective.event = true;

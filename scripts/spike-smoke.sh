@@ -1330,7 +1330,7 @@ check_json "pv:homeView tagged role view" \
   "$B/.well-known/restact"
 # identity.invoker() (ADR-0084): the frame-originator accessor, deny-by-default
 # behind a deploy-time grant. Just the discovery token here — the full grant
-# matrix (unswitched-equals-subject, non-re-anchor, ungranted -> none, per-frame
+# matrix (unswitched-equals-subject, non-re-anchor, ungranted -> 403, per-frame
 # grant, the descriptor field) is in-crate + conformance coverage.
 check_body "discovery advertises identity-invoker" "identity-invoker" "$B/.well-known/restact"
 check_code "anonymous groups -> 200 (empty)" 200 -X POST --data-binary 'groups' "$B/act/who:me"

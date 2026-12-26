@@ -89,8 +89,13 @@ fn object_binding_token_is_absent_on_an_unconfigured_open_host() {
 
 // ---- restact#424: one parse for RESTACT_DISABLE_EVENTS --------------------------------------
 
-const EVENT_TOKENS: &[&str] =
-    &["event-subscriptions", "verb-subscriptions", "verb-subscriptions-read-gate", "targeted-invalidation"];
+const EVENT_TOKENS: &[&str] = &[
+    "event-subscriptions",
+    "event-publish-policy",
+    "verb-subscriptions",
+    "verb-subscriptions-read-gate",
+    "targeted-invalidation",
+];
 
 fn disable_events_is_parsed_one_way_and_discovery_follows_it() {
     // Values the shared switch parser reads as ON: eventing is off, so no event token is advertised.

@@ -188,10 +188,12 @@ pub(crate) fn override_options(dv: &DeployedVerb, copy: &OverrideWrite) -> Deplo
         data_properties: _,
         runs_as_owner: _,
         invoker_grant: _,
+        invoker_via: _,
         elevated: _,
         paused: _,
         owner_authored: _,
         code_writer: _,
+        anonymous_code: _,
         code_fault: _,
         native: _,
     } = dv;
@@ -638,6 +640,12 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(op, v).map(|dv| dv.policy.clone())
     }
 
+    /// The accounts the resolved verb's policy lists in `invokerVia` (ADR-0084 rule 7).
+    pub fn invoker_via(&self, route: &str) -> Vec<String> {
+        let (op, v) = split_route(route);
+        self.ctx.registry.resolve(op, v).map(|dv| dv.invoker_via.clone()).unwrap_or_default()
+    }
+
     /// What a `PUT :verb/code` at `route` writes. Decided from the stored record, since the registry holds
     /// natives and can lag the store; `None` when the two disagree about the exact route.
     pub fn code_target(&self, route: &str) -> std::io::Result<Option<CodeTarget>> {
@@ -925,17 +933,18 @@ impl WasmtimeExecutor {
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
-        self.set_policy_hinted(route, policy, deployed_by, via, None)
+        self.set_policy_hinted(route, policy, None, deployed_by, via, None)
     }
 
     /// [`Self::set_policy`] with the component its plan compiled under the scheduler. With a plan the stored
     /// code is neither read nor compiled here: the carried component is checked against the record's digest,
     /// and a mismatch is the write's race. `None` when no definition is at exactly `route`: an inherited one is
-    /// never copied there (ADR-0215 D9).
+    /// never copied there (ADR-0215 D9). `invoker_via` replaces the verb's `invokerVia` list; `None` keeps it.
     pub fn set_policy_hinted(
         &self,
         route: &str,
         policy: Policy,
+        invoker_via: Option<Vec<String>>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
         hint: Option<PreparedReplace>,
@@ -989,7 +998,7 @@ impl WasmtimeExecutor {
                         },
                     },
                     Some(bound),
-                    EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
+                    EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone(), invoker_via),
                 )
                 .map(|_| ()),
             );
@@ -1046,7 +1055,7 @@ impl WasmtimeExecutor {
                     &dv.sha256,
                     prepared,
                     opts,
-                    EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
+                    EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone(), invoker_via),
                 )
                 .map(|_| ()),
             );
@@ -1065,7 +1074,7 @@ impl WasmtimeExecutor {
                 &bytes,
                 prepared,
                 opts,
-                EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
+                EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone(), invoker_via),
                 None,
             )
             .map(|_| ()),
@@ -1471,7 +1480,7 @@ impl WasmtimeExecutor {
     /// ADR-0111 D3: reown ONE verb, `from` -> `to`, in a single deployment-record write. The
     /// caller holds the per-verb critical section. The record is read from the STORE, never the
     /// node-local registry, so a stale registry cannot re-persist a pre-reown owner. Sets
-    /// `owner`, clears `runs_as_owner` and `invoker_grant`, and pauses a lifecycle hook.
+    /// `owner`, clears `runs_as_owner`, `invoker_grant` and `invoker_via`, and pauses a lifecycle hook.
     /// Policy actions, `deployed_by` and history are untouched (no `apply_history`).
     pub fn reown(
         &self,
@@ -1662,6 +1671,12 @@ impl WasmtimeExecutor {
             }
         }
         owners
+    }
+
+    /// A worker's second look (ADR-0223 D9): after its commits, drop each queued event that what is stored
+    /// now refuses.
+    pub(crate) fn judge_held_publishes(&self) {
+        self.ctx.event_bus.retain_held(|topic, who| self.ctx.check_publish(topic, who, false).is_ok());
     }
 
     /// Hook usage recorded by a worker's ledger, drained (see `Quotas::for_worker`).

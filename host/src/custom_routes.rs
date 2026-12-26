@@ -190,7 +190,8 @@ impl RouteExecutor {
         let _admitted = self.admit()?;
         self.inner.invoke(route, required, principal, input).map_err(route_error)
     }
-    /// The resolved verb's kind (function/action), or `None` if no verb resolves.
+    /// The resolved verb's kind (function/action), or `None` if no verb resolves. While an operator reset runs,
+    /// `None` does not show that the verb is not deployed.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         self.inner.resolve_kind(route)
     }

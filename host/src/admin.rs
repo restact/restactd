@@ -175,15 +175,15 @@ pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: Hea
         let st2 = st.clone();
         let wiped = tokio::task::spawn_blocking(move || {
             crate::store::test_pause("RESTACT_TEST_RESET_PAUSE_DIR");
-            st2.exec.reset()?;
-            // RegState may hold a store handle distinct from the executor's (the
-            // test harness does); clear it through its own handle — idempotent with
-            // the executor's wipe when they share one store.
-            st2.regs.clear();
-            Ok::<_, crate::wasm_exec::InvokeError>(())
+            // Look-ups that find nothing are refused from here until the reseed has ended.
+            let mark = st2.reset_gate.mark();
+            // No schedule or subscription is written while the store is wiped, and after a wipe that fails
+            // the registry runs only what the store still holds.
+            st2.regs.wipe_under_writer(|| st2.exec.reset())?;
+            Ok::<_, crate::wasm_exec::InvokeError>(mark)
         })
         .await;
-        match wiped {
+        let mark = match wiped {
             // The log says what is left; the client gets a fixed text.
             Ok(Err(e)) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "reset failed: {e:?}");
@@ -203,8 +203,8 @@ pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: Hea
                     ROUTE,
                 ))
             }
-            Ok(Ok(())) => {}
-        }
+            Ok(Ok(mark)) => mark,
+        };
         // Fresh idempotency cache + operations table behind the SharedState seam (both
         // attacker-influenced; entries vanishing mid-flight is already tolerated by
         // their consumers). The op COUNTER survives so async op ids stay unique.
@@ -216,6 +216,7 @@ pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: Hea
         // box with them, and the permits keep a verb from running against a half-seeded registry.
         let st3 = st.clone();
         let seeded = tokio::task::spawn_blocking(move || {
+            let _mark = mark;
             let turn = match lease {
                 Some(l) => crate::bootstrap::CompileTurn::Reseed(l),
                 None => crate::bootstrap::CompileTurn::Boot,

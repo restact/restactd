@@ -13,12 +13,32 @@
       }
     },
     "schemas": {
+      "GreetBody": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "GreetOptions": {
         "description": "Optional greeting modifiers.",
         "properties": {
           "loud": {
             "description": "Shout the greeting in capitals.",
             "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "GreetResult": {
+        "properties": {
+          "greeting": {
+            "type": "string"
           }
         },
         "type": "object"
@@ -76,6 +96,63 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/act/demo/{id}:greet": {
+      "get": {
+        "operationId": "demoItemGreet",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GreetBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GreetResult"
+                }
+              }
+            },
+            "description": "The greeting."
+          }
+        },
+        "summary": "Greet a caller by name.",
+        "x-restact-verb": {
+          "binding": "entity",
+          "capabilities": {
+            "interfaces": [
+              "rest-act:plugin/host"
+            ],
+            "maxDurationSeconds": 1,
+            "networkAccess": "none",
+            "sideEffects": [],
+            "world": "plugin"
+          },
+          "description": "Return a greeting for the given name.",
+          "kind": "function",
+          "name": "greet",
+          "properties": [
+            "code"
+          ],
+          "sourceMediaType": "text/javascript"
+        }
+      }
+    },
     "/act/demo:greet": {
       "get": {
         "operationId": "demoGreet",
@@ -103,12 +180,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "properties": {
-                    "greeting": {
-                      "type": "string"
-                    }
-                  },
-                  "type": "object"
+                  "$ref": "#/components/schemas/GreetResult"
                 }
               }
             },

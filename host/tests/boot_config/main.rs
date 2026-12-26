@@ -29,6 +29,7 @@ mod jwt_max_ttl_boot;
 mod loaded_components_boot_1393;
 mod policy_unknown_member_boot;
 mod public_origin_1863;
+mod publish_list_boot;
 mod root_deploy_operator_only_boot;
 mod seed_inherit_form_boot;
 mod storage_quota_183;

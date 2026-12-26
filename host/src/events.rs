@@ -765,6 +765,8 @@ pub struct EventBus {
     /// When `Some`, publishes are RECORDED here instead of fanned out (the
     /// process-isolation worker path); the parent drains + republishes them.
     capture: Mutex<Option<Vec<CapturedEvent>>>,
+    /// A worker's events to judge again after its commit, by place in `capture` and in that order.
+    held: Mutex<Vec<(usize, std::sync::Arc<crate::policy::Publishing>)>>,
     /// A worker's record of what it stamped `pending` and the parent epoch that qualifies it (ADR-0158 D11).
     pending: Mutex<PendingMarks>,
     /// A worker's copy of whether the parent's bus keeps history past the process (see `persists_history`).
@@ -887,6 +889,7 @@ impl EventBus {
             total_max_bytes,
             chan_cap: 256,
             capture: Mutex::new(None),
+            held: Mutex::new(Vec::new()),
             pending: Mutex::new(PendingMarks::default()),
             parent_persists: std::sync::atomic::AtomicBool::new(false),
             durable: None,
@@ -984,6 +987,7 @@ impl EventBus {
     /// are recorded for the parent to republish, not fanned out.
     pub fn start_capture(&self) {
         *self.capture.lock_safe() = Some(Vec::new());
+        self.held.lock_safe().clear();
     }
 
     /// Name the parent's epoch, which a worker's `pending` marks carry (ADR-0158 D11).
@@ -1112,6 +1116,46 @@ impl EventBus {
     /// verb's, which is what the parent holds to the per-invocation total and caps.
     pub fn publish_by_verb(&self, topic: &str, name: &str, data: &str) -> Event {
         self.publish_inner(topic, name, data, None, true, false).0
+    }
+
+    /// [`Self::publish_by_verb`] for an event to judge again after the commit (ADR-0223 D9): a worker notes who
+    /// published it beside the capture, never on the wire. A bus that does not capture publishes as usual.
+    pub(crate) fn publish_held(
+        &self,
+        topic: &str,
+        name: &str,
+        data: &str,
+        who: std::sync::Arc<crate::policy::Publishing>,
+    ) {
+        if let Some(cap) = self.capture.lock_safe().as_mut() {
+            self.held.lock_safe().push((cap.len(), who));
+            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), true, None));
+            return;
+        }
+        self.publish_by_verb(topic, name, data);
+    }
+
+    /// Drop each held event `admits` refuses, before the capture is drained.
+    pub(crate) fn retain_held(&self, admits: impl Fn(&str, &crate::policy::Publishing) -> bool) {
+        let held = std::mem::take(&mut *self.held.lock_safe());
+        if held.is_empty() {
+            return;
+        }
+        // No lock is held while `admits` reads the store.
+        let Some(events) = self.capture.lock_safe().take() else {
+            return;
+        };
+        let mut held = held.into_iter().peekable();
+        let kept = events
+            .into_iter()
+            .enumerate()
+            .filter(|(i, e)| match held.next_if(|(at, _)| at == i) {
+                Some((_, who)) => admits(&e.0, &who),
+                None => true,
+            })
+            .map(|(_, e)| e)
+            .collect();
+        *self.capture.lock_safe() = Some(kept);
     }
 
     /// Publish an `onDelete` event carrying the object's pre-delete read set (ADR-0159), otherwise

@@ -39,8 +39,9 @@ pub(crate) async fn serve(
     if governed_creation_refused() {
         return Err(BootError::refused("RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"));
     }
-    // A custom route under `/act` would shadow the object plane: refuse to start.
-    if let Err(e) = builder.check_routes() {
+    // A custom route under `/act` would shadow the object plane, and a native verb's bad `invokerVia` list is
+    // never read as a shorter one: refuse to start.
+    if let Err(e) = builder.check_routes().and_then(|()| builder.check_native_verbs()) {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }
@@ -272,6 +273,14 @@ pub(crate) async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }
+    // The default publish list is checked with eventing disabled too, so a bad value never waits for the switch.
+    let publish_default = match crate::policy::PublishList::default_from_env() {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
             if !on {
@@ -372,6 +381,7 @@ pub(crate) async fn serve(
     wexec.set_ancestry_guard(ancestry_guard);
     wexec.set_object_binding(object_binding);
     wexec.set_verb_cap(verb_cap);
+    wexec.install_publish_default(publish_default);
     wexec.set_source_validate_wall_ms(source_validate_wall_ms);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets

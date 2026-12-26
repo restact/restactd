@@ -576,6 +576,7 @@ fn b6c1_durable_persist_failure_stderr_byte_identical() {
         ),
         201
     );
+    assert_eq!(host.put_json("/act/b6c1/durtopic", r#"{}"#), 201);
     // Baseline: durability on, nothing broken yet — no persist-failure line.
     assert_eq!(host.post_route("b6c1d:pub", ""), 200);
     host.settle();
@@ -710,6 +711,7 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
         ),
         201
     );
+    assert_eq!(host.put_json("/act/b6c1/durtopicj", r#"{}"#), 201);
     assert_eq!(host.post_route("b6c1dj:pub", ""), 200);
     host.settle();
     let state_dir = host.data.path().join("store").join("state");
@@ -834,6 +836,7 @@ fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
         ),
         201
     );
+    assert_eq!(host.put_json("/act/b6c1/durtopice", r#"{}"#), 201);
     assert_eq!(host.post_route("b6c1de:pub", ""), 200);
     host.settle();
     let state_dir = host.data.path().join("store").join("state");

@@ -19,6 +19,8 @@
 #       until the key is placed, after which the identifiers are the ones read before;
 #   (7b) an online reset keeps the key id: reset, checkpoint, restore beside a different key still refuses, the same key boots;
 #   (8) set-subject names the caller for a prop: matcher, which a pairwise subject written with set cannot do;
+#   (10) invoker() below another owner's runs_as=owner switch is 403 unless the called verb lists that account in
+#       invokerVia (ADR-0084), pairwise and under RESTACT_IDENTITY_DISCLOSE_REAL;
 #   (9) native verbs read what a guest reads (RESTACT_DEMO_NATIVE=1): the demo `sys:objects` answers the caller's
 #       pairwise identifier over owner `anonymous`, an uploaded verb that composes it never reads the real name,
 #       and a disclosing host answers the real name on both paths. Under ISO=1 the whole tree runs in the worker.
@@ -483,6 +485,71 @@ consent_matrix() {
 
 consent_matrix "in-process" ""
 consent_matrix "process" 1
+
+# --- invoker() and the chain of callers ------------------------------------------------------------
+CHAIN_SENTENCE="this verb may not ask who started this call, because a verb of another owner made it; this verb's owner can allow that account with invokerVia in the verb's policy"
+chain_matrix() {
+  LABEL="$1"; ISO="${2:-}"
+  local disclose="${3:-}" W MALLORY SITE ASK BOB_A BOB_S
+  [ "$HAVE_JS" = 1 ] || return 0
+  say "($LABEL) invoker() below another owner's switch"
+  W="$(fresh_dir)"
+  runs "[$LABEL] host for the chain cells" "$W" ${disclose:+RESTACT_IDENTITY_DISCLOSE_REAL=1} || return 1
+  MALLORY="$(mint mallory)"; SITE="$(mint site)"
+  ASK='function invoke(i){ return String(caller.invoker()); }'
+  # put ROUTE TOKEN QUERY SRC
+  put() { [ "$(deploy_js "$1" "$3" "$4" "$2")" = 201 ] && ok "[$LABEL] $1 deployed" || bad "[$LABEL] $1 deploy failed"; }
+  # link ROUTE TOKEN QUERY CALLEE: a verb that returns what composing CALLEE answers.
+  link() { put "$1" "$2" "$3&calls=$4" "function invoke(i){ return compose(\"$4\", i); }"; }
+  # reads WHAT ROUTE WANT / refused WHAT ROUTE: bob's call.
+  reads() { local g; g="$(read_as "$BOB" "$2")"; [ "$g" = "$3" ] && ok "[$LABEL] $1" || bad "[$LABEL] $1: wanted '$3', got '$g'"; }
+  refused_403() {
+    local out; out="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $BOB" --data-binary x "$B/act/$2")"
+    case "$out" in *'"restact_code":"forbidden"'*"$CHAIN_SENTENCE"*403|*"$CHAIN_SENTENCE"*'"restact_code":"forbidden"'*403) ok "[$LABEL] $1";; *) bad "[$LABEL] $1: not the chain refusal: $out";; esac
+  }
+  put chn:sread "$SITE" '&runs_as=owner&invoker=1' "$ASK"
+  put chn:hook "$ALICE" '&runs_as=owner&invoker=1' "$ASK"
+  BOB_S="$(read_as "$BOB" chn:sread)"; BOB_A="$(read_as "$BOB" chn:hook)"
+  if [ -n "$disclose" ]; then
+    [ "$BOB_S/$BOB_A" = bob/bob ] && ok "[$LABEL] a disclosing host names bob" || bad "[$LABEL] disclosed names: $BOB_S / $BOB_A"
+  else
+    pairwise bob "$BOB_A" && ok "[$LABEL] alice's verb names bob pairwise" || bad "[$LABEL] not pairwise: $BOB_A"
+  fi
+  # 1: a stranger's switch over the site's reader.
+  link chn:msw "$MALLORY" '&runs_as=owner' chn:sread
+  refused_403 "mallory's switch over the site's reader is refused" chn:msw
+  # 2: the site over alice's hook, refused until she lists it.
+  link chn:site "$SITE" '&runs_as=owner' chn:hook
+  refused_403 "the site over alice's hook is refused without the list" chn:site
+  # 4: chains of the caller's or the callee owner's own frames, and a caller-run stranger.
+  link chn:inner "$SITE" '&runs_as=owner' chn:sread
+  link chn:outer "$SITE" '&runs_as=owner' chn:inner
+  link chn:bobs "$BOB" '&runs_as=owner' chn:sread
+  link chn:stranger "$MALLORY" '' chn:sread
+  reads "site -> site -> reader reads bob" chn:outer "$BOB_S"
+  reads "bob's own switch -> reader reads bob" chn:bobs "$BOB_S"
+  reads "a caller-run stranger between reads bob" chn:stranger "$BOB_S"
+  code "[$LABEL] alice lists the site" 204 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"invokerVia":["sub:site"]}' "$B/act/chn:hook/policy"
+  reads "the listed site reads bob in alice's form" chn:site "$BOB_A"
+  # 3: a ban list and an allow list, directly and below mallory.
+  put chn:ban "$ALICE" '&runs_as=owner&invoker=1' "function invoke(i){ return caller.invoker() === \"$BOB_A\" ? \"banned\" : \"welcome\"; }"
+  put chn:allow "$ALICE" '&runs_as=owner&invoker=1' "function invoke(i){ return caller.invoker() === \"$BOB_A\" ? \"welcome\" : \"stranger\"; }"
+  reads "the ban list bans bob directly" chn:ban banned
+  reads "the allow list admits bob directly" chn:allow welcome
+  link chn:mban "$MALLORY" '&runs_as=owner' chn:ban
+  link chn:mallow "$MALLORY" '&runs_as=owner' chn:allow
+  refused_403 "the ban list does not answer below mallory" chn:mban
+  refused_403 "the allow list does not answer below mallory" chn:mallow
+  # 5: a later listed step does not repair the edge mallory -> site.
+  link chn:msite "$MALLORY" '&runs_as=owner' chn:site
+  refused_403 "mallory over the listed site is still refused" chn:msite
+  stop_host
+}
+
+chain_matrix "in-process" ""
+chain_matrix "process" 1
+chain_matrix "in-process disclosing" "" 1
+chain_matrix "process disclosing" 1 1
 
 say "summary"
 printf '  %d passed, %d failed\n' "$PASS" "$FAIL"

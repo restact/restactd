@@ -37,7 +37,8 @@ advertised as `object-policy-inheritance`. `$policy` gains an OPTIONAL boolean m
 
 Resolution never turns "cannot tell" into "no restriction". An unparseable own `$policy`, and a
 store error or malformed `$policy` on any record the rule-2 ancestor walk visits, resolve to
-deny-all (empty `read`, `write` and `delete`). They never fall back to the `read=[public]` default.
+deny-all (empty `read`, `write`, `delete` and `publish`). They never fall back to the `read=[public]` default, nor to
+the default of `publish` ([ADR-0223](0223-who-may-publish-to-a-topic.md)).
 
 The surfaces split by what a caller can still learn:
 
@@ -102,7 +103,8 @@ On a descendant under a governing anchor, a nested anchor included
 ([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)), writing the descendant's own `$policy`
 is a **manage** act (the `Action::Manage` spirit of ADR-0060): it requires the **anchor's
 owner**, not mere `write` access. Otherwise any editor the anchor's `write` admits could write
-a `$policy` on a child and make it world-readable. An **ungoverned** object's `$policy` is its own
+a `$policy` on a child and make it world-readable. On an object that somebody else owns, the anchor's
+owner names all three lists (ADR-0031). An **ungoverned** object's `$policy` is its own
 owner's (ADR-0031, ADR-0111). An anchor's OWN `$policy` is manage-gated too (ADR-0064).
 
 ### Deleting a marked anchor

@@ -558,8 +558,9 @@ pub(crate) enum EdgeKinds {
     /// A write that carries code or declarations: resolve each edge now.
     Record,
     /// A write that restates the stored verb (a policy write): carry the stored action edges and the owners
-    /// each exact edge reached forward (ADR-0197).
-    Keep(std::collections::HashSet<String>, std::collections::BTreeMap<String, String>),
+    /// each exact edge reached forward (ADR-0197). The third part is the `invokerVia` list the write sets
+    /// (ADR-0084 rule 7); `None` keeps the stored one, as every other write does.
+    Keep(std::collections::HashSet<String>, std::collections::BTreeMap<String, String>, Option<Vec<String>>),
 }
 
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into
@@ -613,7 +614,7 @@ pub struct DeployOptions {
     /// The invoker grant (ADR-0084): deploy the verb able to read
     /// `identity.invoker()` — the frame originator of an authority-switched
     /// invocation — opted in via `?invoker=1`. Deny-by-default; absent/false
-    /// means `invoker()` returns none in every frame this verb runs in.
+    /// means `invoker()` is refused in every frame this verb runs in.
     /// Descriptor-visible (`invoker: true`) so a caller can inspect the grant
     /// before invoking. Default false.
     pub invoker_grant: bool,
@@ -844,6 +845,9 @@ pub(crate) fn list_fault_error() -> InvokeError {
 
 /// The detail of the 503 a reset causes.
 pub(crate) const RESET_DETAIL: &str = "the host is being reset; retry";
+
+/// The detail of the 503 a look-up answers when the verbs changed around it and no reset is running.
+pub(crate) const CHANGED_DETAIL: &str = "the deployed verbs changed while this request was answered; retry";
 
 impl From<crate::registry::Unready> for InvokeError {
     fn from(why: crate::registry::Unready) -> Self {

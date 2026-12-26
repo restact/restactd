@@ -1017,9 +1017,14 @@ impl RestactMcpServer {
                 &route,
             )));
         } else {
+            let note = crate::invoke::lookup_note(&self.state);
             match self.state.exec.resolve_kind(&route) {
                 Some(kind) => kind,
                 None => {
+                    if let Some(resp) = crate::invoke::miss_response(&self.state, note, &route) {
+                        let uri = format!("{origin}/act/{}", encode_path(&route));
+                        return Ok(response_to_tool_result(resp, version, &uri).await);
+                    }
                     let (code, detail) =
                         if !object_path.is_empty() && !crate::wasm_exec::is_addressable_object_path(object_path) {
                             ("not-found", "not found")
@@ -1073,7 +1078,15 @@ impl RestactMcpServer {
         // `deleg` withholds the raw delegated bearer from a native verb's header fields.
         // An HTTP verb runs through its own path and sees none of this request's header fields: the
         // synthetic request carries only the kind's method (ADR-0161 D15).
-        let resp = if crate::invoke::is_http_route(&self.state, &route) {
+        let http = match crate::invoke::is_http_route(&self.state, &route) {
+            Ok(http) => http,
+            Err(e) => {
+                let resp = crate::http_util::invoke_error_to_problem(&route, e);
+                let uri = format!("{origin}/act/{}", encode_path(&route));
+                return Ok(response_to_tool_result(resp, version, &uri).await);
+            }
+        };
+        let resp = if http {
             if tool_kind == VerbKind::Function {
                 crate::invoke::invoke_http_function(
                     &self.state,

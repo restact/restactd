@@ -243,9 +243,11 @@ pub struct DeployedVerb {
     /// The invoker grant (ADR-0084): this verb may read `identity.invoker()` —
     /// the frame originator of an authority-switched invocation — opted in at
     /// deploy with `?invoker=1`. Deny-by-default: false means `invoker()`
-    /// returns none in every frame this verb runs in, regardless of whether an
+    /// is refused in every frame this verb runs in, regardless of whether an
     /// ancestor frame switched authority.
     pub invoker_grant: bool,
+    /// The accounts the verb's owner lets call it in another's name (`invokerVia`, ADR-0084 rule 7).
+    pub invoker_via: Vec<String>,
     /// ADR-0109 D6 c: the elevated-code stamp (`elevatedUnderGrant`) -- the
     /// delegation under which this verb was last written while running as its
     /// owner (or as a lifecycle hook). Checked at every authority switch into
@@ -259,6 +261,9 @@ pub struct DeployedVerb {
     /// Who wrote the current code (ADR-0196 D3), from the record's writer fields. `NotOwner` for a native verb, which the
     /// lent-authority check never reads.
     pub code_writer: CodeWriter,
+    /// Anonymous owns it and no named principal replaced its code, so a `code:` publish entry takes it as
+    /// the owner's (ADR-0223 D3). The lent-authority check never reads this.
+    pub anonymous_code: bool,
     /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
     /// but its code could not be read, so it never runs (ADR-0016).
     pub code_fault: Option<CodeFault>,
@@ -785,22 +790,34 @@ impl Registry {
     /// Run `read`, which judges stored objects against the registry. It is refused when the registry is not
     /// ready before it, or changed while it ran.
     pub(crate) fn judged<T>(&self, read: impl FnOnce() -> T) -> Result<T, Unready> {
-        let before = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        let before = self.note();
         if let Some(why) = Unready::of(before) {
             return Err(why);
         }
         let out = read();
-        let after = self.state.load(std::sync::atomic::Ordering::SeqCst);
-        if after == before {
-            Ok(out)
-        } else {
-            Err(Unready::of(after).unwrap_or(Unready::Rebuilding))
-        }
+        self.since(before).map_or(Ok(out), Err)
     }
 
     /// Why the registry may not describe the store right now.
     pub(crate) fn unready(&self) -> Option<Unready> {
         Unready::of(self.state.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// What [`since`](Self::since) compares against. Take it before a look-up.
+    pub(crate) fn note(&self) -> u64 {
+        self.state.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Why a look-up made after `note` may have missed what the store holds: `None` if the registry was ready
+    /// then and has not changed.
+    pub(crate) fn since(&self, note: u64) -> Option<Unready> {
+        let after = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        Unready::of(note).or_else(|| (after != note).then(|| Unready::of(after).unwrap_or(Unready::Rebuilding)))
+    }
+
+    /// Whether the registry was ready at `note` and is ready now, changed in between or not.
+    pub(crate) fn ready_since(&self, note: u64) -> bool {
+        Unready::of(note).is_none() && self.unready().is_none()
     }
 
     /// Whether the list fault is set, a rebuild in progress or not.
@@ -1948,6 +1965,7 @@ mod tests {
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
+            anonymous_code: false,
             http: None,
             sha256: "deadbeef".into(),
             kind,
@@ -1969,6 +1987,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             elevated: None,
             paused: false,
             code_fault: None,

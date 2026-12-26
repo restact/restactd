@@ -227,8 +227,101 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
         );
         return None;
     }
-    let obj = resolved.as_object()?;
-    Some(Arc::new(obj.clone()))
+    object_rooted(definition_at_root(resolved))
+}
+
+/// Replace a root `$ref` with the members of the definition it leads to. The bridge adds its own
+/// arguments (`__path`, `__query`) at the root, and a definition with `additionalProperties: false`
+/// behind a reference would forbid them. The reference stays where a copy would change the meaning:
+/// a constraint beside it, or an identifier in the definition, which a copy could declare twice or lose.
+/// `$schema` is never copied: the root keeps the dialect that MCP assumes.
+///
+/// Call it only on a schema that `resolved_schema_is_object` accepted: that check rules out a cycle.
+fn definition_at_root(resolved: Value) -> Value {
+    // `type` constrains, but the definition is an object and so is every tool input.
+    const ALLOWED_BESIDE: [&str; 14] = [
+        "$ref",
+        "$schema",
+        "$defs",
+        "$comment",
+        "type",
+        "title",
+        "description",
+        "deprecated",
+        "default",
+        "example",
+        "examples",
+        "readOnly",
+        "writeOnly",
+        "externalDocs",
+    ];
+    let mut root = Map::new();
+    let mut components = Vec::new();
+    let mut target = &resolved;
+    while let Some(reference) = target.get("$ref").and_then(Value::as_str) {
+        let (Some(members), Some(pointer)) = (target.as_object(), reference.strip_prefix('#')) else { return resolved };
+        let Some(definition) = resolved.pointer(pointer) else { return resolved };
+        let Some(component) = pointer.strip_prefix("/$defs/").and_then(|rest| rest.split('/').next()) else {
+            return resolved;
+        };
+        if members.keys().any(|key| !ALLOWED_BESIDE.contains(&key.as_str()) && !key.starts_with("x-"))
+            || resolved.get("$defs").and_then(|defs| defs.get(component)).is_some_and(holds_identifier)
+        {
+            return resolved;
+        }
+        for (key, value) in members.iter().filter(|(key, _)| !matches!(key.as_str(), "$ref" | "$defs" | "$schema")) {
+            root.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        components.push(component.to_string());
+        target = definition;
+    }
+    if components.is_empty() {
+        return resolved;
+    }
+    for (key, value) in
+        target.as_object().into_iter().flatten().filter(|(key, _)| !matches!(key.as_str(), "$defs" | "$schema"))
+    {
+        root.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    let mut defs = resolved.get("$defs").and_then(Value::as_object).cloned().unwrap_or_default();
+    for component in components {
+        let Some(definition) = defs.remove(&component) else { continue };
+        if root.values().chain(defs.values()).any(|node| refers_to(node, &component)) {
+            defs.insert(component, definition);
+        }
+    }
+    if !defs.is_empty() {
+        root.insert("$defs".to_string(), Value::Object(defs));
+    }
+    Value::Object(root)
+}
+
+/// Whether `node` names itself, or refers by such a name, at any depth. The value has to be a string, so
+/// a property called `$id` does not count.
+fn holds_identifier(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => {
+            ["$id", "$anchor", "$dynamicAnchor", "$dynamicRef"]
+                .iter()
+                .any(|key| map.get(*key).is_some_and(Value::is_string))
+                || map.values().any(holds_identifier)
+        }
+        Value::Array(items) => items.iter().any(holds_identifier),
+        _ => false,
+    }
+}
+
+/// Whether a `$ref` anywhere in `node` points at the bundled `component` or inside it.
+fn refers_to(node: &Value, component: &str) -> bool {
+    match node {
+        Value::Object(map) => {
+            let here = map.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/"));
+            here.is_some_and(|name| name.split('/').next() == Some(component))
+                || map.values().any(|value| refers_to(value, component))
+        }
+        Value::Array(items) => items.iter().any(|item| refers_to(item, component)),
+        _ => false,
+    }
 }
 
 /// Whether a `resolve_refs`-resolved schema describes a JSON object at the top level —
@@ -238,23 +331,23 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
 /// the "type" lives on the DEREFERENCED node, not the wrapper, so a naive
 /// `resolved.get("type") == Some("object")` check discards every such schema even when
 /// `Foo` genuinely is an object. A definition may itself be a bare `$ref`, so the chain is
-/// followed, at most once per definition (a cycle is not an object). After `resolve_refs`
+/// followed, each reference at most once (a cycle is not an object). After `resolve_refs`
 /// every `$ref` left in the tree is local `#/$defs/...` (a non-local or dangling ref
 /// already made the whole schema `None` upstream, in `collect_refs`) — but the dangling
 /// case is still guarded here defensively rather than assumed impossible.
 fn resolved_schema_is_object(resolved: &Value) -> bool {
-    let defs = resolved.get("$defs").and_then(Value::as_object);
     let mut target = resolved;
-    for _ in 0..=defs.map_or(0, Map::len) {
-        let Some(ref_str) = target.get("$ref").and_then(Value::as_str) else {
-            return target.get("type").and_then(Value::as_str) == Some("object");
-        };
-        let Some(def) = ref_str.strip_prefix("#/$defs/").and_then(|name| defs?.get(name)) else {
+    let mut followed: HashSet<&str> = HashSet::new();
+    while let Some(ref_str) = target.get("$ref").and_then(Value::as_str) {
+        let Some(def) = ref_str.strip_prefix('#').and_then(|pointer| resolved.pointer(pointer)) else {
             return false;
         };
+        if !followed.insert(ref_str) {
+            return false;
+        }
         target = def;
     }
-    false
+    target.get("type").and_then(Value::as_str) == Some("object")
 }
 
 /// D4 output extraction: `responses."200".content`, preferring
@@ -290,7 +383,15 @@ fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>
         );
         return None;
     }
-    resolved.as_object().map(|obj| Arc::new(obj.clone()))
+    object_rooted(resolved)
+}
+
+/// State `"type": "object"` at the root of a schema that `resolved_schema_is_object` accepted: MCP
+/// requires it there, and a bare `$ref` has it only on the definition it points to.
+fn object_rooted(resolved: Value) -> Option<Arc<JsonObject>> {
+    let Value::Object(mut root) = resolved else { return None };
+    root.insert("type".to_string(), Value::String("object".to_string()));
+    Some(Arc::new(root))
 }
 
 /// The schema a host's generated document gives every verb that declares none (ADR-0054). The verb
@@ -319,7 +420,7 @@ fn pick_content<'a>(content: &'a Map<String, Value>, prefer: &[&str], fallback_t
 /// `$ref` to `#/$defs/<name>` (so the extracted schema is self-contained — a client
 /// never has to fetch the original OpenAPI document to resolve it). Returns `None` if
 /// ANY `$ref` anywhere in the (transitive) schema tree is non-local (doesn't start
-/// with `#/components/schemas/`) or points at a name the document doesn't define —
+/// with `#/components/schemas/`) or points at something the document doesn't define —
 /// the whole schema is untrustworthy at that point, not just the one bad pointer, so
 /// callers (`extract_input`/`extract_output`) discard it entirely rather than return a
 /// schema with a dangling reference.
@@ -350,21 +451,28 @@ fn collect_refs(doc: &Value, node: &mut Value, defs: &mut Map<String, Value>, vi
                 let Some(name) = ref_str.strip_prefix("#/components/schemas/") else {
                     return false;
                 };
+                // The reference may point inside a component, whose whole definition is then bundled. A
+                // client decodes `%`, and an escaped component name is not the `$defs` key written here.
+                let component = name.split('/').next().unwrap_or(name);
+                if name.contains('%')
+                    || component.contains('~')
+                    || doc.pointer(&format!("/components/schemas/{name}")).is_none()
+                {
+                    return false;
+                }
                 map.insert("$ref".to_string(), Value::String(format!("#/$defs/{name}")));
-                if visited.insert(name.to_string()) {
-                    let Some(referenced) = doc.pointer(&format!("/components/schemas/{name}")) else {
+                if visited.insert(component.to_string()) {
+                    let Some(referenced) = doc.pointer(&format!("/components/schemas/{component}")) else {
                         return false;
                     };
                     let mut referenced = referenced.clone();
                     if !collect_refs(doc, &mut referenced, defs, visited) {
                         return false;
                     }
-                    defs.insert(name.to_string(), referenced);
+                    defs.insert(component.to_string(), referenced);
                 }
-                // A `$ref` node's siblings are ignored per JSON Schema (the ref
-                // replaces the whole node) — nothing else in `map` needs walking.
-                return true;
             }
+            // The members beside a `$ref` apply too (JSON Schema 2020-12), so they are walked as well.
             for value in map.values_mut() {
                 if !collect_refs(doc, value, defs, visited) {
                     return false;
@@ -855,8 +963,9 @@ mod tests {
         // Non-object input & bare top-level $ref (object vs non-object).
         assert!(index.lookup("docs/{id}:bulkTag", VerbKind::Action).unwrap().input.is_none());
         let ref_obj = index.lookup("docs/{id}:refObject", VerbKind::Action).unwrap().input.as_ref().unwrap();
-        assert_eq!(ref_obj["$ref"], "#/$defs/RefObjectBody");
-        assert!(ref_obj["$defs"]["RefObjectBody"]["properties"]["tag"].is_object());
+        assert_eq!(ref_obj["type"], "object", "MCP requires the type at the root of an inputSchema");
+        assert!(ref_obj["properties"]["tag"].is_object() && !ref_obj.contains_key("$ref"), "{ref_obj:?}");
+        assert!(!ref_obj.contains_key("$defs"), "a definition nothing refers to is not sent twice: {ref_obj:?}");
         assert!(index.lookup("docs/{id}:refNonObject", VerbKind::Action).unwrap().input.is_none());
 
         // Local $ref bundled into $defs and rewritten.
@@ -877,8 +986,16 @@ mod tests {
                 }}},
                 "components": {"schemas": {
                     "Obj": {"type": "object", "properties": {"a": {"type": "string"}}},
+                    "Holder": {"type": "object", "properties": {
+                        "inner": {"type": "object"},
+                        "list": {"type": "array"},
+                        "back": {"$ref": "#/components/schemas/Holder/properties/inner"}
+                    }},
+                    "a/b": {"type": "object"},
+                    "c%d": {"type": "object"},
                     "List": {"type": "array", "items": {"type": "string"}},
                     "Alias": {"$ref": "#/components/schemas/Obj"},
+                    "ListAlias": {"$ref": "#/components/schemas/List"},
                     "Loop": {"$ref": "#/components/schemas/Loop"}
                 }}
             });
@@ -893,6 +1010,16 @@ mod tests {
             serde_json::json!({"allOf": [{"$ref": "#/components/schemas/Obj"}]}),
             serde_json::json!({"$ref": "#/components/schemas/List"}),
             serde_json::json!({"$ref": "#/components/schemas/Loop"}),
+            serde_json::json!({"$ref": "#/components/schemas/ListAlias"}),
+            serde_json::json!({"$ref": "#/components/schemas/Missing"}),
+            serde_json::json!({"$ref": "#/components/schemas/Holder/properties/missing"}),
+            serde_json::json!({"$ref": "#/components/schemas/Holder/properties/list"}),
+            serde_json::json!({"$ref": "#/components/schemas/a~1b"}),
+            serde_json::json!({"$ref": "#/components/schemas/c%d"}),
+            serde_json::json!({"$ref": "#/components/schemas/Obj", "properties": {"z": {"$ref": "#/components/schemas/Missing"}}}),
+            // Below an object root only the reference itself can rule the schema out.
+            serde_json::json!({"type": "object", "properties": {"z": {"$ref": "#/components/schemas/Holder/properties/missing"}}}),
+            serde_json::json!({"type": "object", "properties": {"z": {"$ref": "#/components/schemas/a~1b"}}}),
         ] {
             assert_eq!(output(none.clone()), None, "{none}");
         }
@@ -901,8 +1028,118 @@ mod tests {
             serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}),
             serde_json::json!({"$ref": "#/components/schemas/Obj"}),
             serde_json::json!({"$ref": "#/components/schemas/Alias"}),
+            serde_json::json!({"$ref": "#/components/schemas/Holder"}),
+            serde_json::json!({"$ref": "#/components/schemas/Holder/properties/inner"}),
+            serde_json::json!({"$ref": "#/components/schemas/Holder/properties/back"}),
+            serde_json::json!({"type": "object", "properties": {"i": {"$ref": "#/components/schemas/Holder/properties/inner"}}}),
         ] {
-            assert!(output(some.clone()).is_some(), "{some}");
+            let schema = output(some.clone()).unwrap_or_else(|| panic!("no output schema for {some}"));
+            // MCP revisions before 2026-07-28 require the type at the root, where a client does not follow a `$ref`.
+            assert_eq!(schema.get("type"), Some(&serde_json::json!("object")), "{some}");
+            assert_eq!(schema.get("$ref").is_some(), some.get("$ref").is_some(), "the reference stays: {some}");
+        }
+        let inside = output(serde_json::json!({"$ref": "#/components/schemas/Holder/properties/inner"})).unwrap();
+        assert_eq!(inside["$ref"], "#/$defs/Holder/properties/inner");
+        assert_eq!(inside.get("$defs").unwrap().pointer("/Holder/properties/inner/type").unwrap(), "object");
+        let beside = output(serde_json::json!({
+            "$ref": "#/components/schemas/Obj",
+            "properties": {"z": {"$ref": "#/components/schemas/List"}}
+        }))
+        .unwrap();
+        assert_eq!(beside["properties"]["z"]["$ref"], "#/$defs/List", "a reference beside the root one is bundled too");
+        assert_eq!(beside["$defs"]["List"]["type"], "array");
+    }
+
+    /// The bridge adds its own arguments at the root of an input schema, so the root holds the members of
+    /// the definition that a bare `$ref` body points to.
+    #[test]
+    fn a_ref_input_holds_the_members_of_its_definition_at_the_root() {
+        let input = |schema: Value| {
+            let doc = serde_json::json!({
+                "paths": {"/act/x:y": {"post": {
+                    "x-restact-verb": {"kind": "action"},
+                    "requestBody": {"content": {"application/json": {"schema": schema}}},
+                    "responses": {}
+                }}},
+                "components": {"schemas": {
+                    "Leaf": {"type": "string"},
+                    "Obj": {
+                        "type": "object", "description": "the body", "required": ["a"],
+                        "properties": {"a": {"$ref": "#/components/schemas/Leaf"}}, "additionalProperties": false
+                    },
+                    "Alias": {"$ref": "#/components/schemas/Obj", "description": "an alias"},
+                    "Tree": {"type": "object", "properties": {"kids": {
+                        "type": "array", "items": {"$ref": "#/components/schemas/Tree"}
+                    }}},
+                    "Own": {
+                        "type": "object", "properties": {"n": {"$ref": "#/components/schemas/Own/$defs/N"}},
+                        "$defs": {"N": {"type": "integer"}}
+                    },
+                    "Need": {"$ref": "#/components/schemas/Obj", "required": ["b"]},
+                    "Noted": {"$ref": "#/components/schemas/Obj", "examples": [{"a": "x"}], "x-note": 1},
+                    "Node": {"type": "object", "properties": {"next": {"$ref": "#/components/schemas/Link"}}},
+                    "Link": {"type": "object", "properties": {"node": {"$ref": "#/components/schemas/Node"}}},
+                    "Hold": {"properties": {"body": {"type": "object", "title": "inner"}}},
+                    "Draft7": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object"},
+                    "NamedId": {"type": "object", "properties": {"$id": {"type": "string"}}},
+                    "Chain": {"type": "object", "properties": {"next": {
+                        "anyOf": [{"$ref": "#/components/schemas/Chain"}, {"type": "null"}]
+                    }}},
+                    "Id": {"$id": "https://example.com/id", "type": "object"},
+                    "InList": {"type": "object", "allOf": [{"$anchor": "part"}]},
+                    "Anchor": {"type": "object", "properties": {"leaf": {"$anchor": "leaf"}}},
+                    "Dynamic": {"type": "object", "$defs": {"T": {"$dynamicAnchor": "T"}}},
+                    "DynamicRef": {"type": "object", "properties": {"t": {"$dynamicRef": "#T"}}}
+                }}
+            });
+            let index = SchemaIndex::build(&doc);
+            Value::Object((*index.lookup("x:y", VerbKind::Action).unwrap().input.clone().unwrap()).clone())
+        };
+        let to = |name: &str| serde_json::json!({"$ref": format!("#/components/schemas/{name}")});
+        let obj = |description: &str| {
+            serde_json::json!({
+                "type": "object", "description": description, "required": ["a"],
+                "properties": {"a": {"$ref": "#/$defs/Leaf"}}, "additionalProperties": false,
+                "$defs": {"Leaf": {"type": "string"}}
+            })
+        };
+        assert_eq!(input(to("Obj")), obj("the body"));
+        assert_eq!(input(to("Alias")), obj("an alias"), "the text nearest the root wins");
+
+        let tree = input(to("Tree"));
+        assert_eq!(tree["properties"]["kids"]["items"]["$ref"], "#/$defs/Tree");
+        assert_eq!(tree["$defs"]["Tree"]["properties"], tree["properties"], "a definition still in use stays");
+        let own = input(to("Own"));
+        assert_eq!(own["properties"]["n"]["$ref"], "#/$defs/Own/$defs/N");
+        assert_eq!(own["$defs"]["Own"]["$defs"]["N"]["type"], "integer");
+
+        let noted = input(to("Noted"));
+        assert_eq!(
+            noted["required"],
+            serde_json::json!(["a"]),
+            "an annotation beside the reference constrains nothing"
+        );
+        assert_eq!((&noted["examples"], &noted["x-note"]), (&serde_json::json!([{"a": "x"}]), &serde_json::json!(1)));
+        let node = input(to("Node"));
+        assert_eq!(node["properties"]["next"]["$ref"], "#/$defs/Link");
+        assert!(node["$defs"]["Node"].is_object(), "another definition still refers to it: {node}");
+        assert_eq!(input(to("Hold/properties/body")), serde_json::json!({"type": "object", "title": "inner"}));
+        assert_eq!(input(to("Draft7")), serde_json::json!({"type": "object"}), "a copy keeps the root's dialect");
+        let mut dialect = to("Draft7");
+        dialect["$schema"] = serde_json::json!("https://json-schema.org/draft/2020-12/schema");
+        assert_eq!(
+            input(dialect),
+            serde_json::json!({"type": "object"}),
+            "a dialect beside the reference is no constraint"
+        );
+        assert!(input(to("Chain"))["$defs"]["Chain"].is_object(), "a reference in a list counts as a use");
+        assert!(input(to("NamedId"))["properties"]["$id"].is_object());
+
+        // Copying these would change what the schema means, so the reference stays.
+        let mut beside = to("Obj");
+        beside["required"] = serde_json::json!(["b"]);
+        for kept in [beside, to("Need"), to("Id"), to("InList"), to("Anchor"), to("Dynamic"), to("DynamicRef")] {
+            assert!(input(kept.clone()).get("$ref").is_some(), "{kept}");
         }
     }
 
