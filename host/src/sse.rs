@@ -708,7 +708,11 @@ impl EventGate {
             let v = self.decide_in_memory(&ev);
             return Gated::Event(ev, v);
         }
-        let permit = self.limiter.acquire_waiting(self.anonymous).await;
+        let permit = if checked {
+            self.limiter.acquire_for_check(self.anonymous).await
+        } else {
+            self.limiter.acquire_waiting(self.anonymous).await
+        };
         let this = self.clone();
         let read = crate::invoke::run_blocking_read(permit, move || {
             let v = crate::registrations::event_read_gate(&*this.exec, &ev, &this.who)
