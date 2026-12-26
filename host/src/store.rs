@@ -954,7 +954,7 @@ pub(crate) fn deadline_check(deadline: Option<std::time::Instant>) -> io::Result
 }
 
 /// The exclusive upper end of the byte range holding every string that starts with `prefix`
-/// (ADR-0028 amendment L7): drop trailing U+10FFFF characters, then replace the last
+/// (ADR-0028 L7): drop trailing U+10FFFF characters, then replace the last
 /// remaining char with the next Unicode scalar value (skipping the surrogate gap). `None`
 /// when the prefix is empty or nothing is left, meaning the range has no upper end.
 pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
@@ -2396,10 +2396,18 @@ pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 /// Durable storage for verb components (content-addressed) and their deployment
 /// records. Implementations must be thread-safe.
 pub trait Store: Send + Sync {
-    /// Store component bytes under their content hash (write-once; idempotent).
+    /// Store component bytes under their content hash (written once; idempotent). Bytes already stored are not
+    /// checked: [`repair_code_blob`](Self::repair_code_blob) replaces damaged ones.
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()>;
-    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if absent. The
-    /// pin keeps a reclaim from deleting them before the row that names them commits.
+    /// Replace the bytes stored under `sha256` where a read would refuse them; sound or absent bytes are left
+    /// alone. Only for a code write naming the code its verb's stored record already names, or a runner being
+    /// registered. The default replaces nothing, for a store whose bytes cannot be damaged (memory).
+    fn repair_code_blob(&self, _sha256: &str, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if they are absent or
+    /// the stored ones are damaged: a write that succeeds means the value can be read. The pin keeps a reclaim
+    /// from deleting them before the row that names them commits.
     /// No trait default: every store and wrapper decides.
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()>;
     /// Drop every pin of `tree` (or, with `tree = None`, of the whole `scope`) and reclaim each blob left
@@ -2628,7 +2636,7 @@ pub trait Store: Send + Sync {
 
     /// Announce that a process OTHER than this one may have written the shared
     /// durable state since the last call, so any cached parse of it must be
-    /// discarded (ADR-0077 amendment 2).
+    /// discarded (ADR-0077 item 2).
     ///
     /// The one such process is an isolation WORKER (ADR-0019): under
     /// `RESTACT_ISOLATION=process` every invocation runs in a re-exec'd subprocess
@@ -3950,7 +3958,7 @@ impl Store for MemStore {
     }
 }
 
-/// Filesystem store: `blobs/<sha>.wasm` (content-addressed, write-once) plus a
+/// Filesystem store: `blobs/<sha>.wasm` (content-addressed) plus a
 /// `deployments.json` manifest. Durable across restarts (ADR-0016).
 pub struct FsStore {
     blobs_dir: PathBuf,
@@ -4287,6 +4295,21 @@ pub(crate) fn read_blob(store: &dyn Store, sha256: &str, class: BlobClass) -> io
     }
 }
 
+/// Whether the bytes stored under `sha256` are damaged, so that `bytes` may replace them. `bytes` that do not hash
+/// to `sha256` never replace damaged ones: they are refused.
+pub(crate) fn blob_is_damaged(store: &dyn Store, sha256: &str, bytes: &[u8]) -> io::Result<bool> {
+    // Bounded by the new length: anything longer is not these bytes.
+    match store.get_blob_bounded(sha256, bytes.len() as u64) {
+        Ok(BlobRead::Found(_) | BlobRead::Missing) => return Ok(false),
+        Err(e) if !is_blob_integrity_fault(&e) => return Err(e),
+        Ok(BlobRead::TooLarge { .. }) | Err(_) => {}
+    }
+    if sha256_hex(bytes) != sha256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the bytes do not hash to the blob's name"));
+    }
+    Ok(true)
+}
+
 /// Whether `e` is a blob integrity failure.
 pub fn is_blob_integrity_fault(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<BlobIntegrityFault>())
@@ -4348,7 +4371,7 @@ impl UnknownKind {
 
 /// Parse a whole-file JSON manifest (`deployments.json`/`registrations.json`),
 /// refusing rather than silently substituting an empty list when the file is
-/// PRESENT but fails to parse (ADR-0100's F-2 amendment, 2026-09-24). A MISSING
+/// PRESENT but fails to parse (ADR-0100 F-2). A MISSING
 /// file still means "no records" — unchanged — only a present-but-corrupt one
 /// is an error. Shared by `FsStore::open` (the initial load) and the
 /// read-before-write tripwire in `put_deployment`/`delete_deployment`/
@@ -4745,7 +4768,7 @@ impl FsStore {
         self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Reads served to a listing that went to disk (test-only, ADR-0077 amendment 2).
+    /// Reads served to a listing that went to disk (test-only, ADR-0077 item 2).
     #[cfg(test)]
     pub(crate) fn index_parses(&self) -> usize {
         self.index_parses.load(std::sync::atomic::Ordering::Relaxed)
@@ -5898,11 +5921,17 @@ impl Store for FsStore {
         }
         write_atomic(&path, bytes)
     }
+    fn repair_code_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        if blob_is_damaged(self, sha256, bytes)? {
+            write_atomic(&self.blob_path(sha256), bytes)?; // a planted link is replaced, not followed
+        }
+        Ok(())
+    }
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> {
         let path = self.blob_path(sha256);
-        {
+        let stored = {
             // Pin before the bytes, under the per-blob lock. From here until the pin is released no
-            // reclaim can delete them, so they may be written after the lock is let go.
+            // reclaim can delete them, so they may be checked and written after the lock is let go.
             let _guard = self.index_lock()?;
             let mut meta = self.read_meta(sha256)?.unwrap_or_default();
             meta.pins.insert((pin.scope.clone(), pin.tree.clone()));
@@ -5916,11 +5945,12 @@ impl Store for FsStore {
                 .insert(sha256.to_string());
             #[cfg(test)]
             self.blob_gc_hooks.fire_after_pin();
-            if path.is_file() {
-                return Ok(()); // content-addressed: identical bytes, write once
-            }
+            path.is_file()
+        };
+        if stored && !blob_is_damaged(self, sha256, bytes)? {
+            return Ok(());
         }
-        write_atomic(&path, bytes)
+        write_atomic(&path, bytes) // a planted link is replaced, not followed
     }
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
         // Only this host's workers write into `blobs/` and the root. If the pid was reused by one that is
@@ -6373,7 +6403,7 @@ impl Store for FsStore {
         self.recount_locked().map(|_| ())
     }
     fn note_foreign_write(&self) {
-        // A worker subprocess was reaped (ADR-0077 amendment 2): it may have written
+        // A worker subprocess was reaped (ADR-0077 item 2): it may have written
         // this same `objects.log`, so the parent's view is retired. Cheap
         // and unconditional — one atomic increment, no filesystem call.
         self.bump_index_gen();
@@ -6402,7 +6432,7 @@ impl Store for FsStore {
     /// prefix's contiguous slice (`query_full_prefix_scan`; the documented
     /// O(collection) case — see `Store::query`'s doc comment). The index itself is
     /// served from the generation-stamped view rather than read on every call
-    /// (ADR-0077 amendment 2) — see the comment above `ObjectIndexFault` for why
+    /// (ADR-0077 item 2) — see the comment above `ObjectIndexFault` for why
     /// that stays freshness-safe under process isolation. `finish_query` gives
     /// identical rows/ordering to every backend.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
@@ -6523,7 +6553,7 @@ impl Store for FsStore {
         // The emptied log's thresholds are unknown until it is read.
         self.fold_above.store(0, std::sync::atomic::Ordering::Relaxed);
         self.fold_retry_above.store(0, std::sync::atomic::Ordering::Relaxed);
-        // An emptied store must stop listing objects (ADR-0077 amendment 2).
+        // An emptied store must stop listing objects (ADR-0077 item 2).
         *view = IndexView { generation: Some(self.bump_index_gen()), ..IndexView::default() };
         Ok(())
     }
@@ -6748,8 +6778,8 @@ pub(crate) fn is_dir_artifact(name: &str) -> bool {
 }
 
 /// The artifacts of a store root in the order a live copy takes them: the index files first, then
-/// `state/`, then `blobs/`. Blobs are write-once, so a snapshot copied in this order never holds a
-/// manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
+/// `state/`, then `blobs/`. A writer stores a blob before the record that names it, so a snapshot copied in this
+/// order never holds a manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
 pub(crate) fn checkpoint_plan(root: &Path) -> Vec<PathBuf> {
     STORE_ARTIFACTS
         .iter()

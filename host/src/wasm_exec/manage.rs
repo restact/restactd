@@ -1124,7 +1124,7 @@ impl WasmtimeExecutor {
             // The write was attempted: reload this node's registry from the store and tell peers,
             // so the registry and the store agree and a retry moves the verb. The caller holds the
             // cluster lock, so this is the held-key refresh: `reload_route` would wait on the
-            // reconcile mutex under it (restact#1177). Best-effort: a failed read keeps the old entry.
+            // reconcile mutex under it (restact#1177). Best-effort: a failed read keeps the old entry, or renews its fence.
             RecordMove::Uncertain(e) => {
                 self.refresh_held_best_effort(route);
                 self.ctx.coordinator.notify_registry_change(route);

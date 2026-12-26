@@ -1,4 +1,4 @@
-//! A native verb is not shadowed by an upload unless it opts in (ADR-0052 sub-decision 2, as amended).
+//! A native verb is not shadowed by an upload unless it opts in (ADR-0052 sub-decision 2).
 //!
 //! Two forms of shadowing are refused by default. A write at the native's own key (same pattern, same name) is
 //! always refused, whatever the opt-in. A definition that resolution would prefer over the native on some path (a

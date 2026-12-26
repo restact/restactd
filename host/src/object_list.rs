@@ -13,7 +13,7 @@
 //! `object_get` per-property read ACL the data plane enforces, so projection can
 //! never surface a value `GET /act/<obj>` would withhold (ADR-0038).
 //!
-//! `prefix=<P>` (feature `object-listing-prefix`, ADR-0028 amendment) narrows the
+//! `prefix=<P>` (feature `object-listing-prefix`, ADR-0028 L2) narrows the
 //! listing to paths that begin with P. P is empty or ends in `/`; anything else, or a P
 //! no listable path can begin with, is `400 invalid-input`. The page token is bound to P.
 
@@ -77,7 +77,7 @@ pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
 /// only when its readable value for the filter key equals the filter value; with
 /// `readMask` each entry carries a `values` map projecting the requested keys
 /// that are readable. `page_token` is an opaque, SEALED token this server issued for this
-/// listing and caller (ADR-0071 amendment, restact#380); an empty one is the first page, any
+/// listing and caller (ADR-0071 A1, restact#380); an empty one is the first page, any
 /// other that was not issued for exactly this listing is `400 invalid-input`. `nextPageToken`
 /// is present **only** when at least one further matching readable object exists (never a
 /// silent truncation).
@@ -110,7 +110,7 @@ pub(crate) fn list_objects_op(
         },
         None => None,
     };
-    // The optional path prefix (ADR-0028 amendment, restact#456). The refusal text never carries
+    // The optional path prefix (ADR-0028 L4, restact#456). The refusal text never carries
     // the value (attacker-controlled).
     let prefix = prefix.unwrap_or("");
     if let Some(why) = prefix_refusal(prefix) {

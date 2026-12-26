@@ -3341,7 +3341,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Ok(())
         });
     }
-    // Listing by prefix (ADR-0028 amendment, restact#456): `prefix=P` (empty or ending in
+    // Listing by prefix (ADR-0028 L2 and L4, restact#456): `prefix=P` (empty or ending in
     // '/') lists only objects whose path begins with P. A prefix that does not end in '/'
     // or that no object path can begin with is `400 invalid-input`. A page token is bound
     // to the prefix it was issued under. Gated on the object-listing-prefix feature.
@@ -11300,7 +11300,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("GET", "/act/fkdel:v/meta", &[("authorization", ah.as_str())], None)?, 200)
             .map_err(|e| format!("the verb survives a refused cascade: {e}"))
     });
-    // restact#407 (ADR-0112 amendment): an inherited value is gated at the HOLDING
+    // restact#407 (ADR-0112 A1): an inherited value is gated at the HOLDING
     // ancestor. Bob owns the child `cinh/1`, yet must not read alice's owner-only value
     // through it. The draft's rule (§Declared Data Properties: inheritance "never
     // reveals more than a direct read") fixes the bob half; alice's read through bob's
@@ -14113,7 +14113,7 @@ fn deleg_grant_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64) {
     });
 
     // Gated on the base token AND on `delegated-prefixes` being absent: a server
-    // that advertises the later amendment accepts a list, so the refusal does not apply.
+    // that advertises `delegated-prefixes` accepts a list, so the refusal does not apply.
     if r.features.contains("delegated-prefixes") {
         r.skip("AUTHZ/DELEG-PREFIXES-REFUSED", "delegated-prefixes is advertised");
         return;
@@ -14731,7 +14731,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     };
 
     // A guest-returned `delegation-bound` is honoured only when the server really refused
-    // somewhere in the invocation tree (restact#266, ADR-0109 D7's amendment): a verb that merely
+    // somewhere in the invocation tree (restact#266, ADR-0109 D5): a verb that merely
     // throws the code is an ordinary application error (`422`) that does not carry it, a verb
     // that propagates a real refusal gets `403 delegation-bound` in the server's words even when
     // it rewrote the message.

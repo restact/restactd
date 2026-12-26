@@ -40,10 +40,9 @@
 //! | `wasm_exec.rs:436` `"[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): the triggering write already succeeded — only the best-effort lifecycle hook's side effect is skipped (lost work, not a request failure, rule 2) — but `object_path` is guest-chosen on a composed frame (whatever the parent verb passed to `compose()` under a declared `*:<verb>` edge, review B6-c5.md's live probe), not merely a caller-chosen path; `hook` is one of the fixed `onCreate`/`onChange`/`onDelete` kind strings, `MAX_HOOK_DEPTH` is a compile-time constant. |
 //! | `wasm_exec.rs:448` `"[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "hook not fired, triggering write already succeeded" shape as `:436`, and the same guest-chosen `object_path`. `owner` is the verb's registered `$owner` — the deployer's own principal label (subject), not an identifier the deployer "chose". |
 //! | `wasm_exec.rs:485` `"[hook {route}] not fired: {e}"` | WARN | `TARGET_GUEST_WASM` | Same "hook not fired" shape, but `e` is `run_tree`'s own result — literally the brief's own worked example ("`e` may be an `InvokeError` carrying a guest message"): a hook trap/authorization failure can surface the HOOK VERB'S OWN thrown/trapped text (own doc comment: "a hook trap / quota / authorization failure is logged … and swallowed"). `route` is `{object_path}:{hook}`, not guest text on its own, but the whole message-literal's `TARGET_GUEST_WASM` is decided by whether ANY interpolated value can carry guest bytes (rule 8), and `{e}` can. |
-//! | `wasm_exec.rs:708-710` `"warning: object-data persist skipped for '{key}' (reload failed: {e})"` (the `merge` closure) | WARN | `TARGET_WASM` | Explicit "warning:" text; own doc comment: "logged (stderr; worker-stdout is sacred) rather than silently dropped" — a best-effort commit's reload step failed, lost work not request failure. `key` is a storage key built from an object/def path — the `@shared/<def_path>` form only, a DEPLOYER-authored def path, never a caller- or guest-chosen instance path (unlike `d.object_path`/`p.key` below); `e` is `ctx.store.get_attrs`'s own STORE-LAYER I/O error (host text, e.g. filesystem/Postgres), never guest-thrown. |
-//! | `wasm_exec.rs:726` `"warning: object-data persist failed for '{key}': {e}"` (same `merge` closure, the `put_attrs` arm) | WARN | `TARGET_WASM` | Same shape as `:708`, the write half instead of the reload half; `key` is the same `@shared/<def_path>` deployer-authored key; `e` is `ctx.store.put_attrs`'s own store-layer error, host text. |
+//! | `wasm_exec.rs:708-710` `"warning: object-data persist skipped for '{key}' (reload failed: {e})"` (`reload_records`, a shared record) | WARN | `TARGET_WASM` | Explicit "warning:" text; own doc comment: "logged (stderr; worker-stdout is sacred) rather than silently dropped" — a best-effort commit's reload step failed, lost work not request failure. `key` is a storage key built from an object/def path — the `@shared/<def_path>` form only, a DEPLOYER-authored def path, never a caller- or guest-chosen instance path (unlike `d.object_path`/`p.key` below); `e` is `ctx.store.get_attrs`'s own STORE-LAYER I/O error (host text, e.g. filesystem/Postgres), never guest-thrown. |
+//! | `wasm_exec.rs:726` `"warning: object-data persist failed for '{key}': {e}"` (`commit_shared`, the `put_attrs` arm) | WARN | `TARGET_WASM` | Same shape as `:708`, the write half instead of the reload half; `key` is the same `@shared/<def_path>` deployer-authored key; `e` is `ctx.store.put_attrs`'s own store-layer error, host text. |
 //! | `wasm_exec.rs:754-757` `"warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1), PROVEN LIVE (pinned below as the JSON governed-creation test): `d.object_path` is the bound instance's own object path — on a composed frame, guest-chosen via `compose()` — and `{e}` (`check_creation_gate`'s `InvokeError::Forbidden`) interpolates that SAME `object_path` a second time. "Drop the whole write if denied" (own doc comment) is still true — this is lost work, not a request failure — but the bytes it discards are guest-authored, not a host template's own text. |
-//! | `wasm_exec.rs:774-777` `"warning: dropped a racing write to final property '{name}' on '{}' (already set)"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): a racing write to an already-set `final` property is silently dropped by design ("do NOT overwrite it", own doc comment) — lost work, not a failure. No `{e}`, but `name` is a DECLARED property (this branch only runs when `resolve_property` returns `Some` with `final_`), so it is deployer-authored; `d.object_path` is guest-chosen on a composed frame, same as `:754`. |
 //! | `wasm_exec.rs:800-803` `"warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "racing write dropped by design" shape as `:774`, but `name` here is UNDECLARED — an ARBITRARY string a guest passed to `obj.set(name, …)` (`wasm_exec/props.rs`/`data.rs` refuse only `$`-prefixed names and secrets-mount members; no charset or length check), never a path segment; `d.object_path` is guest-chosen, same as `:754`. |
 //! | `wasm_exec.rs:818-822` `"warning: object-data persist failed for '{}': {e}"` (the bound-instance write path) | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "best-effort persist failed, logged not silently dropped" shape as `:726`, but `d.object_path` here is the bound INSTANCE path, guest-chosen on a composed frame (unlike `:726`'s deployer-authored `@shared/<def_path>` key); `e` is the same store-layer `put_attrs` error class, host text. |
 //! | `wasm_exec.rs:828-832` `"warning: object-data persist skipped for '{}' (reload failed: {e})"` (the bound-instance reload-failure arm) | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "reload failed, best-effort skip" shape as `:708`, but `d.object_path` is the guest-chosen instance path, same as `:818`; `e` is the same store-layer `get_attrs` error class, host text. |
@@ -787,17 +786,6 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
-        // Fix round 1 (B-1): `d.object_path` is guest-chosen, same as `:754`.
-        // ADR-0100 D10: `name` is now shadowed to its
-        // escaped form in place (fragment's `{name}` unchanged); `d.object_path`
-        // is passed escaped as `object_path_esc`.
-        fragment: "warning: dropped a racing write to final property '{name}' on '{}' (already set)",
-        level: "warn",
-        target: "TARGET_GUEST_WASM",
-        args: "object_path_esc",
-    },
-    site_pin::SitePin {
-        file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `name` here is UNDECLARED — an arbitrary
         // string a guest passed to `obj.set`, not a path segment; plus the
         // same guest-chosen `d.object_path`. ADR-0100 D10 (2026-09-24,
@@ -896,7 +884,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 ];
 
 fn b6c5_every_site_has_pinned_level_target_and_args() {
-    assert_eq!(SITE_TABLE.len(), 17, "the brief names 17 sites for cluster 5 (15 in wasm_exec.rs, 2 in guest_log.rs)");
+    assert_eq!(SITE_TABLE.len(), 16, "cluster 5 has 16 sites (14 in wasm_exec.rs, 2 in guest_log.rs)");
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),

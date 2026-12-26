@@ -1417,7 +1417,12 @@ async fn a_commit_checks_the_rules_in_force_then(atomic: bool) {
             release_tx.send(()).expect("the verb waits");
             let status = call.await.expect("call");
             let wrote = fx.stored(&fx.path("sub"), &n) == Some(json!("v2"));
-            if wrote != matches!(change, MidCall::SecondAdmits) {
+            let want = match change {
+                MidCall::Narrowed | MidCall::SecondExcludes => StatusCode::FORBIDDEN,
+                MidCall::SecondFinal => StatusCode::CONFLICT,
+                MidCall::SecondAdmits => StatusCode::OK,
+            };
+            if wrote != matches!(change, MidCall::SecondAdmits) || status != want {
                 bad.push(format!("[{}] {change:?}: wrote={wrote} ({status})", fx.ctx));
             }
         }
@@ -1433,9 +1438,180 @@ async fn under_atomic_invocation() {
     a_commit_checks_the_rules_in_force_then(true).await;
 }
 
+/// A native verb that holds its writes open until the test has changed a declaration.
+struct Held {
+    register: Register,
+    reached: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+/// `sub:hold` sets `kept`, sets or removes `n`, then waits. `kept` shows whether the frame's other writes were stored.
+fn held(n: &str, remove: bool) -> Held {
+    let (reached_tx, reached) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let gate = Arc::new((Mutex::new(reached_tx), Mutex::new(release_rx)));
+    let n = n.to_string();
+    let register: Register = Box::new(move |exec, ns| {
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+        spec.granted_data = true;
+        spec.limits.wall_clock_ms = 60_000;
+        let (gate, n) = (gate.clone(), n.clone());
+        exec.register_native_verb(
+            &format!("{ns}/sub:hold"),
+            spec,
+            Arc::new(move |ctx: &mut NativeCtx| {
+                ctx.set("kept", "v2")?;
+                if remove {
+                    ctx.remove(&n)?;
+                } else {
+                    ctx.set(&n, "v2")?;
+                }
+                gate.0.lock().expect("gate").send(()).expect("the test waits");
+                let _ = gate.1.lock().expect("gate").recv_timeout(Duration::from_secs(30));
+                Ok(Vec::new())
+            }),
+        );
+    });
+    Held { register, reached, release }
+}
+
+/// What the commit must answer once `after` has replaced `before`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    Forbidden,
+    Final,
+    /// The rule read at commit admits the write but keeps the value in the other record.
+    SendAgain,
+    Stored,
+}
+
+struct Swap {
+    label: &'static str,
+    before: fn(&str) -> Value,
+    after: fn(&str) -> Value,
+    /// What the object and the shared record hold before the call.
+    seeds: (Option<&'static str>, Option<&'static str>),
+    remove: bool,
+    then: Then,
+}
+
+fn once(d: Value) -> Value {
+    with(d, "final", json!(true))
+}
+
+fn swaps() -> Vec<Swap> {
+    let swap = |label, before, after, seeds, then| Swap { label, before, after, seeds, remove: false, then };
+    let mine: fn(&str) -> Value = |n| rule(n, &PUBLIC, &ADMIT_SPEC);
+    let mine_shut: fn(&str) -> Value = |n| rule(n, &PUBLIC, &OWNER);
+    let mine_once: fn(&str) -> Value = |n| once(rule(n, &PUBLIC, &ADMIT_SPEC));
+    let ours: fn(&str) -> Value = |n| shared(n, &PUBLIC, &ADMIT_SPEC);
+    let ours_shut: fn(&str) -> Value = |n| shared(n, &PUBLIC, &OWNER);
+    let ours_once: fn(&str) -> Value = |n| once(shared(n, &PUBLIC, &ADMIT_SPEC));
+    let mut all = vec![
+        swap("instance to shared, writer left out", mine, ours_shut, (Some("v1"), None), Then::Forbidden),
+        swap("instance to shared, write-once and set", mine, ours_once, (None, Some("v1")), Then::Final),
+        swap("instance to shared, admitted", mine, ours, (None, None), Then::SendAgain),
+        swap("shared to instance, writer left out", ours, mine_shut, (None, Some("v1")), Then::Forbidden),
+        swap("shared to instance, write-once and set", ours, mine_once, (Some("v1"), None), Then::Final),
+        swap("shared to instance, admitted", ours, mine, (None, None), Then::SendAgain),
+        swap("shared, writer left out", ours, ours_shut, (None, Some("v1")), Then::Forbidden),
+        swap("shared, turned write-once and set", ours, ours_once, (None, Some("v1")), Then::Final),
+        // Guard: a declaration saved again without a change refuses nothing.
+        swap("shared, unchanged", ours, ours, (None, Some("v1")), Then::Stored),
+    ];
+    all.push(Swap {
+        remove: true,
+        ..swap("removal, shared, writer left out", ours, ours_shut, (None, Some("v1")), Then::Forbidden)
+    });
+    all.push(Swap {
+        remove: true,
+        ..swap("removal, instance to shared", mine, ours, (Some("v1"), None), Then::SendAgain)
+    });
+    all
+}
+
+/// The commit judges by the whole rule it reads, scope and lists included.
+async fn a_commit_judges_by_the_whole_rule_it_reads(atomic: bool) {
+    let mut bad = Vec::new();
+    for swap in swaps() {
+        let n = name("s");
+        let hold = held(&n, swap.remove);
+        for fx in fixtures_with(atomic, &hold.register) {
+            fx.tree().await;
+            let (sub, spec) = (fx.path("sub"), fx.path("sub:spec"));
+            let record = format!("@shared/{sub}");
+            for (key, v) in [(&sub, swap.seeds.0), (&record, swap.seeds.1)] {
+                if let Some(v) = v {
+                    fx.seed(key, &[(n.clone(), v)]);
+                }
+            }
+            fx.deploy(LO, &spec).await;
+            fx.declare(LO, &spec, vec![(swap.before)(&n)]).await;
+            let (st, uri) = (fx.st.clone(), format!("/act/{}", fx.path("sub:hold")));
+            let call = tokio::spawn(async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token(BOTH)))
+                    .body(Body::empty())
+                    .expect("request");
+                let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
+                let retry = resp.headers().get(header::RETRY_AFTER).map(|v| v.to_str().expect("ascii").to_string());
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                (status, retry, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            });
+            tokio::task::block_in_place(|| hold.reached.recv_timeout(Duration::from_secs(30)))
+                .expect("the verb never reached its hold (the intercept did not fire)");
+            tokio::time::timeout(Duration::from_secs(20), fx.declare(LO, &spec, vec![(swap.after)(&n)]))
+                .await
+                .expect("the save waits on the call");
+            hold.release.send(()).expect("the verb waits");
+            let (status, retry, body) = call.await.expect("call");
+            let code = body["restact_code"].as_str().unwrap_or_default();
+            let answered = match swap.then {
+                Then::Forbidden => status == StatusCode::FORBIDDEN && code == "forbidden",
+                Then::Final => status == StatusCode::CONFLICT && code == "property-final",
+                Then::SendAgain => {
+                    status == StatusCode::SERVICE_UNAVAILABLE && code == "unavailable" && retry.as_deref() == Some("1")
+                }
+                Then::Stored => status.is_success(),
+            };
+            let kept = fx.stored(&sub, "kept").is_some();
+            let now = (fx.stored(&sub, &n), fx.stored(&record, &n));
+            let want = if swap.then == Then::Stored {
+                (None, Some(json!("v2")))
+            } else {
+                (swap.seeds.0.map(Value::from), swap.seeds.1.map(Value::from))
+            };
+            if !answered || now != want || kept != (swap.then == Then::Stored) {
+                bad.push(format!(
+                    "[{}] {}: want {:?}, got {status} {code} retry={retry:?} kept={kept} object={:?} shared={:?}",
+                    fx.ctx, swap.label, swap.then, now.0, now.1
+                ));
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+async fn the_whole_rule_at_the_default_level() {
+    a_commit_judges_by_the_whole_rule_it_reads(false).await;
+}
+
+async fn the_whole_rule_under_atomic_invocation() {
+    a_commit_judges_by_the_whole_rule_it_reads(true).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn added_up_commit_cases() {
-    crate::tests::test_support::run_async_cases!(at_the_default_level, under_atomic_invocation);
+    crate::tests::test_support::run_async_cases!(
+        at_the_default_level,
+        under_atomic_invocation,
+        the_whole_rule_at_the_default_level,
+        the_whole_rule_under_atomic_invocation,
+    );
 }
 
 // ---- guards -----------------------------------------------------------------------------------------------

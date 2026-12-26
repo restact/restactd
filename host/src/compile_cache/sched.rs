@@ -80,7 +80,7 @@ enum Entry {
 enum Msg {
     /// Run the compile: the slot is held.
     Run,
-    /// Another waiter's run ended with an outcome true of the bytes.
+    /// Another waiter's run ended with an outcome every waiter shares.
     Done(Shared),
 }
 
@@ -238,6 +238,12 @@ impl Scheduler {
     #[cfg(test)]
     pub fn priority_waiting(&self) -> usize {
         self.state.lock_safe().priority.len()
+    }
+
+    /// Callers waiting on `sha`'s shared reload, those of one key counted apart.
+    #[cfg(test)]
+    pub(crate) fn reload_waiters(&self, sha: &str) -> usize {
+        self.state.lock_safe().items.get(sha).map_or(0, |i| i.waiters.len())
     }
 
     #[cfg(test)]
@@ -517,7 +523,7 @@ impl Drop for FirstUsePlace {
 pub(crate) enum Joined {
     /// This waiter's key's turn came and it runs the compile; the slot is held.
     Run(Lease, Run),
-    /// Another waiter's run ended with an outcome true of the bytes.
+    /// Another waiter's run ended with an outcome every waiter shares.
     Shared(Shared),
     /// No turn within the wait rule's limit; nothing was taken.
     Busy,
@@ -649,7 +655,7 @@ impl Scheduler {
     /// Wait as `key` for `sha`'s shared reload (ADR-0168 D6), at most the lazy wait rule's limit. The first waiter
     /// creates the item and queues it in its own FIFO; a waiter of another key queues the same item in its own.
     /// When `key`'s turn comes, its waiter with the most time left runs the compile and the entry is charged to
-    /// `key`; every other waiter gets an outcome true of the bytes. Past the queue bounds, like the priority class.
+    /// `key`; every other waiter gets the outcome they share. Past the queue bounds, like the priority class.
     pub(crate) async fn join_reload(self: &Arc<Self>, sha: &str, key: &str, deadline: Option<Instant>) -> Joined {
         #[cfg(debug_assertions)]
         assert!(

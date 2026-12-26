@@ -302,12 +302,10 @@ fn c7a_pin4_control_same_endpoint_without_userinfo_exports() {
     );
 }
 
-// ── Follow-up (2026-09-29), amended 2026-09-30: only http and https ─────
+// ── D12: only http and https ─────
 //
-// The exporter used to be compiled without TLS, so `https://` was a fatal
-// boot refusal (it would have booted `export=ok` and then failed every
-// send). The 2026-09-30 D12 amendment adds optional TLS (reqwest with
-// `rustls-no-provider`, ring, the platform verifier): `https://` now boots,
+// TLS is optional (ADR-0100 D12: reqwest with
+// `rustls-no-provider`, ring, the platform verifier): `https://` boots,
 // on the generic AND every per-signal variable. Every OTHER scheme is still a
 // fatal boot refusal naming the variable and the fix, never echoing the
 // endpoint. The live TLS export and the untrusted-certificate rejection are

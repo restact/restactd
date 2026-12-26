@@ -129,7 +129,7 @@ pub(crate) mod tree_deadline_hook_tests;
 /// restact#244: one wall-clock deadline per composition tree.
 #[cfg(test)]
 pub(crate) mod tree_deadline_tests;
-/// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
+/// restact#815 (ADR-0136 D2 and D6): typed property values in the host.
 #[cfg(test)]
 pub(crate) mod typed_values_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
@@ -241,6 +241,8 @@ pub(crate) mod mcp_failed_credential_tests;
 pub(crate) mod mcp_six_tools_tests;
 #[cfg(test)]
 pub(crate) mod multi_node_mem_tests;
+#[cfg(test)]
+pub(crate) mod multi_node_repair_tests;
 /// A native verb's descriptor advertises its wall and no memory or compute limit.
 #[cfg(test)]
 pub(crate) mod native_limits_discovery_tests;
@@ -290,7 +292,7 @@ pub(crate) mod fs_batch_rollback_tests;
 pub(crate) mod fs_batch_commit_grace_tests;
 #[cfg(test)]
 pub(crate) mod http_tests;
-// ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
+// ADR-0127: a `null` member in a data-plane PUT removes that property.
 #[cfg(test)]
 pub(crate) mod put_null_tests;
 // ADR-0148: the object ETag covers $owner and $policy (restactd#252).
@@ -308,7 +310,7 @@ pub(crate) mod elevated_delete_tests;
 // The order of the steps of an object delete under strict binding.
 #[cfg(test)]
 pub(crate) mod delete_order_tests;
-// ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
+// ADR-0127: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
 // A write refused under a declared `acl` or `final` ends the verb's frame.
@@ -562,6 +564,8 @@ pub(crate) mod blob_bounded_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 pub(crate) mod blob_read_tests;
+#[cfg(test)]
+pub(crate) mod blob_repair_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 pub(crate) mod blob_write_tests;

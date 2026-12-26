@@ -23,7 +23,7 @@
 #       from before a non-durable restart (a new epoch, a counter back at 0) never withholds new events;
 #   (7) durable, then a boot without the log that changes a policy, then durable again: the resumed
 #       log's earlier events are still withheld;
-#   (8) deleting a marked anchor leaves a tombstone (ADR-0158 D4, amended by ADR-0199): events published below it
+#   (8) deleting a marked anchor leaves a tombstone (ADR-0158 D4, ADR-0199): events published below it
 #       on a path that held no stored object stop replaying once an object is created there, though the default
 #       policy now lets anyone read it; a governed stored descendant refuses the delete (409); re-creating the path without
 #       a policy does not lift it, an unmarked policy leaves none, the reserved key is unreachable and
@@ -361,7 +361,7 @@ tombstone_cases() {
   code "[$p] child $g" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$g"
   code "[$p] the anchor still governs $g, so its delete is refused (ADR-0199)" 409 -H "$AH" -X DELETE "$B/act/$a"
   code "[$p] alice deletes the child" 204 -H "$AH" -X DELETE "$B/act/$g"
-  # ADR-0199 amends ADR-0158 D4: the tombstone covers a path below the anchor that holds no stored object at the
+  # ADR-0158 D4 and ADR-0199: the tombstone covers a path below the anchor that holds no stored object at the
   # deletion and an object created there afterwards. With only the in-memory rings the created object's onCreate
   # (ADR-0143) cuts that replay too, so these cells pin the outcome; the durable cases below, whose creation the
   # log never records, are the ones only the tombstone passes. An unstored path has no topic to subscribe to
@@ -474,7 +474,7 @@ tombstone_durable_cases() {
     "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/xa"; x="$p/xa/x"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
-  # $x holds no stored object until after the deletion (ADR-0199's amendment to ADR-0158 D4); an unstored path
+  # $x holds no stored object until after the deletion (ADR-0158 D4, ADR-0199); an unstored path
   # has no topic to subscribe to, so the cursor is read on the anchor.
   e0="$(pubid "$AH" "$a" X-cursor)"; pub "$AH" "$x" X0 >/dev/null; pub "$AH" "$x" X1-secret >/dev/null
   code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
@@ -521,7 +521,7 @@ tombstone_budget_cases() {
     "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/ba"; x="$p/ba/x"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
-  # $x holds no stored object until after the deletion (ADR-0199's amendment to ADR-0158 D4).
+  # $x holds no stored object until after the deletion (ADR-0158 D4, ADR-0199).
   pub "$AH" "$x" B0 >/dev/null; pub "$AH" "$x" B1-secret >/dev/null
   code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/act/$a"
   code "[$p] noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$p/bnoise"
@@ -554,7 +554,7 @@ tombstone_nondurable_cases() {
     "$B/act/modules?verb=rfp/%7Bid%7D:pub&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
   a="$p/na"; x="$p/na/x"
   code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/act/$a"
-  # $x holds no stored object until after the deletion (ADR-0199's amendment to ADR-0158 D4); the cursor is
+  # $x holds no stored object until after the deletion (ADR-0158 D4, ADR-0199); the cursor is
   # read on the anchor, since an unstored path has no topic to subscribe to.
   e0="$(pubid "$AH" "$a" N-cursor)"; pub "$AH" "$x" N0 >/dev/null; pub "$AH" "$x" N1-secret >/dev/null
   KEEP_DATA=1 start_host $env || return

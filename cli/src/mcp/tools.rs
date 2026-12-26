@@ -1884,17 +1884,14 @@ pub fn parse_call_verb_args(arguments: Option<JsonObject>, tool_name: &str) -> R
 }
 
 /// A JSON value as a tool result: ONE text block holding its minified form, plus `structuredContent`
-/// when it is an object (D22). For the bridge's own values and the host's JSON management endpoints;
-/// a verb or object body goes through `body_result`, which keeps the body text as received.
+/// (D22; `json_result` says which revisions admit it). For the bridge's own values and the host's JSON
+/// management endpoints; a verb or object body goes through `body_result`, which keeps the body text as received.
 pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     // M9 (D22): exactly ONE text block holding the minified body, plus
     // `structuredContent` — MCP's backwards-compatibility SHOULD for a tool with
     // structured output, and no pretty-printed or summary copy of the same bytes (an
     // agent paid for every duplicate).
-    let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
-    // MCP types `structuredContent` as an object: a string/array/number body is text only.
-    result.structured_content = body.is_object().then_some(body);
-    result
+    json_result(&body.to_string(), body)
 }
 
 /// How a successful host body is presented, by media type (ADR-0153 over HTTP). Over HTTP an
@@ -1938,15 +1935,16 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     Body::Binary { essence, mime: mime.unwrap_or("application/octet-stream") }
 }
 
+/// Any JSON value is `structuredContent` here, which MCP admits from 2026-07-28 on. An older revision
+/// admits an object only, and rmcp drops another value before it answers such a peer (SEP-2106).
 fn json_result(text: &str, value: Value) -> CallToolResult {
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    // MCP types `structuredContent` as an object: a string/array/number body is text only.
-    result.structured_content = value.is_object().then_some(value);
+    result.structured_content = Some(value);
     result
 }
 
 /// A successful host body as a tool result: JSON and text as one text block holding the body as
-/// received (`structuredContent` for a JSON object), anything else base64 of the exact bytes.
+/// received (plus `structuredContent` for JSON), anything else base64 of the exact bytes.
 pub(crate) fn body_result(bytes: &[u8], content_type: Option<&str>, uri: &str) -> CallToolResult {
     let (essence, mime) = match classify_body(bytes, content_type) {
         Body::Json { text, value, .. } => return json_result(text, value),
@@ -2008,7 +2006,7 @@ fn non_object_sentence(route: &str) -> String {
     )
 }
 
-/// An HTTP verb's tool result (ADR-0161 Channel reach, the ADR-0137 D8 amendment). Whether the
+/// An HTTP verb's tool result (ADR-0161 Channel reach, ADR-0137 D8). Whether the
 /// verb's own answer is a success or an error is applied here, using the rule in `restact::http_verb`: a 2xx and a
 /// redirect the verb is granted are successes, an error answer in a type the verb produces is a
 /// tool error with the same envelope, and anything else keeps the host's problem shape (it may
@@ -2167,10 +2165,10 @@ fn same_origin_object_path(location: &str, base_url: &str, request_url: &str) ->
     Some(rest.to_string())
 }
 
-/// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
-/// reject a result without an object `structuredContent`, so a body that is not a JSON object under
-/// `classify_body` (a repeated member name included) is a tool error. The body text is
-/// kept for debugging. An object body passes through unvalidated.
+/// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): that schema has
+/// an object root, so on every MCP revision strict clients reject any other `structuredContent`, and a body that
+/// is not a JSON object under `classify_body` (a repeated member name included) is a tool error. The body text
+/// is kept for debugging. An object body passes through unvalidated.
 pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, route: &str) -> CallToolResult {
     // The same classification as `body_result`, so a body with a repeated member name is not an object.
     if let Body::Json { text, value, .. } = classify_body(bytes, content_type) {
@@ -2192,7 +2190,7 @@ pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, rou
 
 /// Split a `list_objects` prefix at its last `/` into the head (through the slash, what a
 /// host advertising `object-listing-prefix` can take as `prefix`) and the tail (the
-/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 amendment L10).
+/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 L10).
 pub(crate) fn split_prefix(prefix: &str) -> (&str, &str) {
     match prefix.rfind('/') {
         Some(i) => prefix.split_at(i + 1),
@@ -4050,14 +4048,14 @@ mod tests {
 
     #[test]
     fn body_result_json_success_and_output_schema_enforcement() {
-        // json_success_result: object is minified text + structured; non-objects have None structured.
+        // json_success_result: minified text plus the same value as structured content.
         let body = json!({"a": 1, "nested": {"b": [1, 2, 3]}});
         let jr = json_success_result(body.clone());
         assert_eq!(only_text(&jr), body.to_string());
         assert!(!only_text(&jr).contains('\n') && jr.structured_content == Some(body));
         for non_obj in [json!("hi"), json!([1]), json!(3), json!(null), json!(true)] {
             let r = json_success_result(non_obj.clone());
-            assert_eq!((&r.structured_content, only_text(&r)), (&None, non_obj.to_string().as_str()));
+            assert_eq!((&r.structured_content, only_text(&r)), (&Some(non_obj.clone()), non_obj.to_string().as_str()));
         }
 
         // Image (case-insensitive & drops params), audio, binary blob.
@@ -4094,8 +4092,10 @@ mod tests {
             let r = body_result(b"{ \"a\" : 1 }", Some(ct), URI);
             assert_eq!((only_text(&r), &r.structured_content), ("{ \"a\" : 1 }", &Some(json!({"a": 1}))), "{ct}");
         }
-        let arr = body_result(b"[1]", Some("application/json"), URI);
-        assert_eq!((only_text(&arr), &arr.structured_content), ("[1]", &None));
+        for text in ["[1]", " \"hi\"", "3", "true", "null"] {
+            let r = body_result(text.as_bytes(), Some("application/json"), URI);
+            assert_eq!((only_text(&r), &r.structured_content), (text, &serde_json::from_str(text).ok()), "{text}");
+        }
         let bad_j = body_result(b"{not json", Some("application/json"), URI);
         assert_eq!((only_text(&bad_j), &bad_j.structured_content), ("{not json", &None));
         assert_blob(&body_result(b"\xff\xfe", Some("application/json"), URI), b"\xff\xfe", "application/json");

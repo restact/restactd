@@ -646,6 +646,24 @@ refused_write_matrix() { # refused_write_matrix <inproc|isolation> <conditional|
   fi
   code "[$p] ...the child's later foreign write never lands" 404 "$B/act/$o-late"
 
+  # A write-once refusal found only at commit: the verb it composes sets the property and commits first.
+  o="$p/late"
+  rw_deploy "$p" "$p/%7Bid%7D:first" text/javascript 'function invoke(i){ obj.set("once","first"); obj.set("child","1"); return "ok"; }'
+  rw_deploy "$p" "$p/%7Bid%7D:late" text/javascript "function invoke(i){ obj.set(\"mine\",\"1\"); obj.set(\"once\",\"late\"); compose(\"$o:first\", \"\"); return \"unaware\"; }" "calls=$o:first&$WALL"
+  rw_call "[$p] a final refusal found at commit answers 409" 409 '"restact_code":"property-final"' -X POST --data-binary go "$B/act/$o:late"
+  body  "[$p] ...the first commit's value stays" '"once":"first"' "$B/act/$o"
+  body  "[$p] ...and so does its other write" '"child":"1"' "$B/act/$o"
+  nbody "[$p] ...the refused frame's own write is dropped" '"mine"' "$B/act/$o"
+
+  # The same for a shared property, whose value is stored with the definition.
+  o="$p/sf/x"
+  rw_deploy "$p" "$p/sf/%7Bid%7D:first" text/javascript 'function invoke(i){ obj.set("seal","first"); return "ok"; }'
+  rw_deploy "$p" "$p/sf/%7Bid%7D:seen" text/javascript 'function invoke(i){ return "seal=" + obj.get("seal"); }'
+  rw_deploy "$p" "$p/sf/%7Bid%7D:late" text/javascript "function invoke(i){ obj.set(\"seal\",\"late\"); compose(\"$o:first\", \"\"); return \"unaware\"; }" "calls=$o:first&$WALL"
+  code "[$p] declare a shared final property" 204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"seal","scope":"shared","final":true,"acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/sf/%7Bid%7D:late/props"
+  rw_call "[$p] a shared final refusal found at commit answers 409" 409 '"restact_code":"property-final"' -X POST --data-binary go "$B/act/$o:late"
+  rw_call "[$p] ...the first commit's shared value stays" 200 'seal=first' -X POST --data-binary go "$B/act/$o:seen"
+
   # Dropped writes fire no hook; the same write, not refused, does.
   HOOK_RW='function invoke(i){ obj.setAt("rwhit-"+obj.path().split("/").join("-"),"hit","1"); return "ok"; }'
   o="$p/h1"; rw_seed "$p" "$o"
@@ -674,6 +692,16 @@ keyed_refusal_matrix() {
   code "[$p] open the gate" 204 "${A[@]}" -X PUT -H "$JA" -d '{"shut":"0"}' "$B/act/$o-gate"
   rw_call "[$p] its replay answers the stored refusal" 409 'property-final' "${A[@]}" -X POST -H "Idempotency-Key: $p-key" --data-binary go "$B/act/$o:keyed"
   rw_call "[$p] control: a new key runs the verb again" 200 'done' "${A[@]}" -X POST -H "Idempotency-Key: $p-key2" --data-binary go "$B/act/$o:keyed"
+
+  # An `acl` refusal found only at commit: the verb it composes changes whom `prop:keeper` names and commits first.
+  o="$p/late"
+  code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"keeper":"alice"}' "$B/act/$o"
+  code "[$p] deploy hand" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.set("keeper","bob"); return "ok"; }' "$B/act/modules?verb=$p/%7Bid%7D:hand&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy late" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ obj.set(\"mine\",\"1\"); obj.set(\"kept\",\"1\"); compose(\"$o:hand\", \"\"); return \"unaware\"; }" "$B/act/modules?verb=$p/%7Bid%7D:late&kind=action&lang=text/javascript&calls=$o:hand&$WALL"
+  code "[$p] declare kept" 204 "${A[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"kept","acl":{"read":["public"],"write":["prop:keeper"]}}]}' "$B/act/$p/%7Bid%7D:late/props"
+  rw_call "[$p] an acl refusal found at commit answers 403" 403 '"restact_code":"forbidden"' "${A[@]}" -X POST --data-binary go "$B/act/$o:late"
+  body  "[$p] ...the first commit's write stays" '"keeper":"bob"' "${A[@]}" "$B/act/$o"
+  nbody "[$p] ...the refused frame's own write is dropped" '"mine"' "${A[@]}" "$B/act/$o"
 }
 
 # ---- Group 3 & 4 helpers: Remove (ADR-0127) + Object Parity + Atomic Inherit --------------------

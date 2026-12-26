@@ -1,4 +1,4 @@
-//! ADR-0127 phase B: the verb tier. `object.remove(name)` and `object.remove-at(path, name)`
+//! ADR-0127, the verb tier. `object.remove(name)` and `object.remove-at(path, name)`
 //! (feature `object-remove`), the tombstones in both commit paths, and the `NativeCtx`
 //! equivalents. Written before the implementation.
 //!
@@ -1286,8 +1286,8 @@ async fn vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_def
     }
 }
 
-/// A racing protection change drops the one removal it refuses, with a warning, and the other names commit.
-async fn vr_default_level_a_racing_final_drops_one_removal_with_a_warning() {
+/// A racing protection change refuses the removal at commit, and nothing of the frame is stored.
+async fn vr_default_level_a_racing_final_refuses_the_commit() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, None).await;
@@ -1308,14 +1308,11 @@ async fn vr_default_level_a_racing_final_drops_one_removal_with_a_warning() {
                 fx.must_put(&alice, &raced, &format!(r#"{{"k":"v0","once":"theirs","$policy":{OPEN}}}"#)).await;
             })
             .await;
-        res.expect("the invocation itself succeeds");
+        assert!(matches!(res, Err(InvokeError::PropertyFinal(_))), "[{n}] the refusal is the answer: {res:?}");
         let m = fx.members(&raced).await;
-        assert_eq!(m["once"], "theirs", "[{n}] the refused removal was dropped, the other writer's value stands: {m}");
-        assert_eq!(m["k"], "v", "[{n}] the other name in the same commit still committed: {m}");
-        assert!(
-            warns.iter().any(|w| w.contains("dropped") && w.contains("once")),
-            "[{n}] the dropped removal is logged as a warning naming the property: {warns:?}"
-        );
+        assert_eq!(m["once"], "theirs", "[{n}] the refused removal left the other writer's value: {m}");
+        assert_eq!(m["k"], "v0", "[{n}] the other name in the same commit did not commit: {m}");
+        assert!(warns.iter().all(|w| !w.contains("dropped")), "[{n}] a refusal is not a drop: {warns:?}");
     }
 }
 
@@ -1326,7 +1323,7 @@ fn vr_default_level_call_removed_racing_cases() {
         vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign_one_survives,
         vr_last_call_wins_and_reads_see_the_removal,
         vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_default,
-        vr_default_level_a_racing_final_drops_one_removal_with_a_warning,
+        vr_default_level_a_racing_final_refuses_the_commit,
     );
 }
 

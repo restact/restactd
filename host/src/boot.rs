@@ -68,7 +68,7 @@ pub(crate) fn refuse_checkpoint_dir_under_store(
 /// without it refuses to start, restact#477); else a data dir → durable filesystem; else
 /// in-memory (ephemeral); both with the single-node in-process backends. A bad DB URL is
 /// fatal — silently falling back to a per-node store would split a cluster's state. A data dir that fails to
-/// open (unwritable, or — ADR-0100's F-2 amendment, 2026-09-24 — a corrupt manifest) is
+/// open (unwritable, or — ADR-0100 F-2 — a corrupt manifest) is
 /// ALSO fatal, for the same reason: an operator who configured `RESTACT_DATA_DIR`
 /// asked for durability, and falling back to `MemStore` would silently lose every
 /// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
@@ -204,10 +204,10 @@ fn refuse_old_layout(dir: &str) -> Result<(), BootError> {
     }
 }
 
-/// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
+/// The fatal pair for a data directory that cannot be opened (ADR-0100 F-2). Used
 /// for the store's own open and for the lock file's.
 fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> BootError {
-    // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
+    // ADR-0100 F-2: an operator who set
     // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
     // falling back to an ephemeral MemStore would lose every write at
     // the next restart, which is data loss disguised as a working

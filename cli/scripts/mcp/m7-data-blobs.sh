@@ -431,7 +431,7 @@ run_etag_round() {
     bad "ETag should change after a write (before='$tool_etag' after='$etag2')"
   fi
 
-  # ADR-0148 cell 20 (restact#252): a `$policy` write moves the ETag, so a member put_object
+  # ADR-0148 (restact#252): a `$policy` write moves the ETag, so a member put_object
   # guarded by the tag taken before it is a 412 tool error and writes nothing.
   mcp_req tools/call '{"name":"put_object","arguments":{"path":"etag/doc","value":{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then

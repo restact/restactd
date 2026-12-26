@@ -3875,15 +3875,16 @@ mod tests {
         }
     }
 
-    /// A tool with no declared outputSchema (e.g. an OpenAPI-derived one) keeps a string body as text.
-    async fn tool_without_a_declared_output_schema_returns_a_string_body_as_text() {
+    /// A tool with no declared outputSchema (e.g. an OpenAPI-derived one) returns a string body as text and as
+    /// structured content; rmcp drops the latter for a peer older than 2026-07-28 (m4-transport.sh).
+    async fn tool_without_a_declared_output_schema_returns_a_string_body() {
         let (url, _h) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
         let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
         let mut entry = wrapped_entry("demo:echo");
         entry.wrapped_input = false;
         let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
-        assert!(result.structured_content.is_none());
+        assert_eq!(result.structured_content, Some(serde_json::json!("hello")));
         assert_eq!(result.content[0].as_text().unwrap().text, r#""hello""#);
     }
 
@@ -4586,7 +4587,7 @@ mod tests {
 
     #[tokio::test]
     async fn dynamic_verb_output_schema_and_input_wrapping() {
-        tool_without_a_declared_output_schema_returns_a_string_body_as_text().await;
+        tool_without_a_declared_output_schema_returns_a_string_body().await;
         output_schema_tool_with_a_non_object_body_is_a_tool_error().await;
         wrapped_tool_sends_the_input_member_as_the_body().await;
         wrapped_tool_sends_a_falsy_or_array_input_verbatim().await;
@@ -6152,7 +6153,7 @@ mod m9_verb_admin_tests {
     const LISTING_ADVERTISED: &[&str] = &["object-listing", "object-query", "object-listing-prefix"];
     const LISTING_PLAIN: &[&str] = &["object-listing", "object-query"];
 
-    /// ADR-0028 amendment L10: on a host advertising `object-listing-prefix` the head of
+    /// ADR-0028 L10: on a host advertising `object-listing-prefix` the head of
     /// the prefix (through its last `/`) is sent as `prefix=`; with no tail the bridge
     /// does not filter a second time.
     async fn list_objects_prefix_is_sent_when_the_host_advertises_it() {

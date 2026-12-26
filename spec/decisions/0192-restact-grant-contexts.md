@@ -28,13 +28,12 @@ exchange at a time and store the new secret before it uses the token. D8 also sa
 in a credential store bound to the program where the OS has one, otherwise in a file only its OS user can read,
 with a notice to the user, and never in an environment variable the agent's tools inherit.
 
-The host side is done, and ADR-0188 lets the `/mcp` facet admit delegated tokens. The bridge already sends
-whatever bearer it is handed. What is missing is a client that gets and refreshes one: nothing under `cli/src`
-calls the grants API, redeem or the exchange. Today an agent user either gives the agent their own full token or
-scripts the exchange with `curl` (as `cli/scripts/mcp/m10-auth-delegation.sh` does). A token handed over in a file
+ADR-0188 lets the `/mcp` facet admit delegated tokens, and the bridge sends whatever bearer it is handed. Without
+a client that gets and refreshes one, an agent user would either give the agent their own full token or script the
+exchange with `curl`. A token handed over in a file
 or a variable dies within 15 minutes and is readable by the agent's tools meanwhile (ADR-0109 honest limit 8).
 
-ADR-0128 D3 names two credential sources, `RESTACT_TOKEN` and the context's stored token, and says the client
+ADR-0128 D3 names two other credential sources, `RESTACT_TOKEN` and the context's stored token, and says the client
 does not mint. Both variables `RESTACT_TOKEN` and `RESTACT_MCP_BEARER` override every stored credential.
 
 Facts that shape the design:
@@ -154,17 +153,17 @@ pays one extra round trip and rotates the secret each run, which the host's fail
   never after.
 - **Save before use.** Under the lock, the file store writes a temporary file and renames it over the old one;
   the Keychain store updates the item. After the lock is released, the file store syncs the file and the
-  directory, and only then is the token used. A sync can take seconds on a busy disk, so keeping it outside the
-  lock makes parallel commands queue only on exchanges. If saving fails, the token is dropped and the command
+  directory, and only then is the token used. A sync can take seconds on a busy disk: under the
+  lock, twelve parallel commands could queue past the 10-second lock wait. Outside it they queue only on exchanges. If saving fails, the token is dropped and the command
   fails. The grant is then stranded and the next exchange revokes it, the trade D8 accepts. If only the sync
   fails, the token is dropped too, but the saved secret stays in use.
   - The next command takes the lock as soon as the rename is done and reads the new secret from the page cache,
     so it never presents the retired one. A late sync from the first command leaves the newer record in place.
   - A process that dies between the release and its sync leaves the renamed record, which every later reader
     sees.
-  - Only a machine crash in that window can lose the save. A crash before the sync finishes lost the grant
-    before this order too, since the host had already retired the old secret; the file may now be empty or
-    partial instead of stale, and either way the next command on the context fails and the grant is created
+  - Only a machine crash in that window can lose the save. Syncing under the lock would lose the
+    grant in that crash too, since the host has already retired the old secret. The file may be empty or
+    partial, and the next command on the context fails and the grant is created
     again.
 
 ### D6. The user's own token beside the grant
@@ -195,20 +194,20 @@ Why: it keeps ADR-0109's chosen default instead of overriding it in one client.
 
 `grant rm AGENT` is logout. It revokes on the host first (`DELETE /act/tokens/grants/{id}`) and deletes the
 local state only on `204` or `404`. On any other answer, or none, it keeps the local state so the user can
-retry, and exits non-zero naming the grant id and its expiry. `context rm AGENT` stays local-only, as today, and
+retry, and exits non-zero naming the grant id and its expiry. `context rm AGENT` stays local-only, and
 says plainly that the grant is live until its expiry. When an operator turns delegation off (ADR-0109 D12), the
 next exchange gets `invalid_grant` and the context is marked ended.
 
 ### D9. The bridge when listening, and with several hosts
 
-Under `RESTACT_MCP_LISTEN` a grant context gives the URL only, as a stored token does today, with one stderr
+Under `RESTACT_MCP_LISTEN` a grant context gives the URL only, as a stored token does, with one stderr
 line saying the grant is not used. Multi-host mode (`RESTACT_MCP_HOSTS`, `RESTACT_MCP_HOST_URL`) reads no
 contexts, so grants never reach it.
 
 Why: a listener serves anyone who can reach its port, loopback included. A grant that refreshed itself there
 would hand every local process the grant for up to 30 days.
 
-### D10. Tests, written first
+### D10. Tests
 
 - **Unit (`cli/`):** PKCE (length, S256, a known vector); the exchange form encoding and no `Authorization`
   header; reply handling (`invalid_grant` ends the grant, `429` and `5xx` rotate nothing); the subject check;
@@ -224,15 +223,12 @@ would hand every local process the grant for up to 30 days.
 - **Black-box bridge:** `cli/scripts/mcp/m10-auth-delegation.sh` (its M17 section) in `make mcp-black-box`. On a grant context the
   bridge lists verbs, runs a function and gets `delegation-bound` for an action under read-only; a parallel CLI
   exchange rotates the secret while the bridge runs and the bridge keeps working; after `grant rm` the next tool
-  call gets the ended message. its M10 section then drops its hand-written exchange.
-- **plugins-e2e:** one leg that drives the bootstrap bridge with `RESTACT_CONTEXT` naming a grant context.
+  call gets the ended message.
 - **macOS:** Keychain tests behind `cfg(target_os = "macos")`, run by hand on a Mac before release.
 - **Conformance:** none. This is client behaviour; `AUTHZ/DELEG-CLIENT` and `AUTHZ/DELEG-CLIENT-SUBJECT`
   already cover the server side.
 
-### D11. What this changes in ADR-0128 and the docs
-
-ADR-0128 D3 reads, after this record:
+### D11. What this adds to ADR-0128 D3
 
 - A token comes from `RESTACT_TOKEN`, then from the selected context's stored token, or, on a grant context,
   from the exchange alone: the server mints it in return for the grant secret. On a grant context the first two
@@ -240,12 +236,6 @@ ADR-0128 D3 reads, after this record:
 - "A token reaches only its own origin" covers the grant secret: it goes only to the exchange at the grant's
   recorded URL.
 - "A token is never printed" covers the grant secret.
-
-Docs that change with the code: `cli/docs/mcp/DESIGN.md` (its "never mints, validates, or exchanges tokens"
-sentence stays true of the listening bridge; the stdio wording gains the grant-context case),
-`cli/docs/mcp/README.md`, `docs/cli.md` (the commands, the token section, the exit codes),
-`docs/guides/ai-agents.md`, the `restact-client` plugin README and cheat-sheets (then `make plugins-sync`), and
-`docs/architecture/subsystems/mcp-bridge.md` if its sources move.
 
 ## Threat model
 
@@ -291,7 +281,7 @@ grant, and the grant by the user. No invariant in `CLAUDE.md` is weakened.
 
 - An agent user gets a scoped, self-refreshing credential with one command and no `curl`.
 - A third kind of file sits in the config directory. Dotfile tools that sync `~/.config` copy it, as they copy
-  `credentials.toml` today. The layout is hard to change after release, because the plugin pins a release binary
+  `credentials.toml`. The layout is hard to change after release, because the plugin pins a release binary
   and old and new binaries share the directory; `format = 1` leaves room for one change.
 - A lost exchange reply or a failed save ends the grant, and the user runs `grant create` again.
 - No CI job runs on macOS, so the Keychain store is checked by hand before release; a hosted macOS job needs a
@@ -299,30 +289,15 @@ grant, and the grant by the user. No invariant in `CLAUDE.md` is weakened.
 - restact-js advertises no delegation, so `grant create` against it exits 3. If a JS client ever reads these
   files, D5's format becomes a shared contract and is written down as one.
 
-## Implementation plan
-
-Four PRs, each opened with test-engineer's failing tests, then the implementer, then code-reviewer.
-
-1. **Library and commands, file store** (`cli/` only): a new `cli/src/grant.rs` (PKCE, create and redeem,
-   exchange, refresh, lock, the store interface, the file store), the `grant` subcommands, `context show` and
-   `rm`, grant-context resolution and the env-token refusal in `cli/src/config.rs`. `ring`, already an optional
-   dependency, joins the `cli` feature for SHA-256 and random bytes. Two implementer dispatches: the library, then
-   the commands.
-2. **Bridge** (mcp-engineer): `cli/src/mcp/target.rs`, `mod.rs` and the token source at the bridge's entry
-   points, with the M17 section of `m10-auth-delegation.sh`.
-3. **macOS Keychain store**, checked by hand on a Mac.
-4. **Docs and plugins** (docs-keeper): D11's list. The `restact-pins.env` bump follows the next release.
-
 ## Channel reach (consumer ADR-0052)
 
 - **HTTP API:** none. The host is unchanged. The client uses only the draft's wire (grants, redeem, exchange), so
   it works with any server advertising `delegated-tokens` and `delegated-client-actors`, and exits 3 elsewhere.
-- **`restact mcp`:** gains the grant context over stdio with self-refresh (D4), refuses an inherited env bearer
+- **`restact mcp`:** takes a grant context over stdio with self-refresh (D4), refuses an inherited env bearer
   on it (D6), and uses the URL only when listening (D9). It talks to `/act`, not to the host's `/mcp` facet, so
   it does not need `mcp-delegated-tokens`.
 - **`plugins/`:** the `restact-client` plugin starts the bridge with no context flag, so a grant context reaches
-  it through `RESTACT_CONTEXT`. Whether `.mcp.json` should name a context is settled in the docs PR, and
-  `restact-pins.env` must name a release with this work before the plugin docs point to it.
+  it through `RESTACT_CONTEXT`; `.mcp.json` names no context.
 - **Executor backends and stores:** no host change, so in-process and process isolation and the Mem, Fs and
   PostgreSQL stores are untouched. The `cli-test.sh` grant leg runs on both backends.
 - **Off switch:** nothing changes until a user runs `grant create`. With delegation off, creation exits 3 and an
@@ -345,12 +320,6 @@ Four PRs, each opened with test-engineer's failing tests, then the implementer, 
   target.
 - **A user who can sign in only through a browser** (behind an authenticating proxy) cannot use the direct flow
   until restact/restact#245 lands.
-
-## Amendment (2026-12-15, restactd#2168): the save's syncs run after the lock is released
-
-Approved by Christopher Byrd. A refresh releases the lock after the rename and syncs the grant file afterwards,
-still before it uses the token (D4, D5). With the syncs under the lock, twelve parallel commands on a busy btrfs
-disk queued past the 10-second lock wait.
 
 ## References
 

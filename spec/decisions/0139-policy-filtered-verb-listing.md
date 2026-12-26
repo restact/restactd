@@ -27,7 +27,7 @@ decided here"). **Feature token:** none (D9).
 - [ADR-0138](0138-verb-not-deployed-error.md) P4, D4 and Residual risk: an unlisted verb is refused,
   never answered as absent (D8).
 
-**Standard changes**, each needing a maintainer's approval: the draft text under "Standard text",
+**Standard changes:** the draft text under "Standard text",
 including the reversal of the §Resolution sentence that restact/restact#35 added; two rows of
 `registries/feature-tokens.md`; and the doc comment on `object-shape.verbs` in `wit/object.wit` and
 its copies (ADR-0116). The x-restact schema is unchanged.
@@ -49,9 +49,6 @@ its copies (ADR-0116). The x-restact schema is unchanged.
   A `meta` read is refused rather than `404`. The deploy-time function-purity check names a deployed
   action callee, and a call-graph edge's `kind` is resolved against the registry. None of these
   enumerates: each needs the route first.
-- **ADR-0138 P4**, now in the draft's §Resolution through restact/restact#35: a server that
-  withholds a deployed verb from a caller's discovery "MUST answer that caller's invocations of it,
-  direct or composed, as for an absent verb". The reference host withheld none, so it never applied.
 
 ## Decisions
 
@@ -138,7 +135,7 @@ host import, so no runner code changes.
   That is the function-response rule (draft §Invocation, `invoke.rs` MOD-S1). A cache in front of an
   identity proxy never sees the header the proxy adds, so `Vary` alone cannot key it. The anonymous
   response is the same for every anonymous caller and stays cacheable.
-- **`/openapi.json`'s strong `ETag`** stays a content hash, now over the caller's filtered and merged
+- **`/openapi.json`'s strong `ETag`** is a content hash over the caller's filtered and merged
   body, compared after filtering, so a tag from one view never matches another. No discovery `ETag`
   is added; a client cache of discovery (#511) keys on the credential.
 
@@ -285,7 +282,7 @@ For restact/restact#47, against the draft on `main`:
 - On an authenticated host, anonymous discovery shrinks to the public verbs. A client sends its
   credential to see its own verbs; `restact` and the bridge already send it. The built-in site
   fetches discovery without one and shows the anonymous view.
-- A wrong or expired credential now fails discovery with `401` rather than getting the anonymous
+- A wrong or expired credential fails discovery with `401` rather than getting the anonymous
   view: `restact discover`, the bridge's `tools/list` (#460 decides how the bridge reports it) and
   the plugin scripts.
 - Each request evaluates one policy per verb, plus a store read per distinct `readers:` path. On

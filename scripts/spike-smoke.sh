@@ -1027,7 +1027,7 @@ check_body "GET /act carries a property count"   '"properties"' -X GET "$B/act"
 # (the last-examined object path) is no longer a token, and a client may not build one.
 check_code "GET /act?pageToken=things/1 (client-built) -> 400" 400 -X GET "$B/act?pageToken=things/1"
 check_body "and it is invalid-input"             "invalid-input" -X GET "$B/act?pageToken=things/1"
-# restact#456 (ADR-0028 amendment): `prefix=P` narrows the listing to the subtree; P is
+# restact#456 (ADR-0028 L2 and L4): `prefix=P` narrows the listing to the subtree; P is
 # empty or ends in '/', and a prefix no object path can begin with is a 400.
 check_body "discovery advertises object-listing-prefix" "object-listing-prefix" -X GET "$B/.well-known/restact"
 check_body "GET /act?prefix=things/ lists things/1"    '"things/1"' -X GET "$B/act?prefix=things/"

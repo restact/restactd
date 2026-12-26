@@ -80,13 +80,20 @@ const REVIEWED: &[Reviewed] = &[
         calls: &["effective_object_policy", "resolve_property"],
         why: VERB,
     },
+    Reviewed { file: "wasm_exec.rs", function: "persist_object_data_checked", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "add_rule_records", calls: &["resolve_property"], why: VERB },
     Reviewed {
         file: "wasm_exec.rs",
-        function: "persist_object_data_checked",
+        function: "instance_gates",
         calls: &["effective_object_policy", "resolve_property"],
         why: VERB,
     },
-    Reviewed { file: "wasm_exec.rs", function: "persist_atomic", calls: &["effective_object_policy"], why: VERB },
+    Reviewed {
+        file: "wasm_exec.rs",
+        function: "persist_atomic",
+        calls: &["effective_object_policy", "resolve_property"],
+        why: VERB,
+    },
     Reviewed {
         file: "wasm_exec.rs",
         function: "late_verdicts",
@@ -96,8 +103,14 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec/data.rs", function: "inherit_candidate", calls: &["resolve_property"], why: VERB },
     Reviewed {
         file: "wasm_exec/data.rs",
+        function: "bound_read_allowed",
+        calls: &["object_read_allowed_checked"],
+        why: VERB,
+    },
+    Reviewed {
+        file: "wasm_exec/data.rs",
         function: "buffered_prop_read_checked",
-        calls: &["object_read_allowed_checked", "resolve_property"],
+        calls: &["resolve_property"],
         why: VERB,
     },
     Reviewed {

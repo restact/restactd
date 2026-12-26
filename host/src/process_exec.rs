@@ -779,7 +779,7 @@ const WORKER_POLL_MS: u64 = 5;
 pub(crate) const WORKER_REQUEST_CAP: usize = (crate::MAX_REQUEST_BODY_BYTES / 3 + 1) * 4 + 16 * 1024 * 1024;
 
 /// Retires the parent's cached parse of shared on-disk state the moment a worker
-/// subprocess is gone (ADR-0077 amendment 2). A worker opens its own `Store` over
+/// subprocess is gone (ADR-0077 item 2). A worker opens its own `Store` over
 /// the SAME data dir, so anything it wrote must become visible to the parent
 /// (review OPS-1) — and process exit is the parent's *provable* signal that such a
 /// write COMPLETED, where the file-metadata fingerprint the first attempt reached
@@ -841,9 +841,6 @@ impl Drop for ReapGuard<'_> {
         self.fire();
     }
 }
-
-/// What a worker is told of a stored component over the upload cap; it names no principal or sha.
-const OVERSIZED_BLOB_DETAIL: &str = "the stored component is larger than this host accepts";
 
 pub struct ProcessExecutor {
     inner: WasmtimeExecutor,
@@ -1402,33 +1399,17 @@ impl ProcessExecutor {
         // The worker is untrusted: its time left can only bring the deadline closer.
         let deadline = Instant::now().checked_add(Duration::from_millis(left_ms)).map_or(deadline, |d| d.min(deadline));
         let store = self.inner.store();
-        // A component past the upload cap is never held: the store bounds the read itself. A store error
-        // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
-        // operator's only sight of it.
-        let too_big = std::cell::Cell::new(false);
+        // A component past the upload cap is never held: the store bounds the read itself, and logs it. Any other
+        // store error answers missing, so the warn is the operator's only sight of it.
         let load = |s: &str| {
             loaded.set(true);
-            match crate::store::read_blob(&**store, s, crate::store::BlobClass::Component) {
-                Ok(b) => b,
-                Err(e) if crate::store::blob_oversize_len(&e).is_some() => {
-                    too_big.set(true);
-                    None
-                }
-                Err(e) => {
+            crate::store::read_blob(&**store, s, crate::store::BlobClass::Component).inspect_err(|e| {
+                if crate::store::blob_oversize_len(e).is_none() {
                     tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
-                    None
                 }
-            }
+            })
         };
         let got = server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load);
-        if let (Got::Missing, true) = (&got, too_big.get()) {
-            return failed(&crate::compile_cache::lazy::LazyFailure {
-                class: crate::compile_child::Class::Refused,
-                detail: OVERSIZED_BLOB_DETAIL.to_string(),
-                retry_after: 0,
-                charge: false,
-            });
-        }
         match got {
             Got::Entry(bytes) => Answer::Ok { id, fields: serde_json::json!({"outcome": "entry"}), tail: bytes },
             Got::Failed(f) => {
@@ -1530,7 +1511,7 @@ impl ProcessExecutor {
         self.spawned_pids.lock().unwrap().push(child.id());
         // From here on a worker process EXISTS and may write the shared store, so
         // every exit from this function must retire the parent's cached parse of it
-        // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
+        // (ADR-0077 item 2). The guard covers the early I/O failures and the
         // timeout kill below; the happy path fires it explicitly, earlier.
         let mut reap = ReapGuard {
             store: self.inner.store().as_ref(),
@@ -2432,6 +2413,9 @@ impl Executor for ProcessExecutor {
     }
     fn refresh_held(&self, route: &str) -> std::io::Result<()> {
         self.inner.refresh_held(route)
+    }
+    fn refresh_held_repairing(&self, route: &str, may_repair: crate::executors::MayRepair<'_>) -> std::io::Result<()> {
+        self.inner.refresh_held_repairing(route, may_repair)
     }
     fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
         self.inner.refresh_definitions(route)
@@ -4492,7 +4476,7 @@ mod tests {
 
     #[test]
     fn reaping_a_worker_retires_cases() {
-        /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
+        /// ADR-0077 item 2, through the REAL subprocess path: reaping a worker
         /// must retire the parent's cached parse of the shared object index, because a
         /// worker opens its own `FsStore` over the same data dir and may have written
         /// it (review OPS-1 — the freshness requirement the companion cache was

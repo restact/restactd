@@ -1,8 +1,8 @@
 //! restact#612: a refused write records no provenance, publishes no change event and fires no
 //! lifecycle hook. This file covers the bound `object.set` commit when EVERY written name is
-//! dropped at commit time (the write grant was withdrawn, or a `final` property was set,
-//! while the verb ran): the stored object, its provenance, the event bus and the hook must all
-//! look exactly as they did before the verb committed.
+//! dropped (the write grant was withdrawn) or refused (a `final` property was set, or a `prop:`
+//! list stopped holding, while the verb ran): the stored object, its provenance, the event bus
+//! and the hook must all look exactly as they did before the verb committed.
 //!
 //! The verb is held inside its invocation (it reads a gate object, and the store parks that
 //! read), the competing change is made, then the verb is released to commit. Every case has a
@@ -295,9 +295,8 @@ fn assert_no_trace(case: &str, before: &Seen, after: &Seen) {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// Status of the invocation whose write was dropped. Both modes answer 200 (observed): the
-/// guest returned normally, and the commit-time drop (best-effort) or discard (atomic) is not
-/// reported to the caller. Pinned so a change to that is a deliberate one.
+/// Status of the invocation whose write the object's `$policy` dropped. Both modes answer 200: the
+/// drop is not reported to the caller. Pinned so a change to that is a deliberate one.
 fn assert_dropped_status(case: &str, status: StatusCode) {
     assert_eq!(status, StatusCode::OK, "{case}: a commit-time drop is silent to the caller");
 }
@@ -362,7 +361,7 @@ async fn final_already_set(atomic: bool) {
             })
             .await;
         assert!(before.body.contains("by-alice"), "{case}: setup: {}", before.body);
-        assert_dropped_status(&case, status);
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: a final refusal at commit is the answer");
         assert_no_trace(&case, &before, &after);
     }
 }
@@ -373,7 +372,7 @@ async fn r5_a_write_dropped_for_a_withdrawn_grant_leaves_no_trace() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r5_a_write_dropped_for_an_already_set_final_property_leaves_no_trace() {
+async fn r5_a_write_refused_for_an_already_set_final_property_leaves_no_trace() {
     final_already_set(false).await;
 }
 
@@ -385,7 +384,7 @@ async fn r5_atomic_a_write_dropped_for_a_withdrawn_grant_leaves_no_trace() {
 
 /// Guard: as above, for the write-once property.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r5_atomic_a_write_dropped_for_an_already_set_final_property_leaves_no_trace() {
+async fn r5_atomic_a_write_refused_for_an_already_set_final_property_leaves_no_trace() {
     final_already_set(true).await;
 }
 
@@ -430,7 +429,7 @@ async fn creating_write(atomic: bool) {
         let (status, exists, events, hooks) = creating_commit(&fx, "go", "ctl", &seed()).await;
         if atomic {
             // atomic mode commits through its own path; the control proves the write is live
-            // there too, so the dropped case below is not vacuous
+            // there too, so the refused case below is not vacuous
             assert_eq!(
                 (status, exists),
                 (StatusCode::OK, StatusCode::OK),
@@ -445,10 +444,10 @@ async fn creating_write(atomic: bool) {
         }
         // Rule: the only member's ACL (`prop:assignee`) no longer holds at commit.
         let (status, exists, events, hooks) = creating_commit(&fx, "assign", "drop", &seed()).await;
-        assert_dropped_status(&case, status);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{case}: a list refusal at commit is the answer");
         let mut bad: Vec<String> = Vec::new();
         if exists != StatusCode::NOT_FOUND {
-            bad.push(format!("{case}: a creating write dropped entirely must leave the object absent, got {exists}"));
+            bad.push(format!("{case}: a refused creating write must leave the object absent, got {exists}"));
         }
         if events != 0 {
             bad.push(format!("{case}: no onCreate event is published ({events})"));
@@ -461,13 +460,13 @@ async fn creating_write(atomic: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r5_a_creating_write_dropped_entirely_leaves_no_object() {
+async fn r5_a_creating_write_refused_at_commit_leaves_no_object() {
     creating_write(false).await;
 }
 
 /// Guard: atomic mode already refuses the whole invocation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r5_atomic_a_creating_write_dropped_entirely_leaves_no_object() {
+async fn r5_atomic_a_creating_write_refused_at_commit_leaves_no_object() {
     creating_write(true).await;
 }
 
