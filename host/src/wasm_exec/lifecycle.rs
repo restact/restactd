@@ -510,6 +510,11 @@ impl WasmtimeExecutor {
             // unconditional first-writer-owns, byte-identical to before this ADR.
             // The variable is on the worker allowlist.
             governed_creation: governed_creation_from_env(),
+            // ADR-0085 D8, on the worker allowlist. A server has refused a bad value at boot before this.
+            creation_allow: crate::policy::allow_list_or_nobody(
+                "RESTACT_CREATION_ALLOW",
+                std::env::var_os("RESTACT_CREATION_ALLOW").as_deref(),
+            ),
             // The ancestor-creation guard (restact#292): a server overrides this with its
             // computed value; an isolation worker sets the one its parent handed it
             // (`run_worker`). The constructor reads no environment variable for it.
@@ -1168,6 +1173,7 @@ impl WasmtimeExecutor {
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
                 invoker_grant: rec.invoker_grant,
+                invoker_via: rec.invoker_via.clone(),
                 elevated: rec.delegation.stamp.clone(),
                 paused: rec.paused,
                 owner_authored: rec.owner_authored(),
@@ -1540,6 +1546,8 @@ pub(crate) fn engine_config() -> Config {
     // The host's linker/bindgen are fully synchronous; an async-lifted
     // component must be refused at validation, not fail strangely later.
     config.wasm_component_model_async(false);
+    // Wasmtime 52 turned the component model's map type on by default; same rule.
+    config.wasm_component_model_map(false);
     // Components cannot spawn threads, and a shared memory's growth is not seen
     // by the per-store limiter, so the threads proposal (shared memories,
     // atomics) is pinned off.

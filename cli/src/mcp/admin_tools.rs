@@ -320,7 +320,7 @@ pub(crate) fn tools_for(
     if gates.allow_verb_admin {
         out.push(write_tool(
             SET_VERB_POLICY,
-            "Sets a verb's read/execute/write policy (PUT <object>:<verb>/policy). The merge is per action: an action you leave out keeps its current value, so {\"execute\": [\"owner\"]} changes only execute. A verb's owner is fixed (no ownership transfer), so an `owner` key is refused.",
+            "Sets a verb's read/execute/write policy (PUT <object>:<verb>/policy). The merge is per action: an action you leave out keeps its current value, so {\"execute\": [\"owner\"]} changes only execute. `invokerVia` lists the accounts whose verbs may call this one for somebody else and let it read who started the call; it admits nobody. A verb's owner is fixed (no ownership transfer), so an `owner` key is refused.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -328,13 +328,14 @@ pub(crate) fn tools_for(
                     "policy",
                     json!({
                         "type": "object",
-                        "description": "The actions to set; each is a matcher string or an array of matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"). Name only what should change.",
+                        "description": "The actions to set; each is a matcher string or an array of matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"), and invokerVia takes only \"sub:<id>\". Name only what should change.",
                         "additionalProperties": false,
                         "minProperties": 1,
                         "properties": {
                             "read": policy_action("Who may read the verb's descriptor, source and history."),
                             "execute": policy_action("Who may invoke the verb."),
                             "write": policy_action("Who may redeploy, roll back and edit the verb."),
+                            "invokerVia": policy_action("The accounts whose runs_as=owner verbs may call this verb for somebody else, so that its caller.invoker() answers there: \"sub:<id>\" only, at most 64. Only the verb's owner may set it. An empty array clears it."),
                         },
                     }),
                 ),
@@ -351,7 +352,7 @@ pub(crate) fn tools_for(
         ));
         out.push(write_tool(
             SET_VERB_PROPS,
-            "Replaces a verb's declared data properties (PUT <object>:<verb>/props) with the array you give; send the whole list.",
+            "Replaces a verb's declared data properties (PUT <object>:<verb>/props) with the array you give; send the whole list. Leaving out a property that is shared or not readable by public is refused while objects it may cover are stored.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -533,11 +534,12 @@ fn policy_action(description: &str) -> Value {
     })
 }
 
-/// The host's per-action matcher bounds (management.rs MAX_MATCHERS_PER_ACTION / MAX_MATCHER_LEN).
+/// The host's per-action matcher bounds (management.rs MAX_MATCHERS_PER_ACTION / MAX_MATCHER_LEN); it refuses an empty list.
 fn prop_acl_action() -> Value {
     json!({
         "type": "array",
-        "description": "Matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"), at most 64 of at most 512 bytes each.",
+        "description": "Matcher strings: public, owner, sub:, role:, group:, scope:, claim:k=v or prop:. 1 to 64, at most 512 bytes each.",
+        "minItems": 1,
         "maxItems": 64,
         "items": {"type": "string"},
     })

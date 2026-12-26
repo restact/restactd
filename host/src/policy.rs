@@ -269,8 +269,8 @@ pub enum Subject {
     /// Evaluated live, only via `Subject::matches_verb` at the verb-policy
     /// enforcement sites; every other evaluation path treats it as a non-match.
     Readers(String),
-    /// A malformed/unknown matcher — admits no one (fail closed).
-    Never,
+    /// A malformed/unknown matcher — admits no one (fail closed). Holds the word it was parsed from.
+    Never(String),
 }
 
 /// What a matcher or a verb-policy check answered (ADR-0108 D7). Only `Admits` grants.
@@ -328,6 +328,7 @@ impl Subject {
     /// group:<g> | scope:<s> | claim:<k>=<v> | prop:<name>`. Anything else
     /// fails closed (`Never`).
     pub fn parse(s: &str) -> Subject {
+        let word = s;
         let s = s.trim();
         match s {
             "public" => Subject::Public,
@@ -344,7 +345,7 @@ impl Subject {
                 } else if let Some(v) = s.strip_prefix("claim:") {
                     match v.split_once('=') {
                         Some((k, val)) => Subject::Claim(k.to_string(), val.to_string()),
-                        None => Subject::Never,
+                        None => Subject::Never(word.to_string()),
                     }
                 } else if let Some(v) = s.strip_prefix("prop:") {
                     // The name must be a plain declared-property name (so the
@@ -352,10 +353,10 @@ impl Subject {
                     if is_valid_prop_matcher_name(v) {
                         Subject::Prop(v.to_string())
                     } else {
-                        Subject::Never
+                        Subject::Never(word.to_string())
                     }
                 } else {
-                    Subject::Never
+                    Subject::Never(word.to_string())
                 }
             }
         }
@@ -373,7 +374,7 @@ impl Subject {
                 if crate::egress::valid_object_path(path) && !path.contains(['*', '{', '}']) {
                     Subject::Readers(path.to_string())
                 } else {
-                    Subject::Never
+                    Subject::Never(s.to_string())
                 }
             }
             None => Subject::parse(s),
@@ -383,7 +384,7 @@ impl Subject {
     /// Strict verb-policy parse for the management path (`None` = 400).
     pub fn try_parse_verb(s: &str) -> Option<Subject> {
         match Subject::parse_verb(s) {
-            Subject::Never => None,
+            Subject::Never(_) => None,
             other => Some(other),
         }
     }
@@ -394,8 +395,26 @@ impl Subject {
     /// silently storing a deny-all matcher.
     pub fn try_parse(s: &str) -> Option<Subject> {
         match Subject::parse(s) {
-            Subject::Never => None,
+            Subject::Never(_) => None,
             other => Some(other),
+        }
+    }
+
+    /// Whether a written property list or object `$policy` list may hold `word`: a known matcher with its name.
+    /// `readers:` is verb policy only.
+    pub(crate) fn accepted_in_list(word: &str) -> bool {
+        Subject::try_parse(word).is_some_and(|s| !s.has_blank_name())
+    }
+
+    /// Whether this is a `sub:`, `role:`, `group:`, `scope:` or `claim:` matcher with a blank name.
+    pub(crate) fn has_blank_name(&self) -> bool {
+        match self {
+            Subject::Sub(name)
+            | Subject::Role(name)
+            | Subject::Group(name)
+            | Subject::Scope(name)
+            | Subject::Claim(name, _) => name.trim().is_empty(),
+            _ => false,
         }
     }
 
@@ -411,7 +430,7 @@ impl Subject {
             Subject::Claim(k, v) => format!("claim:{k}={v}"),
             Subject::Prop(n) => format!("prop:{n}"),
             Subject::Readers(path) => format!("readers:{path}"),
-            Subject::Never => "never".to_string(),
+            Subject::Never(_) => "never".to_string(),
         }
     }
 
@@ -457,7 +476,7 @@ impl Subject {
             },
             // `readers:` is evaluated only by `matches_verb` (verb policy,
             // ADR-0108 D7); object `$policy`/ACL evaluation never resolves it.
-            Subject::Readers(_) | Subject::Never => false,
+            Subject::Readers(_) | Subject::Never(_) => false,
         }
     }
 }
@@ -490,10 +509,48 @@ pub fn parse_verb_subjects(tokens: &[String]) -> Vec<Subject> {
     tokens.iter().map(|s| Subject::parse_verb(s)).collect()
 }
 
-/// Render matchers back to wire tokens, dropping [`Subject::Never`] (which has no
-/// round-trippable token and can only arise from a corrupt persisted record).
+/// The most accounts a verb's `invokerVia` lists, and the most bytes in one entry (ADR-0084 rule 7).
+pub(crate) const MAX_INVOKER_VIA: usize = 64;
+pub(crate) const MAX_INVOKER_VIA_BYTES: usize = 512;
+
+/// The one answer to every refused `invokerVia`: the member and its limits.
+pub(crate) const INVOKER_VIA_ERROR: &str =
+    "'invokerVia' takes one \"sub:<id>\" matcher or an array of at most 64, each at most 512 bytes, with a non-empty id";
+
+/// An `invokerVia` list in its stored form. Only `sub:` matchers: any wider matcher would let an account the
+/// owner never named ask in another's name.
+pub(crate) fn parse_invoker_via(tokens: &[String]) -> Result<Vec<String>, &'static str> {
+    if tokens.len() > MAX_INVOKER_VIA {
+        return Err(INVOKER_VIA_ERROR);
+    }
+    tokens
+        .iter()
+        .map(|t| match Subject::parse(t) {
+            Subject::Sub(id) if !id.is_empty() && t.len() <= MAX_INVOKER_VIA_BYTES => Ok(Subject::Sub(id).as_token()),
+            _ => Err(INVOKER_VIA_ERROR),
+        })
+        .collect()
+}
+
+/// Whether an `invokerVia` list names the account `subject`.
+pub(crate) fn invoker_via_names(list: &[String], subject: &str) -> bool {
+    list.iter().any(|e| e.strip_prefix("sub:") == Some(subject))
+}
+
+/// Render matchers back to wire tokens, dropping [`Subject::Never`]: a stored word this host does not know
+/// matches nobody, and only the verb's own declarations show it ([`render_stored_subjects`]).
 pub fn render_subjects(subs: &[Subject]) -> Vec<String> {
-    subs.iter().filter(|s| **s != Subject::Never).map(|s| s.as_token()).collect()
+    subs.iter().filter(|s| !matches!(s, Subject::Never(_))).map(|s| s.as_token()).collect()
+}
+
+/// [`render_subjects`] that gives an unknown matcher's own word, to read a stored declaration back.
+pub(crate) fn render_stored_subjects(subs: &[Subject]) -> Vec<String> {
+    subs.iter()
+        .map(|s| match s {
+            Subject::Never(word) => word.clone(),
+            known => known.as_token(),
+        })
+        .collect()
 }
 
 /// Parse a `RESTACT_ADMIN_*` env value into admin-endpoint matchers (ADR-0047/
@@ -513,7 +570,7 @@ pub(crate) fn parse_admin_value(env_key: &str, raw: &str) -> Option<Vec<Subject>
     let tokens: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let subs = parse_subjects(&tokens);
     let unsupported = subs.iter().any(|s| {
-        matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_))
+        matches!(s, Subject::Never(_) | Subject::Owner | Subject::Prop(_))
             || matches!(s, Subject::Sub(id) if id.is_empty())
     });
     if subs.is_empty() || unsupported {
@@ -556,6 +613,56 @@ pub(crate) fn parse_reown_matchers(raw: Option<&str>, auth_configured: bool) -> 
         return Err("authentication is not configured (an open host has one identity)".to_string());
     }
     Ok(parse_subjects(&ids))
+}
+
+/// One value of `RESTACT_CREATION_ALLOW` or `RESTACT_REGISTRATION_ALLOW` (ADR-0085 D8, ADR-0045): the matchers of the
+/// admin lists, each with a value. Unset is `None`. A bad value is an error and never "unset", which would open
+/// what the list closes. The reason names the variable and never the value.
+pub(crate) fn parse_allow_list(
+    var: &str,
+    raw: Option<&std::ffi::OsStr>,
+    auth_configured: bool,
+) -> Result<Option<Vec<Subject>>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let Some(raw) = raw.to_str() else { return Err(format!("{var} is not valid Unicode")) };
+    let mut subs = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let sub = Subject::parse(token);
+        // A value with a space at either end would match nobody, so the slip is refused, not carried.
+        let named = |v: &str| !v.is_empty() && v.trim() == v;
+        let usable = match &sub {
+            Subject::Public => true,
+            Subject::Sub(id) => named(id) && id != "anonymous",
+            Subject::Role(v) | Subject::Group(v) | Subject::Scope(v) => named(v),
+            Subject::Claim(k, v) => named(k) && named(v),
+            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) => false,
+        };
+        if !usable {
+            return Err(format!(
+                "{var} has an entry that is not one of sub:, role:, group:, scope:, claim:<name>=<value> or public \
+                 (each with a value; owner, prop:, readers: and sub:anonymous are refused)"
+            ));
+        }
+        subs.push(sub);
+    }
+    if subs.is_empty() {
+        return Err(format!("{var} is empty"));
+    }
+    if !auth_configured {
+        return Err(format!("{var} needs authentication configured: without it every caller is anonymous"));
+    }
+    Ok(Some(subs))
+}
+
+/// The list of a process boot has not judged (an isolation worker, a bare executor): a value it cannot use admits
+/// nobody.
+pub(crate) fn allow_list_or_nobody(var: &str, raw: Option<&std::ffi::OsStr>) -> Option<Vec<Subject>> {
+    parse_allow_list(var, raw, true).unwrap_or_else(|_| Some(Vec::new()))
+}
+
+/// Does an operator allow list admit `p`? No list admits everybody.
+pub(crate) fn allow_list_admits(list: Option<&[Subject]>, p: &Principal) -> bool {
+    list.is_none_or(|l| l.iter().any(|s| s.matches(p, "")))
 }
 
 /// Storage scope of a declared data property.
@@ -604,7 +711,7 @@ impl PropAcl {
     /// never counts, so a `true` here holds for every object the property could sit on.
     pub fn statically_admits_read(&self, principal: &Principal) -> bool {
         self.read.iter().any(|s| match s {
-            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never => false,
+            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) => false,
             other => other.matches_ctx(principal, "", None),
         })
     }
@@ -656,6 +763,12 @@ pub struct PropertyDef {
 }
 
 impl PropertyDef {
+    /// The declaration keeps its value from some reader: `shared`, or a read list without `public` (ADR-0222). A
+    /// reserved name declares nothing.
+    pub(crate) fn closed(&self) -> bool {
+        !crate::wasm_exec::props::is_reserved_property(&self.name)
+            && (self.scope == PropScope::Shared || !self.acl.read.contains(&Subject::Public))
+    }
     /// Whether a stored member of this declaration can be part of an instance
     /// representation at all: `shared` state never is. The one scope clause behind
     /// both the per-row member gate and the static ordering gate.
@@ -747,7 +860,7 @@ pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate
                 Some(v) if v != "anonymous" => Some(ReadAtom::Sub(v.to_string())),
                 _ => None,
             },
-            Subject::Readers(_) | Subject::Never => None,
+            Subject::Readers(_) | Subject::Never(_) => None,
         })
         .collect()
 }
@@ -911,11 +1024,11 @@ mod tests {
         );
         assert!(!def(PropScope::Instance, Subject::Owner).statically_admits_member_read(&bob), "owner needs the row");
         assert!(!def(PropScope::Shared, Subject::Owner).statically_admits_member_read(&bob));
-        assert!(!def(PropScope::Instance, Subject::Never).statically_admits_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Never(String::new())).statically_admits_member_read(&bob));
         assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&anon()));
         // A refusal that never needs the row; a row-dependent ACL is neither admitted nor denied here.
         assert!(def(PropScope::Instance, Subject::Sub("alice".into())).statically_denies_member_read(&bob));
-        assert!(def(PropScope::Instance, Subject::Never).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Instance, Subject::Never(String::new())).statically_denies_member_read(&bob));
         assert!(def(PropScope::Shared, Subject::Public).statically_denies_member_read(&bob));
         assert!(def(PropScope::Shared, Subject::Owner).statically_denies_member_read(&bob));
         assert!(!def(PropScope::Instance, Subject::Owner).statically_denies_member_read(&bob));
@@ -942,14 +1055,14 @@ mod tests {
         }
         // claim: without '=' fails closed
         for bad in ["claim:dept", "team:admins", "garbage"] {
-            assert_eq!(Subject::parse(bad), Subject::Never, "fail-closed {bad}");
+            assert_eq!(Subject::parse(bad), Subject::Never(bad.to_string()), "fail-closed {bad}");
         }
 
         let owner = "alice";
         let p = principal(Some("bob"), &["editor"], &["write"], &[("dept", "eng")]);
         // public admits anyone; never admits no one
         assert!(Subject::Public.matches(&p, owner));
-        assert!(!Subject::Never.matches(&p, owner));
+        assert!(!Subject::Never(String::new()).matches(&p, owner));
         // owner matcher compares against the resource owner
         assert!(!Subject::Owner.matches(&p, owner));
         assert!(Subject::Owner.matches(&principal(Some("alice"), &[], &[], &[]), owner));
@@ -1062,7 +1175,7 @@ mod tests {
         assert!(Subject::try_parse("prop:for").is_some());
         // Reserved/system names and malformed arguments are unrepresentable.
         for bad in ["prop:$owner", "prop:", "prop:1abc", "prop:a b"] {
-            assert_eq!(Subject::parse(bad), Subject::Never, "bad prop {bad}");
+            assert_eq!(Subject::parse(bad), Subject::Never(bad.to_string()), "bad prop {bad}");
         }
         assert_eq!(Subject::try_parse("prop:$owner"), None);
 
@@ -1171,10 +1284,10 @@ mod tests {
         let pol = Policy { owner: "alice".into(), read: vec![s.clone()], execute: vec![s.clone()], write: vec![s] };
         assert!(!pol.allows(Action::Execute, &alice, &NoReadersResolver).admits());
 
-        assert_eq!(Subject::parse("readers:ws/a"), Subject::Never);
+        assert_eq!(Subject::parse("readers:ws/a"), Subject::Never("readers:ws/a".to_string()));
         assert_eq!(Subject::try_parse("readers:ws/a"), None);
         let subs = parse_subjects(&["readers:ws/a".to_string(), "owner".to_string()]);
-        assert_eq!(subs[0], Subject::Never);
+        assert_eq!(subs[0], Subject::Never("readers:ws/a".to_string()));
         assert!(!subs[0].matches(&alice, "alice"));
         assert!(!subs[0].matches(&anon(), "alice"));
 
@@ -1295,7 +1408,7 @@ mod read_gap_tests {
         );
         assert_eq!(atoms(&[Subject::Owner], "anonymous"), vec![Anon]);
         assert_eq!(atoms(&[Subject::Owner], "alice"), vec![Sub(s("alice"))]);
-        assert!(atoms(&[Subject::Never, Subject::Readers(s("docs/1"))], "alice").is_empty());
+        assert!(atoms(&[Subject::Never(String::new()), Subject::Readers(s("docs/1"))], "alice").is_empty());
 
         let p = [Subject::Prop(s("author"))];
         let a = attrs(&[("author", serde_json::json!("bob"))]);

@@ -104,9 +104,9 @@ verb profile has no stored `manage` field).
 | `POST /act/modules`, fresh exact key | none (creation; deployer becomes owner) |
 | `POST /act/modules`, existing exact key (uploaded; a native's key is refused, ADR-0052) | existing verb's `write` (+ D2 constraints for non-owner) |
 | `PUT :verb/code` | resolved verb's `write` (+ runs-as-owner is owner-only) |
-| `PUT :verb/props` | resolved verb's `write` |
+| `PUT :verb/props` | resolved verb's `write`; also whoever may remove the verb, for a write that only opens closed data properties, in the cases of [ADR-0222](0222-a-closed-data-property-is-kept.md) D6 |
 | `DELETE :verb/code`, `PUT :verb/policy` | `manage` (owner) |
-| `GET :verb/{code,policy,meta,props}` | `read` |
+| `GET :verb/{code,policy,meta,props}` | `read`; for `props` also whoever may remove the verb, in the cases of [ADR-0222](0222-a-closed-data-property-is-kept.md) D6 |
 
 ## Alternatives rejected
 

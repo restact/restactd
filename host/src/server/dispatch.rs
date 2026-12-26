@@ -805,8 +805,9 @@ async fn handle_act_inner(
         return crate::server::seal::answer(&state, request, body).await;
     }
     // ADR-0052: a write at a native verb's route, or one that would override it, is refused here, before the
-    // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota and reads no
-    // store. An anonymous caller on an authenticated host is 401 first, as everywhere.
+    // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota. It reads the
+    // store only for a `props` write that may open a closed rule under a reserved name. An anonymous caller on an
+    // authenticated host is 401 first, as everywhere.
     if let Some(prop) = property.as_deref() {
         if let Some(resp) =
             management::native_property_refusal(&state, &principal, deleg.is_some(), &route, prop, &method)
@@ -818,7 +819,27 @@ async fn handle_act_inner(
             {
                 return r;
             }
-            return resp;
+            // A write that only opens the closed rules of a reserved-name verb the caller can remove goes on.
+            let opens = prop == "props"
+                && method == Method::PUT
+                && management::may_open_under_reserved_name(&state, &route)
+                && {
+                    // ADR-0175: the permit is taken before the hop.
+                    let permit = match state.acquire_read(&principal, &route).await {
+                        Ok(p) => p,
+                        Err(resp) => return resp,
+                    };
+                    let (st, who, at, sent) = (state.clone(), principal.clone(), route.clone(), body.clone());
+                    let delegated = deleg.is_some();
+                    invoke::run_blocking_read(permit, move || {
+                        management::opens_reserved_verb(&st, &who, delegated, &at, &sent)
+                    })
+                    .await
+                    .unwrap_or(false)
+                };
+            if !opens {
+                return resp;
+            }
         }
     }
     // A JSON body that repeats a member name is refused after authentication (an

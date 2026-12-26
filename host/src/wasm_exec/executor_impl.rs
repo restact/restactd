@@ -130,8 +130,14 @@ impl Executor for WasmtimeExecutor {
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         WasmtimeExecutor::verb_policy(self, route)
     }
+    fn invoker_via(&self, route: &str) -> Vec<String> {
+        WasmtimeExecutor::invoker_via(self, route)
+    }
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         WasmtimeExecutor::verb_registration_at(self, route)
+    }
+    fn absent_delete_removes(&self, route: &str, principal: &Principal) -> bool {
+        self.ctx.absent_delete_removes(route, principal)
     }
     fn native_write_conflict(
         &self,
@@ -224,11 +230,12 @@ impl Executor for WasmtimeExecutor {
         &self,
         route: &str,
         policy: Policy,
+        invoker_via: Option<Vec<String>>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<(), DeployError>> {
-        WasmtimeExecutor::set_policy_hinted(self, route, policy, deployed_by, via, hint)
+        WasmtimeExecutor::set_policy_hinted(self, route, policy, invoker_via, deployed_by, via, hint)
     }
     fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
         self.ctx.compile_sched.clone()
@@ -418,9 +425,6 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError> {
         self.refuse_unknown_registry()?;
         WasmtimeExecutor::object_get_blob_checked(self, object_path, principal)
-    }
-    fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
-        WasmtimeExecutor::object_directly_readable(self, object_path, principal)
     }
     fn object_directly_readable_checked(
         &self,

@@ -1928,7 +1928,7 @@ fn props_options_decide_skip_or_fail() {
 }
 
 /// (check id, the route whose props it writes, whether alice owns that route). A `*` stands for the run's own id.
-const PROPS_WRITERS: [(&str, &str, bool); 17] = [
+const PROPS_WRITERS: [(&str, &str, bool); 19] = [
     ("OPT/DATAPROP-01", "dp-shared*/{id}:bump", false),
     ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
     ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
@@ -1937,6 +1937,8 @@ const PROPS_WRITERS: [(&str, &str, bool); 17] = [
     ("OPT/PROPDEF-02", "cinh:decl", true),
     ("OPT/PROPDEF-03", "dp-absent:carry", false),
     ("OPT/DATAPROP-ADDUP-01", "cadd*/{id}:op", true),
+    ("OPT/DATAPROP-KEPT-01", "ckept*/{id}:op", true),
+    ("OPT/OBJBIND-KEPT-RULE", "ckeptb*/{id}:op", true),
     ("OPT/DATAPROP-NARROW-01", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-02", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-03", "cnarv/{id}:setter", true),
@@ -1948,8 +1950,9 @@ const PROPS_WRITERS: [(&str, &str, bool); 17] = [
     ("OBJ/SET-SUBJECT-PY", "ssub*p/{id}:claim", true),
 ];
 
-const PROPS_WRITER_FEATURES: [&str; 11] = [
+const PROPS_WRITER_FEATURES: [&str; 12] = [
     "data-properties",
+    "object-binding",
     "put-null-removes",
     "property-inheritance",
     "object-data-access",
@@ -2204,7 +2207,7 @@ struct Needs {
     deploy: [&'static str; 2],
 }
 
-const NEEDS: [Needs; 11] = [
+const NEEDS: [Needs; 12] = [
     Needs {
         id: "COMPOSE/PATTERN-RAO",
         tokens: &["runs-as-owner", "composition"],
@@ -2213,6 +2216,11 @@ const NEEDS: [Needs; 11] = [
     Needs { id: "OPT/ADMIN-REOWN-02", tokens: &["runs-as-owner"], deploy: ["verb=confrw2", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER", tokens: &["runs-as-owner"], deploy: ["verb=inv:who", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER-PY", tokens: &["runs-as-owner"], deploy: ["verb=invpy:who", "runs_as=owner"] },
+    Needs {
+        id: "IDENT/INVOKER-CHAIN",
+        tokens: &["runs-as-owner", "composition"],
+        deploy: ["verb=invca:hook", "runs_as=owner"],
+    },
     Needs { id: "IDENT/INVOKER-PAIRWISE", tokens: &["runs-as-owner"], deploy: ["verb=ipw", "lang=text/javascript"] },
     Needs { id: "IDENT/INVOKER-PAIRWISE-PY", tokens: &["runs-as-owner"], deploy: ["verb=ipw", "lang=text/x-python"] },
     Needs { id: "OPT/VND-04", tokens: &["composition"], deploy: ["verb=vnd4hall:go", "calls="] },
@@ -2256,7 +2264,11 @@ fn checks_skip_without_each_token_they_need_and_run_without_the_others() {
         for n in &NEEDS {
             let seen: Seen = Arc::default();
             let srv = needs_server(missing, seen.clone());
-            let r = compose_run_with(&srv, n.id, &[("RESTACT_TOKEN_OPERATOR", "op-tok")]);
+            let r = compose_run_with(
+                &srv,
+                n.id,
+                &[("RESTACT_TOKEN_OPERATOR", "op-tok"), ("RESTACT_TOKEN_GROUPS", "gina-tok")],
+            );
             let gated = missing.filter(|m| n.tokens.contains(m));
             let sent = seen.lock().unwrap().iter().any(|l| n.deploy.iter().all(|d| l.contains(d)));
             let mut bad = Vec::new();

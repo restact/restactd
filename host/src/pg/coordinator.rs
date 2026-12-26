@@ -35,10 +35,10 @@ pub struct PgCoordinator {
 impl PgCoordinator {
     /// The set claim behind both trait methods: the UPDATE, then the presence check for the ids it did not move,
     /// then the insert arm for any with no cursor row. Without a `topic` that is at most six round trips and the
-    /// cursor table alone. With one, the first transaction (BEGIN, the log lock, the row lock, the log read, the
-    /// UPDATE, COMMIT) holds the log tables' ACCESS SHARE lock before the cursor rows, TRUNCATE's order, and the
-    /// deletion check runs after the rows are locked and before they move, so a delete committed while the claim
-    /// waited is seen. A refused subscription still advances, and is reported [`Claim::Refused`].
+    /// cursor table alone. With one, the first transaction (BEGIN, the log lock, the row lock, the UPDATE,
+    /// COMMIT) holds the log tables' ACCESS SHARE lock before the cursor rows, TRUNCATE's order, and the UPDATE
+    /// also reads the log: it starts after the rows are locked, so a delete committed while the claim waited is
+    /// seen. A refused subscription still advances, and is reported [`Claim::Refused`].
     fn claim_fires(&self, sub_ids: &[&str], ev_seq: u64, topic: Option<&str>) -> Vec<Claim> {
         use std::collections::HashSet;
         if sub_ids.is_empty() {
@@ -61,8 +61,8 @@ impl PgCoordinator {
                     // Rows are locked in `sub_id` order, so two nodes' batches over overlapping id sets take
                     // their row locks in the same order and cannot deadlock. Under READ COMMITTED a row a
                     // peer moved meanwhile is re-checked against `seq < $2` after its lock frees, and drops
-                    // out. The log is read by a later statement, which sees what committed while the lock
-                    // was awaited; a subquery of the UPDATE would not.
+                    // out. The log is read by the UPDATE below, a later statement, which sees what committed
+                    // while the lock was awaited; a subquery of this one would not.
                     let locked: Vec<String> = sqlx::query_scalar(
                         "SELECT sub_id FROM subscription_cursors WHERE sub_id = ANY($1) AND seq < $2 ORDER BY sub_id FOR UPDATE",
                     )
@@ -75,15 +75,25 @@ impl PgCoordinator {
                         tx.commit().await.map_err(to_io)?;
                         return Ok((Vec::new(), Vec::new()));
                     }
-                    let deleted = super::events::deleted_after_on(&mut *tx, topic, ev_seq).await?;
-                    sqlx::query("UPDATE subscription_cursors SET seq = $2 WHERE sub_id = ANY($1) AND seq < $2")
-                        .bind(&locked)
-                        .bind(seq)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(to_io)?;
+                    // No row waits here, since this transaction holds them all.
+                    let moved: Vec<(String, bool)> = sqlx::query_as(concat!(
+                        "WITH log AS MATERIALIZED (SELECT ",
+                        super::events::deleted_after_sql!(),
+                        " AS deleted) \
+                         UPDATE subscription_cursors SET seq = $3 FROM log \
+                         WHERE sub_id = ANY($4) AND seq < $3 RETURNING sub_id, log.deleted"
+                    ))
+                    .bind(crate::events::topic_key(topic).to_vec())
+                    .bind(topic)
+                    .bind(seq)
+                    .bind(&locked)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
                     tx.commit().await.map_err(to_io)?;
-                    return Ok(if deleted { (Vec::new(), locked) } else { (locked, Vec::new()) });
+                    let (refused, won): (Vec<_>, Vec<_>) = moved.into_iter().partition(|(_, deleted)| *deleted);
+                    let ids = |v: Vec<(String, bool)>| v.into_iter().map(|(id, _)| id).collect();
+                    return Ok((ids(won), ids(refused)));
                 }
                 // Rows are locked in `sub_id` order, so two nodes' batches over overlapping id sets take
                 // their row locks in the same order and cannot deadlock. A plain multi-row UPDATE locks
@@ -146,7 +156,8 @@ impl PgCoordinator {
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(to_io)?;
-                // The new cursor rows are locked until the commit, so this reads the log with them held.
+                // The new cursor rows are locked until the commit, so this reads the log with them held. It is a
+                // statement of its own because the INSERT can wait on a peer's row, and its snapshot is older.
                 let deleted = match &topic {
                     Some(t) if !inserted.is_empty() => super::events::deleted_after_on(&mut *tx, t, ev_seq).await?,
                     _ => false,

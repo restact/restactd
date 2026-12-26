@@ -243,9 +243,11 @@ pub struct DeployedVerb {
     /// The invoker grant (ADR-0084): this verb may read `identity.invoker()` —
     /// the frame originator of an authority-switched invocation — opted in at
     /// deploy with `?invoker=1`. Deny-by-default: false means `invoker()`
-    /// returns none in every frame this verb runs in, regardless of whether an
+    /// is refused in every frame this verb runs in, regardless of whether an
     /// ancestor frame switched authority.
     pub invoker_grant: bool,
+    /// The accounts the verb's owner lets call it in another's name (`invokerVia`, ADR-0084 rule 7).
+    pub invoker_via: Vec<String>,
     /// ADR-0109 D6 c: the elevated-code stamp (`elevatedUnderGrant`) -- the
     /// delegation under which this verb was last written while running as its
     /// owner (or as a lifecycle hook). Checked at every authority switch into
@@ -907,6 +909,16 @@ impl Registry {
     /// the seeder, which runs at boot or inside the reset's own reseed.
     pub fn clear(&self) {
         self.inner.write_safe().clear();
+    }
+
+    /// The declaration of `name` at exactly `route`'s key, a native's before a dormant upload's. `natives_only`
+    /// leaves uploads to the store (a multi-node host).
+    pub(crate) fn declared_at(&self, route: &str, name: &str, natives_only: bool) -> Option<Arc<PropertyDef>> {
+        let (object_path, verb) = crate::wasm_exec::split_route(route);
+        let pattern = parse_pattern(object_path);
+        let inner = self.inner.read_safe();
+        let declares = |native| inner.get(&pattern, verb, native)?.dv.data_properties.iter().find(|p| p.name == name);
+        declares(true).or_else(|| if natives_only { None } else { declares(false) }).cloned()
     }
 
     /// The verbs but `route`'s own that declare one of `names` on a pattern overlapping its own,
@@ -1669,6 +1681,13 @@ fn overlap(own: &[Seg], other: &[Seg], deeper: bool) -> Option<bool> {
     meet.then_some(longer)
 }
 
+/// Whether `other`'s pattern has as many segments as `route`'s and matches every path that one matches.
+pub(crate) fn takes_in(other: &str, route: &str) -> bool {
+    let pattern = |route| parse_pattern(crate::wasm_exec::split_route(route).0);
+    let (other, own) = (pattern(other), pattern(route));
+    other.len() == own.len() && other.iter().zip(&own).all(|(a, b)| matches!(a, Seg::Wild) || a == b)
+}
+
 /// The object paths made of the leading segments two routes' patterns spell as the same literal, top first.
 pub(crate) fn shared_object_paths(a: &str, b: &str) -> Vec<String> {
     let pattern = |route| parse_pattern(crate::wasm_exec::split_route(route).0);
@@ -1952,6 +1971,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             elevated: None,
             paused: false,
             code_fault: None,

@@ -99,7 +99,7 @@ async fn owner_left_out(st: &Arc<AppState>, alice: &str) -> String {
     assert_eq!(put_obj(st, &obj, alice, json!({"k": "v"})).await.status, StatusCode::CREATED);
     let d = deploy(st, &obj, alice).await;
     assert_eq!(d.status, StatusCode::CREATED, "setup deploy: {}", d.text);
-    let p = put_obj(st, &obj, alice, json!({"$policy": {"write": ["role:editor"]}})).await;
+    let p = put_obj(st, &obj, alice, json!({"$policy": {"read": ["public"], "write": ["role:editor"]}})).await;
     assert!(p.status.is_success(), "setup policy: {} {}", p.status, p.text);
     // The data plane agrees the owner may no longer write the object.
     let w = put_obj(st, &obj, alice, json!({"k": "v2"})).await;
@@ -128,7 +128,9 @@ async fn a_fresh_verb_on_an_object_the_owner_may_not_write_is_refused() {
     let tok = token(&uniq("alice"));
     let obj = uniq("fresh");
     assert_eq!(
-        put_obj(&st, &obj, &tok, json!({"k": "v", "$policy": {"write": ["role:editor"]}})).await.status,
+        put_obj(&st, &obj, &tok, json!({"k": "v", "$policy": {"read": ["public"], "write": ["role:editor"]}}))
+            .await
+            .status,
         StatusCode::CREATED
     );
     let d = deploy(&st, &obj, &tok).await;
@@ -142,7 +144,7 @@ async fn a_fresh_verb_on_an_object_the_owner_may_not_write_is_refused() {
 async fn an_owner_the_object_write_policy_admits_still_manages_its_verbs() {
     let st = state(ObjectBinding::Strict);
     let tok = token(&uniq("alice"));
-    for policy in [None, Some(json!({"write": ["owner", "role:editor"]}))] {
+    for policy in [None, Some(json!({"read": ["public"], "write": ["owner", "role:editor"]}))] {
         let obj = uniq("ok");
         let mut body = json!({"k": "v"});
         if let Some(p) = &policy {
@@ -289,7 +291,7 @@ async fn the_gate_refuses_an_owner_left_out_of_write_but_rollback_stays_exempt()
     let exec = WasmtimeExecutor::new(store).expect("exec");
     let alice = Principal { subject: Some("alice".to_string()), ..Default::default() };
     let mut attrs = crate::store::Attrs::new();
-    attrs.insert("$policy".to_string(), json!(r#"{"write":["role:editor"]}"#));
+    attrs.insert("$policy".to_string(), json!(r#"{"read":["public"],"write":["role:editor"]}"#));
     exec.object_put("gate/closed", &alice, attrs, None).expect("object_put");
     match object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/closed:v", true) {
         GateDecision::Reject { status, code, detail } => {

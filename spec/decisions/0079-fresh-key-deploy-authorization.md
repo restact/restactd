@@ -31,7 +31,10 @@ The host already has one correct answer to "who may define a verb on this object
 "Defining/mutating a verb requires object-write authority, on EVERY path (coupled modes) …
 otherwise anyone could add a verb to anyone's object." `object_binding_gate` (`management.rs`)
 runs on the upload path *before* the component is compiled and on every verb-mutating property
-write, as an ownership and write check against the object, independent of whether a registration exists. Two exemptions: an operator's root-scope `DELETE :verb/code` (removal introduces no code) skips the gate, and a rollback does not enforce ancestor ownership.
+write, as an ownership and write check against the object, independent of whether a registration exists. Three
+exemptions: an operator's root-scope `DELETE :verb/code` (removal introduces no code) skips the gate, a rollback
+does not enforce ancestor ownership, and a `PUT :verb/props` that only opens closed data properties passes for a
+caller who may remove the verb ([ADR-0222](0222-a-closed-data-property-is-kept.md) D6).
 ADR-0060 D1 stays exact-key-only and gains no fresh-key branch.
 
 A `PUT :verb/code` over an inherited verb also creates at a fresh key, and is authorized as a creation

@@ -1227,10 +1227,10 @@ case "$PRIV" in *'$policy'*|*'$owner'*) bad "repr leaks a system field: $PRIV" ;
 check_code 'malformed $policy matcher -> 400'   400 -X PUT -H "$JA" -d '{"$policy":{"read":["team:x"]}}' "$B/act/priv/1"
 # --- Object-level write + delete gates ----------------------------------------
 check_code "PUT wg/1 data -> 201"               201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/wg/1"
-check_code 'lock $policy write=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/act/wg/1"
+check_code 'lock $policy write=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"],"write":["sub:nobody"]}}' "$B/act/wg/1"
 check_code "undeclared write now denied -> 403" 403 -X PUT -H "$JA" -d '{"b":"2"}' "$B/act/wg/1"
 check_code "PUT dg/1 data -> 201"               201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/dg/1"
-check_code 'lock $policy delete=nobody -> 204'  204 -X PUT -H "$JA" -d '{"$policy":{"delete":["sub:nobody"]}}' "$B/act/dg/1"
+check_code 'lock $policy delete=nobody -> 204'  204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"],"delete":["sub:nobody"]}}' "$B/act/dg/1"
 check_code "DELETE dg/1 denied -> 403"          403 -X DELETE "$B/act/dg/1"
 # --- Property value inheritance (ADR-0031): inheritance ENRICHES an existing
 #     object's unset declared properties; it must NOT make a never-created path
@@ -1330,7 +1330,7 @@ check_json "pv:homeView tagged role view" \
   "$B/.well-known/restact"
 # identity.invoker() (ADR-0084): the frame-originator accessor, deny-by-default
 # behind a deploy-time grant. Just the discovery token here — the full grant
-# matrix (unswitched-equals-subject, non-re-anchor, ungranted -> none, per-frame
+# matrix (unswitched-equals-subject, non-re-anchor, ungranted -> 403, per-frame
 # grant, the descriptor field) is in-crate + conformance coverage.
 check_body "discovery advertises identity-invoker" "identity-invoker" "$B/.well-known/restact"
 check_code "anonymous groups -> 200 (empty)" 200 -X POST --data-binary 'groups' "$B/act/who:me"

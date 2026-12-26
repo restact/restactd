@@ -454,7 +454,8 @@ fn calibrate_per_function() {
     let mut points = Vec::new();
     for (shape, gen) in [("empty_funcs", &shapes::empty_funcs as &dyn Fn(usize) -> Vec<u8>), ("empty_funcs_escaped", &shapes::empty_funcs_escaped)] {
         let top = largest(gen);
-        // The points between 32,752 and the count ceiling locate where the pool's instance-state check starts refusing.
+        // Nothing here is instantiated, so only the core module's own instance state counts: the points between 32,753 and
+        // the count ceiling bracket where the pool check refuses it. `run_many_functions` has the instantiated shape's edge.
         let mut counts = vec![0usize, 4096, 16_384, 32_752, 32_753, 36_000, 40_000, 44_000, 65_536, top, top + 1];
         counts.sort_unstable();
         counts.dedup();
@@ -565,7 +566,8 @@ fn calibrate_run_many_functions() {
     let r = rig();
     let l0 = load1();
     let mut points = Vec::new();
-    let cases: Vec<(String, Vec<u8>)> = [4096usize, 16_384, 32_752, 49_000]
+    // 32,751 is the most escaped functions one instantiated module may have (`tests/pool-parity.json`); 32,752 is refused.
+    let cases: Vec<(String, Vec<u8>)> = [4096usize, 16_384, 32_751, 32_752, 49_000]
         .iter()
         .flat_map(|n| {
             vec![

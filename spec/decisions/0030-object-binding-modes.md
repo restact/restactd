@@ -9,7 +9,10 @@ summary: >-
 
 See also [ADR-0189](0189-remove-auto-create-binding.md): the modes are `implicit` and `strict`, and "coupled" means `strict`.
 
-See also [ADR-0217](0217-an-object-delete-does-not-remove-an-elevated-verb.md): the `DELETE` cascade is refused `409` `object-binding` while it would remove a verb that runs as its owner or has the invoker grant, and it needs the authority of a direct verb delete.
+See also [ADR-0217](0217-an-object-delete-does-not-remove-an-elevated-verb.md): the `DELETE` cascade is refused
+`409` `object-binding` while it would remove a verb that runs as its owner or has the invoker grant, and it
+needs the authority of a direct verb delete. [ADR-0222](0222-a-closed-data-property-is-kept.md) refuses it in
+the same way for a verb with a closed data property while objects are stored below.
 
 ## Context
 
@@ -68,7 +71,10 @@ Design points:
   `PUT :verb/code` can itself define or override a verb on a specific object. `POST :verb/rollback` is
   gated too, but is exempt from the ownership requirement and the write check
   ([ADR-0089](0089-verb-deployment-history.md)): it can only rebind code already recorded in the route's
-  history. With no authentication every caller is `anonymous`, so the check is transparent; it bites only
+  history. A `PUT :verb/props` that only opens closed data properties passes the gate where the bound object is
+  missing and a `DELETE` of its path by the caller would remove the verb, its closed properties aside
+  ([ADR-0222](0222-a-closed-data-property-is-kept.md)). With no authentication every caller is `anonymous`, so
+  the check is transparent; it bites only
   under auth. `implicit` does not gate. Verb ownership is fixed (ADR-0111): no route reassigns it, and only
   the operator's `/admin/reown` moves an owner, so divergence can still arise from a mode change on a
   durable store or a `write:public` ancestor shadow-created via `PUT :code` — the **fail-closed
@@ -108,8 +114,10 @@ Design points:
 - **State whose verb is already gone.** The delete also clears `@shared` state stored at the object's own
   path, or at a pattern anchored at it, when its verb is already gone. State stays where a native verb at
   that path declares a `shared` property.
-- **A path that holds no object.** In a coupled mode, a DELETE of it removes the verbs still anchored there
-  when the caller may manage every one of them; otherwise it answers `404`. That DELETE also clears the
+- **A path that holds no object.** In a coupled mode, a DELETE of it removes the verbs still anchored there when
+  the caller may manage every one of them; otherwise it answers `404`. It is refused `409` where the DELETE of
+  an object there would be (ADR-0217, [ADR-0222](0222-a-closed-data-property-is-kept.md)). That DELETE also
+  clears the
   `@shared` state a delete of the object would clear.
 - **The gate lives in the HTTP handler** (`management.rs`), where the mode, principal and the
   `object_owner` seam are in scope, so both executor backends behave identically. It is a **pure

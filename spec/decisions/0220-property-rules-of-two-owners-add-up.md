@@ -46,9 +46,9 @@ is unchanged is not checked again, so an older overlap does not block changes to
 the other verb only to a caller who may read it, and never gives the other owner, its lists or its default. It does
 disclose that the name is declared. A store fault while the owners are read is `503`.
 
-**D4. The lock.** `props` writes are serialised per number of path segments. Only patterns of equal length can overlap,
-so this covers every pair, wildcards in the first segment included. Unrelated trees of the same depth wait for each
-other, for the length of one save.
+**D4. The lock.** `props` writes and deletes of a verb's `code` are serialised per number of path segments. Only
+patterns of equal length can overlap, so this covers every pair, wildcards in the first segment included.
+Unrelated trees of the same depth wait for each other, for the length of one write.
 
 **D5. Reports.** An accepted save that overlaps answers `204` with the `Restact-Warning` member `property-overlap`, and
 the host logs one line with the routes and names. `GET …:verb/history` lists the overlaps in `propertyOverlaps`, deeper

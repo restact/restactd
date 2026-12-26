@@ -1604,6 +1604,180 @@ async fn the_whole_rule_under_atomic_invocation() {
     a_commit_judges_by_the_whole_rule_it_reads(true).await;
 }
 
+/// `sub:hold` by `BOTH`, running beside the test.
+fn call_hold(fx: &Fx) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let (st, uri) = (fx.st.clone(), format!("/act/{}", fx.path("sub:hold")));
+    tokio::spawn(async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, format!("Bearer {}", token(BOTH)))
+            .body(Body::empty())
+            .expect("request");
+        let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+    })
+}
+
+/// A frame that meets a `shared` rule only after it started works on the stored shared value, as the next call does.
+async fn a_rule_that_turns_shared_mid_call_reads_the_shared_record(atomic: bool) {
+    let mut bad = Vec::new();
+    for (once_only, remove) in [(false, false), (false, true), (true, false), (true, true)] {
+        let n = name("t");
+        let (reached_tx, reached) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let gate = Arc::new((Mutex::new(reached_tx), Mutex::new(release_rx)));
+        let at_the_write = Arc::new(Mutex::new(None));
+        let register: Register = Box::new({
+            let (n, at_the_write) = (n.clone(), at_the_write.clone());
+            move |exec, ns| {
+                let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+                spec.granted_data = true;
+                spec.limits.wall_clock_ms = 60_000;
+                let (gate, n, at_the_write) = (gate.clone(), n.clone(), at_the_write.clone());
+                exec.register_native_verb(
+                    &format!("{ns}/sub:hold"),
+                    spec,
+                    Arc::new(move |ctx: &mut NativeCtx| {
+                        let before = ctx.get(&n)?;
+                        gate.0.lock().expect("gate").send(()).expect("the test waits");
+                        let _ = gate.1.lock().expect("gate").recv_timeout(Duration::from_secs(30));
+                        // A write-once name is written before any read: the write itself must meet the stored value.
+                        let found = if once_only { None } else { Some(ctx.get(&n)?) };
+                        let wrote = if remove { ctx.remove(&n) } else { ctx.set(&n, "v2") };
+                        let wrote = wrote.map_err(|e| e.code).err();
+                        *at_the_write.lock().expect("code") = wrote.clone();
+                        let after = ctx.get(&n)?;
+                        let seen = json!({"before": before, "found": found, "wrote": wrote, "after": after});
+                        Ok(serde_json::to_vec(&seen).expect("json"))
+                    }),
+                );
+            }
+        });
+        let all = fixtures_with(atomic, &register);
+        assert!(!all.is_empty(), "no fixture ran: build the JS runner");
+        for fx in all {
+            fx.tree().await;
+            let (sub, spec) = (fx.path("sub"), fx.path("sub:spec"));
+            let record = format!("@shared/{sub}");
+            fx.seed(&sub, &[(n.clone(), "own")]);
+            fx.seed(&record, &[(n.clone(), "v1")]);
+            fx.deploy(LO, &spec).await;
+            fx.declare(LO, &spec, vec![rule(&n, &PUBLIC, &ADMIT_SPEC)]).await;
+            let call = call_hold(&fx);
+            tokio::task::block_in_place(|| reached.recv_timeout(Duration::from_secs(30)))
+                .expect("the verb never reached its hold (the intercept did not fire)");
+            let turned = shared(&n, &PUBLIC, &ADMIT_SPEC);
+            let turned = if once_only { once(turned) } else { turned };
+            tokio::time::timeout(Duration::from_secs(20), fx.declare(LO, &spec, vec![turned]))
+                .await
+                .expect("the save waits on the call");
+            release.send(()).expect("the verb waits");
+            let (status, body) = call.await.expect("call");
+            let left = fx.stored(&record, &n);
+            let ok = if once_only {
+                // The refusal ends the call, so its own reads are not in the answer.
+                let refused = at_the_write.lock().expect("code").take();
+                refused.as_deref() == Some("property-final")
+                    && status == StatusCode::CONFLICT
+                    && body["restact_code"] == "property-final"
+                    && left == Some(json!("v1"))
+            } else {
+                let now = (!remove).then(|| json!("v2"));
+                let want = json!({"before": "own", "found": "v1", "wrote": null, "after": now});
+                status.is_success() && body == want && left == now
+            };
+            if !ok || fx.stored(&sub, &n) != Some(json!("own")) {
+                bad.push(format!(
+                    "[{}] once={once_only} remove={remove}: {status} {body}, shared record {left:?}",
+                    fx.ctx
+                ));
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// A shared record that cannot be read when the frame first needs it fails the call: it is never "no value", and a
+/// write is not decided without it.
+async fn a_failed_late_read_fails_the_call() {
+    use crate::tests::fault_store_tests::FaultStore;
+    for op in ["get", "set", "remove"] {
+        let n = name("f");
+        let (reached_tx, reached) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let gate = Arc::new((Mutex::new(reached_tx), Mutex::new(release_rx)));
+        let register: Register = Box::new({
+            let n = n.clone();
+            move |exec, ns| {
+                let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+                spec.granted_data = true;
+                spec.limits.wall_clock_ms = 60_000;
+                let (gate, n) = (gate.clone(), n.clone());
+                exec.register_native_verb(
+                    &format!("{ns}/sub:hold"),
+                    spec,
+                    Arc::new(move |ctx: &mut NativeCtx| {
+                        gate.0.lock().expect("gate").send(()).expect("the test waits");
+                        let _ = gate.1.lock().expect("gate").recv_timeout(Duration::from_secs(30));
+                        match op {
+                            "get" => ctx.get(&n).map(|_| ())?,
+                            "set" => ctx.set(&n, "v2")?,
+                            _ => ctx.remove(&n)?,
+                        }
+                        Ok(Vec::new())
+                    }),
+                );
+            }
+        });
+        let mut mem = backends();
+        mem.truncate(1);
+        let faults = FaultStore::new(mem[0].store.clone());
+        mem[0].store = faults.clone();
+        let mut all = fixtures_on(mem, false, &register);
+        let fx = all.pop().expect("no fixture ran: build the JS runner");
+        fx.tree().await;
+        let (sub, spec) = (fx.path("sub"), fx.path("sub:spec"));
+        let record = format!("@shared/{sub}");
+        fx.seed(&sub, &[(n.clone(), "own")]);
+        fx.seed(&record, &[(n.clone(), "v1")]);
+        fx.deploy(LO, &spec).await;
+        fx.declare(LO, &spec, vec![rule(&n, &PUBLIC, &ADMIT_SPEC)]).await;
+        let call = call_hold(&fx);
+        tokio::task::block_in_place(|| reached.recv_timeout(Duration::from_secs(30)))
+            .expect("the verb never reached its hold (the intercept did not fire)");
+        fx.declare(LO, &spec, vec![shared(&n, &PUBLIC, &ADMIT_SPEC)]).await;
+        // One fault only, so the commit's own read of the record would succeed.
+        faults.fail_get_attrs_nth(&record, 1);
+        release.send(()).expect("the verb waits");
+        let (status, body) = call.await.expect("call");
+        assert_eq!(faults.injected(), 1, "{op}: the late read must meet the fault");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{op}: {body}");
+        assert_eq!(body["restact_code"], "unavailable", "{op}");
+        assert_eq!(fx.stored(&record, &n), Some(json!("v1")), "{op}");
+    }
+}
+
+async fn a_turn_to_shared_at_the_default_level() {
+    a_rule_that_turns_shared_mid_call_reads_the_shared_record(false).await;
+}
+
+async fn a_turn_to_shared_under_atomic_invocation() {
+    a_rule_that_turns_shared_mid_call_reads_the_shared_record(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_up_mid_call_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_turn_to_shared_at_the_default_level,
+        a_turn_to_shared_under_atomic_invocation,
+        a_failed_late_read_fails_the_call,
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn added_up_commit_cases() {
     crate::tests::test_support::run_async_cases!(

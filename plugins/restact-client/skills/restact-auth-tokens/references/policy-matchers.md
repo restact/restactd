@@ -2,7 +2,8 @@
 
 Verb policies, per-property ACLs, and object `$policy` all use the same
 **canonical subject matchers**. Each policy action is an OR-list (any match
-grants); a single matcher may be written as a bare string.
+grants). In a verb policy a single matcher may be a bare string; an object
+`$policy` and a property ACL take arrays only (`"read": ["owner"]`), else `400`.
 
 | Matcher | Grants when… | Token claim it reads |
 |---|---|---|
@@ -24,6 +25,8 @@ grants); a single matcher may be written as a bare string.
 
 - Dimensions: `read` (see code/meta), `execute` (invoke), `write` (replace
   code/policy/props). `owner` is set at deploy and readable in `…/policy`.
+  `invokerVia` (`sub:` only) is not an action and admits nobody: it names the accounts whose
+  `runs_as=owner` verbs may call this verb for somebody else and let it read `caller.invoker()`.
 - Defaults: on a host advertising `verb-private-default` (ADR-0108) a verb
   deployed through `POST /act/modules` is born `owner` for `read`, `execute` and
   `write`; `exec=public` at deploy opens `execute`. Older hosts: `read`/`execute`
@@ -54,12 +57,13 @@ grants); a single matcher may be written as a bare string.
 
 ```sh
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
+  --data-binary '{"$policy":{"read":["public"],"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 ```
 
 - Dimensions: `read`, `write`, `delete`. Default = public-read / owner-write /
-  owner-delete. Writing a dimension **replaces** its list — include `owner`
-  again if you still want it.
+  owner-delete. A write **replaces the whole rule**, unlike `PUT :verb/policy`,
+  which keeps the actions you leave out. Name every list you still want, with
+  `owner` in it if the owner should keep the right.
 - Set only by the object's owner (the anchor's owner when governed; a nested anchor's policy is managed by the anchor above it), who needs no `write` grant; read back, by the same principal only, with
   `GET /act/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - `$owner` is separate and **fixed**: it can only restate the current owner

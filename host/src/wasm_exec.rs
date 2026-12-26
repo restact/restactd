@@ -69,7 +69,7 @@ use creation::{BlobCharge, Creation, SizedRow, ADMISSION, AUTHORITY};
 pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
-pub(crate) use manage::owner_only_reasons;
+pub(crate) use manage::{only_opens, owner_only_reasons};
 pub use manage::{CodeTarget, InheritedDefinition, Overridden, OverrideWrite};
 mod executor_impl;
 // A wasm-runner pair input: unformatted until the pair's next calibration (#1743).
@@ -495,6 +495,9 @@ pub(crate) struct ExecCtx {
     /// ungoverned branch byte-identical to before this ADR. Read once here (like
     /// `policy_inheritance`); the same env reaches the isolation worker at spawn.
     governed_creation: bool,
+    /// `RESTACT_CREATION_ALLOW` (ADR-0085 D8): who may create where no anchor governs; `None` is no limit. An
+    /// isolation worker reads the same variable.
+    creation_allow: Option<Vec<crate::policy::Subject>>,
     /// The ancestor-creation guard (restact#292): computed once by the server from
     /// `auth && (coupled binding || policy inheritance)` and handed to every isolation worker
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
@@ -1679,7 +1682,9 @@ pub(crate) fn fire_hook(
         // nothing follows this field).
         let e_str = e.log_line();
         // A refusal's text names no principal, so the line names the registrant.
-        let registrant_field = if matches!(e, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_)) {
+        let registrant_field = if matches!(e, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_))
+            || matches!(&e, InvokeError::Refused { code, .. } if code == "forbidden")
+        {
             format!(" registrant='{}'", crate::egress::escape_field(&owner))
         } else {
             String::new()
@@ -1927,7 +1932,7 @@ struct HostState {
     /// once in `run_tree` and threaded UNCHANGED through every descendant frame,
     /// including through a nested `runs_as_owner` switch. In a tree with no
     /// authority switch this is always identical to `principal`. Read through
-    /// `identity.invoker()`, gated by `invoker_granted` below.
+    /// `identity.invoker()`, gated by `invoker_granted` and `invoker_known` below.
     invoker: Principal,
     /// The owner of the verb that runs in this frame: the other half of what a verb's pairwise
     /// identity is computed over (ADR-0173 D4).
@@ -1949,8 +1954,11 @@ struct HostState {
     /// Whether THIS frame's verb was deployed with the invoker grant
     /// (`?invoker=1`, ADR-0084) — evaluated per-frame from the resolved verb's
     /// own `invoker_grant`, not inherited down the tree. Deny-by-default:
-    /// `identity.invoker()` returns `none` unless this is true.
+    /// `identity.invoker()` is refused unless this is true.
     invoker_granted: bool,
+    /// Whether every call from the root down to this frame passes the originator on (ADR-0084 rule 6); the host
+    /// computes it per frame, never from anything a verb controls.
+    invoker_known: bool,
     /// This invocation's effective (attenuated) capability set (E-3).
     effective: CapSet,
     /// The verb's own granted set, before the caller's narrows it: a refusal says which deployment withheld.
@@ -2028,8 +2036,11 @@ struct ObjData {
     /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
     /// against this, as the commit and the data plane decide against stored state.
     stored_instance: crate::store::Attrs,
-    /// `shared`-scoped snapshot, overlaid with this invocation's writes.
+    /// `shared`-scoped snapshot, overlaid with this invocation's writes. Empty until `shared_loaded`.
     shared_attrs: crate::store::Attrs,
+    /// Whether `shared_attrs` was read: at the start if a rule kept a value there, else when one first does
+    /// (`load_shared_late`).
+    shared_loaded: bool,
     /// Names written this invocation (per scope), merged back on success.
     wrote_instance: HashSet<String>,
     wrote_shared: HashSet<String>,
@@ -2517,7 +2528,7 @@ fn instance_gates(
     // plane; a no-op without a governing anchor.
     let (mut anchor, mut missing) = (None, Vec::new());
     if !fresh.contains_key("$owner") {
-        let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false);
+        let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false, false);
         if let Err(e) = gate.map(|g| (anchor, missing) = g) {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
             // path (directly, or via a guest-composed route)
@@ -3149,7 +3160,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 if let Err(e) = ctx
                     .write_path_refusal(op, &authz)
                     .and_then(|()| {
-                        ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"))
+                        ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"), false)
                             .map(|g| (anchor, missing) = g)
                     })
                     // An unresolvable policy is a store fault, answered before the grant rules in the
@@ -3695,11 +3706,22 @@ impl HostState {
         self.ctx.identity.visible_subject(&self.owner, real).map(Some).ok_or(KeylessFault)
     }
 
-    /// The originator a verb in this frame sees (ADR-0084): none unless this frame holds the grant.
+    /// The host's refusal of a read of the originator in this frame (ADR-0084): no grant, else a call step on the
+    /// way down that does not pass it on. It ends a guest as a trap, which the guest cannot catch.
+    fn invoker_refusal(&self) -> Option<InvokeError> {
+        let detail = if !self.invoker_granted {
+            INVOKER_NOT_GRANTED_DETAIL
+        } else if !self.invoker_known {
+            INVOKER_CHAIN_DETAIL
+        } else {
+            return None;
+        };
+        Some(InvokeError::Refused { code: "forbidden".to_string(), detail: detail.to_string() })
+    }
+
+    /// The originator a verb in this frame sees, once [`Self::invoker_refusal`] has admitted the read; none is an
+    /// anonymous originator and nothing else.
     fn visible_invoker(&self) -> std::result::Result<Option<String>, KeylessFault> {
-        if !self.invoker_granted {
-            return Ok(None);
-        }
         self.visible_subject(&self.invoker.subject)
     }
 
@@ -3763,13 +3785,12 @@ impl rest_act::plugin::identity::Host for HostState {
     fn claim(&mut self, name: String) -> Option<String> {
         self.visible_claim(&name)
     }
-    // invoker() — ADR-0084, the ONE method on this interface that is NOT
-    // ambient: deny-by-default, gated on THIS frame's own deploy-time grant
-    // (`invoker_granted`, from `?invoker=1`), never on an ancestor's. Returns
-    // none for an ungranted verb (indistinguishable from an anonymous
-    // originator, by design — the descriptor is where the honest signal lives)
-    // and for an anonymous originator regardless of grant.
+    // invoker() (ADR-0084), the one method here that is not ambient: the frame needs its own grant and a chain
+    // that passes the originator on, else the verb ends as a trap, which guest code cannot catch.
     fn invoker(&mut self) -> wasmtime::Result<Option<String>> {
+        if let Some(refusal) = self.invoker_refusal() {
+            return Err(wasmtime::Error::new(StoreFaultTrap(refusal)));
+        }
         self.visible_invoker().map_err(KeylessFault::trap)
     }
     // actor() — ADR-0109 D11, AMBIENT (no deploy grant: its main consumer is a
@@ -3953,6 +3974,7 @@ impl HostState {
                 edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
                 owner_chain: self.owner_chain,
+                invoker_known: self.invoker_known,
                 lent: self.lent,
                 hook_root: false,
                 // Only an exact edge was resolved at the caller's write; a `*:` pattern pins no owner.
@@ -3991,6 +4013,16 @@ impl HostState {
 }
 
 impl HostState {
+    /// Reads the `@shared/<def>` record of a frame that started when no rule kept a value there. `true` if it did,
+    /// so what was decided without the record is decided again.
+    fn load_shared_late(&mut self) -> std::result::Result<bool, InvokeError> {
+        let Some(d) = self.data.as_mut().filter(|d| !d.shared_loaded) else { return Ok(false) };
+        let key = SharedRecord::of(&d.def_path).row;
+        d.shared_attrs = self.ctx.store.get_attrs(&key).map_err(|e| store_fault_def_key(&key, "read", &e))?;
+        d.shared_loaded = true;
+        Ok(true)
+    }
+
     fn get_value(&mut self, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
@@ -4028,17 +4060,29 @@ impl HostState {
                 }
             }
         }
-        let Some(d) = self.data.as_ref() else { return Ok(None) };
-        self.ctx.buffered_prop_read_checked(
-            &d.object_path,
-            &d.instance_attrs,
-            &d.shared_attrs,
-            if unkept.is_empty() { &d.inherited } else { &unkept },
-            &d.def_path,
-            &self.principal,
-            &name,
-            d.pending_create,
-        )
+        let read = |this: &Self| {
+            let Some(d) = this.data.as_ref() else { return Ok(None) };
+            this.ctx.buffered_prop_read_checked(
+                &d.object_path,
+                &d.instance_attrs,
+                &d.shared_attrs,
+                if unkept.is_empty() { &d.inherited } else { &unkept },
+                &d.def_path,
+                &this.principal,
+                &name,
+                d.pending_create,
+            )
+        };
+        let found = read(self)?;
+        // Asked after the read, so a declaration that turned shared before it is not missed.
+        let turned_shared = found.is_none()
+            && self.data.as_ref().is_some_and(|d| {
+                !d.shared_loaded && self.ctx.registry.rules_if_shared_at(&d.object_path, &d.def_path).is_some()
+            });
+        if turned_shared && self.load_shared_late()? {
+            return read(self);
+        }
+        Ok(found)
     }
 
     fn set_value(
@@ -4057,21 +4101,25 @@ impl HostState {
         }
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
-        let decision = {
-            let d = match self.data.as_ref() {
+        let decide = |this: &Self| {
+            let d = match this.data.as_ref() {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
-            self.ctx.buffered_set_check(
+            Ok(this.ctx.buffered_set_check(
                 &d.object_path,
                 &d.stored_instance,
                 &d.shared_attrs,
                 &d.def_path,
-                &self.principal,
+                &this.principal,
                 &name,
                 d.pending_create,
-            )
+            ))
         };
+        let mut decision = decide(self)?;
+        if matches!(decision, Ok(BoundDecision::Shared)) && self.load_shared_late().map_err(invoke_error_to_ie)? {
+            decision = decide(self)?;
+        }
         let d = match self.data.as_mut() {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
@@ -5323,13 +5371,13 @@ impl rest_act::plugin::object::Host for HostState {
         if self.bound_member_closed(&name) {
             return Err(removal_after_delete_refusal());
         }
-        let decision = {
-            let d = match self.data.as_ref() {
+        let decide = |this: &Self| {
+            let d = match this.data.as_ref() {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
             if crate::secrets::is_mount_reserved_member(
-                self.ctx.secrets_mount_pattern.as_deref(),
+                this.ctx.secrets_mount_pattern.as_deref(),
                 &d.object_path,
                 &name,
             ) {
@@ -5340,7 +5388,7 @@ impl rest_act::plugin::object::Host for HostState {
             }
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
-            let own_shared = self
+            let own_shared = this
                 .ctx
                 .registry
                 .resolve_property(&d.object_path, &name)
@@ -5356,15 +5404,15 @@ impl rest_act::plugin::object::Host for HostState {
             let hidden_existing = !own_shared
                 && !d.pending_create
                 && !d.stored_instance.is_empty()
-                && !self.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&self.principal);
-            if hidden_existing {
-                self.ctx
+                && !this.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&this.principal);
+            Ok(if hidden_existing {
+                this.ctx
                     .buffered_prop_write_decide(
                         &d.object_path,
                         &d.stored_instance,
                         &d.shared_attrs,
                         &d.def_path,
-                        &self.principal,
+                        &this.principal,
                         &name,
                         d.pending_create,
                     )
@@ -5374,17 +5422,21 @@ impl rest_act::plugin::object::Host for HostState {
                         _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
                     })
             } else {
-                self.ctx.buffered_prop_write_check(
+                this.ctx.buffered_prop_write_check(
                     &d.object_path,
                     &d.stored_instance,
                     &d.shared_attrs,
                     &d.def_path,
-                    &self.principal,
+                    &this.principal,
                     &name,
                     d.pending_create,
                 )
-            }
+            })
         };
+        let mut decision = decide(self)?;
+        if matches!(decision, Ok(true)) && self.load_shared_late().map_err(invoke_error_to_ie)? {
+            decision = decide(self)?;
+        }
         let d = match self.data.as_mut() {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
@@ -6268,9 +6320,14 @@ fn judging_ends(
     ends.into_iter().flatten().min().unwrap_or_else(std::time::Instant::now)
 }
 
-/// The type a function's answer is served as: a native root's own choice, else the declared one.
-fn answered_type(request: Option<&Arc<crate::request::RequestContext>>, dv: &DeployedVerb) -> Option<String> {
-    request.and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
+/// The type a plain answer is served as: a native root's own choice, else the declared one. The root of a lifecycle
+/// hook tree sees the request that fired it, whose choice of type is about another answer.
+fn answered_type(
+    request: Option<&Arc<crate::request::RequestContext>>,
+    hook_root: bool,
+    dv: &DeployedVerb,
+) -> Option<String> {
+    request.filter(|_| !hook_root).and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
 }
 
 /// Note that the host minted `code` for a guest in the current tree.
@@ -6390,9 +6447,10 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-/// The host error a store fault on an `object` read import (`get-at`, `shape`, `shape-at`,
-/// `get-bytes`, `get-bytes-at`) traps the guest with; carries the `InvokeError` the request is
-/// answered with (restact#999, restact#1011), or a frame with no identity key (ADR-0173 D4).
+/// The host error an import traps the guest with when the request's answer is the host's: a store fault on an
+/// `object` read (`get-at`, `shape`, `shape-at`, `get-bytes`, `get-bytes-at`; restact#999, restact#1011), a frame
+/// with no identity key (ADR-0173 D4), or a refused read of the originator (ADR-0084). It carries that
+/// `InvokeError`.
 #[derive(Debug)]
 struct StoreFaultTrap(InvokeError);
 
@@ -6824,7 +6882,7 @@ impl WallGuard {
 
 /// Shadow `wasi:clocks/monotonic-clock`'s two subscribe functions with versions that cut the wait to
 /// the calling frame's wall deadline (restact#976), then delegate to wasmtime-wasi's own so the
-/// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 50 links the
+/// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 52 links the
 /// interface once, as `@0.2.12`; the linker resolves a guest's import of any other `0.2.x` to it.
 /// The version is a literal because the linker cannot list its instances. If a wasmtime-wasi bump links
 /// another version, this would shadow a stray instance and leave the stock one unclamped; the
@@ -7043,6 +7101,8 @@ struct CallerCtx {
     under_http: bool,
     /// The calling frame's `owner_chain` bit; ignored at a root (ADR-0181).
     owner_chain: bool,
+    /// The calling frame's `invoker_known` bit; ignored at a root (ADR-0084 rule 6).
+    invoker_known: bool,
     /// The calling frame's `lent` bit, or at a root whether its tree is a firing of a real registrant (ADR-0196 D1).
     lent: bool,
     /// The root of a lifecycle hook tree, which switches to its registrant like a `runs_as=owner` verb (ADR-0196 D1).
@@ -7071,6 +7131,19 @@ enum TreeOrigin {
     Hook,
     /// A schedule or subscription firing, which runs as its registrant.
     Firing,
+}
+
+/// The refusals of `identity.invoker()` (ADR-0084). Fixed sentences, with no route and no principal.
+const INVOKER_NOT_GRANTED_DETAIL: &str = "this verb may not ask who started the call; deploy it with invoker=1";
+const INVOKER_CHAIN_DETAIL: &str = "this verb may not ask who started this call, because a verb of another owner made it; this verb's owner can allow that account with invokerVia in the verb's policy";
+
+/// One call step of ADR-0084 rule 6: whether a frame running as `caller` passes the originator on to `callee`.
+/// Two anonymous principals are the same one; the anonymous owner is nobody's account.
+fn passes_invoker(caller: &Principal, invoker: &Principal, callee: &DeployedVerb) -> bool {
+    caller.subject == invoker.subject
+        || caller.subject.as_deref().is_some_and(|s| {
+            (s == callee.policy.owner && s != "anonymous") || crate::policy::invoker_via_names(&callee.invoker_via, s)
+        })
 }
 
 /// Fixed sentences, with no route and no principal: on a composition hop the route is the guest's own string.
@@ -7214,11 +7287,8 @@ fn invoke_core_resolved(
     call_stack: &Arc<CallStack>,
     principal: &Principal,
     // The frame originator (ADR-0084): the tree's ROOT principal, set once by
-    // `run_tree` and passed down UNCHANGED by every recursive call in this
-    // function (including the one just below `principal`'s own runs_as_owner
-    // reassignment) — never re-derived, never switched. This is what makes
-    // "total within a granted frame, no re-anchor on nested switch" true by
-    // construction rather than by a separate bookkeeping pass.
+    // `run_tree` and passed down UNCHANGED across every hop and every
+    // `runs_as=owner` switch. Whether a frame may read it is `CallerCtx::invoker_known`.
     invoker: &Principal,
     // The delegation record (ADR-0109 D6 a): the actor whose grant bounds the
     // work, carried on the frame BESIDE `invoker`, set once by `run_tree`,
@@ -7371,6 +7441,9 @@ fn invoke_core_resolved(
         }
     }
 
+    // ADR-0084 rule 6, decided on the principal the calling frame runs as, so before this verb's own switch below.
+    let invoker_known = is_root || (caller.invoker_known && passes_invoker(principal, invoker, &dv));
+
     // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes
     // with its OWNER's authority — setuid-style; the owner opted in at deploy.
     // The execute check ABOVE ran against the REAL caller (policy still gates
@@ -7468,10 +7541,12 @@ fn invoke_core_resolved(
             &frame_actor,
             write_scope,
             owner_chain,
+            invoker_known,
             lent,
             effective,
             native_fn,
             request,
+            caller.hook_root,
             judge.as_ref(),
         );
         if let Some(covered) = covered {
@@ -7627,6 +7702,7 @@ fn invoke_core_resolved(
                 actor: frame_actor.clone(),
                 write_scope: write_scope.clone(),
                 invoker_granted: dv.invoker_grant,
+                invoker_known,
                 effective,
                 own,
                 fan_out: 0,
@@ -7671,7 +7747,7 @@ fn invoke_core_resolved(
                     let wall = prepared_wall.as_ref().or(wall.as_ref());
                     judging_ends(tree_deadline, wall, is_root, j.covering.extra())
                 };
-                let mut response_checked = false;
+                let mut answer_checked = false;
                 // The one judging point, before the commit and with no lock held (ADR-0221 D5).
                 if let Some(j) = &judge {
                     if dv.source_sha256.is_some() {
@@ -7689,14 +7765,20 @@ fn invoke_core_resolved(
                             let media_type = h.content_type().map(str::to_string).or_else(|| dv.effective_produces());
                             let answer = h.shown_answer(media_type.as_deref());
                             j.response(&bytes, media_type.as_deref(), &answer, ends(j)).map(|checked| {
-                                response_checked = checked;
+                                answer_checked = checked;
                                 bytes
                             })
                         }
-                        // A plain action's answer is not judged.
-                        (Ok(bytes), None) if dv.kind == VerbKind::Function => {
-                            let media_type = answered_type(request.as_ref(), &dv);
-                            j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
+                        (Ok(bytes), None) => {
+                            let media_type = answered_type(request.as_ref(), caller.hook_root, &dv);
+                            if dv.kind == VerbKind::Function {
+                                j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
+                            } else {
+                                j.action(&bytes, media_type.as_deref(), ends(j)).map(|checked| {
+                                    answer_checked = checked;
+                                    bytes
+                                })
+                            }
                         }
                         (Err(e), _) if raised => Err(j.raised(e, forged, ends(j))),
                         (other, _) => other,
@@ -7714,9 +7796,9 @@ fn invoke_core_resolved(
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() && !discarded {
-                    // A response is judged before its commit, so one accepted in the extra time commits in it too.
+                    // An answer is judged before its commit, so one accepted in the extra time commits in it too.
                     let _commit_time =
-                        judge.as_ref().filter(|_| response_checked).map(|j| tree_deadline.extend_commit(ends(j)));
+                        judge.as_ref().filter(|_| answer_checked).map(|j| tree_deadline.extend_commit(ends(j)));
                     if let Some(d) = store.data().data.as_ref() {
                         if let Err(e) = persist_object_data_checked(
                             ctx,
@@ -7798,7 +7880,7 @@ struct TreeDeadline {
     /// The earliest wall of the frames now running, in this tree and around it. Only site checks read it, so it
     /// shortens no verb's run; only a host with registrations keeps it (ADR-0221 D10).
     frames_end: Mutex<Option<std::time::Instant>>,
-    /// Set while a checked response commits: the commit's own work may run to it, nothing it starts (ADR-0221 D10).
+    /// Set while a checked answer commits: the commit's own work may run to it, nothing it starts (ADR-0221 D10).
     commit_end: Mutex<Option<std::time::Instant>>,
 }
 
@@ -7838,7 +7920,7 @@ impl TreeDeadline {
         self.handed_down().map(|at| commit.map_or(at, |commit| commit.max(at)))
     }
 
-    /// Lets the commit of a checked response run to `end`, until the guard drops.
+    /// Lets the commit of a checked answer run to `end`, until the guard drops.
     fn extend_commit(&self, end: std::time::Instant) -> CommitTime<'_> {
         *self.commit_end.lock_safe() = Some(end);
         CommitTime(self)
@@ -8097,6 +8179,7 @@ fn try_load_frame_snapshot(
         stored_instance: instance_attrs.clone(),
         instance_attrs,
         shared_attrs,
+        shared_loaded: needs_shared,
         wrote_instance: HashSet::new(),
         wrote_shared: HashSet::new(),
         blob_holds: HashMap::new(),
@@ -8164,10 +8247,12 @@ fn invoke_native(
     actor: &Option<String>,
     write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     owner_chain: bool,
+    invoker_known: bool,
     lent: bool,
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
+    hook_root: bool,
     judge: Option<&Judge<'_>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, _verb) = split_route(route);
@@ -8243,6 +8328,7 @@ fn invoke_native(
         actor: actor.clone(),
         write_scope: write_scope.clone(),
         invoker_granted: dv.invoker_grant,
+        invoker_known,
         effective,
         own: effective,
         fan_out: 0,
@@ -8255,7 +8341,7 @@ fn invoke_native(
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
-    let mut nctx = native::NativeCtx::new(state, input);
+    let mut nctx = native::NativeCtx::new(state, input).with_hook_root(hook_root);
     // The native frame's writes carry its record, exactly like the wasm path's.
     // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code, and so does
     // the host's refusal of ADR-0209.
@@ -8271,6 +8357,12 @@ fn invoke_native(
         if nctx.keyless_fault() {
             store_fault = Some(InvokeError::Internal(KEYLESS_MESSAGE.into()));
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
+        }
+        // So does a refused read of the originator (ADR-0084 rule 6).
+        if let Some(refusal) = nctx.invoker_fault() {
+            let g = invoke_error_to_ie(refusal);
+            store_fault = nctx.invoker_fault();
+            return Err(g);
         }
         // After the keyless check, any return past the wall, or after a refused call, is a timeout whatever it
         // holds, and commits nothing (ADR-0052).
@@ -8297,9 +8389,20 @@ fn invoke_native(
                 refusal.record(&g.code, &g.message);
             }
         }
+        // A plain action's answer is judged here, before its commit; a function commits nothing and is judged below.
+        let mut answer_checked = false;
+        if let (Some(j), Ok(bytes), VerbKind::Action) = (judge, &result, dv.kind) {
+            let media_type = answered_type(checked_request.as_ref(), hook_root, dv);
+            match j.action(bytes, media_type.as_deref(), ends(j)) {
+                Ok(checked) => answer_checked = checked,
+                Err(instead) => store_fault = Some(instead),
+            }
+        }
         // Persist buffered object-data writes only on success (same as the wasm path); the
         // lifecycle reaction fires under registrant authority inside `persist_object_data_checked`.
-        if result.is_ok() {
+        if result.is_ok() && store_fault.is_none() {
+            // As on the wasm path: an answer accepted in the extra time commits in it too.
+            let _commit_time = judge.filter(|_| answer_checked).map(|j| tree_deadline.extend_commit(ends(j)));
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
                 // guard's and the object-count cap's (`Quota` keeps its code and its detail).
@@ -8310,7 +8413,7 @@ fn invoke_native(
                     if let Some(refusal) = PropertyRefusal::of(&e) {
                         mark_request_refusal(nctx.request());
                         store_fault = Some(match judge {
-                            Some(j) => j.raised(refusal.answer(), None, frame_ends(tree_deadline)),
+                            Some(j) => j.raised(refusal.answer(), None, ends(j)),
                             None => refusal.answer(),
                         });
                     }
@@ -8378,7 +8481,7 @@ fn invoke_native(
     match gate_guest_codes(result.map_err(rewrite_not_deployed), delegation_refusal) {
         // A function commits nothing, so its answer is judged here.
         Ok(bytes) if dv.kind == VerbKind::Function => {
-            let media_type = answered_type(checked_request.as_ref(), dv);
+            let media_type = answered_type(checked_request.as_ref(), hook_root, dv);
             // No preparation covers a native: such a call was refused before it ran.
             j.function(&bytes, media_type.as_deref(), ends(j), Default::default()).map(|()| bytes)
         }
@@ -8798,6 +8901,12 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_governed_creation(&mut self, on: bool) {
         self.ctx.governed_creation = on;
+    }
+
+    /// Test seam for `RESTACT_CREATION_ALLOW`, without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_creation_allow(&mut self, list: Option<Vec<crate::policy::Subject>>) {
+        self.ctx.creation_allow = list;
     }
 
     /// Override the per-tenant fuel/calls quota caps (ADR-0089's deploy-metering
@@ -9272,6 +9381,7 @@ fn run_tree(
         edge: None,
         under_http: false,
         owner_chain: false,
+        invoker_known: true,
         // A firing lends its registrant's authority to its target and everything below (ADR-0196 D1).
         lent: origin == TreeOrigin::Firing && !principal.is_anonymous(),
         hook_root: origin == TreeOrigin::Hook,
@@ -10046,6 +10156,7 @@ mod llm_call_site_tests {
             actor: None,
             write_scope: None,
             invoker_granted: false,
+            invoker_known: true,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             own: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,
@@ -10318,6 +10429,7 @@ mod script_blob_read_tests {
             actor: None,
             write_scope: None,
             invoker_granted: false,
+            invoker_known: true,
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
             own: CapSet { compose: false, data: object_grant, event: false, llm: false },
             fan_out: 0,
@@ -10327,6 +10439,7 @@ mod script_blob_read_tests {
                 def_path: p.to_string(),
                 instance_attrs: BTreeMap::new(),
                 shared_attrs: BTreeMap::new(),
+                shared_loaded: true,
                 wrote_instance: HashSet::new(),
                 wrote_shared: HashSet::new(),
                 blob_holds: HashMap::new(),

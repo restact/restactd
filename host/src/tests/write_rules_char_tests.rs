@@ -745,7 +745,7 @@ async fn write_rules_char_put_members_exact() {
         ),
         (
             "$policy unknown member, escaped",
-            r#"{"$policy":{"b\u0001x":1}}"#.into(),
+            r#"{"$policy":{"read":["public"],"b\u0001x":1}}"#.into(),
             "'$policy' has an unknown member 'b\\u{1}x'; the members are read, write, delete and inherit",
             false,
         ),
@@ -754,7 +754,7 @@ async fn write_rules_char_put_members_exact() {
         (
             "$policy unknown matcher",
             r#"{"$policy":{"read":["zzz:x"]}}"#.into(),
-            "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)",
+            "'$policy' list 'read' holds an unrecognized subject matcher, or one without its name (use public/owner/sub:/role:/group:/scope:/claim:/prop:)",
             false,
         ),
         ("$owner empty", r#"{"$owner":""}"#.into(), "'$owner' must be a non-empty subject string", false),

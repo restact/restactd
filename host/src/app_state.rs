@@ -165,6 +165,8 @@ pub(crate) struct AppState {
     /// than letting unbounded long-lived streams accumulate. Set by
     /// `RESTACT_MAX_SSE_STREAMS`.
     pub(crate) sse_limiter: Arc<tokio::sync::Semaphore>,
+    /// One account's and the anonymous callers' shares of `sse_limiter` (ADR-0144).
+    pub(crate) sse_shares: Arc<crate::principal_inflight::PrincipalInflight>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
     /// not-yet-existing object is a no-op (`Implicit`) or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
     /// advertised in discovery. Drives the deploy-time gate (`management`) and the
@@ -262,6 +264,9 @@ pub(crate) struct AppState {
     /// Per-principal mint rate limit for `POST /act/tokens/sub` (ADR-0092 D2).
     /// In-process, fixed-window; see [`crate::sub_tokens::MintRateLimiter`].
     pub(crate) sub_token_mint_rate: crate::sub_tokens::MintRateLimiter,
+    /// Per-principal rate limit of a grant's `POST` and `PATCH` (ADR-0109 D2): the same limiter as its own
+    /// instance, so one budget never spends the other.
+    pub(crate) grant_write_rate: crate::sub_tokens::MintRateLimiter,
     /// The operator's `RESTACT_SUB_TOKENS` switch (restact#186): off leaves
     /// `POST /act/tokens/sub` unmounted and `path-scoped-tokens` unadvertised.
     /// It gates minting only; verifying an issued sub-token is unaffected.

@@ -46,8 +46,9 @@ snapshot and the same descriptor renderer: `route`; `verb`, the value discovery 
 `VerbInfo` that discovery and `meta` read with one function, and that snapshot carries `paused`, so `meta`
 reads one consistent state.
 
-**D3. Data-property defaults and ACLs.** They leave `meta`. `GET …:verb/props`, gated by the same `read`,
-keeps serving them; names, `scope`, `final`, `type` and `inherit` stay in `verb.dataProperties`, as
+**D3. Data-property defaults and ACLs.** They leave `meta`. `GET …:verb/props`, gated by the same `read` and by
+[ADR-0222](0222-a-closed-data-property-is-kept.md) D6, keeps serving them; names, `scope`, `final`, `type` and
+`inherit` stay in `verb.dataProperties`, as
 discovery shows them.
 
 **D4. `grants`.** The names `n` of `compose`, `object`, `event`, `llm`, in that order, for which

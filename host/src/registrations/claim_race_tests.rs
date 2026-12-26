@@ -1,6 +1,6 @@
 //! A delete that commits between a subscription event's deletion check and its cross-node claim (PostgreSQL).
 //!
-//! The test holds the subscription's cursor row, which the claim's first statement updates, so the claim waits
+//! The test holds the subscription's cursor row, which the claim locks before it reads the log, so the claim waits
 //! behind the delete the test commits from the holding transaction. A claim that reads the log only after it
 //! holds the cursor rows sees that delete once the lock frees.
 

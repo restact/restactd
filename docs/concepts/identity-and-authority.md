@@ -90,7 +90,9 @@ and the [HTTP refusal rules](../http-api.md#lent-authority).
 
 The `identity` interface describes the principal the verb runs as. In an owner-run verb,
 `subject()` identifies the owner. A verb deployed with `invoker=1` can also read the original
-caller's identifier with `invoker()`. By default both identifiers are **pairwise**. Each is
+caller's identifier with `invoker()`. Where another owner's `runs_as=owner` verb made the call, that
+works only if the policy of the verb that asks lists this owner in `invokerVia`; otherwise the verb ends with `403`
+([Who started the call](../authoring-verbs.md#who-started-the-call)). By default both identifiers are **pairwise**. Each is
 stable for one user and one verb owner, and differs across owners. `subject-kind()` reports
 `pairwise` or `real`. On a pairwise host, `claim()` returns only claims the operator lists and
 `actor()` reports `delegated` when a delegation bounds the call.
@@ -102,7 +104,7 @@ the exact rule and examples.
 
 ## Policies and matchers
 
-Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`; managing a verb is always owner-only. An object `$policy` takes `read`, `write` and `delete`. A request is allowed if any matcher in the list admits the principal.
+Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write` and `delete`. A request is allowed if any matcher in the list admits the principal.
 
 | Matcher | Admits |
 |---|---|
@@ -135,6 +137,7 @@ On a host shared by several tenants this means a child path under another princi
 - Create the top-level containers yourself, as the operator, before users arrive, and create each container before the objects that belong under it.
 - Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's `write` policy admits the writer, so an anchor with `"write": ["owner"]` lets only its owner create beneath it. Deleting an anchor needs the authority to write its `$policy`, whatever its `delete` list says, and is refused `409` (`governing-anchor`) while an object below it still takes its policy from it: delete those objects, give each a `$policy` of its own, or remove the `inherit` marker first.
 - Turn on `RESTACT_GOVERNED_CREATION` as well. A creating write outside every anchor is then refused `403` unless it carries a `$policy` of its own, so no one can quietly take an ungoverned path. Verbs can never write `$policy`, so a verb that creates objects outside an anchor is refused too.
+- Set `RESTACT_CREATION_ALLOW` to limit which accounts may create an object where no anchor governs, for example `role:editor,sub:ops-1`. Below an anchor the anchor's `write` policy decides instead, and with `RESTACT_POLICY_INHERITANCE` off the list decides every creation. A verb that runs as its caller is judged as the caller, and a delegated agent as the person it acts for. A `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing carry only a subject, so a role, group, scope or claim entry does not admit them: list the owner with `sub:` (or use `public`). Startup seeds and the usage rows of an llm budget are exempt.
 - Use ids that cannot be guessed where a path would otherwise be predictable.
 
 A dedicated permission to create beneath an object, granted by the object's owner, is planned. Until it exists, the steps above are the way to control who may create where. See [Configuration](../configuration.md) for both variables.

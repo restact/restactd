@@ -77,7 +77,10 @@ not accept deployment this way, and do not retry.
   verb not yet removed remains. Repeat the `DELETE` to remove those: with no object there it clears the same values and
   needs only `manage` on each (else `404`).
   While one runs as its owner or has the invoker grant, the delete is `409` `object-binding` (`restact_blocking_verbs`):
-  delete that verb first (with no object at the path, create it again before that). `?_cascade=refuse` (feature
+  delete that verb first (with no object at the path, create it again before that). With objects stored below the path,
+  it is refused the same way for a verb with a data property that is `shared` or not readable by `public`: declare that
+  property `scope: instance`, `read: ["public"]` first (if another verb's rule blocks that write, the detail says what
+  to do). `?_cascade=refuse` (feature
   `delete-refuse-cascade`) refuses the delete while any verb would go.
 
 ## Requesting limits sensibly

@@ -17,8 +17,10 @@ A verb property refuses the parameter too ([below](#a-verb-property-refuses-the-
 
 ## Context
 
-Under `strict` binding, DELETE of an object removes the verbs anchored at it. ADR-0217 refuses that for verbs that run as
-their owner or hold the invoker grant; ordinary verbs still go with the object. An operator who sets
+Under `strict` binding, DELETE of an object removes the verbs anchored at it. ADR-0217 refuses that for verbs
+that run as their owner or hold the invoker grant, and [ADR-0222](0222-a-closed-data-property-is-kept.md) for a
+verb with a closed data property while objects are stored below; other verbs go with the object. An operator who
+sets
 `RESTACT_MCP_ALLOW_DEPLOY=false` on the `restact mcp` bridge expects its agents to leave verbs alone, and
 `delete_object` removes them. The bridge cannot check first: discovery hides verbs from a caller, and one can be
 deployed between the check and the delete.

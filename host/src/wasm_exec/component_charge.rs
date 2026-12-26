@@ -15,8 +15,8 @@ use wasmtime_environ::object::read::elf::{FileHeader, SectionHeader};
 use wasmtime_environ::object::Endianness;
 use wasmtime_environ::{
     Atom, CompiledFunctionsTable, CompiledModuleInfo, DefinedGlobalIndex, DefinedTableIndex, EngineOrModuleTypeIndex,
-    EntityIndex, FuncIndex, FunctionName, FunctionType, Global, GlobalConstValue, GlobalIndex, Initializer, Memory,
-    MemoryIndex, MemoryInitialization, Metadata, Module, ModuleInternedTypeIndex, ModuleStartup, ModuleTypes,
+    FuncIndex, FunctionName, FunctionType, Global, GlobalConstValue, GlobalIndex, Initializer, Memory, MemoryIndex,
+    MemoryInitialization, Metadata, Module, ModuleExports, ModuleInternedTypeIndex, ModuleStartup, ModuleTypes,
     PassiveElemIndex, RuntimeDataIndex, StaticModuleIndex, StringPool, Table, TableIndex, Tag, TagIndex, TypeIndex,
     WasmChecksum, WasmCompositeInnerType, WasmCompositeType, WasmFieldType, WasmRefType, WasmSubType, WasmValType,
 };
@@ -281,10 +281,10 @@ pub(crate) fn census_of_info(info: &[u8]) -> Result<Census, String> {
 
 /// The structures Wasmtime decodes at load that this census walks (`ComponentArtifacts`, `CompiledComponentInfo`,
 /// `Component`, `CompiledModuleInfo`, `Metadata`, `Module`, `FunctionType`, `FunctionName`) are destructured with no
-/// `..`. `ComponentTypes`, `ModuleTypes`, `CompiledFunctionsTable`, `StringPool` and `WasmFuncType` keep private
-/// fields the build cannot see into, so a collection an upgrade adds inside one of them is caught by the measured-heap test, not the
-/// build. `ComponentTypes` is counted whole by encoded size; the others are counted through public lengths or bounded
-/// by D1's table. Each counted collection carries its type,
+/// `..`. `ComponentTypes`, `ModuleTypes`, `CompiledFunctionsTable`, `ModuleExports`, `StringPool` and
+/// `WasmFuncType` keep private fields the build cannot see into, so a collection an upgrade adds inside one of
+/// them is caught by the measured-heap test, not the build. `ComponentTypes` is counted whole by encoded size; the
+/// others are counted through public lengths or bounded by D1's table. Each counted collection carries its type,
 /// the enums that hold or select a collection are matched with no `_` arm, and every other value reached is held to
 /// `Copy` by [`leaf`] (ADR-0168 D1).
 fn count(artifacts: &ComponentArtifacts) -> Result<Census, String> {
@@ -388,6 +388,7 @@ fn count_module(c: &mut Census, m: &CompiledModuleInfo) -> Result<(), String> {
         num_imported_globals,
         num_imported_tags,
         needs_gc_heap,
+        has_shadow_memories,
         component_internal,
         num_escaped_funcs,
         functions,
@@ -406,6 +407,7 @@ fn count_module(c: &mut Census, m: &CompiledModuleInfo) -> Result<(), String> {
     leaf(num_imported_globals);
     leaf(num_imported_tags);
     leaf(needs_gc_heap);
+    leaf(has_shadow_memories);
     leaf(component_internal);
     leaf(num_escaped_funcs);
     // One per defined global, paid by field 4.
@@ -433,9 +435,14 @@ fn count_module(c: &mut Census, m: &CompiledModuleInfo) -> Result<(), String> {
         leaf(signature);
         leaf(func_ref);
     }
-    let exports: &TryIndexMap<Atom, EntityIndex> = exports;
-    add(&mut c.core_exports, n(exports.len()))?;
-    leaf_type::<EntityIndex>();
+    // One map entry per export, paid by field 2. The sets of exported global, memory and table indices that each
+    // decode rebuilds take at most two bits an index and 32 B each, within fields 4, 5 and 9.
+    let exports: &ModuleExports = exports;
+    add(&mut c.core_exports, n(exports.iter().len()))?;
+    for (atom, entity) in exports.iter() {
+        leaf(atom);
+        leaf(entity);
+    }
     let initializers: &TryVec<Initializer> = initializers;
     for init in initializers.iter() {
         match init {

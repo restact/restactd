@@ -91,10 +91,10 @@ impl Problem {
         let is_problem_json = content_type.map(media_type).is_some_and(|mt| mt == "application/problem+json");
 
         if is_problem_json {
-            if let Ok(value) = serde_json::from_slice::<Value>(body) {
+            if let Some(value) = serde_json::from_slice::<Value>(body).ok().filter(Value::is_object) {
                 return Problem::from_value(status, value);
             }
-            // Advertised as problem+json but didn't parse — fall through to synthesis
+            // Advertised as problem+json but not a JSON object — fall through to synthesis
             // rather than failing outright; the client should stay useful even when the
             // host sends a malformed error body.
         }
@@ -259,6 +259,16 @@ mod tests {
         let body = br#"{"status": 404, "title": "not found"}"#;
         let problem = Problem::from_http(404, Some("application/problem+json; charset=utf-8"), body);
         assert_eq!(problem.title.as_deref(), Some("not found"));
+    }
+
+    #[test]
+    fn a_problem_json_body_that_is_not_an_object_is_made_from_the_status() {
+        for body in ["[1]", "\"no\"", "7", "true", "null"] {
+            let p = Problem::from_http(503, Some("application/problem+json"), body.as_bytes());
+            assert_eq!((p.status, p.title.as_deref()), (Some(503), Some("HTTP 503")), "{body}");
+            assert_eq!(p.detail.as_deref(), Some(body));
+            assert!(p.raw.is_object(), "{body}: {}", p.raw);
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         conformance = softwareSystem "Conformance suite" "Black-box client that checks a host against the discovery document." "External"
 
         restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." "Focus" {
-            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 51.0.2" "Focus" {
+            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 52.0.1" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     body_budget = component "body_budget" "A per-node byte budget for buffered request bodies." "Rust module" "Component"
@@ -344,7 +344,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_management_http_verb = restactd.host.management -> restactd.host.http_verb "uses" "" "Minor"
         r_management_lib = restactd.host.management -> restactd.host.lib "uses" "" "Minor"
         r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
-        r_management_registry = restactd.host.management -> restactd.host.registry "uses" "" "Minor"
+        r_management_registry = restactd.host.management -> restactd.host.registry "uses"
         r_management_wasm_exec = restactd.host.management -> restactd.host.wasm_exec "uses"
         r_management_write_rules = restactd.host.management -> restactd.host.write_rules "uses" "" "Minor"
         r_mcp_facet_app_state = restactd.host.mcp_facet -> restactd.host.app_state "uses" "" "Minor"
@@ -428,6 +428,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_policy = restactd.host.secrets -> restactd.host.policy "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
+        r_seed_ancestry_guard = restactd.host.seed -> restactd.host.ancestry_guard "uses" "" "Minor"
         r_seed_app_state = restactd.host.seed -> restactd.host.app_state "uses" "" "Minor"
         r_seed_auth = restactd.host.seed -> restactd.host.auth "uses" "" "Minor"
         r_seed_management = restactd.host.seed -> restactd.host.management "uses" "" "Minor"
@@ -452,6 +453,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_site_checks_store = restactd.host.site_checks -> restactd.host.store "uses" "" "Minor"
         r_site_checks_wasm_exec = restactd.host.site_checks -> restactd.host.wasm_exec "uses"
         r_sse_lib = restactd.host.sse -> restactd.host.lib "uses" "" "Minor"
+        r_sse_site_checks = restactd.host.sse -> restactd.host.site_checks "uses" "" "Minor"
         r_store_object_log = restactd.host.store -> restactd.host.object_log "uses" "" "Minor"
         r_store_policy = restactd.host.store -> restactd.host.policy "uses"
         r_store_sync = restactd.host.store -> restactd.host.sync "uses" "" "Minor"
@@ -494,6 +496,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_worker_confine = restactd.host.worker -> restactd.host.confine "uses" "" "Minor"
         r_worker_lib = restactd.host.worker -> restactd.host.lib "uses" "" "Minor"
         r_write_rules_lib = restactd.host.write_rules -> restactd.host.lib "uses" "" "Minor"
+        r_write_rules_management = restactd.host.write_rules -> restactd.host.management "uses" "" "Minor"
         r_write_rules_policy = restactd.host.write_rules -> restactd.host.policy "uses" "" "Minor"
         r_write_rules_registry = restactd.host.write_rules -> restactd.host.registry "uses" "" "Minor"
         r_write_rules_secrets = restactd.host.write_rules -> restactd.host.secrets "uses" "" "Minor"
@@ -682,17 +685,20 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.principal_inflight
             include restactd.host.read_limiter
             include restactd.host.registrations
+            include restactd.host.registry
             include restactd.host.wasm_exec
             exclude r_compile_cache_wasm_exec
             exclude r_egress_wasm_exec
             exclude r_http_util_wasm_exec
             exclude r_http_verb_http_util
+            exclude r_lib_registry
             exclude r_lib_wasm_exec
             exclude r_llm_http_verb
             exclude r_llm_wasm_exec
             exclude r_management_http_verb
             exclude r_principal_inflight_http_verb
             exclude r_registrations_invoke
+            exclude r_registry_wasm_exec
             exclude r_wasm_exec_http_util
             autoLayout tb
         }
@@ -749,7 +755,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_management_executors
             exclude r_management_http_verb
             exclude r_management_policy
-            exclude r_management_registry
             exclude r_policy_auth
             exclude r_process_exec_auth
             exclude r_process_exec_compile_cache

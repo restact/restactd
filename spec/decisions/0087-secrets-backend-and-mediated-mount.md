@@ -188,11 +188,15 @@ for descendants of a slot. On every other path nothing answers: a call is `404` 
   given to a verb. The answer is the same for every method and does not say what is stored.
 - **Everywhere else** (a composed call, a hook's code, a schedule or subscription firing, the MCP facet) the resolver
   gives `not-found`. It is not `verb-not-deployed`: a composing verb must not read a reserved name as a missing guard.
-- **Writes.** Every deployment of a verb named `seal` is refused `403` `forbidden`, and so is a `PUT` of its code, policy
-  or properties and a rollback. The detail says that the name is reserved. A seed manifest that names one refuses the boot.
-- **A definition stored before the mount was configured** stays in the store, the mount's own pattern included. It is
-  neither resolved nor listed, its other verb properties answer `404`, and it still counts against its owner's quota.
-  `DELETE …:seal/code` removes it, under its own policy and its own `ETag`. Without the mount it runs again. Start-up names
+- **Writes.** Every deployment of a verb named `seal` is refused `403` `forbidden`, and so is a `PUT` of its
+  code, policy or properties and a rollback, except the `PUT` of properties that
+  [ADR-0222](0222-a-closed-data-property-is-kept.md) D6 lets pass. The detail says that the name is reserved. A
+  seed manifest that names one refuses the boot.
+- **A definition stored before the mount was configured** stays in the store, the mount's own pattern included.
+  It is neither resolved nor listed, its other verb properties answer `404`, except its `props` to a caller who
+  may remove it, and it still counts against its owner's quota. `DELETE …:seal/code` removes it, under its own
+  policy, its own `ETag` and [ADR-0222](0222-a-closed-data-property-is-kept.md). Without the mount it runs
+  again. Start-up names
   each in a warning. An embedder's own native verb of the name refuses the boot: the operator controls both settings.
 
 ### D5 — The pinned requirements
@@ -447,9 +451,9 @@ members beside `value` are still refused, and the owner can widen the policy aft
 `$policy` write.
 
 Owner-only is judged by what the stored record would grant: `read`, `write` and `delete` each admit only
-`owner`. An `inherit` mark is not judged: it widens no access to the reference itself. A list left out or
-empty falls back to the object default, so a record without a `read` list grants public read and is
-broader. R4's own stamp stays unmarked; a caller's owner-only policy carrying an `inherit` mark stands.
+`owner`. An `inherit` mark is not judged: it widens no access to the reference itself. An omitted `write`
+or `delete` is owner-only. A `$policy` without `read`, or with an empty list, is refused before this check
+([ADR-0031](0031-object-policy-inheritance-accessors.md)). R4's own stamp stays unmarked; a caller's owner-only policy carrying an `inherit` mark stands.
 
 The refusal names the rule and no principal. The engine decides it in `write_object_props_held`, under the
 object's write lock and after the authorization gates, from the stored state it just read, so a concurrent

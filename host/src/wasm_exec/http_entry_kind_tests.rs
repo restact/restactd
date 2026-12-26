@@ -365,9 +365,6 @@ impl Executor for RecordExec {
     ) -> Result<Option<(String, Vec<u8>)>, InvokeError> {
         self.inner.object_get_blob_checked(p, who)
     }
-    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool {
-        self.inner.object_directly_readable(p, who)
-    }
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_directly_readable_checked(p, who)
     }
@@ -479,6 +476,7 @@ fn plant_requiring(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: Verb
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             elevated: None,
             paused: false,
             code_fault: None,

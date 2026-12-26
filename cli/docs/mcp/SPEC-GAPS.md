@@ -92,10 +92,10 @@ resolved against the discovery document's own URL) plus the `openapi-document` f
 the same `x-restact-extension.schema.json` `serviceConfig` shape this gap asked for — discovery-
 advertised and optional, per the small-core model. The reference host additionally serves a
 generated, registry-derived document at `GET /openapi.json` (`host/src/openapi_doc.rs`) so a host
-with no hand-written doc still has SOMETHING to advertise.
+with no hand-written doc still advertises one, with a placeholder schema for each verb that declares none.
 
-**Resolved (M6):** the bridge no longer needs `RESTACT_MCP_OPENAPI` at all to get
-enrichment — `openapi::resolve` (`src/openapi.rs`) runs a per-host resolution chain on top of
+**Resolved (M6):** the bridge no longer needs `RESTACT_MCP_OPENAPI` to use what a
+host's own document describes — `openapi::resolve` (`src/openapi.rs`) runs a per-host resolution chain on top of
 M5's original operator-config workaround, each step falling through to the next:
 
 1. `RESTACT_MCP_OPENAPI[_<NAME>]` env override, if configured — unchanged M5 semantics (a bad file

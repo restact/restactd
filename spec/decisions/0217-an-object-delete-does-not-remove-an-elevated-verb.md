@@ -4,7 +4,8 @@ amends: [30, 208]
 summary: >-
   Under strict binding, DELETE of an object is refused 409 object-binding, removing nothing, while its cascade would
   remove a verb that runs as its owner or holds the invoker grant. The problem lists those verbs in
-  restact_blocking_verbs. The owner deletes them first. Ordinary verbs still go with the object. The cascade needs a
+  restact_blocking_verbs. The owner deletes them first. Other verbs go too, except as ADR-0222 says. The cascade
+  needs a
   direct delete's authority, and object-binding is always 409.
 ---
 # ADR-0217 — An object's DELETE does not remove an elevated verb (restactd#2190)
@@ -90,7 +91,8 @@ from `422` to `409`, so a verb that passes on the refusal of its own `delete` or
 ## Residual risk
 
 - A holder of the owner's token can still delete the verbs one by one. The rule makes that visible and does not prevent it.
-- A hook or verify-gated verb that carries neither option still goes with the object unannounced.
+- A hook or verify-gated verb that carries neither option, and has no closed data property over stored objects
+  ([ADR-0222](0222-a-closed-data-property-is-kept.md)), still goes with the object unannounced.
 - Rewriting an elevated verb without the option and then deleting the object takes two requests; the first is a code write that
   names the verb.
 

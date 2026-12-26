@@ -186,7 +186,7 @@ builder = builder.register_native_verb("ctr/{id}:bump", spec, handler);
 [`NativeVerbSpec`](../host/src/wasm_exec/native.rs) carries everything a deployed verb would:
 `kind`, `policy`, `produces`, `data_properties`, `runs_as_owner`, `limits`, `imports`, `allowed_calls`,
 the capability grants (`granted_data` / `granted_compose` / `granted_event` / `granted_llm`, plus
-`invoker_grant` for `invoker()`), and `shadow` (`Shadow::Deny` by default; see below). The grants are deny-by-default: a verb that
+`invoker_grant` for `invoker()`), `invoker_via` (the subjects whose `runs_as=owner` verbs may call it for somebody else, as `invokerVia` in the policy of an uploaded verb), and `shadow` (`Shadow::Deny` by default; see below). The grants are deny-by-default: a verb that
 doesn't set `granted_data` provably can't reach object data, same as an uploaded verb whose world
 doesn't import `object`.
 
@@ -205,11 +205,11 @@ identical capability cores so native and wasm behavior match:
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
 | `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
-| `subject()` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | the run-as-caller identity, as an uploaded verb of the same owner reads it: `subject()` is the caller's pairwise identifier over the native verb's own owner, and `invoker()` the frame's originator in the same form (none unless the spec sets `invoker_grant`). Both return `Result<Option<String>, InvocationError>`; a host with no identity key fails the invocation with `internal` even if the handler ignores the error, and once it has, the frame's later writes, publishes and composes are refused with the same error and `block_on` returns `None`. `claim` passes only operator-listed names, and `actor` reads `delegated` under a delegation. All of them read real values when the operator discloses real identities. Whatever a native verb returns reaches every verb that may compose it, so these are the values it can safely return |
+| `subject()` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | the run-as-caller identity, as an uploaded verb of the same owner reads it: `subject()` is the caller's pairwise identifier over the native verb's own owner, and `invoker()` the frame's originator in the same form (none when anonymous). `invoker()` fails the invocation with `forbidden` unless the spec sets `invoker_grant`, and below another owner's `runs_as=owner` verb unless `invoker_via` lists that owner. Both return `Result<Option<String>, InvocationError>`; a host with no identity key fails the invocation with `internal` even if the handler ignores the error, and once it has, the frame's later writes, publishes and composes are refused with the same error and `block_on` returns `None`. `claim` passes only operator-listed names, and `actor` reads `delegated` under a delegation. All of them read real values when the operator discloses real identities. Whatever a native verb returns reaches every verb that may compose it, so these are the values it can safely return |
 | `is_anonymous` / `roles` / `scopes` / `groups` | the caller's credential, as an uploaded verb reads it |
-| `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the real identity, for server-side use only (audit, credential lookup, the embedder's own records). The value must never reach a verb an untrusted party wrote: not the native verb's output, a property such a verb may read, an event, or a composed input. `header()` is raw, so an identity-bearing header (`Authorization`, a trusted identity header) falls under the same rule |
+| `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the real identity, for server-side use only (audit, credential lookup, the embedder's own records). `real_invoker()` returns a `Result` and is refused where `invoker()` is. The value must never reach a verb an untrusted party wrote: not the native verb's output, a property such a verb may read, an event, or a composed input. `header()` is raw, so an identity-bearing header (`Authorization`, a trusted identity header) falls under the same rule |
 | `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property, under the same checks as `set`/`set_at`; the way to name the caller for a `prop:` matcher without reading the subject. On a pairwise host it is refused `forbidden` unless the caller's credential carries the `identity:disclose` scope (never a delegated one) or the frame is on its verb owner's own chain |
-| `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
+| `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation). In a lifecycle hook `set_content_type` has no effect: a hook's answer is not the request's answer |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
 
@@ -314,7 +314,7 @@ upload or policy change can add, replace or remove one. The types are in `restac
 This example also needs `serde_json = "1"` in your `Cargo.toml`.
 
 ```rust
-use restactd::site_checks::{Hook, Preparation, PrepareCall, ReadRefused, Scope, SiteResult, Skip};
+use restactd::site_checks::{Hook, Preparation, PrepareCall, ReadRefused, Scope, SiteResult};
 use restactd::HostBuilder;
 
 /// Accept text without the banned word. A result that is not text is refused.
@@ -334,9 +334,8 @@ fn club_evening(call: &mut PrepareCall<'_>) -> Result<Option<Preparation>, ReadR
 }
 
 fn main() -> std::process::ExitCode {
-    let skipped = [Skip::Actions, Skip::Events];
     let builder = HostBuilder::new()
-        .register_site_check(Scope::under("club"), "banned-words-v1", Hook::new(no_banned_words).skip(skipped))
+        .register_site_check(Scope::under("club"), "banned-words-v1", Hook::new(no_banned_words))
         .register_site_prepare("club/rules:plan", "club-evening-v1", club_evening);
     match restactd::run(builder) {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -345,14 +344,14 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-The check reads every function result, HTTP verb answer, error, plainly read object and listed value under `club`. The preparation reads the club's games with
+The check reads every function result, action answer, HTTP verb answer, error, plainly read object, listed value and streamed event under `club`. The preparation reads the club's games with
 the caller's own permissions, gives them to `club/rules:plan` as its input and accepts only an answer that picks from them. What a caller sends as input is
 ignored, so tell the people who call the function.
 
-### What is checked, and what you must skip
+### What is checked, and what you can skip
 
-A check sees five kinds of result: the answers of functions, the answers of HTTP verbs (deployed with `http=true`, functions and
-actions alike), the errors a verb raises or passes on, stored objects, and the values a listing shows. A
+A check sees seven kinds of result: the answers of functions, the answers of actions, the answers of HTTP verbs (deployed with
+`http=true`, functions and actions alike), the errors a verb raises or passes on, stored objects, the values a listing shows, and the events a stream sends. A
 write refused by a declared property's `acl` or `final` ends the call, so the check sees that error even when the verb caught
 it. Answers and errors are checked for a direct call, a composed call, an MCP tool call and an asynchronous operation. A stored
 object, JSON or binary, is checked on a plain read (`GET`, `HEAD` or the MCP `get_object` tool) under the route `<path>:get`.
@@ -369,19 +368,32 @@ as a plain read would send them, under the route `<path>:get`. An object that is
 too large for a read is listed without values, or left out of a filtered page. A listing with neither is not judged. A binary
 object is judged by its listed members, not its bytes.
 
-A check does not yet see the other kinds. The host refuses to start unless the check names each of them that its scope can
-reach:
+An event is checked each time a stream is about to send it to a subscriber, after the subscriber's right to read the object, and
+again when a reconnect replays it. The payload is judged as it is sent. An event belongs to an object, not to a verb, so only
+`Scope::under` covers it. An event that a check refuses, fails on or is late for is left out of that stream. The
+subscriber gets no `gap` for it, and the other events go on. The host's own `gap` events and `@host/` topics are not checked. Neither is
+what a subscription passes to its target verb: the target gets the event, and what the target answers is checked at its own address.
 
-| Scope | Name in `Hook::skip` |
+An action that is not an HTTP verb has its answer checked once, before its writes are saved. An HTTP action's answer is
+checked as an HTTP verb's answer. A lifecycle hook verb is an action, so its answer is checked under its own declared type. When
+that answer is refused, the hook's held writes are dropped, the host logs a line, and the write that fired it stands. A schedule or subscription
+firing that is refused records `application-error`. An asynchronous operation stores the outcome, and a replay or a poll of it
+runs no check.
+
+A check that refuses, fails or is late on an action's answer drops the writes held for the end of the action and frees its
+`Idempotency-Key`. Some of what the action did before that stays:
+
+| Consistency level | What stays, for an action that is not an HTTP verb |
 |---|---|
-| Any | `Skip::Actions` |
-| `Scope::under`, when eventing is on | also `Skip::Events` |
+| `conditional` | Writes to other objects and a `set-at-if` on any object, with the lifecycle hooks they fired |
+| Every level | What a finished child action wrote, a published event, an outbound call, and anything a native handler changed in the host |
 
-A skipped kind is unchecked. Anyone who can deploy at, below or above the scope chooses the kind of verb, since a definition
-above also answers at the addresses below it. They can deploy an action and return anything. A skip stays in
-force when a later version can check that kind, so go through your skips after each upgrade. Events are not checked, so they
-can carry an object that a plain read would refuse. `Skip::Responses`, `Skip::Errors`, `Skip::Objects` and `Skip::Listings` also leave HTTP answers, errors,
-stored objects and listed values out, if you choose to. Metadata, discovery, verb source and your own custom routes are outside site checks. The
+`Skip::Actions`, `Skip::Responses`, `Skip::Errors`, `Skip::Objects`, `Skip::Listings` and `Skip::Events` in `Hook::skip` leave
+action answers, HTTP answers, errors, stored objects, listed values and events out, if you choose to. A skipped kind is
+unchecked. Anyone who can deploy at, below or above the scope chooses the kind of verb, since a definition above also answers
+at the addresses below it. With `Skip::Actions`, they can deploy an action and return anything.
+An unchecked event can carry an object that a plain read would refuse. Metadata, discovery, verb source and your own custom
+routes are outside site checks. The
 same code called at an address outside the scope is not checked, and a verb outside the scope can read an object under it and
 return the content. Use `Scope::under("/")` for a rule that must hold everywhere.
 
@@ -409,21 +421,24 @@ The part of the address below the scope is the caller's to choose, and a functio
 text: the decoded strings and member names of JSON, or any other text as written. HTML and XML character references are not
 decoded. `strings()` is `None` for a body that is not UTF-8 or declares another charset, so decide what to do
 with such a result. An error also has `code()` and `message()`. `caller()` is the caller who started the request, with the real
-subject and claims; for a schedule, a subscription or a lifecycle hook it is the registrant. For a verified webhook delivery it is
+subject and claims; for a schedule, a subscription or a lifecycle hook it is the registrant. For an event it is the subscriber. For a verified webhook delivery it is
 the principal whose credential came with the request, although the verb itself runs as anonymous and a preparation sees the anonymous caller.
 
 An HTTP verb's answer also has `status()` and `headers()`: the fields the verb set, names in lower case, in the order set, with the
 values that are sent. `Content-Type` is only in `media_type()`. Fields the host adds by itself are not listed. `strings()` holds
 the body's text, then each header value, then the decoded name of an encoded `filename*`. An answer without a body has no
-`value()`, and its `strings()` hold only what the header fields give.
+`value()`, and its `strings()` hold only what the header fields give. An action's answer without a body has no `value()` and
+empty `strings()`, whatever its declared type.
+
+An event has `name()`, such as `onChange`, and its `route()` is the object's path with no verb. Its `strings()` start with the name.
 
 - The declared type decides what is JSON. A JavaScript or Python verb that declares no `produces` is `application/json`, so one
   that returns plain text is refused `422` at a covered address until it declares `text/plain`. A component that declares none
   is shown as `application/octet-stream` text, and its `value()` is `None`. JSON escapes in it are not decoded, and an MCP
   client gets the same text as written. An escaped word can pass a search, so refuse that media type if you search for words.
 - JSON is parsed strictly, with at most 64 nesting levels, 1,048,576 values and 65,536 non-empty objects, and no repeated member
-  name. An answer or stored object that does not parse is refused without running a check, and so is an empty one, except an
-  HTTP verb's answer without a body, and a stored object nested past 64 levels. The 12 MiB cap applies to the answer of a function or an HTTP verb, not to a stored object.
+  name. An answer or stored object that does not parse is refused without running a check, and so is an empty one, except the
+  answer of an action or an HTTP verb without a body, and a stored object nested past 64 levels. The 12 MiB cap applies to the answer of a function, an action or an HTTP verb, not to a stored object.
 - `strings()` of JSON lists strings and member names, members in name order, not in the order written.
 - A check sees the parameters of `produces` in `media_type()`, and callers see them in `Content-Type`.
 
@@ -455,14 +470,19 @@ have 2,000 ms in all, and never more than the request has left.
 
 One listing page also has 2,000 ms of check time in all, within what the request has left, counted from its first judged
 object. When it runs out, the page ends early with a `nextPageToken`, and the next object starts the next page. Only the first
-judged object of a page can be withheld as late. Nothing can interrupt a hook, so bound its work. A hook must not
+judged object of a page can be withheld as late. The checks of one event have 2,000 ms in all. Nothing can interrupt a hook, so bound its work. A hook must not
 call this server. Its time is charged to no quota, and it holds the call's or the read's slot while it runs.
 
+The check of an event runs once for each open stream, so a paid check costs as many runs as there are subscribers. It holds a
+blocking-read permit. Checks on events hold at most half of [those permits](configuration.md), and at most half of the anonymous share, so slow
+ones leave room for listings and discovery. A stream whose events wait for a slow check falls behind and gets the usual `gap`.
+
 `HostBuilder::site_check_time_ms` gives checks that need more time an extra 0 (the default) to 30,000 ms; a larger value
-stops the host at startup. A stored read then has 2,000 ms plus the extra, and so does a listing page, once for the page.
+stops the host at startup. A stored read then has 2,000 ms plus the extra, and so does a listing page, once for the page. An event
+gets none of it.
 The checks of a call may run that long past the verb's wall limit, but never past the wall of a verb that called it or the
-end of the request. The verb's own code and a preparation get no more time. What an HTTP
-verb wrote is saved after its answer is accepted, and that save may use the extra time too. A
+end of the request. The verb's own code and a preparation get no more time. What an action or
+an HTTP verb wrote is saved after its answer is accepted, and that save may use the extra time too. A
 [lifecycle hook](guides/lifecycle-hooks.md) that it fires gets none of it: when the wall limit of the outermost verb of the
 call has passed, the hook does not run, and the host logs `[hook <object>:<hook>] not fired` with the reason. A call waiting on a check keeps its wasm
 permit and its slot that much longer. A listing also holds its blocking-read permit while its checks run.
@@ -477,7 +497,7 @@ that a preparation cannot cover, is not logged.
 | Response | When |
 |---|---|
 | `422` `result-refused` | A check or predicate refused, the answer was malformed or over `max_bytes`, or the call was refused before it ran |
-| `500` `internal` | A hook failed, or the answer of a covered function or HTTP verb is over 12 MiB |
+| `500` `internal` | A hook failed, or the answer of a covered function, action or HTTP verb is over 12 MiB |
 | `503` `unavailable` | The store failed during the preparation's read |
 | `504` `timeout` | The call's or the read's time passed, also after an accept |
 | `413` `payload-too-large` | The prepared input is over the request body limit |
@@ -503,7 +523,6 @@ On a route with a preparation, an error keeps its code only if it is `invalid-in
 | Error text on a prepared route | Every message replaced | A few fixed host texts kept |
 | Leading slash in the read's path | `422` | Stripped |
 | Malformed read arguments | `422` | `500` |
-| Plain actions | Not checked yet | Checked |
 | Revision | Required | None |
 
 ## The enablers
