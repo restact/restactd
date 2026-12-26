@@ -209,7 +209,7 @@ identical capability cores so native and wasm behavior match:
 | `is_anonymous` / `roles` / `scopes` / `groups` | the caller's credential, as an uploaded verb reads it |
 | `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the real identity, for server-side use only (audit, credential lookup, the embedder's own records). The value must never reach a verb an untrusted party wrote: not the native verb's output, a property such a verb may read, an event, or a composed input. `header()` is raw, so an identity-bearing header (`Authorization`, a trusted identity header) falls under the same rule |
 | `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property, under the same checks as `set`/`set_at`; the way to name the caller for a `prop:` matcher without reading the subject. On a pairwise host it is refused `forbidden` unless the caller's credential carries the `identity:disclose` scope (never a delegated one) or the frame is on its verb owner's own chain |
-| `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
+| `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation). In a lifecycle hook `set_content_type` has no effect: a hook's answer is not the request's answer |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
 
@@ -314,7 +314,7 @@ upload or policy change can add, replace or remove one. The types are in `restac
 This example also needs `serde_json = "1"` in your `Cargo.toml`.
 
 ```rust
-use restactd::site_checks::{Hook, Preparation, PrepareCall, ReadRefused, Scope, SiteResult, Skip};
+use restactd::site_checks::{Hook, Preparation, PrepareCall, ReadRefused, Scope, SiteResult};
 use restactd::HostBuilder;
 
 /// Accept text without the banned word. A result that is not text is refused.
@@ -334,9 +334,8 @@ fn club_evening(call: &mut PrepareCall<'_>) -> Result<Option<Preparation>, ReadR
 }
 
 fn main() -> std::process::ExitCode {
-    let skipped = [Skip::Actions];
     let builder = HostBuilder::new()
-        .register_site_check(Scope::under("club"), "banned-words-v1", Hook::new(no_banned_words).skip(skipped))
+        .register_site_check(Scope::under("club"), "banned-words-v1", Hook::new(no_banned_words))
         .register_site_prepare("club/rules:plan", "club-evening-v1", club_evening);
     match restactd::run(builder) {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -345,14 +344,14 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-The check reads every function result, HTTP verb answer, error, plainly read object, listed value and streamed event under `club`. The preparation reads the club's games with
+The check reads every function result, action answer, HTTP verb answer, error, plainly read object, listed value and streamed event under `club`. The preparation reads the club's games with
 the caller's own permissions, gives them to `club/rules:plan` as its input and accepts only an answer that picks from them. What a caller sends as input is
 ignored, so tell the people who call the function.
 
-### What is checked, and what you must skip
+### What is checked, and what you can skip
 
-A check sees six kinds of result: the answers of functions, the answers of HTTP verbs (deployed with `http=true`, functions and
-actions alike), the errors a verb raises or passes on, stored objects, the values a listing shows, and the events a stream sends. A
+A check sees seven kinds of result: the answers of functions, the answers of actions, the answers of HTTP verbs (deployed with
+`http=true`, functions and actions alike), the errors a verb raises or passes on, stored objects, the values a listing shows, and the events a stream sends. A
 write refused by a declared property's `acl` or `final` ends the call, so the check sees that error even when the verb caught
 it. Answers and errors are checked for a direct call, a composed call, an MCP tool call and an asynchronous operation. A stored
 object, JSON or binary, is checked on a plain read (`GET`, `HEAD` or the MCP `get_object` tool) under the route `<path>:get`.
@@ -375,14 +374,26 @@ again when a reconnect replays it. The payload is judged as it is sent. An event
 subscriber gets no `gap` for it, and the other events go on. The host's own `gap` events and `@host/` topics are not checked. Neither is
 what a subscription passes to its target verb: the target gets the event, and what the target answers is checked at its own address.
 
-A check does not yet see the answers of plain actions. The host refuses to start unless every check names `Skip::Actions` in
-`Hook::skip`.
+An action that is not an HTTP verb has its answer checked once, before its writes are saved. An HTTP action's answer is
+checked as an HTTP verb's answer. A lifecycle hook verb is an action, so its answer is checked under its own declared type. When
+that answer is refused, the hook's held writes are dropped, the host logs a line, and the write that fired it stands. A schedule or subscription
+firing that is refused records `application-error`. An asynchronous operation stores the outcome, and a replay or a poll of it
+runs no check.
 
-A skipped kind is unchecked. Anyone who can deploy at, below or above the scope chooses the kind of verb, since a definition
-above also answers at the addresses below it. They can deploy an action and return anything. A skip stays in
-force when a later version can check that kind, so go through your skips after each upgrade. `Skip::Responses`, `Skip::Errors`,
-`Skip::Objects`, `Skip::Listings` and `Skip::Events` also leave HTTP answers, errors, stored objects, listed values and events out,
-if you choose to. An unchecked event can carry an object that a plain read would refuse. Metadata, discovery, verb source and your own custom routes are outside site checks. The
+A check that refuses, fails or is late on an action's answer drops the writes held for the end of the action and frees its
+`Idempotency-Key`. Some of what the action did before that stays:
+
+| Consistency level | What stays, for an action that is not an HTTP verb |
+|---|---|
+| `conditional` | Writes to other objects and a `set-at-if` on any object, with the lifecycle hooks they fired |
+| Every level | What a finished child action wrote, a published event, an outbound call, and anything a native handler changed in the host |
+
+`Skip::Actions`, `Skip::Responses`, `Skip::Errors`, `Skip::Objects`, `Skip::Listings` and `Skip::Events` in `Hook::skip` leave
+action answers, HTTP answers, errors, stored objects, listed values and events out, if you choose to. A skipped kind is
+unchecked. Anyone who can deploy at, below or above the scope chooses the kind of verb, since a definition above also answers
+at the addresses below it. With `Skip::Actions`, they can deploy an action and return anything.
+An unchecked event can carry an object that a plain read would refuse. Metadata, discovery, verb source and your own custom
+routes are outside site checks. The
 same code called at an address outside the scope is not checked, and a verb outside the scope can read an object under it and
 return the content. Use `Scope::under("/")` for a rule that must hold everywhere.
 
@@ -416,7 +427,8 @@ the principal whose credential came with the request, although the verb itself r
 An HTTP verb's answer also has `status()` and `headers()`: the fields the verb set, names in lower case, in the order set, with the
 values that are sent. `Content-Type` is only in `media_type()`. Fields the host adds by itself are not listed. `strings()` holds
 the body's text, then each header value, then the decoded name of an encoded `filename*`. An answer without a body has no
-`value()`, and its `strings()` hold only what the header fields give.
+`value()`, and its `strings()` hold only what the header fields give. An action's answer without a body has no `value()` and
+empty `strings()`, whatever its declared type.
 
 An event has `name()`, such as `onChange`, and its `route()` is the object's path with no verb. Its `strings()` start with the name.
 
@@ -425,8 +437,8 @@ An event has `name()`, such as `onChange`, and its `route()` is the object's pat
   is shown as `application/octet-stream` text, and its `value()` is `None`. JSON escapes in it are not decoded, and an MCP
   client gets the same text as written. An escaped word can pass a search, so refuse that media type if you search for words.
 - JSON is parsed strictly, with at most 64 nesting levels, 1,048,576 values and 65,536 non-empty objects, and no repeated member
-  name. An answer or stored object that does not parse is refused without running a check, and so is an empty one, except an
-  HTTP verb's answer without a body, and a stored object nested past 64 levels. The 12 MiB cap applies to the answer of a function or an HTTP verb, not to a stored object.
+  name. An answer or stored object that does not parse is refused without running a check, and so is an empty one, except the
+  answer of an action or an HTTP verb without a body, and a stored object nested past 64 levels. The 12 MiB cap applies to the answer of a function, an action or an HTTP verb, not to a stored object.
 - `strings()` of JSON lists strings and member names, members in name order, not in the order written.
 - A check sees the parameters of `produces` in `media_type()`, and callers see them in `Content-Type`.
 
@@ -469,8 +481,8 @@ ones leave room for listings and discovery. A stream whose events wait for a slo
 stops the host at startup. A stored read then has 2,000 ms plus the extra, and so does a listing page, once for the page. An event
 gets none of it.
 The checks of a call may run that long past the verb's wall limit, but never past the wall of a verb that called it or the
-end of the request. The verb's own code and a preparation get no more time. What an HTTP
-verb wrote is saved after its answer is accepted, and that save may use the extra time too. A
+end of the request. The verb's own code and a preparation get no more time. What an action or
+an HTTP verb wrote is saved after its answer is accepted, and that save may use the extra time too. A
 [lifecycle hook](guides/lifecycle-hooks.md) that it fires gets none of it: when the wall limit of the outermost verb of the
 call has passed, the hook does not run, and the host logs `[hook <object>:<hook>] not fired` with the reason. A call waiting on a check keeps its wasm
 permit and its slot that much longer. A listing also holds its blocking-read permit while its checks run.
@@ -485,7 +497,7 @@ that a preparation cannot cover, is not logged.
 | Response | When |
 |---|---|
 | `422` `result-refused` | A check or predicate refused, the answer was malformed or over `max_bytes`, or the call was refused before it ran |
-| `500` `internal` | A hook failed, or the answer of a covered function or HTTP verb is over 12 MiB |
+| `500` `internal` | A hook failed, or the answer of a covered function, action or HTTP verb is over 12 MiB |
 | `503` `unavailable` | The store failed during the preparation's read |
 | `504` `timeout` | The call's or the read's time passed, also after an accept |
 | `413` `payload-too-large` | The prepared input is over the request body limit |
@@ -511,7 +523,6 @@ On a route with a preparation, an error keeps its code only if it is `invalid-in
 | Error text on a prepared route | Every message replaced | A few fixed host texts kept |
 | Leading slash in the read's path | `422` | Stripped |
 | Malformed read arguments | `422` | `500` |
-| Plain actions | Not checked yet | Checked |
 | Revision | Required | None |
 
 ## The enablers

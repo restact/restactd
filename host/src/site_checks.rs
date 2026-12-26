@@ -127,13 +127,13 @@ pub enum Skip {
     Listings,
     /// What an HTTP verb answers: body, status and header fields.
     Responses,
-    /// The answers of actions.
+    /// The answers of actions that are not HTTP verbs.
     Actions,
     /// The events sent to clients.
     Events,
 }
 
-/// What a result is. More kinds follow.
+/// What a result is.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SiteKind {
@@ -148,6 +148,8 @@ pub enum SiteKind {
     Response,
     /// An event, as a stream is about to send it to one subscriber. Its route is the topic's path.
     Event,
+    /// The answer of an action that is not an HTTP verb.
+    Action,
 }
 
 /// One result, as the server is about to pass it on.

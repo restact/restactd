@@ -103,7 +103,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
   `422` `result-refused`. A listing page has 2,000 ms of check time and then ends early with a
   `nextPageToken`. An event that a check refuses is left out of the stream, without a `gap`; the checks of one event have
   2,000 ms, and together they use at most half of the blocking-read permits. `HostBuilder::site_check_time_ms` gives checks up to 30,000 ms more; a call or read waiting on
-  one keeps its wasm permit and slot that much longer. The answers of plain actions are not checked yet and must be skipped by name, and a host with registrations refuses to start under
+  one keeps its wasm permit and slot that much longer. The answers of actions are checked before their writes are saved; a write that committed during the action stays when its answer is refused. A host with registrations refuses to start under
   `RESTACT_ISOLATION=process`. See [Site checks](docs/building-applications.md#site-checks).
 - Feature `delete-refuse-cascade`: `DELETE /act/<obj>?_cascade=refuse` is refused `409` `object-binding` while it would remove any verb, lists them in `restact_blocking_verbs` and removes nothing. On a verb property (`…:verb/code`, `policy`, `meta`, `props`, `history`, `rollback`) the parameter is refused `400` `invalid-input` whatever its value and nothing changes, so `DELETE …:verb/code?_cascade=refuse` leaves the verb in place. Conformance checks `OPT/DELETE-REFUSE-CASCADE` and `AUTHZ/CASCADE-REFUSE-PARITY` cover it.
 - Conformance checks for rules that had none: a deploy with an unknown parameter is refused (`OPT/DEPLOY-UNKNOWN-PARAM`); a property write at `%7Bid%7D` changes the wildcard definition, and an object named `{id}` resolves through it (`OPT/WILDCARD-PROP-01`, `CORE/WILDCARD-NAME-01`); a hook chain ends (`OPT/HOOK-CHAIN-BOUND`); a keyed `respond-async` repeat does not run again (`OPT/IDEM-ASYNC`); and an object `DELETE` removes no verb the caller could not delete (`AUTHZ/CASCADE-PARITY`). `OPT/PROPDEF-01` also requires a non-`inherit` property with a default to read as absent. The runner waits and tries again when a grant creation or change is throttled.
@@ -218,6 +218,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Fixed
 
+- `NativeCtx::set_content_type` has no effect in a lifecycle hook. Before, a native hook could change the content type of the answer to the request that fired it.
 - `restact mcp` takes a tool's `outputSchema` from an OpenAPI document only when the document describes an object response. The placeholder that a server's own document gives a verb with no declared schema no longer becomes one, so a client that validates results accepts a list or a string from such a verb.
 - `restact` and `restact mcp` treat an `application/problem+json` body that is not a JSON object as unreadable and make the problem from the HTTP status.
 - The check that decides which objects `Restact-Read-Set` may name reads the store inside the call's own bounded run. It ran afterwards on a thread that serves other requests, so a call that had read many objects could delay them. A response carries neither read-set header when the request's deadline is less than 250 ms away at that point, or when a read of the check fails.

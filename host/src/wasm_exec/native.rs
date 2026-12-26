@@ -37,11 +37,18 @@ pub struct NativeCtx {
     // Set when `subject()`/`invoker()` met a host with no identity key; the frame then fails whatever the handler
     // returns, and every later side effect is refused.
     keyless_fault: std::sync::atomic::AtomicBool,
+    // The root of a lifecycle hook tree holds the request that fired it, but its answer is not that request's.
+    hook_root: bool,
 }
 
 impl NativeCtx {
     pub(super) fn new(inner: HostState, input: Vec<u8>) -> Self {
-        Self { inner, input, keyless_fault: std::sync::atomic::AtomicBool::new(false) }
+        Self { inner, input, keyless_fault: std::sync::atomic::AtomicBool::new(false), hook_root: false }
+    }
+
+    pub(super) fn with_hook_root(mut self, hook_root: bool) -> Self {
+        self.hook_root = hook_root;
+        self
     }
 
     /// The frame's wall, for the at-return verdict.
@@ -368,9 +375,9 @@ impl NativeCtx {
         self.inner.request.as_ref().map(|r| r.method.as_str()).unwrap_or("")
     }
     /// Set the response `Content-Type` for THIS invocation, overriding the deploy-time
-    /// `produces` (the verb chose a representation by `accept`). No-op off the root frame.
+    /// `produces` (the verb chose a representation by `accept`). No-op off the root frame and in a lifecycle hook.
     pub fn set_content_type(&self, content_type: &str) {
-        if let Some(r) = self.inner.request.as_ref() {
+        if let Some(r) = self.inner.request.as_ref().filter(|_| !self.hook_root) {
             r.set_content_type(content_type);
         }
     }

@@ -437,6 +437,9 @@ pub(crate) mod sec_principal_tests;
 /// RUSTSEC-2026-0650: nested RawValue members parse without overflowing the stack.
 #[cfg(test)]
 pub(crate) mod serde_json_nesting_tests;
+/// ADR-0221: site checks on the answers of plain actions.
+#[cfg(test)]
+pub(crate) mod site_checks_action_tests;
 /// Site checks on results and raised errors, in process.
 #[cfg(test)]
 pub(crate) mod site_checks_error_tests;

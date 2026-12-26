@@ -6301,9 +6301,14 @@ fn judging_ends(
     ends.into_iter().flatten().min().unwrap_or_else(std::time::Instant::now)
 }
 
-/// The type a function's answer is served as: a native root's own choice, else the declared one.
-fn answered_type(request: Option<&Arc<crate::request::RequestContext>>, dv: &DeployedVerb) -> Option<String> {
-    request.and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
+/// The type a plain answer is served as: a native root's own choice, else the declared one. The root of a lifecycle
+/// hook tree sees the request that fired it, whose choice of type is about another answer.
+fn answered_type(
+    request: Option<&Arc<crate::request::RequestContext>>,
+    hook_root: bool,
+    dv: &DeployedVerb,
+) -> Option<String> {
+    request.filter(|_| !hook_root).and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
 }
 
 /// Note that the host minted `code` for a guest in the current tree.
@@ -7505,6 +7510,7 @@ fn invoke_core_resolved(
             effective,
             native_fn,
             request,
+            caller.hook_root,
             judge.as_ref(),
         );
         if let Some(covered) = covered {
@@ -7704,7 +7710,7 @@ fn invoke_core_resolved(
                     let wall = prepared_wall.as_ref().or(wall.as_ref());
                     judging_ends(tree_deadline, wall, is_root, j.covering.extra())
                 };
-                let mut response_checked = false;
+                let mut answer_checked = false;
                 // The one judging point, before the commit and with no lock held (ADR-0221 D5).
                 if let Some(j) = &judge {
                     if dv.source_sha256.is_some() {
@@ -7722,14 +7728,20 @@ fn invoke_core_resolved(
                             let media_type = h.content_type().map(str::to_string).or_else(|| dv.effective_produces());
                             let answer = h.shown_answer(media_type.as_deref());
                             j.response(&bytes, media_type.as_deref(), &answer, ends(j)).map(|checked| {
-                                response_checked = checked;
+                                answer_checked = checked;
                                 bytes
                             })
                         }
-                        // A plain action's answer is not judged.
-                        (Ok(bytes), None) if dv.kind == VerbKind::Function => {
-                            let media_type = answered_type(request.as_ref(), &dv);
-                            j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
+                        (Ok(bytes), None) => {
+                            let media_type = answered_type(request.as_ref(), caller.hook_root, &dv);
+                            if dv.kind == VerbKind::Function {
+                                j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
+                            } else {
+                                j.action(&bytes, media_type.as_deref(), ends(j)).map(|checked| {
+                                    answer_checked = checked;
+                                    bytes
+                                })
+                            }
                         }
                         (Err(e), _) if raised => Err(j.raised(e, forged, ends(j))),
                         (other, _) => other,
@@ -7747,9 +7759,9 @@ fn invoke_core_resolved(
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() && !discarded {
-                    // A response is judged before its commit, so one accepted in the extra time commits in it too.
+                    // An answer is judged before its commit, so one accepted in the extra time commits in it too.
                     let _commit_time =
-                        judge.as_ref().filter(|_| response_checked).map(|j| tree_deadline.extend_commit(ends(j)));
+                        judge.as_ref().filter(|_| answer_checked).map(|j| tree_deadline.extend_commit(ends(j)));
                     if let Some(d) = store.data().data.as_ref() {
                         if let Err(e) = persist_object_data_checked(
                             ctx,
@@ -7831,7 +7843,7 @@ struct TreeDeadline {
     /// The earliest wall of the frames now running, in this tree and around it. Only site checks read it, so it
     /// shortens no verb's run; only a host with registrations keeps it (ADR-0221 D10).
     frames_end: Mutex<Option<std::time::Instant>>,
-    /// Set while a checked response commits: the commit's own work may run to it, nothing it starts (ADR-0221 D10).
+    /// Set while a checked answer commits: the commit's own work may run to it, nothing it starts (ADR-0221 D10).
     commit_end: Mutex<Option<std::time::Instant>>,
 }
 
@@ -7871,7 +7883,7 @@ impl TreeDeadline {
         self.handed_down().map(|at| commit.map_or(at, |commit| commit.max(at)))
     }
 
-    /// Lets the commit of a checked response run to `end`, until the guard drops.
+    /// Lets the commit of a checked answer run to `end`, until the guard drops.
     fn extend_commit(&self, end: std::time::Instant) -> CommitTime<'_> {
         *self.commit_end.lock_safe() = Some(end);
         CommitTime(self)
@@ -8202,6 +8214,7 @@ fn invoke_native(
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
+    hook_root: bool,
     judge: Option<&Judge<'_>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, _verb) = split_route(route);
@@ -8289,7 +8302,7 @@ fn invoke_native(
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
-    let mut nctx = native::NativeCtx::new(state, input);
+    let mut nctx = native::NativeCtx::new(state, input).with_hook_root(hook_root);
     // The native frame's writes carry its record, exactly like the wasm path's.
     // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code, and so does
     // the host's refusal of ADR-0209.
@@ -8331,9 +8344,20 @@ fn invoke_native(
                 refusal.record(&g.code, &g.message);
             }
         }
+        // A plain action's answer is judged here, before its commit; a function commits nothing and is judged below.
+        let mut answer_checked = false;
+        if let (Some(j), Ok(bytes), VerbKind::Action) = (judge, &result, dv.kind) {
+            let media_type = answered_type(checked_request.as_ref(), hook_root, dv);
+            match j.action(bytes, media_type.as_deref(), ends(j)) {
+                Ok(checked) => answer_checked = checked,
+                Err(instead) => store_fault = Some(instead),
+            }
+        }
         // Persist buffered object-data writes only on success (same as the wasm path); the
         // lifecycle reaction fires under registrant authority inside `persist_object_data_checked`.
-        if result.is_ok() {
+        if result.is_ok() && store_fault.is_none() {
+            // As on the wasm path: an answer accepted in the extra time commits in it too.
+            let _commit_time = judge.filter(|_| answer_checked).map(|j| tree_deadline.extend_commit(ends(j)));
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
                 // guard's and the object-count cap's (`Quota` keeps its code and its detail).
@@ -8344,7 +8368,7 @@ fn invoke_native(
                     if let Some(refusal) = PropertyRefusal::of(&e) {
                         mark_request_refusal(nctx.request());
                         store_fault = Some(match judge {
-                            Some(j) => j.raised(refusal.answer(), None, frame_ends(tree_deadline)),
+                            Some(j) => j.raised(refusal.answer(), None, ends(j)),
                             None => refusal.answer(),
                         });
                     }
@@ -8412,7 +8436,7 @@ fn invoke_native(
     match gate_guest_codes(result.map_err(rewrite_not_deployed), delegation_refusal) {
         // A function commits nothing, so its answer is judged here.
         Ok(bytes) if dv.kind == VerbKind::Function => {
-            let media_type = answered_type(checked_request.as_ref(), dv);
+            let media_type = answered_type(checked_request.as_ref(), hook_root, dv);
             // No preparation covers a native: such a call was refused before it ran.
             j.function(&bytes, media_type.as_deref(), ends(j), Default::default()).map(|()| bytes)
         }
