@@ -2,10 +2,10 @@
 status: accepted
 amends: [62]
 summary: >-
-  With RESTACT_GOVERNED_CREATION=1 (requires policy inheritance; boot refuses otherwise; feature
-  governed-creation), a write that creates an object is admitted only under a governing anchor or
-  when the creating write carries its own explicit $policy; otherwise 403. Existing objects are
-  untouched and verbs, being policy-blind, can create only under governed trees.
+  With RESTACT_GOVERNED_CREATION=1 (requires policy inheritance; feature governed-creation), a write that
+  creates an object is admitted only under a governing anchor or with its own explicit $policy; otherwise
+  403. Verbs, being policy-blind, then create only under governed trees. RESTACT_CREATION_ALLOW lists who
+  may create where no anchor governs. Existing objects are untouched.
 ---
 # ADR-0085 — Governed creation: every new object is under a governing anchor or self-anchoring (`RESTACT_GOVERNED_CREATION`)
 
@@ -101,7 +101,7 @@ deployment records, `@shared/<def>` keys. None routes through the gate, and none
 to it (restoring a backup must never re-litigate creation).
 
 The startup seeder writes as the anonymous principal through the creation gate and the object-binding
-gate, as any write does ([ADR-0193](0193-startup-seeding.md) D4).
+gate, as any write does ([ADR-0193](0193-startup-seeding.md) D4); only the list of D8 is not asked.
 
 ### D4 — Discovery token: `governed-creation`
 
@@ -136,14 +136,51 @@ flag needs no scan, rewrite or backfill, and unsetting it reverses it. It does n
 govern what exists; an operator writes policies on strays deliberately, with `?meta=policy`'s
 `source` field as the audit surface.
 
+### D8 — Who may create where no anchor governs (`RESTACT_CREATION_ALLOW`)
+
+`RESTACT_CREATION_ALLOW` is a comma-separated OR-list of the matchers `RESTACT_ADMIN_RESET` takes
+(`sub:`, `role:`, `group:`, `scope:`, `claim:`, `public`). It needs neither
+`RESTACT_GOVERNED_CREATION` nor policy inheritance. Unset, D1 alone decides.
+
+When it is set, a write that would create an object at a path **no governing anchor reaches** is
+admitted only if the list admits the principal the write runs as. Where an anchor governs, its `write`
+policy decides as in D1 and the list is not asked: a listed principal makes the anchor, and the
+anchor's policy says who creates below it. With policy inheritance off no anchor governs, so the list
+decides every creation; the host says so in one line at boot.
+
+- **Where it is asked.** In `creation_gate_anchor`, before branches 2 and 3 of D1. So every path of D3
+  asks it, and an object the caller may not read gets the answer of a free path. It is asked only
+  where nothing is stored: a write to a stored object, owned or not, is no creation here.
+- **Who is judged.** The principal of the frame that writes. A verb that runs as its caller is judged as
+  the caller, so an unlisted caller, signed in or not, cannot create through somebody else's public verb. A
+  `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing carry a subject and no
+  roles, groups, scopes or claims ([ADR-0044](0044-runs-as-owner.md)), so only a `sub:` entry or
+  `public` admits them. A delegated write is judged as the person it acts for, within the bounds of the
+  delegation. A native verb and an embedder's route are judged by the principal they pass.
+- **What is exempt.** The server's own writes: the startup seeder and the objects it makes for seeded
+  verbs, and the usage rows of an llm budget ([ADR-0095](0095-typed-connectors-llm.md)). They carry
+  an origin that no request and no verb can have.
+- **The answer.** `403` `forbidden`, `creating '<path>' is limited to the accounts the operator allows
+  (RESTACT_CREATION_ALLOW)`. It does not show the list. A verb gets it as the `forbidden` of any
+  refused object write. An anonymous data-plane write keeps its `401`.
+- **A bad value refuses to start.** That is a value that is empty or not valid Unicode; one with an
+  unknown matcher, `owner`, `prop:`, `readers:`, `sub:anonymous` or an empty `sub:`; or any value on a
+  host with no authentication, where every caller is `anonymous`. An isolation worker reads the same
+  variable and admits nobody if it cannot parse it.
+- **No discovery token.** The list changes who is admitted and not how a request is made, and
+  publishing it would name accounts. A caller learns of it from the refusal.
+- **Verbs.** Under `strict` binding ([ADR-0030](0030-object-binding-modes.md)) a verb needs an
+  existing object its deployer controls, so an unlisted principal cannot publish at a new path
+  either. Under `implicit` binding they can.
+
 ## Not part of this decision
 
 - **No change to manage-tightening** (ADR-0062 Q3, ADR-0064). A first write under a marked anchor
   that carries `$policy` stays governed by `authorize_policy_write`; carving creation out
   would let a write-admitted editor self-anchor a child inside someone's governed tree and break
   revoke-means-revoke (ADR-0062 DECIDE = alpha).
-- **No principal-class gating.** The branch-3 check never inspects the principal; anonymous and
-  bearer callers are treated identically.
+- **No principal-class gating in branch 3.** It never inspects the principal; anonymous and bearer
+  callers are treated identically. Who may create at all is the list of D8.
 - **No quota**, no retro-enforcement, no store-format change, no WIT/js-runner/capability change,
   no change to the events plane.
 
@@ -159,6 +196,15 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
 - **Require the creating write's `$policy` to be marked:** inconsistent for plain parents (D1).
 - **Always-on, no flag:** breaks every existing deployment's seeds on upgrade; violates ADR-0062's
   additive-only discipline for this feature family.
+- **A list for top-level objects only, or for objects with nothing stored above them:** anybody could
+  still create, and own, an object below any stored one. The answer would also depend on whether a
+  parent is stored, which tells a caller about a parent they may not read.
+- **A list that also admits creating below an object one owns:** its owner can mark that object
+  `inherit: true` and gets the same, visibly in its policy.
+- **A bad list warned about and ignored, as the lists of the admin endpoints are:** those open an
+  endpoint, so ignoring one leaves it closed. Ignoring this one would leave creation open.
+- **The operators of `RESTACT_ADMIN_RESET` admitted without an entry:** two variables would then
+  decide one question.
 
 ## Consequences
 
@@ -173,12 +219,20 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
   — now only as an explicit, attributable, self-anchored act — and the victim's creation still
   fails closed (the ADR-0064 anchor-owner 403). The gate removes the *silent, default-public,
   unowned-prefix* class.
+- With the list of D8 set, only a principal on it can pre-create a name no anchor governs.
+- An application whose verbs create objects for their callers then needs an anchor above those
+  objects, or those callers on the list. An owner whose `runs_as=owner` verbs, hooks or schedules
+  create there needs a `sub:` entry, also when a role admits them in person.
+- An unlisted owner of a stored object no anchor governs can still mark it `inherit: true` and create
+  below it.
+- On PostgreSQL each node reads its own environment, so an operator sets the list alike on every node.
 - Surface: `check_creation_gate` (flag check, branch 2/3 split, the `incoming_has_policy`
   parameter), the boot check (D2), the discovery push (D4), `AppState.governed_creation`, and a
   `governed-creation` entry in the x-restact `feature` enum.
 - Tests are the source of truth: unit tests on the executor in `wasm_exec/data.rs`, HTTP tests in
   `http_tests.rs` (HS256), and `scripts/cas-test.sh` (both executor backends and the
-  boot-interlock refusal).
+  boot-interlock refusal). For D8 the same three, on every store, with the seeds and each boot
+  refusal.
 
 ## References
 

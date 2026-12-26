@@ -220,6 +220,15 @@ fn validate_call_patterns(kind: VerbKind, allowed_calls: &HashSet<String>) -> st
     Ok(())
 }
 
+/// The `invokerVia` list a write records (ADR-0084 rule 7): the one a policy write sets, else the stored
+/// definition's, so a definition new at its route starts with none.
+fn invoker_via_of(edges: &EdgeKinds, prior: Option<&DeploymentRecord>) -> Vec<String> {
+    match edges {
+        EdgeKinds::Keep(_, _, Some(set)) => set.clone(),
+        _ => prior.map(|r| r.invoker_via.clone()).unwrap_or_default(),
+    }
+}
+
 /// ADR-0109 D9: the provenance of the version this write deploys. `via` is the
 /// actor of the delegated credential that performed it; `version` is the
 /// delegation the CODE was written under -- the writer's own, or, for a
@@ -529,7 +538,7 @@ impl WasmtimeExecutor {
         edges: EdgeKinds,
     ) -> (HashSet<String>, std::collections::BTreeMap<String, String>) {
         match edges {
-            EdgeKinds::Keep(kept, owners) => (
+            EdgeKinds::Keep(kept, owners, _) => (
                 if kind == VerbKind::Action {
                     kept.into_iter().filter(|c| allowed_calls.contains(c)).collect()
                 } else {
@@ -834,6 +843,7 @@ impl WasmtimeExecutor {
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
+        let invoker_via = invoker_via_of(&edges, prior_rec.as_ref());
         let (action_calls, call_owners) = self.edge_records(kind, &allowed_calls, edges);
         let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
         recorded_actions.sort();
@@ -870,6 +880,7 @@ impl WasmtimeExecutor {
             component: true,
             runs_as_owner,
             invoker_grant,
+            invoker_via: invoker_via.clone(),
             paused,
             deployed_by: None,
             first_deployed_at_unix: None,
@@ -949,8 +960,10 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| Arc::new(p.to_def())).collect(),
                 runs_as_owner,
                 invoker_grant,
+                invoker_via,
                 owner_authored: rec.owner_authored(),
                 code_writer: rec.code_writer(),
+                anonymous_code: rec.anonymous_code(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,
@@ -984,6 +997,7 @@ impl WasmtimeExecutor {
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
             property_refusal: None,
+            publisher: Default::default(),
             call_owners: Default::default(),
             wall: WallGuard::default(),
             wasi: super::clocks::verb_wasi_ctx(&self.ctx.wasi_limits),
@@ -1016,6 +1030,7 @@ impl WasmtimeExecutor {
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
             http: None,
             invoker_granted: false,
+            invoker_known: false,
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             own: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,
@@ -1262,6 +1277,7 @@ impl WasmtimeExecutor {
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
+        let invoker_via = invoker_via_of(&edges, prior_rec.as_ref());
         let (action_calls, call_owners) = self.edge_records(kind, &allowed_calls, edges);
         let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
         recorded_actions.sort();
@@ -1298,6 +1314,7 @@ impl WasmtimeExecutor {
             imports: runtime.imports.clone(),
             runs_as_owner,
             invoker_grant,
+            invoker_via: invoker_via.clone(),
             paused,
             deployed_by: None,
             first_deployed_at_unix: None,
@@ -1358,8 +1375,10 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| Arc::new(p.to_def())).collect(),
                 runs_as_owner,
                 invoker_grant,
+                invoker_via,
                 owner_authored: rec.owner_authored(),
                 code_writer: rec.code_writer(),
+                anonymous_code: rec.anonymous_code(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,

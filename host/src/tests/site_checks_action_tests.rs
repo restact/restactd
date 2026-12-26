@@ -238,6 +238,7 @@ async fn writer(atomic: bool, b: HostBuilder, word: &str, extra: &str) -> Site {
         ("club/w", json!({"k": "old"})),
         ("club/z", json!({"gone": 1})),
         ("club/d", json!({"k": 1})),
+        ("club/news", json!({})),
         ("kid", json!({})),
     ] {
         seed(&site, path, m).await;
@@ -264,8 +265,9 @@ async fn stored(site: &Site) -> Value {
     Value::Object(all)
 }
 
+/// How many events the verb published; creating the topic's object published one of its own.
 fn published(site: &Site) -> usize {
-    site.exec.event_bus().subscribe("club/news", 0).0.len()
+    site.exec.event_bus().subscribe("club/news", 0).0.iter().filter(|e| e.name == "ping").count()
 }
 
 fn all_written(atomic: bool) -> Value {

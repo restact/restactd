@@ -3575,6 +3575,42 @@ mod tests {
     }
 
     #[test]
+    fn a_ref_body_takes_the_bridges_arguments_like_an_inline_one() {
+        let body = json!({
+            "type": "object", "required": ["table"], "additionalProperties": false,
+            "properties": {"table": {"type": "string"}, "__query": {"type": "string"}, "__path": {"type": "integer"}}
+        });
+        let catalog = |schema: Value| {
+            let index = SchemaIndex::build(&json!({
+                "paths": {"/act/ws/{id}:rowCreate": {"post": {
+                    "x-restact-verb": {"kind": "action"},
+                    "requestBody": {"content": {"application/json": {"schema": schema}}},
+                    "responses": {}
+                }}},
+                "components": {"schemas": {"Row": body.clone(), "Alias": {"$ref": "#/components/schemas/Row"}}}
+            }));
+            let doc = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
+            build_catalog(
+                &[HostDiscovery { host: 0, name: "default", doc: &doc, schemas: Some(&index) }],
+                false,
+                true,
+                true,
+            )
+        };
+        let inline = catalog(body.clone());
+        let want = tool_input(&inline.tools[0]);
+        assert_eq!(want["required"], json!(["table", PATH_PARAM_ARG_NAME]));
+        assert_eq!(want["properties"][PATH_PARAM_ARG_NAME]["type"], "string");
+        for name in ["Row", "Alias"] {
+            let by_ref = catalog(json!({"$ref": format!("#/components/schemas/{name}")}));
+            assert_eq!(tool_input(&by_ref.tools[0]), want, "{name}");
+            let own_query = |c: &Catalog| c.by_name.values().map(|e| e.own_query).collect::<Vec<_>>();
+            assert_eq!(own_query(&by_ref), [true], "{name}: the verb's own __query input is seen");
+            assert_eq!(own_query(&by_ref), own_query(&inline));
+        }
+    }
+
+    #[test]
     fn resolve_templated_route_substitution_and_errors() {
         let mut args = serde_json::Map::new();
         args.insert(PATH_PARAM_ARG_NAME.into(), json!("ws/acme"));
@@ -4530,6 +4566,27 @@ mod tests {
     fn query_arg(doc: &DiscoveryDoc, tool: &str) -> Option<Value> {
         let cat = build_catalog(&[hd(0, "default", doc)], false, true, true);
         tool_input(find_tool(&cat, tool)).get("properties").and_then(|p| p.get("__query")).cloned()
+    }
+
+    #[test]
+    fn a_ref_body_takes_the_query_argument_of_an_http_verb() {
+        let doc = query_doc(&["verb-http-handler", "verb-http-query"], Some(&["a"]));
+        let body = json!({"type": "object", "properties": {"n": {"type": "integer"}}, "additionalProperties": false});
+        let input = |schema: Value| {
+            let index = SchemaIndex::build(&json!({
+                "paths": {"/act/demo:go": {"post": {
+                    "x-restact-verb": {"kind": "action"},
+                    "requestBody": {"content": {"application/json": {"schema": schema}}},
+                    "responses": {}
+                }}},
+                "components": {"schemas": {"Body": body.clone()}}
+            }));
+            let hosts = [HostDiscovery { host: 0, name: "default", doc: &doc, schemas: Some(&index) }];
+            tool_input(find_tool(&build_catalog(&hosts, false, true, true), "demo__go"))
+        };
+        let by_ref = input(json!({"$ref": "#/components/schemas/Body"}));
+        assert!(by_ref["properties"]["n"].is_object() && by_ref["properties"]["__query"].is_object(), "{by_ref}");
+        assert_eq!(by_ref, input(body.clone()));
     }
 
     #[test]

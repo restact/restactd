@@ -1159,7 +1159,7 @@ async fn an_http_actions_lazy_compile_ends_at_the_request_deadline() {
     let a = route("a");
     let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(51), VerbKind::Action)]);
     let h = restart_http(seed);
-    assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
+    assert!(crate::invoke::is_http_route(&h.st, &a).is_ok_and(|http| http), "the verb is served through the HTTP path");
     h.flag("gate.1", "");
     let r = tokio::time::timeout(CHILD_WAIT, h.invoke(&a, Some(REQUEST_DEADLINE))).await;
     h.flag("go.1", "");
@@ -1174,7 +1174,7 @@ async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
     let a = route("f");
     let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(52), VerbKind::Function)]);
     let h = restart_http(seed);
-    assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
+    assert!(crate::invoke::is_http_route(&h.st, &a).is_ok_and(|http| http), "the verb is served through the HTTP path");
     h.flag("gate.1", "");
     let uri = format!("/act/{a}");
     let get = call(&h.st, "alice", "GET", &uri, "application/octet-stream", Vec::new(), Some(REQUEST_DEADLINE));
@@ -1200,7 +1200,7 @@ async fn a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline() 
     let a = route("a");
     let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(53), VerbKind::Action)]);
     let h = restart_http(seed);
-    assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
+    assert!(crate::invoke::is_http_route(&h.st, &a).is_ok_and(|http| http), "the verb is served through the HTTP path");
     h.flag("gate.1", "");
     let r = tokio::time::timeout(CHILD_WAIT, h.mcp_invoke(&a, REQUEST_DEADLINE)).await;
     h.flag("go.1", "");
@@ -1228,7 +1228,10 @@ async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_
     assert_eq!(put.status, StatusCode::CREATED, "seed {obj}: {}", put.text);
     let seed = seed_http(store, &[(&accessor, wat_unique(54), VerbKind::Action)]);
     let h = restart_http(seed);
-    assert!(crate::invoke::is_http_route(&h.st, &accessor), "the accessor is served through the HTTP path");
+    assert!(
+        crate::invoke::is_http_route(&h.st, &accessor).is_ok_and(|http| http),
+        "the accessor is served through the HTTP path"
+    );
     h.flag("gate.1", "");
     let uri = format!("/act/{obj}");
     let put = call(&h.st, "alice", "PUT", &uri, "application/json", br#"{"k":"9"}"#.to_vec(), Some(REQUEST_DEADLINE));

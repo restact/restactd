@@ -424,6 +424,15 @@ impl HostBuilder {
         self
     }
 
+    /// `Err` naming a native verb whose `invoker_via` the policy endpoint would refuse; `serve()` turns it into a
+    /// fatal startup error.
+    pub(crate) fn check_native_verbs(&self) -> Result<(), String> {
+        for (route, spec, _) in &self.native_verbs {
+            policy::parse_invoker_via(&spec.invoker_via).map_err(|e| format!("the native verb {route}: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Apply the native-verb registrations to `exec` (does not consume the routes,
     /// which the parent extracts via [`HostBuilder::take_routes`] for the router).
     fn apply(&self, exec: &WasmtimeExecutor) {

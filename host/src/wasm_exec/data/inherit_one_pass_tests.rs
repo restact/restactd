@@ -57,6 +57,7 @@ fn declaring_verb(props: &[PropertyDef]) -> DeployedVerb {
         declared: Default::default(),
         owner_authored: false,
         code_writer: crate::registry::CodeWriter::NotOwner,
+        anonymous_code: false,
         http: None,
         sha256: "deadbeef".into(),
         kind: VerbKind::Function,
@@ -78,6 +79,7 @@ fn declaring_verb(props: &[PropertyDef]) -> DeployedVerb {
         data_properties: props.iter().cloned().map(Into::into).collect(),
         runs_as_owner: false,
         invoker_grant: false,
+        invoker_via: Vec::new(),
         elevated: None,
         paused: false,
         code_fault: None,
@@ -2140,9 +2142,33 @@ mod pg {
         let _shared = shared();
         let Some(store) = pg_stores() else { return };
         guards(&store);
+    }
+
+    #[test]
+    fn pg_sf_the_pass_answers_as_the_walk_does() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
         differential(&store, 0..300, false);
-        layered_differential(&store, 0..100, false);
+    }
+
+    #[test]
+    fn pg_sf_the_pass_answers_as_the_walk_does_with_two_declarations() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
         differential(&store, 0..300, true);
+    }
+
+    #[test]
+    fn pg_sf_the_pass_answers_as_the_walk_does_on_layered_chains() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        layered_differential(&store, 0..100, false);
+    }
+
+    #[test]
+    fn pg_sf_the_pass_answers_as_the_walk_does_with_two_declarations_on_layered_chains() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
         layered_differential(&store, 0..100, true);
     }
 }

@@ -285,17 +285,19 @@ Boundaries:
   properties follow the effective object policy. A declared property's ACL can further restrict access,
   and `final` makes it write-once. Without authentication everyone shares the `anonymous` identity,
   including ownership of objects it creates. See [Configuration](configuration.md#security).
+  With `RESTACT_CREATION_ALLOW` set, only the accounts it lists may create an object where no governing anchor reaches
+  the path: any other caller gets `403` `forbidden`, `creating '<path>' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)`, also for a path that holds an object the caller may neither read nor write.
 - **Inherited values are bounded.** When the inherited values and declared defaults the caller may read take more than 32 MiB once parsed, `GET`, `HEAD` and a write that sends `If-Match` (or an `If-None-Match` other than `*`) answer `507` `memory-limit`. A verb bound to the object is not refused: past the bound, each `get` resolves its value when asked, and repeated gets may then see a concurrent write. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription firing read an inherited value each time they ask ([Inherited values](guides/object-data.md#inherited-values)).
 - **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /act` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs, and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
   through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
-  - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), set only by the object's
+  - `$policy` — a `{read, write, delete, publish}` baseline policy (canonical matchers; [`publish`](#who-may-publish-to-a-topic) also takes `code:` entries), set only by the object's
     owner (the governing anchor's owner under inheritance, including for a descendant that is itself a governing anchor: a nested anchor's policy is managed by the anchor above it, not by its own owner; an ownerless object is owned by `anonymous`), who needs no `write`
-    grant for it. A caller who may read the object and is not the owner gets `403`; one who may not read it gets `404`. Read it back with `GET /act/<obj>?meta=policy` (the **effective** policy +
+    grant for it. It must name `read`; an omitted `write` or `delete` is owner-only. Each list it sends holds 1 to 64 known matchers of at most 512 bytes; anything else, `{}` and an empty list included, is `400` `invalid-input` that names the list or member, and nothing of the request is stored. In a stored policy a missing or empty `read`, `write` or `delete` list admits only the owner; without `publish` the [server's default](#who-may-publish-to-a-topic) applies. A caller who may read the object and is not the owner gets `403`; one who may not read it gets `404`. Read it back with `GET /act/<obj>?meta=policy` (the **effective** policy +
     `$owner`, answered only to whoever may set `$policy`; any other caller, an anonymous caller once authentication is configured, or a missing object is
-    `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty). The `?meta=policy` response carries no `ETag`: the effective view can change without the object's tag changing (an anchor's policy, the defaults). To edit a policy without losing a race, `GET /act/<obj>` and keep its `ETag`, then `GET /act/<obj>?meta=policy&raw=1`, then `PUT` the new `$policy` (or `"$policy": null`) with `If-Match: <that ETag>`, and on `412` start again. Read the tag first: one read after the policy could describe a later policy than the one you edited.
+    `404`), or `?meta=policy&raw=1` for only the lists the object's own `$policy` sets (an unset list is left out, and the answer is `{}` for an object without a `$policy`). The effective view shows the `publish` list that governs, the server's default included, and leaves it out while eventing is disabled; `raw=1` shows only a stored list. The `?meta=policy` response carries no `ETag`: the effective view can change without the object's tag changing (an anchor's policy, the defaults). To edit a policy without losing a race, `GET /act/<obj>` and keep its `ETag`, then `GET /act/<obj>?meta=policy&raw=1`, then `PUT` the new `$policy` (or `"$policy": null`) with `If-Match: <that ETag>`, and on `412` start again. Read the tag first: one read after the policy could describe a later policy than the one you edited.
     `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy or the defaults. It needs the authority a `$policy` rewrite needs, and is refused on a secrets-mount slot (`422` `invalid-input`), under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
-    A creating `PUT` at a secrets-mount path may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged): otherwise `400` `invalid-input`, and nothing is created. Without a `$policy` it is born owner-only; the owner widens it afterwards with an ordinary `$policy` write. The value itself is written by [`seal`](#the-secrets-mounts-seal-verb).
+    A creating `PUT` at a secrets-mount path may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (`read` must be named; an `inherit` mark is not judged): otherwise `400` `invalid-input`, and nothing is created. Without a `$policy` it is born owner-only; the owner widens it afterwards with an ordinary `$policy` write. The value itself is written by [`seal`](#the-secrets-mounts-seal-verb).
   - `GET /act/<obj>?meta=provenance` (feature `object-provenance`) returns
     `{created, updated}`, each `{subject, actor?, at}` — who created and last wrote the object
     (every committed mutation, `$policy`/`$owner` and blob writes included), `actor` only for a
@@ -334,7 +336,7 @@ Boundaries:
     owner is `anonymous`. An object a verb creates with a bound `object.set` records the frame
     principal as its owner, and no write records an owner on an existing ownerless object. An
     ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it (a named
-    caller is refused unless the object's write policy admits the caller); data-member writes to it claim nothing. A governing anchor's write policy must admit the caller, and its `owner` matcher means the anchor's `$owner`. With no governing anchor the write is admitted, except under `RESTACT_GOVERNED_CREATION=1`, which refuses it with `403`. The bound `object.set` and the foreign `set-at` follow the same rule. A creation with no `$policy` of its own below a governing anchor and a `DELETE` of that anchor run one after the other; if the anchor changed first, the creation is refused `409` `conflict`, or by governed creation when it is on and no anchor is left. With authentication configured too, a creation also runs one after the other with the creation of a parent path that has no object yet, and can be refused `409` `conflict` when a parent changed during the write; retry (see [Errors](#errors--rfc-9457-problem-details)).
+    caller is refused unless the object's write policy admits the caller); data-member writes to it claim nothing. A governing anchor's write policy must admit the caller, and its `owner` matcher means the anchor's `$owner`. With no governing anchor the write is admitted, except under `RESTACT_GOVERNED_CREATION=1`, which refuses it with `403`. The bound `object.set` and the foreign `set-at` follow the same rule. `RESTACT_CREATION_ALLOW` is asked only where nothing is stored, so it does not affect these writes to a stored object. A creation with no `$policy` of its own below a governing anchor and a `DELETE` of that anchor run one after the other; if the anchor changed first, the creation is refused `409` `conflict`, or by governed creation when it is on and no anchor is left. With authentication configured too, a creation also runs one after the other with the creation of a parent path that has no object yet, and can be refused `409` `conflict` when a parent changed during the write; retry (see [Errors](#errors--rfc-9457-problem-details)).
 - **`shared`-scoped properties are not writable here** (`403`) — they're single-valued on the
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).
@@ -681,7 +683,71 @@ one JSON object with no top-level member whose name starts with `$` (else `inval
 (else `invalid-input`, `422` from a verb); the stored data, stamp included, is at most `RESTACT_EVENT_MAX_DATA_BYTES`, and one
 invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over either being `413 payload-too-large`
 with nothing stored or broadcast. A verb that publishes to a topic
-others read thereby discloses its deployed route to them. See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
+others read thereby discloses its deployed route to them. The object's owner also has to admit the publish
+([Who may publish to a topic](#who-may-publish-to-a-topic)). See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
+
+### Who may publish to a topic
+
+With eventing enabled, the server advertises `event-publish-policy`, and the owner of an object decides who
+publishes to its topic. The `event` grant alone does not allow a publish. The list is the `publish` member of the
+object's `$policy`, beside `read`, `write` and `delete`. Whoever may set `$policy` writes it, and a verb never
+does.
+
+```json
+{"$policy": {"read": ["public"], "publish": ["code:owner"]}}
+```
+
+A publish is admitted when any entry admits it. The list has 1 to 64 entries, and a value in an entry has at most
+512 bytes.
+
+| Entry | Admits |
+|---|---|
+| `public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:`, `prop:` | the principal the publishing frame runs as, judged as in `write` |
+| `code:owner` | code written by the object's owner, whoever runs it |
+| `code:sub:<id>` | code written by that subject, whoever runs it |
+| `{"code": …, "verb": …}` | that code, deployed at that route |
+| `{"code": …, "principal": …}` | that code, run as that principal |
+
+- **The principal** is the caller, the verb's owner under `runs_as=owner`, or the registrant for a hook, a schedule
+  or a subscription. Only the caller's own frame carries roles, groups, scopes and claims, so `group:team` does not
+  admit a hook whose registrant is in the team.
+- **`prop:`** compares the stored value, so whoever may write that property decides who publishes.
+- **`code:`** matches when the named subject owns the running verb definition and wrote its current code with their own
+  full credential. A composed verb is judged as itself. Code that a write-share holder or a delegated credential saved
+  does not match until the owner saves it again, and neither does a verb whose owner an operator changed. A verb that
+  `anonymous` owns counts as written by its owner until a named principal replaces its code. A native verb never
+  matches. `code:` is `400` in every other list.
+- **An entry object** has `code`, which is `owner` or `sub:<id>`, and `verb`, `principal` or both. It admits a publish
+  when every member matches. `verb` is one route, such as `rooms/{id}:say`, with no `*`; the name of a path parameter
+  does not matter. A route where nothing is deployed is accepted and matches nothing.
+
+An empty list, an entry of no form above, an unknown member, `code` on its own and a value over the cap are `400`
+`invalid-input`, and nothing is stored.
+
+**Without a list,** the server's default applies, `["owner", "code:owner"]`: the owner may publish through any verb
+they run, and code the owner wrote may publish whoever runs it. An operator sets another default with
+[`RESTACT_EVENT_PUBLISH_DEFAULT`](configuration.md#eventing-lifecycle--object-features). An owner's list replaces the
+default, so it can admit more or fewer than the default does.
+
+**Which policy governs.** The object's own `$policy`. An object without one takes the policy of the nearest marked
+anchor under `RESTACT_POLICY_INHERITANCE`, and `owner` then means the anchor's owner. An object with its own
+`$policy` and no `publish` takes the default, not the anchor's list. A path with nothing stored and no anchor has no
+owner, so `owner` and `code:owner` match nobody there: create the object before a verb publishes to it. Where no
+anchor governs, an object the publishing verb has written and the server has not stored yet belongs to the principal
+the verb runs as. Write before you publish; a verb it composes may not see that write.
+
+**A refused publish** is an error the verb can handle. The event is not stored, counted or delivered, and it fires
+nothing. A principal that may read the object gets `403` `forbidden`, "may not publish to this topic". One that may not
+is refused as the same publish with nothing stored at the path would be, `forbidden` or `404` `not-found`. Where that
+publish would be admitted, the answer is `404` `not-found`, which shows that something is stored there. A `$policy`
+the server cannot read is `503` `unavailable`.
+
+The list governs what verbs publish. It does not apply to the server's own events (`onCreate`, `onChange`,
+`onDelete`, `gap` and the `@host` topics), and it does not decide who reads a stream. An event that an HTTP verb or
+an isolated verb still holds when the list changes is withheld. With `RESTACT_DISABLE_EVENTS` set, the token is not
+advertised, and the list is stored but not judged.
+
+[Schedules and subscriptions](guides/schedules.md#who-can-publish-to-a-topic) has a worked chat room.
 
 ## Management plane
 
@@ -962,9 +1028,9 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm, and a script verb's answer lists `Accept` in `Vary`); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language); where the verb is only inherited, create your own definition ([below](#overriding-an-inherited-verb)) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |
-| `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner; `404` where no definition is stored at the route | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
+| `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner; `404` where no definition is stored at the route | — | `{owner, read, execute, write}`, and `invokerVia` when it is set; each action is one matcher or an OR-list |
 | `…/meta` | the verb's discovery entry and more: `route` and `verb` exactly as discovery gives them (kind, binding, limits, declared capabilities, call graph; a data property's `default` and `acl` are not in it, `…/props` has them), plus `owner`, `grants` (the gated capabilities the verb holds, `[]` when none), `limits`, `sourceMediaType` (only for a verb deployed from source), `boundVia` (only while the verb is stamped) and `paused: true` (only while a hook is paused); no `ownedByCaller`; every reader gets the same body | — | — | read-only |
-| `…/props` | declared data properties, a JSON object whose only member is `dataProperties`, an array of declarations (with its own `ETag`†) | replace every declaration with the same object (a bare array, a missing or non-array `dataProperties`, or a declaration or `acl` that is not an object is `400 invalid-input` and changes nothing; a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list at most 64 matchers of at most 512 bytes, and a `default` at most 64 KiB (measured as a stored value), and the whole array at most 2 MiB once parsed (the same estimate as the per-object cap), else `400 invalid-input`, never truncated, and the old declarations stay (a stored set over that last bound still loads); a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a body member other than `dataProperties` is the same `400`, never ignored). A name that another verb's rule covers can be `409` ([below](#overlapping-declarations)) | — | the data-property profile |
+| `…/props` | declared data properties, a JSON object whose only member is `dataProperties`, an array of declarations (with its own `ETag`†) | replace every declaration with the same object (a bare array, a missing or non-array `dataProperties`, or a declaration or `acl` that is not an object is `400 invalid-input` and changes nothing; a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list 1 to 64 matchers of at most 512 bytes, each a known [matcher](concepts/identity-and-authority.md) for a property ACL, and `sub:`, `role:`, `group:`, `scope:` and `claim:` followed by a name (leave a list out for its default: `read` `public`, `write` `owner`), and a `default` at most 64 KiB (measured as a stored value), and the whole array at most 2 MiB once parsed (the same estimate as the per-object cap), else `400 invalid-input`, never truncated, and the old declarations stay (a stored set that breaks one of these rules still loads; `GET` shows a stored matcher the server does not know as it was stored, and sending that answer back is refused until it is corrected); a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a body member other than `dataProperties` is the same `400`, never ignored). A name that another verb's rule covers can be `409` ([below](#overlapping-declarations)) | — | the data-property profile |
 
 Every property that serves `GET` serves `HEAD` under the `GET`'s authorization (the same status, `ETag` and `Content-Length`, no body), and `OPTIONS` and a `405` list `HEAD` in `Allow` beside `GET`.
 
@@ -982,12 +1048,19 @@ Point `readers:` at an object with its own `$policy` or under a governing anchor
 
 A verb created through `POST /act/modules` starts owner-only for every action
 (feature `verb-private-default`). Use `exec=public` to open `execute`.
-`PUT …/policy` accepts a JSON object with only `owner`, `read`, `execute` and `write`.
+`PUT …/policy` accepts a JSON object with only `owner`, `read`, `execute`, `write` and `invokerVia`.
 Omitted actions keep their current values, so `{"execute":"owner"}` leaves `read` and
 `write` alone. Each action takes a matcher string or a nonempty array of up to
 **64 matchers**, each at most **512 bytes**. An unknown member, an invalid action value
 or matcher, or either limit exceeded returns `400 invalid-input` without changing the policy.
 `GET` returns a single matcher as a string and multiple matchers as an array.
+
+`invokerVia` (feature `identity-invoker`) names the accounts whose `runs_as=owner` verbs may call this
+verb for somebody else, so that it can still ask who that is with `invoker()`
+([Who started the call](authoring-verbs.md#who-started-the-call)). It takes one `sub:<id>` matcher or an array of
+them, within the same limits, and any other matcher is `400` `invalid-input`. It lets nobody call the verb:
+`execute` does that. A write that leaves it out keeps it and an empty array clears it. A redeploy, a code
+replacement and a rollback keep it. `GET` shows it only when it is set.
 
 A verb's owner is fixed. The `owner` member of a `PUT …/policy` body is read like this:
 
@@ -1081,7 +1154,11 @@ limits are not held: a `write` list or `final` goes with its declaration, withou
 binding, a `DELETE` of an object is held by the same rules while objects are stored below it
 ([Data plane](#data-plane-the-noun)). Where the write that opens a rule would itself be refused for overlapping
 another verb's ([Overlapping declarations](#overlapping-declarations)), the `detail` says so and what to do instead,
-without naming the other verb. A higher owner has to remove its rule, or give it the same `read` list where both are
+without naming the other verb. Where the stored declarations hold a matcher the server does not accept, that write
+would repeat it and be refused, so the `detail` says that whoever may write the declarations has to correct it first.
+For a reserved verb name, or a path that begins with `{…}` under `strict` binding, the server
+takes no such correction, and the `detail` says what is left. The refusal of a delete names the matcher. The refusal of a `PUT …/props` names none; `GET …/props` shows it to
+whoever may read the declarations. A higher owner has to remove its rule, or give it the same `read` list where both are
 `instance` rules and that rule covers every object of yours; opening theirs is not enough. Where an object `DELETE` is
 held by two overlapping rules, and one is open or both are `instance` rules with the same `read` list, first delete one
 verb's code, the open one if there is one, then open the rule that stays. Two overlapping closed rules that differ, or
@@ -1636,6 +1713,9 @@ answers `429` `quota` without a `Retry-After`, since the cap does not reset with
 PostgreSQL database count against the same cap. An authenticated caller who already has
 `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (4) creates or deletes running is refused at once with `429` `quota` and
 `Retry-After: 1`; a refused `DELETE` removes nothing.
+With `RESTACT_REGISTRATION_ALLOW` set, a create by an authenticated caller it does not list is `403` `forbidden`,
+`registering schedules and subscriptions is limited to the accounts the operator allows (RESTACT_REGISTRATION_ALLOW)`,
+answered before the body's members are checked and before a write slot is taken. Listing, reading and deleting are not affected, and existing registrations keep firing.
 
 A create whose store write fails is `503` `unavailable` with no `Retry-After`: the outcome is unknown and each
 create gets a new id, so list your registrations before you repeat it. With PostgreSQL the list can miss a create that
@@ -1722,8 +1802,10 @@ within 10 s, or the cap is `0` (unbounded) or above `4294967295` (more than it c
 `503` with a detail that says the reset changed nothing; a timeout can be run again, and the unbounded cap needs
 `RESTACT_MAX_WASM_INFLIGHT` between 1 and `4294967295` first. Once the running invocations have
 drained, and until the reset returns, an ownership move other than a dry run, and a property write or a verb removal
-that would store something, answer `503` `unavailable` with `Retry-After: 1`. A schedule, a subscription or a
-delegation grant whose creation overlaps the reset can remain afterwards, as if it had been created just after it.
+that would store something, answer `503` `unavailable` with `Retry-After: 1`. A schedule or subscription that is still being
+created when the wipe starts answers `503` `unavailable` with `Retry-After: 1` and is not stored. A delegation grant
+whose creation overlaps the reset, or a schedule or subscription created after the wipe while the reset still runs, can
+remain afterwards, as if it had been created just after it.
 
 The reset takes the compile scheduler's priority lease after the drain and before it wipes
 anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it
@@ -1748,6 +1830,13 @@ write is in flight, reset on one, then restart them.
 From the moment a reset clears the host until the store is wiped, every request except the probes, discovery,
 `/openapi.json` and this route answers `503` `unavailable` with `Retry-After: 1` and the detail "the host is being
 reset; retry". So does a listing, a `?meta` read or an event subscription that is still running then.
+
+While the reset then applies the seeds, and until it returns, a request that looks for a verb and finds none gets the same
+`503`, not the answer for a verb that is not deployed. That covers a `:verb` management request and, unless
+`RESTACT_ACCESSOR_DISPATCH` is off, a request for an object that has no accessor verb for its method.
+
+On PostgreSQL, a request that finds no verb and was running when the host reloaded its verbs from the store and dropped one answers `503`
+`unavailable` with `Retry-After: 1` and the detail "the deployed verbs changed while this request was answered; retry".
 
 When the wipe fails, this route answers `500` `internal`, with the reason in the server log only. The host
 rebuilds its registry from what the store still holds, so property declarations keep applying. If it cannot list the store either, or the clear or the wipe stops unexpectedly, it answers every request
@@ -1798,7 +1887,7 @@ What moves, and what does not:
   lies under it) **and** whose stored owner is `from`, and a stored verb deployment whose route is
   anchored at `path` (or, with `subtree`, under it) **and** whose owner is `from`. A route's anchor
   is its leading run of literal segments, so `ws/acme/{id}:onCreate` is anchored at `ws/acme`. Native verbs are never selected.
-- A moved verb takes the new owner, loses `runs_as=owner` and the invoker grant, and, if it is a
+- A moved verb takes the new owner, loses `runs_as=owner`, the invoker grant and its `invokerVia` list, and, if it is a
   lifecycle hook (`onCreate`, `onChange`, `onDelete`), is **paused**: it does not fire until its new
   owner redeploys its code. The new owner re-opts in with their own credential. Policies are kept.
 - A moved verb's code still records its previous owner as its writer, so the verb is refused under another

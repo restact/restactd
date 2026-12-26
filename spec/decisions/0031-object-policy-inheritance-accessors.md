@@ -43,13 +43,20 @@ A reserved object attribute **`$policy`** holds a baseline authorization policy
 `{ read, write, delete }`, each a list of the canonical subject matchers
 ([ADR-0007](0007-authorization-policy-with-moo-profile.md)):
 `public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:` (ADR-0032) and the per-instance `prop:`
-(ADR-0042). It is stored next to `$owner`, never appears in the representation, and is set only by the
-object owner through the data plane — `$policy` is the **one** `$`-prefixed field a client may write
+(ADR-0042). An optional fourth list, `publish`, takes the same matchers and entries that name the code
+([ADR-0223](0223-who-may-publish-to-a-topic.md)). The policy is stored next to `$owner`, never appears in
+the representation, and is set only by the object owner through the data plane — `$policy` is the **one** `$`-prefixed field a client may write
 (a documented exception to the reserved-field rule), with no `write` grant involved. An ownerless object
 is owned by `anonymous` (ADR-0111); under `RESTACT_POLICY_INHERITANCE=1` a governed object's `$policy`
 belongs to the owner of its nearest marked anchor
-(ADR-0062/0064, [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)). A malformed policy (unrecognized matcher) is a `400`, fail-closed (`Subject::Never`). A stored `$policy`
+(ADR-0062/0064, [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)). A stored `$policy`
 that does not parse at all is deny-all, even with inheritance off (ADR-0062, restact#205).
+
+A `$policy` names `read`; an omitted `write` or `delete` is `[owner]`. Each list holds 1 to 64 entries of
+at most 512 bytes, and none is empty: an owner who wants to admit nobody else writes `[owner]`. A write
+whose `$policy` breaks this, or holds a matcher or member the host does not know, is a `400` that names the
+list or the member, and nothing of it is stored. A stored record is read closed: a list that is absent or
+empty is `[owner]`, `read` included, and an unrecognized matcher is `Subject::Never`.
 
 `ObjectPolicy::default()` is `read=[public]`, `write=[owner]`, `delete=[owner]`, with `owner`
 resolving against `$owner`, so the gate is transparent until an owner sets a restrictive `$policy`.
@@ -67,9 +74,9 @@ making an object private hides every property. Reads default-expose (so you need
 writes default-restrict.
 
 **Reading it back — feature `object-policy-read`.** `GET /act/<obj>?meta=policy` returns the
-**effective** policy as `{ owner, read, write, delete }` wire tokens (defaults filled for any
-dimension `$policy` left unset); `&raw=1` returns the stored policy instead (ADR-0034). The read answers
-only the principal that may set `$policy`: the owner, or under inheritance the nearest marked anchor's
+**effective** policy as `{ owner, read, write, delete }` wire tokens, and `publish` while eventing is on
+(ADR-0223), with defaults filled for any dimension `$policy` left unset; `&raw=1` returns the stored policy
+instead (ADR-0034). The read answers only the principal that may set `$policy`: the owner, or under inheritance the nearest marked anchor's
 owner. Anyone else (and a non-existent object), and an anonymous caller once authentication is
 configured, gets `404`, with no existence or authorization oracle; a `role:`/`scope:`/`sub:` `write`
 grantee does not qualify. **Do not "harmonize" this with the verb `:policy` GET**: that is a **read** gate

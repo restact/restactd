@@ -50,6 +50,14 @@ test("clickable rows use data-* attributes + delegated listeners, not inline onc
   assert.ok(!/onclick="loadObject\(/.test(src), "no inline onclick=loadObject(");
 });
 
+test("an empty ACL field leaves its list out of the declaration", () => {
+  // The host refuses an empty list; a list left out keeps the default the placeholder names.
+  const acl = (read, write) => JSON.stringify(sandbox.aclFrom(read, write));
+  assert.strictEqual(acl("", " , "), "{}");
+  assert.strictEqual(acl("public, role:ed", ""), '{"read":["public","role:ed"]}');
+  assert.strictEqual(acl("", "owner"), '{"write":["owner"]}');
+});
+
 test("property-definition rows escape server-supplied values (no attribute break-out)", () => {
   // The property editor renders server-controlled declaration values (name,
   // type, default, ACL tokens) into value="" attributes; each must pass through
@@ -343,6 +351,41 @@ test("every fetch passes redirect: error", async () => {
   await env.settle();
   assert.ok(seen.length >= 3, "the intercept must fire: discovery, an example and an invoke were fetched");
   for (const s of seen) assert.strictEqual(s.redirect, "error", s.url + " must be fetched with redirect: \"error\"");
+});
+
+// Get, then Save with nothing edited: the PUT carries the stored policy and nothing the view adds to it.
+async function getThenSave(policy) {
+  const env = makeEnv({
+    search: "?host=" + encodeURIComponent("http://127.0.0.1:8080"),
+    fetchHandler: (url) => ({
+      status: 200,
+      // Only the raw view is the stored policy; the effective one has the defaults filled in.
+      text: JSON.stringify(!url.includes("meta=policy") ? { color: "teal" }
+        : /[?&]raw=1(&|$)/.test(url) ? policy
+        : { owner: "alice", source: "self", read: ["public"], write: ["owner"], delete: ["owner"], publish: ["FILLED-IN"] }),
+    }),
+  });
+  await env.boot();
+  const bodies = [];
+  const plain = env.sb.fetch;
+  env.sb.fetch = (url, opts) => { if (opts && opts.method === "PUT") bodies.push(opts.body); return plain(url, opts); };
+  env.getEl("o-path").value = "rooms/lobby";
+  await vm.runInContext("objectGet()", env.sb);
+  await vm.runInContext("objectSave()", env.sb);
+  assert.strictEqual(bodies.length, 1, "the intercept must fire: Save sent one PUT");
+  return JSON.parse(bodies[0]);
+}
+
+test("Get then Save sends the stored policy back whole, with members the page has no words for", async () => {
+  const publish = ["owner", { code: "sub:ops", verb: "rooms/{id}:say", principal: "group:team" }];
+  const stored = { read: ["public"], write: [], delete: ["owner"], inherit: true, publish, later: { a: 1 } };
+  const sent = await getThenSave({ owner: "alice", source: "self", ...stored });
+  assert.deepStrictEqual(sent, { color: "teal", $policy: stored });
+});
+
+test("Get then Save gives an object without a policy of its own none", async () => {
+  const sent = await getThenSave({ owner: "alice", source: "rooms", read: [], write: [], delete: [] });
+  assert.deepStrictEqual(sent, { color: "teal" });
 });
 
 test("the base Invoke calls is the base the page shows", async () => {

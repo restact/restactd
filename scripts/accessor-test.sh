@@ -281,7 +281,7 @@ suite() {
   say "[$m] Raw \$policy read (?meta=policy&raw=1, ADR-0034)"
   code "[$m] PUT raw/1 (read-only \$policy) -> 201" 201 -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"]}}' "$B/act/raw/1"
   body "[$m] effective fills write default"       '"write":["owner"]' -X GET "$B/act/raw/1?meta=policy"
-  body "[$m] raw shows write unset (empty)"       '"write":[]' -X GET "$B/act/raw/1?meta=policy&raw=1"
+  nbody "[$m] raw leaves the unset write list out" '"write"' -X GET "$B/act/raw/1?meta=policy&raw=1"
 
   say "[$m] Ownership is fixed (\$owner may only restate the owner, ADR-0111)"
   # write=public keeps anonymous a MANAGER (so it can still read the policy). Nobody,

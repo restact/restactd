@@ -79,6 +79,8 @@ pub(crate) mod live_window_tests;
 /// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
 #[cfg(test)]
 pub(crate) mod loaded_reload_tests;
+#[cfg(test)]
+pub(crate) mod lookup_during_reset_tests;
 /// A caller's own access to an object: `GET /act/<obj>?meta=access` (feature `object-access-read`).
 #[cfg(test)]
 pub(crate) mod object_access_read_tests;
@@ -106,6 +108,9 @@ pub(crate) mod property_overlap_tests;
 /// The work and time declaration resolution takes beside many other verbs.
 #[cfg(test)]
 pub(crate) mod property_resolution_cost_tests;
+/// What a failed reset leaves of the registrations and the event history.
+#[cfg(test)]
+mod reset_leftover_tests;
 /// Requests are refused while a reset clears and wipes.
 #[cfg(test)]
 mod reset_readiness_tests;
@@ -261,6 +266,15 @@ pub(crate) mod payload_too_large_tests;
 /// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
 #[cfg(test)]
 pub(crate) mod publish_integrity_tests;
+/// ADR-0223: which publishes the `publish` list admits.
+#[cfg(test)]
+mod publish_list_admission_tests;
+/// ADR-0223: what a refused publish answers and leaves behind.
+#[cfg(test)]
+mod publish_list_effects_tests;
+/// ADR-0223: the `publish` list of an object's `$policy`, as stored and read back.
+#[cfg(test)]
+mod publish_list_record_tests;
 #[cfg(test)]
 mod read_set_filter_tests;
 #[cfg(test)]
@@ -299,12 +313,19 @@ pub(crate) mod fs_batch_rollback_tests;
 pub(crate) mod fs_batch_commit_grace_tests;
 #[cfg(test)]
 pub(crate) mod http_tests;
+#[cfg(test)]
+pub(crate) mod invoker_chain_native_tests;
+#[cfg(test)]
+pub(crate) mod invoker_chain_tests;
 // ADR-0127: a `null` member in a data-plane PUT removes that property.
 #[cfg(test)]
 pub(crate) mod put_null_tests;
 // ADR-0148: the object ETag covers $owner and $policy (restactd#252).
 #[cfg(test)]
 pub(crate) mod etag_policy_tests;
+// The matchers of a property ACL over `PUT` and `GET <verb>/props`.
+#[cfg(test)]
+pub(crate) mod property_acl_matcher_tests;
 // `PUT <verb>/code`: the size ceiling, the media type of a replaced script, and `If-Match`.
 #[cfg(test)]
 pub(crate) mod code_put_tests;
@@ -712,6 +733,9 @@ pub(crate) mod fs_object_log_tests;
 // Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
 #[cfg(test)]
 pub(crate) mod write_rules_char_tests;
+// The lists of an object `$policy`: refusals, the read-backs and stored records.
+#[cfg(test)]
+pub(crate) mod policy_list_tests;
 // The write core's `$policy` rule, as an embedder's route meets it.
 #[cfg(test)]
 pub(crate) mod policy_core_tests;
@@ -722,9 +746,11 @@ pub(crate) mod seed_apply_tests;
 /// `Allow` on a verb path names the methods the path serves.
 #[cfg(test)]
 mod allow_head_tests;
+mod creation_allow_tests;
 /// The `@shared` state a delete clears at its object's path and at the patterns anchored there.
 #[cfg(test)]
 pub(crate) mod leftover_state_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;
+mod registration_allow_tests;

@@ -145,6 +145,7 @@ pub(crate) fn reown_verb_record(store: &dyn Store, route: &str, from: &str, to: 
     rec.owner = to.to_string();
     rec.runs_as_owner = false;
     rec.invoker_grant = false;
+    rec.invoker_via.clear();
     rec.paused = outcome.paused;
     // ADR-0111 D8 item 5: the stamp binds authority the verb no longer lends (`runs_as` is off
     // and the hook is paused); keeping it would leave a `boundVia` naming `from`'s actor on
