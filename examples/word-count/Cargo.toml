@@ -13,7 +13,7 @@ wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 crate-type = ["cdylib"]
 
 # A pure FUNCTION (no side effects): counts words in the input. It composes
-# nothing, so it targets the minimal `plugin` world (host/log only) — the
+# nothing, so it targets the minimal `plugin` world (`host` only) — the
 # deny-by-default capability manifest for a leaf verb. Invoked with GET.
 [package.metadata.component]
 package = "rest-act:word-count"

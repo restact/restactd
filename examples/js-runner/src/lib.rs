@@ -96,13 +96,13 @@ mod web_text_tests;
 #[cfg(test)]
 mod web_url_tests;
 
+use bindings::rest_act::plugin::host::LogLevel;
 #[cfg(not(test))]
-use bindings::rest_act::plugin::host::log;
-use bindings::rest_act::plugin::host::{api_root, LogLevel};
+use bindings::rest_act::plugin::host::{api_root, log};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 use bindings::{Guest, InvocationError, Payload};
 #[cfg(test)]
-use console_tests::log;
+use console_tests::{api_root, log};
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
@@ -2652,6 +2652,13 @@ mod http_mode_tests {
         let root = "function invoke(i){ return [typeof apiRoot, typeof request.apiRoot].join(','); }";
         assert_eq!(call(super::FRAME_RUN, root).unwrap(), b"function,undefined");
         assert_eq!(call(HTTP, root).unwrap(), b"function,undefined");
+        let link = "function invoke(i){ return apiRoot() + '/orders/17'; }";
+        assert_eq!(
+            call(super::FRAME_RUN, link).unwrap(),
+            b"/restact/act/orders/17",
+            "the host's value, not a constant"
+        );
+        assert_eq!(call(HTTP, link).unwrap(), b"/restact/act/orders/17");
         let own = "function apiRoot(){ return 'mine'; } function invoke(i){ return apiRoot(); } \
                    function handle(i){ return { body: apiRoot() }; }";
         assert_eq!(call(super::FRAME_RUN, own).unwrap(), b"mine");

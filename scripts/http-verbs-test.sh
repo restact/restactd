@@ -777,6 +777,10 @@ deploy_plain() { # deploy_plain <verb> <kind> <query> <src>: a JavaScript verb w
   curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary "$4" \
     "$B/act/modules?verb=$1&kind=$2&lang=text/javascript&exec=public&wall_ms=30000$3"
 }
+reads_root() { # reads_root <label> <want body> <response>: 200 and exactly that body, bare or as a JSON string
+  local b; b="$(body_of "$3")"; b="${b#\"}"; b="${b%\"}"
+  { [ "$(status_of "$3")" = 200 ] && [ "$b" = "$2" ]; } && ok "$1" || bad "$1: wanted 200 '$2', got '$3'"
+}
 loc_header() { # loc_header <route> [curl args]: the Location header the verb's response carries, empty when none
   curl -gs -D - -o /dev/null -X POST -H 'Content-Type: application/json' "$@" -d '{}' "$B/act/$1" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p'
 }
@@ -858,19 +862,19 @@ relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
   r="$(deploy_plain ar:kid function '' 'function invoke(i){ return apiRoot(); }')"
   expect "[$p] deploy the api-root function" 201 '' '' "$r"
   r="$(call GET /act/ar:kid)"
-  expect "[$p] a function called with GET reads /act" 200 '/act' '' "$r"
+  reads_root "[$p] a function called with GET reads /act" '/act' "$r"
   r="$(deploy_plain ar:act action '' 'function invoke(i){ return apiRoot(); }')"
   expect "[$p] deploy the api-root action" 201 '' '' "$r"
   r="$(call POST /act/ar:act -d '{}')"
-  expect "[$p] an action reads /act" 200 '/act' '' "$r"
+  reads_root "[$p] an action reads /act" '/act' "$r"
   r="$(deploy_plain ar:parent action '&calls=ar:kid' "function invoke(i){ return 'p=' + apiRoot() + ';c=' + compose('ar:kid', ''); }")"
   expect "[$p] deploy the api-root parent" 201 '' '' "$r"
   r="$(call POST /act/ar:parent -d '{}')"
-  case "$(body_of "$r")" in *'p=/act;c='*'/act'*) ok "[$p] the composed child reads /act";; *) bad "[$p] parent and child must read /act: $r";; esac
+  reads_root "[$p] a parent and its composed child read /act" 'p=/act;c=/act' "$r"
   r="$(deploy_src ar:root action '&calls=ar:kid' "function handle(i){ return {body: 'p=' + apiRoot() + ';c=' + compose('ar:kid', '')}; }")"
   expect "[$p] deploy the api-root HTTP root" 201 '' '' "$r"
   r="$(call POST /act/ar:root -d '{}')"
-  case "$(body_of "$r")" in 'p=/act;c='*'/act'*) ok "[$p] an HTTP verb and its child read /act";; *) bad "[$p] HTTP root and child must read /act: $r";; esac
+  reads_root "[$p] an HTTP verb and its child read /act" 'p=/act;c=/act' "$r"
 
   r="$(deploy_plain 'arh/%7Bid%7D:onCreate' action '&object=allow' "function invoke(i){ obj.setAt('arhlog', 'seen', apiRoot()); return 'ok'; }")"
   expect "[$p] deploy the hook that reads the root" 201 '' '' "$r"
@@ -900,7 +904,7 @@ relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
     dep "[$p] deploy the Python api-root function" 'arpy:view' function "def invoke(i):
     return api_root()" '&exec=public'
     r="$(call GET /act/arpy:view)"
-    expect "[$p] a Python verb reads /act" 200 '/act' '' "$r"
+    reads_root "[$p] a Python verb reads /act" '/act' "$r"
   fi
   stop_host
 }
@@ -916,7 +920,7 @@ api_root_off() { # api_root_off <label> [KEY=VAL...]: the HTTP switch takes neit
   r="$(deploy_plain ar:off function '' 'function invoke(i){ return apiRoot(); }')"
   expect "[$p] deploy a plain api-root function" 201 '' '' "$r"
   r="$(call GET /act/ar:off)"
-  expect "[$p] a plain script reads /act with HTTP verbs off" 200 '/act' '' "$r"
+  reads_root "[$p] a plain script reads /act with HTTP verbs off" '/act' "$r"
   stop_host
 }
 

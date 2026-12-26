@@ -117,7 +117,7 @@ function handle(input) {
   const n = Number(obj.get("count") || 0) + 1;      // numbers each note
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);       // the new resource is a child object
-  return { status: 201, headers: { location: "/act/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
+  return { status: 201, headers: { location: apiRoot() + "/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
 }
 ```
 

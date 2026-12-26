@@ -2,7 +2,7 @@
 
 Guidance and libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
 component for the [`rest-act:plugin@0.1.0`](../wit/) contract, in the world that names exactly
-the capabilities it imports (from `plugin`, log only, to `plugin-object-compose-event-llm`). The table in the
+the capabilities it imports (from `plugin`, only `host`, to `plugin-object-compose-event-llm`). The table in the
 `restact-sdk` section below lists the six worlds the SDK offers.
 
 ## Authoring a verb in Rust
@@ -160,7 +160,7 @@ Pyright, which otherwise warns that the stub has no source module:
 ```python
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from restact import obj, caller, log, compose, publish, llm  # pyright: ignore[reportMissingModuleSource]
+    from restact import obj, caller, log, api_root, compose, publish, llm  # pyright: ignore[reportMissingModuleSource]
 ```
 
 The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,

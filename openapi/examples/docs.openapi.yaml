@@ -66,7 +66,7 @@ paths:
         kind: function          # → GET, MUST NOT mutate observable state
         binding: entity
         capabilities:
-          world: plugin         # minimal world: log only, no composition
+          world: plugin         # minimal world: host only, no composition
           interfaces:
             - rest-act:plugin/host
           networkAccess: none

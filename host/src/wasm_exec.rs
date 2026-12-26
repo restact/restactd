@@ -3568,11 +3568,6 @@ impl rest_act::plugin::types::Host for HostState {}
 // here at all; it is only recorded, and reported later (batched, per
 // request root) by `guest_log_limiter::flush_drops`.
 impl rest_act::plugin::host::Host for HostState {
-    /// This host's base URL has no prefix (ADR-0163), so the value is `/act` in every frame, never read from the request.
-    fn api_root(&mut self) -> String {
-        "/act".to_string()
-    }
-
     fn log(&mut self, level: LogLevel, message: String) {
         // The WIT enum's own names, lowercase, not Rust's `{:?}` form.
         let level = match level {
@@ -3597,6 +3592,11 @@ impl rest_act::plugin::host::Host for HostState {
             }
             crate::guest_log::GuestLogAdmit::Dropped => {}
         }
+    }
+
+    /// The base URL has no prefix (ADR-0163), so `/act` in every frame, never read from the request (ADR-0204 D4).
+    fn api_root(&mut self) -> String {
+        "/act".to_string()
     }
 }
 

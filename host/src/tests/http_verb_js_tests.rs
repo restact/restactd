@@ -821,17 +821,16 @@ cell!(api_root_is_act_in_a_function_an_action_and_a_composed_child_of_plain_verb
     let function = deploy(&st, &tok, "function", "", read, "t12r").await;
     let o = get(&st, &tok, &function, &[]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] function: {}", o.text);
-    assert!(o.text.contains("/act"), "[{be}] function: {}", o.text);
+    assert_eq!(o.text.trim_matches('"'), "/act", "[{be}] function");
     let action = deploy(&st, &tok, "action", "", read, "t12r").await;
     let o = post(&st, &tok, &action, &[]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] action: {}", o.text);
-    assert!(o.text.contains("/act"), "[{be}] action: {}", o.text);
+    assert_eq!(o.text.trim_matches('"'), "/act", "[{be}] action");
     let src = format!("function invoke(i){{ return 'p=' + apiRoot() + ';c=' + compose('{function}', ''); }}");
     let parent = deploy(&st, &tok, "action", &format!("&calls={function}"), &src, "t12r").await;
     let o = post(&st, &tok, &parent, &[]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] composed: {}", o.text);
-    assert!(o.text.contains("p=/act;c="), "[{be}] composed: {}", o.text);
-    assert_eq!(o.text.matches("/act").count(), 2, "[{be}] the child answered /act: {}", o.text);
+    assert_eq!(o.text.trim_matches('"'), "p=/act;c=/act", "[{be}] composed");
 });
 
 cell!(api_root_is_act_in_an_http_verbs_root_frame_and_in_its_composed_child, |st, tok, be| {

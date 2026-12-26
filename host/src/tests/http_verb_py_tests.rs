@@ -857,15 +857,14 @@ async fn api_root_is_act_in_plain_python_verbs() {
             let out = st.exec.invoke(route, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] {e:?}"));
             String::from_utf8_lossy(&out).into_owned()
         };
-        assert!(call(&function).contains("/act"), "[{be}] function");
+        assert_eq!(call(&function).trim_matches('"'), "/act", "[{be}] function");
         let action = format!("{}:run", uniq("t13r5").replace('-', ""));
         deploy(&st, &action, "kind=action", read).await;
-        assert!(call(&action).contains("/act"), "[{be}] action");
+        assert_eq!(call(&action).trim_matches('"'), "/act", "[{be}] action");
         let parent = format!("{}:run", uniq("t13r6").replace('-', ""));
         let src = format!("def invoke(i):\n    return 'p=' + api_root() + ';c=' + compose('{function}', '')\n");
         deploy(&st, &parent, &format!("kind=action&calls={function}"), &src).await;
-        let out = call(&parent);
-        assert!(out.contains("p=/act;c=") && out.matches("/act").count() == 2, "[{be}] composed: {out}");
+        assert_eq!(call(&parent).trim_matches('"'), "p=/act;c=/act", "[{be}] composed");
     });
 }
 

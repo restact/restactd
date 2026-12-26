@@ -10,7 +10,7 @@
 //   edition = "2021"
 //
 //   [dependencies]
-//   restact-sdk = { path = "../../sdk/rust" }   # no features -> `plugin` world (log only)
+//   restact-sdk = { path = "../../sdk/rust" }   # no features -> `plugin` world (`log`, `api_root`)
 //
 //   [lib]
 //   crate-type = ["cdylib"]

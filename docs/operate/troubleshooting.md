@@ -394,7 +394,7 @@ Under `RESTACT_ISOLATION=process` a confined worker cannot read the host binary,
 {"detail":"the stored verb 'docs/1:summarize' no longer links against this host (import rest-act:plugin/retired@0.1.0); redeploy it against this host or delete it","restact_code":"verb-unlinkable",…}
 ```
 
-The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it.
+The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it. A JavaScript or Python verb keeps the script runner it was deployed with, so deploy the same source again; there is nothing to change or build.
 
 ### `500 internal` or `503` on the first call to a stored verb
 
