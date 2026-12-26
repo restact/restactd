@@ -235,7 +235,7 @@ hidden_cap_matrix() {
 }
 
 # A verb's refused creation answers alike at an absent and a hidden object, wherever the verb runs.
-# The ancestor guard is on under policy inheritance.
+# The ancestor guard is on under authentication.
 hidden_refusal_matrix() {
   local p="hr-$1" AH BH why want free got
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
@@ -741,7 +741,9 @@ remove_matrix() {
   o="$p/allnull"
   code "[$p] all-null PUT on a free path -> 201" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":null,"b":null}' "$B/act/$o"
   code "[$p] ...creates a readable object" 200 "${A[@]}" "$B/act/$o"
-  code "[$p] ...owned by alice: bob may not write it" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"z":"1"}' "$B/act/$o"
+  code "[$p] ...private to alice: bob's read is hidden" 404 "${BOB[@]}" "$B/act/$o"
+  code "[$p] ...and so is his write" 404 "${BOB[@]}" -X PUT -H "$JA" -d '{"z":"1"}' "$B/act/$o"
+  nbody "[$p] ...which stored nothing" '"z"' "${A[@]}" "$B/act/$o"
 
   o="$p/last"
   code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"only":"1"}' "$B/act/$o"
@@ -786,7 +788,9 @@ remove_matrix() {
   code "[$p] seed $o2 public-read, owner-write" 201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/$o2"
   code "[$p] bob (a reader) may not remove the policy" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/act/$o2"
   code "[$p] \$policy null by the owner -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/act/$o"
-  code "[$p] the default (public read) now applies" 200 "$B/act/$o"
+  code "[$p] the default applies: the owner reads" 200 "${A[@]}" "$B/act/$o"
+  code "[$p] ...another signed-in caller does not" 404 "${BOB[@]}" "$B/act/$o"
+  code "[$p] ...nor an anonymous one" 404 "$B/act/$o"
 
   o3="$p/pol-etag"
   P1='{"read":["public"],"write":["owner"],"delete":["owner"]}'
@@ -819,7 +823,7 @@ remove_matrix() {
     nbody "[$p] x is gone from the other object" '"x"' -H "$AH" "$B/act/$other"
     g="$(run_rm_probe "$BH" "$o" "rmat $p/never-created x")"
     want_sub "[$p] rmat on a free path is not-found" 'ERR:not-found' "$g"
-    code  "[$p] ...and creates nothing" 404 -H "$AH" "$B/act/$p/never-created"
+    code  "[$p] ...and creates nothing" 404 -H "$BH" "$B/act/$p/never-created"
     g="$(run_rm_probe "$BH" "$o" $'rm $policy\nrmat '"$other"' $owner')"
     want_sub "[$p] policy removal is refused to a verb" 'ERR:forbidden' "$g"
     body  "[$p] ...the stored policy is intact" '"write"' -H "$AH" "$B/act/$o?meta=policy"
@@ -1005,9 +1009,9 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   body  "[$p] control: and it landed" 'by-alice' "${AH[@]}" "$B/act/dd/3"
 
   deploy_props "$A" "ih:decl" action 'function invoke(i){ return "d"; }' "$P451"
-  code "[$p] alice seeds the holder ih" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"sec":"S3CRET","pub":"OPEN"}' "$B/act/ih"
+  code "[$p] alice seeds the holder ih" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"sec":"S3CRET","pub":"OPEN","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/ih"
   deploy_props "$A" 'ih/{id}:rd' action "$RD" '[{"name":"unrelated"}]'
-  code "[$p] alice seeds the child ih/7" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/act/ih/7"
+  code "[$p] alice seeds the child ih/7" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/ih/7"
   body  "[$p] vacuity: data plane shows bob the public inherited value" 'OPEN' "${BH[@]}" "$B/act/ih/7"
   body  "[$p] bob's bound get inherits the public member" 'OPEN' "${BH[@]}" -X POST "$B/act/ih/7:rd"
   code  "[$p] bob's verb on the absent child runs" 200 "${BH[@]}" -X POST "$B/act/ih/8:rd"
@@ -1330,12 +1334,12 @@ atomic_inherit_leg() {
   say "[$m] Inherited values gated at the holder under atomic-invocation (restact#407)"
   code "[$m] alice deploys aih:decl" 201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ return "decl"; }' "$B/act/modules?verb=aih:decl&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$m] alice declares sec/pub" 204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/aih:decl/props"
-  code "[$m] alice stores holder aih" 201 "${A[@]}" -X PUT -H "$JA" -d '{"sec":"S3CRET","pub":"OPEN"}' "$B/act/aih"
+  code "[$m] alice stores holder aih" 201 "${A[@]}" -X PUT -H "$JA" -d '{"sec":"S3CRET","pub":"OPEN","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/aih"
   code "[$m] alice deploys aih/{id}:rd" 201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ var s=obj.get("sec"); obj.set("touched","1"); return String(s); }' "$B/act/modules?verb=aih/{id}:rd&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$m] alice declares probe members" 204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/aih/{id}:rd/props"
   code "[$m] alice deploys aihx:go" 201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ obj.setAt("aih/9","x","1"); return String(obj.getAt("aih/9","sec")); }' "$B/act/modules?verb=aihx:go&kind=action&exec=public&lang=text/javascript&$WALL"
   nbody "[$m] bob: bound get sec on pending child hides holder value" 'S3CRET' "${BOB[@]}" -X POST "$B/act/aih/7:rd"
-  body  "[$m] writing invocation committed (alice sees touched)" 'touched' "${A[@]}" "$B/act/aih/7"
+  body  "[$m] writing invocation committed (its writer sees touched)" 'touched' "${BOB[@]}" "$B/act/aih/7"
   out="$(curl -gs -w '\n%{http_code}' "${BOB[@]}" -X POST "$B/act/aihx:go")"
   st="${out##*$'\n'}"; out="${out%$'\n'*}"
   if [ "$st" = 200 ] && [[ "$out" != *S3CRET* ]]; then ok "[$m] bob: foreign get-at on child he creates hides holder value"
@@ -1355,6 +1359,8 @@ policy_inheritance_suite() {
   say "[$m] prefix-inherited object policy (ADR-0062)"
   body "[$m] feature token object-policy-inheritance present" "object-policy-inheritance" "$B/.well-known/restact"
   code "[$m] alice creates marked anchor piws" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/act/piws"
+  code "[$m] handing reading down below a folder rule is 400" 400 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["public"],"inherit":["read"]}}' "$B/act/piws/handed"
+  code "[$m] ... and stores nothing" 404 "${AH[@]}" "$B/act/piws/handed"
   code "[$m] alice writes child piws/pages/p1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"secret"}' "$B/act/piws/pages/p1"
   code "[$m] alice writes deep child piws/pages/p1/blocks/b1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"text":"deep"}' "$B/act/piws/pages/p1/blocks/b1"
   code "[$m] owner alice reads child" 200 "${AH[@]}" "$B/act/piws/pages/p1"
@@ -1374,11 +1380,14 @@ policy_inheritance_suite() {
   code "[$m] bob loses access to governed child p1" 404 "${BH[@]}" "$B/act/piws/pages/p1"
   code "[$m] alice still reads p1" 200 "${AH[@]}" "$B/act/piws/pages/p1"
   code "[$m] alice unmarks the anchor" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_UNMARKED" "$B/act/piws"
-  code "[$m] subtree is public again — anonymous reads p1" 200 "$B/act/piws/pages/p1"
+  code "[$m] the unmarked anchor's public read stays on itself" 200 "$B/act/piws"
+  code "[$m] ... p1 is read by its owner" 200 "${AH[@]}" "$B/act/piws/pages/p1"
+  code "[$m] ... not by bob" 404 "${BH[@]}" "$B/act/piws/pages/p1"
+  code "[$m] ... nor anonymously" 404 "$B/act/piws/pages/p1"
   code "[$m] alice creates sq-anc/inner" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"mine"}' "$B/act/sq-anc/inner"
   code "[$m] bob PUT sq-anc above it -> 409" 409 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-anc"
   body "[$m] ... with ancestor-claim code" '"restact_code":"ancestor-claim"' -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-anc"
-  code "[$m] refused anchor does not exist" 404 "${AH[@]}" "$B/act/sq-anc"
+  code "[$m] refused anchor does not exist" 404 "${BH[@]}" "$B/act/sq-anc"
   code "[$m] alice's object is untouched" 200 "${AH[@]}" "$B/act/sq-anc/inner"
   code "[$m] alice may create the anchor" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-anc"
 }
@@ -1859,6 +1868,55 @@ access_facet_suite() {
   case "$hd" in *$'\nrestact-write-scope:'*) bad "[$m] an unscoped answer carries the scope field";; *) ok "[$m] an unscoped answer carries no scope field";; esac
 }
 
+# private_object_suite <label>: an object without a `$policy` is its owner's, and a folder can hand reading
+# down (ADR-0226). Runs with folder rules off.
+private_object_suite() {
+  local m="$1" AH BH CH p="po" own='{"read":["owner"],"write":["owner"],"delete":["owner"]}' v n=0
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  say "[$m] new objects are private; a folder can hand reading down"
+  body "[$m] discovery advertises object-read-inheritance" '"object-read-inheritance"' "$B/.well-known/restact"
+  code "[$m] alice creates $p/note without a policy" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/$p/note"
+  code "[$m] the owner reads it" 200 "${AH[@]}" "$B/act/$p/note"
+  code "[$m] another signed-in caller gets 404" 404 "${BH[@]}" "$B/act/$p/note"
+  code "[$m] an anonymous caller gets 404" 404 "$B/act/$p/note"
+  body  "[$m] the owner's listing has it" "$p/note" "${AH[@]}" "$B/act?prefix=$p/"
+  nbody "[$m] another caller's listing has no row" "$p/note" "${BH[@]}" "$B/act?prefix=$p/"
+  nbody "[$m] an anonymous listing has no row" "$p/note" "$B/act?prefix=$p/"
+
+  code "[$m] alice creates a folder handing reading down to bob" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"],"inherit":["read"]}}' "$B/act/$p/links"
+  code "[$m] alice adds a link" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"url":"a"}' "$B/act/$p/links/a"
+  code "[$m] bob reads it through the folder" 200 "${BH[@]}" "$B/act/$p/links/a"
+  body "[$m] ... and finds it listed" "$p/links/a" "${BH[@]}" "$B/act?prefix=$p/links/"
+  code "[$m] carol, not named by the folder, gets 404" 404 "${CH[@]}" "$B/act/$p/links/a"
+  code "[$m] an anonymous caller gets 404" 404 "$B/act/$p/links/a"
+  code "[$m] reading is all the folder hands down: bob may not write" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"url":"b"}' "$B/act/$p/links/a"
+  body "[$m] ?meta=policy names the folder" "\"readFrom\":\"$p/links\"" "${BH[@]}" "$B/act/$p/links/a?meta=policy"
+  code "[$m] carol adds her own link" 201 -X PUT "${CH[@]}" -H "$JA" -d '{"url":"c"}' "$B/act/$p/links/c"
+  code "[$m] the folder's owner reads carol's link" 200 "${AH[@]}" "$B/act/$p/links/c"
+  code "[$m] so does bob" 200 "${BH[@]}" "$B/act/$p/links/c"
+
+  code "[$m] alice creates a nearer closed object" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$own}" "$B/act/$p/links/drafts"
+  code "[$m] alice adds a draft" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"url":"d"}' "$B/act/$p/links/drafts/d1"
+  code "[$m] the owner reads the draft" 200 "${AH[@]}" "$B/act/$p/links/drafts/d1"
+  code "[$m] the nearer policy closes it to bob" 404 "${BH[@]}" "$B/act/$p/links/drafts/d1"
+  code "[$m] deleting the nearer object is refused" 409 -X DELETE "${AH[@]}" "$B/act/$p/links/drafts"
+  body "[$m] ... as governing-anchor" '"restact_code":"governing-anchor"' -X DELETE "${AH[@]}" "$B/act/$p/links/drafts"
+  code "[$m] ... and it stays" 200 "${AH[@]}" "$B/act/$p/links/drafts"
+  code "[$m] ... so the draft stays closed" 404 "${BH[@]}" "$B/act/$p/links/drafts/d1"
+  code "[$m] control: with the draft deleted first" 204 -X DELETE "${AH[@]}" "$B/act/$p/links/drafts/d1"
+  code "[$m] ... the nearer object deletes" 204 -X DELETE "${AH[@]}" "$B/act/$p/links/drafts"
+
+  # A refused policy stores nothing, looked for as the account that would own it.
+  for v in '{"write":["owner"]}' '{"inherit":true,"read":["owner"]}' '{"read":["owner"],"inherit":["write"]}'; do
+    n=$((n+1))
+    body "[$m] 400: $v" '"restact_code":"invalid-input"' -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$v}" "$B/act/$p/bad$n"
+    code "[$m] ... with status 400" 400 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$v}" "$B/act/$p/bad$n"
+    code "[$m] ... and nothing stored" 404 "${AH[@]}" "$B/act/$p/bad$n"
+  done
+}
+
 # object_query_suite <label>: an object path takes no query parameter it did not name (ADR-0216).
 object_query_suite() {
   local m="$1" AH BH q v a b
@@ -1993,9 +2051,13 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional; then
     # policy inheritance off: the data plane stays inert (pure data plane, in-process only)
     nbody "[flag-off] feature token absent" "object-policy-inheritance" "$B/.well-known/restact"
-    code "[flag-off] alice creates 'marked' anchor (inert)" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/act/piws"
+    code "[flag-off] a folder mark is refused" 400 -X PUT "${ALICE_H[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/act/piws"
+    code "[flag-off] ... and stores nothing" 404 "${ALICE_H[@]}" "$B/act/piws"
+    code "[flag-off] alice creates the folder with the same lists" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/act/piws"
     code "[flag-off] anyone may first-write under it" 201 -X PUT "${CAROL_H[@]}" -H "$JA" -d '{"body":"x"}' "$B/act/piws/pages/p1"
-    code "[flag-off] policy-less child is world-readable" 200 "$B/act/piws/pages/p1"
+    code "[flag-off] the child is read by its writer" 200 "${CAROL_H[@]}" "$B/act/piws/pages/p1"
+    code "[flag-off] ... not by the folder's owner" 404 "${ALICE_H[@]}" "$B/act/piws/pages/p1"
+    code "[flag-off] ... nor anonymously" 404 "$B/act/piws/pages/p1"
     nbody "[flag-off] no source field in ?meta=policy" '"source"' "${ALICE_H[@]}" "$B/act/piws?meta=policy"
     if need_js "[rao] runs_as=owner self-path"; then
       RAO='function invoke(i){ return JSON.stringify({p: obj.path(), as: caller.subject()}); }'
@@ -2012,6 +2074,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     fi
     code_write_options_matrix "inproc"
     remove_matrix "inproc"
+    private_object_suite "inproc"
     keyed_refusal_matrix "inproc-conditional"
     hidden_cap_matrix "inproc"
     # The restart is this leg's own, so the persistence cells never depend on a later group's restart.
@@ -2026,6 +2089,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process; then
     code_write_options_matrix "isolation"
     remove_matrix "isolation"
+    private_object_suite "isolation"
     keyed_refusal_matrix "isolation-conditional"
     hidden_cap_matrix "isolation"
     object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
@@ -2145,7 +2209,7 @@ allow_cells() {
   start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CREATION_ALLOW=sub:alice "$@" || return 1
   ah="Authorization: Bearer $(mint alice)"; bh="Authorization: Bearer $(mint bob)"
   code "[$p] an unlisted account creates nothing" 403 -X PUT -H "$bh" -H "$JA" --data '{"k":"v"}' "$B/act/mine/bob"
-  code "[$p] the refused object is absent" 404 -H "$ah" "$B/act/mine/bob"
+  code "[$p] the refused object is absent" 404 -H "$bh" "$B/act/mine/bob"
   code "[$p] a listed account creates" 201 -X PUT -H "$ah" -H "$JA" --data '{"k":"v"}' "$B/act/mine/alice"
   grep -q 'RESTACT_CREATION_ALLOW' "$LOG" && ok "[$p] boot says the list decides every creation" \
     || bad "[$p] no boot line names RESTACT_CREATION_ALLOW with policy inheritance off"
@@ -2156,7 +2220,7 @@ allow_cells() {
   r="$(curl -gs -X POST -H "$bh" --data-binary 'made/bob' "$B/act/maker:make")"
   case "$r" in *RESTACT_CREATION_ALLOW*) ok "[$p] a verb run by an unlisted account is refused";;
     *) bad "[$p] a verb run by an unlisted account: $r";; esac
-  code "[$p] the verb created nothing" 404 -H "$ah" "$B/act/made/bob"
+  code "[$p] the verb created nothing" 404 -H "$bh" "$B/act/made/bob"
   r="$(curl -gs -X POST -H "$ah" --data-binary 'made/alice' "$B/act/maker:make")"
   case "$r" in *made*) ok "[$p] a verb run by a listed account creates";; *) bad "[$p] a listed account's verb: $r";; esac
 }
