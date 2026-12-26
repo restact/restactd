@@ -455,8 +455,8 @@ impl Subject {
 
     /// Does this matcher admit `p`, given the concrete object's instance
     /// attribute map (ADR-0042)? `prop:<name>` admits a principal whose subject
-    /// equals the instance's stored value for `<name>` — exact match, single
-    /// value. Missing attribute, anonymous principal, or no instance context
+    /// the instance's stored value for `<name>` names (`named_subjects`, exact
+    /// match). Missing attribute, anonymous principal, or no instance context
     /// (`attrs: None`) → no match (fail closed).
     pub fn matches_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         match self {
@@ -471,7 +471,7 @@ impl Subject {
             Subject::Scope(s) => p.scopes.iter().any(|x| x == s),
             Subject::Claim(k, v) => p.claims.get(k).map(|x| x == v).unwrap_or(false),
             Subject::Prop(n) => match (&p.subject, attrs.and_then(|a| a.get(n))) {
-                (Some(s), Some(v)) => s == v,
+                (Some(s), Some(v)) => named_subjects(v).any(|x| x == s),
                 _ => false,
             },
             // `readers:` is evaluated only by `matches_verb` (verb policy,
@@ -479,6 +479,13 @@ impl Subject {
             Subject::Readers(_) | Subject::Never(_) => false,
         }
     }
+}
+
+/// The subjects the value of a `prop:` property names (ADR-0042): a string names one, a list names each of
+/// its strings, anything else nobody. No matcher is read out of a value, and `anonymous` names nobody.
+fn named_subjects(value: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
+    items.iter().filter_map(serde_json::Value::as_str).filter(|s| *s != "anonymous")
 }
 
 /// A `prop:` matcher argument must be a plain property name (the dataProperty
@@ -765,11 +772,11 @@ pub(crate) enum ReadAtom {
 
 /// Normalize a matcher list to atoms. `readers:` and `never` match no one here, `owner` is the
 /// anonymous principal only for the anonymous owner (as `matches_ctx`), and `prop:` resolves
-/// against `attrs` to a named subject, or nothing.
+/// against `attrs` to every subject the value names.
 pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate::store::Attrs>) -> Vec<ReadAtom> {
-    subjects
-        .iter()
-        .filter_map(|s| match s {
+    let mut atoms = Vec::with_capacity(subjects.len());
+    for s in subjects {
+        let one = match s {
             Subject::Public => Some(ReadAtom::Everyone),
             Subject::Owner if owner == "anonymous" => Some(ReadAtom::Anon),
             Subject::Owner => Some(ReadAtom::Sub(owner.to_string())),
@@ -778,13 +785,16 @@ pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate
             Subject::Group(v) => Some(ReadAtom::Group(v.clone())),
             Subject::Scope(v) => Some(ReadAtom::Scope(v.clone())),
             Subject::Claim(k, v) => Some(ReadAtom::Claim(k.clone(), v.clone())),
-            Subject::Prop(n) => match attrs.and_then(|a| a.get(n)).and_then(serde_json::Value::as_str) {
-                Some(v) if v != "anonymous" => Some(ReadAtom::Sub(v.to_string())),
-                _ => None,
-            },
+            Subject::Prop(n) => {
+                let named = attrs.and_then(|a| a.get(n)).into_iter().flat_map(named_subjects);
+                atoms.extend(named.map(|v| ReadAtom::Sub(v.to_string())));
+                None
+            }
             Subject::Readers(_) | Subject::Never(_) => None,
-        })
-        .collect()
+        };
+        atoms.extend(one);
+    }
+    atoms
 }
 
 /// The read policy an object had at the instant it was deleted, as principal-independent atoms
