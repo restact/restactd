@@ -103,6 +103,7 @@ The host pins the WebAssembly features it accepts, and a newer proposal does not
 | wide arithmetic | Rust built with `-C target-feature=+wide-arithmetic` |
 | threads (shared memory and atomics) | Rust built for `wasm32-wasip1-threads` or with `-C target-feature=+atomics`; C built with `-pthread` |
 | component-model async | a component that lifts or lowers with the `async` canonical option, or whose types (an imported interface's included) have a `stream`, a `future` or an `async func`, as many WASI 0.3 interfaces do |
+| component-model maps | a component whose types (an imported interface's included) have a `map<K, V>` |
 | compact imports | a core module that groups imports under one module name |
 | newer component-model name forms | import names with a version suffix, a `[get]` accessor, `implements`, or an `external-id` |
 

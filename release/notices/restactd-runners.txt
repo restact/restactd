@@ -11,7 +11,6 @@ anyhow MIT OR Apache-2.0
 ar_archive_writer Apache-2.0 WITH LLVM-exception
 arbitrary MIT OR Apache-2.0
 arrayvec MIT OR Apache-2.0
-async-trait MIT OR Apache-2.0
 attribute-derive MIT OR Apache-2.0
 attribute-derive-macro MIT
 autocfg Apache-2.0 OR MIT
@@ -234,7 +233,6 @@ Used by:
   anyhow
   arbitrary
   arrayvec
-  async-trait
   autocfg
   bit-set
   bit-vec

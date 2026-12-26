@@ -32,7 +32,7 @@ FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:c366020d90478ea2a9deee4b
 # release/build.Dockerfile's `runners` stage runs, with release/versions.env's pins (cargo-component, and a WASI
 # SDK checked against its sha256), the same Rust image and the same /src path, so these are the release bytes.
 # linux/amd64 as in the release: the pinned WASI SDK is the x86_64 build, and the output is wasm either way.
-FROM --platform=linux/amd64 rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS runners
+FROM --platform=linux/amd64 rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS runners
 COPY release/versions.env scripts/release/runners-inner.sh /opt/runners/
 RUN bash /opt/runners/runners-inner.sh toolchain
 ENV WASI_SDK=/opt/wasi-sdk
@@ -55,7 +55,7 @@ FROM js-${WITH_JS} AS js
 FROM py-${WITH_PY} AS py
 
 # ---- Builder: native host (glibc) + the Rust wasm guests via cargo-component ----
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \

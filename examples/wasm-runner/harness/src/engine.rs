@@ -29,6 +29,7 @@ pub fn restactd_config() -> Config {
     c.wasm_exceptions(false);
     c.wasm_wide_arithmetic(false);
     c.wasm_component_model_async(false);
+    c.wasm_component_model_map(false);
     c.wasm_threads(false);
     c.max_wasm_stack(1024 * 1024);
     let mut pool = PoolingAllocationConfig::default();

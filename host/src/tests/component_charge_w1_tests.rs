@@ -97,6 +97,14 @@ fn globals(n: usize, export: bool) -> String {
         .collect()
 }
 
+/// `n` entities of one kind, exporting all of them or only the highest index, which sizes the set of exported
+/// indices with the fewest exports.
+fn entities(n: usize, kind: &str, ty: &str, all: bool) -> String {
+    (0..n)
+        .map(|i| if all || i + 1 == n { format!(r#"({kind} (export "e{i}") {ty})"#) } else { format!("({kind} {ty})") })
+        .collect()
+}
+
 fn passive_data(n: usize) -> String {
     (0..n).map(|_| r#"(data "x")"#).collect()
 }
@@ -210,7 +218,7 @@ fn component_types(types: usize, per: usize) -> String {
 fn hostile_shapes() -> Vec<Shape> {
     let full = full();
     let (n, m) = if full { (65_537usize, 63usize) } else { (4_097, 8) };
-    let big_types = if full { 381 } else { 33 };
+    let big_types = if full { 378 } else { 33 };
     let modules = if full { 999 } else { 101 };
     let long_names = if full { 4_000 } else { 65 };
     let mut v = Vec::new();
@@ -220,6 +228,14 @@ fn hostile_shapes() -> Vec<Shape> {
     v.push(shape(format!("exported-funcs-{n}"), core_module_component(&funcs(n, true))));
     v.push(shape(format!("exported-globals-{n}"), core_module_component(&globals(n, true))));
     v.push(shape(format!("globals-{n}"), core_module_component(&globals(n, false))));
+    // Wasmtime keeps a set of exported indices for globals, tables and memories. 100 is the most memories a
+    // module may declare.
+    for (kind, ty, count) in [("global", "i32 (i32.const 0)", n), ("table", "0 funcref", n), ("memory", "0", 100)] {
+        for (which, all) in [("top", false), ("all", true)] {
+            let name = format!("export-set-{which}-{kind}-{count}");
+            v.push(shape(name, core_module_component(&entities(count, kind, ty, all))));
+        }
+    }
     v.push(shape(format!("passive-data-{n}"), core_module_component(&passive_data(n))));
 
     // Sixteen valtypes a type: accepted when scaled; at full size it is charged over the ceiling, with the largest
@@ -248,11 +264,11 @@ fn hostile_shapes() -> Vec<Shape> {
         core_module_component(&format!("{} (func)", types(big_types, 1000, 1000))),
     ));
     if full {
-        // As many of those types as the 10 MiB upload cap allows; the 381-type cell above is its twin.
+        // As many of those types as the 10 MiB upload cap allows; the 378-type cell above is its twin.
         v.push(refusal(
             "types1000x1000-2000",
             core_module_component(&format!("{} (func)", types(2_000, 1000, 1000))),
-            "types1000x1000-381",
+            "types1000x1000-378",
         ));
     }
 
@@ -271,8 +287,8 @@ fn hostile_shapes() -> Vec<Shape> {
 
     // Element segments (I1): the contents are startup code, so the loaded heap must not follow the entry count.
     // One passive segment per encoding at the upload cap, and 100,000 one-entry segments.
-    // At 18 B of code an entry, ten million indices are over the artifact cap, so that cell is a refusal and the
-    // twin is the count that fits.
+    // At 7.0 B of code an entry, ten million indices are over the artifact cap, so that cell is a refusal and the
+    // twin is a count well under the cap.
     let index_cell = |entries: usize| {
         let idx: String = " 0".repeat(entries);
         core_module_component(&format!("(table 1 funcref) (func) (elem func{idx})"))

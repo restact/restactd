@@ -31,6 +31,7 @@ pub fn config(v: Variant) -> Config {
     c.wasm_exceptions(false);
     c.wasm_wide_arithmetic(false);
     c.wasm_component_model_async(false);
+    c.wasm_component_model_map(false);
     c.wasm_threads(false);
     match v {
         Variant::Baseline => {}

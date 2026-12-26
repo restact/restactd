@@ -1540,6 +1540,8 @@ pub(crate) fn engine_config() -> Config {
     // The host's linker/bindgen are fully synchronous; an async-lifted
     // component must be refused at validation, not fail strangely later.
     config.wasm_component_model_async(false);
+    // Wasmtime 52 turned the component model's map type on by default; same rule.
+    config.wasm_component_model_map(false);
     // Components cannot spawn threads, and a shared memory's growth is not seen
     // by the per-store limiter, so the threads proposal (shared memories,
     // atomics) is pinned off.

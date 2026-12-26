@@ -98,7 +98,7 @@ const regions = {
   pastbound() {
     const lb = (x) => (x.at_least ? 'at least ' : '');
     const rows = R.past_bound.shapes.map((x) => [`\`${x.shape}\``, lb(x) + n0(x.bytes_per_byte), `${x.at}, ${n0(x.bytes)} bytes, ${lb(x)}${mibN(x.peak_mib)}${x.native_compile_child ? ` (restactd's compile child: ${x.native_compile_child})` : ''}`]);
-    return `Every other measured shape the compiler accepts goes past the line. The worst rate of each family, as (peak minus \`a\`) divided by bytes (\`past_bound\`):\n\n${table(['Shape', 'Bytes per byte', 'At'], ['l', 'r', 'l'], rows)}`;
+    return `These shape families go past the line. The worst rate of each, as (peak minus \`a\`) divided by bytes (\`past_bound\`):\n\n${table(['Shape', 'Bytes per byte', 'At'], ['l', 'r', 'l'], rows)}`;
   },
   nesting() {
     const t = P.adversarial_time_ms, items = byName(R.items.adversarial_shapes.first);
