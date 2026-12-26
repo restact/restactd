@@ -83,7 +83,7 @@ for the feature registry.
 
 | Token | What it enables | When it is on | Guide |
 |---|---|---|---|
-| `object-policy` | An object carries a `$policy` record governing read, write and delete. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `object-policy` | An object carries a `$policy` record governing read, write, delete and publish. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `object-access-read` | `GET /act/<object>?meta=access` returns the caller's own `read`, `write`, `delete` and `manage` decisions for the object. | **default** | [HTTP API](../http-api.md) |
 | `object-policy-read` | `GET /act/<object>?meta=policy` returns the policy only to whoever may set it: the object's owner, or the governing anchor's owner under inheritance. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `property-inheritance` | A declared property can inherit its value from an ancestor path. | **default** | [Store and query object data](../guides/object-data.md) |
@@ -108,7 +108,7 @@ for the feature registry.
 |---|---|---|---|
 | `lifecycle-hooks` | A committed `PUT` or `DELETE` runs the object's `onCreate`, `onChange` or `onDelete` verb. | **default**; off with `RESTACT_LIFECYCLE_HOOKS=off` | [Lifecycle hooks](../guides/lifecycle-hooks.md) |
 | `event-subscriptions` | A verb can publish events and a client can tail a topic over Server-Sent Events. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
-| `event-publish-policy` | The owner of an object says who may publish to its topic, with the `publish` list of `$policy`. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
+| `event-publish-policy` | The `publish` list of an object's `$policy`, with `code:` entries, decides who publishes to its topic. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Who may publish to a topic](../http-api.md#who-may-publish-to-a-topic) |
 | `verb-subscriptions` | A registered subscription runs a verb when an event arrives on a topic. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
 | `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. The headers are sent only while this token is advertised, never beyond it. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |

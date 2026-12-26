@@ -289,11 +289,11 @@ Boundaries:
 - **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /act` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs, and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
   through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
-  - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), set only by the object's
+  - `$policy` — a `{read, write, delete, publish}` baseline policy (canonical matchers; [`publish`](#who-may-publish-to-a-topic) also takes `code:` entries), set only by the object's
     owner (the governing anchor's owner under inheritance, including for a descendant that is itself a governing anchor: a nested anchor's policy is managed by the anchor above it, not by its own owner; an ownerless object is owned by `anonymous`), who needs no `write`
     grant for it. A caller who may read the object and is not the owner gets `403`; one who may not read it gets `404`. Read it back with `GET /act/<obj>?meta=policy` (the **effective** policy +
     `$owner`, answered only to whoever may set `$policy`; any other caller, an anonymous caller once authentication is configured, or a missing object is
-    `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty). The `?meta=policy` response carries no `ETag`: the effective view can change without the object's tag changing (an anchor's policy, the defaults). To edit a policy without losing a race, `GET /act/<obj>` and keep its `ETag`, then `GET /act/<obj>?meta=policy&raw=1`, then `PUT` the new `$policy` (or `"$policy": null`) with `If-Match: <that ETag>`, and on `412` start again. Read the tag first: one read after the policy could describe a later policy than the one you edited.
+    `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty). The effective view shows the `publish` list that governs, the server's default included, and leaves it out while eventing is disabled; `raw=1` shows only a stored list. The `?meta=policy` response carries no `ETag`: the effective view can change without the object's tag changing (an anchor's policy, the defaults). To edit a policy without losing a race, `GET /act/<obj>` and keep its `ETag`, then `GET /act/<obj>?meta=policy&raw=1`, then `PUT` the new `$policy` (or `"$policy": null`) with `If-Match: <that ETag>`, and on `412` start again. Read the tag first: one read after the policy could describe a later policy than the one you edited.
     `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy or the defaults. It needs the authority a `$policy` rewrite needs, and is refused on a secrets-mount slot (`422` `invalid-input`), under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
     A creating `PUT` at a secrets-mount path may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged): otherwise `400` `invalid-input`, and nothing is created. Without a `$policy` it is born owner-only; the owner widens it afterwards with an ordinary `$policy` write. The value itself is written by [`seal`](#the-secrets-mounts-seal-verb).
   - `GET /act/<obj>?meta=provenance` (feature `object-provenance`) returns
@@ -677,7 +677,71 @@ one JSON object with no top-level member whose name starts with `$` (else `inval
 (else `invalid-input`, `422` from a verb); the stored data, stamp included, is at most `RESTACT_EVENT_MAX_DATA_BYTES`, and one
 invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over either being `413 payload-too-large`
 with nothing stored or broadcast. A verb that publishes to a topic
-others read thereby discloses its deployed route to them. See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
+others read thereby discloses its deployed route to them. The object's owner also has to admit the publish
+([Who may publish to a topic](#who-may-publish-to-a-topic)). See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
+
+### Who may publish to a topic
+
+With eventing enabled, the server advertises `event-publish-policy`, and the owner of an object decides who
+publishes to its topic. The `event` grant alone does not allow a publish. The list is the `publish` member of the
+object's `$policy`, beside `read`, `write` and `delete`. Whoever may set `$policy` writes it, and a verb never
+does.
+
+```json
+{"$policy": {"read": ["public"], "publish": ["code:owner"]}}
+```
+
+A publish is admitted when any entry admits it. The list has 1 to 64 entries, and a value in an entry has at most
+512 bytes.
+
+| Entry | Admits |
+|---|---|
+| `public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:`, `prop:` | the principal the publishing frame runs as, judged as in `write` |
+| `code:owner` | code written by the object's owner, whoever runs it |
+| `code:sub:<id>` | code written by that subject, whoever runs it |
+| `{"code": …, "verb": …}` | that code, deployed at that route |
+| `{"code": …, "principal": …}` | that code, run as that principal |
+
+- **The principal** is the caller, the verb's owner under `runs_as=owner`, or the registrant for a hook, a schedule
+  or a subscription. Only the caller's own frame carries roles, groups, scopes and claims, so `group:team` does not
+  admit a hook whose registrant is in the team.
+- **`prop:`** compares the stored value, so whoever may write that property decides who publishes.
+- **`code:`** matches when the named subject owns the running verb definition and wrote its current code with their own
+  full credential. A composed verb is judged as itself. Code that a write-share holder or a delegated credential saved
+  does not match until the owner saves it again, and neither does a verb whose owner an operator changed. A verb that
+  `anonymous` owns counts as written by its owner until a named principal replaces its code. A native verb never
+  matches. `code:` is `400` in every other list.
+- **An entry object** has `code`, which is `owner` or `sub:<id>`, and `verb`, `principal` or both. It admits a publish
+  when every member matches. `verb` is one route, such as `rooms/{id}:say`, with no `*`; the name of a path parameter
+  does not matter. A route where nothing is deployed is accepted and matches nothing.
+
+An empty list, an entry of no form above, an unknown member, `code` on its own and a value over the cap are `400`
+`invalid-input`, and nothing is stored.
+
+**Without a list,** the server's default applies, `["owner", "code:owner"]`: the owner may publish through any verb
+they run, and code the owner wrote may publish whoever runs it. An operator sets another default with
+[`RESTACT_EVENT_PUBLISH_DEFAULT`](configuration.md#eventing-lifecycle--object-features). An owner's list replaces the
+default, so it can admit more or fewer than the default does.
+
+**Which policy governs.** The object's own `$policy`. An object without one takes the policy of the nearest marked
+anchor under `RESTACT_POLICY_INHERITANCE`, and `owner` then means the anchor's owner. An object with its own
+`$policy` and no `publish` takes the default, not the anchor's list. A path with nothing stored and no anchor has no
+owner, so `owner` and `code:owner` match nobody there: create the object before a verb publishes to it. Where no
+anchor governs, an object the publishing verb has written and the server has not stored yet belongs to the principal
+the verb runs as. Write before you publish; a verb it composes may not see that write.
+
+**A refused publish** is an error the verb can handle. The event is not stored, counted or delivered, and it fires
+nothing. A principal that may read the object gets `403` `forbidden`, "may not publish to this topic". One that may not
+is refused as the same publish with nothing stored at the path would be, `forbidden` or `404` `not-found`. Where that
+publish would be admitted, the answer is `404` `not-found`, which shows that something is stored there. A `$policy`
+the server cannot read is `503` `unavailable`.
+
+The list governs what verbs publish. It does not apply to the server's own events (`onCreate`, `onChange`,
+`onDelete`, `gap` and the `@host` topics), and it does not decide who reads a stream. An event that an HTTP verb or
+an isolated verb still holds when the list changes is withheld. With `RESTACT_DISABLE_EVENTS` set, the token is not
+advertised, and the list is stored but not judged.
+
+[Schedules and subscriptions](guides/schedules.md#who-can-publish-to-a-topic) has a worked chat room.
 
 ## Management plane
 

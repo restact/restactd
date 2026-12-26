@@ -60,7 +60,10 @@ declare function log(...data: unknown[]): void;
 declare function compose(verb: string): string;
 declare function compose(verb: string, input: string): string;
 
-/** Publish an event on a topic. The verb needs the event grant. `data` is sent as text. */
+/**
+ * Publish an event on a topic, an object path. The verb needs the event grant, and the object's publish list (without
+ * one, the server's default) must admit it. `data` is sent as text.
+ */
 declare function publish(topic: string, name: string): void;
 declare function publish(topic: string, name: string, data: string): void;
 
