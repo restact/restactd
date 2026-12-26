@@ -3996,6 +3996,12 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
+        {
+            let Some(d) = self.data.as_ref() else { return Ok(None) };
+            if !self.ctx.bound_read_allowed(&d.object_path, &d.instance_attrs, &self.principal, &name)? {
+                return Ok(None);
+            }
+        }
         // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
         // included) so repeated gets agree and do not re-walk. One that does not fit is resolved again each time.
         // A frame on lent authority remembers none (ADR-0112).

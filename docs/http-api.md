@@ -1011,8 +1011,8 @@ that cannot take its lock, is `503` `unavailable` with `Retry-After: 1`. That co
 could not be read. A write refused because one of the store's files is damaged (an operator restores it from a
 backup) is a `503` with no `Retry-After`, except that one refused because a `readers:` rule could not be
 checked carries it; a damaged PostgreSQL record is answered like a failed read, with it. Stored code that is missing or damaged is not a store fault.
-`GET …:verb/code` then answers `404` for a component, and for a source verb returns the runner component in place
-of the lost source. A rollback to such code is `409` `conflict`. So is a policy write on a component whose current
+`GET …:verb/code` then answers `404` `not-found`, "no code stored" for a component and "no source stored" for a
+source verb, whose `Accept: application/wasm` still returns the runner component. A rollback to such code is `409` `conflict`. So is a policy write on a component whose current
 code is lost; a props write on a component, and a policy write on a source verb, are a `503` with no `Retry-After`.
 
 † **Conditional management (feature `verb-conditional-requests`).** `code`, `policy` and
@@ -1026,7 +1026,7 @@ write to a verb, and every `POST /act/modules` to the same exact path pattern an
 path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
 facet cannot both succeed and a policy write is never lost to a concurrent re-upload. On PostgreSQL the step is cluster-wide: it
 holds a `verb:`-namespaced advisory lock, and re-reads the route from the store before the gate, precondition and write;
-if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written (only the failed re-read carries `Retry-After: 1`). When the stored code is missing or damaged, the verb's owner can still replace the code, roll it back or delete the verb, and an operator can delete a root-scope verb; send that write without `If-Match`, because a tag read before the loss may no longer match. A write to an
+if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written (only the failed re-read carries `Retry-After: 1`). When the stored code is missing or damaged, the verb's owner can still replace the code, roll it back or delete the verb, and an operator can delete a root-scope verb; send that write without `If-Match` or with `If-Match: *`, which matches every verb that exists, because a tag read before the loss may no longer match. A write to an
 instance path of a wildcard verb is authorized against the definition the store holds, not this node's possibly stale copy; if its
 exact key was deleted while the write waited for the lock, the answer is `503` and nothing is written. A stored definition this node cannot load fails the write only if it could be the one that resolves, and then the `503` says an operator must repair it (a transient read error says to retry). `PUT …/props` takes one
 lock per number of path segments on every backend, and on PostgreSQL its check for [overlapping declarations](#overlapping-declarations)

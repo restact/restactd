@@ -13,7 +13,8 @@ truthful.
 - `README.md`, `CLAUDE.md`, `cli/CLAUDE.md`, `docs/**` (notably `docs/http-api.md`,
   `docs/configuration.md`, `docs/architecture.md`, `docs/development.md`).
 - `spec/decisions/*.md` (ADRs) — write a new numbered ADR for any non-obvious decision that isn't
-  already recorded; amend an existing one with a dated amendment section rather than rewriting it.
+  already recorded; in an existing one, change the stale sentence
+  itself so the text states current facts only; approvals go in the PR body.
 - `plugins/**/references/*.md` cheat-sheets — edit the canonical source, run `make plugins-sync`,
   and edit the distilled sheet or add a `Plugins-Reviewed:` commit trailer after reviewing it
   (`plugins/tools/check-sources-reviewed.sh`). Never hand-edit a vendored copy.

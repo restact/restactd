@@ -1263,6 +1263,40 @@ fn a_missing_name_is_walked_for_once(store: &dyn Fn() -> Arc<dyn Store>) {
     assert!(second < first, "the second get read {second} records, the first {first}");
 }
 
+/// A caller the bound object's own gate refuses gets no value, and no ancestor is read for one.
+#[test]
+fn a_refused_bound_get_reads_no_ancestor() {
+    for (read, want) in [("public", Some(Value::from("held"))), ("owner", None)] {
+        let r = rig(Arc::new(MemStore::new()), Subject::Public);
+        r.put(&r.at(1), &[("p", "held")]);
+        let leaf = r.at(3);
+        r.put(&leaf, &[("$policy", &policy_json(false, read))]);
+        let mut st = bound_frame(&r, &leaf, &[]);
+        let from = r.fs.get_attrs_log().len();
+        assert_eq!(st.get_value("p".into()).expect("get"), want, "leaf readable by {read}");
+        let log = r.fs.get_attrs_log()[from..].to_vec();
+        assert_eq!(log.contains(&r.at(1)), want.is_some(), "leaf readable by {read}: {log:?}");
+    }
+}
+
+/// A child that `shape` lists for an inherited value alone puts the value's holder in the read set.
+#[test]
+fn shape_records_the_holder_a_listed_child_depends_on() {
+    for (read, listed) in [(Subject::Public, true), (Subject::Owner, false)] {
+        let r = rig(Arc::new(MemStore::new()), read);
+        r.put(&r.at(1), &[("p", "held")]);
+        // `at(2)` stores nothing, so only its child can need the holder.
+        r.put(&r.at(3), &[]);
+        let ctx = Arc::new(crate::request::RequestContext::new("GET", Vec::new()));
+        let shape = crate::request::with_request(ctx.clone(), || {
+            r.exec.ctx.object_shape_checked_until(&r.at(2), &bob(), None).expect("shape")
+        });
+        assert_eq!(shape.children, if listed { vec![r.at(3)] } else { vec![] }, "listed: {listed}");
+        let (paths, _) = ctx.read_paths();
+        assert_eq!(paths.contains(&r.at(1)), listed, "listed: {listed}, read set {paths:?}");
+    }
+}
+
 /// A value too large to keep takes none of the room later values are kept in.
 fn a_value_not_kept_takes_no_room(store: &dyn Fn() -> Arc<dyn Store>) {
     let _bound = LimitOverride::set(SMALL_BOUND);

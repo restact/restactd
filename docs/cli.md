@@ -33,7 +33,7 @@ The examples below use a host on the default address, `http://127.0.0.1:8080`.
 | `restact put PATH [FILE] [--content-type T] [--if-match ETAG] [--write-scope P]... [--write-scope-none]` | Store a file (or stdin) as an object. |
 | `restact rm PATH [--yes] [--write-scope P]... [--write-scope-none]` | Remove an object, or a verb when the path is `ROUTE:VERB`. |
 | `restact history ROUTE:VERB` | List a verb's superseded versions. |
-| `restact rollback ROUTE:VERB --to N\|HASH [--yes]` | Restore an earlier version of a verb's code. |
+| `restact rollback ROUTE:VERB --to N\|HASH [--yes]` | Restore an earlier version of a verb's code. Refused if the code changes meanwhile, except that when the server lost the stored code it warns that it cannot detect such a change. |
 | `restact events tail PATH [--after ID]` | Follow an object's event stream. |
 | `restact admin reset --yes` | Wipe all tenant state. |
 | `restact admin checkpoint` | Ask the server for a durable checkpoint. |
