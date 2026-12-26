@@ -1900,6 +1900,7 @@ impl ProcessExecutor {
         }
         // Held to the hooks' verdict before anything of the reply is published or returned (ADR-0229).
         let mut unjudged: Option<InvokeError> = None;
+        let mut judged_type: Option<String> = None;
         if let (Some(site), Some(body), None) = (&site, &ok_body, &breach) {
             let checked = match http.as_deref().filter(|r| r.rules.is_some()).and_then(|r| r.answer.as_ref()) {
                 Some(a) => {
@@ -1911,14 +1912,17 @@ impl ProcessExecutor {
                     site.check_reply(body, media.as_deref(), None)
                 }
             };
-            if let Err(e) = checked {
-                // The worker may have committed, so the edge accepts its claim rather than releasing it.
-                crate::request::mark_unknown_outcome();
-                events_allowed = false;
-                if let Some(run) = &mut http {
-                    run.answer = None;
+            match checked {
+                Ok(t) => judged_type = t,
+                Err(e) => {
+                    // The worker may have committed, so the edge accepts its claim rather than releasing it.
+                    crate::request::mark_unknown_outcome();
+                    events_allowed = false;
+                    if let Some(run) = &mut http {
+                        run.answer = None;
+                    }
+                    unjudged = Some(e);
                 }
-                unjudged = Some(e);
             }
         }
         // A reply whose events are not allowed still carries the host's own `onDelete` boundaries: the worker's
@@ -2115,7 +2119,8 @@ impl ProcessExecutor {
         }
         // The type the response is served with is the effective one of the definition the worker RAN.
         if let Some(ctx) = crate::request::current() {
-            ctx.record_ran_produces(http_produces.unwrap_or_else(|| resp.ran_produces.clone()));
+            let ran = http_produces.unwrap_or_else(|| resp.ran_produces.clone());
+            ctx.record_ran_produces(judged_type.or(ran));
         }
         if let Some(e) = unjudged {
             (Err(e), consumed, WorkerExit::Ok, None)
@@ -10778,35 +10783,43 @@ mod tests {
         }
 
         #[test]
-        fn an_http_verb_called_with_no_http_entry_is_held_to_its_bytes_and_type_cases() {
-            fn ran(kind: SiteKind, served: &str) -> Result<Vec<u8>, InvokeError> {
+        fn an_http_verb_called_with_no_http_entry_is_held_to_its_bytes_cases() {
+            /// The reply, and the type recorded for it. The hooks are shown `a,b` as `text/csv`.
+            fn ran(kind: SiteKind, body: &[u8], says: &str) -> (Result<Vec<u8>, InvokeError>, Option<String>) {
                 let mut shown = head(kind, "text/csv");
                 shown.route = "any:hv".to_string();
                 if kind == SiteKind::Response {
                     (shown.status, shown.headers) = (Some(200), Some(Vec::new()));
                 }
-                let frames = [judge(&shown, b"a,b"), ok_reply(b"a,b", served)];
+                let frames = [judge(&shown, b"a,b"), ok_reply(body, says)];
                 let (pe, _d) = sited(&checked(&Seen::default(), true), &frames, STAY);
                 stored(&pe, "hv", |dv| {
                     dv.http = Some(Default::default());
                     dv.produces = Some("text/plain".to_string());
                 });
-                call(&pe, "any:hv", VerbKind::Action)
+                let ctx = Arc::new(crate::request::RequestContext::new("POST", Vec::new()));
+                let got = crate::request::with_request(ctx.clone(), || call(&pe, "any:hv", VerbKind::Action));
+                (got, ctx.ran_produces())
             }
-            fn the_accepted_answer_is_served() {
-                assert_eq!(ran(SiteKind::Response, "text/csv").expect("accepted"), b"a,b");
+            fn the_type_is_the_one_the_hooks_were_shown() {
+                // A worker reports the declared type; no word of its own is recorded either.
+                for says in ["text/plain", "text/html"] {
+                    let (got, recorded) = ran(SiteKind::Response, b"a,b", says);
+                    assert_eq!(got.expect("accepted"), b"a,b", "{says}");
+                    assert_eq!(recorded.as_deref(), Some("text/csv"), "{says}");
+                }
             }
-            fn another_media_type_fails() {
-                let got = ran(SiteKind::Response, "text/plain");
+            fn other_bytes_fail() {
+                let (got, _) = ran(SiteKind::Response, b"a,c", "text/plain");
                 assert!(is_500(&got), "{got:?}");
             }
             fn a_frame_of_the_verbs_method_kind_fails() {
-                let got = ran(SiteKind::Action, "text/csv");
+                let (got, _) = ran(SiteKind::Action, b"a,b", "text/csv");
                 assert!(is_500(&got), "{got:?}");
             }
             crate::tests::test_support::run_cases!(
-                the_accepted_answer_is_served,
-                another_media_type_fails,
+                the_type_is_the_one_the_hooks_were_shown,
+                other_bytes_fail,
                 a_frame_of_the_verbs_method_kind_fails,
             );
         }

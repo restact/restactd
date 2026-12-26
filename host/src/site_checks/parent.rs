@@ -79,8 +79,9 @@ enum Root {
 struct Accepted {
     len: usize,
     sha256: String,
-    /// `None` for an HTTP verb's answer that serves no type of its own.
-    media_type: Option<String>,
+    media_type: String,
+    /// An HTTP verb called without an HTTP entry: the worker reports the declared type, not the one the verb chose.
+    chose_type: bool,
     status: Option<u16>,
     headers: Option<Vec<(String, String)>>,
 }
@@ -169,16 +170,14 @@ impl<'a> ParentSite<'a> {
         }
         // Kept of a root's answer to hold the reply to it.
         let root_answer = head.root.then_some(&judged).and_then(|judged| {
-            let (media_type, status, headers) = match judged {
+            let (chose_type, status, headers) = match judged {
                 Judged::Error { .. } => return None,
-                Judged::Response(a) if self.asked.http.is_some() => {
-                    (Some(served), Some(a.status), Some(a.headers.clone()))
-                }
-                // An HTTP verb called without an HTTP entry serves its bytes and their type only.
-                Judged::Response(_) | Judged::Function | Judged::Action => (Some(served), None, None),
+                Judged::Response(a) if self.asked.http.is_some() => (false, Some(a.status), Some(a.headers.clone())),
+                Judged::Response(_) => (true, None, None),
+                Judged::Function | Judged::Action => (false, None, None),
             };
             let (len, sha256) = (bytes.len(), crate::store::sha256_hex(&bytes));
-            Some(Accepted { len, sha256, media_type, status, headers })
+            Some(Accepted { len, sha256, media_type: served, chose_type, status, headers })
         });
         let deadline = hook_deadline(head.left_ms, kill_at);
         let registry = self.registry.clone();
@@ -313,13 +312,13 @@ impl<'a> ParentSite<'a> {
     }
 
     /// Whether the hooks accepted exactly this reply for the root. `http` is the status and header fields of an HTTP
-    /// verb's answer.
+    /// verb's answer. The type it returns is the one to record in place of the worker's.
     pub(crate) fn check_reply(
         &self,
         bytes: &[u8],
         media_type: Option<&str>,
         http: Option<(u16, &[(String, String)])>,
-    ) -> Result<(), InvokeError> {
+    ) -> Result<Option<String>, InvokeError> {
         let served = crate::invoke::served_media_type(media_type);
         let sent_as = media_type.unwrap_or("application/octet-stream");
         let unpreparable = !self.asked.preparable
@@ -335,7 +334,7 @@ impl<'a> ParentSite<'a> {
                     _ => false,
                 };
                 fields
-                    && a.media_type.as_deref().is_none_or(|m| m == served)
+                    && (a.chose_type || a.media_type == served)
                     && a.len == bytes.len()
                     && a.sha256 == crate::store::sha256_hex(bytes)
             }
@@ -343,7 +342,10 @@ impl<'a> ParentSite<'a> {
             Root::NotAccepted => false,
         };
         if same {
-            return Ok(());
+            return Ok(match &self.root {
+                Root::Accepted(a) if a.chose_type => Some(a.media_type.clone()),
+                _ => None,
+            });
         }
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_WORKER,

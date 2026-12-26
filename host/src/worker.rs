@@ -579,14 +579,6 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                                     (None, Some(e), _) => (Err(e), 0, None, None, false, true),
                                     (None, None, None) => {
                                         let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
-                                        // An HTTP verb run with no HTTP entry may set its response's type, and the
-                                        // parent holds the reply to the type the site checks were shown.
-                                        let p = match exec.site_checks() {
-                                            Some(_) if exec.is_http_verb(&req.root) => {
-                                                crate::request::current().and_then(|c| c.response_content_type()).or(p)
-                                            }
-                                            _ => p,
-                                        };
                                         (r, f, p, None, false, false)
                                     }
                                     (None, None, Some(h)) => {

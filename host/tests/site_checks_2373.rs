@@ -464,7 +464,11 @@ fn matrix_natives(mut b: HostBuilder) -> HostBuilder {
         "GET",
         "/x/{tag}",
         Arc::new(|rc: RouteContext| {
-            let route = if rc.path.ends_with("/no") { "f/no:f" } else { "f/ok:f" };
+            let route = match rc.path.rsplit('/').next() {
+                Some("no") => "f/no:f",
+                Some("typed") => "xt/ok:h",
+                _ => "f/ok:f",
+            };
             let text = match rc.exec.invoke(route, None, rc.caller(), Vec::new()) {
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(e) => format!("{}|{}", e.code, e.message),
@@ -1185,6 +1189,16 @@ fn invoke_from_a_route(port: u16) -> Vec<String> {
     }
     if no.contains(MARKER) || !no.contains("result-refused|") {
         wrong.push(format!("core.invoke: {no}"));
+    }
+    // With no HTTP entry the server is told the declared type, while the check is shown the one the verb chose.
+    let typed = format!(
+        "function handle(i){{ return {{headers: {{'content-type': 'text/csv'}}, body: {}}}; }}",
+        js_string(WORD)
+    );
+    deploy(port, "xt/ok:h", "kind=action&http=true&produces=text/plain&http_produces=text/csv", &typed);
+    let typed = said("typed");
+    if !typed.contains(WORD) {
+        wrong.push(format!("core.invoke of a verb that chooses its type: {typed}"));
     }
     wrong
 }
