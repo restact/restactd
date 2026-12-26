@@ -1051,15 +1051,14 @@ fn is_depth(a: &str) -> bool {
 }
 
 /// Holds the three answers to the rule: alike, except where the free path lets the caller act, and past the
-/// limit every creating write gets the depth answer. With no ancestor rule a row with no owner is its first
-/// writer's to take, so a write of it may go through.
+/// limit every creating write gets the depth answer. A row with no owner obeys its own rule, so it answers as an
+/// owned one does.
 fn judge(cell: &str, above: Above, segments: usize, creates: bool, got: &[String; 3], failures: &mut Vec<String>) {
     let [absent, owned, ownerless] = got;
-    let taken = above == Above::Nothing && (ownerless.starts_with("ok") || ownerless.contains("precondition-failed"));
     let alike = if segments == OVER && creates {
-        is_depth(absent) && is_depth(owned) && (is_depth(ownerless) || taken)
+        is_depth(absent) && is_depth(owned) && is_depth(ownerless)
     } else {
-        (absent == owned || (above == Above::Nothing && absent.starts_with("ok"))) && (owned == ownerless || taken)
+        (absent == owned || (above == Above::Nothing && absent.starts_with("ok"))) && owned == ownerless
     };
     if !alike {
         failures.push(format!("{cell}:\n    absent    {absent}\n    owned     {owned}\n    ownerless {ownerless}"));
@@ -1389,8 +1388,7 @@ fn a_store_fault_during_a_removal_is_answered_past_the_limit_as_within_it() {
     }
 }
 
-/// A write that is also over the parsed-size cap is answered by the depth limit first, stored or not. With no
-/// ancestor rule an ownerless row is the writer's to take, so its write gets as far as the cap.
+/// A write that is also over the parsed-size cap is answered by the depth limit first, stored or not.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_over_the_parsed_cap_past_the_limit_is_answered_alike() {
     let big = records(crate::tests::object_parsed_cap_tests::OVER).to_string();
@@ -1433,12 +1431,7 @@ async fn a_write_over_the_parsed_cap_past_the_limit_is_answered_alike() {
                         // Control: the value is over the cap.
                         above != Above::Nothing || capped(&absent)
                     } else {
-                        is_depth(&absent) && is_depth(&owned) && {
-                            // As in `judge`: a compare-and-swap by a non-reader fails its precondition.
-                            is_depth(&ownerless)
-                                || (above == Above::Nothing
-                                    && (capped(&ownerless) || ownerless.contains("precondition-failed")))
-                        }
+                        is_depth(&absent) && is_depth(&owned) && is_depth(&ownerless)
                     };
                     if !held {
                         failures.push(format!(

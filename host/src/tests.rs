@@ -713,6 +713,9 @@ pub(crate) mod policy_list_tests;
 // `prop:` over a list, and the write ban on a list the object's own `$policy` names (ADR-0042).
 #[cfg(test)]
 pub(crate) mod member_list_tests;
+/// An object with a `$policy` and no `$owner` obeys its own rule (ADR-0111).
+#[cfg(test)]
+pub(crate) mod ownerless_policy_tests;
 // The write core's `$policy` rule, as an embedder's route meets it.
 #[cfg(test)]
 pub(crate) mod policy_core_tests;

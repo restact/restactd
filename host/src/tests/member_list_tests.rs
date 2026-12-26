@@ -23,7 +23,7 @@ use crate::InvocationError;
 type Mid = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 /// `(code, message)` of one command: `("ok", "")` or the refusal.
-type Outcome = (String, String);
+pub(crate) type Outcome = (String, String);
 
 fn line(r: Result<(), InvocationError>) -> String {
     match r {
@@ -51,6 +51,7 @@ fn interpreter(mid: Mid) -> NativeHandler {
                 "setatj" => line(ctx.set_value_at(a(1), a(2), &j(3))),
                 "subat" => line(ctx.set_subject_at(a(1), a(2))),
                 "rmat" => line(ctx.remove_at(a(1), a(2))),
+                "delat" => line(ctx.delete_at(a(1))),
                 "query" => match ctx.query(a(1), None, false, None, 100, None) {
                     Ok((rows, _)) => rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>().join(";"),
                     Err(e) => format!("ERR:{}:{}", e.code, e.message),
@@ -86,18 +87,18 @@ fn declared() -> Vec<PropertyDef> {
 }
 
 /// alice owns every object and the native verb `<root>/{id}:run`; bob is the second writer.
-struct Nat {
-    fx: Fx,
+pub(crate) struct Nat {
+    pub(crate) fx: Fx,
     mid: Mid,
-    alice: String,
-    bob: String,
+    pub(crate) alice: String,
+    pub(crate) bob: String,
 }
 
 fn consenting(sub: &str) -> String {
     token_with(sub, json!({ "scope": CONSENT_SCOPE }))
 }
 
-fn native(store: Arc<dyn Store>, atomic: bool) -> Nat {
+pub(crate) fn native(store: Arc<dyn Store>, atomic: bool) -> Nat {
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_atomic_invocation(atomic);
     exec.set_policy_inheritance(true);
@@ -114,7 +115,7 @@ fn native(store: Arc<dyn Store>, atomic: bool) -> Nat {
     Nat { fx, mid, alice: consenting("alice"), bob: consenting("bob") }
 }
 
-fn outcome_of(status: StatusCode, text: &str) -> Outcome {
+pub(crate) fn outcome_of(status: StatusCode, text: &str) -> Outcome {
     if status.is_success() {
         return guest::split(text.lines().last().unwrap_or_default());
     }
@@ -135,12 +136,12 @@ impl Nat {
         (r.status, r.text())
     }
 
-    async fn run(&self, who: &str, path: &str, ops: &str) -> Outcome {
+    pub(crate) async fn run(&self, who: &str, path: &str, ops: &str) -> Outcome {
         let (status, text) = self.run_text(who, path, ops).await;
         outcome_of(status, &text)
     }
 
-    async fn seed(&self, path: &str, policy: &Value, members: Value) {
+    pub(crate) async fn seed(&self, path: &str, policy: &Value, members: Value) {
         let mut body = members;
         body["$policy"] = policy.clone();
         self.fx.must_put(&self.alice, path, &body.to_string()).await;
@@ -195,7 +196,7 @@ impl Nat {
     }
 }
 
-fn none_failed(failed: Vec<String>) {
+pub(crate) fn none_failed(failed: Vec<String>) {
     assert!(failed.is_empty(), "{} case(s) failed:\n{}", failed.len(), failed.join("\n"));
 }
 

@@ -357,11 +357,7 @@ async fn over_a_cap(channels: &[Channel]) {
                                 assert_eq!(published(&r, &absent), 0, "{cell}: published at the absent path");
                             }
 
-                            // Without a private ancestor a row with no owner is the writer's to take.
-                            let mut rows = vec![("owned", &owned, &at_owned)];
-                            if above == Above::Private {
-                                rows.push(("ownerless", &ownerless, &at_ownerless));
-                            }
+                            let rows = [("owned", &owned, &at_owned), ("ownerless", &ownerless, &at_ownerless)];
                             for (what, path, row) in rows {
                                 let got = send(&r, &bob, &home, channel, path, &members, false).await;
                                 if !over && above != Above::Private {
