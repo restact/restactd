@@ -26,6 +26,7 @@ oidc-test.sh 36 0
 pairwise-identity-test.sh 337 1
 parent-dumpable-test.sh 91 4
 postgres-test.sh 789 9
+publish-policy-test.sh 350 2
 py-parity-test.sh 322 2
 query-test.sh 311 5
 quota-deploy-test.sh 63 0

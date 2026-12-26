@@ -23347,6 +23347,10 @@ async fn sse_live_crlf_named_cases() {
 
 fn native_publish_probe_408() -> WasmtimeExecutor {
     let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    // The topic object, owned by the anonymous principal the native verb runs as.
+    let topic: crate::store::Attrs =
+        [("k".to_string(), "v".into()), ("$owner".to_string(), "anonymous".into())].into_iter().collect();
+    store.put_attrs("room/408n", &topic).expect("store the topic object");
     let exec = WasmtimeExecutor::new(store).expect("build");
     // Publishes `{"name": ...}` (a JSON string) on topic `room/408n`; answers the
     // error code, or "ok".

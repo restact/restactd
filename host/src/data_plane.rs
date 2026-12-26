@@ -532,6 +532,10 @@ pub(crate) fn meta_op(
                     if let Some(src) = source {
                         body["source"] = serde_json::Value::String(src);
                     }
+                    // The executor decides whether a list is shown (ADR-0223 D10).
+                    if let Some(publish) = rec.publish {
+                        body["publish"] = serde_json::json!(publish);
+                    }
                     body
                 };
                 json_response(StatusCode::OK, body)

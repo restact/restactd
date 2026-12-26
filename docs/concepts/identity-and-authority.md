@@ -104,7 +104,7 @@ the exact rule and examples.
 
 ## Policies and matchers
 
-Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write` and `delete`. A request is allowed if any matcher in the list admits the principal.
+Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write`, `delete` and `publish`. A request is allowed if any matcher in the list admits the principal.
 
 | Matcher | Admits |
 |---|---|
@@ -125,6 +125,11 @@ it by setting `exec=public` at deployment or editing its [policy](../http-api.md
 Set `$policy.read` to restrict reads, even if the verb that uses the data is private. Undeclared
 properties follow the effective object policy. Property ACLs can narrow access further, and
 `final` makes a property write-once. See [the data plane](../http-api.md#data-plane-the-noun).
+
+`publish` decides who publishes events to the object's topic. It can name the code that publishes as well as the
+principal it runs as: `code:owner` admits verbs the object's owner wrote, whoever runs them. Without a list, only the
+owner and the owner's code may publish, unless the operator sets another default. See
+[Who may publish to a topic](../http-api.md#who-may-publish-to-a-topic).
 
 A caller can ask what it may do with an object before trying: `GET /act/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)).
 

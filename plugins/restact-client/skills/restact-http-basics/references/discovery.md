@@ -44,7 +44,7 @@ owner-only, `403` for others).
 
 | Field | Acting on it |
 |---|---|
-| `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together; `conditional` = per-key last-writer-wins |
+| `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together, but overlapping read-then-write calls can still lose an update; `conditional` = per-key last-writer-wins |
 | `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns and may write — `PUT /act/<obj>` first, then deploy, else `409`. `implicit`: independent planes |
 | `accessorDispatch` | when true, bare-object CRUD may dispatch to accessor verbs (`:get`/`:list`/`:update`/`:set`/`:create`/`:delete`) instead of serving stored data |
 | `lifecycleHooks` | when true, data-plane PUT/DELETE fire a deployed `onCreate`/`onChange`/`onDelete` hook |
@@ -86,6 +86,7 @@ owner-only, `403` for others).
 | `active-properties` / `bare-path-accessor-dispatch` / `set-list-accessors` | accessor-verb dispatch details |
 | `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |
 | `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /act/subscriptions` |
+| `event-publish-policy` | `$policy.publish` and its `code:` entries decide who publishes to an object's topic; absent with eventing off |
 | `verb-subscriptions-read-gate` | subscriptions need `read` on the topic at registration and every delivery (`404`/`403` refusals) |
 | `delegated-tokens` | grants API `/act/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /act/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens), with `restact_bound_by`: `[{id, expires_at}]` for the grants binding it (at most 16, latest expiry first) |
 | `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /act/tokens/grants/redeem` |
