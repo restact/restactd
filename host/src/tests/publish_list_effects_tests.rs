@@ -7,9 +7,10 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -26,7 +27,7 @@ use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, Backend, Scratch, SECRET};
 use crate::tests::replay_floor_tests::{Cur, Fx, Stream};
 use crate::tests::require_artifact::{missing, Artifact};
-use crate::wasm_exec::WasmtimeExecutor;
+use crate::wasm_exec::{InvocationError, NativeCtx, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 const JS_RUNNER: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_RUNNER: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
@@ -35,6 +36,10 @@ const FEATURE: &str = "event-publish-policy";
 const CLOSED: &str = "forbidden|may not publish to this topic";
 /// Longer than any test runs, so a subscription fires at most once.
 const LONG_GAP_MS: u64 = 600_000;
+/// The wall limit of every verb here, so a held call has time for the change.
+const WALL_MS: u64 = 30_000;
+/// What `PAUSE` logs before the flag's path.
+const PAUSED: &str = "paused at ";
 
 /// Runs a JSON list of steps and answers one line per step: `ok`, what a composed verb returned, or
 /// `<code>|<detail>` of the error it caught. `raw` publishes without catching.
@@ -65,12 +70,23 @@ function invoke(i) {
   }
   return JSON.stringify(out);
 }
+function handle(i) { return { status: 200, body: invoke(i) }; }
 "#;
 
 /// Says on the flag object named by the input that the call got here, and returns once the test lets it go on.
 const MEET: &str = r#"
 function invoke(i) {
   obj.setAt(i, "started", "1");
+  while (String(obj.getAt(i, "go") || "") !== "1") {}
+  return "met";
+}
+"#;
+
+/// `MEET` for an HTTP verb under isolation, which composes functions only. A function may not write, so it says that the
+/// call got here in the worker's log.
+const PAUSE: &str = r#"
+function invoke(i) {
+  log("paused at " + i);
   while (String(obj.getAt(i, "go") || "") !== "1") {}
   return "met";
 }
@@ -167,8 +183,52 @@ struct World {
     bus: Arc<EventBus>,
     store: Arc<dyn Store>,
     fault: Option<Arc<FaultStore>>,
+    gate: Arc<Gate>,
+    /// What the workers write to stderr.
+    log: Option<PathBuf>,
     _scratch: Option<Scratch>,
     _dir: Option<tempfile::TempDir>,
+}
+
+/// Holds the native function `pause`, by the flag it was called with, until the test releases it.
+#[derive(Default)]
+struct Gate {
+    released: Mutex<HashMap<String, bool>>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn hold(&self, flag: &str) -> Result<Vec<u8>, InvocationError> {
+        let mut flags = self.released.lock().unwrap();
+        flags.insert(flag.to_string(), false);
+        let limit = Duration::from_millis(WALL_MS);
+        let (_flags, wait) = self.changed.wait_timeout_while(flags, limit, |f| !f[flag]).unwrap();
+        if wait.timed_out() {
+            return Err(InvocationError {
+                code: "timeout".into(),
+                message: "the test never let the call go on".into(),
+            });
+        }
+        Ok(b"met".to_vec())
+    }
+
+    fn holds(&self, flag: &str) -> bool {
+        self.released.lock().unwrap().contains_key(flag)
+    }
+
+    fn release(&self, flag: &str) {
+        self.released.lock().unwrap().insert(flag.to_string(), true);
+        self.changed.notify_all();
+    }
+
+    /// Registers `pause` below `tag`: `MEET` for an HTTP verb in process.
+    fn register(self: &Arc<Self>, exec: &WasmtimeExecutor, tag: &str) {
+        let mut spec = NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for("ops"));
+        spec.limits.wall_clock_ms = WALL_MS;
+        let gate = self.clone();
+        let handler = move |c: &mut NativeCtx| gate.hold(&String::from_utf8_lossy(c.input()));
+        exec.register_native_verb(&format!("{tag}/{{id}}:pause"), spec, Arc::new(handler));
+    }
 }
 
 fn runner(rel: &str, class: Artifact) -> Option<PathBuf> {
@@ -180,10 +240,12 @@ fn runner(rel: &str, class: Artifact) -> Option<PathBuf> {
     Some(path)
 }
 
-/// The built host as a worker with the settings `cfg` names, which the parent does not hold in its own environment.
-fn worker_script(dir: &Path, host: &Path, cfg: Cfg) -> PathBuf {
+/// The built host as a worker with the settings `cfg` names, which the parent does not hold in its own environment. Its
+/// stderr goes to `log`, where a test reads what a verb logged.
+fn worker_script(dir: &Path, host: &Path, log: &Path, cfg: Cfg) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let mut vars = vec![("RESTACT_CONSISTENCY", if cfg.atomic { "atomic-invocation" } else { "conditional" })];
+    let consistency = if cfg.atomic { "atomic-invocation" } else { "conditional" };
+    let mut vars = vec![("RESTACT_CONSISTENCY", consistency), ("RESTACT_LOG", "info")];
     if cfg.inherit {
         vars.push(("RESTACT_POLICY_INHERITANCE", "1"));
     }
@@ -195,7 +257,8 @@ fn worker_script(dir: &Path, host: &Path, cfg: Cfg) -> PathBuf {
     }
     let exports: String = vars.iter().map(|(k, v)| format!("{k}='{v}'\nexport {k}\n")).collect();
     let script = dir.join("worker.sh");
-    std::fs::write(&script, format!("#!/bin/sh\n{exports}exec '{}' \"$@\"\n", host.display())).unwrap();
+    std::fs::write(&script, format!("#!/bin/sh\n{exports}exec '{}' \"$@\" 2>>'{}'\n", host.display(), log.display()))
+        .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
 }
@@ -247,8 +310,10 @@ async fn local(cfg: Cfg) -> Option<(Vec<Backend>, Vec<World>)> {
         };
         let exec = executor(&store, cfg);
         let bus = exec.event_bus();
-        let st = state(Arc::new(exec), &bus, &store, cfg)?;
         let tag = uniq("pe");
+        let gate = Arc::new(Gate::default());
+        gate.register(&exec, &tag);
+        let st = state(Arc::new(exec), &bus, &store, cfg)?;
         let w = World {
             name: b.name.to_string(),
             process: false,
@@ -256,6 +321,8 @@ async fn local(cfg: Cfg) -> Option<(Vec<Backend>, Vec<World>)> {
             bus,
             store,
             fault,
+            gate,
+            log: None,
             _scratch: Some(b.scratch(&tag)),
             _dir: None,
             tag,
@@ -281,7 +348,8 @@ async fn isolated(cfg: Cfg) -> Option<World> {
     let mut pe = ProcessExecutor::new(inner, Some(root)).expect("process executor");
     pe.set_confinement(None);
     pe.with_test_compile_child();
-    pe.set_exe(worker_script(dir.path(), &host, cfg));
+    let log = dir.path().join("worker.log");
+    pe.set_exe(worker_script(dir.path(), &host, &log, cfg));
     let st = state(Arc::new(pe), &bus, &store, cfg)?;
     let w = World {
         name: "fs process".to_string(),
@@ -291,6 +359,8 @@ async fn isolated(cfg: Cfg) -> Option<World> {
         bus,
         store,
         fault: None,
+        gate: Arc::default(),
+        log: Some(log),
         _scratch: None,
         _dir: Some(dir),
     };
@@ -333,9 +403,14 @@ impl World {
     async fn cast(&self) {
         self.deploy("ops", "meet", "text/javascript", "", MEET).await;
         self.deploy("ops", "child", "text/javascript", "", STEPS).await;
+        if self.process {
+            self.deploy("ops", "pause", "text/javascript", "&kind=function", PAUSE).await;
+        }
+        // An HTTP verb composes functions only and declares no call pattern (ADR-0161 D7).
+        let http_calls = format!("&http=true&calls={}", self.path("home:pause"));
         for (who, plain, http) in [("ops", "say", "httpsay"), ("mal", "forge", "httpforge")] {
             self.deploy(who, plain, "text/javascript", "&calls=*:child,*:meet", STEPS).await;
-            self.deploy(who, http, "text/javascript", "&calls=*:child,*:meet&http=true", STEPS).await;
+            self.deploy(who, http, "text/javascript", &http_calls, STEPS).await;
         }
     }
 
@@ -345,11 +420,10 @@ impl World {
     }
 
     async fn try_deploy(&self, who: &str, verb: &str, lang: &str, extra: &str, src: &str) -> Out {
-        let limits = "wall_ms=30000&fuel=50000000000";
-        let uri = format!(
-            "/act/modules?verb={}/%7Bid%7D:{verb}&lang={lang}&kind=action&exec=public&event=allow&{limits}{extra}",
-            self.tag
-        );
+        let limits = format!("wall_ms={WALL_MS}&fuel=50000000000");
+        let kind = if extra.contains("kind=") { "" } else { "&kind=action&event=allow" };
+        let uri =
+            format!("/act/modules?verb={}/%7Bid%7D:{verb}&lang={lang}&exec=public&{limits}{kind}{extra}", self.tag);
         let headers = vec![("content-type", lang.to_string())];
         send(self.st.clone(), "POST", uri, who.to_string(), headers, src.as_bytes().to_vec()).await
     }
@@ -390,7 +464,17 @@ impl World {
         self.run_on(who, &self.path("home"), verb, ops).await
     }
 
-    /// Runs `ops` and then holds the call until `change` is done, so the change lands while the call is in flight.
+    /// Whether a call is held at `flag`: `meet` wrote to it, the native `pause` holds it, or `PAUSE` logged it.
+    fn paused(&self, flag: &str) -> bool {
+        let logged = || {
+            let text = self.log.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+            String::from_utf8_lossy(&text).contains(&format!("{PAUSED}{flag}"))
+        };
+        self.stored(flag).contains_key("started") || self.gate.holds(flag) || logged()
+    }
+
+    /// Runs `ops` and then holds the call until `change` is done, so the change lands while the call is in flight. The
+    /// steps run in order, so what `ops` published was judged before the change.
     async fn held(
         &self,
         who: &str,
@@ -401,14 +485,15 @@ impl World {
     ) -> Vec<String> {
         let flag = self.path(&uniq("flag"));
         self.must_put(who, &flag, &readable_by(&["public"])).await;
-        ops.push(compose(&self.path("home:meet"), &flag));
+        let pause = if verb.starts_with("http") { "home:pause" } else { "home:meet" };
+        ops.push(compose(&self.path(pause), &flag));
         let running = self.call(who, path, verb, None, Value::from(ops).to_string());
         // The verb's wall limit starts when it runs, so the wait before that is the call's own and has a wide bound.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         let mut met = false;
         while !met && !running.is_finished() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            met = self.stored(&flag).contains_key("started");
+            met = self.paused(&flag);
         }
         if !met {
             let text =
@@ -416,9 +501,11 @@ impl World {
             panic!("[{}] control: {verb} never reached the meeting: {text}", self.name);
         }
         change.await;
+        assert!(!running.is_finished(), "[{}] control: {verb} still runs after the change", self.name);
         let mut attrs = self.stored(&flag);
         attrs.insert("go".to_string(), "1".into());
         self.store.put_attrs(&flag, &attrs).expect("store write");
+        self.gate.release(&flag);
         let out = lines(running.await.expect("call"));
         assert_eq!(out.last().map(String::as_str), Some("met"), "[{}] control: {verb} was held: {out:?}", self.name);
         out
@@ -536,16 +623,23 @@ async fn a_call_may_publish_to_an_object_it_creates_and_a_composed_child_may_not
                 assert_eq!(got, ["ok", "ok"], "{at} control: {say}: a set-at, then a publish");
                 assert!(!w.stored(&other).is_empty(), "{at} control: {say} stored the other object");
 
-                let parent = w.path(&format!("parent-{say}"));
-                let child = compose(&w.path("home:child"), &json!([publish(&parent, "early")]).to_string());
-                let got = w.run_on("mia", &parent, say, vec![set("k", "v"), child.clone()]).await;
-                let refused = json!([CLOSED]).to_string();
-                check(&mut bad, got == ["ok", refused.as_str()], || {
-                    format!("{at} {say}: a child published to its parent's unsaved object: {got:?}")
-                });
-                check(&mut bad, !w.has(&parent, "early"), || format!("{at} {say}: the child's event was kept"));
-                let got = w.run_on("mia", &parent, say, vec![child]).await;
-                assert_eq!(got, [r#"["ok"]"#], "{at} control: {say}: the child publishes once the object is stored");
+                // An HTTP verb composes functions only, and a function publishes nothing.
+                if say == "say" {
+                    let parent = w.path(&format!("parent-{say}"));
+                    let child = compose(&w.path("home:child"), &json!([publish(&parent, "early")]).to_string());
+                    let got = w.run_on("mia", &parent, say, vec![set("k", "v"), child.clone()]).await;
+                    let refused = json!([CLOSED]).to_string();
+                    check(&mut bad, got == ["ok", refused.as_str()], || {
+                        format!("{at} {say}: a child published to its parent's unsaved object: {got:?}")
+                    });
+                    check(&mut bad, !w.has(&parent, "early"), || format!("{at} {say}: the child's event was kept"));
+                    let got = w.run_on("mia", &parent, say, vec![child]).await;
+                    assert_eq!(
+                        got,
+                        [r#"["ok"]"#],
+                        "{at} control: {say}: the child publishes once the object is stored"
+                    );
+                }
 
                 let got = w.run("mal", forge, vec![publish(&room, "forged")]).await;
                 check(&mut bad, got == [CLOSED], || format!("{at} {forge}: a publish to another's room: {got:?}"));
