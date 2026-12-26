@@ -273,7 +273,7 @@ async fn seed(fx: &Fx, case: &str) -> String {
             let outer = format!("{root}/out");
             fx.must_put_marked(&outer, &format!(r#"{{"$policy":{EDITOR_ANCHOR}}}"#)).await;
             let inner = format!("{outer}/in");
-            fx.must_put(&inner, &format!(r#"{{"$policy":{INNER_ANCHOR}}}"#)).await;
+            fx.must_put_marked(&inner, &format!(r#"{{"$policy":{INNER_ANCHOR}}}"#)).await;
             let obj = format!("{inner}/obj");
             fx.must_put(&obj, r#"{"k":"v"}"#).await;
             return obj;

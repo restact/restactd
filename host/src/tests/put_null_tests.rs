@@ -782,7 +782,7 @@ async fn pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descend
             StatusCode::NOT_FOUND,
             "[{n}] control: the anchor governs `plain`"
         );
-        assert_eq!(fx.get(None, &own).await.status, StatusCode::NOT_FOUND, "[{n}] control: and `own`");
+        assert_eq!(fx.get(None, &own).await.status, StatusCode::OK, "[{n}] control: `own` answers its own policy");
         assert_eq!(fx.get(Some(&fx.bob), &plain).await.status, StatusCode::OK, "[{n}] control: the anchor admits bob");
         let rewrite = fx
             .put(&fx.bob, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#)

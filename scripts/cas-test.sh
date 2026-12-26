@@ -1945,7 +1945,7 @@ private_object_suite() {
   code "[$m] carol, not named by the folder, gets 404" 404 "${CH[@]}" "$B/act/$p/links/a"
   code "[$m] an anonymous caller gets 404" 404 "$B/act/$p/links/a"
   code "[$m] reading is all the folder hands down: bob may not write" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"url":"b"}' "$B/act/$p/links/a"
-  body "[$m] ?meta=policy names the folder" "\"readFrom\":\"$p/links\"" "${BH[@]}" "$B/act/$p/links/a?meta=policy"
+  body "[$m] ?meta=policy names the folder" "\"readFrom\":\"$p/links\"" "${AH[@]}" "$B/act/$p/links/a?meta=policy"
   code "[$m] carol adds her own link" 201 -X PUT "${CH[@]}" -H "$JA" -d '{"url":"c"}' "$B/act/$p/links/c"
   code "[$m] the folder's owner reads carol's link" 200 "${AH[@]}" "$B/act/$p/links/c"
   code "[$m] so does bob" 200 "${BH[@]}" "$B/act/$p/links/c"

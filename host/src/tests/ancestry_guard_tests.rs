@@ -2,18 +2,15 @@
 //! X is refused `409` with `restact_code` `ancestor-claim` when anything strictly below X is
 //! owned by someone other than P (an ownerless or anonymous-owned object is foreign to every
 //! writer), or, under a coupled binding mode, when a non-native definition anchored at X or
-//! below it is. It applies when authentication is configured and the binding mode is coupled
-//! or policy inheritance is on.
+//! below it is. It applies when authentication is configured.
 //!
 //! Each test loops `grants_tests::backends` (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL). The verb-tier tests need the js-runner artifact: they
 //! skip with a note when it is absent and panic under `RESTACT_REQUIRE_JS=1`. The process-isolation
 //! run and the log lines live in `scripts/object-binding-test.sh`.
 //!
-//! IMPLEMENTER: the switch is wired for these tests in exactly two places, `arm_exec` and
-//! `arm_state` below. Both are empty today. Fill them from the configuration (never a hard-coded
-//! `true`): the flag must come out `auth && (coupled || inheritance)`, the same value `serve()`
-//! computes, so the "off" cells keep their meaning.
+//! The switch is wired for these tests in `arm_exec` and `arm_state` below, from the configuration, as
+//! `serve()` computes it.
 
 use crate::store::AttrsExt;
 use std::collections::BTreeMap;
@@ -94,7 +91,7 @@ fn arm_exec(exec: &mut WasmtimeExecutor, cfg: &Cfg) {
 
 /// Arm the state's copy of the switch, as `serve()` does.
 fn arm_state(st: &mut AppState, cfg: &Cfg) {
-    st.ancestry_guard = cfg.auth && (cfg.binding.is_coupled() || cfg.inheritance);
+    st.ancestry_guard = crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled()).is_on();
 }
 
 /// A deployment may name only bytes the store holds (PostgreSQL enforces it with a trigger), so a

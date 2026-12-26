@@ -243,11 +243,13 @@ const REVIEWED: &[Reviewed] = &[
         why: RESOLVER,
     },
     Reviewed { file: "wasm_exec/data.rs", function: "replay_floor", calls: &["replay_floor_marked"], why: RESOLVER },
+    Reviewed { file: "wasm_exec/data.rs", function: "replay_floor_marked", calls: &["walk_above"], why: RESOLVER },
     Reviewed {
         file: "wasm_exec/data.rs",
-        function: "replay_floor_marked",
-        calls: &["walk_governing_ancestors"],
-        why: RESOLVER,
+        function: "allows_read",
+        calls: &["effective_object_policy"],
+        why:
+            "walks only for a policy a write is judged by: it holds a wasm permit, which a reset on this node waits for",
     },
     Reviewed {
         file: "wasm_exec/data.rs",
