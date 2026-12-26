@@ -1097,11 +1097,11 @@ async fn a_lifecycle_hook_does_not_change_the_type_of_the_answer_that_was_judged
         ctx.set_content_type("text/html");
         Ok(b"{}".to_vec())
     });
-    let site = host(
-        club(&log, accept)
-            .register_native_verb("club/{id}:run", run, go)
-            .register_native_verb("club/{id}:onCreate", writing(VerbKind::Action), hook),
-    );
+    let site = host(club(&log, accept).register_native_verb("club/{id}:run", run, go).register_native_verb(
+        "club/{id}:onCreate",
+        writing(VerbKind::Action),
+        hook,
+    ));
     // The second answer is the stored replay.
     for _ in 0..2 {
         let r = keyed(&site, "club/h1:run").await;
