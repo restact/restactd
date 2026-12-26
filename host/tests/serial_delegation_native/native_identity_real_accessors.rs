@@ -4,7 +4,8 @@
 //!
 //! Like `adr0109_actor_native.rs`, the test re-executes ITSELF as the embedding host (a native verb needs a
 //! `HostBuilder`). **Pinned API (the implementer follows it; escalate, do not weaken):**
-//! `real_subject()`, `real_invoker()`, `real_claim(name)`, `real_actor()` -> `Option<String>`,
+//! `real_subject()`, `real_claim(name)`, `real_actor()` -> `Option<String>`, `real_invoker()` -> `Result<Option<String>,
+//! InvocationError>` (ADR-0084),
 //! `real_principal() -> &Principal`, `subject_kind() -> restactd::SubjectForm`, `subject() -> Result<Option<String>,
 //! InvocationError>`, `set_subject(name)` -> `Result<(), InvocationError>`.
 //!
@@ -46,7 +47,7 @@ fn builder() -> HostBuilder {
                 let one = |a: Option<String>| a.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
                 let kind = if matches!(ctx.subject_kind(), SubjectForm::Pairwise) { "pairwise" } else { "real" };
                 let v = serde_json::json!({
-                    "s": one(ctx.subject()?), "i": one(ctx.invoker()?), "rs": one(ctx.real_subject()), "ri": one(ctx.real_invoker()),
+                    "s": one(ctx.subject()?), "i": one(ctx.invoker()?), "rs": one(ctx.real_subject()), "ri": one(ctx.real_invoker()?),
                     "rc": one(ctx.real_claim("dept")), "rp": one(ctx.real_principal().subject.clone()), "k": kind,
                 });
                 Ok(serde_json::to_vec(&v).unwrap_or_default())

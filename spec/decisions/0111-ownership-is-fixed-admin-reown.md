@@ -258,7 +258,8 @@ a cascade `DELETE` of the anchor):
 
 - `owner := to`;
 - `runs_as_owner := false`;
-- `invoker_grant := false`;
+- `invoker_grant := false`, and the policy's `invokerVia` list ([ADR-0084](0084-identity-invoker.md)) is
+  emptied: `from` chose the accounts in it;
 - the delegation stamp (`elevatedUnderGrant`) is cleared: it binds authority the verb no longer lends, and keeping it would leave a `boundVia` naming `from`'s actor on `to`'s verb;
 - `paused := true` when the verb's name is one the server fires as a lifecycle hook
   (`is_lifecycle_hook`: `onCreate`, `onChange`, `onDelete`).
@@ -455,8 +456,9 @@ The item numbers are cited by code and tests; they are stable labels.
 14. **Reown moves secret slots.** `to` would gain the use of `from`'s credential. Rejected (D5).
 15. **Keep the invoker grant on reown.** The grant is descriptor-visible "precisely so a caller can
     trust who chose it" (`management.rs`'s ADR-0084 note). After a reown the current owner chose
-    nothing. Clearing it costs nothing, because it matters only under `runs_as=owner`, which reown
-    also clears. Rejected. This applies the "opt back in" principle to the third owner opt-in.
+    nothing. Clearing it costs the new owner one redeploy with `invoker=1`: a verb that calls
+    `invoker()` without the grant is refused, which shows them that there is a choice to make.
+    Rejected. This applies the "opt back in" principle to the third owner opt-in.
 
 ## Consequences
 

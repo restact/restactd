@@ -99,7 +99,13 @@ fn consenting(sub: &str) -> String {
 }
 
 pub(crate) fn native(store: Arc<dyn Store>, atomic: bool) -> Nat {
+    native_with(store, atomic, "owner,code:owner")
+}
+
+/// `native` on a host whose default publish list is `publish_default`.
+fn native_with(store: Arc<dyn Store>, atomic: bool, publish_default: &str) -> Nat {
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_publish_default(publish_default).expect("the host's default is valid");
     exec.set_atomic_invocation(atomic);
     exec.set_policy_inheritance(true);
     let bus = exec.event_bus();
@@ -204,10 +210,14 @@ fn unnamed() -> Value {
     json!({ "read": ["public"], "write": ["owner", "sub:bob"], "delete": ["owner"] })
 }
 
-/// `unnamed()` with `prop:members` added to `list`.
+/// `unnamed()` with `prop:members` added to `list`; `publish by code` is a `publish` list whose code entry it narrows.
 fn naming(list: &str) -> Value {
     let mut rule = unnamed();
-    rule[list].as_array_mut().unwrap().push(json!("prop:members"));
+    match list {
+        "publish" => rule["publish"] = json!(["prop:members"]),
+        "publish by code" => rule["publish"] = json!([{ "code": "owner", "principal": "prop:members" }]),
+        _ => rule[list].as_array_mut().unwrap().push(json!("prop:members")),
+    }
     rule
 }
 
@@ -351,7 +361,7 @@ async fn a_native_verb_cannot_change_a_list_that_the_object_policy_names() {
                 ("over nothing", &WRITING_A_LIST, None),
             ];
             let mut i = 0;
-            for list in ["read", "write", "delete"] {
+            for list in ["read", "write", "delete", "publish", "publish by code"] {
                 for (state, ops, stored) in &tables {
                     for op in ops.iter() {
                         for (caller, who) in [("owner", &n.alice), ("editor", &n.bob)] {
@@ -486,6 +496,36 @@ async fn one_name_and_a_list_the_object_policy_does_not_name_stay_writable() {
             let o = n.run(&n.alice, &n.fx.p("h"), &format!("setatj {child} members [\"y\"]")).await;
             if o.0 != "ok" || n.prop(&child, "members") != Some(json!(["y"])) {
                 failed.push(format!("[{} atomic={atomic}] below an anchor: {o:?}", b.name));
+            }
+        }
+    }
+    none_failed(failed);
+}
+
+/// The host's default publish list is no object's `$policy`: a list named only there stays writable, and the same entry
+/// in the object's own `$policy` closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_only_the_hosts_default_names_stays_writable() {
+    let mut failed = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let n = native_with(b.store.clone(), atomic, "owner,prop:members");
+            let _scratch = b.scratch(&n.fx.root);
+            for (i, (case, rule, open)) in
+                [("the default alone", unnamed(), true), ("the object's own list", naming("publish"), false)]
+                    .into_iter()
+                    .enumerate()
+            {
+                for (caller, who) in [("owner", &n.alice), ("editor", &n.bob)] {
+                    let object = n.fx.p(&format!("d{i}{caller}"));
+                    n.seed(&object, &rule, json!({ "members": ["v0"] })).await;
+                    let o = n.run(who, &object, "setj members [\"y\"]").await;
+                    let kept = if open { json!(["y"]) } else { json!(["v0"]) };
+                    let answered = if open { o.0 == "ok" } else { banned(&o) };
+                    if !answered || n.prop(&object, "members") != Some(kept) {
+                        failed.push(format!("[{} atomic={atomic}] {case}, {caller}: {o:?}", b.name));
+                    }
+                }
             }
         }
     }

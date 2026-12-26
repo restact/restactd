@@ -34,8 +34,8 @@
 //! enforced by the host exactly as for a hand-written wasm verb; `caller` is
 //! ambient (read-only, no grant), like `log`. The ONE exception is
 //! `caller.invoker()` (ADR-0084): unlike every other `caller.*` binding, it is
-//! NOT ambient — the host returns `null` unless this verb was deployed with
-//! the `?invoker=1` grant.
+//! NOT ambient — the host ends the verb unless it was deployed with the
+//! `?invoker=1` grant and every call on the way down passes the originator on.
 //!
 //! The one environment value the runner reads is `RESTACT_JS_MAX_TICKS`, set by an embedder with no
 //! wasm fuel to lower the interrupt-tick cap (it can never raise it; see `tick_cap`). restactd gives
@@ -642,7 +642,7 @@ impl<'js> IntoJs<'js> for JsQueryPage {
 /// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
 /// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
 /// `undefined`, when the connector's meter tier reports none
-/// (tier 0, or a connector with no `pricing`) — same "structural fact, not an
+/// (tier 0, or a figure that does not fit 64 bits) — same "structural fact, not an
 /// absent property" reasoning as `page.cursor` and `obj.path()` above.
 struct JsCompletion(llm::Completion);
 
@@ -1169,9 +1169,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         })?,
     )?;
     // invoker() (ADR-0084): UNLIKE every other `caller.*` binding above, this
-    // one is NOT ambient — the host returns null unless THIS verb was deployed
-    // with the `?invoker=1` grant. No JS-side gating needed: the host enforces
-    // deny-by-default, so the binding is a plain passthrough like `subject()`.
+    // one is NOT ambient — the host refuses a read it does not allow, as a trap
+    // the guest cannot catch, so the binding is a plain passthrough like `subject()`.
     caller.set("invoker", Function::new(ctx.clone(), identity::invoker)?)?;
     // actor() (ADR-0109 D11): AMBIENT, a plain passthrough of the host's frame
     // record; a string, or null when no delegation bounds the frame.

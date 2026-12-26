@@ -47,8 +47,8 @@ them, still reach a subscriber of a re-created object:
 **Threat model.** Mallory re-creates a path Alice just deleted: any path with an open create policy or a
 predictable id. Through the paths above she learns Alice's last events (payloads,
 the `subject` in lifecycle payloads, timing) or counts of them, and she can time her PUT against Alice's
-write or delete (path 4). A verb author gains nothing new: a verb may already publish to any addressable
-topic. The leak is Alice's history reaching Mallory's stream. Every decision below only removes a
+write or delete (path 4). A verb author gains nothing new: who publishes to a topic is
+ADR-0223's question and does not change what a subscriber may read. The leak is Alice's history reaching Mallory's stream. Every decision below only removes a
 delivery or a count, or refuses a DELETE. No capability grows, and C1/C2 are unchanged.
 
 ## Decisions

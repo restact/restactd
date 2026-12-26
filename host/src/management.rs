@@ -3103,6 +3103,13 @@ fn property_op_locked(
     let (_, verb) = crate::wasm_exec::split_route(route);
     let reserved = crate::registry::is_reserved_name(state.secrets_mount.is_some(), verb);
     let removes_reserved = reserved && matches!((prop, method), ("code", &Method::DELETE));
+    // Taken before the first look-up: a verb one of them does not find is not said to be absent during a reset or
+    // a rebuild. The writes that look again hold a permit or a share a reset waits for.
+    let note = crate::invoke::lookup_note(state);
+    let absent = |detail: &str| {
+        crate::invoke::miss_response(state, note, route)
+            .unwrap_or_else(|| problem(StatusCode::NOT_FOUND, "not-found", detail.into(), route))
+    };
     // So both the policy and the ETag come from the exact registration.
     let mut stored_etag = None;
     let code_write = match (prop, method) {
@@ -3134,16 +3141,12 @@ fn property_op_locked(
         Some(p) => p,
         None if opens_reserved => return native_write_refusal(NativeConflict::Reserved, route),
         None => {
-            // A host that cannot say what is deployed does not answer that a verb is not there.
-            if let Some(e) = state.exec.restore_refusal() {
-                return invoke_error_to_problem(route, e);
-            }
             let detail = if code_write.is_some() {
                 format!("no verb is defined or inherited at '{route}'; create one with POST /act/modules")
             } else {
                 format!("no verb deployed at '{route}'")
             };
-            return problem(StatusCode::NOT_FOUND, "not-found", detail, route);
+            return absent(&detail);
         }
     };
     // A props write that only opens closed declarations is admitted where removing the verb is.
@@ -3235,7 +3238,7 @@ fn property_op_locked(
                 Ok(Some(found)) => found,
                 Ok(None) => {
                     let what = if negotiated && !wants_wasm { "no source stored" } else { "no code stored" };
-                    return varying(problem(StatusCode::NOT_FOUND, "not-found", what.into(), route));
+                    return varying(absent(what));
                 }
                 Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
             };
@@ -3375,7 +3378,7 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
-            let v = policy_json(&policy);
+            let v = policy_json(&policy, &state.exec.invoker_via(route));
             let etag = json_facet_etag(&v);
             etag_response(StatusCode::OK, &etag, "application/json", serde_json::to_vec(&v).unwrap_or_default())
         }
@@ -3403,11 +3406,12 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                if !if_match_admits(im, Some(&json_facet_etag(&policy_json(&policy)))) {
+                let current = policy_json(&policy, &state.exec.invoker_via(route));
+                if !if_match_admits(im, Some(&json_facet_etag(&current))) {
                     return precondition_failed(route);
                 }
             }
-            let np = match parse_policy_body(&body, &policy) {
+            let (np, via_list) = match parse_policy_body(&body, &policy) {
                 Ok(p) => p,
                 Err(PolicyBodyError::Invalid(m)) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
                 // ADR-0111 D1: ownership is fixed; nothing in the body applies.
@@ -3428,13 +3432,13 @@ fn property_op_locked(
             // The re-validation warms under the caller's key, like a deploy's.
             let policy_result = {
                 let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
-                state.exec.set_policy_hinted(route, np.clone(), deployed_by.clone(), via.clone(), hint)
+                state.exec.set_policy_hinted(route, np.clone(), via_list, deployed_by.clone(), via.clone(), hint)
             };
             match policy_result {
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
-                    no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
+                    no_content_with_etag(&json_facet_etag(&policy_json(&stored, &state.exec.invoker_via(route))))
                 }
                 Some(Err(e)) => deploy_refusal(e, route, "update the policy", None),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -3447,7 +3451,7 @@ fn property_op_locked(
             match state.exec.verb_info(route) {
                 // One body for every reader allowed to read it (ADR-0206).
                 Some(info) => json_response(StatusCode::OK, verb_meta_json(&info)),
-                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+                None => absent("verb not found"),
             }
         }
         // Declared data properties (ADR-0020). GET returns the declarations; PUT
@@ -3467,7 +3471,7 @@ fn property_op_locked(
                     let etag = json_facet_etag(&v);
                     etag_response(StatusCode::OK, &etag, "application/json", serde_json::to_vec(&v).unwrap_or_default())
                 }
-                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+                None => absent("verb not found"),
             }
         }
         ("props", &Method::PUT) => {
@@ -3481,8 +3485,10 @@ fn property_op_locked(
                 Err(()) => return bad_if_match(route),
             } {
                 let cur = current().map(|p| json_facet_etag(&props_json(&p)));
-                if !cur.is_some_and(|c| if_match_admits(im, Some(&c))) {
-                    return precondition_failed(route);
+                if !cur.as_deref().is_some_and(|c| if_match_admits(im, Some(c))) {
+                    // No declarations to compare with may be no verb to compare with.
+                    let missed = cur.is_none().then(|| crate::invoke::miss_response(state, note, route)).flatten();
+                    return missed.unwrap_or_else(|| precondition_failed(route));
                 }
             }
             let props = match parse_props_body(&body) {
@@ -3544,7 +3550,7 @@ fn property_op_locked(
                         read_fault_problem("the verb declarations could not be read from the store; retry", &e, route)
                     }
                 },
-                Ok(None) => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+                Ok(None) => absent("verb not found"),
                 Err(e) => read_fault_problem("the verb's record could not be read from the store; retry", &e, route),
             }
         }
@@ -3701,10 +3707,15 @@ pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&
         Some(p) if verb_property_methods(p).is_none() => {
             problem(StatusCode::NOT_FOUND, "not-found", "no such verb property".into(), route)
         }
-        _ => match verb_allowed_methods(state, route, property) {
-            Some(methods) => options_response(&methods),
-            None => problem(StatusCode::NOT_FOUND, "not-found", format!("no verb deployed at '{route}'"), route),
-        },
+        _ => {
+            let note = crate::invoke::lookup_note(state);
+            match verb_allowed_methods(state, route, property) {
+                Some(methods) => options_response(&methods),
+                None => crate::invoke::miss_response(state, note, route).unwrap_or_else(|| {
+                    problem(StatusCode::NOT_FOUND, "not-found", format!("no verb deployed at '{route}'"), route)
+                }),
+            }
+        }
     }
 }
 
@@ -3755,6 +3766,7 @@ pub(crate) fn with_allow_on_405(
     mut resp: Response,
 ) -> Response {
     if resp.status() == StatusCode::METHOD_NOT_ALLOWED && !resp.headers().contains_key(axum::http::header::ALLOW) {
+        let note = crate::invoke::lookup_note(state);
         match verb_allowed_methods(state, route, property) {
             Some(methods) => {
                 if let Ok(hv) = axum::http::HeaderValue::from_str(&methods.join(", ")) {
@@ -3762,7 +3774,8 @@ pub(crate) fn with_allow_on_405(
                 }
             }
             None if property.is_none() => {
-                return problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route);
+                return crate::invoke::miss_response(state, note, route)
+                    .unwrap_or_else(|| problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route));
             }
             None => {}
         }
@@ -3782,14 +3795,19 @@ fn render_action(list: &[Subject]) -> serde_json::Value {
     }
 }
 
-/// Render a verb policy: each action is its OR-list of canonical matchers.
-fn policy_json(p: &Policy) -> serde_json::Value {
-    serde_json::json!({
+/// Render a verb policy: each action is its OR-list of canonical matchers, and `invokerVia` (ADR-0084) when
+/// it lists an account.
+fn policy_json(p: &Policy, invoker_via: &[String]) -> serde_json::Value {
+    let mut v = serde_json::json!({
         "owner": p.owner,
         "read": render_action(&p.read),
         "execute": render_action(&p.execute),
         "write": render_action(&p.write),
-    })
+    });
+    if !invoker_via.is_empty() {
+        v["invokerVia"] = serde_json::json!(invoker_via);
+    }
+    v
 }
 
 /// Bounds on a matcher list: verb policy, property ACLs and object `$policy`. The body size is already capped;
@@ -3854,7 +3872,8 @@ enum PolicyBodyError {
 /// Parse a verb-policy body; missing action keys keep the current values.
 /// `owner` (ADR-0111 D1): absent keeps it, an exactly-equal string is a no-op,
 /// a different string is `OwnerChange`, any other JSON type is invalid.
-fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBodyError> {
+/// The second value is the `invokerVia` list the body sets, `None` when it has none.
+fn parse_policy_body(body: &[u8], current: &Policy) -> Result<(Policy, Option<Vec<String>>), PolicyBodyError> {
     let v: serde_json::Value = crate::strict_json::from_slice(body)
         .map_err(|e| PolicyBodyError::Invalid(format!("invalid policy JSON: {e}")))?;
     // restact#221: an unknown top-level member is refused, never silently
@@ -3862,10 +3881,10 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
     let Some(obj) = v.as_object() else {
         return Err(PolicyBodyError::Invalid("a policy body must be a JSON object".into()));
     };
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "owner" | "read" | "execute" | "write")) {
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "owner" | "read" | "execute" | "write" | "invokerVia")) {
         let esc: String = k.chars().flat_map(char::escape_default).take(64).collect();
         return Err(PolicyBodyError::Invalid(format!(
-            "unknown policy member '{esc}'; the members are owner, read, execute and write"
+            "unknown policy member '{esc}'; the members are owner, read, execute, write and invokerVia"
         )));
     }
     match v.get("owner") {
@@ -3876,12 +3895,28 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
             return Err(PolicyBodyError::Invalid("'owner' must be a string".into()));
         }
     }
-    Ok(Policy {
+    let invoker_via = v
+        .get("invokerVia")
+        .map(parse_invoker_via_member)
+        .transpose()
+        .map_err(|e| PolicyBodyError::Invalid(e.into()))?;
+    let policy = Policy {
         owner: current.owner.clone(),
         read: parse_action(&v, "read", &current.read).map_err(PolicyBodyError::Invalid)?,
         execute: parse_action(&v, "execute", &current.execute).map_err(PolicyBodyError::Invalid)?,
         write: parse_action(&v, "write", &current.write).map_err(PolicyBodyError::Invalid)?,
-    })
+    };
+    Ok((policy, invoker_via))
+}
+
+/// The `invokerVia` member: one matcher or an array of them.
+fn parse_invoker_via_member(v: &serde_json::Value) -> Result<Vec<String>, &'static str> {
+    let tokens = match v {
+        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string)).collect(),
+        _ => None,
+    };
+    policy::parse_invoker_via(&tokens.ok_or(policy::INVOKER_VIA_ERROR)?)
 }
 
 /// Bounds on `PUT …/props` declarations (#1134, same style as #917): bytes per `name`, bytes per

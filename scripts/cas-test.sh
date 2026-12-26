@@ -26,7 +26,9 @@
 #   Group 6 (HS256, governed-creation): ADR-0085 governed creation + verb write on unreadable object (both
 #                                       consistency levels & backends);
 #   Group 7 (no auth):                  the D2 boot interlock (governed creation without inheritance refuses to boot);
-#   Group 8 (HS256, strict binding):    strict-binding identity-scrub check.
+#   Group 8 (HS256, strict binding):    strict-binding identity-scrub check;
+#   Group 9 (boot + HS256):             RESTACT_CREATION_ALLOW / RESTACT_REGISTRATION_ALLOW boot refusals and boot
+#                                       line, and the creation list over HTTP on both backends.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -1366,7 +1368,7 @@ policy_inheritance_suite() {
   code "[$m] editor bob first-writes under tree (201)" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"legit"}' "$B/act/piws/pages/p2"
   code "[$m] carol still 404 on bob-authored child" 404 "${CH[@]}" "$B/act/piws/pages/p2"
   code "[$m] editor bob cannot rewrite child \$policy (403)" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/act/piws/pages/p2"
-  code "[$m] anchor owner alice may rewrite child \$policy (204)" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/act/piws/pages/p2"
+  code "[$m] anchor owner alice may rewrite child \$policy (204)" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/piws/pages/p2"
   code "[$m] anonymous reads the now-public child" 200 "$B/act/piws/pages/p2"
   code "[$m] alice revokes bob at the root" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_REVOKED" "$B/act/piws"
   code "[$m] bob loses access to governed child p1" 404 "${BH[@]}" "$B/act/piws/pages/p1"
@@ -1410,6 +1412,59 @@ nested_anchor_suite() {
   code "[$m] the agent rewrites c1's policy" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent/c1"
   code "[$m] c1's own owner alice does not manage it" 403 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent/c1"
   code "[$m] outer owner alice clears the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":null}' "$B/act/pinest/agent"
+}
+
+# A `$policy` on somebody else's object names all three lists (ADR-0031).
+JS_FP_DROP='function invoke(i){ obj.setAt("fpd/1","k","v"); return "made"; }'
+
+foreign_policy_suite() {
+  local m="$1" AH BH st tag0 all none
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  all='{"read":["sub:alice"],"write":["sub:alice"],"delete":["sub:alice"]}'
+  none='{"read":["sub:alice"]}'
+  say "[$m] a rule on somebody else's object names all three lists"
+  # fp_refused WHAT OBJECT RULE LIST...: alice's RULE is refused, naming each LIST, no list it holds, and not bob.
+  fp_refused() {
+    local d="$1" obj="$2" rule="$3" got det list; shift 3
+    got="$(curl -gs -w '\n%{http_code}' -X PUT "${AH[@]}" -H "$JA" -d "{\"note\":\"n\",\"\$policy\":$rule}" "$B/act/$obj")"
+    st="${got##*$'\n'}"; got="${got%$'\n'*}"
+    [ "$st" = 400 ] && ok "[$m] $d -> 400" || bad "[$m] $d wanted 400, got $st: $got"
+    want_sub "[$m] $d: invalid-input" '"restact_code":"invalid-input"' "$got"
+    det="$(jf detail <<<"$got" 2>/dev/null)"
+    for list in "$@" owner; do want_sub "[$m] $d: the detail names $list" "'$list'" "$det"; done
+    for list in read write delete; do
+      case " $* " in *" $list "*) continue;; esac
+      case "$det" in *"'$list'"*) bad "[$m] $d: the detail names $list, which was sent: $det";; *) ok "[$m] $d: $list is not named";; esac
+    done
+    case "$det" in *bob*) bad "[$m] $d: the detail names the object's owner: $det";; *) ok "[$m] $d: the owner is not named";; esac
+  }
+  code "[$m] alice creates the folder fpf" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/act/fpf"
+  code "[$m] bob creates fpf/7" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/fpf/7"
+  tag0="$(etag_of "${AH[@]}" "$B/act/fpf/7")"
+  fp_refused "without write" fpf/7 '{"read":["sub:alice"],"delete":["sub:alice"]}' write
+  fp_refused "without delete" fpf/7 '{"read":["sub:alice"],"write":["sub:alice"]}' delete
+  fp_refused "read alone" fpf/7 "$none" write delete
+  exact "[$m] no rule was stored" '{}' "${AH[@]}" "$B/act/fpf/7?meta=policy&raw=1"
+  nbody "[$m] no property was stored" '"note"' "${AH[@]}" "$B/act/fpf/7"
+  same_val "[$m] the ETag is unchanged" "$tag0" "$(etag_of "${AH[@]}" "$B/act/fpf/7")"
+  code "[$m] all three named -> 204" 204 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$all}" "$B/act/fpf/7"
+  code "[$m] bob creates fpf/8" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/fpf/8"
+  code "[$m] owner in write is accepted" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["sub:alice"],"write":["owner"],"delete":["sub:alice"]}}' "$B/act/fpf/8"
+  code "[$m] ... and admits bob" 204 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"bob"}' "$B/act/fpf/8"
+
+  code "[$m] alice creates her own item with read alone" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$none}" "$B/act/fpf/own"
+  code "[$m] ... and rewrites it with read alone" 204 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$none}" "$B/act/fpf/own"
+  code "[$m] an object outside every folder takes read alone" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$none}" "$B/act/fpsolo"
+
+  need_js "[$m] an object of anonymous" || return 0
+  code "[$m] alice creates the public folder fpd" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/act/fpd"
+  code "[$m] deploy fpmk:drop" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_FP_DROP" "$B/act/modules?verb=fpmk:drop&kind=action&lang=text/javascript&exec=public&$WALL"
+  code "[$m] a caller who is not signed in creates fpd/1" 200 -X POST --data go "$B/act/fpmk:drop"
+  body "[$m] its owner is anonymous" '"owner":"anonymous"' "${AH[@]}" "$B/act/fpd/1?meta=policy"
+  fp_refused "an object of anonymous, read alone" fpd/1 "$none" write delete
+  exact "[$m] no rule was stored on fpd/1" '{}' "${AH[@]}" "$B/act/fpd/1?meta=policy&raw=1"
+  code "[$m] ... all three named -> 204" 204 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$all}" "$B/act/fpd/1"
 }
 
 # A verb writes below an anchor and stays running until the gate opens (restactd#2262).
@@ -1981,6 +2036,8 @@ code_write_options_matrix() {
   say "[$p] a code write and a rollback keep runs_as=owner and invoker"
   v1='function invoke(i){ var x=obj.getAt("cw/secret","note"), n=x==null?"none":String(x); return JSON.stringify({v:"v1", note:n, inv:caller.invoker()||null}); }'
   v2="${v1/v1/v2}"
+  # cw-plain has no invoker grant, so its code may not ask.
+  local ask='caller.invoker()||null'
   code "[$p] alice creates the owner-only object" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d "{\"note\":\"$mark\",\"\$policy\":{\"read\":[\"owner\"],\"write\":[\"owner\"]}}" "$B/act/cw/secret"
   # seen_by_bob WHAT VERSION ELEVATED: which code ran, and with whose authority and grant.
   seen_by_bob() {
@@ -1998,7 +2055,7 @@ code_write_options_matrix() {
   for route in cw-owned:run cw-plain:run; do
     case "$route" in
       cw-owned:*) opts='&runs_as=owner&invoker=1'; want='["owner",true]'; ver=yes ;;
-      *) opts=; want='[null,null]'; ver=no ;;
+      *) opts=; want='[null,null]'; ver=no; v1="${v1/"$ask"/null}"; v2="${v2/"$ask"/null}" ;;
     esac
     code "[$p] alice deploys $route" 201 -X POST "${ALICE_H[@]}" -H 'Content-Type: text/javascript' --data-binary "$v1" "$B/act/modules?verb=$route&kind=action&lang=text/javascript&exec=public&$WALL$opts"
     seen_by_bob "as deployed" v1 "$ver"
@@ -2078,6 +2135,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     policy_inheritance_suite "in-process"
     nested_anchor_suite "in-process"
+    foreign_policy_suite "in-process"
     access_facet_suite "inproc"
     object_query_suite "inproc"
     live_create_delete_suite "in-process"
@@ -2090,6 +2148,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     nested_anchor_suite "isolation"
+    foreign_policy_suite "isolation"
     live_create_delete_suite "isolation"
     create_race_suite "isolation"
     identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
@@ -2146,6 +2205,63 @@ group_8() { # strict binding: identity-scrub of a refused deploy
   scrub_clean "[strict] deploy onto anch body" "$sb_body"
 }
 
+# refused_boot VAR VALUE LABEL [KEY=VAL...] : a host holding VAR=VALUE exits non-zero, naming VAR.
+refused_boot() {
+  local var="$1" val="$2" what="$3" BOOT_PID; shift 3
+  stop_host
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-cas-allow.XXXXXX")"
+  env RESTACT_DATA_DIR="$DATA" "$@" "$var=$val" ./target/debug/restactd >"$LOG" 2>&1 &
+  BOOT_PID=$!
+  if ! test_host_wait_exit "$BOOT_PID" 60 curl -sf -m 2 "$B/healthz"; then
+    bad "$var $what must refuse to boot: $(test_host_not_refused "$LOG")"
+  elif [ "$TEST_HOST_EXIT" != 0 ] && grep -q "$var" "$LOG"; then
+    ok "$var $what refuses to boot (exit $TEST_HOST_EXIT)"
+  else
+    bad "$var $what: exit $TEST_HOST_EXIT, or the refusal does not name $var ($LOG)"
+  fi
+}
+
+# allow_cells LABEL [KEY=VAL...] : RESTACT_CREATION_ALLOW over HTTP, on one backend.
+allow_cells() {
+  local p="$1" ah bh r; shift
+  start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CREATION_ALLOW=sub:alice "$@" || return 1
+  ah="Authorization: Bearer $(mint alice)"; bh="Authorization: Bearer $(mint bob)"
+  code "[$p] an unlisted account creates nothing" 403 -X PUT -H "$bh" -H "$JA" --data '{"k":"v"}' "$B/act/mine/bob"
+  code "[$p] the refused object is absent" 404 -H "$ah" "$B/act/mine/bob"
+  code "[$p] a listed account creates" 201 -X PUT -H "$ah" -H "$JA" --data '{"k":"v"}' "$B/act/mine/alice"
+  grep -q 'RESTACT_CREATION_ALLOW' "$LOG" && ok "[$p] boot says the list decides every creation" \
+    || bad "[$p] no boot line names RESTACT_CREATION_ALLOW with policy inheritance off"
+  need_js "[$p] a verb's creation" || return 0
+  code "[$p] deploy maker:make" 201 -X POST -H "$ah" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ try { obj.setAt(i,"k","v"); return "made"; } catch(e) { return "refused:"+String(e.message); } }' \
+    "$B/act/modules?verb=maker:make&kind=action&lang=text/javascript&exec=public&$WALL"
+  r="$(curl -gs -X POST -H "$bh" --data-binary 'made/bob' "$B/act/maker:make")"
+  case "$r" in *RESTACT_CREATION_ALLOW*) ok "[$p] a verb run by an unlisted account is refused";;
+    *) bad "[$p] a verb run by an unlisted account: $r";; esac
+  code "[$p] the verb created nothing" 404 -H "$ah" "$B/act/made/bob"
+  r="$(curl -gs -X POST -H "$ah" --data-binary 'made/alice' "$B/act/maker:make")"
+  case "$r" in *made*) ok "[$p] a verb run by a listed account creates";; *) bad "[$p] a listed account's verb: $r";; esac
+}
+
+group_9() { # RESTACT_CREATION_ALLOW / RESTACT_REGISTRATION_ALLOW: boot refusals, boot line, both backends
+  local var jwt="RESTACT_JWT_SECRET=$SECRET"
+  for var in RESTACT_CREATION_ALLOW RESTACT_REGISTRATION_ALLOW; do
+    refused_boot "$var" ''                "empty"                        "$jwt"
+    refused_boot "$var" '  '              "blank"                        "$jwt"
+    refused_boot "$var" $'sub:\xff'       "not Unicode"                  "$jwt"
+    refused_boot "$var" 'nonsense'        "with an unknown matcher"      "$jwt"
+    refused_boot "$var" 'sub:alice,owner' "naming owner"                 "$jwt"
+    refused_boot "$var" 'prop:x'          "naming prop:"                 "$jwt"
+    refused_boot "$var" 'readers:x'       "naming readers:"              "$jwt"
+    refused_boot "$var" 'sub:anonymous'   "naming sub:anonymous"         "$jwt"
+    refused_boot "$var" 'sub:'            "with an empty sub:"           "$jwt"
+    refused_boot "$var" 'sub:alice'       "with no authentication set up"
+  done
+  allow_cells "allow"
+  allow_cells "allow-isolation" RESTACT_ISOLATION=process
+}
+
 probe_build
 
 # run_group NAME FN: a group that returns non-zero is recorded as failed; the run continues.
@@ -2162,6 +2278,7 @@ run_group "Group 5: HS256 + policy inheritance (policy-inheritance + gate-off + 
 run_group "Group 6: HS256 + governed creation (governed-creation + unreadable-write)"           group_6
 run_group "Group 7: governed-creation boot interlock"                               group_7
 run_group "Group 8: strict-binding identity-scrub"                                  group_8
+run_group "Group 9: creation and registration allow lists"                          group_9
 
 say "Results: $PASS passed, $FAIL failed, $SKIPPED skipped"
 [ "$FAIL" -eq 0 ] || exit 1

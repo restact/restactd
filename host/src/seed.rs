@@ -6,6 +6,7 @@
 //! the same paths an HTTP deploy and a data-plane `PUT` take. Reading the environment makes this file server-only
 //! (`SERVER_ONLY_SOURCES`): the variable is the serving parent's, never a worker's.
 
+use crate::ancestry_guard::CreateOrigin;
 use crate::auth::Principal;
 use crate::management::GateDecision;
 use crate::policy::{Policy, Subject};
@@ -17,7 +18,7 @@ use crate::write_rules::{
 };
 use crate::AppState;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::Read;
@@ -337,7 +338,55 @@ pub(crate) fn plan_from_env(state: &AppState) -> Result<Option<SeedPlan>, SeedEr
     if dirs.is_empty() {
         return Ok(None);
     }
-    plan(&WriteRules::from_state(state), &dirs).map(Some)
+    let plan = plan(&WriteRules::from_state(state), &dirs)?;
+    warn_order(&plan, state.policy_inheritance);
+    Ok(Some(plan))
+}
+
+/// The planned objects listed before the container whose `$policy` will cover them, as `(object, container)`: the
+/// nearest planned ancestor the store's walk would stop at (ADR-0062).
+fn listed_before_container(plan: &SeedPlan) -> Vec<(&str, &str)> {
+    let objects: Vec<&ObjectSeed> = plan
+        .dirs
+        .iter()
+        .flat_map(|d| &d.entries)
+        .filter_map(|e| match &e.body {
+            Body::Object(o) => Some(o),
+            _ => None,
+        })
+        .collect();
+    let containers: HashMap<&str, usize> = objects
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| crate::wasm_exec::governs_descendants(&o.members))
+        .map(|(at, o)| (o.path.as_str(), at))
+        .collect();
+    objects
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !o.members.contains_key("$policy"))
+        .filter_map(|(at, o)| {
+            let above = crate::wasm_exec::ancestor_paths(&o.path);
+            let (container, listed) = above.iter().find_map(|a| containers.get_key_value(a.as_str()))?;
+            (*listed > at).then_some((o.path.as_str(), *container))
+        })
+        .collect()
+}
+
+/// Warn for each [`listed_before_container`] pair. With inheritance off no `$policy` covers another object.
+pub(crate) fn warn_order(plan: &SeedPlan, inherits: bool) {
+    if !inherits {
+        return;
+    }
+    for (object, container) in listed_before_container(plan) {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: seed: '{}' is listed before '{}', whose $policy covers it; during a reset the object can be \
+             visible without that policy until the container is written; list the container first",
+            field(object),
+            field(container),
+        );
+    }
 }
 
 /// Plan every directory in order. Nothing is written; the first problem refuses the whole list.
@@ -778,6 +827,7 @@ impl SeedVerb {
             data_properties,
             runs_as_owner,
             invoker_grant,
+            invoker_via,
             paused,
             deployed_by,
             first_deployed_at_unix: _,
@@ -821,6 +871,7 @@ impl SeedVerb {
             && output_schema.as_ref() == o.schemas.output.as_deref()
             && *runs_as_owner == o.runs_as_owner
             && *invoker_grant == o.invoker_grant
+            && invoker_via.is_empty()
             && *paused == o.paused
             && *deployed_by == o.deployed_by
             && [code_written_by, declarations_written_by, props_written_by].into_iter().all(|w| *w == o.deployed_by)
@@ -1079,7 +1130,7 @@ fn apply_object(state: &AppState, root: &Root, o: &ObjectSeed) -> Result<Done, F
     let attrs = resolve_object(root, o).ok_or_else(|| Failure::new("a text file changed during seeding"))?;
     state
         .exec
-        .object_put(&o.path, &Principal::anonymous(), attrs, None)
+        .object_put_origin(&o.path, &Principal::anonymous(), attrs, Default::default(), None, CreateOrigin::Seed)
         .map(|_| Done::Object)
         .map_err(|err| Failure::new(err.to_string()))
 }
@@ -1282,6 +1333,7 @@ mod tests {
             ("allowed calls", "allowed_calls", json!(["mr:other", "mr:more"])),
             ("runs as owner", "runs_as_owner", json!(true)),
             ("invoker grant", "invoker_grant", json!(true)),
+            ("invoker via", "invoker_via", json!(["sub:x"])),
             ("paused", "paused", json!(true)),
             ("owner", "owner", json!("alice")),
             ("read ACL", "read", json!(["alice"])),

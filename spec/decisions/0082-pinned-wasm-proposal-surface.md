@@ -1,8 +1,8 @@
 ---
 status: accepted
 summary: >-
-  The engine config pins six wasm proposals off (gc, function-references, exception-handling,
-  wide-arithmetic, component-model-async, threads) and GC reference types (externref); an upload using
+  The engine config pins seven wasm proposals off (gc, function-references, exception-handling,
+  wide-arithmetic, component-model-async, component-model-map, threads) and GC reference types (externref); an upload using
   one is refused invalid-component (400), as is one over a compile-cost limit.
   New proposals enter by an ADR plus a config flip, never by a wasmtime dependency bump.
 ---
@@ -33,8 +33,9 @@ fails only later, at instantiation or call time, with a much less accountable er
 ## Decision
 
 **Pin the accepted wasm proposal surface explicitly in the engine config.** The host disables the
-six proposals it has not decided to support (`wasm_gc`, `wasm_function_references`,
-`wasm_exceptions`, `wasm_wide_arithmetic`, `wasm_component_model_async`, `wasm_threads`) and GC reference
+seven proposals it has not decided to support (`wasm_gc`, `wasm_function_references`,
+`wasm_exceptions`, `wasm_wide_arithmetic`, `wasm_component_model_async`, `wasm_component_model_map`,
+`wasm_threads`) and GC reference
 types (`gc_support`):
 
 ~~~rust
@@ -44,6 +45,7 @@ config.gc_support(false);                 // externref; see "GC reference types"
 config.wasm_exceptions(false);
 config.wasm_wide_arithmetic(false);      // on by default since wasmtime 49
 config.wasm_component_model_async(false); // the host's linker/bindgen are fully synchronous
+config.wasm_component_model_map(false);  // on by default since wasmtime 52
 config.wasm_threads(false);               // shared memories and atomics; see below
 ~~~
 
@@ -87,3 +89,7 @@ The threads proposal (shared memories, atomics) is pinned off. Components cannot
 ## GC reference types
 
 GC reference types (`externref`) are refused at deploy as `invalid-component`. Instantiating a component that uses them sets up a GC store, which takes a second memory slot from the pool and makes the collector's paths reachable by an upload. No component toolchain needs them: the canonical ABI never lowers a WIT type to a reference type. The `gc*` Cargo features stay compiled in: removing them would amend ADR-0119 D1 and gain nothing. The engine fingerprint changes with the setting, so cached compiled entries recompile once.
+
+## The component model's map type is pinned off
+
+Wasmtime 52 turns the component model's `map<K, V>` type on by default. It is pinned off, so an upload that uses one is refused `invalid-component` (400), as before. No interface in `wit/` uses a map. Turning it on needs its own decision.

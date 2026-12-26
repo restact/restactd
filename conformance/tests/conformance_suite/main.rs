@@ -14,6 +14,7 @@ mod read_tier;
 mod registration_checks;
 mod reserved_segments;
 mod rollback_checks;
+mod rule_gap_checks;
 mod runner_contract;
 mod setup_fixtures;
 mod src_layout;

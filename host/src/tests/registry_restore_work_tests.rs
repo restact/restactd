@@ -62,6 +62,7 @@ fn record(route: &str, sha: &str) -> DeploymentRecord {
         data_properties: vec![],
         runs_as_owner: false,
         invoker_grant: false,
+        invoker_via: Vec::new(),
         paused: false,
         deployed_by: None,
         first_deployed_at_unix: None,

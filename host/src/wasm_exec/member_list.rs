@@ -22,14 +22,12 @@ impl Named {
         }
         let Some(policy) = row.str_of("$policy").and_then(crate::store::parse_object_policy) else { return Named::All };
         let tokens = policy.read.iter().chain(&policy.write).chain(&policy.delete);
-        Named::These(
-            tokens
-                .filter_map(|t| match Subject::parse(t) {
-                    Subject::Prop(name) => Some(name),
-                    _ => None,
-                })
-                .collect(),
-        )
+        let named = tokens.filter_map(|t| match Subject::parse(t) {
+            Subject::Prop(name) => Some(name),
+            _ => None,
+        });
+        let publish = policy.publish.iter().flat_map(|list| list.named_properties()).map(str::to_string);
+        Named::These(named.chain(publish).collect())
     }
 
     fn holds(&self, name: &str) -> bool {
@@ -111,6 +109,20 @@ mod tests {
         let start = crate::store::policy_parses::count();
         assert!(check_all(&lists, &names, &Attrs::new()).is_ok());
         assert_eq!(crate::store::policy_parses::count() - start, 1);
+    }
+
+    #[test]
+    fn a_publish_list_names_a_property_as_the_other_lists_do() {
+        for (publish, refused) in [
+            (json!(["prop:members"]), true),
+            (json!(["code:owner", { "code": "owner", "principal": "prop:members" }]), true),
+            (json!(["prop:other", "code:owner"]), false),
+            (json!([{ "code": "owner", "principal": "sub:members" }]), false),
+        ] {
+            let policy = json!({ "read": ["public"], "publish": publish }).to_string();
+            let list = row(Some(json!(policy)), json!(["bob"]));
+            assert_eq!(check(&list, "members", None).is_err(), refused, "{publish}");
+        }
     }
 
     #[test]

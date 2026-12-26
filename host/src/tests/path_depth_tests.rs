@@ -64,7 +64,7 @@ pub(crate) struct Rig {
     pub(crate) st: Arc<AppState>,
     pub(crate) exec: Arc<WasmtimeExecutor>,
     pub(crate) fault: Arc<FaultStore>,
-    seals: Arc<Seals>,
+    pub(crate) seals: Arc<Seals>,
     pub(crate) owner: String,
     token: String,
 }

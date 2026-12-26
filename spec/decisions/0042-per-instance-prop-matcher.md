@@ -73,8 +73,8 @@ the stored value or the value written is a list: `set`, `set-at`, `set-at-if`, `
 `set-subject-at`, `remove` and `remove-at` fail with `forbidden`, and the detail says to change the list
 with a `PUT`. The rule holds for every caller, the object's owner included, and for a native verb.
 
-- The check follows the authority the write needs, and comes before `final`. It is judged at the call and
-  again under the object's lock when the write is committed, in both executor modes.
+- The check follows the authority the write needs, and at the call it comes before `final`. It is judged at the
+  call and again under the object's lock when the write is committed, in both executor modes.
 - A single name stays writable: a property that holds one name or none may be given one name, which is what
   `set-subject` is for. A verb that its caller lets write such a property can therefore name another person
   in the place of the first. Declare the property `final`, or owner-writable, where that matters.

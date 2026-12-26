@@ -165,6 +165,8 @@ pub(crate) struct AppState {
     /// than letting unbounded long-lived streams accumulate. Set by
     /// `RESTACT_MAX_SSE_STREAMS`.
     pub(crate) sse_limiter: Arc<tokio::sync::Semaphore>,
+    /// One account's and the anonymous callers' shares of `sse_limiter` (ADR-0144).
+    pub(crate) sse_shares: Arc<crate::principal_inflight::PrincipalInflight>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
     /// not-yet-existing object is a no-op (`Implicit`) or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
     /// advertised in discovery. Drives the deploy-time gate (`management`) and the
@@ -540,17 +542,41 @@ impl Drop for AdminGuard {
 /// write shares it for as long as its blocking work runs, and a reset holds it alone from before the wipe to the
 /// end of the reseed.
 #[derive(Clone, Default)]
-pub(crate) struct ResetGate(Arc<tokio::sync::RwLock<()>>);
+pub(crate) struct ResetGate {
+    lock: Arc<tokio::sync::RwLock<()>>,
+    /// Set from the start of a reset's wipe to the end of its reseed: a look-up that finds nothing then proves nothing.
+    marked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Clears the mark when dropped, on every way out of the work that holds it.
+#[must_use]
+pub(crate) struct ResetMark(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ResetMark {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 impl ResetGate {
     /// A write's share, released when dropped. `None` while a reset holds the gate or waits for it, so a write
     /// never queues behind one and a stream of writes cannot keep a reset out.
     pub(crate) fn try_share(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-        self.0.clone().try_read_owned().ok()
+        self.lock.clone().try_read_owned().ok()
+    }
+
+    /// Mark a reset as wiping or reseeding. The blocking work holds the mark, so a dropped request does not clear it.
+    pub(crate) fn mark(&self) -> ResetMark {
+        self.marked.store(true, std::sync::atomic::Ordering::SeqCst);
+        ResetMark(self.marked.clone())
+    }
+
+    pub(crate) fn reset_marked(&self) -> bool {
+        self.marked.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The reset's side: waits for every share to end.
     pub(crate) async fn hold(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        self.0.clone().write_owned().await
+        self.lock.clone().write_owned().await
     }
 }

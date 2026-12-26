@@ -111,6 +111,7 @@ use data::BoundDecision;
 pub(crate) use data::CascadeMode;
 pub(crate) use data::Sealed;
 pub(crate) use data::MALFORMED_PRECONDITION;
+pub(crate) use data::{ancestor_paths, governs_descendants};
 pub(crate) use data::{check_object_size_stamped, WritePrecondition};
 pub(crate) use data::{withheld_for_log, Withheld};
 
@@ -471,6 +472,8 @@ pub(crate) struct ExecCtx {
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
     /// gated guest `event.publish` capability is unaffected. Default on.
     events_enabled: bool,
+    /// What governs publishing where the governing `$policy` has no `publish` list (ADR-0223 D5).
+    publish_default: std::sync::Arc<crate::policy::PublishList>,
     /// `RESTACT_CONSISTENCY=atomic-invocation` (ADR-0013/ADR-0046): when true, a
     /// verb invocation's ENTIRE write set — bound instance + bound shared + every
     /// foreign `set-at` target (buffered instead of committing mid-invocation) —
@@ -496,6 +499,9 @@ pub(crate) struct ExecCtx {
     /// ungoverned branch byte-identical to before this ADR. Read once here (like
     /// `policy_inheritance`); the same env reaches the isolation worker at spawn.
     governed_creation: bool,
+    /// `RESTACT_CREATION_ALLOW` (ADR-0085 D8): who may create where no anchor governs; `None` is no limit. An
+    /// isolation worker reads the same variable.
+    creation_allow: Option<Vec<crate::policy::Subject>>,
     /// The ancestor-creation guard (restact#292): computed once by the server from
     /// `auth && (coupled binding || policy inheritance)` and handed to every isolation worker
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
@@ -1680,7 +1686,9 @@ pub(crate) fn fire_hook(
         // nothing follows this field).
         let e_str = e.log_line();
         // A refusal's text names no principal, so the line names the registrant.
-        let registrant_field = if matches!(e, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_)) {
+        let registrant_field = if matches!(e, InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_))
+            || matches!(&e, InvokeError::Refused { code, .. } if code == "forbidden")
+        {
             format!(" registrant='{}'", crate::egress::escape_field(&owner))
         } else {
             String::new()
@@ -1928,7 +1936,7 @@ struct HostState {
     /// once in `run_tree` and threaded UNCHANGED through every descendant frame,
     /// including through a nested `runs_as_owner` switch. In a tree with no
     /// authority switch this is always identical to `principal`. Read through
-    /// `identity.invoker()`, gated by `invoker_granted` below.
+    /// `identity.invoker()`, gated by `invoker_granted` and `invoker_known` below.
     invoker: Principal,
     /// The owner of the verb that runs in this frame: the other half of what a verb's pairwise
     /// identity is computed over (ADR-0173 D4).
@@ -1950,8 +1958,11 @@ struct HostState {
     /// Whether THIS frame's verb was deployed with the invoker grant
     /// (`?invoker=1`, ADR-0084) — evaluated per-frame from the resolved verb's
     /// own `invoker_grant`, not inherited down the tree. Deny-by-default:
-    /// `identity.invoker()` returns `none` unless this is true.
+    /// `identity.invoker()` is refused unless this is true.
     invoker_granted: bool,
+    /// Whether every call from the root down to this frame passes the originator on (ADR-0084 rule 6); the host
+    /// computes it per frame, never from anything a verb controls.
+    invoker_known: bool,
     /// This invocation's effective (attenuated) capability set (E-3).
     effective: CapSet,
     /// The verb's own granted set, before the caller's narrows it: a refusal says which deployment withheld.
@@ -1980,6 +1991,16 @@ struct HostState {
     http: Option<crate::http_verb::frame::HttpFrame>,
     /// The first such refusal; every later write, compose and publish of the frame answers with it.
     property_refusal: Option<PropertyRefusal>,
+    /// What a publish list judges of the running definition.
+    publisher: PublisherFacts,
+}
+
+/// The publisher a frame presents to a publish list (ADR-0223 D3), built at its first publish.
+#[derive(Default)]
+struct PublisherFacts {
+    /// The definition's owner wrote its current code. False for a native verb.
+    owner_written: bool,
+    built: Option<Arc<crate::policy::Publishing>>,
 }
 
 /// Whether a frame commits its whole write set together (ADR-0046) rather than per key: the
@@ -1992,6 +2013,19 @@ fn frame_atomic(ctx: &ExecCtx, http: Option<&crate::http_verb::frame::HttpFrame>
 impl HostState {
     fn atomic(&self) -> bool {
         frame_atomic(&self.ctx, self.http.as_ref())
+    }
+
+    /// This frame as a publish list sees it.
+    fn publishing(&mut self) -> Arc<crate::policy::Publishing> {
+        let built = self.publisher.built.get_or_insert_with(|| {
+            Arc::new(crate::policy::Publishing {
+                principal: self.principal.clone(),
+                verb_owner: self.owner.clone(),
+                owner_written: self.publisher.owner_written,
+                route: crate::registry::canonical_route(&self.route_pattern),
+            })
+        });
+        Arc::clone(built)
     }
 
     /// Refuse a call that would have an effect once a declared property has refused one.
@@ -2526,7 +2560,7 @@ fn instance_gates(
     // admission, as on the data plane.
     let (mut anchor, mut missing) = (None, Vec::new());
     if data::decided_as_creation(fresh) {
-        let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false);
+        let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false, false);
         if let Err(e) = gate.map(|g| (anchor, missing) = g) {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
             // path (directly, or via a guest-composed route)
@@ -3159,7 +3193,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 if let Err(e) = ctx
                     .write_path_refusal(op, &authz)
                     .and_then(|()| {
-                        ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"))
+                        ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"), false)
                             .map(|g| (anchor, missing) = g)
                     })
                     // An unresolvable policy is a store fault, answered before the grant rules in the
@@ -3707,11 +3741,22 @@ impl HostState {
         self.ctx.identity.visible_subject(&self.owner, real).map(Some).ok_or(KeylessFault)
     }
 
-    /// The originator a verb in this frame sees (ADR-0084): none unless this frame holds the grant.
+    /// The host's refusal of a read of the originator in this frame (ADR-0084): no grant, else a call step on the
+    /// way down that does not pass it on. It ends a guest as a trap, which the guest cannot catch.
+    fn invoker_refusal(&self) -> Option<InvokeError> {
+        let detail = if !self.invoker_granted {
+            INVOKER_NOT_GRANTED_DETAIL
+        } else if !self.invoker_known {
+            INVOKER_CHAIN_DETAIL
+        } else {
+            return None;
+        };
+        Some(InvokeError::Refused { code: "forbidden".to_string(), detail: detail.to_string() })
+    }
+
+    /// The originator a verb in this frame sees, once [`Self::invoker_refusal`] has admitted the read; none is an
+    /// anonymous originator and nothing else.
     fn visible_invoker(&self) -> std::result::Result<Option<String>, KeylessFault> {
-        if !self.invoker_granted {
-            return Ok(None);
-        }
         self.visible_subject(&self.invoker.subject)
     }
 
@@ -3775,13 +3820,12 @@ impl rest_act::plugin::identity::Host for HostState {
     fn claim(&mut self, name: String) -> Option<String> {
         self.visible_claim(&name)
     }
-    // invoker() — ADR-0084, the ONE method on this interface that is NOT
-    // ambient: deny-by-default, gated on THIS frame's own deploy-time grant
-    // (`invoker_granted`, from `?invoker=1`), never on an ancestor's. Returns
-    // none for an ungranted verb (indistinguishable from an anonymous
-    // originator, by design — the descriptor is where the honest signal lives)
-    // and for an anonymous originator regardless of grant.
+    // invoker() (ADR-0084), the one method here that is not ambient: the frame needs its own grant and a chain
+    // that passes the originator on, else the verb ends as a trap, which guest code cannot catch.
     fn invoker(&mut self) -> wasmtime::Result<Option<String>> {
+        if let Some(refusal) = self.invoker_refusal() {
+            return Err(wasmtime::Error::new(StoreFaultTrap(refusal)));
+        }
         self.visible_invoker().map_err(KeylessFault::trap)
     }
     // actor() — ADR-0109 D11, AMBIENT (no deploy grant: its main consumer is a
@@ -3965,6 +4009,7 @@ impl HostState {
                 edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
                 owner_chain: self.owner_chain,
+                invoker_known: self.invoker_known,
                 lent: self.lent,
                 hook_root: false,
                 // Only an exact edge was resolved at the caller's write; a `*:` pattern pins no owner.
@@ -5794,6 +5839,16 @@ impl rest_act::plugin::event::Host for HostState {
                 return Err(ie("forbidden", "this event name is reserved for the server".to_string()));
             }
             self.refuse_past_wall()?;
+            // The publish list, before the data is looked at (ADR-0120 D3, ADR-0223 D7).
+            let second_look = if self.ctx.events_enabled {
+                let who = self.publishing();
+                let creating = self.data.as_ref().is_some_and(|d| d.pending_created().contains(&topic));
+                let nothing_stored =
+                    self.ctx.check_publish(&topic, &who, creating).map_err(object_write_error_to_ie)?;
+                nothing_stored.then_some(who)
+            } else {
+                None
+            };
             let publisher = crate::events::verb_publisher(&self.route_pattern);
             // The payload plus the stamp it will carry is already a floor on the stored size, so an
             // oversized payload is refused before it is parsed or copied.
@@ -5814,10 +5869,15 @@ impl rest_act::plugin::event::Host for HostState {
             }
             // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
             if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
-                h.buffer_event(topic, name, data);
+                h.buffer_event(topic, name, data, second_look);
                 return Ok(());
             }
-            self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
+            match second_look {
+                Some(who) => self.ctx.event_bus.publish_held(&topic, &name, &data, who),
+                None => {
+                    self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
+                }
+            }
             Ok(())
         })())
     }
@@ -6346,9 +6406,14 @@ fn judging_ends(
     ends.into_iter().flatten().min().unwrap_or_else(std::time::Instant::now)
 }
 
-/// The type a function's answer is served as: a native root's own choice, else the declared one.
-fn answered_type(request: Option<&Arc<crate::request::RequestContext>>, dv: &DeployedVerb) -> Option<String> {
-    request.and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
+/// The type a plain answer is served as: a native root's own choice, else the declared one. The root of a lifecycle
+/// hook tree sees the request that fired it, whose choice of type is about another answer.
+fn answered_type(
+    request: Option<&Arc<crate::request::RequestContext>>,
+    hook_root: bool,
+    dv: &DeployedVerb,
+) -> Option<String> {
+    request.filter(|_| !hook_root).and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
 }
 
 /// Note that the host minted `code` for a guest in the current tree.
@@ -6468,9 +6533,10 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-/// The host error a store fault on an `object` read import (`get-at`, `shape`, `shape-at`,
-/// `get-bytes`, `get-bytes-at`) traps the guest with; carries the `InvokeError` the request is
-/// answered with (restact#999, restact#1011), or a frame with no identity key (ADR-0173 D4).
+/// The host error an import traps the guest with when the request's answer is the host's: a store fault on an
+/// `object` read (`get-at`, `shape`, `shape-at`, `get-bytes`, `get-bytes-at`; restact#999, restact#1011), a frame
+/// with no identity key (ADR-0173 D4), or a refused read of the originator (ADR-0084). It carries that
+/// `InvokeError`.
 #[derive(Debug)]
 struct StoreFaultTrap(InvokeError);
 
@@ -6902,7 +6968,7 @@ impl WallGuard {
 
 /// Shadow `wasi:clocks/monotonic-clock`'s two subscribe functions with versions that cut the wait to
 /// the calling frame's wall deadline (restact#976), then delegate to wasmtime-wasi's own so the
-/// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 50 links the
+/// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 52 links the
 /// interface once, as `@0.2.12`; the linker resolves a guest's import of any other `0.2.x` to it.
 /// The version is a literal because the linker cannot list its instances. If a wasmtime-wasi bump links
 /// another version, this would shadow a stray instance and leave the stock one unclamped; the
@@ -7121,6 +7187,8 @@ struct CallerCtx {
     under_http: bool,
     /// The calling frame's `owner_chain` bit; ignored at a root (ADR-0181).
     owner_chain: bool,
+    /// The calling frame's `invoker_known` bit; ignored at a root (ADR-0084 rule 6).
+    invoker_known: bool,
     /// The calling frame's `lent` bit, or at a root whether its tree is a firing of a real registrant (ADR-0196 D1).
     lent: bool,
     /// The root of a lifecycle hook tree, which switches to its registrant like a `runs_as=owner` verb (ADR-0196 D1).
@@ -7149,6 +7217,19 @@ enum TreeOrigin {
     Hook,
     /// A schedule or subscription firing, which runs as its registrant.
     Firing,
+}
+
+/// The refusals of `identity.invoker()` (ADR-0084). Fixed sentences, with no route and no principal.
+const INVOKER_NOT_GRANTED_DETAIL: &str = "this verb may not ask who started the call; deploy it with invoker=1";
+const INVOKER_CHAIN_DETAIL: &str = "this verb may not ask who started this call, because a verb of another owner made it; this verb's owner can allow that account with invokerVia in the verb's policy";
+
+/// One call step of ADR-0084 rule 6: whether a frame running as `caller` passes the originator on to `callee`.
+/// Two anonymous principals are the same one; the anonymous owner is nobody's account.
+fn passes_invoker(caller: &Principal, invoker: &Principal, callee: &DeployedVerb) -> bool {
+    caller.subject == invoker.subject
+        || caller.subject.as_deref().is_some_and(|s| {
+            (s == callee.policy.owner && s != "anonymous") || crate::policy::invoker_via_names(&callee.invoker_via, s)
+        })
 }
 
 /// Fixed sentences, with no route and no principal: on a composition hop the route is the guest's own string.
@@ -7292,11 +7373,8 @@ fn invoke_core_resolved(
     call_stack: &Arc<CallStack>,
     principal: &Principal,
     // The frame originator (ADR-0084): the tree's ROOT principal, set once by
-    // `run_tree` and passed down UNCHANGED by every recursive call in this
-    // function (including the one just below `principal`'s own runs_as_owner
-    // reassignment) — never re-derived, never switched. This is what makes
-    // "total within a granted frame, no re-anchor on nested switch" true by
-    // construction rather than by a separate bookkeeping pass.
+    // `run_tree` and passed down UNCHANGED across every hop and every
+    // `runs_as=owner` switch. Whether a frame may read it is `CallerCtx::invoker_known`.
     invoker: &Principal,
     // The delegation record (ADR-0109 D6 a): the actor whose grant bounds the
     // work, carried on the frame BESIDE `invoker`, set once by `run_tree`,
@@ -7449,6 +7527,9 @@ fn invoke_core_resolved(
         }
     }
 
+    // ADR-0084 rule 6, decided on the principal the calling frame runs as, so before this verb's own switch below.
+    let invoker_known = is_root || (caller.invoker_known && passes_invoker(principal, invoker, &dv));
+
     // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes
     // with its OWNER's authority — setuid-style; the owner opted in at deploy.
     // The execute check ABOVE ran against the REAL caller (policy still gates
@@ -7546,10 +7627,12 @@ fn invoke_core_resolved(
             &frame_actor,
             write_scope,
             owner_chain,
+            invoker_known,
             lent,
             effective,
             native_fn,
             request,
+            caller.hook_root,
             judge.as_ref(),
         );
         if let Some(covered) = covered {
@@ -7705,6 +7788,7 @@ fn invoke_core_resolved(
                 actor: frame_actor.clone(),
                 write_scope: write_scope.clone(),
                 invoker_granted: dv.invoker_grant,
+                invoker_known,
                 effective,
                 own,
                 fan_out: 0,
@@ -7714,6 +7798,10 @@ fn invoke_core_resolved(
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
                 http: Some(http_frame),
                 property_refusal: None,
+                publisher: PublisherFacts {
+                    owner_written: dv.code_writer == crate::registry::CodeWriter::OwnerFull || dv.anonymous_code,
+                    built: None,
+                },
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -7749,7 +7837,7 @@ fn invoke_core_resolved(
                     let wall = prepared_wall.as_ref().or(wall.as_ref());
                     judging_ends(tree_deadline, wall, is_root, j.covering.extra())
                 };
-                let mut response_checked = false;
+                let mut answer_checked = false;
                 // The one judging point, before the commit and with no lock held (ADR-0221 D5).
                 if let Some(j) = &judge {
                     if dv.source_sha256.is_some() {
@@ -7767,14 +7855,20 @@ fn invoke_core_resolved(
                             let media_type = h.content_type().map(str::to_string).or_else(|| dv.effective_produces());
                             let answer = h.shown_answer(media_type.as_deref());
                             j.response(&bytes, media_type.as_deref(), &answer, ends(j)).map(|checked| {
-                                response_checked = checked;
+                                answer_checked = checked;
                                 bytes
                             })
                         }
-                        // A plain action's answer is not judged.
-                        (Ok(bytes), None) if dv.kind == VerbKind::Function => {
-                            let media_type = answered_type(request.as_ref(), &dv);
-                            j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
+                        (Ok(bytes), None) => {
+                            let media_type = answered_type(request.as_ref(), caller.hook_root, &dv);
+                            if dv.kind == VerbKind::Function {
+                                j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
+                            } else {
+                                j.action(&bytes, media_type.as_deref(), ends(j)).map(|checked| {
+                                    answer_checked = checked;
+                                    bytes
+                                })
+                            }
                         }
                         (Err(e), _) if raised => Err(j.raised(e, forged, ends(j))),
                         (other, _) => other,
@@ -7792,9 +7886,9 @@ fn invoke_core_resolved(
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() && !discarded {
-                    // A response is judged before its commit, so one accepted in the extra time commits in it too.
+                    // An answer is judged before its commit, so one accepted in the extra time commits in it too.
                     let _commit_time =
-                        judge.as_ref().filter(|_| response_checked).map(|j| tree_deadline.extend_commit(ends(j)));
+                        judge.as_ref().filter(|_| answer_checked).map(|j| tree_deadline.extend_commit(ends(j)));
                     if let Some(d) = store.data().data.as_ref() {
                         if let Err(e) = persist_object_data_checked(
                             ctx,
@@ -7876,7 +7970,7 @@ struct TreeDeadline {
     /// The earliest wall of the frames now running, in this tree and around it. Only site checks read it, so it
     /// shortens no verb's run; only a host with registrations keeps it (ADR-0221 D10).
     frames_end: Mutex<Option<std::time::Instant>>,
-    /// Set while a checked response commits: the commit's own work may run to it, nothing it starts (ADR-0221 D10).
+    /// Set while a checked answer commits: the commit's own work may run to it, nothing it starts (ADR-0221 D10).
     commit_end: Mutex<Option<std::time::Instant>>,
 }
 
@@ -7916,7 +8010,7 @@ impl TreeDeadline {
         self.handed_down().map(|at| commit.map_or(at, |commit| commit.max(at)))
     }
 
-    /// Lets the commit of a checked response run to `end`, until the guard drops.
+    /// Lets the commit of a checked answer run to `end`, until the guard drops.
     fn extend_commit(&self, end: std::time::Instant) -> CommitTime<'_> {
         *self.commit_end.lock_safe() = Some(end);
         CommitTime(self)
@@ -8243,10 +8337,12 @@ fn invoke_native(
     actor: &Option<String>,
     write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     owner_chain: bool,
+    invoker_known: bool,
     lent: bool,
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
+    hook_root: bool,
     judge: Option<&Judge<'_>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, _verb) = split_route(route);
@@ -8322,6 +8418,7 @@ fn invoke_native(
         actor: actor.clone(),
         write_scope: write_scope.clone(),
         invoker_granted: dv.invoker_grant,
+        invoker_known,
         effective,
         own: effective,
         fan_out: 0,
@@ -8331,10 +8428,11 @@ fn invoke_native(
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
         http: None,
         property_refusal: None,
+        publisher: Default::default(),
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
-    let mut nctx = native::NativeCtx::new(state, input);
+    let mut nctx = native::NativeCtx::new(state, input).with_hook_root(hook_root);
     // The native frame's writes carry its record, exactly like the wasm path's.
     // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code, and so does
     // the host's refusal of ADR-0209.
@@ -8350,6 +8448,12 @@ fn invoke_native(
         if nctx.keyless_fault() {
             store_fault = Some(InvokeError::Internal(KEYLESS_MESSAGE.into()));
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
+        }
+        // So does a refused read of the originator (ADR-0084 rule 6).
+        if let Some(refusal) = nctx.invoker_fault() {
+            let g = invoke_error_to_ie(refusal);
+            store_fault = nctx.invoker_fault();
+            return Err(g);
         }
         // After the keyless check, any return past the wall, or after a refused call, is a timeout whatever it
         // holds, and commits nothing (ADR-0052).
@@ -8376,9 +8480,20 @@ fn invoke_native(
                 refusal.record(&g.code, &g.message);
             }
         }
+        // A plain action's answer is judged here, before its commit; a function commits nothing and is judged below.
+        let mut answer_checked = false;
+        if let (Some(j), Ok(bytes), VerbKind::Action) = (judge, &result, dv.kind) {
+            let media_type = answered_type(checked_request.as_ref(), hook_root, dv);
+            match j.action(bytes, media_type.as_deref(), ends(j)) {
+                Ok(checked) => answer_checked = checked,
+                Err(instead) => store_fault = Some(instead),
+            }
+        }
         // Persist buffered object-data writes only on success (same as the wasm path); the
         // lifecycle reaction fires under registrant authority inside `persist_object_data_checked`.
-        if result.is_ok() {
+        if result.is_ok() && store_fault.is_none() {
+            // As on the wasm path: an answer accepted in the extra time commits in it too.
+            let _commit_time = judge.filter(|_| answer_checked).map(|j| tree_deadline.extend_commit(ends(j)));
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
                 // guard's and the object-count cap's (`Quota` keeps its code and its detail).
@@ -8389,7 +8504,7 @@ fn invoke_native(
                     if let Some(refusal) = PropertyRefusal::of(&e) {
                         mark_request_refusal(nctx.request());
                         store_fault = Some(match judge {
-                            Some(j) => j.raised(refusal.answer(), None, frame_ends(tree_deadline)),
+                            Some(j) => j.raised(refusal.answer(), None, ends(j)),
                             None => refusal.answer(),
                         });
                     }
@@ -8457,7 +8572,7 @@ fn invoke_native(
     match gate_guest_codes(result.map_err(rewrite_not_deployed), delegation_refusal) {
         // A function commits nothing, so its answer is judged here.
         Ok(bytes) if dv.kind == VerbKind::Function => {
-            let media_type = answered_type(checked_request.as_ref(), dv);
+            let media_type = answered_type(checked_request.as_ref(), hook_root, dv);
             // No preparation covers a native: such a call was refused before it ran.
             j.function(&bytes, media_type.as_deref(), ends(j), Default::default()).map(|()| bytes)
         }
@@ -8510,6 +8625,11 @@ impl ExecCtx {
         marks: Option<crate::http_verb::frame::FrameMarks>,
     ) {
         use crate::replay_floor::LateVerdict;
+        // An event held for an object that was not stored is judged again on what is stored now (ADR-0223 D9).
+        let events: Vec<_> = events
+            .into_iter()
+            .filter(|e| e.second_look.as_ref().is_none_or(|who| self.check_publish(&e.topic, who, false).is_ok()))
+            .collect();
         let bus = &self.event_bus;
         let Some(marks) = marks else {
             for e in &events {
@@ -8551,6 +8671,12 @@ impl WasmtimeExecutor {
     /// same bus this executor's verbs publish to (and the host auto-publishes to).
     pub fn event_bus(&self) -> Arc<crate::events::EventBus> {
         self.ctx.event_bus.clone()
+    }
+
+    /// Test seam: run on `bus`; a durable one is otherwise chosen from the environment at construction.
+    #[cfg(test)]
+    pub(crate) fn set_event_bus(&mut self, bus: Arc<crate::events::EventBus>) {
+        self.ctx.event_bus = bus;
     }
 
     /// Both late-delivery terms for topics whose events were produced no earlier than `dated` (a run's reserved
@@ -8665,6 +8791,19 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_events_enabled(&mut self, enabled: bool) {
         self.ctx.events_enabled = enabled;
+    }
+
+    /// Override the default publish list, parsed as `RESTACT_EVENT_PUBLISH_DEFAULT` is, without touching
+    /// process-global env.
+    #[cfg(test)]
+    pub fn set_publish_default(&mut self, text: &str) -> Result<(), String> {
+        self.install_publish_default(crate::policy::PublishList::parse_default(text)?);
+        Ok(())
+    }
+
+    /// The list the server and each worker read at boot (ADR-0223 D5).
+    pub(crate) fn install_publish_default(&mut self, list: crate::policy::PublishList) {
+        self.ctx.publish_default = std::sync::Arc::new(list);
     }
 
     /// Override the consistency level (ADR-0046). Production derives it from
@@ -8879,6 +9018,12 @@ impl WasmtimeExecutor {
         self.ctx.governed_creation = on;
     }
 
+    /// Test seam for `RESTACT_CREATION_ALLOW`, without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_creation_allow(&mut self, list: Option<Vec<crate::policy::Subject>>) {
+        self.ctx.creation_allow = list;
+    }
+
     /// Override the per-tenant fuel/calls quota caps (ADR-0089's deploy-metering
     /// tests need a tiny, deterministic cap). Production derives quotas from
     /// `RESTACT_QUOTA_FUEL`/`RESTACT_QUOTA_CALLS` in `new()`; this test-only seam
@@ -8950,9 +9095,9 @@ impl WasmtimeExecutor {
     }
 
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset
-    /// (ADR-0047). Order: registry, execution caches, store, then event rings. From the registry clear
-    /// until the rings are cleared every request but the exempt ones gets `503 unavailable` with
-    /// `Retry-After: 1`. The loaded-component cache drops every unpinned entry and ghost
+    /// (ADR-0047). Order: registry, execution caches, store, then event rings, which a failed wipe clears only when it
+    /// removed the objects. From the registry clear until the rings are cleared every request but the exempt ones
+    /// gets `503 unavailable` with `Retry-After: 1`. The loaded-component cache drops every unpinned entry and ghost
     /// but keeps the pinned runners; two caches deliberately SURVIVE: `runner_imports` (keyed by
     /// content hash of immutable bytes, so it can never serve wrong code, and it keeps the runners warm)
     /// and `locks` (an in-flight
@@ -8976,6 +9121,10 @@ impl WasmtimeExecutor {
             // The store may still hold records, and an empty registry applies none of their declarations
             // (ADR-0016): rebuild what is left while the reconcile guard is held.
             self.reindex_after_failed_wipe(floor);
+            // Events of removed objects go with them, before the refusal lifts.
+            if crate::store::objects_are_gone(&e) {
+                self.ctx.event_bus.reset();
+            }
             rebuild.settle();
             return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
         }
@@ -9351,6 +9500,7 @@ fn run_tree(
         edge: None,
         under_http: false,
         owner_chain: false,
+        invoker_known: true,
         // A firing lends its registrant's authority to its target and everything below (ADR-0196 D1).
         lent: origin == TreeOrigin::Firing && !principal.is_anonymous(),
         hook_root: origin == TreeOrigin::Hook,
@@ -10125,6 +10275,7 @@ mod llm_call_site_tests {
             actor: None,
             write_scope: None,
             invoker_granted: false,
+            invoker_known: true,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             own: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,
@@ -10134,6 +10285,7 @@ mod llm_call_site_tests {
             script_heap: None,
             http: None,
             property_refusal: None,
+            publisher: Default::default(),
         }
     }
 
@@ -10397,6 +10549,7 @@ mod script_blob_read_tests {
             actor: None,
             write_scope: None,
             invoker_granted: false,
+            invoker_known: true,
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
             own: CapSet { compose: false, data: object_grant, event: false, llm: false },
             fan_out: 0,
@@ -10424,6 +10577,7 @@ mod script_blob_read_tests {
             script_heap,
             http: None,
             property_refusal: None,
+            publisher: Default::default(),
         }
     }
 
