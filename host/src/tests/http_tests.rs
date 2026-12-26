@@ -24174,6 +24174,7 @@ async fn n2_449_surfaces(atomic: bool) {
             "NEAR",
         ),
         ("shape", r#"function invoke(i){ return JSON.stringify(obj.shapeAt("qs/m/c")); }"#, "\"pub\""),
+        ("children", r#"function invoke(i){ return JSON.stringify(obj.shapeAt("qs/m")); }"#, "qs/m/c"),
     ] {
         let (s, b) = upload_src_as(
             &st,
