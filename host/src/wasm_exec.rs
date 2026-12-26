@@ -2028,8 +2028,11 @@ struct ObjData {
     /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
     /// against this, as the commit and the data plane decide against stored state.
     stored_instance: crate::store::Attrs,
-    /// `shared`-scoped snapshot, overlaid with this invocation's writes.
+    /// `shared`-scoped snapshot, overlaid with this invocation's writes. Empty until `shared_loaded`.
     shared_attrs: crate::store::Attrs,
+    /// Whether `shared_attrs` was read: at the start if a rule kept a value there, else when one first does
+    /// (`load_shared_late`).
+    shared_loaded: bool,
     /// Names written this invocation (per scope), merged back on success.
     wrote_instance: HashSet<String>,
     wrote_shared: HashSet<String>,
@@ -3991,6 +3994,16 @@ impl HostState {
 }
 
 impl HostState {
+    /// Reads the `@shared/<def>` record of a frame that started when no rule kept a value there. `true` if it did,
+    /// so what was decided without the record is decided again.
+    fn load_shared_late(&mut self) -> std::result::Result<bool, InvokeError> {
+        let Some(d) = self.data.as_mut().filter(|d| !d.shared_loaded) else { return Ok(false) };
+        let key = SharedRecord::of(&d.def_path).row;
+        d.shared_attrs = self.ctx.store.get_attrs(&key).map_err(|e| store_fault_def_key(&key, "read", &e))?;
+        d.shared_loaded = true;
+        Ok(true)
+    }
+
     fn get_value(&mut self, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
@@ -4028,17 +4041,29 @@ impl HostState {
                 }
             }
         }
-        let Some(d) = self.data.as_ref() else { return Ok(None) };
-        self.ctx.buffered_prop_read_checked(
-            &d.object_path,
-            &d.instance_attrs,
-            &d.shared_attrs,
-            if unkept.is_empty() { &d.inherited } else { &unkept },
-            &d.def_path,
-            &self.principal,
-            &name,
-            d.pending_create,
-        )
+        let read = |this: &Self| {
+            let Some(d) = this.data.as_ref() else { return Ok(None) };
+            this.ctx.buffered_prop_read_checked(
+                &d.object_path,
+                &d.instance_attrs,
+                &d.shared_attrs,
+                if unkept.is_empty() { &d.inherited } else { &unkept },
+                &d.def_path,
+                &this.principal,
+                &name,
+                d.pending_create,
+            )
+        };
+        let found = read(self)?;
+        // Asked after the read, so a declaration that turned shared before it is not missed.
+        let turned_shared = found.is_none()
+            && self.data.as_ref().is_some_and(|d| {
+                !d.shared_loaded && self.ctx.registry.rules_if_shared_at(&d.object_path, &d.def_path).is_some()
+            });
+        if turned_shared && self.load_shared_late()? {
+            return read(self);
+        }
+        Ok(found)
     }
 
     fn set_value(
@@ -4057,21 +4082,25 @@ impl HostState {
         }
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
-        let decision = {
-            let d = match self.data.as_ref() {
+        let decide = |this: &Self| {
+            let d = match this.data.as_ref() {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
-            self.ctx.buffered_set_check(
+            Ok(this.ctx.buffered_set_check(
                 &d.object_path,
                 &d.stored_instance,
                 &d.shared_attrs,
                 &d.def_path,
-                &self.principal,
+                &this.principal,
                 &name,
                 d.pending_create,
-            )
+            ))
         };
+        let mut decision = decide(self)?;
+        if matches!(decision, Ok(BoundDecision::Shared)) && self.load_shared_late().map_err(invoke_error_to_ie)? {
+            decision = decide(self)?;
+        }
         let d = match self.data.as_mut() {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
@@ -5323,13 +5352,13 @@ impl rest_act::plugin::object::Host for HostState {
         if self.bound_member_closed(&name) {
             return Err(removal_after_delete_refusal());
         }
-        let decision = {
-            let d = match self.data.as_ref() {
+        let decide = |this: &Self| {
+            let d = match this.data.as_ref() {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
             if crate::secrets::is_mount_reserved_member(
-                self.ctx.secrets_mount_pattern.as_deref(),
+                this.ctx.secrets_mount_pattern.as_deref(),
                 &d.object_path,
                 &name,
             ) {
@@ -5340,7 +5369,7 @@ impl rest_act::plugin::object::Host for HostState {
             }
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
-            let own_shared = self
+            let own_shared = this
                 .ctx
                 .registry
                 .resolve_property(&d.object_path, &name)
@@ -5356,15 +5385,15 @@ impl rest_act::plugin::object::Host for HostState {
             let hidden_existing = !own_shared
                 && !d.pending_create
                 && !d.stored_instance.is_empty()
-                && !self.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&self.principal);
-            if hidden_existing {
-                self.ctx
+                && !this.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&this.principal);
+            Ok(if hidden_existing {
+                this.ctx
                     .buffered_prop_write_decide(
                         &d.object_path,
                         &d.stored_instance,
                         &d.shared_attrs,
                         &d.def_path,
-                        &self.principal,
+                        &this.principal,
                         &name,
                         d.pending_create,
                     )
@@ -5374,17 +5403,21 @@ impl rest_act::plugin::object::Host for HostState {
                         _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
                     })
             } else {
-                self.ctx.buffered_prop_write_check(
+                this.ctx.buffered_prop_write_check(
                     &d.object_path,
                     &d.stored_instance,
                     &d.shared_attrs,
                     &d.def_path,
-                    &self.principal,
+                    &this.principal,
                     &name,
                     d.pending_create,
                 )
-            }
+            })
         };
+        let mut decision = decide(self)?;
+        if matches!(decision, Ok(true)) && self.load_shared_late().map_err(invoke_error_to_ie)? {
+            decision = decide(self)?;
+        }
         let d = match self.data.as_mut() {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
@@ -8097,6 +8130,7 @@ fn try_load_frame_snapshot(
         stored_instance: instance_attrs.clone(),
         instance_attrs,
         shared_attrs,
+        shared_loaded: needs_shared,
         wrote_instance: HashSet::new(),
         wrote_shared: HashSet::new(),
         blob_holds: HashMap::new(),
@@ -10327,6 +10361,7 @@ mod script_blob_read_tests {
                 def_path: p.to_string(),
                 instance_attrs: BTreeMap::new(),
                 shared_attrs: BTreeMap::new(),
+                shared_loaded: true,
                 wrote_instance: HashSet::new(),
                 wrote_shared: HashSet::new(),
                 blob_holds: HashMap::new(),

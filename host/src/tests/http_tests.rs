@@ -165,6 +165,7 @@ pub(crate) fn mk_state_bound(
         // request holds a second `Arc` reference.
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
         // ADR-0093: off by default; `mcp_facet`'s own tests override via
         // `with_mcp_enabled` before building any router.
@@ -580,6 +581,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
@@ -11570,6 +11572,7 @@ fn oidc_state() -> Arc<AppState> {
         reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
