@@ -29,14 +29,14 @@ const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_
 
 /// `carol` creates `x`, `alice` the folders above it, and `dave` is named only by a member of `x`.
 const CALLERS: [&str; 5] = ["carol", "bob", "anonymous", "alice", "dave"];
-const Y: Option<bool> = Some(true);
-const N: Option<bool> = Some(false);
-/// The approved words leave this cell to the implementation.
-const OPEN: Option<bool> = None;
-type Want = [Option<bool>; 5];
+const Y: bool = true;
+const N: bool = false;
+type Want = [bool; 5];
 
 const EVERYONE: Want = [Y, Y, Y, Y, Y];
 const OWNER_ONLY: Want = [Y, N, N, N, N];
+/// Who may read cannot be told, so nobody may, as when the object's own policy cannot be read.
+const NOBODY: Want = [N, N, N, N, N];
 
 const DOWN_PUBLIC: &str = r#"{"read":["public"],"inherit":["read"]}"#;
 const UNPARSEABLE: &str = "{not json";
@@ -162,10 +162,10 @@ fn rows() -> Vec<Row> {
         row("folder rules on, no anchor, f hands down sub:bob",
             Some(r#"{"read":["sub:bob"],"inherit":["read"]}"#), None, [Y, Y, N, N, N])
             .inheritance_on(),
-        row("unparseable deciding rule", Some(DOWN_PUBLIC), Some(UNPARSEABLE), [OPEN, N, N, N, N])
+        row("unparseable deciding rule", Some(DOWN_PUBLIC), Some(UNPARSEABLE), NOBODY)
             .broken(Broken::Unparseable),
         row("store fault on the deciding folder",
-            Some(DOWN_PUBLIC), Some(DOWN_PUBLIC), [OPEN, N, N, N, N])
+            Some(DOWN_PUBLIC), Some(DOWN_PUBLIC), NOBODY)
             .broken(Broken::StoreFault),
     ]
 }
@@ -347,14 +347,13 @@ async fn ask_direct(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec
         w.store.fail_get_attrs(&format!("{root}/f/g"));
     }
     let answers = w.ask(who, &root, &x).await;
-    if let Some(want) = r.want[caller] {
-        for (face, got) in answers {
-            if got != want {
-                wrong.push(format!("{at} / {who} / {face}: expected {}, got {}", yn(want), yn(got)));
-            }
+    let want = r.want[caller];
+    for (face, got) in answers {
+        if got != want {
+            wrong.push(format!("{at} / {who} / {face}: expected {}, got {}", yn(want), yn(got)));
         }
     }
-    if r.broken != Broken::Nothing && r.want[caller].is_some() {
+    if r.broken != Broken::Nothing {
         if r.broken == Broken::StoreFault && w.store.injected() == injected {
             wrong.push(format!("{at} / {who}: the deciding folder was never read, so the fault did not fire"));
         }
@@ -407,10 +406,8 @@ async fn ask_hook(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec<S
     w.store.heal();
     if s != StatusCode::NO_CONTENT {
         wrong.push(format!("{at} / {who} / hook: not asked, the write by {writer} answered {s} {b}"));
-    } else if let Some(want) = r.want[caller] {
-        if got != want {
-            wrong.push(format!("{at} / {who} / hook: expected {}, got {}", yn(want), yn(got)));
-        }
+    } else if got != r.want[caller] {
+        wrong.push(format!("{at} / {who} / hook: expected {}, got {}", yn(r.want[caller]), yn(got)));
     }
 }
 
