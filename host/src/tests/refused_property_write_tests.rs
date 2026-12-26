@@ -1425,6 +1425,8 @@ async fn rp_a_changed_shared_value_refuses_the_write() {
                 (format!("getat {y} sh\nmid\nset sh 9"), Some("1"), Some("2"), true),
                 (format!("getat {y} sh\nmid\nset sh 9"), None, Some("2"), true),
                 (format!("get sh\nmid\ngetat {x} sh\nset sh 9"), Some("1"), Some("2"), true),
+                (format!("mid\ngetat {x} sh\nget sh\nset sh 9"), Some("1"), Some("2"), true),
+                (format!("mid\ngetat {x} sh\nset sh 9"), Some("1"), Some("2"), false),
                 ("get sh\nmid\nset sh 9".into(), Some("1"), Some("1"), false),
                 ("mid\nset sh 9".into(), Some("1"), Some("2"), false),
                 ("set sh 5\nget sh\nmid\nset sh 9".into(), Some("1"), Some("2"), false),

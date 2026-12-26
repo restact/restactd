@@ -4273,12 +4273,14 @@ impl ExecCtx {
     /// (`Unavailable`, 503), never "no value" (restact#1011); absent and not-readable are `Ok(None)`.
     ///
     /// The target is read from the store; an ancestor the frame holds a write for is read as `held` leaves it.
-    pub(super) fn object_get_at_checked(
+    /// `note` is [`object_get_at_in`](Self::object_get_at_in)'s.
+    pub(super) fn object_get_at_noted(
         &self,
         path: &str,
         name: &str,
         principal: &Principal,
         held: Held<'_>,
+        note: &mut dyn FnMut(&str, Option<&serde_json::Value>),
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !is_addressable_object_path(path) || is_reserved_property(name) {
             return Ok(None);
@@ -4288,7 +4290,19 @@ impl ExecCtx {
         // attrs (ADR-0042) — also for a shared-scoped property, whose VALUE lives
         // elsewhere (that branch now costs one extra attrs read).
         let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
-        self.object_get_at_in(path, name, principal, &attrs, false, held)
+        self.object_get_at_in(path, name, principal, &attrs, false, held, note)
+    }
+
+    /// [`object_get_at_noted`](Self::object_get_at_noted) for a test that has no frame.
+    #[cfg(test)]
+    pub(super) fn object_get_at_checked(
+        &self,
+        path: &str,
+        name: &str,
+        principal: &Principal,
+        held: Held<'_>,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        self.object_get_at_noted(path, name, principal, held, &mut |_, _| ())
     }
 
     /// [`object_get_at_checked`](Self::object_get_at_checked) read as lossy: a store fault is no
@@ -4302,7 +4316,9 @@ impl ExecCtx {
     /// or, in atomic-invocation mode, the invocation's buffered snapshot of a
     /// foreign path it has written (read-your-writes, ADR-0046). The gates are
     /// identical; only where the values come from differs. `held` is the same
-    /// for the ancestors an `inherit` member is looked for on.
+    /// for the ancestors an `inherit` member is looked for on. `note` gets the definition and the stored value
+    /// (`None`: absent) of a `shared` name the principal may read, and nothing for a refused one.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn object_get_at_in(
         &self,
         path: &str,
@@ -4311,6 +4327,7 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         pending_create: bool,
         held: Held<'_>,
+        note: &mut dyn FnMut(&str, Option<&serde_json::Value>),
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !is_addressable_object_path(path)
             || is_reserved_property(name)
@@ -4345,12 +4362,9 @@ impl ExecCtx {
                         return Ok(None);
                     }
                     let key = format!("@shared/{home}");
-                    return Ok(self
-                        .store
-                        .get_attrs(&key)
-                        .map_err(|e| store_fault(&key, "read", &e))?
-                        .get(name)
-                        .cloned());
+                    let row = self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?;
+                    note(home, row.get(name));
+                    return Ok(row.get(name).cloned());
                 }
                 // An `inherit` property on an object that EXISTS (`!attrs.is_empty()` is the existence
                 // gate): the nearest holder value the caller could read on the holder (ADR-0112 A1),
@@ -4488,7 +4502,8 @@ impl ExecCtx {
     /// never "no value".
     ///
     /// The whole-object `$policy.read` gate and the hidden names are [`bound_read_allowed`](Self::bound_read_allowed)'s,
-    /// which the caller has asked.
+    /// which the caller has asked. `note` gets the `shared_attrs` value (`None`: absent) of a `shared` name of
+    /// `def_path` the principal may read, and nothing for a refused one.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn buffered_prop_read_checked(
         &self,
@@ -4500,6 +4515,7 @@ impl ExecCtx {
         principal: &Principal,
         name: &str,
         pending_create: bool,
+        note: &mut dyn FnMut(Option<&serde_json::Value>),
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         Ok(match self.registry.resolve_property(object_path, name) {
             Some(rule) => {
@@ -4549,6 +4565,9 @@ impl ExecCtx {
                         return Ok(Some(v));
                     }
                 }
+                if rule.is_shared() && rule.admits_read(principal, &owner, instance_attrs) {
+                    note(shared_attrs.get(name));
+                }
                 prop_read(Some(&rule), principal, &owner, instance_attrs, shared_attrs, name)
             }
             // Undeclared → instance-scoped, public per-property read; the value comes
@@ -4584,6 +4603,7 @@ impl ExecCtx {
             principal,
             name,
             pending_create,
+            &mut |_| (),
         )
         .ok()
         .flatten()
@@ -5092,7 +5112,8 @@ impl ExecCtx {
                         "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
                     )));
                 }
-                let observed = self.object_get_at_in(object_path, name, principal, current, false, Held::NOTHING)?;
+                let observed =
+                    self.object_get_at_in(object_path, name, principal, current, false, Held::NOTHING, &mut |_, _| ())?;
                 if &observed != expected {
                     return Err(InvokeError::PreconditionFailed(format!(
                         "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
