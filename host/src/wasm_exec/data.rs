@@ -55,7 +55,7 @@ pub(crate) fn blob_row_owner(current: &crate::store::Attrs, principal: &Principa
 /// (no HTTP request), and the plain data-plane `GET /act` listing, which shares
 /// `query_objects_capped` with the verb-tier `object.query` (ADR-0071) but never
 /// runs inside [`crate::request::with_request`]. Called only from the `object`
-/// CAPABILITY's read surfaces (`buffered_prop_read`, `object_get_at_in`,
+/// CAPABILITY's read surfaces (`bound_read_allowed`, `buffered_prop_read_checked`, `object_get_at_in`,
 /// `object_get_blob_checked`, `object_shape`, and per-row from the query core) — never from
 /// the lower-level cores those share with the data plane (`read_object`,
 /// `object_get_repr`), so a plain data-plane GET is never recorded even on the rare
@@ -4389,9 +4389,10 @@ impl ExecCtx {
     /// `Err` is a store fault reading a foreign verb's `@shared/<def>` record (`Unavailable`),
     /// never "no value".
     ///
-    /// The whole-object `$policy.read` gate is [`bound_read_allowed`](Self::bound_read_allowed), which the caller has asked.
+    /// The whole-object `$policy.read` gate and the hidden names are [`bound_read_allowed`](Self::bound_read_allowed)'s,
+    /// which the caller has asked.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn buffered_prop_read_checked(
+    pub(super) fn buffered_prop_read_checked(
         &self,
         object_path: &str,
         instance_attrs: &crate::store::Attrs,
@@ -14894,6 +14895,9 @@ mod tests {
     fn bound_get(exec: &WasmtimeExecutor, d: &ObjData, who: &Principal, name: &str) -> Option<String> {
         // Resolve inheritance lazily once the invocation's own write makes the object
         // exist, as `HostState::get_value` does.
+        if !exec.ctx.bound_read_allowed(&d.object_path, &d.instance_attrs, who, name).expect("no store fault") {
+            return None;
+        }
         let mut inherited = d.inherited.clone();
         if !d.instance_attrs.is_empty() && !inherited.contains_key(name) {
             if let Some(Some(hv)) = exec
