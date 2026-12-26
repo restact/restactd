@@ -48,6 +48,7 @@ A separate process still has access to that store and its credentials.
 - [ ] Set access rules on the data itself. By default, anyone can read an undeclared property and only the object’s owner can write it. The first writer owns the object. Use `$policy` and per-property access rules to protect private data or share writes. [An accessor alone cannot protect data](../guides/object-data.md#accessor-verbs-and-privacy).
 - [ ] Review verb policies. A new verb is private by default. Check who can run and replace it, especially when it uses [`runs_as=owner`](../concepts/identity-and-authority.md#running-as-the-owner) or runs as a lifecycle hook. The identity that triggers the work can differ from the one that writes the data.
 - [ ] Keep the admin routes narrow. `POST /admin/reset`, `/admin/checkpoint` and `/admin/reown` do not exist until you name who may call them. Name a dedicated operator subject (`sub:ops-1`), never `public`, on an exposed host.
+- [ ] Know how you will stop one person. [`restactd subject refuse <name>`](storage.md#refuse-a-subject) needs a shell in the container or access to the database, so try it once before you need it.
 - [ ] Scripting tiers. The JavaScript and Python tiers are on when their runner components are present. Remove the runner (or build the image with `make docker-build-core`) if you do not want callers to upload source verbs. Pin a runner's hash with `RESTACT_JS_RUNNER_SHA` or `RESTACT_PY_RUNNER_SHA` so the host refuses a swapped file.
 
 ## Isolation and limits

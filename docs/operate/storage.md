@@ -22,7 +22,7 @@ RESTACT_DATA_DIR=/var/lib/restact cargo run -p restactd --release
 
 The store is content-addressed: verb components and binary values are kept by hash, and deployments, registrations and object data sit beside them. A read is bounded by what a write could have stored: 10 MiB for a component, 256 KiB for a script and `RESTACT_MAX_BLOB_BYTES` for a binary value. A stored file over its bound, a link in place of a blob file and a file that is not a regular file are refused as damaged, and the host logs the size of an oversize one. Writing the same binary value again replaces a copy whose content is wrong, on either store. The directory must exist or be creatable and be writable by the server's user.
 
-The store's files live in `<data-dir>/store/`. Files that only the server process uses sit beside it: `locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json`, `webhook-replay.log` and `identity.key`. A data directory that holds the older layout (`format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/` at its top level) is refused at start, and nothing migrates it; see [Troubleshooting](troubleshooting.md#the-data-directory-has-the-old-layout).
+The store's files live in `<data-dir>/store/`. Files that only the server process uses sit beside it: `locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json`, `webhook-replay.log` and `identity.key`. The list of [refused subjects](#refuse-a-subject), `refused-subjects.json`, is there too; the server reads it and `restactd subject` writes it. A data directory that holds the older layout (`format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/` at its top level) is refused at start, and nothing migrates it; see [Troubleshooting](troubleshooting.md#the-data-directory-has-the-old-layout).
 
 `POST /admin/reset` renames `store/state/` to `store/state.wiped/` before it removes the object data, so a reset that fails part-way leaves either every object or none. Objects that have been set aside are never put back: the next start or reset removes what is left. The client gets a fixed `500` and the reason is in the server log. It says `not reset:` when this reset removed no object, and `the objects are removed, but` when they are gone and a later step failed. After such a `500` object data can stay on disk in `store/state.wiped/` until that directory is removed. While it is there, `restactd checkpoint` with no server running refuses the data directory (exit 1); a checkpoint through the running server is not refused. First clear what blocks the directory, if anything (correct the permissions the start-up warning names, move away the directory it names, or unmount what is mounted there), and keep `store/state.wiped/` itself, which marks the interrupted reset. Then start the server and run the checkpoint. A start removes only the remaining object data. `POST /admin/reset` also clears verbs, schedules and grants, and it deletes everything written since the failed one. While `store/state/` cannot be made, as on a full disk, object writes fail. If the host stops before it has made a new `store/state/`, `restactd audit`, `reown` and `identity-key` also refuse the data directory until a server has been started. `store/state/` must be an ordinary directory inside the store, holding only files: a reset is refused, with nothing reset, when it is a link or a mount point, or when there is a directory inside it or inside `store/state.wiped/`. Neither a reset nor a start removes anything from a `store/state/` or `store/state.wiped/` that is on another filesystem than the store, which a btrfs subvolume at either counts as.
 
@@ -139,7 +139,7 @@ Behavior when the database misbehaves:
 
 Listings and `obj.query` scan a path prefix as a byte range (`object_path ~>=~ $lo AND object_path ~<~ $hi`), and the built-in `object_attrs_path_pattern` index (`text_pattern_ops`) serves it. Do not add a partial index of the form `... WHERE object_path LIKE 'notes/%'`. The range bounds and the ordering property arrive as bind parameters, and PostgreSQL may switch a prepared statement to a generic plan after a few executions. Under a generic plan the planner cannot prove a literal index predicate from those parameters, so a partial index cannot be relied on. An expression index on the ordering property (`attrs->>'published'`) fails the same way, because the property name is bound too. Both were checked with `EXPLAIN` on PostgreSQL 16 under `plan_cache_mode = force_generic_plan`: every plan used `object_attrs_path_pattern`.
 
-Size `max_connections` on the database for the whole fleet: at least N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few connections for event listening), plus up to `RESTACT_MAX_WASM_INFLIGHT` more per node under process isolation. For a large fleet put PgBouncer in front in **session** mode; transaction mode breaks the session advisory locks.
+Size `max_connections` on the database for the whole fleet: at least N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few connections for event listening and one for the list of refused subjects), plus up to `RESTACT_MAX_WASM_INFLIGHT` more per node under process isolation. For a large fleet put PgBouncer in front in **session** mode; transaction mode breaks the session advisory locks.
 
 With `RESTACT_POLICY_INHERITANCE` on, also size the database's lock table: `max_locks_per_transaction` × `max_connections` should be at least 166 × N × `RESTACT_PG_LOCK_POOL_SIZE`. One lock-pool connection can hold 166 locks, and the table is shared by every database on the server; while it is full, new connections and writes fail. Two default nodes need 5,312, within the 6,400 of a stock server.
 
@@ -277,11 +277,11 @@ A positive `RESTACT_CHECKPOINT_INTERVAL_SECS` has a minimum of 30 seconds. Zero 
 
 Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `RESTACT_CHECKPOINT_DIR` to put them elsewhere. A stopping host finishes a checkpoint that is already copying, with no cap; see [Containers and Kubernetes](#containers-and-kubernetes) for the grace period. A live snapshot is a crash-stop image of a running store, the same state the host would recover to after a crash. That directory is on the same disk as the store by default, so copy snapshots off the machine on a schedule. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries when it boots, and each prunes the other's snapshots.
 
-A snapshot has the same shape as the data directory: the store's files under `store/`, `webhook-replay.log` beside it, and a `CHECKPOINT.json` stamp. `webhook-replay.log` is the webhook replay guard, so a delivery accepted before the checkpoint is still a replay after a restore. A restore of a snapshot without the file starts an empty guard. `POST /admin/reset` leaves the file in place.
+A snapshot has the same shape as the data directory: the store's files under `store/`, `webhook-replay.log` and `refused-subjects.json` beside it, and a `CHECKPOINT.json` stamp. `webhook-replay.log` is the webhook replay guard, so a delivery accepted before the checkpoint is still a replay after a restore. A restore of a snapshot without the file starts an empty guard. `POST /admin/reset` leaves the file in place.
 
 #### Copy by hand
 
-With the host stopped, copying the data directory (or the store files in it: `store/` and `webhook-replay.log`) gives you a valid snapshot. A copy of the whole data directory also holds `identity.key` and `store/page-token.key`, and a copy of `store/` holds `store/page-token.key`; a checkpoint never carries either key and a restore never installs them. Keep such a copy as secret as the keys, or leave those two files out. Keep `store/identity.key-id`: it is what makes a restore beside a different key refuse to start. Keep `store/identity.mode` too: without it the next boot adopts whatever `RESTACT_IDENTITY_DISCLOSE_REAL` says. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
+With the host stopped, copying the data directory (or the store files in it: `store/`, `webhook-replay.log` and, if there is one, `refused-subjects.json`) gives you a valid snapshot. A copy of the whole data directory also holds `identity.key` and `store/page-token.key`, and a copy of `store/` holds `store/page-token.key`; a checkpoint never carries either key and a restore never installs them. Keep such a copy as secret as the keys, or leave those two files out. Keep `store/identity.key-id`: it is what makes a restore beside a different key refuse to start. Keep `store/identity.mode` too: without it the next boot adopts whatever `RESTACT_IDENTITY_DISCLOSE_REAL` says. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
 
 A copy that misses a verb's code leaves the verb deployed but unrunnable: the host warns at startup, and invoking the verb answers `503`. See [`503` naming the verb's stored code](troubleshooting.md#503-naming-the-verbs-stored-code).
 
@@ -302,7 +302,7 @@ The command copies the snapshot into a staging directory inside the data directo
 
 If a restore is cut off partway, the data directory holds `RESTORE-IN-PROGRESS.json` and the host refuses to start. Run `restactd restore --from` with the same snapshot again: it rolls back the interrupted run and restores afresh.
 
-`restore` creates a missing data directory, so it also restores onto a fresh volume. It refuses (exit 2) a directory that holds files that are not part of a store, so a wrong `RESTACT_DATA_DIR` is not overwritten. `--from` may not be the data directory or lie inside its `store/` directory. The same exit codes as `checkpoint` apply, minus 4 and 5.
+`restore` creates a missing data directory, so it also restores onto a fresh volume. It refuses (exit 2) a directory that holds files that are not part of a store, so a wrong `RESTACT_DATA_DIR` is not overwritten. `--from` may not be the data directory or lie inside its `store/` directory. A list of refused subjects that is already in the data directory stays as it is; the snapshot's list is used only when there is none. The same exit codes as `checkpoint` apply, minus 4 and 5.
 
 Keep the snapshot intact. Let `restactd restore` verify the files and move the old store aside. Test recovery in a separate data directory with the matching identity key and mode. Start the restored host on a free loopback port and check that `GET /act` and a verb you care about answer.
 
@@ -322,7 +322,7 @@ A stopping host finishes a checkpoint that is already copying, with no cap, and 
 
 ### What a snapshot leaves out
 
-A snapshot holds the store: deployed verbs and their records, objects, registrations (including schedules and subscriptions) and grants. It does not hold:
+A snapshot holds the store: deployed verbs and their records, objects, registrations (including schedules and subscriptions) and grants. It also holds the list of refused subjects. It does not hold:
 
 - `identity.key`, the pairwise-identity key, in the data directory beside `store/` ([The identity key](#the-identity-key)). A snapshot carries only its non-secret id, `store/identity.key-id`, and the recorded identity mode, `store/identity.mode`; `restactd restore` installs both and keeps the live key. Back the key up on its own: a store restored beside the wrong key, or none, refuses to boot.
 - `store/page-token.key`, the key that seals page tokens and query cursors. A restore makes a new one, so outstanding `pageToken`s and any query cursor a verb stored stop working. Nothing else depends on it. To rotate the key on purpose, stop every node and delete the file. Never delete it while a node runs: that node's isolation workers fail every invocation until it restarts. The data directory must support hard links, or the host refuses to boot.
@@ -343,7 +343,7 @@ A snapshot carries owners, `$policy` objects, grants, deployment records (with t
 pg_dump --format=custom --file=restact.dump "$RESTACT_DATABASE_URL"
 ```
 
-To restore, stop every restactd node first. Restore into an empty database (`pg_restore --clean --if-exists --dbname=...`), then start the nodes. A node that keeps running against a database you are restoring serves stale caches and can write into the half-restored data.
+To restore, stop every restactd node first. Restore into an empty database (`pg_restore --clean --if-exists --dbname=...`). The dump brings its own list of refused subjects, which can be older than the last one you had: check it with `restactd subject list` and [refuse](#refuse-a-subject) who is missing. Then start the nodes. A node that keeps running against a database you are restoring serves stale caches and can write into the half-restored data.
 
 The page-token key is the `host_keys` row named `page-token`; it travels with the dump. To rotate it, stop every node and delete the row.
 
@@ -452,6 +452,41 @@ Stdout has one line per moved item, verbs first and then objects, and a final `d
 | 2 | Usage or configuration: a refused value; no confirmation, or a declined prompt; no secrets setting, a half secrets pair, or `--no-secrets` beside a set secrets variable; no store configured; a directory that is not a store root; a PostgreSQL URL the server's TLS rule refuses; or a database schema this build does not match. |
 | 3 | The filesystem cannot lock. |
 | 6 | Busy: a server or another restactd command holds the directory. |
+
+## Refuse a subject
+
+`restactd subject` keeps a list of subjects the server refuses. Use it to stop one person, service or agent at once, without a restart and without signing everybody else out.
+
+```sh
+restactd subject refuse sam --note "left the company"
+restactd subject list
+restactd subject allow sam
+```
+
+While a subject is on the list, no credential for it is accepted, its open event streams end, and nothing starts as it: no schedule, subscription, lifecycle hook or `runs_as=owner` verb. A call that reaches one of its `runs_as=owner` verbs answers `503`, for everybody, until the verb has a new owner. A delegated token stops when either its user or its agent is refused. Calls and asynchronous operations that are already running finish; to stop those too, restart the server. Nothing is deleted. After `allow`, a token that has not expired works again and the schedules go on, without making up the firings they missed. See [Revoking access](../guides/authentication.md#revoking-access) for what a refusal does not stop.
+
+The name is compared exactly: `Sam` and `sub:sam` are not `sam`. `refuse` prints how many schedules, subscriptions, hooks and owner-run verbs the name owns, so four zeros can mean a typing error. A name that begins with `-` goes after `--`. `anonymous` cannot be refused. The list holds up to 1,000 names, and a note up to 500 characters on one line.
+
+Each server reads the list every two seconds. One that cannot read it keeps the last list it read and logs an error every 30 seconds. One that cannot read it at start refuses to start and names the file or the table.
+
+**Filesystem.** The list is `<data-dir>/refused-subjects.json`. The command works while the server runs. Run it as the user that owns the store; it refuses any other. In a container:
+
+```sh
+docker exec <container> restactd subject refuse sam
+```
+
+**PostgreSQL.** The list is the table `refused_subjects`, so one command covers every node. The command needs `RESTACT_DATABASE_URL` and creates no table: after an upgrade, start a node of the new version first. A node that still runs an older version ignores the list.
+
+**Backups.** `POST /admin/reset` keeps the list. A checkpoint carries it, names and notes included, and `restactd restore` uses the snapshot's list only when the data directory has none. A database restored from a dump has the list of the dump, so run `restactd subject list` before you start the nodes.
+
+An in-memory host has no list. The list does not record who changed it; use the note for that.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Done. Refusing a name twice, or allowing one that is not on the list, is also 0. |
+| 1 | Failed: a store error, a database that does not answer, or a damaged list. The message names it. |
+| 2 | Usage or configuration: a name that is not accepted, a full list, no store configured, a directory that is not a store root, a database without the table, or the wrong system user. |
+| 6 | Busy: another `restactd subject` command held the list for about 10 seconds. |
 
 ## Related
 

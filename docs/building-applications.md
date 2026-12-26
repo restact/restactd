@@ -70,7 +70,7 @@ fn main() -> std::process::ExitCode {
 `RESTACT_DATA_DIR` / `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies
 your `HostBuilder`, bootstraps, and serves. The stock binary calls `restactd::cli::main()`, which
 parses the command line: `--help`, `--version` and the `healthcheck`, `checkpoint`, `restore`, `reown`,
-`audit ancestry`, `identity-key create` and `token mint` subcommands run to completion without starting a server, and with
+`audit ancestry`, `identity-key create`, `subject` and `token mint` subcommands run to completion without starting a server, and with
 no subcommand it calls `restactd::run_default()`. `cli::main()` returns `anyhow::Result<ExitCode>`.
 `run_default()` is `run(configure_host())` with the default extension set, and both it and `run` return
 `Result<(), restactd::BootError>`. The host never ends the process itself: a boot refusal (a bad

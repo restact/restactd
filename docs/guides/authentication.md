@@ -362,7 +362,20 @@ A lone `*` in `RESTACT_CORS_ALLOW_ORIGIN` does less here. It still refuses a cro
 
 ### Revoking access
 
-How you cut off a signed-in user depends on the token:
+**Stop one person.** Run `restactd subject refuse <name>` where the server's store can be reached. Every server applies it within seconds. It prints how many schedules, subscriptions, hooks and owner-run verbs it stops. If all are zero, check the spelling. Calls already running finish. `restactd subject allow <name>` undoes it.
+
+Use it when somebody must be out now, whatever kind of credential they hold. `<name>` is the subject exactly as the token or the proxy's header carries it. A refused person gets the same `401` as an invalid token, and nothing they own is deleted. [Refuse a subject](../operate/storage.md#refuse-a-subject) has the details for containers and PostgreSQL.
+
+A refusal does not stop:
+
+- the same person without a credential, where a policy says `public`, or under another name
+- verbs they wrote, when other people run them with their own authority
+- connectors and secrets they own, for the people who may use them
+- access they gave to other people
+
+To hand their verbs and objects to somebody else, use [`POST /admin/reown`](../http-api.md#operator-ownership-recovery-post-adminreown) or [`restactd reown`](../operate/storage.md#move-ownership-offline).
+
+**End only a credential.** What works depends on its kind:
 
 | Credential | How access ends |
 |---|---|

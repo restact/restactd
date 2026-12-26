@@ -871,7 +871,7 @@ Before exposing a host beyond localhost:
       (`sslmode=verify-full` with a CA, **not** `RESTACT_PG_ALLOW_PLAINTEXT`); `/readyz` is wired
       as the orchestrator **readiness** probe (it does a `SELECT 1`, so a node whose DB link is down
       is drained) and the static `/healthz` as **liveness**; Postgres `max_connections` ≥ N ×
-      (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few LISTEN conns), plus up to
+      (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few LISTEN conns + one for the list of refused subjects), plus up to
       `RESTACT_MAX_WASM_INFLIGHT` worker conns under process isolation; a large cluster is fronted by
       PgBouncer in **session** mode (transaction mode breaks the session advisory locks).
 

@@ -97,6 +97,10 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   offline door to `POST /admin/reown`: same engine, no bearer, no `RESTACT_ADMIN_REOWN`. A real move takes the data-directory
   lock on a filesystem store (exit 6 while a server holds it; a dry run takes none) and runs as one more node on PostgreSQL.
   Set `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` as the server has them, or pass `--no-secrets`; neither is exit 2.
+- **Stop one person:** `restactd subject refuse <name> [--note TEXT]` (undo: `allow`; show: `list`) works beside a live server, on
+  both stores. Within seconds every credential for the name is `401`, its streams end, and no schedule, subscription, hook or
+  `runs_as=owner` verb starts as it (callers of those verbs get `503`). Nothing is deleted. It needs store access (a shell in the
+  container as the store's user, or `RESTACT_DATABASE_URL`). Four zeros in its output can mean a misspelled name.
 - **Auth (ordered chain):** trusted header → OIDC/JWKS → HS256 (`RESTACT_JWT_SECRET`) → anonymous.
 - **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend). Workers are Landlock-confined by default, so the host refuses to start on a kernel or container without Landlock; `RESTACT_WORKER_CONFINEMENT=best-effort` or `off` runs them unconfined.
 - **Denial-of-wallet:** `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_STORAGE_BYTES`;

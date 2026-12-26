@@ -93,7 +93,9 @@ mode a server runs.
 1. **`401`, no token sent** → the server has auth; get/mint a token.
 2. **`401` with your token** → the token itself is rejected: wrong secret,
    expired (`exp`), wrong audience/issuer (OIDC), or the server only trusts a
-   proxy header. Re-mint; verify you're talking to the right server.
+   proxy header. Re-mint; verify you're talking to the right server. If a fresh
+   token for the same subject also fails, the operator may refuse that subject
+   (`restactd subject list`): ask them, a new token does not help.
 3. **`403` with your token** → authenticated but denied by policy: you're not
    the `owner`, or lack the role/group/scope the matcher demands. Inspect
    `GET /act/<obj>:<verb>/policy` (shows the owner), or
