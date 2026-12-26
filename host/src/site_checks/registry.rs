@@ -143,13 +143,6 @@ impl SiteRegistry {
                         registrations"
                 .to_string());
         }
-        for (i, rule) in list.iter().enumerate() {
-            let missing = unskipped(rule);
-            if !missing.is_empty() {
-                let why = format!("no check sees these results yet, so name them in Hook::skip: {missing}");
-                return Err(refusal(i, rule, &why));
-            }
-        }
         Ok(Some(Arc::new(Self { rules: list.to_vec(), root, extra })))
     }
 
@@ -341,14 +334,6 @@ fn segments(path: &str) -> Result<Vec<String>, &'static str> {
         return Err("the path holds an invisible character");
     }
     Ok(segments.into_iter().map(String::from).collect())
-}
-
-/// The kinds `rule` can reach, this server serves and no hook can see yet, that the check does not skip.
-fn unskipped(rule: &Registration) -> &'static str {
-    match &rule.hook {
-        Registered::Check(hook) if !hook.skips.contains(&Skip::Actions) => "actions",
-        _ => "",
-    }
 }
 
 /// One line naming the entry, whatever it holds.

@@ -776,7 +776,7 @@ async fn a_put_taken_by_the_update_accessor_is_judged_as_its_action() {
             if status == StatusCode::UNPROCESSABLE_ENTITY {
                 assert_refused(&r);
                 assert_absent(&r, MARKER);
-                assert_eq!(r.json.get("restact_verb"), None, "the request named an object, not a verb");
+                assert_eq!(r.json["restact_verb"], ":update", "as every problem of an accessor's answer");
             }
             assert_eq!(members(&site, "club/fido").await, json!({"n": n}), "atomic={atomic}");
             assert_eq!(calls(&log), [action_of("club/fido:update")], "atomic={atomic}");
@@ -1034,7 +1034,9 @@ async fn a_refused_lifecycle_hook_verb_writes_nothing() {
             let stored = members(&site, "club/h1").await;
             assert_eq!(stored["n"], "2", "the write that fired it stands");
             assert_eq!(stored["seen"], seen, "atomic={atomic}: {stored}");
-            assert_eq!(calls(&log), [action_of("club/h1:onChange")], "the hook verb ran and was judged");
+            // An accepted write of the hook verb fires it again, to the depth limit; a refused one writes nothing.
+            let firings = if word == WORD { 4 } else { 1 };
+            assert_eq!(calls(&log), vec![action_of("club/h1:onChange"); firings], "every firing was judged");
         }
     }
 }
@@ -1165,19 +1167,21 @@ async fn stalled_commit(scope: &str, skips: &[Skip]) -> (Resp, Value, usize) {
         true
     })
     .skip([Skip::Objects, Skip::Listings, Skip::Events].into_iter().chain(skips.iter().copied()));
-    let go: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+    let store = FaultStore::new(Arc::new(MemStore::new()));
+    let armed = store.clone();
+    let go: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
         ctx.set("k", "v")?;
+        // Armed after the write's own probe, so only the commit's stalls.
+        armed.delay_probe(PAST_WALL);
         Ok(b"{}".to_vec())
     });
     let b = HostBuilder::new()
         .register_site_check(Scope::under(scope), REV, hook)
         .site_check_time_ms(EXTRA_MS)
         .register_native_verb("club/{id}:run", walled(WALL_MS), go);
-    let store = FaultStore::new(Arc::new(MemStore::new()));
     let site = host_with(b, store.clone(), |e| e.set_ancestry_guard(AncestryGuard::Objects));
-    store.delay_probe(PAST_WALL);
     let r = post(&site, "club/x:run").await;
-    assert!(store.probes() > 0, "the commit met the stall");
+    assert_eq!(store.probes(), 2, "the write's probe, then the commit's");
     (r, members(&site, "club/x").await, log.count())
 }
 

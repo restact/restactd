@@ -7665,7 +7665,7 @@ fn invoke_core_resolved(
                     let wall = prepared_wall.as_ref().or(wall.as_ref());
                     judging_ends(tree_deadline, wall, is_root, j.covering.extra())
                 };
-                let mut response_checked = false;
+                let mut answer_checked = false;
                 // The one judging point, before the commit and with no lock held (ADR-0221 D5).
                 if let Some(j) = &judge {
                     if dv.source_sha256.is_some() {
@@ -7683,14 +7683,20 @@ fn invoke_core_resolved(
                             let media_type = h.content_type().map(str::to_string).or_else(|| dv.effective_produces());
                             let answer = h.shown_answer(media_type.as_deref());
                             j.response(&bytes, media_type.as_deref(), &answer, ends(j)).map(|checked| {
-                                response_checked = checked;
+                                answer_checked = checked;
                                 bytes
                             })
                         }
-                        // A plain action's answer is not judged.
-                        (Ok(bytes), None) if dv.kind == VerbKind::Function => {
+                        (Ok(bytes), None) => {
                             let media_type = answered_type(request.as_ref(), &dv);
-                            j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
+                            if dv.kind == VerbKind::Function {
+                                j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
+                            } else {
+                                j.action(&bytes, media_type.as_deref(), ends(j)).map(|checked| {
+                                    answer_checked = checked;
+                                    bytes
+                                })
+                            }
                         }
                         (Err(e), _) if raised => Err(j.raised(e, forged, ends(j))),
                         (other, _) => other,
@@ -7708,9 +7714,9 @@ fn invoke_core_resolved(
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() && !discarded {
-                    // A response is judged before its commit, so one accepted in the extra time commits in it too.
+                    // An answer is judged before its commit, so one accepted in the extra time commits in it too.
                     let _commit_time =
-                        judge.as_ref().filter(|_| response_checked).map(|j| tree_deadline.extend_commit(ends(j)));
+                        judge.as_ref().filter(|_| answer_checked).map(|j| tree_deadline.extend_commit(ends(j)));
                     if let Some(d) = store.data().data.as_ref() {
                         if let Err(e) = persist_object_data_checked(
                             ctx,
@@ -7792,7 +7798,7 @@ struct TreeDeadline {
     /// The earliest wall of the frames now running, in this tree and around it. Only site checks read it, so it
     /// shortens no verb's run; only a host with registrations keeps it (ADR-0221 D10).
     frames_end: Mutex<Option<std::time::Instant>>,
-    /// Set while a checked response commits: the commit's own work may run to it, nothing it starts (ADR-0221 D10).
+    /// Set while a checked answer commits: the commit's own work may run to it, nothing it starts (ADR-0221 D10).
     commit_end: Mutex<Option<std::time::Instant>>,
 }
 
@@ -7832,7 +7838,7 @@ impl TreeDeadline {
         self.handed_down().map(|at| commit.map_or(at, |commit| commit.max(at)))
     }
 
-    /// Lets the commit of a checked response run to `end`, until the guard drops.
+    /// Lets the commit of a checked answer run to `end`, until the guard drops.
     fn extend_commit(&self, end: std::time::Instant) -> CommitTime<'_> {
         *self.commit_end.lock_safe() = Some(end);
         CommitTime(self)
@@ -8291,9 +8297,20 @@ fn invoke_native(
                 refusal.record(&g.code, &g.message);
             }
         }
+        // A plain action's answer is judged here, before its commit; a function commits nothing and is judged below.
+        let mut answer_checked = false;
+        if let (Some(j), Ok(bytes), VerbKind::Action) = (judge, &result, dv.kind) {
+            let media_type = answered_type(checked_request.as_ref(), dv);
+            match j.action(bytes, media_type.as_deref(), ends(j)) {
+                Ok(checked) => answer_checked = checked,
+                Err(instead) => store_fault = Some(instead),
+            }
+        }
         // Persist buffered object-data writes only on success (same as the wasm path); the
         // lifecycle reaction fires under registrant authority inside `persist_object_data_checked`.
-        if result.is_ok() {
+        if result.is_ok() && store_fault.is_none() {
+            // As on the wasm path: an answer accepted in the extra time commits in it too.
+            let _commit_time = judge.filter(|_| answer_checked).map(|j| tree_deadline.extend_commit(ends(j)));
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
                 // guard's and the object-count cap's (`Quota` keeps its code and its detail).
@@ -8304,7 +8321,7 @@ fn invoke_native(
                     if let Some(refusal) = PropertyRefusal::of(&e) {
                         mark_request_refusal(nctx.request());
                         store_fault = Some(match judge {
-                            Some(j) => j.raised(refusal.answer(), None, frame_ends(tree_deadline)),
+                            Some(j) => j.raised(refusal.answer(), None, ends(j)),
                             None => refusal.answer(),
                         });
                     }
