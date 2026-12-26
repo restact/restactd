@@ -2717,5 +2717,16 @@ else
 fi
 
 # ============================================================================
+# Refused subjects (ADR-0225): the cells the store takes part in, and two servers behind one command, in both modes.
+say "Phase: refused subjects against this database (refuse-subject-test.sh)"
+truncate_all
+stop_hosts
+if RESTACT_REFUSE_PG_ONLY=1 RESTACT_REQUIRE_JS=1 RESTACT_DATABASE_URL="$RESTACT_DATABASE_URL" RESTACT_TEST_PORT="$PORT_A" RESTACT_TEST_PORT_B="$PORT_B" ./scripts/refuse-subject-test.sh; then
+  ok "refused subjects on PostgreSQL"
+else
+  bad "refused subjects on PostgreSQL (see its output above)"
+fi
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

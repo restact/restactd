@@ -25,12 +25,13 @@ object-delete-test.sh 166 8
 oidc-test.sh 36 0
 pairwise-identity-test.sh 296 1
 parent-dumpable-test.sh 91 4
-postgres-test.sh 789 9
+postgres-test.sh 791 9
 py-parity-test.sh 317 2
 query-test.sh 311 5
 quota-deploy-test.sh 63 0
 quota-test.sh 384 14
 read-limit-test.sh 71 0
+refuse-subject-test.sh 356 2
 replay-floor-test.sh 338 6
 response-budget-test.sh 95 2
 schedule-test.sh 290 8

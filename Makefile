@@ -775,6 +775,10 @@ seed-test: build ## Startup seeding (RESTACT_SEED_DIRS): records, restart, tenan
 lent-authority-test: build ## Lent authority (ADR-0196): below a runs_as=owner switch, a hook root or in a schedule or subscription firing, a verb runs only code its owner wrote with a full-authority credential; 503 unavailable or 403 delegation-bound otherwise, both backends
 	./scripts/lent-authority-test.sh
 
+.PHONY: refuse-subject-test
+refuse-subject-test: build ## Refused subjects (ADR-0225): what `restactd subject refuse` does on a running server and `allow` undoes, for sign-in, delegation, registrations, hooks, owner-run verbs, streams and running calls, both backends
+	./scripts/refuse-subject-test.sh
+
 .PHONY: py-parity-test
 py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + caller.invoker/actor, both backends
 	./scripts/py-parity-test.sh
