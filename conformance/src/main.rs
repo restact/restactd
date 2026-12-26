@@ -13420,7 +13420,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             deploy_replaced(
                 &c.send(
                     "POST",
-                    "/act/modules?verb=inv:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    "/act/modules?verb=inv:plain&exec=public&kind=action&invoker=1&lang=text/javascript&wall_ms=30000",
                     &ha,
                     Some(probe),
                 )?,
@@ -13488,7 +13488,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             deploy_replaced(
                 &c.send(
                     "POST",
-                    "/act/modules?verb=invpy:plain&exec=public&kind=action&lang=text/x-python&wall_ms=30000",
+                    "/act/modules?verb=invpy:plain&exec=public&kind=action&invoker=1&lang=text/x-python&wall_ms=30000",
                     &ha,
                     Some(probe),
                 )?,
