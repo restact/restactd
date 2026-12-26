@@ -1110,6 +1110,46 @@ async fn a_deleted_object_keeps_its_replay_mark() {
     report(failures);
 }
 
+/// A folder stops handing reading down, by losing its `$policy` or only its `inherit`, and is then deleted: the
+/// mark that change left stays at its path. It withholds what it did before the delete, and nothing published since
+/// the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_former_folder_leaves_its_own_mark() {
+    let mut failures = Vec::new();
+    for b in backends() {
+        for inherit in [false, true] {
+            for (how, body) in [
+                ("no $policy", r#"{"$policy":null}"#.to_string()),
+                ("no inherit", format!(r#"{{"$policy":{CLOSED}}}"#)),
+            ] {
+                let fx = ReplayFx::on(b.store.clone(), inherit);
+                let at = format!("[{}/rules {inherit}/{how}]", b.name);
+                let f = fx.p("f");
+                let x = format!("{f}/x");
+                put_raw(&fx, &f, "alice", Some(DOWN_OWNER.to_string()), None);
+                put_raw(&fx, &x, "anonymous", None, None);
+                let e0 = fx.publish(&x, "E-zero");
+                fx.publish(&x, "E-secret");
+                let early = fx.sse(&fx.bob, &x, Cur::Fresh, "").await;
+                assert_ne!(early.status, StatusCode::OK, "{at} control: bob reads before the change");
+                fx.must_put(&fx.alice, &f, &body).await;
+                fx.publish(&x, "E-between");
+                let r = fx.call("DELETE", &format!("/act/{f}"), &fx.alice, None, b"").await;
+                assert!(r.status.is_success(), "{at} setup DELETE {f}: {} {}", r.status, r.text());
+                fx.publish(&x, "E-after");
+                let s = fx.sse(&fx.bob, &x, Cur::After(e0), "E-after").await;
+                if let Err(e) = withheld(&s, &["E-zero", "E-secret"]) {
+                    failures.push(format!("{at} {e}"));
+                }
+                if !s.has("E-between") {
+                    failures.push(format!("{at} withheld an event published since the change: {}", s.text));
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
 /// Give `fx` one subscription of bob's to `topic`. `fx` must have served no request yet.
 fn subscribe_bob(fx: ReplayFx, store: Arc<dyn Store>, topic: &str) -> ReplayFx {
     let regs = Arc::new(RegState::new(store, true, 1, 1000, 1000, 0));

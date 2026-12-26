@@ -999,10 +999,10 @@ async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
     }
 }
 
-/// Deleting an object whose `$policy` is NOT marked inherits to no one, so it leaves no tombstone and cuts
-/// nothing; neither does deleting a plain object. A descendant's history replays whole with no gap.
-/// The key assertion breaks if a tombstone is written for an unmarked policy.
-async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
+/// Deleting an object whose `$policy` carries no `inherit`, below no folder that hands reading down, records no
+/// new mark: its tombstone is the mark it had, and a plain object leaves nothing. A descendant's history replays
+/// whole with no gap.
+async fn deleting_an_unhanding_policy_leaves_only_its_own_mark() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), true);
@@ -1012,12 +1012,10 @@ async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
         fx.must_put(&fx.alice, &plain, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&ux, "U0");
         fx.publish(&ux, "U1-kept");
+        let own = fx.mark(&u);
         fx.delete(&fx.alice, &u).await;
         fx.delete(&fx.alice, &plain).await;
-        assert!(
-            fx.tomb(&u).is_none(),
-            "[{n}] ADR-0158 D4: an unmarked policy governs no descendant, so its deletion leaves nothing"
-        );
+        assert_eq!(fx.tomb(&u), own, "[{n}] ADR-0158 D4: the tombstone, if `u` had a mark, is `u`'s own mark");
         assert!(fx.tomb(&plain).is_none(), "[{n}] a plain object leaves nothing");
         fx.publish(&ux, "U2");
         let s = fx.sse(&fx.alice, &ux, Cur::Header(e0), "U2").await;
@@ -1031,7 +1029,7 @@ fn deleting_a_marked_anchor_unmarked_cases() {
         unpaused;
         deleting_a_marked_anchor_withholds_the_descendants_earlier_events,
         re_creating_the_anchor_does_not_lift_the_tombstone,
-        deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone,
+        deleting_an_unhanding_policy_leaves_only_its_own_mark,
     );
 }
 

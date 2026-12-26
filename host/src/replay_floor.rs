@@ -328,6 +328,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_readable_mark_of_the_epoch_is_dated_in_it() {
+        let v = |s: &str| serde_json::Value::from(s);
+        assert!(dated_in(&v("e1:7"), "e1") && dated_in(&v("a:b:9"), "a:b"));
+        for other in ["e2:7", "e1:x", "e1", "pending", "pending:e1"] {
+            assert!(!dated_in(&v(other), "e1"), "{other}");
+        }
+        assert!(!dated_in(&serde_json::json!(5), "e1"));
+    }
+
+    #[test]
     fn a_replay_starts_after_the_highest_term() {
         assert_eq!(replay_start(4, &[]), 4);
         assert_eq!(replay_start(4, &[2]), 4);
