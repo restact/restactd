@@ -551,6 +551,10 @@ fn the_same_value_over_a_sound_copy_leaves_the_file_alone() {
 fn a_caller_who_may_not_write_the_object_repairs_nothing() {
     every_shape(|shape| {
         let d = damaged_value(shape);
+        // Bob may read and not write, so his refusal is for the write and not for a hidden object.
+        let mut attrs = d.store.get_attrs("bv/a").expect("read attrs");
+        attrs.insert("$policy".into(), r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#.into());
+        d.store.put_attrs("bv/a", &attrs).expect("plant the rule");
         let before = std::fs::read(blob_file(d.dir.path(), &d.sha)).expect("read");
         let (s, body) = put_value(&d.node, "bob", "bv/a");
         assert_eq!(s, StatusCode::FORBIDDEN, "{shape:?}: {body}");

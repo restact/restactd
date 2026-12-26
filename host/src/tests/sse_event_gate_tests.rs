@@ -122,6 +122,10 @@ fn assert_off_runtime(reads: &[bool], what: &str) {
     );
 }
 
+fn public_doc() -> std::collections::BTreeMap<String, serde_json::Value> {
+    [("k".to_string(), "v".into()), ("$policy".to_string(), serde_json::json!({"read": ["public"]}))].into()
+}
+
 // ---- thread placement --------------------------------------------------------------------------
 
 /// A live event's gate read parks its thread on PostgreSQL, so it must not run on a runtime worker.
@@ -136,9 +140,7 @@ async fn e1_the_object_topic_live_gate_reads_off_the_runtime_thread() {
 
 async fn e2_the_subtree_live_gate_reads_off_the_runtime_thread() {
     let (st, store) = built(false, 64, None, WAIT);
-    st.exec
-        .object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None)
-        .expect("seed descendant");
+    st.exec.object_put("doc/child", &registrant_principal("alice"), public_doc(), None).expect("seed descendant");
     let mut f = open(&st, "/act/doc?scope=subtree", None, None).await;
     store.record_reads();
     st.event_bus.publish("doc/child", "ping", "{}");
@@ -168,9 +170,7 @@ async fn e3_a_full_limiter_delays_an_event_instead_of_dropping_it() {
 
 async fn e4_a_full_limiter_delays_a_subtree_event_instead_of_dropping_it() {
     let (st, _store) = built(false, 1, None, WAIT);
-    st.exec
-        .object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None)
-        .expect("seed descendant");
+    st.exec.object_put("doc/child", &registrant_principal("alice"), public_doc(), None).expect("seed descendant");
     let mut f = open(&st, "/act/doc?scope=subtree", None, None).await;
     until_free(&st, 1).await;
     let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
@@ -276,7 +276,7 @@ async fn rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld() 
         Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])),
     );
     delete_obj(&st, "/act/doc/secret", "alice").await;
-    put_json(&st, "/act/doc/secret", "alice", r#"{"k":"public"}"#).await;
+    put_json(&st, "/act/doc/secret", "alice", r#"{"k":"public","$policy":{"read":["public"]}}"#).await;
     drop(held);
     st.event_bus.publish("doc/secret", "later", "{}");
     assert!(
@@ -289,7 +289,7 @@ async fn rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld() 
 
 async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withheld() {
     let (st, _store) = built(true, 1, None, WAIT);
-    put_json(&st, "/act/sec", "alice", r#"{"k":"v"}"#).await;
+    put_json(&st, "/act/sec", "alice", r#"{"k":"v","$policy":{"read":["public"]}}"#).await;
     let mut f = open(&st, "/act/sec", Some("bob"), None).await;
     until_free(&st, 1).await;
     put_json(&st, "/act/sec", "alice", r#"{"k":"v2","$policy":{"read":["owner"]}}"#).await;
@@ -303,7 +303,7 @@ async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withh
         Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])),
     );
     delete_obj(&st, "/act/sec", "alice").await;
-    put_json(&st, "/act/sec", "alice", r#"{"k":"public"}"#).await;
+    put_json(&st, "/act/sec", "alice", r#"{"k":"public","$policy":{"read":["public"]}}"#).await;
     drop(held);
     st.event_bus.publish("sec", "later", "{}");
     assert!(
@@ -353,7 +353,7 @@ async fn t1_the_lifetime_bound_ends_a_stream_waiting_for_a_permit() {
 /// A reader revoked after the stream opened stops receiving its events, through the offloaded gate.
 async fn e10_a_revoked_reader_gets_no_further_events() {
     let (st, store) = built(true, 64, None, WAIT);
-    put_json(&st, "/act/rev", "alice", r#"{"k":"v"}"#).await;
+    put_json(&st, "/act/rev", "alice", r#"{"k":"v","$policy":{"read":["public"]}}"#).await;
     let mut f = open(&st, "/act/rev", Some("bob"), None).await;
     st.event_bus.publish("rev", "before", "{}");
     assert!(f.gets("before", ARRIVES).await, "the reader gets events while it may read");

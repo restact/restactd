@@ -33,8 +33,11 @@ fn state() -> (Arc<AppState>, Arc<FaultStore>) {
     let alice = registrant_principal("alice");
     exec.object_put("acl", &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None)
         .expect("seed acl object");
-    exec.object_put("doc", &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None)
-        .expect("seed doc object");
+    let doc = std::collections::BTreeMap::from([
+        ("k".to_string(), Value::from("v")),
+        ("$policy".to_string(), serde_json::json!({"read": ["public"]})),
+    ]);
+    exec.object_put("doc", &alice, doc, None).expect("seed doc object");
     let policy = Policy {
         owner: "alice".into(),
         read: vec![Subject::parse_verb("owner")],

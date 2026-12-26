@@ -43,8 +43,11 @@ pub(crate) fn built(
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let alice = registrant_principal("alice");
     for p in ["acl", "doc"] {
-        exec.object_put(p, &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None)
-            .expect("seed object");
+        let attrs = std::collections::BTreeMap::from([
+            ("k".to_string(), Value::from("v")),
+            ("$policy".to_string(), serde_json::json!({"read": ["public"]})),
+        ]);
+        exec.object_put(p, &alice, attrs, None).expect("seed object");
     }
     let opts = DeployOptions {
         http: None,
