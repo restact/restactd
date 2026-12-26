@@ -68,8 +68,8 @@ Anonymous writes are `401` once auth is configured.
   create your objects under your own identity before deploying verbs onto them
   (mandatory under `objectBinding: strict`).
 - **Only `$policy` and `$owner`** are client-writable `$` fields; anything else
-  `$`/`@`-prefixed is reserved (`400`). A `$policy` write REPLACES the
-  whole rule — name every list you still want, and `owner` in it.
+  `$`/`@`-prefixed is reserved (`400`). A `$policy` dimension write REPLACES
+  its matcher list — include `owner` again on purpose.
 - **`$owner` is fixed.** No write changes it: only the owner may send it, and
   only restating the current owner works (a no-op); anything else is `403`. An
   operator can recover it, via `POST /admin/reown` (feature `admin-reown`, `RESTACT_ADMIN_REOWN`).

@@ -147,9 +147,9 @@ set_props 'app/widget:view' '{"dataProperties":[
   {"name":"views","acl":{"read":["public"],"write":["public"]}},
   {"name":"secret","acl":{"read":["role:admin"],"write":["role:admin"]}}
 ]}'
-# An object $policy write REPLACES the whole rule: name every list and matcher you still want.
+# An object $policy write REPLACES that dimension's list — keep every matcher you still want.
 # shellcheck disable=SC2016  # $policy is a literal JSON key, not a shell variable.
-put_obj "$ADMIN" app/widget/1001 '{"$policy":{"read":["public"],"write":["owner","group:builders"]}}'
+put_obj "$ADMIN" app/widget/1001 '{"$policy":{"write":["owner","group:builders"]}}'
 
 # ============================================================================================
 # 4. REGISTER SCHEDULES / SUBSCRIPTIONS (idempotent: delete existing owner-scoped regs first)

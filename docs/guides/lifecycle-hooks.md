@@ -96,7 +96,7 @@ To see it, start a host with authentication ([Add authentication](authentication
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' http://localhost:8080/act/notes
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"$policy":{"read":["public"],"write":["owner"]}}' http://localhost:8080/act/audit
+  --data '{"$policy":{"write":["owner"]}}' http://localhost:8080/act/audit
 ```
 
 Deploy the three hooks as Alice (add `-H "Authorization: Bearer $ALICE"` to the deploy command from step 2), then let Bob create `notes/b2`. The hook runs as Alice and writes the audit entry; the entry names Bob as the subject:

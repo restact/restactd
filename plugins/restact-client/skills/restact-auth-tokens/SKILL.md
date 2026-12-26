@@ -105,7 +105,7 @@ mode a server runs.
 ## Setting policies
 
 Verb: `PUT /act/<obj>:<verb>/policy` with `{"execute":["role:editor"]}` → `204`.
-Object data: `PUT /act/<obj>` with `{"$policy":{"read":["public"],"write":["owner","group:x"]}}`.
+Object data: `PUT /act/<obj>` with `{"$policy":{"write":["owner","group:x"]}}`.
 Full semantics, defaults, `prop:` matchers, and `runs_as=owner` implications:
 `references/policy-matchers.md`.
 

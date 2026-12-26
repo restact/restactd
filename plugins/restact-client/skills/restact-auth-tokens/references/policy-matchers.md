@@ -54,12 +54,12 @@ grants); a single matcher may be written as a bare string.
 
 ```sh
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"$policy":{"read":["public"],"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
+  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 ```
 
 - Dimensions: `read`, `write`, `delete`. Default = public-read / owner-write /
-  owner-delete. A `$policy` write **replaces** the whole rule, so name every
-  list you still want, and `owner` in it.
+  owner-delete. Writing a dimension **replaces** its list — include `owner`
+  again if you still want it.
 - Set only by the object's owner (the anchor's owner when governed; a nested anchor's policy is managed by the anchor above it), who needs no `write` grant; read back, by the same principal only, with
   `GET /act/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - `$owner` is separate and **fixed**: it can only restate the current owner
