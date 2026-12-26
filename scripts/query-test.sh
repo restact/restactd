@@ -2,6 +2,7 @@
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/lib/pg-db.sh"
 # Verb-tier object query (ADR-0071) — the `object.query` capability method and its
 # `obj.query(opts)` JavaScript binding.
 #
@@ -67,7 +68,7 @@ WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU content
 # RESTACT_DATABASE_URL (an admin URL on a PostgreSQL server) turns on the PostgreSQL leg at the end. It is taken
 # out of the environment so every other host start stays on its data directory. RESTACT_QUERY_TEST_ONLY_PG=1 runs
 # that leg alone. Both refusals come before the run directory exists, so they leave nothing behind.
-PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0; unset RESTACT_DATABASE_URL
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_PREFIX=qpg; unset RESTACT_DATABASE_URL
 if [ -z "$PG_ADMIN_URL" ] && [ -n "${RESTACT_TEST_REQUIRE_PG:-}${RESTACT_QUERY_TEST_ONLY_PG:-}" ]; then
   echo "RESTACT_TEST_REQUIRE_PG or RESTACT_QUERY_TEST_ONLY_PG is set but RESTACT_DATABASE_URL is not"; exit 2
 fi
@@ -85,26 +86,9 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-# The postgres:16 image's psql on the host network is the fallback for a runner with no psql on PATH.
-pg_sql() { # one SQL statement against the admin database
-  if command -v psql >/dev/null 2>&1; then
-    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
-  else
-    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
-  fi
-}
-# pg_fresh_db: drop the previous leg's database, create an empty one, and set PG_URL to it.
-pg_fresh_db() {
-  local base="${PG_ADMIN_URL%%\?*}" q=''
-  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
-  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
-  PG_N=$((PG_N+1)); PG_DB="qpg$$_$PG_N"
-  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
-  PG_URL="${base%/*}/$PG_DB$q"
-}
 cleanup()   {
   local rc=$?; stop_host
-  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  pg_drop_db
   [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"
 }
 trap cleanup EXIT
