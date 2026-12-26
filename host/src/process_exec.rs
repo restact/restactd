@@ -24,6 +24,8 @@ pub(crate) use crate::failure::WireFailure;
 use crate::phase_timing::{self, Side};
 use crate::policy::{Action, Decision, Policy};
 use crate::registry::VerbInfo;
+use crate::site_checks::parent::{Asked, ParentSite};
+use crate::site_checks::SiteKind;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
 /// The request a parent sends a worker over stdin (small: the worker reaches the
@@ -62,6 +64,10 @@ pub struct WireRequest {
     /// ADR-0197: the owner the firing's registration pinned for its target at create. Absent for any other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firing_target_owner: Option<String>,
+    /// A `GET` of a bare object path, which `:get` rules cover too (ADR-0221 D3). Sent only to a server with site
+    /// checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare_read: bool,
     /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
     /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,6 +263,11 @@ pub(crate) fn deployment_pin(exec: &WasmtimeExecutor, route: &str) -> Result<Opt
     Ok(Some(Pinned { rec, digest }))
 }
 
+/// Whether the request on this thread is a `GET` of a bare object path.
+fn bare_read(http: Option<&HttpRun>) -> bool {
+    http.is_some_and(|r| r.bare_read) || crate::request::current().is_some_and(|r| r.bare_read)
+}
+
 /// What the parent holds for an HTTP entry across the worker run: the hand-over it sent, the rules of the
 /// record it pinned, and, once the reply is checked, the response it will serve.
 pub(crate) struct HttpRun {
@@ -264,6 +275,9 @@ pub(crate) struct HttpRun {
     rules: Option<crate::http_verb::frame::FrameRules>,
     /// The pinned record's effective `produces`: what the edge serves when the verb sets no content type.
     pub produces: Option<String>,
+    /// Who sent the webhook delivery the entry serves, and whether it is an accessor's bare-object `GET`.
+    sender: Option<std::sync::Arc<Principal>>,
+    bare_read: bool,
     /// The refusal of extraction, or of a policy that could not be decided, answered once the quota check has passed.
     refusal: Option<InvokeError>,
     /// The path and query a relative `Location` resolves against: the unmasked form of the worker's.
@@ -308,6 +322,8 @@ impl HttpRun {
         });
         let produces = pinned.as_ref().and_then(|p| p.rec.effective_produces());
         Ok(Self {
+            sender: entry.sender().cloned(),
+            bare_read: entry.is_bare_read(),
             wire: WireHttpEntry {
                 method: entry.method().to_string(),
                 kind: entry.wire_kind().to_string(),
@@ -558,17 +574,41 @@ pub enum StoreFaultKind {
     Missing,
     /// The deployments could not be listed: retryable, and about no one verb.
     ListError,
+    /// A preparation's scoped read failed.
+    ObjectRead,
+    /// That read met a damaged object index.
+    ObjectIndex,
+    /// That read could not resolve the governing policy.
+    PolicyUnresolved,
+    /// The host is being reset: retryable.
+    Resetting,
 }
 
 impl StoreFaultKind {
-    /// The parent's own answer to what a worker reported.
-    fn refusal(self) -> InvokeError {
+    /// The parent's own answer to what a worker reported, in the words the engine uses.
+    pub(crate) fn refusal(self) -> InvokeError {
         use crate::registry::CodeFault;
+        use crate::wasm_exec::store_fault_answer;
+        let read = |e: std::io::Error| store_fault_answer("read", &e);
         match self {
             Self::ReadError => crate::wasm_exec::code_fault_error(CodeFault::ReadError),
             Self::Missing => crate::wasm_exec::code_fault_error(CodeFault::Missing),
             Self::ListError => crate::wasm_exec::list_fault_error(),
+            Self::ObjectRead => read(std::io::Error::other("")),
+            Self::ObjectIndex => read(crate::store::object_index_error(std::io::ErrorKind::Other, String::new())),
+            Self::PolicyUnresolved => InvokeError::Unavailable(crate::wasm_exec::POLICY_UNRESOLVED_DETAIL.to_string()),
+            Self::Resetting => InvokeError::from(crate::registry::Unready::Rebuilding),
         }
+    }
+
+    /// The kind whose refusal is `e`, when a scoped read can end that way.
+    pub(crate) fn of_read_fault(e: &InvokeError) -> Option<Self> {
+        let all = [Self::ListError, Self::ObjectRead, Self::ObjectIndex, Self::PolicyUnresolved, Self::Resetting];
+        all.into_iter().find(|kind| match (kind.refusal(), e) {
+            (InvokeError::Busy { detail, .. }, InvokeError::Busy { detail: other, .. }) => detail == *other,
+            (InvokeError::Unavailable(detail), InvokeError::Unavailable(other)) => detail == *other,
+            _ => false,
+        })
     }
 }
 
@@ -1275,6 +1315,7 @@ impl ProcessExecutor {
             write_scope: crate::write_scope::invoke_write_scope().map(|s| s.wire_text()),
             firing: crate::delegation::in_firing(),
             firing_target_owner: crate::delegation::firing_target_owner(),
+            bare_read: self.inner.site_checks().is_some() && bare_read(http),
             artifact_key_b64: self.artifact.as_ref().map(|a| {
                 use base64::Engine as _;
                 zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
@@ -1426,6 +1467,18 @@ impl ProcessExecutor {
         }
     }
 
+    /// The parent's end of the site checks for a call of `route`, `None` on a host that registers none.
+    fn parent_site<'a>(&'a self, route: &str, principal: &Principal, http: Option<&HttpRun>) -> Option<ParentSite<'a>> {
+        let registry = self.inner.site_checks()?;
+        let asked = Asked {
+            route: route.to_string(),
+            bare_read: bare_read(http),
+            principal: principal.clone(),
+            sender: http.and_then(|r| r.sender.clone()),
+        };
+        Some(ParentSite::new(registry, &self.inner, asked))
+    }
+
     fn run_in_worker_inner(
         &self,
         route: &str,
@@ -1453,6 +1506,7 @@ impl ProcessExecutor {
             crate::store::process_blob_scope(),
             WORKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
+        let mut site = self.parent_site(route, principal, http.as_deref());
         let req = self.wire_request(route, required, principal, &input, http.as_deref(), &blob_scope);
         let hook_allowance_present = req.hook_allowance.is_some();
         let spawn_owners: std::collections::HashSet<String> =
@@ -1486,6 +1540,16 @@ impl ProcessExecutor {
                 None,
             );
         }
+        // With site checks the worker is told their scopes ahead of the request; without, the frame is as it was.
+        let (request_type, scopes) = match &site {
+            None => (crate::frames::FrameType::Request, Vec::new()),
+            Some(site) => match crate::frames::site::encode_checked_request(&site.scopes(), &req_json) {
+                Ok(head) => (crate::frames::FrameType::CheckedRequest, head),
+                Err(e) => {
+                    return (Err(not_started(format!("encode the site scopes: {e}"))), 0, WorkerExit::SpawnFailed, None)
+                }
+            },
+        };
         // Taken before the worker exists: a topic deleted after this point may be one the worker wrote to
         // before or after the delete, and only the parent can tell its republish apart (ADR-0156 D8).
         let spawn_mark = self.inner.event_bus().deletion_mark();
@@ -1532,14 +1596,14 @@ impl ProcessExecutor {
             return (Err(not_started("worker stdio unavailable".into())), 0, WorkerExit::SpawnFailed, None);
         };
 
-        // The request goes out as one `request` frame on a helper thread, so a worker that never reads it
-        // cannot hold this thread past the deadline when a large input fills the pipe. stdin stays open for
+        // The request goes out as one `request` or `checked request` frame on a helper thread, so a worker that never
+        // reads it cannot hold this thread past the deadline when a large input fills the pipe. stdin stays open for
         // the worker's queries; the thread hands it back. The buffer is wiped when the thread drops it.
         let (wtx, wrx) =
             std::sync::mpsc::sync_channel::<(std::process::ChildStdin, Result<(), crate::frames::FrameError>)>(1);
         let writer = std::thread::Builder::new().name("worker-request".into()).spawn(move || {
             let mut stdin = stdin;
-            let res = crate::frames::write_frame_parts(&mut stdin, crate::frames::FrameType::Request, &[&req_json[..]]);
+            let res = crate::frames::write_frame_parts(&mut stdin, request_type, &[&scopes[..], &req_json[..]]);
             drop(req_json);
             let _ = wtx.send((stdin, res));
         });
@@ -1590,12 +1654,16 @@ impl ProcessExecutor {
             crate::frames::COMMIT_GRACE,
             crate::frames::COMMIT_GRACE_CAP,
         );
-        let exchange = crate::frames::serve_exchange(stdout, stdin, kill_at.clone(), &limits, |q| match q.kind {
+        let mut ask_site = site.as_mut().map(|site| move |ty, payload, kill_at| site.answer(ty, payload, kill_at));
+        let ask_site = ask_site.as_mut().map(|ask| ask as &mut crate::frames::SiteAsk<'_>);
+        let query = |q: crate::frames::Query| match q.kind {
             crate::frames::QueryKind::Artifact => {
                 self.answer_artifact(q.id, &q.body, principal, &mut asked, deadline_at, worker_pid)
             }
             crate::frames::QueryKind::Pairwise => crate::frames::Answer::Err { id: q.id, code: "internal".to_string() },
-        });
+        };
+        let exchange =
+            crate::frames::serve_exchange_with_site(stdout, stdin, kill_at.clone(), &limits, query, ask_site);
         if let Some(s) = &exchange_phase {
             s.emit(Side::Parent, worker_pid, "exchange", "");
         }
@@ -1783,7 +1851,8 @@ impl ProcessExecutor {
         let mut events_allowed = true;
         // An HTTP run serves the pinned record's effective type, never the worker's word for it.
         let http_produces = http.as_ref().map(|r| r.produces.clone());
-        if let (Some(run), Some(body)) = (http, ok_body.as_ref()) {
+        let mut http = http;
+        if let (Some(run), Some(body)) = (http.as_deref_mut(), ok_body.as_ref()) {
             match run.accept(resp.http.as_ref(), body.len()) {
                 Ok(a) => {
                     events_allowed = a.status < 400;
@@ -1800,6 +1869,33 @@ impl ProcessExecutor {
                     events_allowed = false;
                     breach = Some(detail);
                 }
+            }
+        }
+        // Held to the hooks' verdict before anything of the reply is published or returned (ADR-0221 D5).
+        let mut unjudged: Option<InvokeError> = None;
+        if let (Some(site), Some(body), None) = (&site, &ok_body, &breach) {
+            let checked = match http.as_deref().filter(|r| r.rules.is_some()).and_then(|r| r.answer.as_ref()) {
+                Some(a) => {
+                    let media = a.content_type.clone().or_else(|| http_produces.clone().flatten());
+                    site.check_reply(SiteKind::Response, body, media.as_deref(), Some((a.status, &a.headers)))
+                }
+                None => {
+                    let media = http_produces.clone().unwrap_or_else(|| resp.ran_produces.clone());
+                    let kind = match self.inner.resolve_kind(route) {
+                        Some(VerbKind::Action) => SiteKind::Action,
+                        _ => SiteKind::Function,
+                    };
+                    site.check_reply(kind, body, media.as_deref(), None)
+                }
+            };
+            if let Err(e) = checked {
+                // The worker may have committed, so the edge accepts its claim rather than releasing it.
+                crate::request::mark_unknown_outcome();
+                events_allowed = false;
+                if let Some(run) = &mut http {
+                    run.answer = None;
+                }
+                unjudged = Some(e);
             }
         }
         // A reply whose events are not allowed still carries the host's own `onDelete` boundaries: the worker's
@@ -1998,7 +2094,9 @@ impl ProcessExecutor {
         if let Some(ctx) = crate::request::current() {
             ctx.record_ran_produces(http_produces.unwrap_or_else(|| resp.ran_produces.clone()));
         }
-        if let Some(detail) = breach {
+        if let Some(e) = unjudged {
+            (Err(e), consumed, WorkerExit::Ok, None)
+        } else if let Some(detail) = breach {
             (
                 Err(InvokeError::Refused { code: "invalid-verb-response".to_string(), detail }),
                 consumed,
@@ -2845,6 +2943,8 @@ mod tests {
             refusal: None,
             target: target.to_string(),
             answer: None,
+            sender: None,
+            bare_read: false,
         }
     }
 
@@ -2919,6 +3019,7 @@ mod tests {
                 write_scope: None,
                 firing: false,
                 firing_target_owner: None,
+                bare_read: false,
                 artifact_key_b64: None,
                 artifact_answer_cap: 0,
                 identity_key_b64: None,
@@ -7699,6 +7800,8 @@ mod tests {
                 refusal: None,
                 target: String::new(),
                 answer: None,
+                sender: None,
+                bare_read: false,
             };
             // The stub answers with no HTTP response, which the parent's rules refuse as a worker-integrity breach.
             let _ = pe.run_in_worker(
@@ -10216,5 +10319,408 @@ mod tests {
             a_reply_after_a_refused_query_is_never_accepted,
             a_query_from_a_worker_is_refused_and_ends_the_invocation_at_once,
         );
+    }
+
+    // ---- ADR-0221 under isolation: the parent runs the hooks and holds the root reply to them -----------------------
+
+    #[cfg(unix)]
+    mod site_exchange {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        use super::*;
+        use crate::frames::site::{
+            decode_checked_request, encode_judge, encode_prepare, HookCaller, JudgeHead, PrepareHead, SITE_HEAD_CAP,
+        };
+        use crate::frames::{write_frame, FrameType};
+        use crate::site_checks::parent::{Asked, ParentSite};
+        use crate::site_checks::registry::{Served, SiteRegistry};
+        use crate::site_checks::{Hook, Preparation, Scope, SiteKind, SiteResult};
+        use crate::HostBuilder;
+
+        const OCTETS: &str = "application/octet-stream";
+        type Frame = (FrameType, Vec<u8>);
+
+        fn registry(b: &HostBuilder) -> Arc<SiteRegistry> {
+            let served = Served { process_isolation: true };
+            SiteRegistry::build(&b.site_checks, served).expect("a valid list").expect("a registry")
+        }
+
+        /// A stub-worker executor whose parent holds `b`'s checks. The worker runs `script`, in which `{frames}` is the
+        /// file holding `frames`. `any:thing` is a stub action.
+        fn sited(b: &HostBuilder, frames: &[Frame], script: &str) -> (ProcessExecutor, tempfile::TempDir) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut out = Vec::new();
+            for (ty, payload) in frames {
+                write_frame(&mut out, *ty, payload).unwrap();
+            }
+            let body = dir.path().join("frames.bin");
+            std::fs::write(&body, out).unwrap();
+            let script = script.replace("{frames}", &body.display().to_string());
+            let (mut pe, dir) = stub_worker_sh(dir, &script);
+            pe.inner.set_site_checks(Some(registry(b)));
+            (pe, dir)
+        }
+
+        /// The script of a worker that stays up to take its answers.
+        const STAY: &str = "cat '{frames}'\nsleep 1";
+
+        fn head(kind: SiteKind, media_type: &str) -> JudgeHead {
+            JudgeHead {
+                id: 1,
+                route: "any:thing".to_string(),
+                root: true,
+                kind,
+                media_type: media_type.to_string(),
+                status: None,
+                headers: None,
+                code: None,
+                caller: HookCaller::Request,
+                left_ms: 20_000,
+                ticket: None,
+            }
+        }
+
+        fn judge(head: &JudgeHead, result: &[u8]) -> Frame {
+            (FrameType::Judge, [&encode_judge(head, result).unwrap()[..], result].concat())
+        }
+
+        fn reply() -> Frame {
+            (FrameType::Reply, canned_response())
+        }
+
+        fn run(pe: &ProcessExecutor) -> Result<Vec<u8>, InvokeError> {
+            let caller = Principal { subject: Some("alice".to_string()), ..Principal::anonymous() };
+            pe.invoke("any:thing", Some(VerbKind::Action), &caller, b"in".to_vec())
+        }
+
+        fn is_500(r: &Result<Vec<u8>, InvokeError>) -> bool {
+            matches!(r, Err(InvokeError::Internal(_) | InvokeError::Remote { status: 500, .. }))
+        }
+
+        /// The subjects a check at everything was shown.
+        type Seen = Arc<Mutex<Vec<Option<String>>>>;
+
+        fn checked(seen: &Seen, accept: bool) -> HostBuilder {
+            let seen = seen.clone();
+            HostBuilder::new().register_site_check(
+                Scope::under("/"),
+                "v1",
+                Hook::new(move |r: &SiteResult<'_>| {
+                    seen.lock().unwrap().push(r.caller().subject.clone());
+                    accept
+                }),
+            )
+        }
+
+        #[test]
+        fn a_reply_the_checks_did_not_accept_cases() {
+            fn the_accepted_reply_is_returned_and_the_hook_sees_the_requests_caller() {
+                let seen = Seen::default();
+                let frames = [judge(&head(SiteKind::Action, OCTETS), b"framed ok"), reply()];
+                let (pe, _d) = sited(&checked(&seen, true), &frames, STAY);
+                assert_eq!(run(&pe).expect("accepted"), b"framed ok");
+                assert_eq!(*seen.lock().unwrap(), vec![Some("alice".to_string())]);
+            }
+            fn other_bytes_or_another_media_type_fail() {
+                for (what, media, bytes) in [("bytes", OCTETS, &b"framed no"[..]), ("type", "text/plain", b"framed ok")]
+                {
+                    let frames = [judge(&head(SiteKind::Action, media), bytes), reply()];
+                    let (pe, _d) = sited(&checked(&Seen::default(), true), &frames, STAY);
+                    let got = run(&pe);
+                    assert!(is_500(&got), "{what}: {got:?}");
+                }
+            }
+            fn a_refused_result_the_worker_returns_anyway_fails() {
+                let frames = [judge(&head(SiteKind::Action, OCTETS), b"framed ok"), reply()];
+                let (pe, _d) = sited(&checked(&Seen::default(), false), &frames, STAY);
+                let got = run(&pe);
+                assert!(is_500(&got), "{got:?}");
+            }
+            fn a_covered_reply_with_no_verdict_fails_and_an_uncovered_one_passes() {
+                let (pe, _d) = sited(&checked(&Seen::default(), true), &[reply()], STAY);
+                let got = run(&pe);
+                assert!(is_500(&got), "{got:?}");
+                let elsewhere = HostBuilder::new().register_site_check(
+                    Scope::route("other:thing"),
+                    "v1",
+                    Hook::new(|_: &SiteResult<'_>| false),
+                );
+                let (pe, _d) = sited(&elsewhere, &[reply()], STAY);
+                assert_eq!(run(&pe).expect("no rule covers it"), b"framed ok");
+            }
+            fn an_error_reply_needs_no_verdict() {
+                let failed = serde_json::to_vec(&serde_json::json!({
+                    "ok": false, "output_b64": null, "status": 404, "code": "not-found", "detail": "gone",
+                }))
+                .unwrap();
+                let (pe, _d) = sited(&checked(&Seen::default(), true), &[(FrameType::Reply, failed)], STAY);
+                let got = run(&pe);
+                assert!(!is_500(&got) && got.is_err(), "{got:?}");
+            }
+            crate::tests::test_support::run_cases!(
+                the_accepted_reply_is_returned_and_the_hook_sees_the_requests_caller,
+                other_bytes_or_another_media_type_fail,
+                a_refused_result_the_worker_returns_anyway_fails,
+                a_covered_reply_with_no_verdict_fails_and_an_uncovered_one_passes,
+                an_error_reply_needs_no_verdict,
+            );
+        }
+
+        #[test]
+        fn the_parent_names_the_caller_cases() {
+            fn a_hooks_frame_runs_as_its_registrant() {
+                let Some(demo) = demo_bytes() else {
+                    crate::tests::require_artifact::missing(
+                        crate::tests::require_artifact::Artifact::Demo,
+                        "demo.wasm",
+                    );
+                    return;
+                };
+                let seen = Seen::default();
+                let below = JudgeHead {
+                    route: "hk:onChange".to_string(),
+                    root: false,
+                    caller: HookCaller::Registrant { hook: "hk:onChange".to_string() },
+                    ..head(SiteKind::Action, OCTETS)
+                };
+                let frames = [judge(&below, b"x"), judge(&head(SiteKind::Action, OCTETS), b"framed ok"), reply()];
+                let (pe, _d) = sited(&checked(&seen, true), &frames, STAY);
+                let carols = DeployOptions { policy: Policy::default_for("carol"), ..opts() };
+                pe.deploy("hk:onChange", &demo, carols).expect("deploy");
+                assert_eq!(run(&pe).expect("accepted"), b"framed ok");
+                assert_eq!(*seen.lock().unwrap(), vec![Some("carol".to_string()), Some("alice".to_string())]);
+            }
+            fn a_frame_the_parent_cannot_place_runs_no_hook() {
+                let below = |hook: &str| JudgeHead {
+                    root: false,
+                    caller: HookCaller::Registrant { hook: hook.to_string() },
+                    ..head(SiteKind::Action, OCTETS)
+                };
+                let bad = [
+                    ("a hook route with no record", below("gone:onChange")),
+                    ("a route that is no hook", below("any:thing")),
+                    (
+                        "a root on another route",
+                        JudgeHead { route: "other:thing".into(), ..head(SiteKind::Action, OCTETS) },
+                    ),
+                    (
+                        "a root under a registrant",
+                        JudgeHead {
+                            caller: HookCaller::Registrant { hook: "hk:onChange".into() },
+                            ..head(SiteKind::Action, OCTETS)
+                        },
+                    ),
+                ];
+                for (what, head) in bad {
+                    let seen = Seen::default();
+                    let (pe, _d) = sited(&checked(&seen, true), &[judge(&head, b"framed ok"), reply()], STAY);
+                    let got = run(&pe);
+                    assert!(is_500(&got), "{what}: {got:?}");
+                    assert!(seen.lock().unwrap().is_empty(), "{what}: a hook ran");
+                }
+            }
+            crate::tests::test_support::run_cases!(
+                a_hooks_frame_runs_as_its_registrant,
+                a_frame_the_parent_cannot_place_runs_no_hook,
+            );
+        }
+
+        #[test]
+        fn a_preparation_ticket_cases() {
+            const JSON: &str = "application/json";
+            const BODY: &[u8] = b"{\"a\":1}";
+            fn prepared(judged: &Arc<AtomicUsize>) -> HostBuilder {
+                let judged = judged.clone();
+                HostBuilder::new().register_site_prepare(
+                    "any:thing",
+                    "v1",
+                    move |_: &mut crate::site_checks::PrepareCall<'_>| {
+                        let judged = judged.clone();
+                        Some(Preparation::accept(move |_| {
+                            judged.fetch_add(1, Ordering::SeqCst);
+                            true
+                        }))
+                    },
+                )
+            }
+            fn prepare() -> Frame {
+                let head = PrepareHead {
+                    id: 1,
+                    route: "any:thing".to_string(),
+                    root: true,
+                    caller: HookCaller::Request,
+                    left_ms: 20_000,
+                };
+                (FrameType::Prepare, encode_prepare(&head, b"").unwrap())
+            }
+            fn with_ticket(ticket: Option<u64>) -> Frame {
+                judge(&JudgeHead { ticket, ..head(SiteKind::Function, JSON) }, BODY)
+            }
+            fn answered() -> Frame {
+                let ok = serde_json::json!({
+                    "ok": true, "output_b64": b64(BODY), "status": null, "code": null, "detail": null,
+                    "ran_produces": JSON,
+                });
+                (FrameType::Reply, serde_json::to_vec(&ok).unwrap())
+            }
+            fn a_held_ticket_judges_once() {
+                let judged = Arc::default();
+                let frames = [prepare(), with_ticket(Some(1)), answered()];
+                let (pe, _d) = sited(&prepared(&judged), &frames, STAY);
+                assert_eq!(run(&pe).expect("accepted"), BODY);
+                assert_eq!(judged.load(Ordering::SeqCst), 1);
+            }
+            fn an_unknown_reused_or_missing_ticket_fails() {
+                let bad: [(&str, Vec<Frame>, usize); 3] = [
+                    ("unknown", vec![prepare(), with_ticket(Some(7)), answered()], 0),
+                    ("missing", vec![prepare(), with_ticket(None), answered()], 0),
+                    ("reused", vec![prepare(), with_ticket(Some(1)), with_ticket(Some(1)), answered()], 1),
+                ];
+                for (what, frames, ran) in bad {
+                    let judged = Arc::default();
+                    let (pe, _d) = sited(&prepared(&judged), &frames, STAY);
+                    let got = run(&pe);
+                    assert!(is_500(&got), "{what}: {got:?}");
+                    assert_eq!(judged.load(Ordering::SeqCst), ran, "{what}");
+                }
+            }
+            crate::tests::test_support::run_cases!(
+                a_held_ticket_judges_once,
+                an_unknown_reused_or_missing_ticket_fails
+            );
+        }
+
+        #[test]
+        fn a_site_frame_the_parent_refuses_cases() {
+            fn a_bad_frame_ends_the_call_and_runs_no_hook() {
+                let mut wide = u32::try_from(SITE_HEAD_CAP + 1).unwrap().to_be_bytes().to_vec();
+                wide.resize(SITE_HEAD_CAP + 5, b' ');
+                let bad = [
+                    ("no head", (FrameType::Judge, b"junk".to_vec())),
+                    ("a head over its cap", (FrameType::Judge, wide)),
+                    ("a stored object", judge(&head(SiteKind::Object, OCTETS), b"framed ok")),
+                    ("an event", judge(&head(SiteKind::Event, OCTETS), b"framed ok")),
+                    (
+                        "a shape of no kind",
+                        judge(&JudgeHead { status: Some(200), ..head(SiteKind::Action, OCTETS) }, b"framed ok"),
+                    ),
+                ];
+                for (what, frame) in bad {
+                    let seen = Seen::default();
+                    let (pe, _d) = sited(&checked(&seen, true), &[frame, reply()], STAY);
+                    let got = run(&pe);
+                    assert!(is_500(&got), "{what}: {got:?}");
+                    assert!(seen.lock().unwrap().is_empty(), "{what}: a hook ran");
+                }
+            }
+            fn a_worker_that_exits_on_its_frame_fails_and_the_hook_is_not_run_again() {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let ran = calls.clone();
+                let b = HostBuilder::new().register_site_check(
+                    Scope::under("/"),
+                    "v1",
+                    Hook::new(move |_: &SiteResult<'_>| {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(300));
+                        true
+                    }),
+                );
+                let frames = [judge(&head(SiteKind::Action, OCTETS), b"framed ok")];
+                let (pe, _d) = sited(&b, &frames, "cat '{frames}'");
+                let got = run(&pe);
+                assert!(is_500(&got), "{got:?}");
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            }
+            fn the_request_names_the_scopes_ahead_of_itself() {
+                let (pe, dir) = sited(&checked(&Seen::default(), true), &[], "exec cat > \"$0.in\"");
+                let mut pe = pe;
+                pe.set_worker_timeout_ms(1000);
+                assert!(run(&pe).is_err());
+                let sent = std::fs::read(dir.path().join("stub-worker.sh.in")).unwrap();
+                assert_eq!(sent[4], FrameType::CheckedRequest.byte());
+                let (scopes, request) = decode_checked_request(sent[5..].to_vec()).expect("a checked request");
+                assert_eq!(scopes.len(), 1);
+                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                assert_eq!(request["root"], "any:thing");
+            }
+            crate::tests::test_support::run_cases!(
+                a_bad_frame_ends_the_call_and_runs_no_hook,
+                a_worker_that_exits_on_its_frame_fails_and_the_hook_is_not_run_again,
+                the_request_names_the_scopes_ahead_of_itself,
+            );
+        }
+
+        #[test]
+        fn a_hook_past_the_kill_time_is_504_and_keeps_the_wasm_permit() {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            let calls = AtomicUsize::new(0);
+            let b = HostBuilder::new().register_site_check(
+                Scope::under("/"),
+                "v1",
+                Hook::new(move |_: &SiteResult<'_>| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                    }
+                    true
+                }),
+            );
+            let frames = [judge(&head(SiteKind::Action, OCTETS), b"framed ok"), reply()];
+            let (mut pe, _d) = sited(&b, &frames, STAY);
+            pe.set_worker_timeout_ms(3000);
+            let pe = Arc::new(pe);
+            let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let worker = pe.clone();
+                let got = crate::invoke::run_wasm_blocking(&limiter, move || run(&worker)).await.unwrap();
+                assert!(matches!(got, Err(InvokeError::Timeout)), "{got:?}");
+                assert_eq!(limiter.available_permits(), 0, "the running hook holds the permit");
+                release.send(()).unwrap();
+                let freed = tokio::time::timeout(Duration::from_secs(10), limiter.acquire()).await;
+                assert!(freed.is_ok(), "the permit returns with the hook");
+                drop(freed);
+                let worker = pe.clone();
+                let next = crate::invoke::run_wasm_blocking(&limiter, move || run(&worker)).await.unwrap();
+                assert_eq!(next.expect("the next call is served"), b"framed ok");
+            });
+        }
+
+        #[test]
+        fn an_http_answer_is_held_by_status_and_header_fields() {
+            let b = checked(&Seen::default(), true);
+            let exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).unwrap();
+            let asked = Asked {
+                route: "/any:thing".to_string(),
+                bare_read: false,
+                principal: Principal::anonymous(),
+                sender: None,
+            };
+            let mut site = ParentSite::new(registry(&b), &exec, asked);
+            let fields = vec![("content-language".to_string(), "en".to_string())];
+            let answer = JudgeHead {
+                status: Some(201),
+                headers: Some(fields.clone()),
+                ..head(SiteKind::Response, "text/plain")
+            };
+            let (_, payload) = judge(&answer, b"made");
+            let kill_at = std::time::Instant::now() + Duration::from_secs(20);
+            site.answer(FrameType::Judge, payload, kill_at).expect("judged");
+            let check = |status: u16, fields: &[(String, String)], body: &[u8], media: &str| {
+                site.check_reply(SiteKind::Response, body, Some(media), Some((status, fields))).is_ok()
+            };
+            assert!(check(201, &fields, b"made", "text/plain"));
+            assert!(!check(200, &fields, b"made", "text/plain"), "another status");
+            assert!(!check(201, &[], b"made", "text/plain"), "a field dropped");
+            let other = vec![("content-language".to_string(), "fr".to_string())];
+            assert!(!check(201, &other, b"made", "text/plain"), "another value");
+            assert!(!check(201, &fields, b"mad", "text/plain"), "other bytes");
+            assert!(!check(201, &fields, b"made", "text/html"), "another type");
+            assert!(
+                site.check_reply(SiteKind::Function, b"made", Some("text/plain"), None).is_err(),
+                "no status at all"
+            );
+        }
     }
 }

@@ -187,7 +187,8 @@ impl RouteExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvocationError> {
-        let _admitted = self.admit()?;
+        let (slot, permit) = self.admit()?;
+        let _lent = invoke::lend([slot.as_ref().map(principal_inflight::Slot::share), permit.share()]);
         self.inner.invoke(route, required, principal, input).map_err(route_error)
     }
     /// The resolved verb's kind (function/action), or `None` if no verb resolves.

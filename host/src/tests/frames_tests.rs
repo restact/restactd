@@ -22,7 +22,7 @@ use crate::frames::{
     ARTIFACT_QUERY_CAP, PAIRWISE_QUERY_CAP,
 };
 use crate::http_verb::response::MAX_HEADER_BYTES;
-use crate::process_exec::{WORKER_CODE_MAX_BYTES, WORKER_DETAIL_MAX_BYTES, WORKER_REQUEST_CAP};
+use crate::process_exec::{WORKER_CODE_MAX_BYTES, WORKER_REQUEST_CAP};
 use crate::server::listen::MAX_REQUEST_HEAD_BYTES;
 use crate::site_checks::{SiteKind, Skip};
 use crate::MAX_REQUEST_BODY_BYTES;
@@ -1984,6 +1984,10 @@ fn scope(at: String) -> CoveredScope {
     }
 }
 
+fn registrant() -> HookCaller {
+    HookCaller::Registrant { hook: "club/rules:onChange".into() }
+}
+
 fn a_judge_head() -> JudgeHead {
     JudgeHead {
         id: 7,
@@ -1994,7 +1998,6 @@ fn a_judge_head() -> JudgeHead {
         status: Some(201),
         headers: Some(vec![("location".into(), "/act/x".into())]),
         code: None,
-        message: None,
         caller: HookCaller::Request,
         left_ms: 1500,
         ticket: Some(9),
@@ -2002,7 +2005,7 @@ fn a_judge_head() -> JudgeHead {
 }
 
 fn a_prepare_head() -> PrepareHead {
-    PrepareHead { id: 8, route: "club/rules:pick".into(), root: false, caller: HookCaller::Registrant, left_ms: 1 }
+    PrepareHead { id: 8, route: "club/rules:pick".into(), root: false, caller: registrant(), left_ms: 1 }
 }
 
 fn a_checked_request_round_trips_at_both_caps() {
@@ -2058,8 +2061,8 @@ fn a_judge_frame_round_trips_at_the_tail_cap() {
 fn every_judged_kind_and_caller_round_trips() {
     use SiteKind as K;
     for kind in [K::Function, K::Error, K::Object, K::Response, K::Event, K::Action] {
-        for caller in [HookCaller::Request, HookCaller::Registrant] {
-            let head = JudgeHead { kind, caller, ..a_judge_head() };
+        for caller in [HookCaller::Request, registrant()] {
+            let head = JudgeHead { kind, caller: caller.clone(), ..a_judge_head() };
             let sent = join(encode_judge(&head, b"b").unwrap(), b"b");
             assert_eq!(decode_judge(sent).unwrap().0, head);
         }
@@ -2130,8 +2133,7 @@ fn the_largest_legal_head_fits() {
         status: Some(u16::MAX),
         headers: Some(vec![(wide(1), String::new()); MAX_HEADER_BYTES]),
         code: Some(wide(WORKER_CODE_MAX_BYTES)),
-        message: Some(wide(WORKER_DETAIL_MAX_BYTES)),
-        caller: HookCaller::Registrant,
+        caller: HookCaller::Registrant { hook: wide(MAX_REQUEST_HEAD_BYTES) },
         left_ms: u64::MAX,
         ticket: Some(u64::MAX),
     };
@@ -2155,7 +2157,7 @@ fn a_malformed_head_is_refused_and_never_echoed() {
     const MARK: &str = "s3cr3t-mark";
     let judge = |change: &dyn Fn(&mut serde_json::Value)| {
         let mut v = json!({"id":1,"route":MARK,"root":true,"kind":"function","media_type":"a/b","caller":"request",
-            "left_ms":1,"headers":[["h", MARK]],"message":MARK});
+            "left_ms":1,"headers":[["h", MARK]],"code":MARK});
         change(&mut v);
         decode_judge(raw_payload(&v.to_string(), MARK.as_bytes())).map(drop)
     };
@@ -2231,6 +2233,37 @@ fn every_prepare_answer_round_trips() {
     }
 }
 
+/// The two ends only a preparation has: its own answers say them, a judge's answer cannot.
+fn a_preparation_also_says_too_large_and_a_read_fault() {
+    use crate::process_exec::StoreFaultKind;
+    let faults = [
+        StoreFaultKind::ListError,
+        StoreFaultKind::ObjectRead,
+        StoreFaultKind::ObjectIndex,
+        StoreFaultKind::PolicyUnresolved,
+        StoreFaultKind::Resetting,
+    ];
+    let too_large = read_prepare_answer(over_the_wire(prepare_answer(6, PrepareVerdict::TooLarge))).unwrap();
+    assert_eq!(too_large, PrepareVerdict::TooLarge);
+    assert!(read_judge_answer(over_the_wire(prepare_answer(6, PrepareVerdict::TooLarge))).is_err());
+    for kind in faults {
+        let got = read_prepare_answer(over_the_wire(prepare_answer(7, PrepareVerdict::Fault(kind)))).unwrap();
+        assert_eq!(got, PrepareVerdict::Fault(kind));
+        assert!(read_judge_answer(over_the_wire(prepare_answer(7, PrepareVerdict::Fault(kind)))).is_err());
+    }
+}
+
+/// A route's verb name has no limit of its own, so the cap is on the path.
+fn a_scope_cap_is_on_the_path_alone() {
+    let route = |at: String| CoveredScope { scope: ScopeKind::Route, at, hook: HookType::Check, skip: vec![] };
+    let long_verb = format!("{}:{}", "a".repeat(MAX_SCOPE_BYTES), "v".repeat(4096));
+    let sent = [route(long_verb)];
+    let prefix = encode_checked_request(&sent, b"").unwrap();
+    assert_eq!(decode_checked_request(prefix).unwrap().0, sent);
+    let over = [route(format!("{}:v", "a".repeat(MAX_SCOPE_BYTES + 1)))];
+    assert!(encode_checked_request(&over, b"").is_err());
+}
+
 fn an_answer_of_another_shape_is_refused() {
     let ok = |mut fields: serde_json::Value, tail: &[u8]| {
         fields["id"] = json!(1);
@@ -2269,6 +2302,8 @@ fn site_payload_cases() {
     crate::tests::test_support::run_cases!(
         a_checked_request_round_trips_at_both_caps,
         a_checked_request_over_a_cap_is_refused_both_ways,
+        a_scope_cap_is_on_the_path_alone,
+        a_preparation_also_says_too_large_and_a_read_fault,
         a_judge_frame_round_trips_at_the_tail_cap,
         every_judged_kind_and_caller_round_trips,
         the_root_flag_round_trips_both_ways,

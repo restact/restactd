@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{CheckFn, PrepareFn, Registered, Registration, Scope, SiteKind, Skip};
+use crate::frames::site::{scopes_fit, CoveredScope, HookType, ScopeKind, SCOPES_HEAD_CAP};
 use crate::registry::{join_verb_alias, split_segments};
 use crate::wasm_exec::{
     is_addressable_object_path, is_verb_name, split_route, without_leading_slash, MAX_OBJECT_PATH_BYTES,
@@ -138,12 +139,34 @@ impl SiteRegistry {
         if list.is_empty() {
             return Ok(None);
         }
-        if served.process_isolation {
-            return Err("site checks do not run under RESTACT_ISOLATION=process yet; unset it, or remove the \
-                        registrations"
-                .to_string());
+        let built = Self { rules: list.to_vec(), root, extra };
+        // A worker is handed the whole list with every call, so it is refused here and never cut.
+        if served.process_isolation && !scopes_fit(&built.scopes()) {
+            return Err(format!(
+                "the scopes of the site checks take more than {SCOPES_HEAD_CAP} bytes under \
+                 RESTACT_ISOLATION=process; register fewer or shorter scopes"
+            ));
         }
-        Ok(Some(Arc::new(Self { rules: list.to_vec(), root, extra })))
+        Ok(Some(Arc::new(built)))
+    }
+
+    /// The list as a worker is told it, in registration order: enough to know whether to ask about a result.
+    pub(crate) fn scopes(&self) -> Vec<CoveredScope> {
+        self.rules
+            .iter()
+            .map(|rule| CoveredScope {
+                scope: if rule.scope.subtree { ScopeKind::Under } else { ScopeKind::Route },
+                at: rule.scope.at.clone(),
+                hook: match rule.hook {
+                    Registered::Check(_) => HookType::Check,
+                    Registered::Prepare(_) => HookType::Prepare,
+                },
+                skip: match rule.hook {
+                    Registered::Check(ref check) => check.skips.clone(),
+                    Registered::Prepare(_) => Vec::new(),
+                },
+            })
+            .collect()
     }
 
     /// The rules covering a call of `route`, `None` when there are none. `bare_read` is a `GET` of the object that an

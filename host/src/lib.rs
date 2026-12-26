@@ -386,8 +386,8 @@ impl HostBuilder {
     /// Judge every result the hook can see at the addresses `scope` covers (ADR-0221). All covering checks must accept.
     ///
     /// `revision` names this version of the rule and its settings; change it whenever either changes. The host refuses to
-    /// start on an invalid registration and under `RESTACT_ISOLATION=process`. Every kind of result is judged unless
-    /// [`site_checks::Hook::skip`] names it.
+    /// start on an invalid registration, and under `RESTACT_ISOLATION=process` on scope names too long in all to hand a worker.
+    /// Every kind of result is judged unless [`site_checks::Hook::skip`] names it.
     ///
     /// The hook runs on the call's own thread and may block, but its time counts against the call's limit and nothing
     /// interrupts it. Do not call this server from a hook. A stored read gives its checks 2,000 ms in all, within what the

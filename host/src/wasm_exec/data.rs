@@ -5642,7 +5642,7 @@ impl ExecCtx {
             Ok(eff) => eff,
             Err(_) => {
                 crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
-                return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
+                return Err(InvokeError::Unavailable(crate::wasm_exec::POLICY_UNRESOLVED_DETAIL.to_string()));
             }
         };
         let allowed = eff.allows_read(principal);

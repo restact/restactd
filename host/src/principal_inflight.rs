@@ -26,7 +26,7 @@ use crate::sync::LockExt;
 use axum::http::StatusCode;
 use axum::response::Response;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
@@ -57,18 +57,31 @@ struct Entry {
 }
 
 /// RAII slot: decrements on drop and removes the entry at zero, or passes itself to the key's oldest waiter.
-pub(crate) struct Slot {
+pub(crate) struct Slot(Arc<Counted>);
+
+struct Counted {
     owner: Arc<PrincipalInflight>,
     key: String,
     /// False for a slot whose count was already given back or handed on.
-    live: bool,
+    live: AtomicBool,
 }
 
-impl Drop for Slot {
+impl Drop for Counted {
     fn drop(&mut self) {
-        if self.live {
+        if *self.live.get_mut() {
             self.owner.release(&self.key);
         }
+    }
+}
+
+impl Slot {
+    fn new(owner: Arc<PrincipalInflight>, key: String) -> Self {
+        Self(Arc::new(Counted { owner, key, live: AtomicBool::new(true) }))
+    }
+
+    /// A share of the slot, which is given back when the last holder drops it.
+    pub(crate) fn share(&self) -> crate::invoke::Hold {
+        self.0.clone()
     }
 }
 
@@ -107,10 +120,10 @@ impl PrincipalInflight {
                 }
             };
             // The count stays with the new slot. A waiter that gave up hands it back, and the next one is tried.
-            let slot = Slot { owner: self.clone(), key: key.to_string(), live: true };
+            let slot = Slot::new(self.clone(), key.to_string());
             match waiter.send(slot) {
                 Ok(()) => return,
-                Err(mut unclaimed) => unclaimed.live = false,
+                Err(unclaimed) => unclaimed.0.live.store(false, Ordering::Relaxed),
             }
         }
     }
@@ -183,7 +196,7 @@ impl PrincipalInflight {
             if e.n < cap {
                 e.n += 1;
                 drop(m);
-                return Ok(Some(Slot { owner: self.clone(), key, live: true }));
+                return Ok(Some(Slot::new(self.clone(), key)));
             }
             let id = self.next_waiter.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
@@ -223,7 +236,7 @@ impl PrincipalInflight {
             }
             e.n += 1;
         }
-        Ok(Some(Slot { owner: self.clone(), key, live: true }))
+        Ok(Some(Slot::new(self.clone(), key)))
     }
 
     /// A verified delivery's slot, taken under the owner's webhook account key at the per-principal cap

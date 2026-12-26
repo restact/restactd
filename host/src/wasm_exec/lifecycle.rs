@@ -1224,6 +1224,15 @@ impl WasmtimeExecutor {
         self.ctx.site_checks = site_checks;
     }
 
+    /// The context a preparation reads through, for the parent of an isolation worker.
+    pub(crate) fn site_ctx(&self) -> ExecCtx {
+        self.ctx.clone()
+    }
+
+    pub(crate) fn site_checks(&self) -> Option<Arc<crate::site_checks::registry::SiteRegistry>> {
+        self.ctx.site_checks.clone()
+    }
+
     /// The most a loaded component may be charged on this host.
     pub(crate) fn census_ceiling(&self) -> u64 {
         self.ctx.census.ceiling

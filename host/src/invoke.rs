@@ -45,14 +45,63 @@ pub(crate) fn random_op_suffix() -> String {
 /// `restact.invoke.inflight` (D5, §6-5): wraps the owned permit so the gauge
 /// decrements on EVERY exit path — normal return, or a panic unwinding
 /// through the blocking closure — never only the happy path.
-pub(crate) struct InflightPermit(Option<tokio::sync::OwnedSemaphorePermit>);
+pub(crate) struct InflightPermit(Option<Arc<Gauged>>);
 
-impl Drop for InflightPermit {
+struct Gauged(#[allow(dead_code, reason = "held for its drop")] tokio::sync::OwnedSemaphorePermit);
+
+impl Drop for Gauged {
     fn drop(&mut self) {
-        if self.0.is_some() {
-            crate::telemetry::facade::record_invoke_inflight(-1);
-        }
+        crate::telemetry::facade::record_invoke_inflight(-1);
     }
+}
+
+impl InflightPermit {
+    fn new(permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
+        Self(permit.map(|p| Arc::new(Gauged(p))))
+    }
+
+    /// A share of the permit, which is released when the last holder drops it.
+    pub(crate) fn share(&self) -> Option<Hold> {
+        self.0.clone().map(|permit| permit as Hold)
+    }
+}
+
+/// Something a request holds that work outliving it must keep: its wasm permit or its principal slot.
+pub(crate) type Hold = Arc<dyn std::any::Any + Send + Sync>;
+
+thread_local! {
+    static LENT: std::cell::RefCell<Vec<Hold>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Ends the lending of [`lend`] when dropped.
+pub(crate) struct Lent(usize);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        // Dropped outside the borrow, since a hold's drop runs code of its own.
+        let ended = LENT.with(|lent| lent.borrow_mut().split_off(self.0));
+        drop(ended);
+    }
+}
+
+/// Make `holds` available to [`lent`] on this thread while the guard lives.
+pub(crate) fn lend(holds: impl IntoIterator<Item = Option<Hold>>) -> Lent {
+    LENT.with(|lent| {
+        let mut lent = lent.borrow_mut();
+        let before = lent.len();
+        lent.extend(holds.into_iter().flatten());
+        Lent(before)
+    })
+}
+
+/// [`lend`] a request's principal slot, if it has one.
+pub(crate) fn lend_slot(slot: &Option<crate::principal_inflight::Slot>) -> Lent {
+    lend([slot.as_ref().map(crate::principal_inflight::Slot::share)])
+}
+
+/// What the request running on this thread holds.
+pub(crate) fn lent() -> Vec<Hold> {
+    LENT.with(|lent| lent.borrow().clone())
 }
 
 /// Take an in-flight wasm permit (waiting at most `wait`, if given). `None` means the
@@ -70,7 +119,7 @@ pub(crate) async fn acquire_wasm_permit(
     if permit.is_some() {
         crate::telemetry::facade::record_invoke_inflight(1);
     }
-    Some(InflightPermit(permit))
+    Some(InflightPermit::new(permit))
 }
 
 /// Take an in-flight wasm permit, waiting without a bound, unless `ct` is cancelled first. `None` means
@@ -90,7 +139,7 @@ pub(crate) async fn acquire_wasm_permit_cancellable(
 pub(crate) fn try_acquire_wasm_permit(limiter: &Arc<tokio::sync::Semaphore>) -> Option<InflightPermit> {
     let permit = limiter.clone().try_acquire_owned().ok()?;
     crate::telemetry::facade::record_invoke_inflight(1);
-    Some(InflightPermit(Some(permit)))
+    Some(InflightPermit::new(Some(permit)))
 }
 
 pub(crate) async fn run_wasm_blocking<F, R>(
@@ -101,7 +150,7 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let permit = acquire_wasm_permit(limiter, None).await.unwrap_or(InflightPermit(None));
+    let permit = acquire_wasm_permit(limiter, None).await.unwrap_or(InflightPermit::new(None));
     run_with_permit(permit, f).await
 }
 
@@ -167,7 +216,12 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    hop_holding(permit, f).await
+    let held = permit.share();
+    hop_holding(permit, move || {
+        let _lent = lend([held]);
+        f()
+    })
+    .await
 }
 
 /// Run a registration store write on the blocking pool. A store call parks its thread (an fsync on the
@@ -307,6 +361,7 @@ pub(crate) async fn invoke_op(
     };
     let actor = actor_of(&delegation);
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
+        let _lent = lend_slot(&slot);
         let account = CostAccount::principal(principal.label());
         let res = crate::request::with_request(reqctx2, || {
             // Inside the request scope: the check and the run's execute gate share one `readers:` lookup (ADR-0108 D7).
@@ -852,6 +907,7 @@ pub(crate) async fn invoke_action(
     };
     let actor = actor_of(&delegation);
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
+        let _lent = lend_slot(&slot);
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -1158,6 +1214,7 @@ async fn run_http_verb(
     let lost2 = lost.clone();
     let actor = actor_of(&delegation);
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
+        let _lent = lend_slot(&slot);
         // The guard lives in this closure, so a dropped request leaves the claim to the run's outcome.
         let mut webhook = webhook;
         if let Some(w) = webhook.as_mut() {
@@ -1775,6 +1832,7 @@ async fn continue_operation(
     let _charge = charge;
     let (st_inner, r, id2) = (st.clone(), route.clone(), id.clone());
     let result = run_wasm_blocking(&st.wasm_limiter, move || {
+        let _lent = lend_slot(&slot);
         let _slot = slot;
         // The actor is captured at start and moves into the continuation (D6 a): the operation completes
         // under the bounds it started with and carries the same actor, whatever the grant does later.

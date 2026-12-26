@@ -842,6 +842,9 @@ pub(crate) fn list_fault_error() -> InvokeError {
     InvokeError::Busy { detail: LIST_FAULT_DETAIL.to_string(), retry_after_secs: 1 }
 }
 
+/// The detail of the 503 for a governing policy that cannot be read.
+pub(crate) const POLICY_UNRESOLVED_DETAIL: &str = "the governing policy could not be resolved";
+
 /// The detail of the 503 a reset causes.
 pub(crate) const RESET_DETAIL: &str = "the host is being reset; retry";
 

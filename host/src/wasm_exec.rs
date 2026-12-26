@@ -104,6 +104,7 @@ pub use types::*;
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 use data::store_fault;
+pub(crate) use data::store_fault_answer;
 pub(crate) use data::store_fault_def_key;
 pub(crate) use data::BlobReadError;
 use data::BoundDecision;

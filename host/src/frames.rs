@@ -396,7 +396,7 @@ pub(crate) fn decode_answer(mut raw: Vec<u8>) -> Result<DecodedAnswer, FrameErro
 
 /// The payloads of `checked request`, `judge` and `prepare`, and the verdicts that answer the last two (ADR-0221). Each
 /// payload is `u32 head_len | JSON head | raw tail`. None carries a hook, a subject or a credential.
-#[allow(dead_code, reason = "neither end of an exchange calls these yet")]
+#[allow(dead_code, reason = "the worker end does not send these frames yet")]
 pub(crate) mod site {
     use std::sync::Arc;
 
@@ -406,7 +406,7 @@ pub(crate) mod site {
 
     use super::{Answer, DecodedAnswer, FrameError, FrameType};
     use crate::http_verb::response::MAX_HEADER_BYTES;
-    use crate::process_exec::{WORKER_CODE_MAX_BYTES, WORKER_DETAIL_MAX_BYTES, WORKER_REQUEST_CAP};
+    use crate::process_exec::{StoreFaultKind, WORKER_CODE_MAX_BYTES, WORKER_REQUEST_CAP};
     use crate::server::listen::MAX_REQUEST_HEAD_BYTES;
     use crate::site_checks::{SiteKind, Skip};
     use crate::MAX_REQUEST_BODY_BYTES;
@@ -416,13 +416,11 @@ pub(crate) mod site {
     /// Every scope at its cap and at JSON's widest escape, with room for its other members.
     pub(crate) const SCOPES_HEAD_CAP: usize = MAX_SCOPES * (6 * MAX_SCOPE_BYTES + 256);
     pub(crate) const CHECKED_REQUEST_CAP: usize = 4 + SCOPES_HEAD_CAP + WORKER_REQUEST_CAP;
-    /// At JSON's widest escape: a route and a media type, each as long as a request head; the header fields a verb may
-    /// set; an error's code and message as a reply carries them. Then one header pair's punctuation per header byte, and
-    /// the other members.
-    pub(crate) const SITE_HEAD_CAP: usize = 6
-        * (2 * MAX_REQUEST_HEAD_BYTES + MAX_HEADER_BYTES + WORKER_CODE_MAX_BYTES + WORKER_DETAIL_MAX_BYTES)
-        + 8 * MAX_HEADER_BYTES
-        + 1024;
+    /// At JSON's widest escape: a route, a media type and a hook route, each as long as a request head; the header
+    /// fields a verb may set; an error's code as a reply carries it. Then one header pair's punctuation per header
+    /// byte, and the other members. An error's message is the tail.
+    pub(crate) const SITE_HEAD_CAP: usize =
+        6 * (3 * MAX_REQUEST_HEAD_BYTES + MAX_HEADER_BYTES + WORKER_CODE_MAX_BYTES) + 8 * MAX_HEADER_BYTES + 1024;
     pub(crate) const SITE_FRAME_CAP: usize = 4 + SITE_HEAD_CAP + MAX_REQUEST_BODY_BYTES;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,13 +478,13 @@ pub(crate) mod site {
     }
 
     /// Whose principal the hooks see. The parent looks it up itself, so a worker cannot name one.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "lowercase")]
     pub(crate) enum HookCaller {
         /// The request's principal.
         Request,
-        /// The registrant of the hook route the head's `route` names.
-        Registrant,
+        /// The registrant of the hook that started this frame's tree, named by that hook's route (`object:onChange`).
+        Registrant { hook: String },
     }
 
     /// [`SiteKind`] as a head names it.
@@ -501,7 +499,7 @@ pub(crate) mod site {
         Action,
     }
 
-    /// The head of a `judge` payload; the tail is the result's bytes.
+    /// The head of a `judge` payload; the tail is the result's bytes, or an error's message.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct JudgeHead {
@@ -516,7 +514,6 @@ pub(crate) mod site {
         pub(crate) status: Option<u16>,
         pub(crate) headers: Option<Vec<(String, String)>>,
         pub(crate) code: Option<String>,
-        pub(crate) message: Option<String>,
         pub(crate) caller: HookCaller,
         pub(crate) left_ms: u64,
         /// Set when a preparation ran for this call.
@@ -582,14 +579,27 @@ pub(crate) mod site {
         Ok((head, raw))
     }
 
+    /// The path of a scope as the registry reads it; a route's verb name has no limit of its own.
+    fn scope_path(s: &CoveredScope) -> &str {
+        match s.scope {
+            ScopeKind::Under => crate::wasm_exec::without_leading_slash(&s.at),
+            ScopeKind::Route => crate::wasm_exec::split_route(crate::wasm_exec::without_leading_slash(&s.at)).0,
+        }
+    }
+
     fn check_scopes(scopes: &[CoveredScope]) -> Result<(), FrameError> {
         if scopes.len() > MAX_SCOPES {
             return Err(FrameError::Malformed("too many scopes"));
         }
-        if scopes.iter().any(|s| s.at.len() > MAX_SCOPE_BYTES) {
+        if scopes.iter().any(|s| scope_path(s).len() > MAX_SCOPE_BYTES) {
             return Err(FrameError::Malformed("a scope is over its cap"));
         }
         Ok(())
+    }
+
+    /// Whether the scope list fits its head, for the startup check.
+    pub(crate) fn scopes_fit(scopes: &[CoveredScope]) -> bool {
+        encode_checked_request(scopes, b"").is_ok()
     }
 
     pub(crate) fn encode_checked_request(scopes: &[CoveredScope], request: &[u8]) -> Result<Vec<u8>, FrameError> {
@@ -633,10 +643,18 @@ pub(crate) mod site {
     /// What answers a `prepare`. `B` holds the replacement input.
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum PrepareVerdict<B> {
-        Accepted { input: Option<B>, max_bytes: Option<usize>, ticket: u64 },
+        Accepted {
+            input: Option<B>,
+            max_bytes: Option<usize>,
+            ticket: u64,
+        },
         Refused,
         Failed,
         Late,
+        /// The replacement input is larger than a request may be.
+        TooLarge,
+        /// The scoped read's own fault.
+        Fault(StoreFaultKind),
     }
 
     /// An answer's members: a verdict's own, and the two every answer has.
@@ -653,6 +671,11 @@ pub(crate) mod site {
         input: bool,
         max_bytes: Option<usize>,
         ticket: Option<u64>,
+        /// The replacement input is larger than a request may be.
+        #[serde(default)]
+        too_large: bool,
+        /// The scoped read's own fault.
+        fault: Option<StoreFaultKind>,
     }
 
     impl VerdictFields {
@@ -667,7 +690,12 @@ pub(crate) mod site {
 
         /// Whether the answer holds more than the verdict.
         fn has_more(&self, tail: &[u8]) -> bool {
-            self.input || self.max_bytes.is_some() || self.ticket.is_some() || !tail.is_empty()
+            self.input || self.max_bytes.is_some() || self.ticket.is_some() || !tail.is_empty() || self.adds()
+        }
+
+        /// Whether the answer names one of the two ends only a preparation has.
+        fn adds(&self) -> bool {
+            self.too_large || self.fault.is_some()
         }
     }
 
@@ -698,6 +726,16 @@ pub(crate) mod site {
             PrepareVerdict::Refused => judge_answer(id, Verdict::Refused),
             PrepareVerdict::Failed => judge_answer(id, Verdict::Failed),
             PrepareVerdict::Late => judge_answer(id, Verdict::Late),
+            PrepareVerdict::TooLarge => Answer::Ok {
+                id,
+                fields: json!({ "verdict": Verdict::Refused, "too_large": true }),
+                tail: Arc::from(Vec::new()),
+            },
+            PrepareVerdict::Fault(kind) => Answer::Ok {
+                id,
+                fields: json!({ "verdict": Verdict::Failed, "fault": kind }),
+                tail: Arc::from(Vec::new()),
+            },
         }
     }
 
@@ -705,7 +743,7 @@ pub(crate) mod site {
         let (fields, tail) = VerdictFields::read(answer)?;
         let alone = || FrameError::Malformed("a preparation that did not accept carries a verdict alone");
         match fields.verdict {
-            Verdict::Accepted => {
+            Verdict::Accepted if !fields.adds() => {
                 let ticket = fields.ticket.ok_or(FrameError::Malformed("an accepted preparation has a ticket"))?;
                 if !fields.input && !tail.is_empty() {
                     return Err(FrameError::Malformed("bytes that are no replacement input"));
@@ -717,10 +755,17 @@ pub(crate) mod site {
                     ticket,
                 })
             }
-            _ if fields.has_more(&tail) => Err(alone()),
-            Verdict::Refused => Ok(PrepareVerdict::Refused),
-            Verdict::Failed => Ok(PrepareVerdict::Failed),
-            Verdict::Late => Ok(PrepareVerdict::Late),
+            _ if fields.input || fields.max_bytes.is_some() || fields.ticket.is_some() || !tail.is_empty() => {
+                Err(alone())
+            }
+            verdict => match (verdict, fields.too_large, fields.fault) {
+                (Verdict::Refused, false, None) => Ok(PrepareVerdict::Refused),
+                (Verdict::Refused, true, None) => Ok(PrepareVerdict::TooLarge),
+                (Verdict::Failed, false, None) => Ok(PrepareVerdict::Failed),
+                (Verdict::Failed, false, Some(kind)) => Ok(PrepareVerdict::Fault(kind)),
+                (Verdict::Late, false, None) => Ok(PrepareVerdict::Late),
+                _ => Err(alone()),
+            },
         }
     }
 }
@@ -1074,7 +1119,25 @@ fn tally_frame(tally: &ExchangeDeadline, f: &mut Frame) -> Result<(), FrameError
     Ok(())
 }
 
-/// Drives one worker's stdout until its `reply`, answering each `query` on its stdin.
+/// What answers a `judge` or `prepare` frame, given its payload and the time the worker is killed.
+pub(crate) type SiteAsk<'a> = dyn FnMut(FrameType, Vec<u8>, Instant) -> Result<Answer, ExchangeError> + 'a;
+
+/// [`serve_exchange_with_site`] for a host with no site checks, where a site frame ends the exchange.
+pub(crate) fn serve_exchange<R, W>(
+    child_stdout: R,
+    child_stdin: W,
+    deadline: ExchangeDeadline,
+    limits: &ExchangeLimits,
+    answer: impl FnMut(Query) -> Answer,
+) -> Result<Vec<u8>, ExchangeError>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    serve_exchange_with_site(child_stdout, child_stdin, deadline, limits, answer, None)
+}
+
+/// Drives one worker's stdout until its `reply`, answering each `query`, `judge` and `prepare` on its stdin.
 ///
 /// One query is outstanding at a time (the next is acted on only after the previous answer is
 /// written), and every query is charged to the per-kind count before `answer` runs. `answer` runs on
@@ -1083,31 +1146,31 @@ fn tally_frame(tally: &ExchangeDeadline, f: &mut Frame) -> Result<(), FrameError
 /// The worker's stdout is read on a helper thread so the deadline holds against a silent worker. The
 /// reader runs at most two capped frames ahead (one queued, one blocked in `send`) and stops after a
 /// non-query frame; after the deadline it holds the pipe and those frames until the child is killed.
-pub(crate) fn serve_exchange<R, W>(
+pub(crate) fn serve_exchange_with_site<R, W>(
     child_stdout: R,
     child_stdin: W,
     deadline: ExchangeDeadline,
     limits: &ExchangeLimits,
     mut answer: impl FnMut(Query) -> Answer,
+    mut ask_site: Option<&mut SiteAsk<'_>>,
 ) -> Result<Vec<u8>, ExchangeError>
 where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
     let reply_cap = limits.reply_cap;
-    // Only `query`, `commit`, `forfeit`, `mark` and `reply` may arrive from the worker; a cap of 0 refuses a payload on the
-    // others from the header (a `commit` carries none), and an empty one is rejected below.
+    let asks = ask_site.is_some();
+    let site_cap = if asks { site::SITE_FRAME_CAP } else { 0 };
+    // Only `query`, `commit`, `forfeit`, `mark`, `reply` and, with site checks, `judge` and `prepare` may arrive from
+    // the worker; a cap of 0 refuses a payload on the others from the header (a `commit` carries none), and an empty
+    // one is rejected below.
     let worker_cap = move |ty: FrameType| match ty {
         FrameType::Query => QUERY_JSON_CAP,
         FrameType::Reply => reply_cap,
         FrameType::Forfeit => FORFEIT_PAYLOAD,
         FrameType::Mark => crate::wasm_exec::MAX_OBJECT_PATH_BYTES,
-        FrameType::Request
-        | FrameType::Answer
-        | FrameType::Commit
-        | FrameType::CheckedRequest
-        | FrameType::Judge
-        | FrameType::Prepare => 0,
+        FrameType::Judge | FrameType::Prepare => site_cap,
+        FrameType::Request | FrameType::Answer | FrameType::Commit | FrameType::CheckedRequest => 0,
     };
     let tally = deadline.clone();
     let _end = EndOnDrop(deadline.clone());
@@ -1136,7 +1199,8 @@ where
                         }
                     }
                 }
-                let more = matches!(&res, Ok(f) if matches!(f.ty, FrameType::Query | FrameType::Commit));
+                let more = matches!(&res, Ok(f) if matches!(f.ty, FrameType::Query | FrameType::Commit)
+                    || (asks && matches!(f.ty, FrameType::Judge | FrameType::Prepare)));
                 if tx.send(res).is_err() || !more {
                     break;
                 }
@@ -1161,7 +1225,19 @@ where
                 return Err(ExchangeError::Violation("worker sent a parent-only frame type"));
             }
             FrameType::Judge | FrameType::Prepare => {
-                return Err(ExchangeError::Violation("worker asked for a site verdict this exchange does not give"));
+                let Some(ask) = ask_site.as_mut() else {
+                    return Err(ExchangeError::Violation(
+                        "worker asked for a site verdict this exchange does not give",
+                    ));
+                };
+                let at = deadline.at();
+                if Instant::now() >= at {
+                    return Err(ExchangeError::Deadline);
+                }
+                let ans = ask(frame.ty, frame.payload, at)?;
+                let encoded = encode_answer(ans, site::SITE_FRAME_CAP).map_err(ExchangeError::Frame)?;
+                writer.send(encoded, deadline.at())?;
+                continue;
             }
             // The reader tallies these and never queues one.
             FrameType::Forfeit | FrameType::Mark => continue,
