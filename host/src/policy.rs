@@ -1195,12 +1195,9 @@ mod tests {
         assert!(pol.allows_read_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", Some(&attrs)));
     }
 
-    /// `object_policy_default_reproduces_todays_behavior`: Default = public read, owner write, owner delete — so the object-level
-    /// gate is transparent until someone sets a restrictive $policy.
+    /// `object_policy_default_is_owner_only`: with no `$policy` an owned object is its owner's alone.
     ///
-    /// read: anyone (incl. anonymous)
-    ///
-    /// write/delete: only the owner
+    /// read/write/delete: only the owner
     ///
     /// `object_policy_restrictive_read_and_role_write`: read:owner — owner sees it, others (incl. anon) do not
     ///
@@ -1226,8 +1223,9 @@ mod tests {
 
         // ObjectPolicy: default & restrictive.
         let def_pol = ObjectPolicy::default();
-        assert!(def_pol.allows_read_ctx(&anon(), "alice", None));
-        assert!(def_pol.allows_read_ctx(&bob, "alice", None));
+        assert!(def_pol.allows_read_ctx(&alice, "alice", None));
+        assert!(!def_pol.allows_read_ctx(&anon(), "alice", None));
+        assert!(!def_pol.allows_read_ctx(&bob, "alice", None));
         assert!(def_pol.allows_write_ctx(&alice, "alice", None));
         assert!(!def_pol.allows_write_ctx(&bob, "alice", None));
         assert!(def_pol.allows_delete_ctx(&alice, "alice", None));

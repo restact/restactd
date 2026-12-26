@@ -3370,7 +3370,12 @@ mod tests {
 
                     let before = pe.inner.compile_cache_stats();
                     for n in 0..2 {
-                        let attrs = std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(n))]);
+                        // bob's hooks run only on an object bob may read.
+                        let open = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+                        let attrs = std::collections::BTreeMap::from([
+                            ("n".to_string(), serde_json::json!(n)),
+                            ("$policy".to_string(), serde_json::json!(open)),
+                        ]);
                         pe.object_put(&format!("{root}/o1"), &who("carol"), attrs, None)
                             .unwrap_or_else(|e| panic!("{what} carol's put {n}: {e:?}"));
                     }

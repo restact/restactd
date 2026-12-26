@@ -9806,9 +9806,17 @@ mod tests {
             let bad: ObjectPolicyRecord = serde_json::from_str(r#"{"read":["team:admins"]}"#).unwrap();
             assert!(matches!(bad.to_policy().read.as_slice(), [Subject::Never(_)]));
 
-            // object_policy_from_attrs: absent/empty → default; present → parsed.
+            // object_policy_from_attrs: absent → by owner; present → parsed.
             let mut attrs: Attrs = BTreeMap::new();
+            // Nobody owns it, or `anonymous` does: public to read, and still written only by the owner.
+            let unowned = object_policy_from_attrs(&attrs);
+            assert_eq!(unowned.read, vec![Subject::Public]);
+            assert_eq!((unowned.write, unowned.delete), (vec![Subject::Owner], vec![Subject::Owner]));
+            attrs.insert("$owner".to_string(), serde_json::Value::from("anonymous"));
+            assert_eq!(object_policy_from_attrs(&attrs).read, vec![Subject::Public]);
+            attrs.insert("$owner".to_string(), serde_json::Value::from("alice"));
             assert_eq!(object_policy_from_attrs(&attrs), ObjectPolicy::default());
+            assert_eq!(ObjectPolicy::default().read, vec![Subject::Owner]);
             attrs.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"]}"#.to_string()));
             assert_eq!(object_policy_from_attrs(&attrs).read, vec![Subject::Owner]);
             // Unparseable $policy fails safe to the default (never deny-all).
