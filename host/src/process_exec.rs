@@ -9074,6 +9074,16 @@ mod tests {
         );
     }
 
+    /// A worker decides creations itself, so it reads the creation list; only the server takes registrations.
+    #[test]
+    fn the_worker_gets_the_creation_list_and_not_the_registration_list() {
+        let vars = [("RESTACT_CREATION_ALLOW", "role:editor"), ("RESTACT_REGISTRATION_ALLOW", "role:editor")];
+        let Some((seen, _)) = env_seen_by_worker(false, &vars) else { return };
+        assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: the worker command");
+        assert_eq!(seen.get("RESTACT_CREATION_ALLOW").map(String::as_str), Some("role:editor"));
+        assert!(!seen.contains_key("RESTACT_REGISTRATION_ALLOW"));
+    }
+
     #[test]
     fn no_otel_spelling_the_parent_holds_reaches_a_worker() {
         fn check_no_otel_spelling() {
