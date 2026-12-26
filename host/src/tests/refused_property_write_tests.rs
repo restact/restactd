@@ -1341,6 +1341,64 @@ async fn rp_a_shared_put_that_fails_after_a_delete() {
     none(&bad);
 }
 
+/// Two calls that each read a shared counter before either stores it: one of them must not answer success.
+async fn rp_overlapping_calls_do_not_both_count() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let what = format!("[{} atomic={atomic}]", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (x, y) = (fx.p("x"), fx.p("y"));
+            fx.seed(&x, json!({}), OPEN);
+            fx.seed(&y, json!({}), OPEN);
+            let ops = "get sh\nsleep 300\nset sh 1";
+            let (one, two) = tokio::join!(fx.run(&x, "run", ops), fx.run(&y, "run", ops));
+            let ok = [&one, &two].iter().filter(|r| r.status == StatusCode::OK).count();
+            check(&mut bad, ok == 1, || {
+                format!("{what}: {ok} calls counted to 1: {} {:?}, {} {:?}", one.status, one.body, two.status, two.body)
+            });
+        }
+    }
+    none(&bad);
+}
+
+/// Sixty calls through two objects, each adding one: no two successes return the same number.
+async fn rp_a_shared_counter_never_repeats_a_number() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let fx = Arc::new(Fx::new(b.store.clone(), atomic, None).await);
+            let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+            spec.granted_data = true;
+            spec.limits.wall_clock_ms = 60_000;
+            spec.data_properties = declared();
+            let tick = |ctx: &mut NativeCtx| {
+                let n = ctx.get("sh")?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                ctx.set("sh", &n.to_string())?;
+                Ok(n.to_string().into_bytes())
+            };
+            fx.exec.register_native_verb(&format!("{}/{{id}}:tick", fx.root), spec, Arc::new(tick));
+            for o in ["x", "y"] {
+                fx.seed(&fx.p(o), json!({}), OPEN);
+            }
+            let mut calls = tokio::task::JoinSet::new();
+            for i in 0..60 {
+                let (fx, path) = (fx.clone(), fx.p(if i % 2 == 0 { "x" } else { "y" }));
+                calls.spawn(async move { fx.run(&path, "tick", "").await });
+            }
+            let answers = calls.join_all().await;
+            let numbers: Vec<&str> =
+                answers.iter().filter(|r| r.status == StatusCode::OK).map(|r| r.body.as_str()).collect();
+            let distinct: std::collections::BTreeSet<&str> = numbers.iter().copied().collect();
+            check(&mut bad, !numbers.is_empty() && distinct.len() == numbers.len(), || {
+                format!("[{} atomic={atomic}] {} successes, {} distinct numbers", b.name, numbers.len(), distinct.len())
+            });
+        }
+    }
+    none(&bad);
+}
+
 macro_rules! cases {
     ($($name:ident => $case:ident,)+) => {
         $(
@@ -1382,5 +1440,7 @@ cases! {
     refused_property_write_delete_answers_first => rp_a_refused_delete_answers_before_a_refused_shared_write,
     refused_property_write_at_commit_key => rp_a_redeclared_answer_releases_the_key,
     refused_property_write_delete_hook_order => rp_a_delete_hook_reads_the_shared_write,
+    shared_update_two_callers => rp_overlapping_calls_do_not_both_count,
+    shared_update_counter => rp_a_shared_counter_never_repeats_a_number,
     refused_property_write_delete_then_fault => rp_a_shared_put_that_fails_after_a_delete,
 }
