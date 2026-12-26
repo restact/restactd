@@ -923,6 +923,9 @@ mod tests {
             serde_json::json!({"$ref": "#/components/schemas/a~1b"}),
             serde_json::json!({"$ref": "#/components/schemas/c%d"}),
             serde_json::json!({"$ref": "#/components/schemas/Obj", "properties": {"z": {"$ref": "#/components/schemas/Missing"}}}),
+            // Below an object root only the reference itself can rule the schema out.
+            serde_json::json!({"type": "object", "properties": {"z": {"$ref": "#/components/schemas/Holder/properties/missing"}}}),
+            serde_json::json!({"type": "object", "properties": {"z": {"$ref": "#/components/schemas/a~1b"}}}),
         ] {
             assert_eq!(output(none.clone()), None, "{none}");
         }
