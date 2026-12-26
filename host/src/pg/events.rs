@@ -607,20 +607,27 @@ impl EventTransport for PgEventTransport {
     }
 }
 
-/// Whether an `onDelete` of `topic` is committed above `seq` (a retained row or the one its prune mark kept).
+/// Whether an `onDelete` of the topic `$2` (its key `$1`) is committed above the seq `$3`: a retained row, or the
+/// one its prune mark kept. An SQL expression, so a claim can read it in the statement that moves its cursors.
+macro_rules! deleted_after_sql {
+    () => {
+        "(EXISTS (SELECT 1 FROM event_log WHERE topic_key = $1 AND topic = $2 AND name = 'onDelete' AND seq > $3) \
+          OR EXISTS (SELECT 1 FROM event_prune_marks WHERE topic_key = $1 AND del_seq > $3))"
+    };
+}
+pub(super) use deleted_after_sql;
+
+/// [`deleted_after_sql`] as a statement of its own.
 pub(super) async fn deleted_after_on<'e, E: sqlx::PgExecutor<'e>>(ex: E, topic: &str, seq: u64) -> io::Result<bool> {
     let key = crate::events::topic_key(topic).to_vec();
     let seq = i64::try_from(seq).unwrap_or(i64::MAX);
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM event_log WHERE topic_key = $1 AND topic = $2 AND name = 'onDelete' AND seq > $3) \
-             OR EXISTS (SELECT 1 FROM event_prune_marks WHERE topic_key = $1 AND del_seq > $3)",
-    )
-    .bind(key)
-    .bind(topic.to_string())
-    .bind(seq)
-    .fetch_one(ex)
-    .await
-    .map_err(to_io)
+    sqlx::query_scalar(concat!("SELECT ", deleted_after_sql!()))
+        .bind(key)
+        .bind(topic.to_string())
+        .bind(seq)
+        .fetch_one(ex)
+        .await
+        .map_err(to_io)
 }
 
 /// Which of `topics` had an `onDelete` committed above `mark`, or may have lost history past it (a prune mark
