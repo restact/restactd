@@ -718,10 +718,10 @@ A publish is admitted when any entry admits it. The list has 1 to 64 entries, an
 An empty list, an entry of no form above, an unknown member, `code` on its own and a value over the cap are `400`
 `invalid-input`, and nothing is stored.
 
-**Without a list,** the server's default applies, `["owner", "code:owner"`]: the owner may publish through any verb
+**Without a list,** the server's default applies, `["owner", "code:owner"]`: the owner may publish through any verb
 they run, and code the owner wrote may publish whoever runs it. An operator sets another default with
-[`RESTACT_EVENT_PUBLISH_DEFAULT`](configuration.md#eventing-lifecycle--object-features). The default is read at each
-publish, so an owner's list can admit more or fewer than it does.
+[`RESTACT_EVENT_PUBLISH_DEFAULT`](configuration.md#eventing-lifecycle--object-features). An owner's list replaces the
+default, so it can admit more or fewer than the default does.
 
 **Which policy governs.** The object's own `$policy`. An object without one takes the policy of the nearest marked
 anchor under `RESTACT_POLICY_INHERITANCE`, and `owner` then means the anchor's owner. An object with its own
