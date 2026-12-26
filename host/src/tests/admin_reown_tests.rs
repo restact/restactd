@@ -2316,6 +2316,13 @@ impl Executor for ConflictExec {
     ) -> Result<Option<crate::executors::PolicyReadback>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
+    fn object_read_grants_use(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, crate::wasm_exec::InvokeError> {
+        self.inner.object_read_grants_use(object_path, principal)
+    }
     fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {
         self.inner.object_own_policy_raw(p)
     }

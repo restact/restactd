@@ -42,6 +42,7 @@ const DOWN_CAROL: &str = r#"{"read":["owner","sub:carol"],"inherit":["read"]}"#;
 const DOWN_PUBLIC: &str = r#"{"read":["public"],"inherit":["read"]}"#;
 const DOWN_PUBLIC_TOO: &str = r#"{"read":["owner","public"],"inherit":["read"]}"#;
 const INHERITED: &str = r#"{"read":["inherited"]}"#;
+const INHERITED_BOB: &str = r#"{"read":["inherited","sub:{bob}"]}"#;
 const DOWN_BOB_DELETES: &str = r#"{"read":["owner","sub:{bob}"],"delete":["owner","sub:{bob}"],"inherit":["read"]}"#;
 const MARKED_OWNER: &str = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 
@@ -108,6 +109,8 @@ fn rows() -> Vec<Row> {
         row("the same list above and below", down_bob, down_bob, c, true),
         row("plain public folder below a handing one", down_bob, Some(FLAT_PUBLIC), c, true),
         row("the handing folder is two up", None, closed, c, true).top(DOWN_BOB),
+        row("child says inherited, closed below handing", down_bob, closed, c, true).kid(INHERITED),
+        row("child says inherited and bob, carol farther up", Some(DOWN_CAROL), down_bob, c, true).kid(INHERITED_BOB),
         // Nothing new is opened.
         row("the deleted object has no policy", down_bob, None, c, false),
         row("no policy anywhere, anonymous child", None, None, anon, false),
@@ -184,7 +187,7 @@ fn plant_tree(fx: &Fx, base: &str, r: &Row, deep: bool) -> Tree {
 }
 
 /// Whether carol, bob, a visitor and the folders' owner read `path`, asked over HTTP.
-fn readers(fx: &Fx, path: &str) -> [bool; 4] {
+pub(crate) fn readers(fx: &Fx, path: &str) -> [bool; 4] {
     let carol = token("carol");
     [Some(carol.as_str()), Some(fx.bob.as_str()), None, Some(fx.alice.as_str())].map(|who| {
         let (s, b) = fx.http("GET", path, who, "", "");
@@ -600,11 +603,16 @@ enum Write {
     SetAt,
     /// An object that drops its own `$policy`.
     Clear,
+    /// An object created with a list that takes the readers from above.
+    Inherited,
+    /// An object whose own list starts to take them.
+    Joins,
     /// A visitor's verb creates below a folder with nothing farther up.
     Visitor,
 }
 
-const WRITES: [Write; 5] = [Write::Json, Write::Binary, Write::SetAt, Write::Clear, Write::Visitor];
+const WRITES: [Write; 7] =
+    [Write::Json, Write::Binary, Write::SetAt, Write::Clear, Write::Inherited, Write::Joins, Write::Visitor];
 
 /// Plants the folders of a race; returns the folder to delete and the object the write leaves.
 fn setup_race(fx: &Fx, w: Write) -> (String, String) {
@@ -616,7 +624,7 @@ fn setup_race(fx: &Fx, w: Write) -> (String, String) {
         plant_at(fx, &f, Some("alice"), Some(DOWN_BOB));
         plant_at(fx, &s, Some("alice"), Some(CLOSED));
     }
-    if matches!(w, Write::Clear) {
+    if matches!(w, Write::Clear | Write::Joins) {
         plant_at(fx, &kid, Some("alice"), Some(CLOSED));
     }
     (s, kid)
@@ -628,6 +636,7 @@ fn write(fx: &Fx, w: Write, kid: &str) -> Out {
         Write::Binary => fx.answer(fx.http("PUT", kid, Some(&fx.alice), "application/octet-stream", "bytes")),
         Write::SetAt => run_as_owner(fx, &format!("setat {kid} k v")),
         Write::Clear => fx.put(kid, r#"{"$policy":null}"#),
+        Write::Inherited | Write::Joins => fx.put(kid, &format!(r#"{{"k":"v","$policy":{INHERITED}}}"#)),
         Write::Visitor => invoke(fx, &format!("{}:run", fx.p("drv")), &subject(None), &format!("setat {kid} k v")),
     }
 }
@@ -1049,15 +1058,15 @@ async fn a_new_reader_gets_no_event_from_before_he_could_read() {
     for b in backends() {
         for inherit in [false, true] {
             for c in CHANGES {
-                for deep in [false, true] {
+                for (deep, own) in [(false, None), (true, None), (false, Some(INHERITED)), (true, Some(INHERITED))] {
                     let raced = FaultStore::new(b.store.clone());
                     let fx = ReplayFx::on(raced.clone(), inherit);
-                    let at = format!("[{}/rules {inherit}/{c:?}/deep {deep}]", b.name);
+                    let at = format!("[{}/rules {inherit}/{c:?}/deep {deep}/own {own:?}]", b.name);
                     let f = fx.p("f");
                     let g = format!("{f}/g");
                     let x = if deep { format!("{g}/p/q/x") } else { format!("{g}/x") };
                     plant_floor(&fx, c, &f, &g);
-                    put_raw(&fx, &x, "carol", None, None);
+                    put_raw(&fx, &x, "carol", own.map(str::to_string), None);
                     let e0 = fx.publish(&x, "E-zero");
                     fx.publish(&x, "E-secret");
                     let early = fx.sse(&fx.bob, &x, Cur::Fresh, "").await;
@@ -1075,6 +1084,36 @@ async fn a_new_reader_gets_no_event_from_before_he_could_read() {
                         failures.push(format!("{at} fresh: {} {}", s.status, s.text));
                     }
                 }
+            }
+        }
+    }
+    report(failures);
+}
+
+/// An object that takes readers from a marked anchor through `inherited` is held to the anchor's changes, also past
+/// an anchor whose own list says `inherited`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_reader_through_an_anchor_gets_no_earlier_event() {
+    let mut failures = Vec::new();
+    for b in backends() {
+        for nested in [false, true] {
+            let fx = ReplayFx::on(b.store.clone(), true);
+            let at = format!("[{}/nested {nested}]", b.name);
+            let f = fx.p("f");
+            let (g, x) = (format!("{f}/g"), format!("{f}/g/x"));
+            let marked = |read: &[&str]| json!({"read": read, "inherit": true}).to_string();
+            put_raw(&fx, &f, "alice", Some(marked(&["owner"])), None);
+            put_raw(&fx, &g, "alice", nested.then(|| marked(&["inherited"])), None);
+            put_raw(&fx, &x, "carol", Some(INHERITED.to_string()), None);
+            let e0 = fx.publish(&x, "E-zero");
+            fx.publish(&x, "E-secret");
+            let early = fx.sse(&fx.bob, &x, Cur::Fresh, "").await;
+            assert_ne!(early.status, StatusCode::OK, "{at} control: bob reads before the change");
+            fx.must_put(&fx.alice, &f, &format!(r#"{{"$policy":{}}}"#, marked(&["owner", "sub:bob"]))).await;
+            fx.publish(&x, "E-after");
+            let s = fx.sse(&fx.bob, &x, Cur::After(e0), "E-after").await;
+            if let Err(e) = withheld(&s, &["E-zero", "E-secret"]) {
+                failures.push(format!("{at} {e}"));
             }
         }
     }

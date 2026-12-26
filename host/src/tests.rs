@@ -372,6 +372,9 @@ pub(crate) mod anchor_delete_tests;
 /// A delete gives no object new readers, and replay stops where the readers change (ADR-0226).
 #[cfg(test)]
 mod handed_down_delete_tests;
+/// The matcher `inherited` in an object's own `read` list (ADR-0062).
+#[cfg(test)]
+mod inherited_matcher_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
