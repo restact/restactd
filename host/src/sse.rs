@@ -1,5 +1,6 @@
 //! Server-sent event subscriptions and framing.
 
+use crate::site_checks::judge::Judge;
 use crate::*;
 
 /// Is this request the SSE subscribe path (M2.1)? Only a `GET` on a BARE object
@@ -93,8 +94,16 @@ pub(crate) fn event_to_sse(
     if ev.name == "gap" && ev.seq == 0 {
         return event_to_sse_no_id(ev);
     }
-    let data = if ev.data.is_empty() { "{}".to_string() } else { ev.data };
-    Some(Ok(axum::response::sse::Event::default().id(ev.seq.to_string()).event(ev.name).data(data)))
+    Some(Ok(axum::response::sse::Event::default().id(ev.seq.to_string()).event(ev.name).data(wire_data(&ev.data))))
+}
+
+/// The payload as a frame carries it, and as a site check sees it: never empty (ADR-0065).
+fn wire_data(data: &str) -> &str {
+    if data.is_empty() {
+        "{}"
+    } else {
+        data
+    }
 }
 
 /// Render a SUBTREE-DELIVERED frame (ADR-0083 half 2): identical to [`event_to_sse`]
@@ -120,8 +129,7 @@ pub(crate) fn event_to_sse_no_id(
         );
         return None;
     }
-    let data = if ev.data.is_empty() { "{}".to_string() } else { ev.data };
-    Some(Ok(axum::response::sse::Event::default().event(ev.name).data(data)))
+    Some(Ok(axum::response::sse::Event::default().event(ev.name).data(wire_data(&ev.data))))
 }
 
 #[cfg(test)]
@@ -401,6 +409,7 @@ pub(crate) async fn sse_subscribe(
         host_topic: crate::wasm_exec::is_host_topic(topic),
         limiter: state.read_limiter.clone(),
         anonymous: state.is_anonymous_under_auth(principal),
+        checks: state.site_checks.clone(),
     });
     let sse_admits = |ev: &crate::events::Event| gate.decide_in_memory(ev).is_ok();
     // A resume whose cursor predates the oldest retained event is told the ring evicted some, ahead of the replay.
@@ -414,9 +423,8 @@ pub(crate) async fn sse_subscribe(
     // at all (ADR-0169 D6), and each event's share returns as it is formatted, one per poll, instead of the whole
     // replay being formatted up front.
     // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of an
-    // earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already made the
-    // read decision for every other event on this topic, and gating each retained event would multiply
-    // store reads by the ring size.
+    // earlier owner: the `onDelete` re-gate below is defense in depth. An event that no site check covers keeps
+    // the read decision made above, since gating each retained one would multiply store reads by the ring size.
     let replay: Vec<crate::events::Event> =
         replay.into_iter().skip(start).filter(|ev| ev.name != "onDelete" || sse_admits(ev)).collect();
     let mut shares: Vec<Option<crate::response_budget::Charge>> = Vec::new();
@@ -433,42 +441,45 @@ pub(crate) async fn sse_subscribe(
         }
     }
     shares.resize_with(replay.len(), || None);
-    let replay_stream =
-        tokio_stream::iter(gap_frame.into_iter().chain(replay.into_iter().zip(shares).filter_map(|(ev, share)| {
-            let frame = event_to_sse(ev);
-            drop(share);
-            frame
-        })));
+    // A site check judges a replayed event as it is polled, so opening a stream runs no hook (ADR-0221).
+    let (replay_gate, replay_bus) = (gate.clone(), state.event_bus.clone());
+    let replayed = tokio_stream::iter(replay.into_iter().zip(shares)).then(move |(ev, share)| {
+        let (gate, bus) = (replay_gate.clone(), replay_bus.clone());
+        async move {
+            // The deletion floor alone: the snapshot head bounds what arrives live, not what is replayed.
+            let below_floor = move |ev: &crate::events::Event| bus.live_floor_refusal(ev, 0).is_some();
+            (gate.gate_replayed(ev, below_floor).await, share)
+        }
+    });
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
     // below already does), so a reader revoked after open stops receiving the topic's
     // events. Host topics have no backing object and were decided at open. A topic's own
     // `onDelete` is gated like any other: on the read set it carries (ADR-0159), and one
     // that carries none is withheld.
     let live_bus = state.event_bus.clone();
+    let live_gate = gate.clone();
+    let live = rx.into_stream().then(move |r| {
+        let (gate, bus) = (live_gate.clone(), live_bus.clone());
+        async move {
+            match r {
+                Ok(ev) => {
+                    let below_floor = move |ev: &crate::events::Event| {
+                        bus.live_floor_refusal(ev, crate::events::live_head_for(ev, snapshot_head, pre_head)).is_some()
+                    };
+                    gate.gate_polled(ev, below_floor).await
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Gated::Lagged(n),
+                // `into_stream` ends at close, so this arm is not reached.
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => Gated::Skip,
+            }
+        }
+    });
     // A run of events held back by the authorization floor is told as one `gap` without a count
     // (ADR-0158 D7): the subscriber may have missed events it could not have been shown.
     let mut in_floor_gap = false;
-    let live_gate = gate.clone();
-    let live = rx
-        .into_stream()
-        .then(move |r| {
-            let (gate, bus) = (live_gate.clone(), live_bus.clone());
-            async move {
-                match r {
-                    Ok(ev) => {
-                        let below_floor = move |ev: &crate::events::Event| {
-                            bus.live_floor_refusal(ev, crate::events::live_head_for(ev, snapshot_head, pre_head))
-                                .is_some()
-                        };
-                        gate.gate_live(ev, below_floor).await
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Gated::Lagged(n),
-                    // `into_stream` ends at close, so this arm is not reached.
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => Gated::Skip,
-                }
-            }
-        })
-        .filter_map(move |g| match g {
+    // A replayed event's budget share is returned once its frame is made.
+    let gated = replayed.chain(live.map(|g| (g, None))).filter_map(move |(g, share)| {
+        let frame = match g {
             Gated::Event(ev, verdict) => match verdict {
                 Ok(()) => {
                     in_floor_gap = false;
@@ -480,6 +491,11 @@ pub(crate) async fn sse_subscribe(
                     } else {
                         Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data())))
                     }
+                }
+                // A site check only judges what is at or above the floor, so the floor's run has ended.
+                Err(SITE_REFUSED) => {
+                    in_floor_gap = false;
+                    None
                 }
                 Err(_) => None,
             },
@@ -494,7 +510,11 @@ pub(crate) async fn sse_subscribe(
             // The gate's read task failed: the event is withheld and the client told it missed one.
             Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data()))),
             Gated::Skip => None,
-        });
+        };
+        drop(share);
+        frame
+    });
+    let topic_stream = tokio_stream::iter(gap_frame).chain(gated);
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
     // never replayed (see `event_to_sse_no_id`'s doc). Host topics (`@host/…`) have
     // no backing object and no addressable descendants, so subtree scope is a no-op
@@ -536,7 +556,7 @@ pub(crate) async fn sse_subscribe(
                             Ok(ev) => {
                                 let below_floor =
                                     move |ev: &crate::events::Event| bus.live_floor_refusal(ev, subtree_head).is_some();
-                                gate.gate_live(ev, below_floor).await
+                                gate.gate_polled(ev, below_floor).await
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Gated::Lagged(n),
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => Gated::Skip,
@@ -563,7 +583,7 @@ pub(crate) async fn sse_subscribe(
     // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not shadow the in-scope
     // `tokio_stream::StreamExt` used for `chain`/`then`/`filter_map`/`map`).
     let bounded = futures_util::StreamExt::take_until(
-        futures_util::stream::select(replay_stream.chain(live), subtree_live),
+        futures_util::stream::select(topic_stream, subtree_live),
         Box::pin(tokio::time::sleep(max)),
     );
     let stream = bounded.map(move |ev| {
@@ -588,8 +608,8 @@ pub(crate) async fn sse_subscribe(
     resp
 }
 
-/// One live event after its read gate: the event with the gate's verdict, a lag count, a failed read task, or
-/// nothing to send.
+/// One event, live or replayed, after its gate: the event with the gate's verdict, a lag count, a failed read task,
+/// or nothing to send.
 enum Gated {
     Event(crate::events::Event, Result<(), &'static str>),
     Lagged(u64),
@@ -597,7 +617,18 @@ enum Gated {
     Skip,
 }
 
-/// What a stream needs to decide each live event's read gate.
+impl Gated {
+    /// Names no topic: the access log and the event itself carry what an operator needs.
+    fn failed() -> Self {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_EVENTS, "warning: an SSE event gate task failed; the event is withheld");
+        Gated::Failed
+    }
+}
+
+/// The verdict of an event that a site check refused, or could not judge in time: no frame, and no `gap`.
+const SITE_REFUSED: &str = "site-refused";
+
+/// What a stream needs to decide whether each event goes out.
 struct EventGate {
     exec: Arc<dyn crate::executors::Executor>,
     who: crate::Principal,
@@ -605,6 +636,7 @@ struct EventGate {
     limiter: Arc<crate::read_limiter::ReadLimiter>,
     /// The subscribe's class, fixed when the stream opens with `AppState::is_anonymous_under_auth`.
     anonymous: bool,
+    checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
 }
 
 impl EventGate {
@@ -627,10 +659,42 @@ impl EventGate {
         crate::registrations::event_read_gate(&*self.exec, ev, &self.who)
     }
 
-    /// One live event through the stream's gate: the deletion floor before the wait and again after the read, a
-    /// permit wait with no deadline, the read on the blocking pool (ADR-0175). That one closure runs the read
-    /// check and then reads the authorization floor (ADR-0158 D7); a failed read withholds the event.
-    async fn gate_live(
+    /// The site's checks that judge `ev`, decided in memory. The host's `gap` frames and `@host/` topics hold no
+    /// verb's text and have no address.
+    fn checks_on<'a>(&'a self, ev: &'a crate::events::Event) -> Option<Judge<'a>> {
+        let checks = self.checks.as_deref()?;
+        if (ev.name == "gap" && ev.seq == 0) || crate::wasm_exec::is_host_topic(&ev.topic) {
+            return None;
+        }
+        Judge::of_event(checks, &ev.topic, &self.who)
+    }
+
+    /// The checks' verdict on `ev`. A hook may block, so this runs on the blocking pool.
+    fn site_verdict(&self, ev: &crate::events::Event) -> Result<(), &'static str> {
+        match self.checks_on(ev) {
+            Some(judge) if !judge.event(&ev.name, wire_data(&ev.data).as_bytes()) => Err(SITE_REFUSED),
+            _ => Ok(()),
+        }
+    }
+
+    /// A replayed event. A covered one is gated as a live one is, since its hook can run long after the open decided
+    /// the read (ADR-0158 D7); any other keeps that decision and takes no permit.
+    async fn gate_replayed(
+        self: Arc<Self>,
+        ev: crate::events::Event,
+        below_floor: impl Fn(&crate::events::Event) -> bool,
+    ) -> Gated {
+        if self.checks_on(&ev).is_none() {
+            return Gated::Event(ev, Ok(()));
+        }
+        self.gate_polled(ev, below_floor).await
+    }
+
+    /// One event through the stream's gate as it is polled: the deletion floor before the wait and again after the
+    /// read, a permit wait with no deadline, the read on the blocking pool (ADR-0175). That one closure runs the read
+    /// check and then reads the authorization floor (ADR-0158 D7); a failed read withholds the event. A site check
+    /// judges only what passed, in the same closure and under the same permit (ADR-0221).
+    async fn gate_polled(
         self: Arc<Self>,
         ev: crate::events::Event,
         below_floor: impl Fn(&crate::events::Event) -> bool,
@@ -638,25 +702,28 @@ impl EventGate {
         if below_floor(&ev) {
             return Gated::Skip;
         }
-        if self.needs_no_read(&ev) {
+        let checked = self.checks_on(&ev).is_some();
+        // Two questions: an `onDelete` needs no read, yet a check on it still has to leave the runtime thread.
+        if self.needs_no_read(&ev) && !checked {
             let v = self.decide_in_memory(&ev);
             return Gated::Event(ev, v);
         }
-        let permit = self.limiter.acquire_waiting(self.anonymous).await;
+        let permit = if checked {
+            self.limiter.acquire_for_check(self.anonymous).await
+        } else {
+            self.limiter.acquire_waiting(self.anonymous).await
+        };
         let this = self.clone();
         let read = crate::invoke::run_blocking_read(permit, move || {
-            let v = crate::registrations::event_read_gate(&*this.exec, &ev, &this.who);
+            let v = crate::registrations::event_read_gate(&*this.exec, &ev, &this.who)
+                .and_then(|()| this.site_verdict(&ev));
             (ev, v)
         })
         .await;
         match read {
             Ok((ev, _)) if below_floor(&ev) => Gated::Skip,
             Ok((ev, v)) => Gated::Event(ev, v),
-            Err(_) => {
-                // Names no topic: the access log and the event itself carry what an operator needs.
-                tracing::warn!(target: crate::telemetry::facade::TARGET_EVENTS, "warning: an SSE event gate read task failed; the event is withheld");
-                Gated::Failed
-            }
+            Err(_) => Gated::failed(),
         }
     }
 }

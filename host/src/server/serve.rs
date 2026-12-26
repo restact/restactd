@@ -524,7 +524,7 @@ pub(crate) async fn serve(
         return Err(BootError::refused("RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"));
     }
     let process_isolation = isolate;
-    let served = site_checks::registry::Served { events: events_enabled(), process_isolation };
+    let served = site_checks::registry::Served { process_isolation };
     let site_checks =
         site_checks::registry::SiteRegistry::build_timed(&builder.site_checks, served, builder.site_check_time_ms)
             .map_err(|e| {

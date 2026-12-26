@@ -1,6 +1,6 @@
 # Performance
 
-This page gives measured latency, throughput, cold-start and memory figures for restactd, the command that produced them, and what to size from them. The numbers describe one machine on one day. Treat them as an order of magnitude and run the benchmark on your own hardware before you plan capacity.
+This page gives measured latency, throughput, cold-start and memory figures for restactd, the command that produced them, and what to size from them. The numbers describe one machine. Treat them as an order of magnitude and run the benchmark on your own hardware before you plan capacity.
 
 ## What was measured
 
@@ -152,6 +152,26 @@ Resident memory of the host process, in process, with a fresh host for every sam
 
 The last column is the peak at 64 minus the peak at 1, divided by 63. Memory does not grow evenly: a few concurrent calls cost more each than many, because the first calls set up buffers the later ones reuse. These verbs allocate almost nothing of their own. A verb that holds a large input, builds a large result or raises its `mem_mb` costs that much more.
 
+### Mixed workload with sign-in: results
+
+Four signed-in users, each with 1,000 private objects of about 1 KB, read, replace and list their own objects at the same time over 80 connections, 32 of them writing: 80% `GET`, 15% `PUT` and 5% listings of 50 objects. The [command](#mixed-workload-with-sign-in) sends a fixed total rate for 30 seconds. Each figure is the median of 3 runs, and latency counts from the moment a request was due to be sent.
+
+| Requests per second offered | Read p50 / p99 | Write p50 / p99 | Listing p50 / p99 |
+|---|---|---|---|
+| 400 | 0.23 / 0.55 ms | 17 / 79 ms | 1.4 / 2.4 ms |
+| 1,600 | 0.20 / 0.37 ms | 17 / 240 ms | 1.4 / 2.3 ms |
+| 6,400 | 0.20 / 0.59 ms | writes stopped at about 595/s | 1.5 / 2.8 ms |
+
+Every request succeeded at every rate. The write p99 varied between runs: 73 to 99 ms at 400 a second and 155 ms to 1.2 s at 1,600. At 6,400 a second, 960 of them were writes. The host completed about 595 writes a second (509 to 599 across the three runs), and sending them took 48 to 57 seconds instead of 30. Reads and listings kept their rates of 5,120 and 320 a second and finished first, so the mix did not hold to the end of those runs. The write latencies at that rate measure the queue, not a write, so the table leaves them out.
+
+These figures hold under these conditions:
+
+- One host, in process, on the filesystem store, with HS256 tokens. Release build of 0.1.0-rc.2, no optional features, Rust 1.100.1.
+- The desktop described under [What was measured](#what-was-measured), on Linux 7.3. The data directory was on its NVMe SSD (btrfs on an encrypted volume), not on tmpfs, so disk speed is part of these figures.
+- The load generator ran on the same machine. No build was running when the runs began or ended, and about 17 GB of swap was in use. The one-minute load average was 2.3 at the start and reached 3, 11 and 32 at the three rates.
+
+Not measured: the same workload on PostgreSQL, under process isolation, without sign-in or with OIDC tokens; other connection counts and object sizes; creating and deleting objects, `PATCH` and policy inheritance; verbs that read or write objects; event streams, schedules and subscriptions; OpenTelemetry; more than one host; and a load generator on a separate machine. With these 32 writing connections the host kept up with 240 writes a second and not with 960; no rate in between was tried.
+
 ## Reproduce
 
 Install `oha`, build the JavaScript and Python runners if you want those tiers, then run the benchmark from a checkout:
@@ -196,9 +216,9 @@ The load is sent at fixed total rates, 400, 1,600 and 6,400 requests a second by
 
 ## Caveats
 
-- The caveats below are about the latency, cold-start and memory runs above, not the envelope. One machine, one workload, one small body. Verbs that read or write objects, compose other verbs, call out over the network or return large bodies behave differently, and the store matters: these runs used the filesystem store and no authentication.
+- The caveats below, except the last, are about the latency, cold-start and memory runs above, not the envelope or the [mixed workload](#mixed-workload-with-sign-in-results), which state their own conditions. One machine, one workload, one small body. Verbs that read or write objects, compose other verbs, call out over the network or return large bodies behave differently, and the store matters: these runs used the filesystem store and no authentication.
 - The load generator shared the machine with the host. Latency under a separate client and a real network will be higher.
 - Host start-up is timed from just before the process is launched to the first healthy answer to a `curl` poll every 10 ms, so it includes up to one poll. The cache-on figures held within about 25% across three repeats of the cold-start set. The cache-off figures under process isolation varied two to three times with machine load, so they are given as the range of the three repeat medians. The advice does not change: keep the compile cache on.
 - Other work was running on the machine during those runs, as stated above. The process-isolation latency rows were taken at a load average of 13 to 23.
 - Memory of those runs under process isolation is not tabulated. Workers live for a single request, and the 20 ms sampling misses most of them, so the peaks it produced were not stable enough to publish. The envelope's worker peaks come from a different measurement; measure your own deployment with your own verbs.
-- OpenTelemetry and authentication add cost that this page does not measure. The PostgreSQL store is measured only in the envelope, under process isolation.
+- OpenTelemetry adds cost that this page does not measure. The mixed workload runs with HS256 sign-in, but nothing here compares it with the same work without sign-in. The PostgreSQL store is measured only in the envelope, under process isolation.

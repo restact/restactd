@@ -86,7 +86,7 @@ pub struct RequestContext {
     ran_produces: Mutex<Option<Option<String>>>,
     /// ADR-0083 half 1: every DISTINCT object path this invocation's call tree read
     /// through the `object` capability (bound `get`, `get-at`, `get-bytes`(`-at`),
-    /// `shape`(`-at`), and each row a `query`/verb-object-query page returned).
+    /// `shape`(`-at`) with each child it lists, and each row a `query`/verb-object-query page returned).
     /// Deliberately UNFILTERED here — the disclosure filter (against the REQUESTING
     /// principal, which may differ from a `runs_as=owner` invocation's actual
     /// runtime principal) is applied once, at emission, over this raw observed set.

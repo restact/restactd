@@ -28,6 +28,8 @@ pub(super) const UNSERVED: [Skip; 5] = [Skip::Objects, Skip::Listings, Skip::Res
 pub(super) const JUDGES_OBJECTS: [Skip; 4] = [Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
 /// For a check that is to judge stored objects, listed ones included.
 pub(super) const JUDGES_STORED: [Skip; 3] = [Skip::Responses, Skip::Actions, Skip::Events];
+/// For a check that is to judge the events streams send.
+pub(super) const JUDGES_EVENTS: [Skip; 4] = [Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions];
 /// For a check that is to judge what HTTP verbs answer.
 pub(super) const JUDGES_RESPONSES: [Skip; 4] = [Skip::Objects, Skip::Listings, Skip::Actions, Skip::Events];
 pub(super) const REFUSED: &str = "the site's rules refused this result";
@@ -46,6 +48,7 @@ pub(super) struct Seen {
     pub(super) strings: Option<Vec<String>>,
     pub(super) code: Option<String>,
     pub(super) message: Option<String>,
+    pub(super) name: Option<String>,
     pub(super) status: Option<u16>,
     pub(super) headers: Option<Vec<(String, String)>>,
     pub(super) route: String,
@@ -64,6 +67,7 @@ impl Seen {
             strings: r.strings().map(|s| s.iter().map(|t| (*t).to_string()).collect()),
             code: r.code().map(str::to_string),
             message: r.message().map(str::to_string),
+            name: r.name().map(str::to_string),
             status: r.status(),
             headers: r.headers().map(<[(String, String)]>::to_vec),
             route: r.route().to_string(),
@@ -119,6 +123,18 @@ impl Log {
         let log = self.clone();
         Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(JUDGES_OBJECTS)
     }
+}
+
+/// [`check_objects`] that judges events instead.
+pub(super) fn check_events(
+    b: HostBuilder,
+    scope: Scope,
+    log: &Log,
+    accept: impl Fn(&Seen) -> bool + Send + Sync + 'static,
+) -> HostBuilder {
+    let log = log.clone();
+    let hook = Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(JUDGES_EVENTS);
+    b.register_site_check(scope, REV, hook)
 }
 
 /// [`under`] that leaves HTTP answers to be judged.
@@ -228,7 +244,7 @@ pub(super) fn host_tuned(
     set: impl FnOnce(&mut WasmtimeExecutor),
     set_state: impl FnOnce(&mut AppState),
 ) -> Site {
-    let served = Served { events: true, process_isolation: false };
+    let served = Served { process_isolation: false };
     let registry = SiteRegistry::build_timed(&b.site_checks, served, b.site_check_time_ms).expect("a valid list");
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     b.apply(&exec);

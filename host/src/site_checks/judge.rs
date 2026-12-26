@@ -15,13 +15,15 @@ use super::{
 };
 use crate::http_verb::frame::HttpAnswer;
 use crate::store::Attrs;
-use crate::wasm_exec::InvokeError;
+use crate::wasm_exec::{without_leading_slash, InvokeError};
 use crate::Principal;
 
 const ERROR_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
 const MAX_JSON_DEPTH: usize = 64;
 /// How long the checks of one stored read, or of one listing page, have before the site's extra time.
 const STORED_TIME: Duration = Duration::from_millis(2_000);
+/// How long the checks of one event have; the site's extra time is not for events.
+const EVENT_TIME: Duration = Duration::from_millis(2_000);
 /// The codes of a verb's own that a prepared route keeps.
 const KEPT_CODES: [&str; 4] = ["invalid-input", "forbidden", "not-found", "conflict"];
 
@@ -121,6 +123,8 @@ enum Shape<'a> {
     Function,
     Object,
     Response(&'a HttpAnswer),
+    /// Its name, which the body does not hold.
+    Event(&'a str),
 }
 
 /// The checks covering one call.
@@ -134,7 +138,32 @@ pub(crate) struct Judge<'a> {
     pub(crate) sender: Option<&'a Principal>,
 }
 
-impl Judge<'_> {
+impl<'a> Judge<'a> {
+    /// The checks on an event of `topic` for the subscriber `caller`, `None` when no check judges it. A topic has no
+    /// verb, so only `under` scopes reach it.
+    pub(crate) fn of_event(checks: &'a SiteRegistry, topic: &'a str, caller: &'a Principal) -> Option<Self> {
+        let route = without_leading_slash(topic);
+        let covering = checks.covering_under(route)?;
+        covering.hooks(SiteKind::Event, Some(Skip::Events)).next()?;
+        Some(Self { covering, route, caller, sender: None })
+    }
+
+    /// Whether the event `name` with `data`, the payload as sent, may go to the subscriber. A refusal, a failure and
+    /// a late verdict all say no.
+    pub(crate) fn event(&self, name: &str, data: &[u8]) -> bool {
+        let deadline = Instant::now() + EVENT_TIME;
+        let skip = Some(Skip::Events);
+        match self.body(Shape::Event(name), skip, data, "application/json", deadline, Vec::new()) {
+            Ok(()) => true,
+            Err(InvokeError::Timeout) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_INVOKE, "a site check was late for an event");
+                false
+            }
+            // The judge logged its refusal or its failure.
+            Err(_) => false,
+        }
+    }
+
     /// What the frame answers for its error `e`. One that no check refuses stays `e`, but on a prepared route.
     pub(crate) fn raised(&self, e: InvokeError, forged: Option<&'static str>, deadline: Instant) -> InvokeError {
         let Some((code, message)) = shown(&e) else { return e };
@@ -221,10 +250,11 @@ impl Judge<'_> {
         deadline: Instant,
         accepts: Vec<(usize, AcceptFn)>,
     ) -> Result<(), InvokeError> {
-        let (kind, answer) = match shape {
-            Shape::Function => (SiteKind::Function, None),
-            Shape::Object => (SiteKind::Object, None),
-            Shape::Response(answer) => (SiteKind::Response, Some(answer)),
+        let (kind, answer, name) = match shape {
+            Shape::Function => (SiteKind::Function, None, None),
+            Shape::Object => (SiteKind::Object, None, None),
+            Shape::Response(answer) => (SiteKind::Response, Some(answer), None),
+            Shape::Event(name) => (SiteKind::Event, None, Some(name)),
         };
         let (json, utf8) = classify(media_type);
         // An answer with no body has no value and no text of its own, whatever its type says.
@@ -251,6 +281,9 @@ impl Judge<'_> {
         if bare {
             strings = Some(Vec::new());
         }
+        if let (Some(found), Some(name)) = (&mut strings, name) {
+            found.insert(0, name);
+        }
         if let (Some(found), Some(a)) = (&mut strings, answer) {
             found.extend(a.headers.iter().map(|(_, value)| value.as_str()));
             found.extend(file_name.as_deref());
@@ -263,6 +296,7 @@ impl Judge<'_> {
             strings: strings.as_deref(),
             code: None,
             message: None,
+            name,
             status: answer.map(|a| a.status),
             headers: answer.map(|a| a.headers.as_slice()),
             route: self.route,
@@ -290,6 +324,7 @@ impl Judge<'_> {
             strings: Some(&[code, message]),
             code: Some(code),
             message: Some(message),
+            name: None,
             status: None,
             headers: None,
             route: self.route,

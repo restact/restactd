@@ -1,10 +1,10 @@
 ---
 status: accepted
-amends: [52, 83, 147, 214]
+amends: [52, 83, 147, 175, 214]
 summary: >-
-  An embedding application registers checks on HostBuilder. Every function result, raised error, plainly read
-  stored object, listed value and HTTP response that leaves a covered address is judged once, before a commit, a parent
-  or the edge sees it. A refusal is 422 result-refused, a code only the server attests while a registration exists. Other
+  An embedding application registers checks on HostBuilder. Every function result, raised error, plainly read stored
+  object, listed value, HTTP response and event that leaves a covered address is judged before a commit, a parent or
+  the edge sees it. A refusal is 422 result-refused, a code only the server attests while a registration exists. Other
   result kinds must be skipped by name.
 ---
 # ADR-0221 — Site-owned checks on what leaves an address (restactd#2373)
@@ -12,7 +12,8 @@ summary: >-
 **Status.** Accepted. Accepted by: Nathan Byrd, 2026-12-23, with its amendments to ADR-0052, 0083, 0147 and 0214. ·
 **Date:** 2026-12-23 ·
 **Amends:** ADR-0052 (HostBuilder; a native's word), ADR-0083 (when the read set is withheld), ADR-0147 (one conditional
-reserved code; the refusal record of a covered frame), ADR-0214 (a failure can carry another outward code) ·
+reserved code; the refusal record of a covered frame), ADR-0175 (checks on events hold part of the read limit), ADR-0214
+(a failure can carry another outward code) ·
 **Feature token:** none, by contract: no protocol, discovery, x-restact schema, WIT or upload change ·
 **Driven by:** https://github.com/restact/restactd/issues/2373 and the shared contract in restact/restact
 `USAGE-CONSTRAINTS.md`, "Shared contract for embedding applications" · **Relates to:** ADR-0019, ADR-0027, ADR-0031,
@@ -26,7 +27,7 @@ directly, inherited at another address, or overridden below. The promise has to 
 server that delivers the result, whoever wrote the code.
 
 The shared contract fixes coverage, order, outcomes and codes for restactd and restact-js. This record says how this host
-keeps it for functions, raised errors, stored reads, listed values, HTTP responses and `prepare`. Verbs are untrusted and
+keeps it. Verbs are untrusted and
 possibly malicious. The embedding application is trusted, as it is for native verbs (ADR-0052).
 
 A verb's bytes and errors leave the engine through `invoke_core` and `run_tree`. The entity tag, `HEAD`, `304`, MCP
@@ -54,17 +55,20 @@ the scope can reach, this host serves and no hook can see yet, unless the check 
 | Scope | Must name in `skip` until its step lands |
 |---|---|
 | any | `Actions` |
-| `under` | also `Events` when eventing is on |
 
 **D3. Coverage follows the called address.** The lookup takes the concrete route the frame was called on, after the alias
 `/a/:v` is joined, and splits it with the registry's own segment splitter. It never looks at the definition, so
 inheritance, an override and an address with no stored object are covered alike. A bare `GET` that a `:list` accessor
-answers is looked up under `:list` and `:get`; the hook is told `:list`. A stored read is looked up as `<path>:get`. Order is the contract's: deepest path, `route`
+answers is looked up under `:list` and `:get`; the hook is told `:list`. A stored read is looked up as `<path>:get`.
+An event is looked up by its topic, which has no verb, so only `under` scopes reach it. Order is the contract's: deepest path, `route`
 before `under`, registration order.
 
 **D4. One judging point per frame.** `invoke_core_resolved` judges a component or script frame, and `invoke_native` a
-native one, after the frame ended and before its writes commit. A stored read and a listing row run no frame. The data
-plane and the page builder each judge what they send. Nothing else is judged in the HTTP, MCP or operation code. The judge first applies the existing `verb-not-deployed` and forged-code rules, so a hook sees the code
+native one, after the frame ended and before its writes commit. A stored read, a listing row and an event run no frame.
+The data plane, the page builder and the event gate each judge what they send. Nothing else is judged in the HTTP, MCP or
+operation code. The host's own `gap` frames and `@host/` topics are not judged. A subscription's target still receives an
+event that a stream leaves out. An event that a check leaves out sends no `gap`. A covered replayed event passes the read
+gate and the check again when it is sent. The judge first applies the existing `verb-not-deployed` and forged-code rules, so a hook sees the code
 and message the caller would get. A script runner rewrites a forged `cpu-budget`, `memory-limit`, `internal` or
 `invalid-verb-response` before the host sees it, so on a prepared route such a call answers the fixed text of D6 without
 naming the code.
@@ -77,13 +81,13 @@ path stays. A raised error is judged for actions and HTTP verbs too, since `erro
 A composed HTTP verb's answer of 400 or more is judged once as a `response`. What its parent gets is then an error,
 judged at the parent's address if the parent passes it on.
 
-**D5. What a hook sees.** The contract's fields. A response also has its status and headers, as they are sent. The media
-type is the one the server sends, so an illegal or undeclared
-type is `application/octet-stream`. A JSON result must pass the repository's strict parser plus a limit of 64 nesting levels.
+**D5. What a hook sees.** The contract's fields. A response also has its status and headers, as they are sent.
+An event also has its name. The media type is the one the server sends, so an illegal or undeclared type is
+`application/octet-stream`. A JSON result must pass the repository's strict parser plus a limit of 64 nesting levels.
 The caller is the frame's originator (ADR-0084): the request's principal with its real subject and claims, also below a
 `runs_as=owner` parent, and the registrant for a hook, a schedule or a subscription. A verified webhook delivery runs as
-the anonymous sender, but the caller a check sees is the principal that sent the request. Nothing of it is written to a
-guest, a response or a record.
+the anonymous sender, but the caller a check sees is the principal that sent the request. For an event the caller is
+the subscriber. Nothing of the caller a check sees is written to a guest, a response or a record.
 
 The declared type decides what is JSON (restact/restact#375). A result with no declared type is not JSON: `value` is
 `None` and `strings` holds the text as written, never its decoded strings. A script that declares no type is declared
@@ -112,8 +116,9 @@ fixed text, which names the raised code only when it is one the server attests.
 that returns an error or panics is `500 internal` with a fixed detail and one log line. A passed deadline is `504 timeout`,
 even after an accept. A covered function's answer or HTTP response over 12 MiB is `500 internal`, which takes precedence
 over a prepared limit. A stored object is bounded when it is written. A failure keeps its `restact_failure` member for a caller who may replace the code, so `Failure` carries an outward code and
-detail beside its own kind. A listed value has no status of its own: a refused or failed one is left out and logged. So is a
-late one if it is the first the page judged; a later one is on the next page.
+detail beside its own kind. A listed value or an event has no status of its own:
+a refused, failed or late one is left out and logged. A listed value that is late but is not the first the page judged is
+not left out: it is on the next page.
 
 **D8. `result-refused` is reserved while a registration exists.** The tree's refusal record carries the flag, and
 `gate_guest_codes` and the native check read it. A verb that raises the code itself gets `invalid-input`, at covered and
@@ -127,10 +132,14 @@ is what was judged. And when a preparation replaced the input of any frame of a 
 falls back to an untargeted refresh.
 
 **D10. Threads, time and panics.** Hooks run on the invocation's blocking thread, holding its wasm permit and principal
-slot, with no host lock held. A stored read holds the same two. A listing holds a read permit.
+slot, with no host lock held. A stored read holds the same two. A listing and an event hold a read permit.
+Checks on events hold at most half of the read permits, and at most half of the anonymous share, but at least one of
+each. So slow ones cannot use up what listings and discovery need, unless the limit or the share is 1: then a check and a
+listing cannot hold it at the same time.
 `HostBuilder::site_check_time_ms` gives judging more time: an integer from 0 to 30,000, 0 by default. A larger value
 refuses to start. Without registrations it has no effect. A stored read gives its hooks 2,000 ms plus that time, a listing
-page the same in all, and never more than the request has left. Hooks burn no fuel. In a call, their time counts against the frame's wall limit, the tree's deadline and
+page the same in all, and never more than the request has left. An event gives its hooks 2,000 ms and none of that time.
+Hooks burn no fuel. In a call, their time counts against the frame's wall limit, the tree's deadline and
 the wall of every frame that called it, so a hook's time ends with the earliest of them: preparation starts the clock, the guest is armed with what is left, and the clock is read before and
 after each hook. In a call, a check or a predicate may run that much past the frame's wall limit, but never past the
 request deadline or the wall of a frame around it. The guest and `prepare` get nothing more.
@@ -167,11 +176,12 @@ the revision and its bounds are required now so that change adds no new argument
 
 ## Consequences
 
-- A host without registrations does one `Option` test per frame, stored read, listed row and `/act` response. Nothing
+- A host without registrations does one `Option` test per frame, stored read, listed row, event and `/act` response. Nothing
   else changes.
 - A site can promise something about an address and keep the promise when the code there is edited, inherited or replaced.
-- A slow hook uses a wasm permit and a principal slot, or a listing's read permit, and the verb's own wall limit, or the
-  2,000 ms of a stored read or a listing page, each plus `site_check_time_ms`, bounds the wait for it. A verb with a low
+- A slow hook uses a wasm permit and a principal slot, or the read permit of a listing or an event. The verb's own wall
+  limit, or the 2,000 ms of a stored read or a listing page, each plus `site_check_time_ms`, or the 2,000 ms of an event,
+  bounds the wait for it. A verb with a low
   `wall_ms` can make its own address answer `504`.
 - Hook time is not charged to anyone's quota.
 - A covered verb can pass on fewer host refusals than before: only those its judged result carries.
@@ -182,7 +192,7 @@ Differences from restact-js, all deliberate:
 
 | Point | restact-js | restactd |
 |---|---|---|
-| Kinds a check must skip | none: its host serves no listings of values and no events | all but functions, errors, stored objects, listed values and HTTP responses, which later steps lift |
+| Kinds served | no listings of values and no events | all but actions, which a later step lifts |
 | Hook failure of the wrong type | checked at run time | mostly impossible in Rust's types; `Err`, a panic and a byte limit of 0 remain |
 | Input that cannot be serialized | `500` | cannot occur: the input is a `serde_json::Value` |
 | Integers above 2^53 | rounded | exact |
@@ -224,7 +234,8 @@ blob read of a binary value, so the memory, file and PostgreSQL stores behave al
   `{id}` learns that path through `obj.path()`, so it can read caller text even where a preparation replaced the input.
 - A skipped kind is unchecked. Whoever can deploy at, below or above the scope can choose an action to say
   anything. A verb outside the scope can return content stored under it, and a skip outlives the step that lifts it.
-  The time a filtered listing takes, or a token after it, can tell a caller that a refused value matched.
+  The time a filtered listing takes, or a token after it, can tell a caller that a refused value matched. A paid check runs once
+  for each open stream and event, and again when a reconnect replays the event.
 - A hook that blocks for ever holds a thread and a permit until the process ends.
 - A panicking hook prints its message on standard error through Rust's panic hook, before the host logs it.
 

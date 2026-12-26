@@ -262,6 +262,8 @@ pub(crate) mod payload_too_large_tests;
 #[cfg(test)]
 pub(crate) mod publish_integrity_tests;
 #[cfg(test)]
+mod read_set_filter_tests;
+#[cfg(test)]
 pub(crate) mod registration_blocking_tests;
 pub(crate) mod registration_churn_tests;
 #[cfg(test)]
@@ -438,6 +440,11 @@ pub(crate) mod serde_json_nesting_tests;
 /// Site checks on results and raised errors, in process.
 #[cfg(test)]
 pub(crate) mod site_checks_error_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_event_limit_tests;
+/// ADR-0221: site checks on the events streams send.
+#[cfg(test)]
+pub(crate) mod site_checks_event_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_guard_tests;
 #[cfg(test)]
