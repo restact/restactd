@@ -303,6 +303,12 @@ same name for the same objects, the save can be refused ([Overlapping declaratio
 A declaration that is `shared` or not readable by `public` cannot be left out, or removed with its verb, while objects it
 may cover are stored ([Keeping a closed data property](http-api.md#keeping-a-closed-data-property)).
 
+A declaration can change while a verb runs. If the running verb meets a property that has become `shared`, `get` answers
+the stored shared value from then on, not the object's own, and a `set` or `remove` follows the new declaration. A
+write that it made to the property before the change is refused when the call commits
+([Store failures at commit](http-api.md#store-failures-at-commit)). Under `RESTACT_ISOLATION=process` a call keeps the
+declarations it started with until it ends, for its reads and for its commit.
+
 ### A refused write of a declared property ends the call
 
 A write or removal that a declared property's `acl` (`forbidden`) or `final` (`property-final`) refuses ends
