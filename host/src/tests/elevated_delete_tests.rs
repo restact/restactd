@@ -743,7 +743,8 @@ async fn an_owner_left_out_of_the_object_write_list_may_not_cascade() {
         let fx = Fx::new(b.store.clone());
         let o = fx.object("o").await;
         let v = fx.deploy(&fx.alice, &format!("{o}:count"), "").await;
-        fx.put(&fx.alice, &o, json!({"$policy": {"write": ["role:editor"], "delete": ["owner"]}})).await;
+        fx.put(&fx.alice, &o, json!({"$policy": {"read": ["public"], "write": ["role:editor"], "delete": ["owner"]}}))
+            .await;
         assert_status(n, &fx.delete_verb(&fx.alice, &v).await, StatusCode::FORBIDDEN);
         let r = fx.delete(&fx.alice, &o).await;
         assert_status(n, &r, StatusCode::FORBIDDEN);
@@ -797,12 +798,12 @@ async fn a_cascade_is_admitted_exactly_where_the_direct_verb_delete_is() {
         let alice = format!("sub:{}", fx.alice_sub);
         let both = json!(["owner", bob]);
         let rows: [(&str, bool, Value); 6] = [
-            ("owner, default write", false, json!({"delete": both})),
-            ("owner left out of write", false, json!({"delete": both, "write": ["role:editor"]})),
-            ("owner written by name", false, json!({"delete": both, "write": [alice]})),
+            ("owner, default write", false, json!({"read": ["public"], "delete": both})),
+            ("owner left out of write", false, json!({"read": ["public"], "delete": both, "write": ["role:editor"]})),
+            ("owner written by name", false, json!({"read": ["public"], "delete": both, "write": [alice]})),
             ("another, reader", true, json!({"delete": both, "read": both})),
             ("another, may write", true, json!({"delete": both, "read": both, "write": both})),
-            ("another, blind", true, json!({"delete": both})),
+            ("another, delete only", true, json!({"read": ["public"], "delete": both})),
         ];
         let mut wrong = Vec::new();
         for (i, (label, as_bob, policy)) in rows.iter().enumerate() {
@@ -1127,7 +1128,12 @@ async fn the_parameter_changes_no_answer_of_a_caller_without_authority() {
         // The owner, left out of the object's write list.
         let closed = fx.object("closed").await;
         fx.deploy(&fx.alice, &format!("{closed}:count"), "").await;
-        fx.put(&fx.alice, &closed, json!({"$policy": {"write": ["role:editor"], "delete": ["owner"]}})).await;
+        fx.put(
+            &fx.alice,
+            &closed,
+            json!({"$policy": {"read": ["public"], "write": ["role:editor"], "delete": ["owner"]}}),
+        )
+        .await;
         fx.assert_same_refusal(n, &fx.alice, &closed, &[], StatusCode::FORBIDDEN).await;
     }
 }
