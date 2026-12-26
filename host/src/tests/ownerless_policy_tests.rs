@@ -11,10 +11,10 @@ use tower::ServiceExt;
 
 use crate::store::{Attrs, Store};
 use crate::tests::grants_tests::{backends, token, uniq};
-use crate::tests::member_list_tests::{native, none_failed, outcome_of, Nat};
+use crate::tests::member_list_tests::{deploy_remove, interpreter, native, none_failed, outcome_of, Mid, Nat};
 use crate::tests::secret_seal_tests::{attrs, rig_with, seal_req, send, who, Opts, Req, CANARY};
 use crate::tests::set_subject_tests as guest;
-use crate::wasm_exec::WasmtimeExecutor;
+use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 /// The writes of an object, each as one request or one verb command.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -229,19 +229,28 @@ async fn a_guest_under_process_isolation_follows_the_rule_of_an_object_with_no_o
         for (name, fx) in guest::lanes(&probe, &runner, true, cfg).await {
             let writers = json!(["owner", format!("sub:{}", fx.bob_s)]);
             let rule = json!({ "read": ["public"], "write": writers, "delete": ["owner"] }).to_string();
+            let removes = deploy_remove(&fx, &name).await;
             let mut i = 0;
             for op in ["set note x", "setat @ note x", "rm note", "delat @"] {
+                if op.starts_with("rm") && !removes {
+                    continue;
+                }
                 for (caller, who, writes) in [("writer", &fx.bob, true), ("other", &fx.carol, false)] {
                     i += 1;
                     let at = format!("[{name}] {caller}: {op}");
                     let target = fx.p(&format!("t{i}"));
                     let before = plant(fx.store.as_ref(), &target, &json!({ "$policy": rule, "note": "0" }));
                     let bound = if op.contains('@') { fx.p(&format!("h{i}")) } else { target.clone() };
-                    let r = fx.run_raw(Some(who), "run", &bound, &op.replace('@', &target)).await;
+                    let r = if op.starts_with("rm") {
+                        let path = format!("{bound}:rmv");
+                        fx.call("POST", &path, Some(who), Some("text/plain"), op.as_bytes().to_vec()).await
+                    } else {
+                        fx.run_raw(Some(who), "run", &bound, &op.replace('@', &target)).await
+                    };
                     let o = outcome_of(r.status, &r.text);
                     // `delete` names only `owner`, so neither deletes.
                     let admitted = writes && !op.starts_with("del");
-                    if (o.0 == "ok") != admitted {
+                    if o.0 != if admitted { "ok" } else { "forbidden" } {
                         failed.push(format!("{at}: {o:?}"));
                     }
                     let now = fx.attrs(&target);
@@ -260,13 +269,19 @@ async fn a_secret_slot_with_a_rule_follows_it_and_one_with_neither_is_born_close
     let mut failed = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
-            let r = rig_with(Opts { store: Some(b.store.clone()), atomic, ..Opts::default() }, |_| {});
+            let r = rig_with(Opts { store: Some(b.store.clone()), atomic, ..Opts::default() }, |exec| {
+                for route in ["{t}/{n}:cmd", "{t}/secrets/{n}:cmd"] {
+                    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+                    spec.granted_data = true;
+                    exec.register_native_verb(route, spec, interpreter(Mid::default()));
+                }
+            });
             let tag = uniq("ownerless-slot");
             let _scratch = b.scratch(&tag);
             let rule = rules()[1].1.to_string();
             let row = json!({ "$policy": rule, "version": "1", "note": "0" });
             let mut i = 0;
-            for op in ["PUT", "seal", "set-at", "DELETE"] {
+            for op in ["PUT", "seal", "set-at", "verb set", "verb set-at", "DELETE"] {
                 for caller in ["bob", "carol", "dave", "alice"] {
                     i += 1;
                     let at = format!("[{} atomic={atomic}] slot with a rule, {caller} {op}", b.name);
@@ -280,6 +295,17 @@ async fn a_secret_slot_with_a_rule_follows_it_and_one_with_neither_is_born_close
                             r.exec.ctx().object_set_at(&slot, "note", json!("x"), &who(caller), 0)
                         });
                         (res.is_ok(), format!("{res:?}"))
+                    } else if let Some(verb) = op.strip_prefix("verb ") {
+                        let (bound, line) = match verb {
+                            "set" => (slot.clone(), "set note x".to_string()),
+                            _ => (format!("{tag}/h{i}"), format!("setat {slot} note x")),
+                        };
+                        let mut req =
+                            Req::new("POST", &format!("/act/{bound}:cmd")).header("content-type", "text/plain");
+                        req.body = line.into_bytes();
+                        let res = send(&r, req.by(caller)).await;
+                        let o = outcome_of(res.status, &res.text);
+                        (o.0 == "ok", format!("{o:?}"))
                     } else {
                         let req = match op {
                             "seal" => seal_req(&slot, json!({ "value": CANARY })),
@@ -329,6 +355,33 @@ async fn a_secret_slot_with_a_rule_follows_it_and_one_with_neither_is_born_close
                 let closed = if ok { after.get("$policy") == Some(&birth) } else { after == before };
                 if !closed || after.contains_key("$owner") {
                     failed.push(format!("{at}: ok={ok}, the row is now {after:?}"));
+                }
+            }
+        }
+    }
+    none_failed(failed);
+}
+
+/// The member decides, whatever it holds: a `$policy` that is no rule admits nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_with_no_owner_and_an_unusable_policy_admits_no_write() {
+    let mut failed = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let n = native(b.store.clone(), atomic);
+            let _scratch = b.scratch(&n.fx.root);
+            let mut i = 0;
+            for policy in [Value::Null, json!(5), json!("{")] {
+                for op in OPS {
+                    i += 1;
+                    let at = format!("[{} atomic={atomic}] $policy {policy}, {op:?}", b.name);
+                    let target = n.fx.p(&format!("t{i}"));
+                    let before = plant(n.fx.st.store.as_ref(), &target, &json!({ "$policy": policy, "note": "0" }));
+                    let got = write(&n, op, "bob", &target, &n.fx.p(&format!("h{i}"))).await;
+                    if got.0 {
+                        failed.push(format!("{at}: {got:?}"));
+                    }
+                    effect(&at, op, false, &before, &n.fx.stored(&target), &mut failed);
                 }
             }
         }

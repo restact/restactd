@@ -1412,7 +1412,7 @@ impl ExecCtx {
         // The existence/policy gate + cascade + delete all run under the object's
         // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
         // the PostgreSQL backend), so the decision can't race a concurrent
-        // write/delete (TOCTOU / SEC-6). `$owner` is present iff the object exists;
+        // write/delete (TOCTOU / SEC-6). `owner` admits nobody signed in where no `$owner` is stored;
         // the default `$policy.delete` is owner-only (today's behavior), and an owner
         // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
@@ -5741,7 +5741,7 @@ impl ExecCtx {
     }
 
     /// May `principal` write the existing object at `path` as a data-plane write would: the
-    /// effective `$policy.write` (own, inherited or default) on an owned object, and never a
+    /// effective `$policy.write` (own, inherited or default), unless the write is decided as a creation, and never a
     /// path-confined credential, which is read-only. `Ok(false)` for an absent object (nothing to
     /// write to; creation has its own gate). `Err` is a store fault or a governance walk that
     /// failed closed (`Unavailable`), never a denial. The deploy gate asks this of an owner.

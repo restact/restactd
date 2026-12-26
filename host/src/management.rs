@@ -781,8 +781,8 @@ fn object_binding_gate_decide(
             };
         }
     };
-    // `object_owner` is `Some` iff the object exists (every object carries `$owner`),
-    // so one read answers both existence and ownership. The 403 does NOT name the
+    // One read answers both existence and ownership. An object stored with no `$owner` has nobody
+    // who may define a verb on it, and is answered as an absent one. The 403 does NOT name the
     // owner (avoid an owner/existence oracle under auth — SEC-4).
     //
     // A store fault reading the record is neither: it refuses 503 under `strict`, for the

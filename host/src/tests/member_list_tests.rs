@@ -20,7 +20,7 @@ use crate::InvocationError;
 
 // ---- the native fixture ---------------------------------------------------------------------------
 
-type Mid = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+pub(crate) type Mid = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 /// `(code, message)` of one command: `("ok", "")` or the refusal.
 pub(crate) type Outcome = (String, String);
@@ -34,7 +34,7 @@ fn line(r: Result<(), InvocationError>) -> String {
 
 /// One command per line, one result line each; a JSON argument holds no space. `pause` runs what the
 /// test left in `mid`, after the calls before it and before the commit.
-fn interpreter(mid: Mid) -> NativeHandler {
+pub(crate) fn interpreter(mid: Mid) -> NativeHandler {
     Arc::new(move |ctx: &mut NativeCtx| {
         let input = String::from_utf8(ctx.input().to_vec()).unwrap();
         let mut out: Vec<String> = Vec::new();
@@ -715,6 +715,15 @@ fn remove_probe() -> Option<Vec<u8>> {
     b
 }
 
+/// Deploys the remove probe as `{id}:rmv`; `false` when it is not built.
+pub(crate) async fn deploy_remove(fx: &guest::Fx, name: &str) -> bool {
+    let Some(wasm) = remove_probe() else { return false };
+    let q = format!("modules?verb={}/{{id}}:rmv&kind=action&exec=public&object=allow&wall_ms=30000", fx.root);
+    let r = fx.call("POST", &q, Some(&fx.alice), Some("application/wasm"), wasm).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{name}] deploy the remove probe: {}", r.text);
+    true
+}
+
 /// `(verb, command)` on the bound object `&`; `@` is another one.
 const GUEST_ON_A_LIST: [(&str, &str); 9] = [
     ("run", "set members y"),
@@ -740,17 +749,11 @@ async fn guest_cells(process: bool) {
         eprintln!("  (skip) process isolation with RESTACT_DATABASE_URL set");
         return;
     }
-    let remove = remove_probe();
     let mut failed = Vec::new();
     for atomic in [false, true] {
         let cfg = guest::Cfg { atomic, ..Default::default() };
         for (name, fx) in guest::lanes(&probe, &runner, process, cfg).await {
-            if let Some(wasm) = &remove {
-                let q =
-                    format!("modules?verb={}/{{id}}:rmv&kind=action&exec=public&object=allow&wall_ms=30000", fx.root);
-                let r = fx.call("POST", &q, Some(&fx.alice), Some("application/wasm"), wasm.clone()).await;
-                assert_eq!(r.status, StatusCode::CREATED, "[{name}] deploy the remove probe: {}", r.text);
-            }
+            let removes = deploy_remove(&fx, &name).await;
             let writers = json!(["owner", format!("sub:{}", fx.bob_s)]);
             let rule = json!({ "read": ["public", "prop:members"], "write": writers, "delete": ["owner"] }).to_string();
             let tables: [Table; 2] = [
@@ -761,7 +764,7 @@ async fn guest_cells(process: bool) {
             for (state, ops, stored) in &tables {
                 for (verb, op) in ops.iter() {
                     // `set-at-if` is refused outright in atomic mode.
-                    if (atomic && op.starts_with("cas")) || (*verb == "rmv" && remove.is_none()) {
+                    if (atomic && op.starts_with("cas")) || (*verb == "rmv" && !removes) {
                         continue;
                     }
                     for (caller, who) in [("owner", &fx.alice), ("editor", &fx.bob)] {
