@@ -612,7 +612,9 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
   event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events, and an
   event published before a later change to who may read the object is withheld.
   The topic's own `onDelete` is checked against the read policy the object had when it was deleted, on every
-  store, and is withheld from anyone that policy did not admit.
+  store, and is withheld from anyone that policy did not admit. The event carries that policy with each name of a
+  `prop:` list in it, within `RESTACT_EVENT_MAX_DATA_BYTES`: where the list is too long for that (somewhat over
+  1,000 names of 36 characters at the default), the `onDelete` is delivered to nobody and the server logs a warning.
 - **Site checks:** an embedding application's [site checks](building-applications.md#site-checks) can leave an event out of a
   stream, live or replayed. The stream goes on and sends no `gap` for it.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or

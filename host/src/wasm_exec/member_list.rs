@@ -5,26 +5,49 @@ use super::InvokeError;
 use crate::policy::Subject;
 use crate::store::{Attrs, AttrsExt};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-/// Whether `name`, stored in `row` and written as `written` (`None`: removed), is a member list that `row`'s
-/// own `$policy` names. A `$policy` that does not parse counts as naming it.
-fn is_member_list(row: &Attrs, name: &str, written: Option<&Value>) -> bool {
-    // First, so a write with no list on either side parses no policy.
-    if !row.get(name).is_some_and(Value::is_array) && !written.is_some_and(Value::is_array) {
-        return false;
+/// The properties a row's own `$policy` names with `prop:`.
+enum Named {
+    These(HashSet<String>),
+    /// The `$policy` does not parse, so every property counts as named.
+    All,
+}
+
+impl Named {
+    fn of(row: &Attrs) -> Self {
+        if !row.contains_key("$policy") {
+            return Named::These(HashSet::new());
+        }
+        let Some(policy) = row.str_of("$policy").and_then(crate::store::parse_object_policy) else { return Named::All };
+        let tokens = policy.read.iter().chain(&policy.write).chain(&policy.delete);
+        Named::These(
+            tokens
+                .filter_map(|t| match Subject::parse(t) {
+                    Subject::Prop(name) => Some(name),
+                    _ => None,
+                })
+                .collect(),
+        )
     }
-    if !row.contains_key("$policy") {
-        return false;
+
+    fn holds(&self, name: &str) -> bool {
+        match self {
+            Named::These(names) => names.contains(name),
+            Named::All => true,
+        }
     }
-    let Some(policy) = row.str_of("$policy").and_then(crate::store::parse_object_policy) else { return true };
-    let mut tokens = policy.read.iter().chain(&policy.write).chain(&policy.delete);
-    tokens.any(|t| matches!(Subject::parse(t), Subject::Prop(n) if n == name))
+}
+
+/// Whether `name` holds a list in `row`, or is `written` as one (`None`: removed).
+fn is_list(row: &Attrs, name: &str, written: Option<&Value>) -> bool {
+    row.get(name).is_some_and(Value::is_array) || written.is_some_and(Value::is_array)
 }
 
 /// Refuses a verb's write or removal of a member list, `row` being the stored object.
 pub(super) fn check(row: &Attrs, name: &str, written: Option<&Value>) -> Result<(), InvokeError> {
-    if !is_member_list(row, name, written) {
+    // The list first, so a write with none on either side parses no policy.
+    if !is_list(row, name, written) || !Named::of(row).holds(name) {
         return Ok(());
     }
     Err(InvokeError::Forbidden(format!(
@@ -35,13 +58,53 @@ pub(super) fn check(row: &Attrs, name: &str, written: Option<&Value>) -> Result<
 /// Whether a bound commit now meets a member list among the object's `written` names, so that its writes are
 /// dropped. Logged.
 pub(super) fn drops(object_path: &str, row: &Attrs, written: &HashSet<String>, values: &Attrs) -> bool {
-    let Some(name) = written.iter().find(|n| is_member_list(row, n, values.get(*n))) else { return false };
-    let name = crate::egress::escape_field(name);
+    let mut lists: BTreeSet<&String> = written.iter().filter(|n| is_list(row, n, values.get(*n))).collect();
+    if lists.is_empty() {
+        return false;
+    }
+    let named = Named::of(row);
+    lists.retain(|n| named.holds(n));
+    if lists.is_empty() {
+        return false;
+    }
+    let names = lists.into_iter().map(|n| crate::egress::escape_field(n).to_string()).collect::<Vec<_>>().join(", ");
     let object_path_esc = crate::egress::escape_field(object_path);
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-        "warning: dropped racing writes to '{}' ('{name}' is now a member list its `$policy` names)",
+        "warning: dropped racing writes to '{}' (now a member list its `$policy` names: {names})",
         object_path_esc
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(policy: Option<Value>, members: Value) -> Attrs {
+        let policy = policy.map(|p| ("$policy".to_string(), p));
+        policy.into_iter().chain([("members".to_string(), members)]).collect()
+    }
+
+    #[test]
+    fn a_policy_that_does_not_parse_names_every_property() {
+        let named = json!({ "read": ["prop:members"] }).to_string();
+        let other = json!({ "read": ["prop:other"] }).to_string();
+        for (policy, refused) in [
+            (None, false),
+            (Some(json!(other)), false),
+            (Some(json!(named)), true),
+            (Some(json!("{")), true),
+            (Some(json!(5)), true),
+        ] {
+            let at = format!("{policy:?}");
+            let list = row(policy.clone(), json!(["bob"]));
+            assert_eq!(check(&list, "members", None).is_err(), refused, "{at}: a removal");
+            assert_eq!(check(&list, "members", Some(&json!("bob"))).is_err(), refused, "{at}: a name over a list");
+            let name = row(policy, json!("bob"));
+            assert_eq!(check(&name, "members", Some(&json!(["bob"]))).is_err(), refused, "{at}: a list over a name");
+            assert!(check(&name, "members", Some(&json!("eve"))).is_ok(), "{at}: a name over a name");
+        }
+    }
 }

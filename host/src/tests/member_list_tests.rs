@@ -408,6 +408,17 @@ async fn the_ban_comes_after_the_write_authority_and_before_final() {
                 }
             }
 
+            // A writer who may not read is refused as a reader is.
+            let unread = n.fx.p("u");
+            let rule = json!({ "read": ["owner", "prop:members"], "write": ["owner", "sub:bob"], "delete": ["owner"] });
+            n.seed(&unread, &rule, json!({ "members": ["v0"] })).await;
+            for op in ["set members y", "setj members [\"y\"]", "rm members"] {
+                let o = n.run(&n.bob, &unread, op).await;
+                if !banned(&o) {
+                    failed.push(format!("{at} a writer without read, {op}: {o:?}"));
+                }
+            }
+
             let rule = json!({ "read": ["public", "prop:once"], "write": ["owner"], "delete": ["owner"] });
             let cases = [
                 ("a list over a list", json!(["x"]), "setj once [\"y\"]", true),
@@ -561,7 +572,7 @@ async fn a_property_that_becomes_a_member_list_before_the_commit_drops_the_write
                         if now.as_ref() != Some(&kept) {
                             failed.push(format!("{at}: members is now {now:?}, answer {text}"));
                         }
-                        if atomic && n.prop(&target, "note") != Some(json!("0")) {
+                        if n.prop(&target, "note") != Some(json!("0")) {
                             failed.push(format!("{at}: the set was not dropped whole, answer {text}"));
                         }
                     }
@@ -609,14 +620,17 @@ async fn each_name_of_a_list_reads_the_events_of_the_deleted_object() {
         let object = fx.p("deleted");
         let body = json!({ "members": ["bob", "carol"], "$policy": members_read() });
         fx.must_put(&fx.alice, &object, &body.to_string()).await;
+        let mut tap = fx.st.event_bus.tap_subscribe();
         let d = fx.call("DELETE", &format!("/act/{object}"), &fx.alice, None, b"").await;
         assert!(d.status.is_success(), "[{}] DELETE: {} {}", b.name, d.status, d.text());
-        for (who, admitted) in [("bob", true), ("carol", true), ("eve", false)] {
-            let until = if admitted { "onDelete" } else { "" };
-            let s = fx.sse(&token(who), &object, Cur::After(0), until).await;
-            let seen = s.status == StatusCode::OK && s.frames.iter().any(|f| f.event == "onDelete");
-            if seen != admitted {
-                failed.push(format!("[{}] {who}: {} {}", b.name, s.status, s.text));
+        let set = std::iter::from_fn(|| tap.try_recv().ok())
+            .find(|e| e.name == "onDelete" && e.topic == object)
+            .and_then(|e| e.pre_delete_read.clone())
+            .unwrap_or_else(|| panic!("[{}] an onDelete with its read set", b.name));
+        for (who, admitted) in [("alice", true), ("bob", true), ("carol", true), ("eve", false)] {
+            let p = crate::auth::Principal { subject: Some(who.to_string()), ..Default::default() };
+            if set.admits(&p) != admitted {
+                failed.push(format!("[{}] {who}: {set:?}", b.name));
             }
         }
     }

@@ -185,7 +185,7 @@ struct Totals {
     refused: Total,
 }
 
-/// The read verdict of a policy over the record that supplied it: a holder's own, or an anchor's.
+/// The read verdict of a holder's own policy over its record.
 fn judge(policy: &ObjectPolicy, record: &crate::store::Attrs, principal: &Principal) -> bool {
     policy.allows_read_ctx(principal, record.str_of("$owner").unwrap_or("anonymous"), Some(record))
 }
@@ -301,7 +301,9 @@ impl ExecCtx {
                     Governance::GovernsNothing => None,
                     Governance::Anchor(anchor) => {
                         let policy = found.policy.clone().or_else(|| parse_policy(anchor));
-                        Some((policy.is_some_and(|p| judge(&p, anchor, principal)), false))
+                        let owner = anchor.str_of("$owner").unwrap_or("anonymous");
+                        let admits = |p: Rc<ObjectPolicy>| super::anchor_admits_read(&p, owner, anchor, principal);
+                        Some((policy.is_some_and(admits), false))
                     }
                     Governance::Malformed(why) => {
                         emit_fault_record(format!(

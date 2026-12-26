@@ -505,9 +505,16 @@ fn is_valid_prop_matcher_name(name: &str) -> bool {
 /// single wire encoding of the matcher vocabulary, shared by verb policy
 /// ([`Policy`]), per-property ACLs ([`PropAcl`]), and object [`ObjectPolicy`].
 /// Callers that treat an *empty* persisted list as "use the default" must apply
-/// that rule themselves — this preserves an explicit empty list verbatim.
+/// that rule themselves — this preserves an explicit empty list verbatim. A repeated matcher is kept once, so
+/// a member list it names is compared once.
 pub fn parse_subjects(tokens: &[String]) -> Vec<Subject> {
-    tokens.iter().map(|s| Subject::parse(s)).collect()
+    let mut subjects: Vec<Subject> = Vec::with_capacity(tokens.len());
+    for s in tokens.iter().map(|s| Subject::parse(s)) {
+        if !subjects.contains(&s) {
+            subjects.push(s);
+        }
+    }
+    subjects
 }
 
 /// [`parse_subjects`] for a persisted VERB policy: additionally recognizes the
@@ -759,7 +766,7 @@ impl ObjectPolicy {
 
 /// One normalized principal class for the accessor read-boundary comparison: what a matcher
 /// admits, independent of any concrete caller.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ReadAtom {
     Everyone,
     Anon,
@@ -787,7 +794,9 @@ pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate
             Subject::Claim(k, v) => Some(ReadAtom::Claim(k.clone(), v.clone())),
             Subject::Prop(n) => {
                 let named = attrs.and_then(|a| a.get(n)).into_iter().flat_map(named_subjects);
-                atoms.extend(named.map(|v| ReadAtom::Sub(v.to_string())));
+                // A repeated name is dropped before it is copied.
+                let mut seen = std::collections::HashSet::new();
+                atoms.extend(named.filter(|v| seen.insert(*v)).map(|v| ReadAtom::Sub(v.to_string())));
                 None
             }
             Subject::Readers(_) | Subject::Never(_) => None,
@@ -907,7 +916,12 @@ pub(crate) fn read_gap(r: &[ReadAtom], e: &[ReadAtom], anonymous_only: bool) -> 
         let r_anon = r.iter().any(|a| matches!(a, ReadAtom::Everyone | ReadAtom::Anon));
         return r_anon && !e_all && !e.contains(&ReadAtom::Anon);
     }
-    !e_all && r.iter().any(|a| !e.contains(a))
+    if e_all {
+        return false;
+    }
+    // Both sides may hold a whole member list.
+    let e: std::collections::HashSet<&ReadAtom> = e.iter().collect();
+    r.iter().any(|a| !e.contains(a))
 }
 
 #[cfg(test)]
@@ -1368,6 +1382,20 @@ mod read_gap_tests {
         let p = [Subject::Prop(s("members"))];
         let a = attrs(&[("members", serde_json::json!(["bob", 7, ["dan"], "anonymous", "group:team"]))]);
         assert_eq!(read_atoms(&p, "alice", Some(&a)), vec![Sub(s("bob")), Sub(s("group:team"))]);
+    }
+
+    #[test]
+    fn a_repeated_matcher_or_name_counts_once() {
+        let words = |w: &[&str]| w.iter().map(|x| s(x)).collect::<Vec<_>>();
+        assert_eq!(
+            parse_subjects(&words(&["prop:m", "owner", "prop:m", "owner"])),
+            vec![Subject::Prop(s("m")), Subject::Owner]
+        );
+        let a = attrs(&[("m", serde_json::json!(["bob", "", "bob", "", "eve"]))]);
+        assert_eq!(
+            read_atoms(&[Subject::Prop(s("m"))], "alice", Some(&a)),
+            vec![Sub(s("bob")), Sub(s("")), Sub(s("eve"))]
+        );
     }
 
     #[test]
