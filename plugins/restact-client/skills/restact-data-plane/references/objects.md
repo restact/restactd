@@ -41,6 +41,10 @@ and `404` if they cannot. On an object somebody else owns, that anchor owner
 names `read`, `write` and `delete` (a list left out is `400`): `owner` there is
 the object's owner, so add your own `sub:` to the lists you want to stay in.
 
+`prop:<name>` (feature `prop-matchers`) admits whom the object's `<name>` property names: one name, or each text element
+of a list. Whoever may write the property decides who gets in. No verb changes a list that the object's own `$policy`
+names (`403` `forbidden`); change it with a `PUT`.
+
 `$policy.publish` (feature `event-publish-policy`) decides who publishes to the object's topic. Without it only the
 owner and verbs the owner wrote may, unless the operator sets another default. Create the object before a verb
 publishes to it. `{"$policy":{"read":["public"],"publish":["code:owner"]}}` admits the owner's verbs, whoever runs

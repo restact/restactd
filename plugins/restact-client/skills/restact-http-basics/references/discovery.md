@@ -75,7 +75,7 @@ owner-only, `403` for others).
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
 | `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |
-| `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy` |
+| `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy`: one name, or a list of names |
 | `readers-matchers` | `readers:<path>` in verb policy — whoever may read that object, checked live (ADR-0108) |
 | `compose-patterns` | wildcard `*:<verb>` entries in `?calls=` |
 | `verb-not-deployed` | a route that resolves to no verb answers `404 verb-not-deployed`; a verb that ran never passes that code up (its caller gets `not-found`) |
