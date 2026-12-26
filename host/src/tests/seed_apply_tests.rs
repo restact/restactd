@@ -47,6 +47,8 @@ fn run_stop(stop: &Stop) {
 pub(super) struct Probe {
     /// Runs before the next look-up of a verb's properties.
     pub(super) before_props: Stop,
+    /// Runs before the next look-up of the route a verb is defined at.
+    pub(super) before_defining: Stop,
     /// Runs after the next verb policy or property look-up that found nothing, before it returns.
     pub(super) after_miss: Stop,
     /// Verb sections open right now, each with its lock keys.
@@ -216,6 +218,7 @@ impl Executor for SpyExec {
         self.inner.resolve_kind(route)
     }
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
+        run_stop(&self.probe.before_defining);
         self.inner.resolve_defining_route(route)
     }
     fn query_refusal(

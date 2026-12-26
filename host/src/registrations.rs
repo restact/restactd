@@ -494,8 +494,8 @@ impl RegState {
     /// written during it. A failed wipe leaves the registry as the store holds it, or unchanged if unreadable.
     pub(crate) fn wipe_under_writer<T, E>(&self, wipe: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let w = self.writer();
-        // Counted before and after: a create that read the count before or during the wipe is refused, also
-        // when the wipe panics.
+        // Counted before and after: a create that read the count before or during the wipe is refused. A wipe that
+        // panics is counted once, which refuses a create that read the count before it.
         self.resets.fetch_add(1, Ordering::Relaxed);
         let wiped = wipe();
         self.resets.fetch_add(1, Ordering::Relaxed);
@@ -821,13 +821,17 @@ async fn create_registration(
     // `None`: a reset ran since the checks. `Some(false)`: the owner is at the cap.
     let done = crate::invoke::run_store_blocking(move || -> Result<Option<bool>, std::io::Error> {
         let _slot = write_slot;
+        // The reset may have removed what the checks read (ADR-0047). Asked again under the writer mutex.
+        let reset_since = || st.regs.resets.load(Ordering::Relaxed) != resets;
+        if reset_since() {
+            return Ok(None);
+        }
         let owned = |live: &LiveMap| live.values().filter(|x| x.kind == r.kind && x.owner == r.owner).count();
         if owned(&st.regs.snapshot()) >= cap {
             return Ok(Some(false));
         }
         let w = st.regs.writer();
-        // The reset may have removed what the checks read (ADR-0047).
-        if st.regs.resets.load(Ordering::Relaxed) != resets {
+        if reset_since() {
             return Ok(None);
         }
         if owned(&w.current()) >= cap {

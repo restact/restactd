@@ -1755,7 +1755,7 @@ While the reset then applies the seeds, and until it returns, a request that loo
 `503`, not the answer for a verb that is not deployed. That covers a `:verb` management request and, unless
 `RESTACT_ACCESSOR_DISPATCH` is off, a request for an object that has no accessor verb for its method.
 
-On PostgreSQL, a request that finds no verb while the host reloads its verbs from the store and drops one answers `503`
+On PostgreSQL, a request that finds no verb and was running when the host reloaded its verbs from the store and dropped one answers `503`
 `unavailable` with `Retry-After: 1` and the detail "the deployed verbs changed while this request was answered; retry".
 
 When the wipe fails, this route answers `500` `internal`, with the reason in the server log only. The host

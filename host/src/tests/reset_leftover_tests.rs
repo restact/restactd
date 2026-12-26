@@ -352,6 +352,35 @@ async fn a_create_overtaken_by_a_reset_is_refused_and_stores_nothing() {
     }
 }
 
+/// An owner at the cap is told of the reset too, since the reset removes what filled the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_create_at_its_cap_overtaken_by_a_reset_is_answered_503() {
+    let Some(wc) = word_count() else { return };
+    for name in ["fs", "proc"] {
+        let mut r = Rig::new(name, &wc).await;
+        let st = Arc::get_mut(&mut r.w.st).expect("sole owner");
+        st.regs = Arc::new(crate::registrations::RegState::new(st.store.clone(), true, 10, 1, 1, 0));
+        r.schedule().await;
+        let body = json!({"target": format!("{}:open", r.w.path()), "intervalSeconds": INTERVAL}).to_string();
+        let create = || req("POST", "/act/schedules", &r.w.owner).body("application/json", body.clone());
+        let full = now(&r.w.st, create()).await;
+        assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS, "[{name}] control, at the cap: {}", full.text);
+
+        let (reached, release) = hold(&r.w.st.regs.create_hook);
+        let (st, again) = (r.w.st.clone(), create());
+        let creating = tokio::spawn(async move { now(&st, again).await });
+        tokio::time::timeout(ENDS, reached).await.expect("the create passes its checks").expect("hook ran");
+        let paused = r.w.pause_reset().await;
+        release.add_permits(1);
+        let a = tokio::time::timeout(ENDS, creating).await.expect("answered during the wipe").expect("create task");
+        paused.release.send(()).expect("the wipe is still held");
+        let reset = tokio::time::timeout(ENDS, paused.reset).await.expect("the reset ends").expect("reset task");
+        assert_eq!(reset.status, StatusCode::OK, "[{name}] reset: {}", reset.text);
+        assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "[{name}] {}", a.text);
+        assert!(a.retry_after && a.text.contains("the host is being reset"), "[{name}] {}", a.text);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_sweep_waiting_for_a_wipe_that_removes_the_schedule_fires_nothing() {
     let Some(wc) = word_count() else { return };

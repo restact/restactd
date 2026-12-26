@@ -1401,7 +1401,11 @@ pub(crate) async fn invoke_http_action(
 ) -> Response {
     let (mut entry, mut principal, mut idem, mut delegation) = (entry, principal, idem, delegation);
     let mut webhook = None;
-    if let Some((decl, owner)) = verify_gate(state, route) {
+    let gate = match verify_gate(state, route) {
+        Ok(gate) => gate,
+        Err(e) => return invoke_error_to_problem(route, e),
+    };
+    if let Some((decl, owner)) = gate {
         match webhook_pipeline(state, route, &decl, &owner, &entry, &principal, &body).await {
             Ok(run) => {
                 // The delivery runs as the anonymous sender (D19): no actor, no sub-token scope and no
@@ -1509,13 +1513,23 @@ struct WebhookRun {
     account: crate::http_verb::webhook::account::CostAccount,
 }
 
-/// The `verify` declaration and owner of the verb `route` resolves to, when the host verifies deliveries.
-pub(crate) fn verify_gate(state: &AppState, route: &str) -> Option<(crate::http_verb::VerifyDecl, String)> {
-    state.http_verbs.as_ref()?.webhooks.as_ref()?;
-    let info = state.exec.verb_info(route)?;
-    let decl = info.http?.verify?;
-    let owner = state.exec.verb_policy(route)?.owner;
-    Some((decl, owner))
+/// The `verify` declaration and owner of the verb `route` resolves to, when the host verifies deliveries. `Err`
+/// where a look-up found no verb and does not count.
+pub(crate) fn verify_gate(
+    state: &AppState,
+    route: &str,
+) -> Result<Option<(crate::http_verb::VerifyDecl, String)>, InvokeError> {
+    if state.http_verbs.as_ref().is_none_or(|c| c.webhooks.is_none()) {
+        return Ok(None);
+    }
+    let note = lookup_note(state);
+    let missed = || miss_refusal(state, note).map_or(Ok(None), Err);
+    let Some(info) = state.exec.verb_info(route) else { return missed() };
+    let Some(decl) = info.http.and_then(|h| h.verify) else { return Ok(None) };
+    match state.exec.verb_policy(route) {
+        Some(policy) => Ok(Some((decl, policy.owner))),
+        None => missed(),
+    }
 }
 
 fn refusal_response(route: &str, r: &crate::http_verb::webhook::verify::Refused) -> Response {
@@ -1566,7 +1580,12 @@ async fn webhook_pipeline(
         return Err(refuse(v::unavailable("secret-unavailable")));
     };
     v::check_size(body.len(), cfg.max_body_bytes).map_err(refuse)?;
+    let note = lookup_note(state);
     let defining = state.exec.resolve_defining_route(route);
+    // Not the sender's fault, so it is no recorded refusal.
+    if let Some(resp) = defining.is_none().then(|| miss_response(state, note, route)).flatten() {
+        return Err(Box::new(resp));
+    }
     v::check_route(route, defining.as_deref()).map_err(refuse)?;
     // The reads before the signature check share one read permit, inside the anonymous share, so junk-signature
     // posts cannot starve authenticated readers; a full limiter refuses here, before either read (ADR-0175).

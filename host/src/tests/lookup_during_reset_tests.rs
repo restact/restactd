@@ -986,3 +986,76 @@ async fn a_create_whose_grant_stamp_meets_a_failed_wipe_is_answered_503() {
     }
     none(problems);
 }
+
+// ---- signed deliveries ----------------------------------------------------------------------------
+
+/// Deploy `:hook`, an action whose deliveries the host verifies, on the world's object. Answers its route.
+fn deploy_verified(w: &mut World) -> String {
+    let route = format!("{}:hook", w.path());
+    let verify = crate::http_verb::VerifyDecl {
+        scheme: "github".into(),
+        secret: "ws/1/secrets/k".into(),
+        accepted_by: w.ids.owner.clone(),
+    };
+    let mut policy = crate::policy::Policy::default_for(&w.ids.owner);
+    policy.execute = vec![crate::policy::Subject::parse_verb("public")];
+    let opts = crate::wasm_exec::DeployOptions {
+        http: Some(crate::http_verb::HttpDecl { verify: Some(verify), ..Default::default() }),
+        kind: crate::wasm_exec::VerbKind::Action,
+        policy,
+        ..crate::tests::wasi_wall_tests::wait_opts()
+    };
+    let st = Arc::get_mut(&mut w.st).expect("sole owner");
+    st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], true));
+    st.webhook_keys = Some(crate::http_verb::webhook::keys::KeyCache::new(
+        Arc::new(crate::tests::blocking_offload_tests::NoSecrets),
+        Arc::new(crate::quota::InstantClock),
+    ));
+    if let Err(e) = tokio::task::block_in_place(|| w.st.exec.deploy(&route, &w.wc, opts)) {
+        panic!("[{}] deploy {route}: {e:?}", w.name);
+    }
+    assert!(matches!(crate::invoke::verify_gate(&w.st, &route), Ok(Some(_))), "[{}] control: verified", w.name);
+    route
+}
+
+/// A verified verb ignores the header, so an over-long key is never what refuses the delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_delivery_with_an_over_long_key_that_meets_a_failed_wipe_is_answered_503() {
+    static LONG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "k".repeat(5000));
+    let Some(wc) = word_count() else { return };
+    let mut problems = Vec::new();
+    for name in BACKENDS {
+        let mut w = World::new(name, &wc).await;
+        let route = deploy_verified(&mut w);
+        let delivery = || req("POST", format!("/act/{route}"), &w.other).header("idempotency-key", LONG.as_str());
+        let r = now(&w.st, delivery()).await;
+        assert!(!r.status.is_success(), "[{name}] control, an unsigned delivery is refused: {}", r.text);
+        assert!(!r.text.contains("Idempotency-Key"), "[{name}] control, the key is ignored: {}", r.text);
+        let a = across(&w, &route, delivery(), true).await;
+        expect_unavailable(&w, "delivery with an over-long key", &a, &mut problems);
+    }
+    none(problems);
+}
+
+/// The declaration is found before the reset; the defining route is looked up while the registry is cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_delivery_whose_route_look_up_meets_a_reset_is_answered_503() {
+    let Some(wc) = word_count() else { return };
+    let mut problems = Vec::new();
+    for name in BACKENDS {
+        let (mut w, probe) = spied(name, &wc).await;
+        let route = deploy_verified(&mut w);
+        let (before, look_up) = stop_at(&probe.before_defining);
+        let (st, r) = (w.st.clone(), req("POST", format!("/act/{route}"), &w.other));
+        let call = tokio::spawn(async move { now(&st, r).await });
+        tokio::time::timeout(ENDS, before).await.expect("the declaration is read").expect("the stop ran");
+        let paused = w.pause_reset().await;
+        look_up.send(()).expect("the request is still held");
+        let a = tokio::time::timeout(ENDS, call).await.expect("answered during the reset").expect("request task");
+        paused.release.send(()).expect("the wipe is still held");
+        let r = tokio::time::timeout(ENDS, paused.reset).await.expect("the reset ends").expect("reset task");
+        assert_eq!(r.status, StatusCode::OK, "[{name}] reset: {}", r.text);
+        expect_refusal(&w, "delivery", &a, RESET_DETAIL, &mut problems);
+    }
+    none(problems);
+}
