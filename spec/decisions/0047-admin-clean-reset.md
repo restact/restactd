@@ -80,9 +80,10 @@ process, delete the durable state, start the process"** — without restarting:
   write lock the reference host deliberately does not have; the residue self-heals on the next
   reset and is acceptable for an operator/demo tool. After a 500 from a failed wipe step the store
   serves either every object and `shared` value or none of them. On the filesystem store verbs,
-  schedules, grants and blobs may be partly removed; on PostgreSQL the whole wipe is one transaction.
-  The operator corrects the cause the log names, then runs the reset again or, once the objects are
-  gone, restarts the server.
+  schedules, grants and blobs may be partly removed, and the host runs only the schedules and
+  subscriptions the store still holds; on PostgreSQL the whole wipe is one transaction. The operator
+  corrects the cause the log names, then runs the reset again or, once the objects are gone, restarts
+  the server.
 - Blobs are wiped for full fresh-data-dir equivalence; bootstrap re-puts the demo/runner blobs
   from their on-disk artifacts, re-checking the `RESTACT_*_RUNNER_SHA` TCB pins — the same
   integrity guarantee as a restart. A deployment whose artifacts are absent simply comes back

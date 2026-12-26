@@ -136,17 +136,17 @@ impl Ids {
 }
 
 /// What a host is built over.
-struct Spec {
-    name: &'static str,
-    store: Arc<dyn Store>,
+pub(super) struct Spec {
+    pub(super) name: &'static str,
+    pub(super) store: Arc<dyn Store>,
     /// `Some` runs the process-isolation executor over this data directory.
-    isolated: Option<std::path::PathBuf>,
+    pub(super) isolated: Option<std::path::PathBuf>,
     /// Policy inheritance, through the test seam rather than the process environment.
-    inherit: bool,
+    pub(super) inherit: bool,
 }
 
 /// The shared parts of one PostgreSQL node; a local store makes its own.
-struct Shared {
+pub(super) struct Shared {
     coordinator: Arc<dyn crate::coordinator::Coordinator>,
     quotas: Arc<crate::quota::Quotas>,
     shared: Option<Arc<dyn crate::shared_state::SharedState>>,
@@ -190,7 +190,7 @@ impl World {
     }
 
     /// A host with nothing seeded through it.
-    fn host(spec: Spec, shared: Option<Shared>, ids: Ids, wc: &[u8]) -> World {
+    pub(super) fn host(spec: Spec, shared: Option<Shared>, ids: Ids, wc: &[u8]) -> World {
         let fault = FaultStore::new(spec.store);
         let store: Arc<dyn Store> = fault.clone();
         let shared = shared.unwrap_or_else(|| Shared {
@@ -253,7 +253,7 @@ impl World {
         }
     }
 
-    async fn seed(&self) {
+    pub(super) async fn seed(&self) {
         let r = now(&self.st, self.deploy(&self.root)).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] deploy: {}", self.name, r.text);
         let r = now(&self.st, self.declare()).await;

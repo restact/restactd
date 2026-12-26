@@ -177,11 +177,9 @@ pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: Hea
             crate::store::test_pause("RESTACT_TEST_RESET_PAUSE_DIR");
             // Look-ups that find nothing are refused from here until the reseed has ended.
             let mark = st2.reset_gate.mark();
-            st2.exec.reset()?;
-            // RegState may hold a store handle distinct from the executor's (the
-            // test harness does); clear it through its own handle — idempotent with
-            // the executor's wipe when they share one store.
-            st2.regs.clear();
+            // No schedule or subscription is written while the store is wiped, and after a wipe that fails
+            // the registry runs only what the store still holds.
+            st2.regs.wipe_under_writer(|| st2.exec.reset())?;
             Ok::<_, crate::wasm_exec::InvokeError>(mark)
         })
         .await;

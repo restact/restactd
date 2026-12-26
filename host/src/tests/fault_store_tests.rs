@@ -104,6 +104,7 @@ pub(crate) struct FaultStore {
     /// Every armed fault panics (a blocking task that dies) instead of returning `Err`.
     panic_faults: std::sync::atomic::AtomicBool,
     fail_delete_registration: std::sync::atomic::AtomicBool,
+    fail_registrations: std::sync::atomic::AtomicBool,
     fail_grant: std::sync::atomic::AtomicBool,
     fail_checkpoint: std::sync::atomic::AtomicBool,
     on_deployment_read: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
@@ -202,6 +203,7 @@ impl FaultStore {
             each_get: Mutex::new(None),
             panic_faults: std::sync::atomic::AtomicBool::new(false),
             fail_delete_registration: std::sync::atomic::AtomicBool::new(false),
+            fail_registrations: std::sync::atomic::AtomicBool::new(false),
             fail_grant: std::sync::atomic::AtomicBool::new(false),
             fail_checkpoint: std::sync::atomic::AtomicBool::new(false),
         })
@@ -434,6 +436,7 @@ impl FaultStore {
         self.fail_put_deployment.store(false, Ordering::SeqCst);
         self.fail_create_registration.store(false, Ordering::SeqCst);
         self.fail_delete_registration.store(false, Ordering::SeqCst);
+        self.fail_registrations.store(false, Ordering::SeqCst);
         self.fail_routes.store(false, Ordering::SeqCst);
         self.fail_deployments.store(false, Ordering::SeqCst);
         self.fail_wipe.store(false, Ordering::SeqCst);
@@ -512,6 +515,10 @@ impl FaultStore {
     /// Arm: `delete_registration` now fails (counted by `injected()`).
     pub(crate) fn fail_delete_registration(&self) {
         self.fail_delete_registration.store(true, Ordering::SeqCst);
+    }
+    /// Arm: `registrations` now fails (counted by `injected()`).
+    pub(crate) fn fail_registrations(&self) {
+        self.fail_registrations.store(true, Ordering::SeqCst);
     }
     /// Arm: `grant` now fails (counted by `injected()`).
     pub(crate) fn fail_grant(&self) {
@@ -984,6 +991,11 @@ impl Store for FaultStore {
         self.inner.create_registration(r, cap)
     }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
+        if self.fail_registrations.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected registrations failure"));
+        }
         self.inner.registrations()
     }
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> {

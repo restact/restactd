@@ -86,6 +86,8 @@ pub(crate) struct RegState {
     /// A runtime worker never takes it.
     writer: Mutex<()>,
     counter: AtomicU64,
+    /// Resets that have run. A create whose checks are older than the newest one stores nothing.
+    resets: AtomicU64,
     /// Per-subscription last-firing instants (the min-gap rate limit, the
     /// publish→fire→publish loop bound).
     pub(crate) sub_last_fired: Mutex<HashMap<String, std::time::Instant>>,
@@ -112,6 +114,9 @@ pub(crate) struct RegState {
     /// outside every lock, so a test can change the registry between two claims of one sweep.
     #[cfg(test)]
     pub(crate) sweep_hook: Mutex<Option<SweepHook>>,
+    /// Test seam: awaited with a new registration's id after its checks, before the writer mutex.
+    #[cfg(test)]
+    pub(crate) create_hook: Mutex<Option<SweepHook>>,
 }
 
 impl RegState {
@@ -168,6 +173,7 @@ impl RegState {
             live: RwLock::new(Arc::new(live)),
             writer: Mutex::new(()),
             counter: AtomicU64::new(0),
+            resets: AtomicU64::new(0),
             sub_last_fired: Mutex::new(HashMap::new()),
             schedules_enabled,
             min_interval_secs,
@@ -178,6 +184,8 @@ impl RegState {
             write_slots: Arc::new(crate::principal_inflight::PrincipalInflight::new(Some(DEFAULT_WRITE_CAP), None)),
             #[cfg(test)]
             sweep_hook: Mutex::new(None),
+            #[cfg(test)]
+            create_hook: Mutex::new(None),
         }
     }
 
@@ -197,6 +205,12 @@ impl RegState {
     #[cfg(test)]
     pub(crate) fn test_hold_writer(&self) -> impl Sized + '_ {
         self.writer()
+    }
+
+    /// Test seam: whether a writer could start now, asked from a hook that must not block on the mutex.
+    #[cfg(test)]
+    pub(crate) fn test_writer_is_free(&self) -> bool {
+        self.writer.try_lock().is_ok()
     }
 
     /// Test seam: insert or replace a registration as a writer would, with no store write.
@@ -347,6 +361,16 @@ impl RegWriter<'_> {
         next.remove(id);
         self.publish(next);
     }
+
+    /// Publish what the store holds. The mutex covers the read and the swap, so an older read is never published
+    /// over a later create or delete.
+    fn reload(&self) -> std::io::Result<()> {
+        let recs = self.regs.store.registrations()?;
+        let fresh: LiveMap = recs.into_iter().map(|r| (r.id.clone(), Arc::new(r))).collect();
+        self.regs.sub_last_fired.lock_safe().retain(|id, _| fresh.contains_key(id));
+        self.publish(fresh);
+        Ok(())
+    }
 }
 
 /// Record one firing's outcome on registration `id` (restact#1002): `outcome` is `ok`, `error` or
@@ -466,23 +490,36 @@ fn execute_refusal(state: &AppState, target: &str, registrant: &Principal, noun:
 }
 
 impl RegState {
-    /// The operator clean-reset (ADR-0047): delete every registration from THIS
-    /// RegState's store and clear the live registry + the per-subscription
-    /// rate-limit memory. Deletes via its own store handle — tests give RegState
-    /// a store distinct from the executor's; in production both are the same
-    /// store, where this is idempotent with `Store::wipe_all`. The firing loops
-    /// re-read `live` each sweep/delivery, so no loop restart is needed.
-    pub(crate) fn clear(&self) {
-        // Rows and live entries go under the writer mutex, as in DELETE, so a schedule
-        // sweep's claim (which holds it too) cannot write a row back after the reset.
-        {
-            let w = self.writer();
+    /// The registry's part of the operator clean-reset (ADR-0047): `wipe` runs under the writer mutex, so no row is
+    /// written during it. A failed wipe leaves the registry as the store holds it, or unchanged if unreadable.
+    pub(crate) fn wipe_under_writer<T, E>(&self, wipe: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let w = self.writer();
+        // Counted before and after: a create that read the count before or during the wipe is refused, also
+        // when the wipe panics.
+        self.resets.fetch_add(1, Ordering::Relaxed);
+        let wiped = wipe();
+        self.resets.fetch_add(1, Ordering::Relaxed);
+        if wiped.is_ok() {
+            // Rows are deleted through this handle too: tests give the registry a store apart from the executor's.
             for id in w.current().keys() {
                 let _ = self.store.delete_registration(id);
             }
             w.publish(LiveMap::new());
+            self.sub_last_fired.lock_safe().clear();
+        } else if let Err(e) = w.reload() {
+            // Keeping them fires nothing the store does not hold: each firing checks its row.
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "the registrations could not be read after a failed reset; the ones in memory stay until the next reload: {e}"
+            );
         }
-        self.sub_last_fired.lock_safe().clear();
+        wiped
+    }
+
+    /// Test seam: the registry's part of a reset whose wipe succeeds.
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        let _ = self.wipe_under_writer(|| Ok::<(), ()>(()));
     }
 
     /// Reconcile the live registry from the shared store (ADR-0050 cross-node control
@@ -490,29 +527,17 @@ impl RegState {
     /// `restact_registrations`; this node's registration LISTEN loop calls this so its
     /// `live` set converges. Without it a schedule registered on a peer is invisible here
     /// (it can't fail over to this node). Best-effort — a store error leaves `live`
-    /// unchanged and is logged. Drops the rate-limit memory of any subscription that no
-    /// longer exists.
+    /// unchanged and is logged.
     // Driven by the PostgreSQL registration listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn reload_from_store(&self) {
-        // The writer mutex is held from before the store read through the swap (read-your-writes,
-        // as the verb registry applies it): a create or delete persists, then publishes under the
-        // same mutex, so a reload that read earlier cannot swap an older snapshot over it.
-        let w = self.writer();
-        let recs = match self.store.registrations() {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(
-                    target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-                    "{} reload_failed err={e}",
-                    crate::telemetry::facade::LOG_PG_REGISTRATIONS
-                );
-                return;
-            }
-        };
-        let fresh: LiveMap = recs.into_iter().map(|r| (r.id.clone(), Arc::new(r))).collect();
-        self.sub_last_fired.lock_safe().retain(|id, _| fresh.contains_key(id));
-        w.publish(fresh);
+        if let Err(e) = self.writer().reload() {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "{} reload_failed err={e}",
+                crate::telemetry::facade::LOG_PG_REGISTRATIONS
+            );
+        }
     }
 }
 
@@ -630,6 +655,8 @@ async fn create_registration(
     };
     let owner = principal.label().to_string();
     let registrant = registrant_principal(&owner);
+    // Read before the checks below: a reset that runs after them refuses the create at the writer mutex.
+    let resets = state.regs.resets.load(Ordering::Relaxed);
     if let Err(resp) = validate_target_shape(&state, &target, noun) {
         return *resp;
     }
@@ -776,6 +803,13 @@ async fn create_registration(
         target_owner,
         outcome: Default::default(),
     };
+    #[cfg(test)]
+    {
+        let hook = state.regs.create_hook.lock_safe().clone();
+        if let Some(h) = hook {
+            h(rec.id.clone()).await;
+        }
+    }
     // The cap count, the store write, the publish, the peer notify and the audit line are one step on
     // the blocking pool, so a dropped request still completes and logs it once. The writer mutex makes the
     // count and the publish atomic, so concurrent creates cannot both pass at cap minus one. A create already
@@ -784,18 +818,23 @@ async fn create_registration(
     // The count only covers this node: on a store shared by several nodes the database decides the
     // cap in the write's own transaction, so a peer this node has not heard from cannot be exceeded.
     let (st, r, noun_s) = (state.clone(), rec.clone(), noun.to_string());
-    let done = crate::invoke::run_store_blocking(move || -> Result<bool, std::io::Error> {
+    // `None`: a reset ran since the checks. `Some(false)`: the owner is at the cap.
+    let done = crate::invoke::run_store_blocking(move || -> Result<Option<bool>, std::io::Error> {
         let _slot = write_slot;
         let owned = |live: &LiveMap| live.values().filter(|x| x.kind == r.kind && x.owner == r.owner).count();
         if owned(&st.regs.snapshot()) >= cap {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let w = st.regs.writer();
+        // The reset may have removed what the checks read (ADR-0047).
+        if st.regs.resets.load(Ordering::Relaxed) != resets {
+            return Ok(None);
+        }
         if owned(&w.current()) >= cap {
-            return Ok(false);
+            return Ok(Some(false));
         }
         if !st.regs.store.create_registration(&r, cap)? {
-            return Ok(false);
+            return Ok(Some(false));
         }
         w.insert(r.clone());
         drop(w);
@@ -803,7 +842,7 @@ async fn create_registration(
         // schedule/subscription is known cluster-wide and can fail over.
         st.coordinator.notify_registration_change();
         crate::access_log("POST", &format!("/act/{noun_s}"), &r.owner, StatusCode::CREATED);
-        Ok(true)
+        Ok(Some(true))
     })
     .await
     .unwrap_or_else(|e| {
@@ -814,8 +853,9 @@ async fn create_registration(
         )))
     });
     match done {
-        Ok(true) => {}
-        Ok(false) => return cap_reached_problem(cap, noun),
+        Ok(Some(true)) => {}
+        Ok(Some(false)) => return cap_reached_problem(cap, noun),
+        Ok(None) => return crate::admin::reset_refusal(noun),
         // The raw store error can carry an absolute data-dir path and an operator remediation
         // ("restore … from a backup"); neither belongs in a caller-facing response body, so it takes
         // the generic-body treatment `management.rs`'s deploy paths have.

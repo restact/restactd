@@ -108,6 +108,9 @@ pub(crate) mod property_overlap_tests;
 /// The work and time declaration resolution takes beside many other verbs.
 #[cfg(test)]
 pub(crate) mod property_resolution_cost_tests;
+/// What a failed reset leaves of the registrations and the event history.
+#[cfg(test)]
+mod reset_leftover_tests;
 /// Requests are refused while a reset clears and wipes.
 #[cfg(test)]
 mod reset_readiness_tests;

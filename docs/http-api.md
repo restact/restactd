@@ -1718,8 +1718,10 @@ within 10 s, or the cap is `0` (unbounded) or above `4294967295` (more than it c
 `503` with a detail that says the reset changed nothing; a timeout can be run again, and the unbounded cap needs
 `RESTACT_MAX_WASM_INFLIGHT` between 1 and `4294967295` first. Once the running invocations have
 drained, and until the reset returns, an ownership move other than a dry run, and a property write or a verb removal
-that would store something, answer `503` `unavailable` with `Retry-After: 1`. A schedule, a subscription or a
-delegation grant whose creation overlaps the reset can remain afterwards, as if it had been created just after it.
+that would store something, answer `503` `unavailable` with `Retry-After: 1`. A schedule or subscription that is still being
+created when the wipe starts answers `503` `unavailable` with `Retry-After: 1` and is not stored. A delegation grant
+whose creation overlaps the reset, or a schedule or subscription created after the wipe while the reset still runs, can
+remain afterwards, as if it had been created just after it.
 
 The reset takes the compile scheduler's priority lease after the drain and before it wipes
 anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it
