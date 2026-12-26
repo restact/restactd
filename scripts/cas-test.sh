@@ -13,6 +13,7 @@
 #   Group 2 (open, atomic-invocation):  ADR-0046 discard-on-trap, read-your-writes, set-at-if refused, @x refused,
 #                                       per-verb commit in a call tree;
 #   Group 3 (HS256, conditional):       policy-inheritance flag-off, self-path runs_as=owner,
+#                                       runs_as + invoker kept over a code write and a rollback,
 #                                       ADR-0127 put-null-removes + object-remove (Wasm/JS/Py) + restart persistence,
 #                                       object-parity (prop: check, inherited bound get, read-set holder,
 #                                       ADR-0136 typed values, U+0000 refusal, 65536 doc ceiling,
@@ -645,6 +646,24 @@ refused_write_matrix() { # refused_write_matrix <inproc|isolation> <conditional|
   fi
   code "[$p] ...the child's later foreign write never lands" 404 "$B/act/$o-late"
 
+  # A write-once refusal found only at commit: the verb it composes sets the property and commits first.
+  o="$p/late"
+  rw_deploy "$p" "$p/%7Bid%7D:first" text/javascript 'function invoke(i){ obj.set("once","first"); obj.set("child","1"); return "ok"; }'
+  rw_deploy "$p" "$p/%7Bid%7D:late" text/javascript "function invoke(i){ obj.set(\"mine\",\"1\"); obj.set(\"once\",\"late\"); compose(\"$o:first\", \"\"); return \"unaware\"; }" "calls=$o:first&$WALL"
+  rw_call "[$p] a final refusal found at commit answers 409" 409 '"restact_code":"property-final"' -X POST --data-binary go "$B/act/$o:late"
+  body  "[$p] ...the first commit's value stays" '"once":"first"' "$B/act/$o"
+  body  "[$p] ...and so does its other write" '"child":"1"' "$B/act/$o"
+  nbody "[$p] ...the refused frame's own write is dropped" '"mine"' "$B/act/$o"
+
+  # The same for a shared property, whose value is stored with the definition.
+  o="$p/sf/x"
+  rw_deploy "$p" "$p/sf/%7Bid%7D:first" text/javascript 'function invoke(i){ obj.set("seal","first"); return "ok"; }'
+  rw_deploy "$p" "$p/sf/%7Bid%7D:seen" text/javascript 'function invoke(i){ return "seal=" + obj.get("seal"); }'
+  rw_deploy "$p" "$p/sf/%7Bid%7D:late" text/javascript "function invoke(i){ obj.set(\"seal\",\"late\"); compose(\"$o:first\", \"\"); return \"unaware\"; }" "calls=$o:first&$WALL"
+  code "[$p] declare a shared final property" 204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"seal","scope":"shared","final":true,"acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/sf/%7Bid%7D:late/props"
+  rw_call "[$p] a shared final refusal found at commit answers 409" 409 '"restact_code":"property-final"' -X POST --data-binary go "$B/act/$o:late"
+  rw_call "[$p] ...the first commit's shared value stays" 200 'seal=first' -X POST --data-binary go "$B/act/$o:seen"
+
   # Dropped writes fire no hook; the same write, not refused, does.
   HOOK_RW='function invoke(i){ obj.setAt("rwhit-"+obj.path().split("/").join("-"),"hit","1"); return "ok"; }'
   o="$p/h1"; rw_seed "$p" "$o"
@@ -673,6 +692,16 @@ keyed_refusal_matrix() {
   code "[$p] open the gate" 204 "${A[@]}" -X PUT -H "$JA" -d '{"shut":"0"}' "$B/act/$o-gate"
   rw_call "[$p] its replay answers the stored refusal" 409 'property-final' "${A[@]}" -X POST -H "Idempotency-Key: $p-key" --data-binary go "$B/act/$o:keyed"
   rw_call "[$p] control: a new key runs the verb again" 200 'done' "${A[@]}" -X POST -H "Idempotency-Key: $p-key2" --data-binary go "$B/act/$o:keyed"
+
+  # An `acl` refusal found only at commit: the verb it composes changes whom `prop:keeper` names and commits first.
+  o="$p/late"
+  code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"keeper":"alice"}' "$B/act/$o"
+  code "[$p] deploy hand" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.set("keeper","bob"); return "ok"; }' "$B/act/modules?verb=$p/%7Bid%7D:hand&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy late" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ obj.set(\"mine\",\"1\"); obj.set(\"kept\",\"1\"); compose(\"$o:hand\", \"\"); return \"unaware\"; }" "$B/act/modules?verb=$p/%7Bid%7D:late&kind=action&lang=text/javascript&calls=$o:hand&$WALL"
+  code "[$p] declare kept" 204 "${A[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"kept","acl":{"read":["public"],"write":["prop:keeper"]}}]}' "$B/act/$p/%7Bid%7D:late/props"
+  rw_call "[$p] an acl refusal found at commit answers 403" 403 '"restact_code":"forbidden"' "${A[@]}" -X POST --data-binary go "$B/act/$o:late"
+  body  "[$p] ...the first commit's write stays" '"keeper":"bob"' "${A[@]}" "$B/act/$o"
+  nbody "[$p] ...the refused frame's own write is dropped" '"mine"' "${A[@]}" "$B/act/$o"
 }
 
 # ---- Group 3 & 4 helpers: Remove (ADR-0127) + Object Parity + Atomic Inherit --------------------
@@ -1921,6 +1950,42 @@ group_2() { # open atomic-invocation host
   fi
 }
 
+# A code-only write, and a rollback, keep runs_as=owner and the invoker grant. cw-plain is the control.
+code_write_options_matrix() {
+  local p="$1" mark=zzownernote v1 v2 r route opts want ver hist
+  need_js "[$p] code write keeps runs_as and invoker" || return 0
+  say "[$p] a code write and a rollback keep runs_as=owner and invoker"
+  v1='function invoke(i){ var x=obj.getAt("cw/secret","note"), n=x==null?"none":String(x); return JSON.stringify({v:"v1", note:n, inv:caller.invoker()||null}); }'
+  v2="${v1/v1/v2}"
+  code "[$p] alice creates the owner-only object" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d "{\"note\":\"$mark\",\"\$policy\":{\"read\":[\"owner\"],\"write\":[\"owner\"]}}" "$B/act/cw/secret"
+  # seen_by_bob WHAT VERSION ELEVATED: which code ran, and with whose authority and grant.
+  seen_by_bob() {
+    r="$(curl -gs -X POST "${BOB_H[@]}" "$B/act/$route")"
+    want_sub "[$p] $route $1: $2 ran" "\"v\":\"$2\"" "$r"
+    if [ "$3" = yes ]; then
+      want_sub "[$p] $route $1: bob's call reads as the owner" "$mark" "$r"
+      is_pw "[$p] $route $1: the invoker is named" "$(jf inv <<<"$r")"
+    else
+      want_sub "[$p] $route $1: control, bob reads nothing of alice's" '"note":"none"' "$r"
+      want_sub "[$p] $route $1: control, no invoker" '"inv":null' "$r"
+    fi
+    same_val "[$p] $route $1: the descriptor" "$want" "$(curl -gs "${ALICE_H[@]}" "$B/act/$route/meta" | jq -c '.verb|[.runsAs,.invoker]')"
+  }
+  for route in cw-owned:run cw-plain:run; do
+    case "$route" in
+      cw-owned:*) opts='&runs_as=owner&invoker=1'; want='["owner",true]'; ver=yes ;;
+      *) opts=; want='[null,null]'; ver=no ;;
+    esac
+    code "[$p] alice deploys $route" 201 -X POST "${ALICE_H[@]}" -H 'Content-Type: text/javascript' --data-binary "$v1" "$B/act/modules?verb=$route&kind=action&lang=text/javascript&exec=public&$WALL$opts"
+    seen_by_bob "as deployed" v1 "$ver"
+    code "[$p] alice replaces the code of $route" 204 -X PUT "${ALICE_H[@]}" -H 'Content-Type: text/javascript' --data-binary "$v2" "$B/act/$route/code"
+    seen_by_bob "after a code PUT" v2 "$ver"
+    hist="$(curl -gs "${ALICE_H[@]}" "$B/act/$route/history" | jq -c '.history[0]|{sha256,sourceSha256,sourceMediaType}')"
+    code "[$p] alice rolls $route back" 204 -X POST "${ALICE_H[@]}" -H "$JA" -d "$hist" "$B/act/$route/rollback"
+    seen_by_bob "after a rollback" v1 "$ver"
+  done
+}
+
 group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object-parity
   tokens
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional; then
@@ -1943,6 +2008,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
       is_pw "[rao] bob unswitched reads pairwise id" "$(jf as <<<"$rp")"
       differ_val "[rao] control: bob unswitched differs from owner" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
     fi
+    code_write_options_matrix "inproc"
     remove_matrix "inproc"
     keyed_refusal_matrix "inproc-conditional"
     hidden_cap_matrix "inproc"
@@ -1956,6 +2022,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     object_parity_suite "inproc/conditional" RESTACT_CONSISTENCY=conditional
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process; then
+    code_write_options_matrix "isolation"
     remove_matrix "isolation"
     keyed_refusal_matrix "isolation-conditional"
     hidden_cap_matrix "isolation"

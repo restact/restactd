@@ -17,10 +17,7 @@ summary: >-
 ADR-0046, ADR-0127, ADR-0156, ADR-0157, ADR-0158, ADR-0199. **Relates to:** ADR-0023, ADR-0035, ADR-0039, ADR-0087, ADR-0116,
 ADR-0143, ADR-0147, ADR-0151, ADR-0152, ADR-0159, ADR-0161, ADR-0162, ADR-0187.
 
-`wit/` gains four functions in `interface object`. This is additive under ADR-0116 and was approved by Nathan Byrd on
-2026-12-19. The x-restact `featureToken` enum gains `object-delete`, approved by Nathan Byrd on 2026-12-20.
-
-Amended by [ADR-0217](0217-an-object-delete-does-not-remove-an-elevated-verb.md): `object-binding` answers `409`, not `422`.
+`wit/` gains four functions in `interface object`. This is additive under ADR-0116. The x-restact `featureToken` enum gains `object-delete`.
 
 ## Context
 
@@ -46,9 +43,9 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - `remove-bytes()` and `remove-bytes-at(path)` ride the existing `object-binary-write`.
   - A host without `object-delete` refuses a component that imports either delete function at upload: 403
     `disallowed-import`, from the link check, as for every unsupported import.
-  - The reference host has no off-switch, as for `object-remove` (ruled 2026-12-20).
+  - The reference host has no off-switch, as for `object-remove`.
   - `NativeCtx` gains the four methods (ADR-0052), and both script runners and `restact-sdk` expose them; the script tiers get `remove-bytes`
-    although `set-bytes` is exempt for them (ruled 2026-12-20).
+    although `set-bytes` is exempt for them.
 - **D2. One delete body.**
   - The data-plane `DELETE`, the secrets mount delete and every verb delete run `object_delete_locked`.
   - Its `cascade: bool` becomes a mode:
@@ -67,10 +64,10 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - The detail is fixed and names no verb.
   - Under `implicit`, the data plane does not cascade, and the verb delete leaves verbs as the data plane does.
   - The `CODES` row of `object-binding` is `409`, as the Objects draft says, so a verb that propagates the refusal
-    answers `409` (amended 2026-12-22, ADR-0217).
+    answers `409` (ADR-0217).
 - **D4. Check order.** Each step answers as the data plane's equivalent:
   1. the `object` grant (`forbidden`), then function purity (`forbidden-side-effect`);
-  2. for `delete-at`: the path cap, then addressability (`forbidden` for empty, `@`, or a secrets-mount path, ruled 2026-12-20);
+  2. for `delete-at`: the path cap, then addressability (`forbidden` for empty, `@`, or a secrets-mount path);
   3. the invocation write scope (ADR-0187);
   4. a path this frame already deleted (`not-found`);
   5. under the object lock: existence (`not-found`); delete authority and anchor authority (`forbidden`, or
@@ -83,16 +80,20 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - **D5. Commit timing.**
   - `delete()` is buffered with the bound object's writes. It is decided at the call against the invocation's view,
     so the verb can handle a refusal, and decided again at commit under the object lock. A commit-time refusal fails
-    the invocation, and none of the frame's bound or shared writes commit (ruled 2026-12-20). Only the bound
+    the invocation, and none of the frame's bound or shared writes commit. Only the bound
     object's own, non-shared members are closed by the delete; the verb's `shared` members stay writable.
   - `delete-at` commits at the call at the `conditional` level, as `set-at` does. A trap afterwards does not restore
     the object. `delete-at` of the bound object is `delete()`.
   - At `atomic-invocation`, and in every HTTP frame (ADR-0161 D9), both join the write set and commit all-or-nothing
     with it. The store batch (ADR-0184) gains delete operations on Mem, Fs and PostgreSQL. `onDelete` boundaries and
-    tombstones are recorded before the batch; hooks fire after it (ruled 2026-12-20: the delete joins the write set; the alternative, refusal with
-    `unsupported-consistency` in atomic frames, was not taken).
-  - A discarded atomic write set that held a delete answers `409 conflict` (nothing commits, the object remains, no
-    `onDelete` fires), where a put-only discarded set keeps ADR-0046's silent discard (ruled 2026-12-20).
+    tombstones are recorded before the batch; hooks fire after it (the alternative, refusal with
+    `unsupported-consistency` in atomic frames, was rejected).
+  - At commit the deletes are decided again first, and a refused one answers with its own code. A property write or
+    removal that a declared `final` or `acl` refuses answers `409 property-final` or `403 forbidden`, and one whose
+    property moved between `instance` and `shared` during the call answers `503 unavailable` (ADR-0046). In each case
+    nothing commits.
+  - A write set that ADR-0046 would discard silently (`$policy`, a size cap, the creation gate) answers `409 conflict`
+    when it held a delete: nothing commits, the object remains, and no `onDelete` fires.
 - **D6. Reads after a delete.**
   - After the frame's own delete of a path, `get`, `get-at`, `get-bytes` and `get-bytes-at` answer as for a free
     path.
@@ -103,7 +104,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - `remove`, `remove-at`, `remove-bytes(-at)` and a second delete answer `not-found`.
 
   A pending create that the frame deletes is cancelled: nothing is stored, and no event fires. The rule is the same at
-  both levels and on both backends (ruled 2026-12-20).
+  both levels and on both backends.
 - **D8. `remove-bytes`.**
   - Authorized and refused as `set-bytes` (`blob_write_gate`). `not-found` where no object is stored, and then also
     for a non-reader.
@@ -124,7 +125,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
     unconditionally. The Events draft's auto-publish rule, which names `delete`/`delete-at` for a
     `targeted-invalidation` server, adds nothing here. This host withholds `targeted-invalidation` under process
     isolation and still publishes.
-  - An effective `remove-bytes` publishes `onChange` and fires its hook, as ADR-0157 does for a binary write (ruled 2026-12-20; one switch, `remove_bytes_announces`).
+  - An effective `remove-bytes` publishes `onChange` and fires its hook, as ADR-0157 does for a binary write (one switch, `remove_bytes_announces`).
   - A refused delete, a trapped invocation, a cancelled pending create and a no-op removal fire and publish nothing.
 - **D10. Both backends.**
   - The executor carries the resolved binding mode, defaulting to `strict` so a missing setting can only refuse more.
@@ -135,28 +136,26 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - The host's own worker `onDelete` is never dropped (ADR-0143 D2): over budget, with a bad read set or in a reply
     whose events are not allowed, it is recorded with a deny-all read set and one gap. A gap on a deleted topic
     reaches only principals the delete's read set admits (extends ADR-0159 D4 to the gap). The worker's own post-delete `onCreate` is kept (refines
-    ADR-0156 D8). A run's own `pending` mark withholds its other events, not its `onDelete` (ADR-0158, amended
-    2026-12-23).
+    ADR-0156 D8). A run's own `pending` mark withholds its other events, not its `onDelete` (ADR-0158).
   - `RESTACT_OBJECT_BINDING` reaches a worker as its resolved value, and a worker without a valid one refuses to
     start.
 - **D11. Native verbs.** `object-binding` joins `HOST_TRACKED_CODES`, so a native verb cannot forge it.
-- **D12. An anonymous runs-as caller** is decided by policy alone, as `remove-at` (ruled 2026-12-20).
+- **D12. An anonymous runs-as caller** is decided by policy alone, as `remove-at`.
 
-## Amendments
+## What this changes in earlier ADRs
 
 - **ADR-0030.** Under `strict`, an object to which a definition is anchored cannot be deleted by a verb. Only a
   data-plane `DELETE`, which cascades, removes it. The cascade is unchanged.
-- **ADR-0046.** The atomic write set holds deletes as well as puts. A discarded set that held a delete answers `409
-  conflict`; a put-only set stays silent (2026-12-20).
+- **ADR-0046.** The atomic write set holds deletes as well as puts. A set that is otherwise
+  discarded silently answers `409 conflict` when it held a delete (D5).
 - **ADR-0156.** D8: the worker's own post-delete `onCreate` is kept.
 - **ADR-0127.** The reserved-tombstone refusal exempts the three blob keys tombstoned together by `remove-bytes`.
 - **ADR-0157.** A binary-value removal publishes `onChange` like a binary write.
 - **ADR-0158.** D11's pending marks cover a tombstone written in a worker, and the host's own worker `onDelete` is
   never dropped: it is recorded with a deny-all read set and one gap when it is over budget, its read set is bad or
   the reply's events are not allowed.
-- **ADR-0199.** D6's "No verb capability deletes an object today" no longer holds. The verb delete calls the same
-  body, so D1-D4 apply to it unchanged, and the governing-anchor check counts creates pending in the same atomic
-  frame. A discarded set holding a delete answers 409.
+- **ADR-0199.** The verb delete calls the same body as `DELETE` (D6), so D1-D4 apply to it unchanged, and the governing-anchor check counts creates pending in the same atomic
+  frame. A set discarded silently answers 409 when it holds a delete (D5).
 - **ADR-0152.** No change of rule: a verb delete or `remove-bytes` follows D3 (D8 above).
 
 ## Alternatives considered
@@ -169,12 +168,12 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - **A separate verb-side delete implementation.** Rejected: two bodies drift. ADR-0199 D6 asks for one.
 - **Refusing delete in atomic and HTTP frames (ATOMIC-2).**
   - Cheaper: no store change, and the `unsupported-consistency` row of the core draft covers it.
-  - Rejected (2026-12-20), because an HTTP verb, the natural handler of a `DELETE`, could never delete, and an
+  - Rejected, because an HTTP verb, the natural handler of a `DELETE`, could never delete, and an
     `atomic-invocation` host would advertise a feature it refuses in practice.
 - **Re-creating the object on a write after a delete in the same frame.**
   - Consistent with a data-plane `DELETE` followed by a `PUT`.
-  - Deferred (2026-12-20): every commit path would carry an `onDelete`, an `onCreate` and the creation rules for one key.
-  - Lifting the `conflict` later is additive. Tracked by no issue yet; the ruling is that no re-creation is offered.
+  - Deferred: every commit path would carry an `onDelete`, an `onCreate` and the creation rules for one key.
+  - Lifting the `conflict` later is additive. Tracked by no issue yet; no re-creation is offered.
 - **Checking a delete only at commit.** Rejected: the guest could not see or handle a refusal, and the draft gives
   `delete` the data plane's answers.
 - **A synchronous "publish boundary" frame from the worker.**
@@ -182,7 +181,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - Rejected for now: it is a new frame type (ADR-0180). See Residual risk.
 - **Treating `remove-bytes` on an object without a binary value as `not-found`.** Rejected by the draft: it
   succeeds and changes nothing.
-- **An operator off-switch for `object-delete`.** Not added, following `object-remove` (ruled 2026-12-20). It would cost an env
+- **An operator off-switch for `object-delete`.** Not added, following `object-remove`. It would cost an env
   variable, a `check_imports` gate, a call-time refusal and a worker hand-over.
 
 ## Consequences
@@ -192,10 +191,8 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - Under `strict`, a verb cannot delete the object it is bound to by an exact or anchored definition. It can delete
   records reached through a pattern, e.g. `notes/42` under `notes/{id}:archive`.
 - A verb cannot delete and re-create an object in one invocation.
-- `object-binding` answers `409` (amended 2026-12-22, ADR-0217).
+- `object-binding` answers `409` (ADR-0217).
 - The atomic batch gains deletes on every store, a store-trait change carried by every wrapper.
-- `wit/` changed, so the wasm-runner calibration is folded once by the coordinator on an integration branch;
-  `check-calibration-inputs` stays red on this change until then.
 
 ## Channel reach
 

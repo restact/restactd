@@ -11,15 +11,8 @@ summary: >-
 **Status.** Accepted 2026-11-08 by Chris Byrd. Proposed 2026-11-04. Amends [ADR-0045](0045-schedules-and-subscriptions.md). Later work on the
 registration representation extends this record.
 
-**Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md) D15.** A firing of an HTTP verb that answers 400 or more is an
-`error` firing recorded with the code the composition table maps the status to (`invalid-input`, `forbidden`,
-`not-found` or `conflict`).
-
-**Amended by [ADR-0214](0214-failure-detail-for-code-writers.md) on 2026-12-22.** D3: an exception a script does not catch
-is recorded as `script-error`, a host code since that ADR, not as `application-error`.
-
-A registrant could not tell a schedule that works from one that has failed every run since it was made.
-The record now says how the last firing went.
+Without this a registrant cannot tell a schedule that works from one that has failed every run since it was
+made. The record says how the last firing went.
 
 ## Decisions
 
@@ -39,12 +32,16 @@ rendered only when `last_fired > createdAt`. A firing in the creation second wou
 
 **D2. What each outcome means.** `error`: the target ran and failed, or the firing task itself failed
 (`internal`). `skipped`: the server refused the firing before the target ran, for quota (`quota`) or delegation
-(`delegation-bound`). A quota the target meets while running is an `error`. A firing that is dropped because
+(`delegation-bound`). A quota the target meets while running is an `error`. A firing of an HTTP verb that answers
+400 or more is an `error` with the code the composition table maps the status to (`invalid-input`, `forbidden`,
+`not-found` or `conflict`; [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md) D15). A firing that is dropped
+because
 the pool is full, or whose registration was deleted while it waited, is not an outcome and records nothing.
 
 **D3. A fixed vocabulary, no text.** `lastError.code` is decided after the error mapping, by one function. A code
-the draft registers (and `trap`) is kept. A failure that arose in the verb with another code, whether a guest's own
-code (as a guest error, a worker's remote error or a refusal) or a script runtime error, is `application-error`.
+the draft registers (and `trap`) is kept. An exception a script does not catch is `script-error`, a host code
+([ADR-0214](0214-failure-detail-for-code-writers.md)). A failure that arose in the verb with another code (a
+guest's own code, as a guest error, a worker's remote error or a refusal) is `application-error`.
 Every other host-side failure (a store error, an unavailable secrets backend, the egress and secret codes, a failed
 firing task) is `internal`. No message or detail is stored, so nothing a guest wrote can reach a record, a list or the
 store.
@@ -70,8 +67,8 @@ land after an `ok` that wrote nothing; the ordering rule is a SHOULD for that re
 recorded a firing yet, so a client treats every member as optional; the token tells it the members will appear. A host
 advertises it, and only alongside `schedules` or `verb-subscriptions`.
 
-**D8. Strict registration bodies.** `POST /v1/schedules` accepts `target` and `intervalSeconds`;
-`POST /v1/subscriptions` accepts `target`, `topic` and `event`. An unknown member (including every host-owned one:
+**D8. Strict registration bodies.** `POST /act/schedules` accepts `target` and `intervalSeconds`;
+`POST /act/subscriptions` accepts `target`, `topic` and `event`. An unknown member (including every host-owned one:
 `id`, `createdAt`, `lastFiredAt`, `lastOutcome`, ...) or a member of the wrong type is `400 invalid-input`, and nothing
 is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and `DELETE`,
 names neither `PUT` nor `PATCH`, and may name others (the host sends `GET, HEAD, DELETE, OPTIONS`, the item's one method

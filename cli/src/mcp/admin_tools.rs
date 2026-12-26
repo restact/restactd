@@ -201,7 +201,7 @@ pub(crate) fn tools_for(
     let mut out = vec![
         read_tool(
             GET_VERB,
-            "Reads a verb: GET <object>:<verb>/meta passed through (`route`, `verb` = the discovery descriptor, `owner`, `grants`, `limits`, `sourceMediaType` for a source verb, `paused` while a paused hook, and `boundVia`, the actor id (the delegated session that acted; never a grant id), when the verb's elevated binding was made by a delegated session), its `policy` (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error) and `props` (GET <object>:<verb>/props: the data properties with their defaults and ACLs; `propsUnreadable` names the HTTP status when it cannot be read). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to RESTACT_MCP_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props).",
+            "Reads a verb: GET <object>:<verb>/meta passed through (`route`, `verb` = the discovery descriptor, `owner`, `grants`, `limits`, `sourceMediaType` for a source verb, `paused` while a paused hook, and `boundVia`, the actor id (the delegated session that acted; never a grant id), when the verb's elevated binding was made by a delegated session), its `policy` (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error) and `props` (GET <object>:<verb>/props: the data properties with their defaults and ACLs; `propsUnreadable` names the HTTP status when it cannot be read), read only when the host advertises `data-properties`. A `meta` member already named `policy` or `props` is kept and the read lands under `policyFacet` or `propsFacet`; the other members the bridge adds (`reachable`, `policyUnreadable`, `propsUnreadable`, `source`, `etags`) replace a `meta` member of the same name. With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to RESTACT_MCP_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props).",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -351,7 +351,7 @@ pub(crate) fn tools_for(
         ));
         out.push(write_tool(
             SET_VERB_PROPS,
-            "Replaces a verb's declared data properties (PUT <object>:<verb>/props) with the array you give; send the whole list.",
+            "Replaces a verb's declared data properties (PUT <object>:<verb>/props) with the array you give; send the whole list. Leaving out a property that is shared or not readable by public is refused while objects it may cover are stored.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),

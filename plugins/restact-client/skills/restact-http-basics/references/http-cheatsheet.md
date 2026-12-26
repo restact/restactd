@@ -68,7 +68,8 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   `conflict` code the status names.
 - **Over MCP** (`/mcp` facet, `restact mcp` bridge): the tool result is `{status, location?, body?}`; read
   `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN". The facet checks a presented
-  credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result. Send
+  credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result. A plain verb's
+  JSON result is `structuredContent` itself: any JSON value on MCP `2026-07-28`, an object only on an older revision (else read the text). Send
   `Mcp-Session-Id` and `MCP-Protocol-Version` at most once each: a repeat is a `400`. An argument a built-in tool's
   schema does not list is refused and nothing runs: a `400` `invalid-input` tool error at `/mcp`, JSON-RPC `-32602` from the
   bridge. `idempotency_key` is an argument of the bridge's `call_action`, `put_object` and `delete_object` only. A tool that takes no arguments ignores
@@ -84,7 +85,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 |---|---|---|
 | Write object data | `PUT /act/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /act/<obj>` | properties the caller may read; no stored data → `404` |
-| Delete object | `DELETE /act/<obj>` | under `strict` binding cascades to anchored verbs; `409` `object-binding` while one runs as its owner or has the invoker grant; `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses while any verb would go |
+| Delete object | `DELETE /act/<obj>` | under `strict` binding cascades to anchored verbs; `409` `object-binding` while one runs as its owner or has the invoker grant, or, with objects stored below, has a `shared` or not publicly readable data property (declare it open first); `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses while any verb would go |
 | Binary value | `PUT /act/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`); any verb removes one with `remove-bytes`; a verb deletes an object with `delete`/`delete-at` (`object-delete`) |
 | List objects | `GET /act?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`); a short or empty page can still carry `nextPageToken`, so go on until there is none; `504` `timeout` past the request deadline |
 | List under a prefix | `GET /act?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
@@ -96,7 +97,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 Rules that bite:
 - A query name the request does not take is `400`. Plain `GET`/`PUT`/`DELETE` take none; `?meta=policy` takes `raw` too;
   a stream takes `scope` and `after`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
-  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` of an object (check the feature token first); on `…:verb/code` and the other verb properties it is `400`.
+  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` of an object (check the feature token first). `…:verb/code` and the other verb properties take no parameter at all: any is `400` and nothing changes.
 - The first writer becomes `$owner`. By default anyone can read and only
   the owner can write or delete. Undeclared properties follow the effective
   object policy. Set `$policy.read` to keep data private.
@@ -181,5 +182,5 @@ like any request.
 | Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /act/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /act/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
-| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when running invocations do not drain in 10 s or the host is busy compiling, nothing was changed, so run it again (always `503` when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above `4294967295`); from its clear until its wipe ends, other requests (not the probes, discovery or `/openapi.json`) and a listing, `?meta` read or subscription still running get `503` `Retry-After: 1`; on PostgreSQL stop the other nodes and have no management writes in flight) |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when running invocations, property writes, verb removals or ownership moves do not end in 10 s, or the host is busy compiling, nothing was changed, so run it again (always `503` when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above `4294967295`); `500` when the wipe fails (the reason is in the server log only; on the filesystem store every object is then still there or every one is gone); from its clear until its wipe ends, other requests (not the probes, discovery or `/openapi.json`) and a listing, `?meta` read or subscription still running get `503` `Retry-After: 1`; on PostgreSQL stop the other nodes and have no management writes in flight) |
 | Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

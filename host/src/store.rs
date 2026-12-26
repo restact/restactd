@@ -8,12 +8,17 @@
 
 use crate::object_log::{self, Change};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -43,10 +48,7 @@ pub const UNMATCHABLE_OWNER: &str = "\u{0}non-string-owner";
 pub fn value_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
-        other => crate::canonical_json::canonical_json(other)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default(),
+        other => crate::canonical_json::canonical_json(other),
     }
 }
 
@@ -55,7 +57,7 @@ pub fn value_text(v: &serde_json::Value) -> String {
 pub fn value_size(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::String(s) => s.len(),
-        other => crate::canonical_json::canonical_json(other).map(|b| b.len()).unwrap_or(usize::MAX),
+        other => crate::canonical_json::canonical_json_len(other),
     }
 }
 
@@ -858,7 +860,7 @@ pub(crate) struct PredMatcher<'a> {
     key: &'a str,
     literal: &'a str,
     /// Canonical form of the literal read as JSON, `None` when it is not valid JSON.
-    want: Option<Vec<u8>>,
+    want: Option<String>,
 }
 
 impl<'a> PredMatcher<'a> {
@@ -866,7 +868,7 @@ impl<'a> PredMatcher<'a> {
         let want = serde_json::from_str::<serde_json::Value>(literal)
             .ok()
             .and_then(|p| crate::canonical_json::normalize_value(p).ok())
-            .and_then(|p| crate::canonical_json::canonical_json(&p).ok());
+            .map(|p| crate::canonical_json::canonical_json(&p));
         Self { key, literal, want }
     }
 
@@ -875,10 +877,7 @@ impl<'a> PredMatcher<'a> {
         match attrs.get(self.key) {
             None | Some(Value::Null) => false,
             Some(Value::String(s)) => s == self.literal,
-            Some(v) => self
-                .want
-                .as_deref()
-                .is_some_and(|w| crate::canonical_json::canonical_json(v).is_ok_and(|have| have == w)),
+            Some(v) => self.want.as_deref().is_some_and(|w| crate::canonical_json::canonical_json(v) == w),
         }
     }
 }
@@ -955,7 +954,7 @@ pub(crate) fn deadline_check(deadline: Option<std::time::Instant>) -> io::Result
 }
 
 /// The exclusive upper end of the byte range holding every string that starts with `prefix`
-/// (ADR-0028 amendment L7): drop trailing U+10FFFF characters, then replace the last
+/// (ADR-0028 L7): drop trailing U+10FFFF characters, then replace the last
 /// remaining char with the next Unicode scalar value (skipping the surrogate gap). `None`
 /// when the prefix is empty or nothing is left, meaning the range has no upper end.
 pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
@@ -1048,9 +1047,7 @@ pub(crate) fn order_key(v: Option<&serde_json::Value>) -> (u8, String) {
 }
 
 fn canon_text(v: Option<&serde_json::Value>) -> String {
-    v.and_then(|v| crate::canonical_json::canonical_json(v).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default()
+    v.map(crate::canonical_json::canonical_json).unwrap_or_default()
 }
 
 /// Total order over `(rank, text, path)` keys per D4: within a rank strings compare bytewise,
@@ -1226,14 +1223,12 @@ fn cursor_in_scope(prefix: &str, cursor: Option<&Cursor>) -> bool {
 /// case analysis on where `e` first differs from `prefix`). Since a cursor's `path`
 /// always names a real, previously-matched row (or is rejected by `cursor_in_scope`
 /// above and routed elsewhere), ranging between `prefix` and `cursor.path` can only
-/// ever visit entries that also match `prefix`.
+/// ever visit entries that also match `prefix`. A cursor past the prefix's block, which no
+/// page token holds, is cut to the block's end.
 ///
 /// **Caller contract:** only call this when [`cursor_in_scope`] holds, and — for a
 /// DESCENDING query — only when a cursor is present. Descending with NO cursor (the
-/// first page) is deliberately NOT specially handled here: finding "the last N"
-/// requires knowing where the prefix's block ends, which this fast path does not
-/// compute; that case must route to [`query_full_prefix_scan`] instead (unchanged
-/// cost from before this ADR — not a regression, just not a covered case).
+/// first page) is not handled here; it must route to [`query_full_prefix_scan`].
 ///
 /// `get_attrs` is injected so this core does not depend on either backend's storage
 /// concretely (a locked in-memory map for `MemStore`, a file read for `FsStore`).
@@ -1251,8 +1246,8 @@ fn query_path_ordered_resume(
 
     if q.descending {
         // Only reached with a cursor present (the caller contract above). Every
-        // entry in `[prefix, cursor.path)` is guaranteed (by the contiguity proof
-        // above) to start with `prefix`, so no `starts_with` re-check is needed —
+        // entry in `[prefix, cur_path)`, cut to the block's end, is guaranteed (by the
+        // contiguity proof above) to start with `prefix`, so no `starts_with` re-check is needed —
         // ranging + reversing already yields exactly the surviving prefix, in the
         // correct descending order.
         let cur_path = match q.cursor.as_ref() {
@@ -1262,7 +1257,8 @@ fn query_path_ordered_resume(
             // panic if that contract is ever violated by a future caller.
             None => return query_full_prefix_scan(index, q, get_attrs),
         };
-        let cur_path = cur_path.as_str();
+        let end = prefix_upper_bound(prefix);
+        let cur_path = end.as_deref().map_or(cur_path.as_str(), |e| e.min(cur_path.as_str()));
         let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
             deadline_check(q.deadline)?;
@@ -2400,10 +2396,18 @@ pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 /// Durable storage for verb components (content-addressed) and their deployment
 /// records. Implementations must be thread-safe.
 pub trait Store: Send + Sync {
-    /// Store component bytes under their content hash (write-once; idempotent).
+    /// Store component bytes under their content hash (written once; idempotent). Bytes already stored are not
+    /// checked: [`repair_code_blob`](Self::repair_code_blob) replaces damaged ones.
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()>;
-    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if absent. The
-    /// pin keeps a reclaim from deleting them before the row that names them commits.
+    /// Replace the bytes stored under `sha256` where a read would refuse them; sound or absent bytes are left
+    /// alone. Only for a code write naming the code its verb's stored record already names, or a runner being
+    /// registered. The default replaces nothing, for a store whose bytes cannot be damaged (memory).
+    fn repair_code_blob(&self, _sha256: &str, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if they are absent or
+    /// the stored ones are damaged: a write that succeeds means the value can be read. The pin keeps a reclaim
+    /// from deleting them before the row that names them commits.
     /// No trait default: every store and wrapper decides.
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()>;
     /// Drop every pin of `tree` (or, with `tree = None`, of the whole `scope`) and reclaim each blob left
@@ -2412,7 +2416,8 @@ pub trait Store: Send + Sync {
     /// find, or the blob is gone.
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
     /// Remove the temp files a dead worker process `pid` left half-written, in the blob directory and the
-    /// store root, which no release or reclaim visits. Called once the worker is gone. Only the filesystem
+    /// store root, which no release or reclaim visits, and from time to time those any dead writer left beside
+    /// the rows and the blob counts. Called once the worker is gone. Only the filesystem
     /// store writes through temp files.
     /// No trait default: every store and wrapper decides.
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()>;
@@ -2631,7 +2636,7 @@ pub trait Store: Send + Sync {
 
     /// Announce that a process OTHER than this one may have written the shared
     /// durable state since the last call, so any cached parse of it must be
-    /// discarded (ADR-0077 amendment 2).
+    /// discarded (ADR-0077 item 2).
     ///
     /// The one such process is an isolation WORKER (ADR-0019): under
     /// `RESTACT_ISOLATION=process` every invocation runs in a re-exec'd subprocess
@@ -3363,8 +3368,7 @@ pub struct MemStore {
     /// no usable order on its own; `query`'s path-ordered resume needs a sorted
     /// range to scan, exactly like `FsStore`'s `objects.log` index. Maintained
     /// alongside every `attrs` insert/remove; `list_objects` deliberately keeps
-    /// reading `attrs` directly and stays documented UNORDERED — this index is
-    /// consulted only by `query`.
+    /// reading `attrs` directly and stays documented UNORDERED.
     index: Mutex<BTreeSet<String>>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
@@ -3378,12 +3382,28 @@ pub struct MemStore {
     /// (timing is flaky; a call count is exact and portable).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
+    /// Index entries copied for `query` and `page_keys` (test-only).
+    #[cfg(test)]
+    index_copied: std::sync::atomic::AtomicUsize,
     /// The reclaim race hooks (test-only).
     #[cfg(test)]
     blob_gc_hooks: BlobGcHooks,
 }
 
 impl MemStore {
+    /// The indexed paths under `prefix`, copied so that the index lock is not held while attrs are read:
+    /// a delete takes the attrs lock before this one.
+    fn index_under(&self, prefix: &str) -> BTreeSet<String> {
+        let index = self.index.lock_safe();
+        let under: BTreeSet<String> = index
+            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(|p| p.starts_with(prefix))
+            .cloned()
+            .collect();
+        #[cfg(test)]
+        self.index_copied.fetch_add(under.len(), std::sync::atomic::Ordering::Relaxed);
+        under
+    }
     /// The whole batch (writes, and deletions as `None` rows) is checked, then applied, under the rows lock:
     /// no row of a refused batch lands, and a deletion moves the counts and blob references as a write of an
     /// owner-less, blob-less row would.
@@ -3818,11 +3838,11 @@ impl Store for MemStore {
     /// still visits every candidate in the prefix (the documented O(collection)
     /// case; see `Store::query`'s doc comment).
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
-        let index = self.index.lock_safe().clone();
+        let index = self.index_under(&q.prefix);
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
-        let index = self.index.lock_safe().clone();
+        let index = self.index_under(&q.prefix);
         keys_over_index(&index, q, |p| self.get_attrs(p))
     }
     fn load_rows(
@@ -3938,7 +3958,17 @@ impl Store for MemStore {
     }
 }
 
-/// Filesystem store: `blobs/<sha>.wasm` (content-addressed, write-once) plus a
+/// A step of `wipe_all` that a test makes fail.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WipeFault {
+    SetAside,
+    NewRowsDir,
+    Removal,
+    Unlist,
+}
+
+/// Filesystem store: `blobs/<sha>.wasm` (content-addressed) plus a
 /// `deployments.json` manifest. Durable across restarts (ADR-0016).
 pub struct FsStore {
     blobs_dir: PathBuf,
@@ -3969,6 +3999,8 @@ pub struct FsStore {
     /// order: this flock, then `index`.
     counts_path: PathBuf,
     index_lock_path: PathBuf,
+    /// When [`FsStore::sweep_locked_dirs`] last ran.
+    last_locked_sweep: Mutex<Option<std::time::Instant>>,
     /// The per-owner creation cap, fixed at open (`None`: no cap).
     object_cap: Option<u64>,
     /// The per-owner stored-bytes cap, fixed at open (`None`: no cap).
@@ -4029,6 +4061,9 @@ pub struct FsStore {
     /// Test instrumentation: calls to `write_counts`, so a redundant write is observed by count.
     #[cfg(test)]
     counts_writes: std::sync::atomic::AtomicUsize,
+    /// Test fault flag: when set, `write_counts` fails and the counts file keeps its old image.
+    #[cfg(test)]
+    fail_counts_write: std::sync::atomic::AtomicBool,
     /// Test fault flag: when set, the state-file write of `put_row` fails before anything lands, so a
     /// test can reach "counts moved, state file did not".
     #[cfg(test)]
@@ -4037,6 +4072,9 @@ pub struct FsStore {
     /// failed and its rollback did too".
     #[cfg(test)]
     fail_undo: std::sync::atomic::AtomicBool,
+    /// Test fault: the object path whose row a batch rollback cannot put back.
+    #[cfg(test)]
+    fail_undo_for: Mutex<Option<String>>,
     /// Test fault flag: when set, removing the shadow of a row the refused batch never wrote fails.
     #[cfg(test)]
     fail_shadow_unlink: std::sync::atomic::AtomicBool,
@@ -4058,6 +4096,9 @@ pub struct FsStore {
     /// Test-only: torn-line warnings emitted.
     #[cfg(test)]
     torn_warnings: std::sync::atomic::AtomicUsize,
+    /// Test fault: the step at which the next `wipe_all` fails.
+    #[cfg(test)]
+    wipe_fault: Mutex<Vec<WipeFault>>,
 }
 
 // ---- The object index: an append-only log and the view read from it (#2357) ----
@@ -4267,6 +4308,21 @@ pub(crate) fn read_blob(store: &dyn Store, sha256: &str, class: BlobClass) -> io
     }
 }
 
+/// Whether the bytes stored under `sha256` are damaged, so that `bytes` may replace them. `bytes` that do not hash
+/// to `sha256` never replace damaged ones: they are refused.
+pub(crate) fn blob_is_damaged(store: &dyn Store, sha256: &str, bytes: &[u8]) -> io::Result<bool> {
+    // Bounded by the new length: anything longer is not these bytes.
+    match store.get_blob_bounded(sha256, bytes.len() as u64) {
+        Ok(BlobRead::Found(_) | BlobRead::Missing) => return Ok(false),
+        Err(e) if !is_blob_integrity_fault(&e) => return Err(e),
+        Ok(BlobRead::TooLarge { .. }) | Err(_) => {}
+    }
+    if sha256_hex(bytes) != sha256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the bytes do not hash to the blob's name"));
+    }
+    Ok(true)
+}
+
 /// Whether `e` is a blob integrity failure.
 pub fn is_blob_integrity_fault(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<BlobIntegrityFault>())
@@ -4328,7 +4384,7 @@ impl UnknownKind {
 
 /// Parse a whole-file JSON manifest (`deployments.json`/`registrations.json`),
 /// refusing rather than silently substituting an empty list when the file is
-/// PRESENT but fails to parse (ADR-0100's F-2 amendment, 2026-09-24). A MISSING
+/// PRESENT but fails to parse (ADR-0100 F-2). A MISSING
 /// file still means "no records" — unchanged — only a present-but-corrupt one
 /// is an error. Shared by `FsStore::open` (the initial load) and the
 /// read-before-write tripwire in `put_deployment`/`delete_deployment`/
@@ -4385,7 +4441,12 @@ impl FsStore {
 
     /// `open`, with both per-owner caps fixed for the store's life (`None`: no cap).
     pub fn open_with_caps(root: impl Into<PathBuf>, objects: Option<u64>, storage: Option<u64>) -> io::Result<Self> {
-        Self::open_inner(root.into(), objects, storage, false)
+        Self::open_inner(root.into(), objects, storage, false, true)
+    }
+
+    /// `open` for a command that only reports: an interrupted wipe is left as it is. The caller has checked the root.
+    pub(crate) fn open_for_inspection(root: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_inner(root.into(), None, None, false, false)
     }
 
     /// `open_with_object_cap` for an isolation worker. The boot refusal on a damaged `objects.log`
@@ -4393,7 +4454,7 @@ impl FsStore {
     /// write then takes the slow path, which reads the log under the lock and refuses; list and query read
     /// it too and error.
     pub fn open_for_worker(root: impl Into<PathBuf>, objects: Option<u64>, storage: Option<u64>) -> io::Result<Self> {
-        Self::open_inner(root.into(), objects, storage, true)
+        Self::open_inner(root.into(), objects, storage, true, false)
     }
 
     fn open_inner(
@@ -4401,6 +4462,7 @@ impl FsStore {
         object_cap: Option<u64>,
         storage_cap: Option<u64>,
         tolerate_damaged_index: bool,
+        finish_wipe: bool,
     ) -> io::Result<Self> {
         let blobs_dir = root.join("blobs");
         let state_dir = root.join("state");
@@ -4478,8 +4540,19 @@ impl FsStore {
             p.note(format_args!("deployments={}", manifest.len()));
         }
         drop(manifests_phase);
-        fs::create_dir_all(&blobs_dir)?;
-        fs::create_dir_all(&state_dir)?;
+        let aside = root.join(WIPED_STATE_DIR);
+        let make_dirs = || -> io::Result<()> {
+            make_store_dir(&aside, &blobs_dir)?;
+            ensure_state_dir(&state_dir, &aside)
+        };
+        if let Err(e) = make_dirs() {
+            // On a full disk, what a reset set aside has to go before a directory can be made.
+            if !finish_wipe || !stands_at(&aside)? {
+                return Err(e);
+            }
+            empty_set_aside(&aside)?;
+            make_dirs()?;
+        }
         if !stamp.is_file() {
             if manifest_path.is_file() || log_path.is_file() {
                 tracing::info!(
@@ -4506,6 +4579,7 @@ impl FsStore {
             index: Mutex::new(IndexView::default()),
             counts_path,
             index_lock_path,
+            last_locked_sweep: Default::default(),
             object_cap,
             storage_cap,
             blob_refs_dir,
@@ -4535,9 +4609,13 @@ impl FsStore {
             #[cfg(test)]
             counts_writes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            fail_counts_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             fail_state_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_undo: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_undo_for: Mutex::new(None),
             #[cfg(test)]
             fail_shadow_unlink: std::sync::atomic::AtomicBool::new(false),
             #[cfg(debug_assertions)]
@@ -4552,9 +4630,183 @@ impl FsStore {
             log_copy_pause_dir: Mutex::new(None),
             #[cfg(test)]
             torn_warnings: Default::default(),
+            #[cfg(test)]
+            wipe_fault: Default::default(),
         };
         store.load_index_at_open()?;
+        // Off for a worker, which may open beside a running wipe, and for a command that only reports.
+        if finish_wipe {
+            store.finish_interrupted_wipe()?;
+        }
         Ok(store)
+    }
+
+    /// When a wipe left rows set aside, bring the index and counts in line with `state/`, then remove them.
+    pub(crate) fn finish_interrupted_wipe(&self) -> io::Result<()> {
+        let aside = self.root_dir().join(WIPED_STATE_DIR);
+        if !stands_at(&aside)? {
+            return Ok(());
+        }
+        // A wipe on another handle holds this lock until it is done.
+        let _guard = self.index_lock()?;
+        if !stands_at(&aside)? {
+            return Ok(());
+        }
+        // Emptying first frees the space the rewrites need. The directory stays until the index and counts agree
+        // with `state/`, so a crash at any point here is finished by the next start.
+        let emptied = empty_set_aside(&aside);
+        let rewritten = self.unlist_missing_rows().and_then(|()| self.recount_locked().map(drop));
+        if rewritten.is_err() {
+            return both(emptied, rewritten);
+        }
+        if let Err(e) = emptied.and_then(|()| cannot_remove(&aside, fs::remove_dir(&aside))) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: {e}; the next start or reset tries again"
+            );
+        }
+        Ok(())
+    }
+
+    /// Rename `state/` to `aside` in one step; an error leaves every row where it was.
+    fn set_rows_aside(&self, aside: &Path) -> io::Result<()> {
+        let state = &self.state_dir;
+        // A file or a link there is no leftover, and would stop the rename.
+        if fs::symlink_metadata(aside).is_ok_and(|found| !found.is_dir()) {
+            cannot_remove(aside, fs::remove_file(aside))?;
+        }
+        // The rows leave in one rename, so a failure part-way leaves every object or none.
+        let rename = || {
+            #[cfg(test)]
+            if self.wipe_faults_at(WipeFault::SetAside) {
+                return Err(io::Error::other("test: setting the rows aside fails"));
+            }
+            fs::rename(state, aside)
+        };
+        // The rename goes first, so that a mount point refuses it before an earlier leftover is touched.
+        let mut renamed = rename();
+        let in_the_way = renamed
+            .as_ref()
+            .is_err_and(|e| matches!(e.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists));
+        if in_the_way {
+            // It is emptied and kept: it is the mark a start reads.
+            empty_set_aside(aside)?;
+            renamed = rename();
+        }
+        renamed.map_err(|e| {
+            // A mount point answers "busy".
+            let why = match e.kind() {
+                io::ErrorKind::ResourceBusy => {
+                    format!("; {STATE_DIR_RULE}, and nothing may be mounted on {}", aside.display())
+                }
+                _ => String::new(),
+            };
+            io::Error::new(e.kind(), format!("cannot move {} to {} ({e}){why}", state.display(), aside.display()))
+        })
+    }
+
+    /// The rest of a reset, once no row from before is in `state/`. An error names its path.
+    fn clear_after_rows(&self, aside: &Path, perms: Option<fs::Permissions>) -> io::Result<()> {
+        let root = self.root_dir();
+        let flush = || sync_dir(root).map_err(|e| cannot("flush", root, e));
+        let make_state = || {
+            #[cfg(test)]
+            if self.wipe_faults_at(WipeFault::NewRowsDir) {
+                return Err(cannot("make", &self.state_dir, io::Error::other("test: making it fails")));
+            }
+            // A worker opening now may create it first, with the same bits.
+            let made = match &perms {
+                Some(perms) => create_dir_with(&self.state_dir, perms.clone()),
+                None => fs::create_dir_all(&self.state_dir),
+            };
+            made.map_err(|e| cannot("make", &self.state_dir, e))
+        };
+        // A full disk can refuse this. What is removed after it makes room for a second try.
+        let first = make_state();
+        if let Err(e) = &first {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "warning: {e}; trying again after the removals");
+        }
+        let removed = flush().and_then(|()| self.remove_old_data(aside));
+        // Tried again whatever else failed: object writes and the recount need it.
+        let made = first.or_else(|_| make_state().and_then(|()| flush()));
+        both(removed, made)?;
+        // Removed last: until then it is the mark a start reads.
+        // `page-token.key` is deliberately not removed: a wipe resets data, not the host's key, and a running
+        // server holds it in memory (ADR-0071 A4).
+        cannot_remove(aside, fs::remove_dir(aside))
+    }
+
+    /// What a reset removes after the rows left: the other artifacts, the tallies, then the set-aside rows.
+    fn remove_old_data(&self, aside: &Path) -> io::Result<()> {
+        let root = self.root_dir();
+        // Not final yet: on a full disk, emptying `aside` is what makes room.
+        let mut unmade = None;
+        // The artifact list is the one `checkpoint` and `restore` use. The format stamp stays: a wiped root is
+        // still a store root.
+        for name in STORE_ARTIFACTS.into_iter().filter(|n| *n != "state") {
+            let path = root.join(name);
+            if is_dir_artifact(name) {
+                // A missing one is made, so that a binary value can be stored again.
+                if make_store_dir(aside, &path).is_err() {
+                    unmade = Some(path);
+                    continue;
+                }
+                for entry in fs::read_dir(&path).map_err(|e| cannot("read", &path, e))? {
+                    let entry = entry.map_err(|e| cannot("read", &path, e))?;
+                    if entry.file_type().map_err(|e| cannot("read", &entry.path(), e))?.is_file() {
+                        cannot_remove(&entry.path(), fs::remove_file(entry.path()))?;
+                    }
+                }
+            // The key id and the mode stay with the key: a reset keeps the key, so a later checkpoint must still name them (ADR-0173 D3).
+            } else if name != FORMAT_FILE && name != IDENTITY_KEY_ID_FILE && name != IDENTITY_MODE_FILE {
+                cannot_remove(&path, fs::remove_file(&path))?;
+            }
+        }
+        // The per-owner counts go with the rows they tally, and the blob metadata and pins with the blobs.
+        cannot_remove(&self.counts_path, fs::remove_file(&self.counts_path))?;
+        cannot_remove(&self.blob_refs_dir, fs::remove_dir_all(&self.blob_refs_dir))?;
+        cannot_remove(&self.blob_pins_dir, fs::remove_dir_all(&self.blob_pins_dir))?;
+        self.pin_index.lock_safe().clear();
+        // The root's own entries are flushed before the mark goes.
+        sync_dir(root).map_err(|e| cannot("flush", root, e))?;
+        // Whatever removes the old rows keeps this fault point.
+        #[cfg(test)]
+        if self.wipe_faults_at(WipeFault::Removal) {
+            if let Some(entry) = fs::read_dir(aside)?.next() {
+                fs::remove_file(entry?.path())?;
+            }
+            return Err(io::Error::other("test: removing the object rows fails"));
+        }
+        let emptied = empty_set_aside(aside);
+        let made = match unmade {
+            Some(path) => make_store_dir(aside, &path).map_err(|e| cannot("make", &path, e)),
+            None => Ok(()),
+        };
+        both(emptied, made)
+    }
+
+    /// Rewrite the index without the paths that have no row. A row does not name its path, so the log
+    /// supplies the names. Caller holds the exclusive index lock.
+    fn unlist_missing_rows(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.wipe_faults_at(WipeFault::Unlist) {
+            return Err(io::Error::other("test: rewriting the object index fails"));
+        }
+        let mut log = object_log::LogView::default();
+        object_log::catch_up(&self.log_path, &mut log)?;
+        let mut kept: Vec<&str> = Vec::new();
+        for path in log.paths.iter() {
+            match fs::symlink_metadata(self.state_path(path)) {
+                Ok(_) => kept.push(path),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if kept.len() < log.paths.len() {
+            write_atomic(&self.log_path, &object_log::encode(&kept)?)?;
+        }
+        // Flushed even when unchanged: an interrupted attempt may have written it without this.
+        sync_dir(self.root_dir())
     }
 
     /// Read the log once at open, so a damaged one refuses the boot.
@@ -4626,11 +4878,41 @@ impl FsStore {
         self.fail_index_whole.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Make the next `wipe_all` fail after it has removed one object row.
+    #[cfg(test)]
+    pub(crate) fn fail_next_wipe_after_one_row(&self) {
+        self.fail_next_wipe_at(WipeFault::Removal);
+    }
+
+    /// Make the next `wipe_all` that reaches `step` fail there. Armed twice, the step fails twice.
+    #[cfg(test)]
+    pub(crate) fn fail_next_wipe_at(&self, step: WipeFault) {
+        self.wipe_fault.lock_safe().push(step);
+    }
+
+    #[cfg(test)]
+    fn wipe_faults_at(&self, step: WipeFault) -> bool {
+        let mut armed = self.wipe_fault.lock_safe();
+        armed.iter().position(|a| *a == step).map(|i| armed.remove(i)).is_some()
+    }
+
+    /// Whether that fault is still waiting to fire.
+    #[cfg(test)]
+    pub(crate) fn wipe_fault_pending(&self) -> bool {
+        !self.wipe_fault.lock_safe().is_empty()
+    }
+
     /// Index log bytes (read, written) so far.
     #[cfg(test)]
     pub(crate) fn index_bytes(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.index_bytes.0.load(Relaxed), self.index_bytes.1.load(Relaxed))
+    }
+
+    /// Make the write of the counts file fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_counts_write(&self, on: bool) {
+        self.fail_counts_write.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Make the state-file write of `put_row` fail (or work again).
@@ -4643,6 +4925,12 @@ impl FsStore {
     #[cfg(test)]
     pub(crate) fn set_fail_undo(&self, on: bool) {
         self.fail_undo.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the rollback of this one path fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_undo_for(&self, object_path: Option<String>) {
+        *self.fail_undo_for.lock_safe() = object_path;
     }
 
     /// Make the removal of an unwritten row's shadow fail (or work again).
@@ -4708,7 +4996,7 @@ impl FsStore {
         self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Reads served to a listing that went to disk (test-only, ADR-0077 amendment 2).
+    /// Reads served to a listing that went to disk (test-only, ADR-0077 item 2).
     #[cfg(test)]
     pub(crate) fn index_parses(&self) -> usize {
         self.index_parses.load(std::sync::atomic::Ordering::Relaxed)
@@ -4954,6 +5242,45 @@ impl FsStore {
         fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)
     }
 
+    /// Remove the temp files killed writers left in `state/` and `blob-refs/`, at most once per
+    /// [`LOCKED_SWEEP_EVERY`], because `state/` holds a file per object. Every write there holds the index lock,
+    /// so under the exclusive lock no temp file belongs to a live writer, whatever its pid. A busy lock leaves
+    /// them to the next killed worker. A batch's shadow stays: it can be the only copy of a row (ADR-0184).
+    fn sweep_locked_dirs(&self) -> io::Result<()> {
+        {
+            let mut last = self.last_locked_sweep.lock_safe();
+            if last.is_some_and(|at| at.elapsed() < LOCKED_SWEEP_EVERY) {
+                return Ok(());
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        // Found without the lock, so a large directory holds up no writer.
+        let mut found = leftover_temps(&self.state_dir)?;
+        found.extend(leftover_temps(&self.blob_refs_dir)?);
+        if found.is_empty() {
+            return Ok(());
+        }
+        let lock = self.open_index_lock()?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                *self.last_locked_sweep.lock_safe() = None;
+                return Ok(());
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        for path in &found {
+            remove_leftover_temp(path);
+        }
+        Ok(())
+    }
+
+    /// Let the next [`Store::discard_writer_temp`] sweep again.
+    #[cfg(test)]
+    pub(crate) fn forget_locked_sweep(&self) {
+        *self.last_locked_sweep.lock_safe() = None;
+    }
+
     /// Take the index lock shared: it excludes every writer that holds it exclusively, but not another
     /// shared holder. The lock-free write paths hold it across their check and their write, so a
     /// writer that moves a count or a reference can never have its row overwritten from a stale read.
@@ -5029,10 +5356,25 @@ impl FsStore {
     fn write_counts(&self, counts: &BTreeMap<String, (u64, u64)>) -> io::Result<()> {
         #[cfg(test)]
         self.counts_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if self.fail_counts_write.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected counts write failure"));
+        }
         let image: BTreeMap<&String, OwnerTally> =
             counts.iter().map(|(o, (n, bytes))| (o, OwnerTally { n: *n, bytes: *bytes })).collect();
         let data = serde_json::to_vec(&image).map_err(io::Error::other)?;
         write_atomic(&self.counts_path, &data)
+    }
+
+    /// [`Self::write_counts`] after the rows have landed: an error would report a write that is in place, and the
+    /// count left too high is repaired by the boot rebuild.
+    fn write_landed_counts(&self, counts: &BTreeMap<String, (u64, u64)>) {
+        if let Err(e) = self.write_counts(counts) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: the owner counts could not be written after a committed write: {e}"
+            );
+        }
     }
 
     /// Visit every readable row under `state/`, once. An unreadable file is warned about and skipped;
@@ -5043,8 +5385,8 @@ impl FsStore {
         for entry in fs::read_dir(&self.state_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                // A writer killed inside `write_atomic` leaves its temp file. Only the boot walk may delete
-                // it: a running host's own writers have temp files here too.
+                // Boot only: this deletes a batch's shadows with the temp files of killed writers, and a shadow
+                // can be the only copy of a row (ADR-0184).
                 if sweep_temp && path.extension().and_then(|e| e.to_str()) == Some("tmp") {
                     remove_leftover_temp(&path);
                 }
@@ -5077,7 +5419,7 @@ impl FsStore {
 
     /// The boot rebuild of every derived tally from one pass over `state/`: the per-owner counts and the
     /// blob metadata. Caller holds the index lock, and no other process may hold a pin (the data-directory
-    /// lock guarantees it at boot). The blob metadata is rebuilt from nothing: the reference counts from the
+    /// lock guarantees it at boot; a wipe that set the rows aside drops pins itself). The blob metadata is rebuilt from nothing: the reference counts from the
     /// rows, the code flags from the deployments and their history; pins and a stale reclaim hold are dropped.
     /// `boot` also deletes the temp files a killed writer left in `state/`; [`Self::rebuild_derived_state`] sweeps the root.
     fn rebuild_derived_locked(&self, owners: bool, blobs: bool, boot: bool) -> io::Result<()> {
@@ -5170,11 +5512,8 @@ impl FsStore {
         // fsynced: a torn file after a crash is discarded with the rest.
         let path = self.meta_path(sha256);
         // The temp file stays a sibling of its target: Landlock below ABI 2 refuses a cross-directory rename (#1512).
-        let tmp = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(temp_file_name(&format!("{sha256}.json"), std::process::id(), seq));
         let staged =
             fs::write(&tmp, serde_json::to_vec(meta).map_err(io::Error::other)?).and_then(|()| fs::rename(&tmp, &path));
         if staged.is_err() {
@@ -5424,7 +5763,7 @@ impl FsStore {
         if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
-            self.write_counts(&counts)?;
+            self.write_landed_counts(&counts);
         }
         drop(_guard);
         self.maybe_fold();
@@ -5536,12 +5875,7 @@ impl FsStore {
         if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
-            if let Err(e) = self.write_counts(&counts) {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE,
-                    "warning: the owner counts could not be written after a committed batch: {e}"
-                );
-            }
+            self.write_landed_counts(&counts);
         }
         drop(_guard);
         self.maybe_fold();
@@ -5584,15 +5918,30 @@ impl FsStore {
         }
         let mut written = 0;
         let mut failure = None;
-        for ((key, _), bytes) in rows.iter().zip(&data) {
+        // Set once shared state is unlinked: that is made durable before the object's row goes, so a crash never
+        // leaves the value without its object.
+        let mut unsynced_shared = false;
+        for (((key, _), bytes), shadow) in rows.iter().zip(&data).zip(&shadows) {
+            let deletes_shared = bytes.is_none() && key.starts_with("@shared/");
+            if bytes.is_none() && !deletes_shared && unsynced_shared {
+                if let Err(e) = sync_dir(&self.state_dir) {
+                    failure = Some(e);
+                    break;
+                }
+                unsynced_shared = false;
+            }
             if let Err(e) = self.batch_apply_state(key, bytes.as_deref()) {
                 failure = Some(e);
                 break;
             }
+            unsynced_shared |= deletes_shared && shadow.is_some();
             written += 1;
             if written == 1 {
                 test_pause("RESTACT_TEST_FS_BATCH_PAUSE_DIR");
             }
+        }
+        if failure.is_none() && unsynced_shared {
+            failure = sync_dir(&self.state_dir).err();
         }
         if failure.is_none() {
             failure = publish().err();
@@ -5606,8 +5955,24 @@ impl FsStore {
         // A key still holding its old file leaks at most its shadow; a written key that cannot be put back
         // is torn, and the shadow that holds its old row is the only copy.
         let mut stuck: Vec<(&str, Option<&Path>)> = Vec::new();
-        for (i, ((key, _), shadow)) in rows.iter().zip(&shadows).enumerate() {
+        // In reverse, so an object's row is back, and durable, before its shared state is; where the row cannot be put
+        // back, the shared state stays removed.
+        let mut unsynced_row = false;
+        for (i, ((key, attrs), shadow)) in rows.iter().zip(&shadows).enumerate().rev() {
             let target = self.state_path(key);
+            let removed_row = attrs.is_none() && i < written && shadow.is_some();
+            if let (true, Some(def)) = (removed_row, key.strip_prefix("@shared/")) {
+                let orphaned = stuck
+                    .iter()
+                    .any(|(k, _)| def.strip_prefix(*k).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+                if orphaned || (unsynced_row && sync_dir(&self.state_dir).is_err()) {
+                    stuck.push((key, shadow.as_deref()));
+                    continue;
+                }
+                unsynced_row = false;
+            } else if removed_row {
+                unsynced_row = true;
+            }
             let undone = match shadow {
                 Some(shadow) if i >= written => {
                     if let Err(e) = self.remove_unwritten_shadow(shadow) {
@@ -5691,7 +6056,9 @@ impl FsStore {
     /// Rename `shadow` back over `target` (the rollback of one written row).
     fn restore_shadow(&self, shadow: &Path, target: &Path) -> io::Result<()> {
         #[cfg(test)]
-        if self.fail_undo.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.fail_undo.load(std::sync::atomic::Ordering::Relaxed)
+            || self.fail_undo_for.lock_safe().as_deref().is_some_and(|p| self.state_path(p) == target)
+        {
             return Err(io::Error::other("injected rollback failure"));
         }
         fs::rename(shadow, target)
@@ -5782,11 +6149,17 @@ impl Store for FsStore {
         }
         write_atomic(&path, bytes)
     }
+    fn repair_code_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        if blob_is_damaged(self, sha256, bytes)? {
+            write_atomic(&self.blob_path(sha256), bytes)?; // a planted link is replaced, not followed
+        }
+        Ok(())
+    }
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> {
         let path = self.blob_path(sha256);
-        {
+        let stored = {
             // Pin before the bytes, under the per-blob lock. From here until the pin is released no
-            // reclaim can delete them, so they may be written after the lock is let go.
+            // reclaim can delete them, so they may be checked and written after the lock is let go.
             let _guard = self.index_lock()?;
             let mut meta = self.read_meta(sha256)?.unwrap_or_default();
             meta.pins.insert((pin.scope.clone(), pin.tree.clone()));
@@ -5800,18 +6173,19 @@ impl Store for FsStore {
                 .insert(sha256.to_string());
             #[cfg(test)]
             self.blob_gc_hooks.fire_after_pin();
-            if path.is_file() {
-                return Ok(()); // content-addressed: identical bytes, write once
-            }
+            path.is_file()
+        };
+        if stored && !blob_is_damaged(self, sha256, bytes)? {
+            return Ok(());
         }
-        write_atomic(&path, bytes)
+        write_atomic(&path, bytes) // a planted link is replaced, not followed
     }
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
         // Only this host's workers write into `blobs/` and the root. If the pid was reused by one that is
         // writing, it loses its rename and reports an error: no file is corrupted.
         let in_blobs = remove_writer_temp(&self.blobs_dir, pid, |stem| stem.ends_with(".wasm"));
         let in_root = remove_writer_temp(self.root_dir(), pid, |_| true);
-        in_blobs.and(in_root)
+        in_blobs.and(in_root).and(self.sweep_locked_dirs())
     }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
         let held: BTreeSet<String> = match tree {
@@ -6208,6 +6582,18 @@ impl Store for FsStore {
         let _guard = self.index_lock()?;
         self.index_for_write()?; // a damaged index refuses before anything is removed
         let old = self.stored_row_key(object_path);
+        // Read while the row is there: a rebuild after the unlink would leave it out, and the credit below would
+        // then be given twice. Without the counts the credit is skipped, so a full disk never blocks a delete.
+        let counts = old.owner.as_ref().and_then(|_| {
+            self.counts_locked()
+                .inspect_err(|e| {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE,
+                        "warning: the owner counts could not be read for a delete: {e}"
+                    )
+                })
+                .ok()
+        });
         // Remove the per-object state file (a missing file is a no-op — the path
         // may have been indexed without data, or already deleted).
         match fs::remove_file(self.state_path(object_path)) {
@@ -6218,10 +6604,9 @@ impl Store for FsStore {
         // Drop the blob's reference, then credit the row's owner, after the file is gone: a crash in
         // between leaves each count too high, never too low.
         self.drop_refs_locked(&blob_deltas([(old.blob.as_deref(), None)]));
-        if old.owner.is_some() {
-            let mut counts = self.counts_locked()?;
+        if let Some(mut counts) = counts {
             apply_owner_deltas(&mut counts, &owner_charge_deltas([(old.charged(), None)]));
-            self.write_counts(&counts)?;
+            self.write_landed_counts(&counts);
         }
         // The state filename is a hash of the path, so without this record the path would stay listed.
         let unlisted = self.index_record(Change::del(&[object_path]));
@@ -6246,7 +6631,7 @@ impl Store for FsStore {
         self.recount_locked().map(|_| ())
     }
     fn note_foreign_write(&self) {
-        // A worker subprocess was reaped (ADR-0077 amendment 2): it may have written
+        // A worker subprocess was reaped (ADR-0077 item 2): it may have written
         // this same `objects.log`, so the parent's view is retired. Cheap
         // and unconditional — one atomic increment, no filesystem call.
         self.bump_index_gen();
@@ -6275,7 +6660,7 @@ impl Store for FsStore {
     /// prefix's contiguous slice (`query_full_prefix_scan`; the documented
     /// O(collection) case — see `Store::query`'s doc comment). The index itself is
     /// served from the generation-stamped view rather than read on every call
-    /// (ADR-0077 amendment 2) — see the comment above `ObjectIndexFault` for why
+    /// (ADR-0077 item 2) — see the comment above `ObjectIndexFault` for why
     /// that stays freshness-safe under process isolation. `finish_query` gives
     /// identical rows/ordering to every backend.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
@@ -6318,60 +6703,51 @@ impl Store for FsStore {
         probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
         // Hold every cache lock across the disk wipe so a concurrent write can't
         // interleave a half-wiped view back into a cache (the residual race with a
         // writer already past its lock is accepted and recorded in ADR-0047).
-        let _index_guard = self.index_lock()?;
+        let not_reset = |e| reset_error(false, e);
+        let _index_guard = self.index_lock().map_err(not_reset)?;
+        let aside = self.root_dir().join(WIPED_STATE_DIR);
+        // Refusals come first: nothing in `state/` moves until they pass.
+        let state_stands = stands_at(&self.state_dir).map_err(not_reset)?;
+        // Renaming a link would move the link and leave the rows.
+        if state_stands {
+            if !fs::symlink_metadata(&self.state_dir).map_err(not_reset)?.is_dir() {
+                return Err(not_reset(io::Error::other(STATE_DIR_RULE)));
+            }
+            refuse_directories(&self.state_dir).map_err(not_reset)?;
+            // It becomes the leftover, which is emptied only on the store's own filesystem.
+            refuse_other_filesystem(&self.state_dir).map_err(not_reset)?;
+        }
+        refuse_other_filesystem(&aside).map_err(not_reset)?;
+        let left = fs::symlink_metadata(&aside).ok().filter(fs::Metadata::is_dir);
+        // With no `state/` to rename, nothing else looks at the leftover before the first removal.
+        if let Some(left) = left.as_ref().filter(|_| !state_stands) {
+            refuse_unremovable(&aside, left.dev()).map_err(not_reset)?;
+        }
+        // Rows an earlier reset set aside may still be listed.
+        let had_mark = stands_at(&aside).map_err(not_reset)?;
+        // The new `state/` takes the bits of the old one, from wherever that stands.
+        let perms = match state_stands {
+            true => Some(fs::symlink_metadata(&self.state_dir).map_err(not_reset)?.permissions()),
+            false => left.map(|m| m.permissions()),
+        };
         let mut manifest = self.manifest.lock_safe();
         let mut regs = self.regs.lock_safe();
         let mut grants = self.grants.lock_safe();
         let mut view = self.index.lock_safe();
-        // Disk first, caches after (restact#280): a wipe that fails part-way must not leave
-        // the caches empty while the disk still holds data (a later write would then
-        // half-commit the wipe), so on error the caches are rebuilt from what is on disk.
+        // Disk first, caches after (restact#280): on error the caches are rebuilt from what is on disk, so
+        // that a later write cannot complete a wipe that failed part-way.
+        // Whether `state/` holds no row from before this reset. Such rows are never put back.
+        let mut gone = false;
         let wiped = (|| -> io::Result<()> {
-            // The artifact list is the one `checkpoint` and `restore` use. The format stamp stays: a
-            // wiped root is still a store root.
-            let root = self.root_dir();
-            for name in STORE_ARTIFACTS {
-                let path = root.join(name);
-                if is_dir_artifact(name) {
-                    for entry in fs::read_dir(&path)? {
-                        let entry = entry?;
-                        if entry.file_type()?.is_file() {
-                            fs::remove_file(entry.path())?;
-                        }
-                    }
-                // The key id and the mode stay with the key: a reset keeps the key, so a later checkpoint must still name them (ADR-0173 D3).
-                } else if name != FORMAT_FILE && name != IDENTITY_KEY_ID_FILE && name != IDENTITY_MODE_FILE {
-                    match fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
-                    }
-                }
+            if state_stands {
+                self.set_rows_aside(&aside)?;
             }
-            // The per-owner counts go with the rows they tally, and the blob metadata and pins with
-            // the blobs.
-            match fs::remove_file(&self.counts_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-            match fs::remove_dir_all(&self.blob_refs_dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-            match fs::remove_dir_all(&self.blob_pins_dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-            self.pin_index.lock_safe().clear();
-            // `page-token.key` is deliberately not removed: a wipe resets data, not the host's
-            // key, and a running server holds it in memory (ADR-0071 A4).
-            Ok(())
+            gone = true;
+            self.clear_after_rows(&aside, perms)
         })();
         if let Err(e) = wiped {
             if let Ok(v) = read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments") {
@@ -6383,12 +6759,33 @@ impl Store for FsStore {
             if let Ok(v) = read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants") {
                 *grants = v.into_iter().map(|r| (r.id.clone(), r)).collect();
             }
+            // The listing must not outlive rows that were set aside, by this call or an earlier one.
+            if gone || had_mark {
+                if let Err(e) = self.unlist_missing_rows() {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE,
+                        "warning: cannot rewrite the object index after a failed reset ({e}); the next start does"
+                    );
+                }
+            }
             // Unknown: the next read refills the view from disk, or refuses.
             *view = IndexView::default();
             self.bump_index_gen();
-            drop(view); // listings need not wait for the recount
-            let _ = self.recount_locked();
-            return Err(e);
+            // Listings need not wait for the recount, which takes the other locks itself.
+            drop(view);
+            drop((manifest, regs, grants));
+            // Blob references follow the rows that left. Their pins go too, as in a completed wipe.
+            let rebuilt = match gone {
+                true => self.rebuild_derived_locked(true, true, false),
+                false => self.recount_locked().map(drop),
+            };
+            if let Err(e) = rebuilt {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: cannot rebuild the counts after a failed reset ({e}); the next start does"
+                );
+            }
+            return Err(reset_error(gone, e));
         }
         manifest.clear();
         regs.clear();
@@ -6396,7 +6793,7 @@ impl Store for FsStore {
         // The emptied log's thresholds are unknown until it is read.
         self.fold_above.store(0, std::sync::atomic::Ordering::Relaxed);
         self.fold_retry_above.store(0, std::sync::atomic::Ordering::Relaxed);
-        // An emptied store must stop listing objects (ADR-0077 amendment 2).
+        // An emptied store must stop listing objects (ADR-0077 item 2).
         *view = IndexView { generation: Some(self.bump_index_gen()), ..IndexView::default() };
         Ok(())
     }
@@ -6466,7 +6863,8 @@ impl Store for FsStore {
             }
             Ok(Some(shared))
         };
-        copy_snapshot_guarded(self.root_dir(), self.replay_log.as_deref(), dest, before, |p| {
+        let root = open_store_root(self.root_dir())?;
+        copy_snapshot_guarded(root, self.root_dir(), self.replay_log.as_deref(), dest, true, before, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
                 #[cfg(test)]
@@ -6609,6 +7007,178 @@ pub(crate) const STORE_ARTIFACTS: [&str; 9] = [
     FORMAT_FILE,
 ];
 
+/// Where `wipe_all` renames `state/` before removing it. Not an artifact: no snapshot carries it, and
+/// nothing reads its rows.
+const WIPED_STATE_DIR: &str = "state.wiped";
+
+/// What a refused wipe tells the operator.
+const STATE_DIR_RULE: &str = "the store's state/ must be an ordinary directory inside the store";
+
+/// Make `state/` if it is missing. Beside a set-aside `state.wiped/` it takes that directory's permission bits.
+fn ensure_state_dir(state: &Path, aside: &Path) -> io::Result<()> {
+    // `state` is looked at first: once a wipe has renamed it away, `aside` stands until `state` is back.
+    if !state.is_dir() {
+        if let Some(old) = fs::symlink_metadata(aside).ok().filter(fs::Metadata::is_dir) {
+            return create_dir_with(state, old.permissions());
+        }
+    }
+    fs::create_dir_all(state)
+}
+
+/// Create `dir` under an existing parent with `perms`, never wider in between. An existing `dir` gets them too.
+fn create_dir_with(dir: &Path, perms: fs::Permissions) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        // Only a directory counts. Anything else keeps its bits.
+        Err(_) if !fs::symlink_metadata(dir)?.is_dir() => {
+            return Err(io::Error::other(format!("{} is there and is not a directory", dir.display())));
+        }
+        _ => {}
+    }
+    fs::set_permissions(dir, perms)
+}
+
+/// Whether the store at `root` still holds what an interrupted wipe set aside.
+pub(crate) fn wipe_unfinished(root: &Path) -> io::Result<bool> {
+    stands_at(&root.join(WIPED_STATE_DIR))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands for a full disk: while a set-aside directory holds a file, a missing store directory cannot be made.
+    pub(crate) static FULL_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The one directory that reads as on another filesystem than the store root.
+    pub(crate) static OTHER_DEVICE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Make a directory the store needs. A test can say the disk is full while `aside` holds a file.
+fn make_store_dir(aside: &Path, dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FULL_DISK.get() && !dir.is_dir() && fs::read_dir(aside).is_ok_and(|mut held| held.next().is_some()) {
+        return Err(io::Error::other("test: the disk is full"));
+    }
+    let _ = aside;
+    fs::create_dir_all(dir)
+}
+
+/// The device `path` is on. A test can say that one path is on another.
+fn device_of(path: &Path, found: &fs::Metadata) -> u64 {
+    #[cfg(test)]
+    if OTHER_DEVICE.with(|other| other.borrow().as_deref() == Some(path)) {
+        return u64::MAX;
+    }
+    let _ = path;
+    std::os::unix::fs::MetadataExt::dev(found)
+}
+
+/// An error when `dir`, which holds something, is on another filesystem than the store root it is in: nothing is
+/// removed through a mount. An empty one passes, so that it can be removed.
+fn refuse_other_filesystem(dir: &Path) -> io::Result<()> {
+    let found = match fs::symlink_metadata(dir) {
+        Ok(found) if found.is_dir() => found,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(cannot("read", dir, e)),
+    };
+    let Some(root) = dir.parent() else { return Ok(()) };
+    let of_root = fs::metadata(root).map_err(|e| cannot("read", root, e))?;
+    if device_of(dir, &found) == device_of(root, &of_root)
+        || fs::read_dir(dir).map_err(|e| cannot("read", dir, e))?.next().is_none()
+    {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{} is on another filesystem than the store; unmount it, or put an ordinary directory in its place",
+        dir.display()
+    )))
+}
+
+/// Both outcomes: an error names everything that failed.
+fn both(first: io::Result<()>, then: io::Result<()>) -> io::Result<()> {
+    match (first, then) {
+        (Err(a), Err(b)) => Err(io::Error::new(a.kind(), format!("{a}; {b}"))),
+        (a, b) => a.and(b),
+    }
+}
+
+/// A reset's error says whether the objects are still there.
+fn reset_error(gone: bool, e: io::Error) -> io::Error {
+    let said = if gone { "the objects are removed, but " } else { "not reset: " };
+    io::Error::new(e.kind(), format!("{said}{e}"))
+}
+
+/// `e`, saying what could not be done to `path`.
+fn cannot(what: &str, path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("cannot {what} {}: {e}", path.display()))
+}
+
+/// Empty the set-aside directory and keep it. Anything else standing at `path` is removed.
+fn empty_set_aside(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    refuse_other_filesystem(path)?;
+    let emptied = fs::symlink_metadata(path).and_then(|found| {
+        if !found.is_dir() {
+            return fs::remove_file(path);
+        }
+        // Every entry is looked at before the first is removed.
+        refuse_unremovable(path, found.dev())?;
+        for entry in fs::read_dir(path)? {
+            fs::remove_file(entry?.path())?;
+        }
+        Ok(())
+    });
+    cannot_remove(path, emptied)
+}
+
+/// `path` being gone already is done; any other error names it.
+fn cannot_remove(path: &Path, result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(cannot("remove", path, e)),
+        _ => Ok(()),
+    }
+}
+
+/// An error when `dir` holds a directory. A store keeps only files there, so no removal ever descends.
+fn refuse_directories(dir: &Path) -> io::Result<()> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| io::Error::new(e.kind(), format!("cannot read {}: {e}", dir.display())))?;
+    for entry in entries {
+        let entry = entry?;
+        // The entry's own type: a link is not followed.
+        if entry.file_type()?.is_dir() {
+            return Err(io::Error::other(format!(
+                "{} is a directory, and a store keeps only files there; unmount it or move it away",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// An error when the set-aside `dir` (device `dev`) holds a directory or anything mounted from another filesystem.
+fn refuse_unremovable(dir: &Path, dev: u64) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    refuse_directories(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // `DirEntry::metadata` follows no link.
+        if entry.metadata()?.dev() != dev {
+            return Err(io::Error::other(format!("{} is on another filesystem; unmount it", entry.path().display())));
+        }
+    }
+    Ok(())
+}
+
+/// Whether anything, a dangling link included, stands at `path`.
+fn stands_at(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The webhook replay guard's append-only log (ADR-0161 D21), at the data-directory root: only the
 /// parent opens it, so it stays out of the store a worker is granted. A reset never unlinks it: the
 /// open guard appends to it, and forgetting accepted identities would reopen replay.
@@ -6620,8 +7190,8 @@ pub(crate) fn is_dir_artifact(name: &str) -> bool {
 }
 
 /// The artifacts of a store root in the order a live copy takes them: the index files first, then
-/// `state/`, then `blobs/`. Blobs are write-once, so a snapshot copied in this order never holds a
-/// manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
+/// `state/`, then `blobs/`. A writer stores a blob before the record that names it, so a snapshot copied in this
+/// order never holds a manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
 pub(crate) fn checkpoint_plan(root: &Path) -> Vec<PathBuf> {
     STORE_ARTIFACTS
         .iter()
@@ -6661,45 +7231,92 @@ fn ensure_regular_tree(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Copy one regular file. The source is opened without following a link and without blocking
-/// (`O_NOFOLLOW|O_NONBLOCK`) and the descriptor is `fstat`ed, so a file swapped for a symlink or a
-/// FIFO after the tree was checked is refused rather than followed or waited on. The copy gets the
-/// process's default file mode (`0o666 & !umask`), never the source's bits.
-fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
-    let mut from = match fs::OpenOptions::new().read(true).custom_flags(flags).open(src) {
-        Ok(f) => f,
-        // ELOOP: the path is a symlink now.
-        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => return Err(not_regular(src)),
-        Err(e) => return Err(e),
-    };
+/// Open `name` in the directory `parent` without following a link; `src` is its path for an error. A link that took its
+/// place after the tree was checked is refused.
+fn open_in(parent: BorrowedFd<'_>, name: &Path, src: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+    let flags = flags | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match rustix::fs::openat(parent, name, flags, Mode::empty()) {
+        // A link is `ELOOP`, or `ENOTDIR` where a directory is asked for.
+        Err(Errno::LOOP | Errno::NOTDIR) => Err(not_regular(src)),
+        opened => Ok(opened?),
+    }
+}
+
+/// Open one regular file to copy. It is opened without blocking and the descriptor is `fstat`ed, so a file swapped for
+/// a FIFO after the tree was checked is refused rather than waited on.
+fn open_to_copy(parent: BorrowedFd<'_>, name: &Path, src: &Path) -> io::Result<fs::File> {
+    let from = fs::File::from(open_in(parent, name, src, OFlags::NONBLOCK)?);
     if !from.metadata()?.is_file() {
         return Err(not_regular(src));
     }
-    let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-    io::copy(&mut from, &mut to)?;
+    Ok(from)
+}
+
+/// Copy one file or directory. With `rows_may_go` (`state/` of a live store, where a request can delete a row at any
+/// time) a file that is gone when it is opened is left out, as one deleted before the copy is; elsewhere it fails the
+/// copy. A write's temp file is never copied: it is renamed or removed at any moment, and holds nothing committed. A
+/// copy gets the process's default file mode (`0o666 & !umask`), never the source's bits.
+///
+/// The entry is `name` in the directory `parent`, and `src` is its path. Every entry is opened from its directory's
+/// descriptor, so a directory swapped for a link during the copy is never read through.
+fn copy_entry(parent: BorrowedFd<'_>, name: &Path, src: &Path, dst: &Path, rows_may_go: bool) -> io::Result<()> {
+    let kind = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => FileType::from_raw_mode(st.st_mode),
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(test)]
+    copy_hook::run(src);
+    match kind {
+        FileType::RegularFile => {
+            let mut from = match open_to_copy(parent, name, src) {
+                Err(e) if rows_may_go && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                opened => opened?,
+            };
+            let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+            io::copy(&mut from, &mut to)?;
+        }
+        FileType::Directory => {
+            let dir = open_in(parent, name, src, OFlags::DIRECTORY)?;
+            fs::create_dir_all(dst)?;
+            for e in rustix::fs::Dir::read_from(&dir)? {
+                let e = e?;
+                let name = OsStr::from_bytes(e.file_name().to_bytes());
+                if name == "." || name == ".." || name.to_str().and_then(parse_temp_file_name).is_some() {
+                    continue;
+                }
+                copy_entry(dir.as_fd(), Path::new(name), &src.join(name), &dst.join(name), rows_may_go)?;
+            }
+        }
+        _ => return Err(not_regular(src)),
+    }
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(src) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if meta.is_file() {
-        copy_file(src, dst)?;
-    } else if meta.is_dir() {
-        fs::create_dir_all(dst)?;
-        for e in fs::read_dir(src)? {
-            let e = e?;
-            copy_tree(&e.path(), &dst.join(e.file_name()))?;
-        }
-    } else {
-        return Err(not_regular(src));
+/// A per-thread hook between the check of an entry and its open in a snapshot copy, so a test can remove or swap it
+/// there.
+#[cfg(test)]
+pub(crate) mod copy_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn Fn(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
-    Ok(())
+
+    pub(crate) fn set(hook: Option<Hook>) {
+        HOOK.with(|h| *h.borrow_mut() = hook);
+    }
+
+    pub(super) fn run(src: &Path) {
+        HOOK.with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook(src);
+            }
+        });
+    }
 }
 
 /// Flush everything written under `dir` to disk: one `syncfs` on the filesystem that holds it.
@@ -6767,6 +7384,20 @@ pub(crate) fn copy_snapshot(store_root: &Path, replay_log: Option<&Path>, dest: 
     copy_snapshot_with(store_root, replay_log, dest, |_| {})
 }
 
+/// [`copy_snapshot`] of the snapshot at `from` instead of a data directory. A snapshot's `store/` is never a link, so one
+/// swapped in after the caller looked is refused.
+pub(crate) fn copy_of_snapshot(from: &Path, dest: &Path) -> io::Result<()> {
+    let store = from.join(STORE_SUBDIR);
+    let root = open_in(rustix::fs::CWD, &store, &store, OFlags::DIRECTORY)?;
+    copy_snapshot_guarded(root, &store, Some(&from.join(WEBHOOK_REPLAY_LOG)), dest, false, |_| Ok(None), |_| {})
+}
+
+/// Open a data directory's `store/`, which may be a link to a directory.
+fn open_store_root(path: &Path) -> io::Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(path, flags, Mode::empty())?)
+}
+
 /// [`copy_snapshot`] calling `after` with each store artifact path once it is copied. The log is copied
 /// right after `state/`: a delivery that commits during the copy may be missing from the snapshot, and
 /// its identity is copied after its effect, which narrows replay after a restore to a delivery whose
@@ -6777,14 +7408,18 @@ pub(crate) fn copy_snapshot_with(
     dest: &Path,
     after: impl FnMut(&Path),
 ) -> io::Result<()> {
-    copy_snapshot_guarded(store_root, replay_log, dest, |_| Ok(None), after)
+    let root = open_store_root(store_root)?;
+    copy_snapshot_guarded(root, store_root, replay_log, dest, false, |_| Ok(None), after)
 }
 
-/// [`copy_snapshot_with`] holding what `before` returns for an artifact while that artifact is copied.
+/// [`copy_snapshot_with`] holding what `before` returns for an artifact while that artifact is copied. `live` says
+/// that requests change the store meanwhile. `root` is `store_root` opened, and every artifact is read from it.
 fn copy_snapshot_guarded(
+    root: OwnedFd,
     store_root: &Path,
     replay_log: Option<&Path>,
     dest: &Path,
+    live: bool,
     before: impl Fn(&Path) -> io::Result<Option<fs::File>>,
     mut after: impl FnMut(&Path),
 ) -> io::Result<()> {
@@ -6801,11 +7436,11 @@ fn copy_snapshot_guarded(
                 .file_name()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
             let guard = before(src)?;
-            copy_tree(src, &store_dest.join(name))?;
+            copy_entry(root.as_fd(), Path::new(name), src, &store_dest.join(name), live && name == "state")?;
             drop(guard);
             after(src);
             if let (Some(log), true) = (replay_log, name == "state") {
-                copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG))?;
+                copy_entry(rustix::fs::CWD, log, log, &dest.join(WEBHOOK_REPLAY_LOG), false)?;
             }
         }
         Ok(())
@@ -7006,11 +7641,18 @@ pub(crate) fn temp_file_name(stem: &str, pid: u32, seq: u64) -> String {
     format!("{stem}.{pid}.{seq}.tmp")
 }
 
+/// Ends the stem of a batch's shadow, which no sweep of a running store may remove.
+pub(crate) const SHADOW_STEM: &str = ".shadow";
+
+/// How long after one sweep of `state/` and `blob-refs/` the next killed worker starts another.
+const LOCKED_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// A hard link to `target` under a temp-shaped sibling name: the old row, kept while a batch replaces it.
 /// `None` when `target` does not exist.
 fn link_shadow(target: &Path) -> io::Result<Option<PathBuf>> {
     let stem = target.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");
-    let name = temp_file_name(stem, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = temp_file_name(&format!("{stem}{SHADOW_STEM}"), std::process::id(), seq);
     let shadow = match target.parent() {
         Some(dir) => dir.join(name),
         None => PathBuf::from(name),
@@ -7086,6 +7728,25 @@ fn remove_leftover_temp(path: &Path) -> bool {
             false
         }
     }
+}
+
+/// The regular files in `dir` under a temp name that is not a shadow's. A missing `dir` holds none.
+fn leftover_temps(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((stem, _)) = name.to_str().and_then(parse_temp_file_name) else { continue };
+        if !stem.ends_with(SHADOW_STEM) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
 /// Remove the regular files in `dir` that a writer of process `pid` staged: the pid field must match whole
@@ -7542,6 +8203,50 @@ mod tests {
             pending_code: None,
             superseded_secrets: Vec::new(),
             prefixes: None,
+        }
+    }
+
+    /// A query copies only its prefix's part of the path index, and answers as the durable store does for
+    /// every order, direction and cursor, one that lies outside the prefix included.
+    #[test]
+    fn memstore_query_copies_only_the_prefix_range() {
+        let mem = MemStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsStore::open(dir.path()).unwrap();
+        for s in [&mem as &dyn Store, &fs] {
+            seed_feed(s);
+            for p in ["feed", "feed-x/1", "feed0", "feee/1", "zz/1"] {
+                s.put_attrs(p, &BTreeMap::from([("ts".to_string(), serde_json::json!("2026-01-04"))])).unwrap();
+            }
+        }
+        let copied = || mem.index_copied.load(std::sync::atomic::Ordering::Relaxed);
+        let cursors = [None, Some("a"), Some("feed/alice/2"), Some("feed0"), Some("zz/1")];
+        for (prefix, under) in [("feed/", 4), ("feed/alice/", 3), ("nothing/", 0), ("", 10)] {
+            for order_by in [None, Some("ts".to_string())] {
+                for descending in [false, true] {
+                    for cursor in cursors {
+                        for limit in [0, 2] {
+                            let q = Query {
+                                prefix: prefix.to_string(),
+                                order_by: order_by.clone(),
+                                descending,
+                                limit,
+                                cursor: cursor.map(|c| Cursor::new(c.to_string(), c.to_string())),
+                                ..Default::default()
+                            };
+                            let what = format!("{prefix:?} {order_by:?} desc={descending} {cursor:?} limit={limit}");
+                            let before = copied();
+                            let rows = qpaths(&mem.query(&q).unwrap().0);
+                            assert_eq!(copied() - before, under, "query {what}");
+                            let keys = mem.page_keys(&q).unwrap().0;
+                            assert_eq!(copied() - before, 2 * under, "page_keys {what}");
+                            assert_eq!(rows, qpaths(&fs.query(&q).unwrap().0), "{what}");
+                            assert_eq!(rows, keys.into_iter().map(|k| k.path).collect::<Vec<_>>(), "{what}");
+                            assert!(rows.iter().all(|p| p.starts_with(prefix)), "{what}: {rows:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -11532,6 +12237,95 @@ mod ownerbytes_tests {
             ownerbytes_s10_a_failed_state_write_restores_the_tallies,
             ownerbytes_s14_a_restart_keeps_the_tally_under_a_new_cap,
         );
+    }
+
+    /// A counts file that cannot be written after the row landed is a warning: the write is in place, and
+    /// the count stays too high until a recount. Before the row lands it still refuses.
+    #[test]
+    fn ownerbytes_s10_a_failed_counts_write_cases() {
+        fn a_landed_overwrite_succeeds() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            s.set_fail_counts_write(true);
+            sc::put(&s, "ob10f", "ob10f/a1", "b4", "alice", 20).expect("the row is stored, so the write succeeded");
+            s.set_fail_counts_write(false);
+            assert_eq!(
+                s.get_attrs("ob10f/a1").unwrap(),
+                sc::brow("ob10f", "b4", Some("alice"), 20.into()),
+                "the new row is stored"
+            );
+            assert_eq!(s.owner_stored_bytes("alice").unwrap(), 60, "the count stays high, never low");
+            s.recount_owner_objects().unwrap();
+            assert_eq!(s.owner_stored_bytes("alice").unwrap(), 20, "and a recount repairs it");
+        }
+        fn a_landed_delete_succeeds_and_unlists_the_path() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            s.set_fail_counts_write(true);
+            let r = s.delete_attrs("ob10f/a1");
+            s.set_fail_counts_write(false);
+            assert!(!s.list_objects().unwrap().iter().any(|p| p == "ob10f/a1"), "the deleted path is not listed");
+            r.expect("the row is gone, so the delete succeeded");
+            assert!(s.get_attrs("ob10f/a1").unwrap().is_empty(), "the row is gone");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 2, "the count stays high, never low");
+            s.recount_owner_objects().unwrap();
+            assert_eq!(s.owner_object_count("alice").unwrap(), 1, "and a recount repairs it");
+        }
+        fn a_delete_without_readable_counts_succeeds() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            std::fs::remove_file(tmp.path().join(OBJECT_COUNTS_FILE)).unwrap();
+            s.set_fail_counts_write(true);
+            let r = s.delete_attrs("ob10f/a1");
+            s.set_fail_counts_write(false);
+            r.expect("the counts can be neither read nor rebuilt, and the delete still goes on");
+            assert!(s.get_attrs("ob10f/a1").unwrap().is_empty(), "the row is gone");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 1, "the next rebuild counts what is left");
+        }
+        fn a_creation_that_cannot_be_counted_is_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = fs_with_rows(tmp.path());
+            s.set_fail_counts_write(true);
+            sc::put(&s, "ob10f", "ob10f/a2", "b5", "alice", 40).expect_err("nothing landed, so the write fails");
+            s.set_fail_counts_write(false);
+            assert!(s.get_attrs("ob10f/a2").unwrap().is_empty(), "nothing was stored");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 2, "and nothing was charged");
+        }
+        crate::tests::test_support::run_cases!(
+            a_landed_overwrite_succeeds,
+            a_landed_delete_succeeds_and_unlists_the_path,
+            a_delete_without_readable_counts_succeeds,
+            a_creation_that_cannot_be_counted_is_refused,
+        );
+    }
+
+    /// The rebuild of a lost counts file must not already leave out the row whose fall is applied to it.
+    #[test]
+    fn ownerbytes_s10_a_lost_counts_file_credits_a_write_once() {
+        for damage in ["missing", "torn"] {
+            for write in ["delete", "overwrite"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let s = fs_with_rows(tmp.path());
+                let counts = tmp.path().join(OBJECT_COUNTS_FILE);
+                match damage {
+                    "missing" => std::fs::remove_file(&counts).unwrap(),
+                    _ => std::fs::write(&counts, b"{").unwrap(),
+                }
+                let want = match write {
+                    "delete" => {
+                        s.delete_attrs("ob10f/plain").unwrap();
+                        (1, 60)
+                    }
+                    _ => {
+                        sc::put(&s, "ob10f", "ob10f/a1", "b4", "alice", 20).unwrap();
+                        (2, 20)
+                    }
+                };
+                let got = (s.owner_object_count("alice").unwrap(), s.owner_stored_bytes("alice").unwrap());
+                assert_eq!(got, want, "{damage} counts file, {write}: alice's objects and bytes");
+                assert_eq!(s.owner_object_count("bob").unwrap(), 1, "{damage}, {write}: bob is untouched");
+            }
+        }
     }
 }
 

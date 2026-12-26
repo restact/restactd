@@ -8,8 +8,9 @@ summary: >-
 ---
 # ADR-0206 — The `meta` body is the discovery entry plus named members; `HEAD` on verb properties (restactd#2229)
 
-**Status.** Accepted 2026-12-19 (Nathan Byrd: the ruling approved moving a data property's `default` and `acl` out of `meta`, leaving them only at `…/props`, with `restact mcp`'s `get_verb` adding the `props` body, and amending ADR-0139 and the M16 test accordingly). The standard text was ruled by a maintainer on restact/restact#301
-(2026-12-17) and merged as restact/restact#326 (2026-12-18). · **Date:** 2026-12-19 · **Amends:** ADR-0109
+**Status.** Accepted 2026-12-19 (scope: moving a data property's `default` and `acl` out of `meta`, leaving them only at
+`…/props`, with `restact mcp`'s `get_verb` adding the `props` body, and amending ADR-0139 and the M16 test accordingly).
+The standard text is restact/restact#301 and #326. · **Date:** 2026-12-19 · **Amends:** ADR-0109
 (D6 c: where `boundVia` sits), ADR-0111 (D4: where `paused` sits), ADR-0139 (`meta` no longer serves a fuller
 descriptor than discovery) · **Feature token:** none; this brings an existing surface to a MUST of the core ·
 **Driven by:** restactd#2229, restact/restact#301, restact/restact#326 · **Relates to:** ADR-0191 (the ownership
@@ -45,8 +46,9 @@ snapshot and the same descriptor renderer: `route`; `verb`, the value discovery 
 `VerbInfo` that discovery and `meta` read with one function, and that snapshot carries `paused`, so `meta`
 reads one consistent state.
 
-**D3. Data-property defaults and ACLs.** They leave `meta`. `GET …:verb/props`, gated by the same `read`,
-keeps serving them; names, `scope`, `final`, `type` and `inherit` stay in `verb.dataProperties`, as
+**D3. Data-property defaults and ACLs.** They leave `meta`. `GET …:verb/props`, gated by the same `read` and by
+[ADR-0222](0222-a-closed-data-property-is-kept.md) D6, keeps serving them; names, `scope`, `final`, `type` and
+`inherit` stay in `verb.dataProperties`, as
 discovery shows them.
 
 **D4. `grants`.** The names `n` of `compose`, `object`, `event`, `llm`, in that order, for which
@@ -100,7 +102,7 @@ answers the `GET`'s status with no body).
   tool reads full declarations.
 - Both executors answer from the parent's registry, and every member comes from record fields that the Mem,
   filesystem and PostgreSQL stores already keep: no store or worker change, no migration.
-- `HEAD` costs nothing new: it already ran; `Allow` now says so.
+- `Allow` names `HEAD`.
 
 ## Channel reach (consumer ADR-0052)
 

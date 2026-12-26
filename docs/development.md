@@ -145,7 +145,7 @@ running instance first.
 | `./scripts/body-budget-test.sh` | The per-node request-body byte budget and the anonymous shares of it and of the request slots: a full budget answers 503 and a full share 429, each with `Retry-After`, and does nothing, bodiless requests are exempt, async inputs stay charged until the operation ends, `off` restores the earlier bound, and a malformed limit variable refuses boot. |
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`, whose database the suite empties between phases: point it only at a disposable one). |
-| `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
+| `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, plus a mixed read, write and listing workload with sign-in, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
 | `./scripts/bench-isolation.sh RESULTS_DIR` | Informational benchmark of isolated invocation against deployed verb, distinct digest and object counts, with per-phase worker timing (see [Performance](operate/performance.md)). **Not** pass/fail, never in CI. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
@@ -244,7 +244,8 @@ the heavy jobs again and cancels the earlier run, so a draft is a cheap place fo
 caches that pull requests restore. During a burst of merges one more run waits, and the newest push replaces it.
 
 The scheduled run (the cron in `ci.yml`) is the clean nightly: it runs every job and every gate, restores and saves no
-cache, builds cargo non-incrementally like every other hosted run, and has its own concurrency group, so it never
+cache, builds cargo non-incrementally like every other hosted run, repeats the conformance suite on the process-isolation
+host (`RESTACT_CONFORMANCE_REPEAT_ISO=1`), and has its own concurrency group, so it never
 cancels or waits behind a push to `main`. A red nightly is a real break on merged code, because no cache masks it.
 Its verdict is reported on its own: the last-green lookup behind the docs-only skip counts push runs only, so a
 nightly never becomes the base.
@@ -285,7 +286,7 @@ subdirectory (except `docs/guides/rust.md`, which `make check-rust-snippets` com
 top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list. A ready pull request whose base
-is any other branch runs every job, because retargeting it to `main` starts no new run and a skipped job
+is any other branch runs every job but `postgres-lib`, because retargeting it to `main` starts no new run and a skipped job
 would carry over.
 
 The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites-lanes` job, and the
@@ -293,8 +294,14 @@ QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make qu
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"`,
-`feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
+`feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job but `postgres-lib`. The ASan cells run when a changed path is under
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
+
+The `postgres` job runs the PostgreSQL store's own tests, the other library tests its steps name, the `admin_durable` test
+target, and the black-box PostgreSQL suites. A
+library test that uses a database and lives outside `host/src/pg/` needs its name in one of those steps to run with a database on a pull request. The
+`postgres-lib` job runs every library test with a database and both runners required. It is slower than every other job, so it runs in the clean nightly
+and on a manual run only. A failure there makes the nightly red; it is not part of the required check.
 
 The otel job builds with the `otel` and `openbao` features and runs only what they add, not the whole suite a
 second time.
@@ -308,8 +315,8 @@ second time.
   that mentions it. A module gated on `feature = "openbao"` must be in the script's table too, or the job fails and
   names it. Binaries in `scripts/ci/thread-pins.sh` keep their thread pin.
 
-Every other test already runs without the features in `host-tests.sh`, and `clippy --features otel
---all-targets` compiles every target under it. `make ci-otel` runs the same script, and
+Every other test already runs without the features in `host-tests.sh`, and `make clippy-features`
+compiles every target with them on. `make ci-otel` runs the same script, and
 `make otel-tests-test` (a static gate) self-tests the binary selection.
 
 ### Suite lanes

@@ -590,11 +590,11 @@ fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
 
 /// A worker killed within its commit grace of a grant: the batch may be torn on a filesystem store (ADR-0185), so the
 /// operator hears of it. Silent when no grant was given or the kill came well after it.
-fn log_commit_overrun(kill_at: &crate::frames::ExchangeDeadline) {
+fn log_commit_overrun(worker_pid: u32, kill_at: &crate::frames::ExchangeDeadline) {
     if kill_at.commit_in_flight(Instant::now()) {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_WORKER,
-            "worker-commit-overrun: a worker was killed past its commit grace; its write set may be partly written and the outcome is unknown"
+            "worker-commit-overrun: a worker was killed past its commit grace; its write set may be partly written and the outcome is unknown; worker={worker_pid}"
         );
     }
 }
@@ -779,7 +779,7 @@ const WORKER_POLL_MS: u64 = 5;
 pub(crate) const WORKER_REQUEST_CAP: usize = (crate::MAX_REQUEST_BODY_BYTES / 3 + 1) * 4 + 16 * 1024 * 1024;
 
 /// Retires the parent's cached parse of shared on-disk state the moment a worker
-/// subprocess is gone (ADR-0077 amendment 2). A worker opens its own `Store` over
+/// subprocess is gone (ADR-0077 item 2). A worker opens its own `Store` over
 /// the SAME data dir, so anything it wrote must become visible to the parent
 /// (review OPS-1) — and process exit is the parent's *provable* signal that such a
 /// write COMPLETED, where the file-metadata fingerprint the first attempt reached
@@ -793,8 +793,8 @@ pub(crate) const WORKER_REQUEST_CAP: usize = (crate::MAX_REQUEST_BODY_BYTES / 3 
 /// invalidation. Dropping without having fired fires it then.
 ///
 /// The same point releases the worker's blob pins (#722): bytes it wrote through and never committed are
-/// reclaimed on every exit, including a kill that left no report. It also removes the worker's blob temp
-/// files, by its pid, once the worker is gone.
+/// reclaimed on every exit, including a kill that left no report. It also removes the temp files the
+/// worker left, once it is gone.
 ///
 /// Firing also calls [`Store::fold_if_due`](crate::store::Store::fold_if_due), which may block.
 struct ReapGuard<'a> {
@@ -841,9 +841,6 @@ impl Drop for ReapGuard<'_> {
         self.fire();
     }
 }
-
-/// What a worker is told of a stored component over the upload cap; it names no principal or sha.
-const OVERSIZED_BLOB_DETAIL: &str = "the stored component is larger than this host accepts";
 
 pub struct ProcessExecutor {
     inner: WasmtimeExecutor,
@@ -1018,7 +1015,7 @@ impl ProcessExecutor {
         Ok(Self {
             inner,
             data_dir,
-            exe: std::env::current_exe()?,
+            exe: crate::boot::running_exe()?,
             _instance: instance,
             worker_timeout_ms,
             stdout_limit,
@@ -1402,33 +1399,17 @@ impl ProcessExecutor {
         // The worker is untrusted: its time left can only bring the deadline closer.
         let deadline = Instant::now().checked_add(Duration::from_millis(left_ms)).map_or(deadline, |d| d.min(deadline));
         let store = self.inner.store();
-        // A component past the upload cap is never held: the store bounds the read itself. A store error
-        // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
-        // operator's only sight of it.
-        let too_big = std::cell::Cell::new(false);
+        // A component past the upload cap is never held: the store bounds the read itself, and logs it. Any other
+        // store error answers missing, so the warn is the operator's only sight of it.
         let load = |s: &str| {
             loaded.set(true);
-            match crate::store::read_blob(&**store, s, crate::store::BlobClass::Component) {
-                Ok(b) => b,
-                Err(e) if crate::store::blob_oversize_len(&e).is_some() => {
-                    too_big.set(true);
-                    None
-                }
-                Err(e) => {
+            crate::store::read_blob(&**store, s, crate::store::BlobClass::Component).inspect_err(|e| {
+                if crate::store::blob_oversize_len(e).is_none() {
                     tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
-                    None
                 }
-            }
+            })
         };
         let got = server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load);
-        if let (Got::Missing, true) = (&got, too_big.get()) {
-            return failed(&crate::compile_cache::lazy::LazyFailure {
-                class: crate::compile_child::Class::Refused,
-                detail: OVERSIZED_BLOB_DETAIL.to_string(),
-                retry_after: 0,
-                charge: false,
-            });
-        }
         match got {
             Got::Entry(bytes) => Answer::Ok { id, fields: serde_json::json!({"outcome": "entry"}), tail: bytes },
             Got::Failed(f) => {
@@ -1530,7 +1511,7 @@ impl ProcessExecutor {
         self.spawned_pids.lock().unwrap().push(child.id());
         // From here on a worker process EXISTS and may write the shared store, so
         // every exit from this function must retire the parent's cached parse of it
-        // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
+        // (ADR-0077 item 2). The guard covers the early I/O failures and the
         // timeout kill below; the happy path fires it explicitly, earlier.
         let mut reap = ReapGuard {
             store: self.inner.store().as_ref(),
@@ -1672,7 +1653,7 @@ impl ProcessExecutor {
                             let _ = child.kill();
                             let _ = child.wait();
                             if eof {
-                                log_commit_overrun(&kill_at);
+                                log_commit_overrun(worker_pid, &kill_at);
                             }
                             break;
                         }
@@ -1692,7 +1673,7 @@ impl ProcessExecutor {
                 self.replace_named_marks(&kill_at);
                 crate::request::mark_unknown_outcome();
                 if matches!(e, ExchangeError::Deadline) {
-                    log_commit_overrun(&kill_at);
+                    log_commit_overrun(worker_pid, &kill_at);
                 }
                 return match e {
                     // The forfeits read before the kill ride in the fuel slot; `charged_fuel` adds them to the limit.
@@ -2255,6 +2236,9 @@ impl Executor for ProcessExecutor {
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         self.inner.verb_registration_at(route)
     }
+    fn absent_delete_removes(&self, route: &str, principal: &Principal) -> bool {
+        self.inner.absent_delete_removes(route, principal)
+    }
     fn native_write_conflict(
         &self,
         route: &str,
@@ -2432,6 +2416,9 @@ impl Executor for ProcessExecutor {
     }
     fn refresh_held(&self, route: &str) -> std::io::Result<()> {
         self.inner.refresh_held(route)
+    }
+    fn refresh_held_repairing(&self, route: &str, may_repair: crate::executors::MayRepair<'_>) -> std::io::Result<()> {
+        self.inner.refresh_held_repairing(route, may_repair)
     }
     fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
         self.inner.refresh_definitions(route)
@@ -4492,7 +4479,7 @@ mod tests {
 
     #[test]
     fn reaping_a_worker_retires_cases() {
-        /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
+        /// ADR-0077 item 2, through the REAL subprocess path: reaping a worker
         /// must retire the parent's cached parse of the shared object index, because a
         /// worker opens its own `FsStore` over the same data dir and may have written
         /// it (review OPS-1 — the freshness requirement the companion cache was
@@ -8365,6 +8352,25 @@ mod tests {
             assert!(r.is_err(), "{what}: control: the run has no usable reply: {r:?}");
             assert_eq!(pending, [false, false, true], "{what}: named, its tombstone, and one it never named");
         }
+    }
+
+    /// The overrun line names the killed worker, so an operator can match it to that worker's other lines.
+    #[test]
+    fn the_commit_overrun_line_names_the_worker() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        let grace = Duration::from_secs(5);
+        let kill_at = crate::frames::ExchangeDeadline::with_commit_grace(Instant::now() + grace, grace, grace * 2);
+        log_commit_overrun(4242, &kill_at);
+        assert!(kill_at.grant_commit(Instant::now()));
+        log_commit_overrun(4243, &kill_at);
+        let events = logs.events();
+        let lines: Vec<&String> = events.iter().filter_map(|e| e.fields.get("message")).collect();
+        assert_eq!(lines.len(), 1, "no line without a grant: {lines:?}");
+        assert!(lines[0].starts_with("worker-commit-overrun: "), "{lines:?}");
+        assert!(lines[0].ends_with("; worker=4243"), "{lines:?}");
     }
 
     /// A failing store costs a lost worker's clean-up one fault, not one for each name, and a warning counts the

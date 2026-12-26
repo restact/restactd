@@ -21,9 +21,9 @@ fn refuse(_: &mut PrepareCall<'_>) -> Option<Preparation> {
     None
 }
 
-/// The stock host: HTTP verbs and events on, in process.
+/// The stock host: events on, in process.
 fn stock() -> Served {
-    Served { http_verbs: true, events: true, process_isolation: false }
+    Served { events: true, process_isolation: false }
 }
 
 fn check(b: HostBuilder, scope: Scope, revision: &str) -> HostBuilder {
@@ -211,11 +211,12 @@ fn a_second_preparation_on_one_route_is_refused() {
 }
 
 #[test]
-fn a_preparation_on_get_is_refused() {
+fn a_preparation_on_get_is_accepted() {
     for route in ["zq:get", "zq/a/:get", ":get"] {
-        refused(&prepare(HostBuilder::new(), route, "r1"), stock(), route);
+        let one = prepare(HostBuilder::new(), route, "r1");
+        assert!(matches!(build(&one, stock()), Ok(Some(_))), "{route}");
+        refused(&prepare(one, route, "r2"), stock(), route);
     }
-    assert!(matches!(build(&prepare(HostBuilder::new(), "zq:getter", "r1"), stock()), Ok(Some(_))));
 }
 
 #[test]
@@ -234,37 +235,29 @@ fn too_many_registrations_are_refused() {
 #[test]
 fn each_reachable_kind_must_be_skipped() {
     let scopes = [
-        ("under /", Scope::under("/"), true, false),
-        ("under a path", Scope::under("club"), true, false),
-        ("route", Scope::route("club:pick"), false, false),
-        ("get route", Scope::route("club:get"), false, true),
+        ("under /", Scope::under("/"), true),
+        ("under a path", Scope::under("club"), true),
+        ("route", Scope::route("club:pick"), false),
+        ("get route", Scope::route("club:get"), false),
     ];
-    for (what, scope, subtree, get) in scopes {
-        for http_verbs in [false, true] {
-            for events in [false, true] {
-                let served = Served { http_verbs, events, process_isolation: false };
-                let mut required = vec![(Skip::Actions, "actions")];
-                if http_verbs {
-                    required.push((Skip::Responses, "responses"));
-                }
-                if subtree || get {
-                    required.push((Skip::Objects, "objects"));
-                    required.push((Skip::Listings, "listings"));
-                }
-                if subtree && events {
-                    required.push((Skip::Events, "events"));
-                }
-                let naming = |skips: Vec<Skip>| {
-                    HostBuilder::new().register_site_check(scope.clone(), "r1", Hook::new(accept).skip(skips))
-                };
-                let what = format!("{what}, http_verbs={http_verbs}, events={events}");
-                let all = naming(required.iter().map(|(k, _)| *k).collect());
-                assert!(matches!(build(&all, served), Ok(Some(_))), "{what}: {required:?} is enough");
-                for (missing, name) in &required {
-                    let b = naming(required.iter().map(|(k, _)| *k).filter(|k| k != missing).collect());
-                    let e = refused(&b, served, &format!("{what}, without {name}"));
-                    assert!(e.to_lowercase().contains(name), "{what}: the message names {name}: {e}");
-                }
+    for (what, scope, subtree) in scopes {
+        for events in [false, true] {
+            let served = Served { events, process_isolation: false };
+            // `responses` is judged, so no list has to name it.
+            let mut required = vec![(Skip::Actions, "actions")];
+            if subtree && events {
+                required.push((Skip::Events, "events"));
+            }
+            let naming = |skips: Vec<Skip>| {
+                HostBuilder::new().register_site_check(scope.clone(), "r1", Hook::new(accept).skip(skips))
+            };
+            let what = format!("{what}, events={events}");
+            let all = naming(required.iter().map(|(k, _)| *k).collect());
+            assert!(matches!(build(&all, served), Ok(Some(_))), "{what}: {required:?} is enough");
+            for (missing, name) in &required {
+                let b = naming(required.iter().map(|(k, _)| *k).filter(|k| k != missing).collect());
+                let e = refused(&b, served, &format!("{what}, without {name}"));
+                assert!(e.to_lowercase().contains(name), "{what}: the message names {name}: {e}");
             }
         }
     }
@@ -284,7 +277,7 @@ fn a_preparation_needs_no_skip() {
 
 #[test]
 fn naming_an_unserved_kind_is_allowed() {
-    let served = Served { http_verbs: false, events: false, process_isolation: false };
+    let served = Served { events: false, process_isolation: false };
     for scope in [Scope::under("/"), Scope::route("club:pick")] {
         let all = [Skip::Errors, Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
         let b = HostBuilder::new().register_site_check(scope, "r1", Hook::new(accept).skip(all));

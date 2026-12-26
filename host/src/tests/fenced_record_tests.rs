@@ -26,7 +26,7 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::store::Store;
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, token, uniq};
+use crate::tests::grants_tests::{backends, backends_own_db, token, uniq};
 use crate::wasm_exec::{StoreRole, WasmtimeExecutor};
 
 const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
@@ -178,14 +178,21 @@ impl World {
 
     /// `secret` is owner-only; `sealed` is final.
     async fn declare(&self, st: &Arc<AppState>, route: &str) {
-        let props = r#"{"dataProperties":[{"name":"secret","acl":{"read":["owner"],"write":["owner"]}},{"name":"sealed","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#;
+        self.declare_secret(st, route, "owner").await;
+    }
+
+    /// As [`declare`](Self::declare), with `secret` readable by `reader`.
+    async fn declare_secret(&self, st: &Arc<AppState>, route: &str, reader: &str) {
+        let props = format!(
+            r#"{{"dataProperties":[{{"name":"secret","acl":{{"read":["{reader}"],"write":["owner"]}}}},{{"name":"sealed","final":true,"acl":{{"read":["public"],"write":["public"]}}}}]}}"#
+        );
         let r = call(
             st,
             "PUT",
             &format!("/act/{route}/props"),
             Some(&self.alice),
             Some("application/json"),
-            props.as_bytes().to_vec(),
+            props.into_bytes(),
         )
         .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "declare properties on {route}: {}", r.text);
@@ -577,6 +584,8 @@ async fn owner_heals(w: &World, st: &Arc<AppState>, label: &str) {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{label} the redeployed verb runs: {}", r.text);
     assert_eq!(r.text, "<none>", "{label} the declarations survive the redeploy");
+    // A closed rule keeps the verb while an object it covers is stored.
+    w.declare_secret(st, &route, "public").await;
     let del = call(st, "DELETE", &del_path, Some(&w.alice), None, Vec::new()).await;
     assert!(del.status.is_success(), "{label} the owner could not delete the verb: {} {}", del.status, del.text);
     let gone = call(st, "POST", &format!("/act/{}/1:open", w.root), Some(&w.bob), None, b"x".to_vec()).await;
@@ -612,6 +621,8 @@ async fn the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes() {
         for fault in FAULTS {
             let w = World::seed(backend.store.clone(), &b).await;
             let route = format!("{}/{{id}}:open", w.root);
+            let a = state(executor(w.store.clone(), StoreRole::Server).expect("node a"), w.store.clone());
+            w.declare_secret(&a, &route, "public").await;
             w.arm(&route, fault);
             let (_e, st) = w.fresh_spanning(StoreRole::Server);
             let label = format!("[{} {fault:?} spanning]", backend.name);
@@ -632,6 +643,28 @@ async fn the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes() {
     }
 }
 
+/// A node that keeps a fenced entry can hold older declarations than the store: the code delete judges the stored
+/// record.
+async fn the_code_delete_of_a_fenced_verb_judges_the_stored_declarations() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        for fault in FAULTS {
+            let w = World::seed(backend.store.clone(), &b).await;
+            let route = format!("{}/{{id}}:open", w.root);
+            let a = state(executor(w.store.clone(), StoreRole::Server).expect("node a"), w.store.clone());
+            w.declare_secret(&a, &route, "public").await;
+            w.arm(&route, fault);
+            let (_e, st) = w.fresh_spanning(StoreRole::Server);
+            w.declare(&a, &route).await;
+            let label = format!("[{} {fault:?} spanning]", backend.name);
+            let del_path = format!("/act/{}/code", enc_route(&route));
+            let del = call(&st, "DELETE", &del_path, Some(&w.alice), None, Vec::new()).await;
+            assert_eq!(del.status, StatusCode::CONFLICT, "{label} the closed rule was not kept: {}", del.text);
+            assert!(w.store.deployment(&route).unwrap().is_some(), "{label} a refused delete removed the record");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_accessor_still_redeployed_healed_delete_cases() {
     crate::tests::test_support::run_async_cases!(
@@ -639,6 +672,7 @@ async fn fenced_accessor_still_redeployed_healed_delete_cases() {
         fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner,
         fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes,
         the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes,
+        the_code_delete_of_a_fenced_verb_judges_the_stored_declarations,
     );
 }
 
@@ -1209,7 +1243,8 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
 /// the refusal lifts without waiting for a reconcile (a filesystem store has none).
 async fn a_reset_that_succeeds_lifts_the_refusal() {
     let Some(b) = bytes() else { return };
-    for backend in backends() {
+    // The wipe takes every row of the database, so it must not be the one other tests share.
+    for backend in backends_own_db().await {
         let w = World::seed(backend.store.clone(), &b).await;
         let (exec, st) = w.fresh(StoreRole::Server);
         let label = backend.name;

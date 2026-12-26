@@ -68,7 +68,7 @@ pub(crate) fn refuse_checkpoint_dir_under_store(
 /// without it refuses to start, restact#477); else a data dir → durable filesystem; else
 /// in-memory (ephemeral); both with the single-node in-process backends. A bad DB URL is
 /// fatal — silently falling back to a per-node store would split a cluster's state. A data dir that fails to
-/// open (unwritable, or — ADR-0100's F-2 amendment, 2026-09-24 — a corrupt manifest) is
+/// open (unwritable, or — ADR-0100 F-2 — a corrupt manifest) is
 /// ALSO fatal, for the same reason: an operator who configured `RESTACT_DATA_DIR`
 /// asked for durability, and falling back to `MemStore` would silently lose every
 /// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
@@ -149,7 +149,7 @@ pub(crate) fn open_backends(
                 // The counts are derived: a crash or a killed worker can leave one too high, and
                 // the file may be absent or stale (a restored checkpoint). Rebuild them from the
                 // rows now, while the data-directory lock is held and before anything is served
-                // or bootstrapped. Workers and the offline commands never recount.
+                // or bootstrapped. Workers never recount; an offline command only when it finishes an interrupted reset.
                 //
                 // The blob reference counts and code flags are derived the same way and are rebuilt in
                 // the same pass over the rows. The unreferenced blobs are deleted later, once the
@@ -204,10 +204,10 @@ fn refuse_old_layout(dir: &str) -> Result<(), BootError> {
     }
 }
 
-/// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
+/// The fatal pair for a data directory that cannot be opened (ADR-0100 F-2). Used
 /// for the store's own open and for the lock file's.
 fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> BootError {
-    // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
+    // ADR-0100 F-2: an operator who set
     // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
     // falling back to an ephemeral MemStore would lose every write at
     // the next restart, which is data loss disguised as a working
@@ -1152,6 +1152,16 @@ pub(crate) fn decide_after_probe(
     }
 }
 
+/// The program a worker, the confinement probe and the default compile child run: this one. On Linux it is the running image, not the file it was
+/// started from, so an upgrade that replaces or removes that file never puts another build under a serving host.
+pub(crate) fn running_exe() -> std::io::Result<std::path::PathBuf> {
+    if cfg!(target_os = "linux") {
+        Ok("/proc/self/exe".into())
+    } else {
+        std::env::current_exe()
+    }
+}
+
 /// Prove the plan applies on this kernel by applying it in a child of this binary, which must report it fully
 /// enforced with `no_new_privs` (a kernel can report Landlock and still refuse the ruleset). Returns the plan the
 /// workers apply, or `None` when `best-effort` found it does not apply. Says what is on in the boot line.
@@ -1162,7 +1172,7 @@ pub(crate) fn confirm_worker_confinement(
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let Some(mut plan) = plan else { return Ok(None) };
     let probe = |plan: &confine::ConfinePlan| {
-        std::env::current_exe()
+        running_exe()
             .map_err(|e| format!("cannot find this binary to run the boot probe: {e}"))
             .and_then(|exe| confine::probe_apply(&exe, plan))
     };
@@ -1227,8 +1237,8 @@ pub(crate) fn host_is_loopback(host: &url::Host<&str>) -> bool {
 /// The executor `restactd audit ancestry` reads through (ADR-0124): the store opened as a worker
 /// opens it, but with the in-process coordinator whatever isolation the environment names (so no
 /// `locks/` directory is created), an in-memory page-token key (the audit mints and checks no page
-/// token, so it never reads `page-token.key` or the `host_keys` row), and no store directory
-/// created. The caller has already checked a filesystem root.
+/// token, so it never reads `page-token.key` or the `host_keys` row), no store directory
+/// created and an interrupted wipe left as it is. The caller has already checked a filesystem root.
 pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     let key = page_token::ephemeral_key()?;
     // The audit invokes no verb, so it needs no identity key.
@@ -1252,7 +1262,8 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     }
     let dir = std::env::var("RESTACT_DATA_DIR")
         .map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?);
+    let root = crate::store::fs_store_root(std::path::Path::new(&dir));
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_inspection(root)?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
     WasmtimeExecutor::with_backends_and_cache(
         store,

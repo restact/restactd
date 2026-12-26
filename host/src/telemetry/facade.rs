@@ -32,7 +32,7 @@ const HTTP_REQUEST_METHOD: &str = "http.request.method";
 /// consumer is `telemetry.rs`'s hand-written log appender, which reads this
 /// SAME constant — never a second `"http.route"` literal — to find the
 /// field name on the `http.server` span whose value it copies onto a log
-/// record's attribute (D6 amendment §6-6).
+/// record's attribute (ADR-0100 D6).
 pub(crate) const HTTP_ROUTE: &str = "http.route";
 const HTTP_RESPONSE_STATUS_CODE: &str = "http.response.status_code";
 const URL_SCHEME: &str = "url.scheme";
@@ -1549,7 +1549,8 @@ pub(crate) const TARGET_MGMT: &str = "restact.mgmt";
 /// ADR-0100 B.6 cluster 3: `invoke.rs`'s `read_set_headers` fail-safe
 /// diagnostics (the `MAX_TRACKED_READS`-capped and no-common-ancestor
 /// header-omitted branches) — a fixed facade constant (`LOG_READ_SET`) plus
-/// a count, never guest/caller text.
+/// a count, never guest/caller text. Also `custom_routes.rs`'s warning that a route's code was replaced: the
+/// registered path and the code its handler named, both cut and escaped.
 pub(crate) const TARGET_INVOKE: &str = "restact.invoke";
 /// ADR-0100 B.6 cluster 4: `egress.rs`'s boot-time diagnostics
 /// (`EgressBoot::Fatal`'s refusal line and `EgressBoot::On`'s loopback

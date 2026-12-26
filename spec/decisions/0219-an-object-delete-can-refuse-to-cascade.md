@@ -13,12 +13,14 @@ summary: >-
 **Driven by:** restactd#2336 · **Relates to:** ADR-0030, ADR-0199, ADR-0207, ADR-0208, ADR-0216. The core draft, the
 Objects draft and the feature-token registry change with it (restact/restact commit `d16f1169b`), and so does the
 x-restact `featureToken` enum. No `wit/` change.
-Amended 2026-12-25 for restactd#2562: a verb property refuses the parameter ([amendment](#amendment-2026-12-25-restactd2562-a-verb-property-refuses-the-parameter)).
+A verb property refuses the parameter too ([below](#a-verb-property-refuses-the-parameter-restactd2562)).
 
 ## Context
 
-Under `strict` binding, DELETE of an object removes the verbs anchored at it. ADR-0217 refuses that for verbs that run as
-their owner or hold the invoker grant; ordinary verbs still go with the object. An operator who sets
+Under `strict` binding, DELETE of an object removes the verbs anchored at it. ADR-0217 refuses that for verbs
+that run as their owner or hold the invoker grant, and [ADR-0222](0222-a-closed-data-property-is-kept.md) for a
+verb with a closed data property while objects are stored below; other verbs go with the object. An operator who
+sets
 `RESTACT_MCP_ALLOW_DEPLOY=false` on the `restact mcp` bridge expects its agents to leave verbs alone, and
 `delete_object` removes them. The bridge cannot check first: discovery hides verbs from a caller, and one can be
 deployed between the check and the delete.
@@ -36,8 +38,7 @@ the object and each verb has been answered by then. The parameter changes no ans
 
 **D3. Values.** Any other value, or two different ones, is `400` `invalid-input`, decided from the request alone. With
 any other method on an object path (`PATCH` and `POST` without an accessor included), on the listing and on a verb call,
-the name is unknown and refused the same way (ADR-0207, ADR-0216 D6). *Amended 2026-12-25:* so is any value on a
-verb property ([below](#amendment-2026-12-25-restactd2562-a-verb-property-refuses-the-parameter)).
+the name is unknown and refused the same way (ADR-0207, ADR-0216 D6). So is any value on a verb property ([below](#a-verb-property-refuses-the-parameter-restactd2562)).
 
 **D4. Where a delete removes no verb.** Under `implicit`, and where a deployed accessor serves the DELETE (ADR-0208), the
 condition always holds. The accessor never receives the parameter. A secrets mount follows the rule of D1, before the
@@ -93,13 +94,12 @@ Both executors share the code, since an object delete runs in the server process
 - A strict host without the token that was `implicit` when the bridge read discovery can cascade.
 - A client other than the bridge has the protection only if it sends the parameter.
 
-## Amendment (2026-12-25, restactd#2562): a verb property refuses the parameter
+## A verb property refuses the parameter (restactd#2562)
 
-Ruled by Nathan Byrd, 2026-12-25; the Objects draft says it since restact/restact#392.
-
-A property route (`…:verb/code`, `policy`, `meta`, `props`, `history`, `rollback`) ignored its query, so
-`DELETE …:verb/code?_cascade=refuse` removed a verb for a client that asked for the opposite. The name, with any value and in
-any encoding, is now `400` `invalid-input` there, for every method but `OPTIONS`, and nothing changes.
+The Objects draft says it too (restact/restact#392). On a property route (`…:verb/code`, `policy`, `meta`, `props`,
+`history`, `rollback`) the name, with any value and in any encoding, is `400` `invalid-input`, for every method but
+`OPTIONS`, and nothing changes. A route that ignored it would let `DELETE …:verb/code?_cascade=refuse` remove a verb
+for a client that asked for the opposite.
 
 - **Where.** In the dispatcher, from the request alone, so an absent verb and one the caller may not read answer alike. The
   refusals that come first are those of an invocation: authentication, a sub-token, a read-only delegation and an anonymous
@@ -107,7 +107,7 @@ any encoding, is now `400` `invalid-input` there, for every method but `OPTIONS`
   a native verb's property is refused like any other.
 - **Paths that name no property.** A nested verb path keeps its `501`, which is decided before the query. An unknown property
   name is `400` with the parameter, since its `404` comes only after the verb is looked up.
-- **Other names.** These routes still ignore every other query name, except `PUT …/code`, which takes none.
+- **Other names.** Refused in the same place (ADR-0216).
 
 ## References
 

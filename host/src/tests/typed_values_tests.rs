@@ -1,16 +1,11 @@
-//! restact#815 / ADR-0136 D8 step 1: typed property values in the host, no WIT change and no
-//! observable HTTP change. These are written first: they do not compile until the
-//! `canonical_json` module exists and the store's attribute map is a
-//! `BTreeMap<String, serde_json::Value>`.
-//!
-//! The data plane still refuses a non-string member in #815 (pinned in `http_tests.rs`), so the
-//! typed cases here seed the store directly.
+//! restact#815 / ADR-0136 D2, D4 and D6: typed property values in the host, below the data plane. The
+//! typed cases here seed the store directly; the data plane's own cells are in `http_tests.rs`.
 //!
 //! Not testable: "`normalize_value` refuses NaN/inf". A `serde_json::Value` cannot hold a
 //! non-finite number (`Number::from_f64` returns `None` and `from_str("1e999")` errors), so there
 //! is no value to hand the function.
 
-use crate::canonical_json::{canonical_json, normalize_value};
+use crate::canonical_json::{canonical_json, canonical_json_len, normalize_value};
 use crate::page_token::{PageTokenKey, QueryIdentity, TokenPlane};
 use crate::store::{object_policy_from_attrs, Cursor, FsStore, MemStore, Query, Store};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,7 +16,9 @@ use std::collections::BTreeMap;
 type Attrs = BTreeMap<String, Value>;
 
 fn cj(v: &Value) -> String {
-    String::from_utf8(canonical_json(v).expect("canonicalizes")).expect("utf-8")
+    let text = canonical_json(v);
+    assert_eq!(canonical_json_len(v), text.len(), "the counted length of {text}");
+    text
 }
 
 fn f(bits: u64) -> Value {

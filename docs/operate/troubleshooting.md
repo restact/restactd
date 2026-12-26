@@ -332,7 +332,13 @@ Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same va
 
 ### `409 object-binding` when deleting an object
 
-Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. The list may be incomplete when it holds 16, so repeat until the object goes.
+Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. With no object at the path, create it again first. If that create is refused, clear the reason: for `ancestor-claim` the owners of what lies below remove it, under governed creation send a `$policy`, and for `quota` delete another object of yours. The list may be incomplete when it holds 16, so repeat until the object goes.
+
+While objects are stored below the path, the `DELETE` is also refused for a verb that declares a data property that is `shared` or not readable by `public`, and `restact_blocking_verbs` lists it too. Write each such property with `scope` `instance` and `read` `["public"]` (`PUT /act/<verb>/props`), then delete the object. Where that write is refused because another verb's rule overlaps, the `detail` says what to do instead.
+
+### `409 conflict` when removing a data property or a verb
+
+A `PUT …/props` that leaves out a data property that is `shared` or not readable by `public`, and a `DELETE …/code` of a verb that declares one, are refused while objects the rule may cover are stored ([Keeping a closed data property](../http-api.md#keeping-a-closed-data-property)). The `detail` names the properties. Write each with `scope` `instance` and `read` `["public"]` first (everyone who may read an object can then read a value it holds under those names), then repeat the request. Where that write is refused because another verb's rule overlaps, the `detail` says what to do instead.
 
 ### `409 object-binding` when deploying a verb
 
@@ -359,7 +365,7 @@ With `RESTACT_POLICY_INHERITANCE` on, a write that creates an object with no `$p
 
 A creation also gets this `409`, with the same detail, when a parent path changed while it was in progress, for example a parent was deleted, or a parent deep in the tree was created with an inherited policy. This needs authentication configured, and applies to a creation that carries its own `$policy` too. Send it again; the second attempt is decided against what is stored now. A parent whose policy does not admit the caller gives the ordinary `404` or `403` instead.
 
-Two causes of `409` `conflict` involve no anchor or parent: a verb's write to a path it already deleted in the same invocation, and an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes, in which case nothing in the set was stored and the object remains.
+Two causes of `409` `conflict` involve no anchor or parent: a verb's write to a path it already deleted in the same invocation, and an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes, in which case nothing in the set was stored and the object remains. A write that a declared property's `final` or `acl` refuses at commit answers `property-final` (`409`) or `forbidden` (`403`) instead.
 
 Before sending the write again, check that the anchor is still there and still marked. A plain `GET` does not show the mark: `GET /act/<anchor>?meta=policy&raw=1` shows `inherit: true` to whoever may set the anchor's `$policy`, and anyone else gets `404` there and should ask that owner. With no marked anchor above the object, the same write stores it with no inherited policy, readable by anyone, unless `RESTACT_GOVERNED_CREATION` refuses it. The operator log names the object, the anchor and the caller (`governing anchor or parent changed: refused write of …`).
 
@@ -416,7 +422,7 @@ The first form carries `Retry-After: 1`. The read failed, usually a store under 
 
 Under `RESTACT_ISOLATION=process` the first form also answers a call whose worker could not start on the store, for example because `store/page-token.key` or `store/format.json` cannot be read. The verb did not run, and its `Idempotency-Key` or webhook delivery is free to be sent again. The worker writes `the worker could not open the store or build its executor: <error>` to stderr. If every isolated call answers this, fix what that line names; retrying alone does not help. A worker that cannot set up the write locks in `store/locks/` when it starts, for example because `stripe.key` is missing or invalid, exits instead: the call answers `500` `internal`, its `Idempotency-Key` or webhook delivery stays claimed, and stderr has a `fatal:` line that names the problem.
 
-The second form has no `Retry-After`. The store answered and has no such code, or the bytes it holds fail their content check, so a retry cannot clear it. The usual causes are an incomplete backup or copy of the data directory, a removed file, or a damaged one. The verb's owner heals it by redeploying the verb or by deleting it, on every store. An operator restores the blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
+The second form has no `Retry-After`. The store answered and has no such code, or the bytes it holds fail their content check, so a retry cannot clear it. The usual causes are an incomplete backup or copy of the data directory, a removed file, or a damaged one. The verb's owner heals it by redeploying the verb, with the same code or new code, or by deleting it, on every store. Send that write without `If-Match`, because a tag read before the loss may no longer match. Where the verb has a [closed data property](../http-api.md#keeping-a-closed-data-property) over stored objects, upload its code again first. That lifts this refusal and keeps the rule, so you can then declare the property open and delete the verb. If the damaged code is the shared JavaScript or Python runner, restart the host: it checks the stored copy of its own runner when it starts, and stores it again if that copy is missing or damaged. If the lost copy is an earlier runner build, a restart does not bring it back: each verb that runs on it needs its owner to redeploy it, which moves it to the current runner. An operator restores the blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
 
 ### `503` on a verb shared with `readers:`
 
@@ -430,7 +436,18 @@ A call, a schedule or subscription create, or a `:verb` request answers `503` `u
 
 `POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with this `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does. A clear or a wipe that stopped unexpectedly leaves the same refusal.
 
-From the moment a reset clears the host until the store is wiped, the same requests answer `503` with `Retry-After: 1` and the detail "the host is being reset; retry", and so does a listing, a `?meta` read or an event subscription still running then. Send the request again.
+From the moment a reset clears the host until the store is wiped, the same requests answer `503` with `Retry-After: 1` and the detail "the host is being reset; retry", and so does a listing, a `?meta` read or an event subscription still running then. An ownership move other than a dry run, or a property write or a verb removal that would store something, answers the same from the time the reset has drained the running invocations until it returns. Send the request again.
+
+### A reset answers `500`, or a checkpoint refuses because of `store/state.wiped`
+
+`POST /admin/reset` answers `500` `internal` with the detail "the reset could not be completed". The reason is in the server log, on the `reset failed:` line. On the filesystem store it says one of two things:
+
+- `not reset:` this reset removed no object. Correct what the message names (permissions; a directory or a mount point in or at `store/state/` or `store/state.wiped/`; or one of the two on another filesystem than the store, which a btrfs subvolume counts as), keep the `store/state.wiped/` directory itself, then run the reset again.
+- `the objects are removed, but` the objects are gone and a later step failed; the message names the path. Verbs, schedules, grants and binary values can be partly removed, and object data can stay on disk in `store/state.wiped/`. Correct the cause, keep that directory itself, then restart the server, which removes the remaining object data. `POST /admin/reset` also clears the rest, and it deletes everything written since.
+
+While `store/state/` cannot be made, as on a full disk, object writes fail.
+
+`restactd checkpoint` with no server running refuses a data directory that holds `store/state.wiped/`. Clear what blocks inside that directory, if anything, keep the directory, which marks the interrupted reset, and start the server once. See [Storage and scaling](storage.md).
 
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 

@@ -8,17 +8,13 @@ summary: >-
 ---
 # ADR-0175 — A bound on concurrent blocking store reads
 
-Amended by the registration reads change (restactd#1704, 2026-11-19): a schedule or subscription create, the registration list and item reads and a subscription delivery's read gate are covered reads, and a firing's grant and quota reads are a hop that holds no read permit.
-
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (Chris, 2026-11-18): an open stream's per-event gate also reads the authorization floor of an event its read check admits, under the same permit.
-
 **Status.** Accepted 2026-11-17. **Feature token:** none; this is host capacity, like `RESTACT_MAX_WASM_INFLIGHT`.
 **Driven by:** a pre-release finding that a caller with no credential can start store reads faster than they finish,
 by sending read requests and closing the connection. **Depends on:** ADR-0170 (anonymous shares) and ADR-0144 (the
 anonymous class at the call site). **No draft, `wit/`, x-restact schema, registry or discovery change.** `unavailable`
 and `quota` are registered codes with these meanings.
 
-**Defaults.** A maintainer accepted each as proposed on 2026-11-17.
+**Defaults.**
 
 1. The names `RESTACT_MAX_BLOCKING_READS` and `RESTACT_MAX_BLOCKING_READS_ANONYMOUS` (decision 6; the family name
    `RESTACT_MAX_READ_INFLIGHT` is under Alternatives).
@@ -32,7 +28,7 @@ and `quota` are registered codes with these meanings.
 
 ## Context
 
-Several handlers read the store on Tokio's blocking pool: the `GET /v1` collection listing, `GET /v1/<obj>?meta=<facet>`,
+Several handlers read the store on Tokio's blocking pool: the `GET /act` collection listing, `GET /act/<obj>?meta=<facet>`,
 discovery, `GET /openapi.json`, the reads of the `:verb/<property>` management plane, and the `/mcp` facet's
 `list_objects` and `list_verbs` tools. Each hops with `spawn_blocking` and holds no permit while the read runs. The
 request slot (`RESTACT_MAX_INFLIGHT`) and its anonymous share (ADR-0170) belong to the request's future, so they are
@@ -63,14 +59,16 @@ early after too many ancestor reads) does not limit how many reads run at once.
    invocation holds its wasm permit. A request dropped while it waits takes nothing. A request dropped after the hop
    leaves its permit with the running read. The pool bounds the reads that are running, not the requests that wait.
 2. **Covered reads.** The permit is taken by:
-   - `GET` and `HEAD /v1`, the collection listing;
-   - `GET /v1/<obj>?meta=<facet>`;
+   - `GET` and `HEAD /act`, the collection listing;
+   - `GET /act/<obj>?meta=<facet>`;
    - `GET /.well-known/restact`;
    - `GET /openapi.json`;
-   - `GET` and `HEAD` on `/v1/<obj>:<verb>/<property>` for `code`, `policy`, `meta`, `props` and `history`. These have
+   - `GET` and `HEAD` on `/act/<obj>:<verb>/<property>` for `code`, `policy`, `meta`, `props` and `history`. These have
      the same shape as the others, and `code` returns a whole module, often to anyone with read access to the verb;
+   - the read that decides whether a `PUT …/props` may open a closed declaration of a verb with a reserved name
+     ([ADR-0222](0222-a-closed-data-property-is-kept.md) D6);
    - the facet's `list_objects` and `list_verbs`;
-   - an SSE subscribe (`GET /v1/<obj>` with `Accept: text/event-stream`). The gate's read, the live subscription,
+   - an SSE subscribe (`GET /act/<obj>` with `Accept: text/event-stream`). The gate's read, the live subscription,
      the replay-floor read and, with `?scope=subtree`, the subtree stream's head read are held under one permit, taken
      once before the gate and released when the last of them returns, not when the stream ends. A host topic
      (`@host/...`) has no object to gate, but its head and floor reads hit the same shared log, so it takes a permit
@@ -105,12 +103,14 @@ early after too many ancestor reads) does not limit how many reads run at once.
      the schedule and subscription collections and items take a permit for their registry read. A subscription
      delivery's read gate (every matching subscription's gate, in one hop per event) takes one permit and, like an
      open stream's per-event gate, waits for it with no deadline, since a delivery cannot be refused; an event that
-     needs no store read (a host topic, or an `onDelete`, decided from its carried read set) takes no permit;
+     needs no store read (a host topic, or an `onDelete`, decided from its carried read set) takes no permit. A firing's
+     grant
+     and quota reads are a hop that holds no read permit;
 
    It is taken after authentication and after the refusals that need no store read (a sub-token on the unscoped
-   listing, sub-tokens at the facet), immediately before the hop. *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)): the
-   facet no longer refuses a delegated token, so an admitted delegated call takes its permit as the subject's own
-   call does.* The data-plane `GET` of one object
+   listing, sub-tokens at the facet), immediately before the hop. The facet admits a delegated token
+   ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)), so an admitted delegated call
+   takes its permit as the subject's own call does. The data-plane `GET` of one object
    and the facet's `get_object` keep their wasm permit. An open event stream holds no permit between its events.
    Invocations keep theirs. The management writes keep what they
    have: a wasm permit for the three that validate a source (ADR-0123), none for the rest, and all of them are refused
@@ -156,7 +156,8 @@ early after too many ancestor reads) does not limit how many reads run at once.
 7. **The facet honours cancellation.** `tools/call` checks the call's cancellation token before it dispatches any
    tool. `list_objects`, `list_verbs` and `get_object` race their permit wait, read or wasm, against the token. A call
    cancelled before it holds a permit returns without one and starts no read; its result goes nowhere. A permit once
-   taken runs its read to the end, like any other. `invoke_verb` is never raced: once entered, an invocation runs and
+   taken runs its read to the end, like any other. `call_function` and `call_action` are never raced: once entered, an
+   invocation runs and
    finishes its own bookkeeping (idempotency records, operation state, the response mapping), as it does over HTTP.
 8. **Answers on each channel.** Over HTTP both refusals are ordinary problem responses produced inside the handler,
    so the CORS headers, the server span and the access log treat them as any other refusal, and discovery adds its
@@ -259,7 +260,8 @@ cheat-sheets for host configuration and error codes carry the variables and the 
   request still in flight are bounded by its slot, but park a runtime worker while they run.
 - A legitimate webhook delivery gets `503` or `429` while the node's reads are saturated or the anonymous share is full,
   before its signature is checked. A sender that does not retry loses the delivery until it is redelivered.
-- A cancelled facet call that has entered `invoke_verb` still waits for its wasm permit and runs, bounded by the wasm
+- A cancelled facet call that has entered `call_function` or `call_action` still waits for its wasm permit and runs,
+  bounded by the wasm
   cap and ADR-0144's caps.
 
 ## References

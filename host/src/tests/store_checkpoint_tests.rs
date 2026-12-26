@@ -11,8 +11,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::store::{
-    checkpoint_plan, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot, verify_store_root,
-    DeploymentRecord, FsStore, Store,
+    checkpoint_plan, copy_hook, copy_of_snapshot, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot,
+    verify_store_root, DeploymentRecord, FsStore, Store,
 };
 
 fn deployment(route: &str, sha: &str) -> DeploymentRecord {
@@ -263,6 +263,162 @@ fn live_copy_takes_index_files_then_state_then_blobs() {
     .unwrap();
     assert_eq!(copied, names, "the copy takes the artifacts in the plan's order");
     assert!(verify_snapshot(&snap).is_ok(), "and the result verifies");
+}
+
+/// A state file that is deleted while a live copy runs is left out and the rest is copied. Any other file
+/// that disappears fails the copy, and so does a state file of a store that no request can change.
+#[test]
+fn a_state_file_deleted_during_the_copy_is_left_out() {
+    fn first_in(dir: &Path, ext: &str) -> std::path::PathBuf {
+        let mut v: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        v.sort();
+        v.into_iter().find(|p| p.extension().is_some_and(|x| x == ext)).expect("setup: a file to remove")
+    }
+    for (sub, live, survives) in
+        [("state", true, true), ("state", false, false), ("blobs", true, false), ("", true, false)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let store = populated(root.path());
+        let victim = match sub {
+            "" => root.path().join("deployments.json"),
+            "state" => first_in(&root.path().join(sub), "json"),
+            _ => first_in(&root.path().join(sub), "wasm"),
+        };
+        let rel = victim.strip_prefix(root.path()).unwrap().to_path_buf();
+        let snap_root = tempfile::tempdir().unwrap();
+        let snap = snap_root.path().join("snap");
+        let target = victim.clone();
+        copy_hook::set(Some(Box::new(move |p| {
+            if p == target {
+                fs::remove_file(p).unwrap();
+            }
+        })));
+        let r = if live { store.checkpoint(&snap) } else { copy_snapshot(root.path(), None, &snap) };
+        copy_hook::set(None);
+        assert!(!victim.exists(), "{sub}/: control, the file was removed during the copy");
+        if survives {
+            r.unwrap_or_else(|e| panic!("{sub}/: the remaining files are copied: {e}"));
+            let want = tree(&root.path().join("state"));
+            assert!(!want.is_empty(), "setup: another state file remains");
+            assert_eq!(tree(&snap.join("store/state")), want, "every remaining state file is in the snapshot");
+            assert!(!snap.join("store").join(&rel).exists(), "the deleted one is not");
+            verify_snapshot(&snap).expect("the snapshot verifies");
+        } else {
+            let e = r.expect_err("the missing file fails the copy");
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{}: {e}", rel.display());
+            assert!(!snap.exists(), "{}: the partial snapshot is removed", rel.display());
+        }
+    }
+}
+
+/// A directory swapped for a link while the copy runs is never read through: swapped before it is opened, the copy is
+/// refused; swapped once its files are being copied, they still come from the directory that was opened.
+#[test]
+fn a_directory_swapped_for_a_link_during_the_copy_is_not_followed() {
+    for sub in ["state", "blobs", "blobs/nested"] {
+        for opened in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let _store = populated(root.path());
+            let dir = root.path().join(sub);
+            if sub == "blobs/nested" {
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("file"), b"kept").unwrap();
+            }
+            let want = tree(&dir);
+            // The same names with other bytes, so a followed link shows as planted content.
+            let planted = tempfile::tempdir().unwrap();
+            for e in fs::read_dir(&dir).unwrap() {
+                fs::write(planted.path().join(e.unwrap().file_name()), b"planted").unwrap();
+            }
+            let (moved, link_to) = (root.path().join("moved-aside"), planted.path().to_path_buf());
+            let aside = moved.clone();
+            copy_hook::set(Some(Box::new(move |p| {
+                let here = if opened { p.parent() == Some(&dir) } else { p == dir };
+                if here && !aside.exists() {
+                    fs::rename(&dir, &aside).unwrap();
+                    std::os::unix::fs::symlink(&link_to, &dir).unwrap();
+                }
+            })));
+            let snap_root = tempfile::tempdir().unwrap();
+            let snap = snap_root.path().join("snap");
+            let r = copy_snapshot(root.path(), None, &snap);
+            copy_hook::set(None);
+            assert!(moved.is_dir(), "{sub}/ (opened: {opened}): control, the directory was swapped");
+            if opened {
+                r.unwrap_or_else(|e| panic!("{sub}/: the opened directory is copied: {e}"));
+                assert_eq!(tree(&snap.join("store").join(sub)), want, "{sub}/: only the opened directory's files");
+            } else {
+                let e = r.expect_err("a link in place of the directory is refused");
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{sub}/: {e}");
+                assert!(e.to_string().contains(sub) && e.to_string().contains("symlink"), "{sub}/: {e}");
+                assert!(!snap.exists(), "{sub}/: the partial snapshot is removed");
+            }
+        }
+    }
+}
+
+/// The same for `store/` itself: every artifact comes from the directory opened at the start, and a snapshot whose
+/// `store/` is a link by then is refused.
+#[test]
+fn a_store_directory_swapped_for_a_link_during_the_copy_is_not_followed() {
+    for of_snapshot in [false, true] {
+        let from = tempfile::tempdir().unwrap();
+        let store = from.path().join("store");
+        drop(populated(&store));
+        let want: Vec<_> = ["state", "blobs"].map(|n| tree(&store.join(n))).into();
+        let planted = tempfile::tempdir().unwrap();
+        for p in checkpoint_plan(planted.path()) {
+            fs::write(p, b"planted").unwrap();
+        }
+        let copy = |snap: &Path| match of_snapshot {
+            true => copy_of_snapshot(from.path(), snap),
+            false => copy_snapshot(&store, None, snap),
+        };
+        let (dir, aside, link_to) = (store.clone(), from.path().join("moved-aside"), planted.path().to_path_buf());
+        let moved = aside.clone();
+        copy_hook::set(Some(Box::new(move |_| {
+            if !aside.exists() {
+                fs::rename(&dir, &aside).unwrap();
+                std::os::unix::fs::symlink(&link_to, &dir).unwrap();
+            }
+        })));
+        let snap_root = tempfile::tempdir().unwrap();
+        let snap = snap_root.path().join("snap");
+        let r = copy(&snap);
+        copy_hook::set(None);
+        assert!(moved.is_dir(), "snapshot: {of_snapshot}: control, the directory was swapped");
+        r.unwrap_or_else(|e| panic!("snapshot: {of_snapshot}: the opened directory is copied: {e}"));
+        let got: Vec<_> = ["state", "blobs"].map(|n| tree(&snap.join("store").join(n))).into();
+        assert_eq!(got, want, "snapshot: {of_snapshot}: only the opened directory's files");
+        verify_snapshot(&snap).expect("the copy verifies");
+
+        if of_snapshot {
+            let again = snap_root.path().join("again");
+            let e = copy(&again).expect_err("a link in place of store/ is refused");
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+            assert!(!again.exists(), "nothing is copied");
+        }
+    }
+}
+
+/// A write stages its bytes in a temp file that goes away at the rename, so a copy that took it up could fail.
+#[test]
+fn a_copy_leaves_out_the_temp_files_of_running_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = populated(root.path());
+    let temp = crate::store::temp_file_name("0a.wasm", 7001, 1);
+    for sub in ["state", "blobs"] {
+        fs::write(root.path().join(sub).join(&temp), b"half").unwrap();
+    }
+    let snap_root = tempfile::tempdir().unwrap();
+    let snap = snap_root.path().join("snap");
+    store.checkpoint(&snap).unwrap();
+    for sub in ["state", "blobs"] {
+        let copied = snap.join("store").join(sub);
+        assert!(fs::read_dir(&copied).unwrap().count() > 0, "control: {sub}/ was copied");
+        assert!(!copied.join(&temp).exists(), "{sub}/: the temp file was copied");
+    }
+    verify_snapshot(&snap).expect("the snapshot verifies");
 }
 
 /// The replay log lives in the data directory, beside the store root: a snapshot carries it beside

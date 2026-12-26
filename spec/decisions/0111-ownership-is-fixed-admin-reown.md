@@ -10,9 +10,9 @@ summary: >-
 
 The per-verb section of D3 and Consequence 7 spans PostgreSQL nodes and takes the anchor lock per verb: [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
 
-Amended by [ADR-0206](0206-verb-meta-body-and-head.md): D4's `paused` is a top-level member of `meta`, beside `boundVia`, not inside `verb` (amended 2026-12-19).
+See also [ADR-0206](0206-verb-meta-body-and-head.md): D4's `paused` is a top-level member of `meta`, beside `boundVia`, not inside `verb`.
 
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): the object owner write records a replay mark.
+See also [ADR-0158](0158-sse-replay-authorization-floor.md): the object owner write records a replay mark.
 
 Driven by [restact#254](https://github.com/restact/restactd/issues/254). Feature token `admin-reown`
 (optional; advertised only when `RESTACT_ADMIN_REOWN` configures the route; the removal of transfer takes
@@ -28,15 +28,14 @@ never give away).
 
 ## Context
 
-### The defect
+### The defect in a transferable owner
 
-A verb's owner can hand it to another principal with `PUT …:verb/policy {"owner":"<other>"}`. The
-only check is that the caller is the *current* owner (`Action::Manage`). A lifecycle hook and a
+Suppose a verb's owner could hand it to another principal with `PUT …:verb/policy {"owner":"<other>"}`,
+checked only against the *current* owner (`Action::Manage`). A lifecycle hook and a
 `runs_as=owner` verb both run as whoever the policy names at the time they run
-(`registrant_principal(dv.policy.owner)`). So once the write lands, the recipient's authority backs
+(`registrant_principal(dv.policy.owner)`). So once that write lands, the recipient's authority backs
 code the giver wrote, and the giver triggers it with their own ordinary bearer. The recipient never
-asked for the code, never reviewed it, and is never told. Both shapes reproduce on an
-unmodified host:
+asked for the code, never reviewed it, and is never told. There are two shapes:
 
 - **Variant A (`runs_as=owner`).** Bob deploys a public action with `runs_as=owner` that writes
   Alice's owner-only object, then `PUT …/policy {"owner":"alice"}` (204), then invokes it with his
@@ -44,9 +43,9 @@ unmodified host:
 - **Variant B (lifecycle hook).** Bob deploys `bobw/{id}:onCreate`, gives it to Alice the same way,
   then creates `bobw/2`. The hook runs as Alice and writes her object.
 
-The object plane has the same mechanism (ADR-0034's `$owner` transfer) with a smaller reach,
-because no code runs as an object's owner. It still lets a principal push an object onto someone
-who never asked for it, or lock an object by naming a subject that never authenticates.
+An object-plane transfer (ADR-0034's `$owner` assignment) has a smaller reach,
+because no code runs as an object's owner. It would still let a principal push an object onto someone
+who never asked for it, or let one lock an object by naming a subject that never authenticates.
 
 ADR-0044 accepted "verb-ownership transfer transfers the authority" as inherent. It considered an
 owner giving away its *own* authority, not the giver's code being pushed onto a recipient. That
@@ -61,8 +60,8 @@ owner's authority being lent to the code)".
   the stamp), Bob gives it back to Alice, and Alice revokes the grant. The action now runs as Alice
   with no stamp. ADR-0109 D6 c holds only once transfer is gone.
 - **The `client:` subject.** ADR-0109 D8 refuses any ordinary credential whose subject begins
-  `client:`, but `PUT …/policy {"owner":"client:abc123"}` and `{"$owner":"client:abc123"}` both
-  return 204. A `runs_as=owner` invoke then runs as `client:abc123`, and provenance reads that
+  `client:`, but with transfer `PUT …/policy {"owner":"client:abc123"}` and `{"$owner":"client:abc123"}` would
+  both be accepted. A `runs_as=owner` invoke would then run as `client:abc123`, and provenance would read that
   subject. Assigning a real user's subject is the broader form of the same problem.
 
 ### Why remove rather than gate
@@ -74,8 +73,8 @@ and an ordinary object or verb can be copied.
 
 ### What removal would freeze
 
-With no transfer, nothing owned can change hands, and the host has no other way to recover it.
-Before this change, "owner" was the only key to:
+With no transfer, nothing owned can change hands, and without D3 the host would have no way to recover it.
+"Owner" is the only key to:
 
 - deleting a verb and replacing its policy (`Action::Manage`, ADR-0060 D3), which no `$policy`
   entry can grant;
@@ -86,7 +85,7 @@ Before this change, "owner" was the only key to:
 - an object's own `$policy`, its `?meta=policy` read, a governed descendant's `$policy` (the
   anchor's owner, ADR-0062), and `DELETE` and undeclared members under the default policy.
 
-The only operator override was `POST /admin/reset`, which wipes the whole host. If an owner leaves
+The only other operator override is `POST /admin/reset`, which wipes the whole host. Without D3, if an owner leaves
 (an account removed, an agent identity retired, an IdP subject that changes), their verbs and roots
 freeze, including an elevated hook that keeps running as them and that no one can switch off.
 Copying does not help a path-bound resource: a hook at `ws/acme/pages` cannot be copied onto
@@ -103,26 +102,28 @@ Copying does not help a path-bound resource: a hook at `ws/acme/pages` cannot be
 2. the value, after the existing trim, **equals that current effective owner**.
 
 Every other `$owner` member is refused `403` `forbidden` and the write changes nothing. The checks
-run in that order, so a non-owner gets the same refusal as before whatever value it sends, and
-learns nothing new about who the owner is. The existing `400` `invalid-input` for an empty or
-non-string `$owner` is unchanged and comes first, as it does today.
+run in that order, so a non-owner gets the same refusal whatever value it sends, and
+learns nothing about who the owner is. The existing `400` `invalid-input` for an empty or
+non-string `$owner` comes first.
 
 Consequences of the rule as stated:
 
-- An authenticated caller's creating write that carries `$owner` stays `403`: the
+- An authenticated caller's creating write that carries `$owner` is `403`: the
   effective owner of an absent object is `anonymous`.
 - On a host that admits anonymous writes, an anonymous creating write may still carry
-  `"$owner":"anonymous"` (a no-op), but **no longer** `"$owner":"alice"`. That closes the one place
-  an unauthenticated caller could assign ownership.
+  `"$owner":"anonymous"` (a no-op), but not `"$owner":"alice"`, so an
+  unauthenticated caller cannot assign ownership.
 - On a secrets mount, a `value`-bearing `PUT` already refuses every `$`-member (`400`,
   ADR-0087). A `PUT` there without `value` takes the ordinary path and this rule.
 - Verbs still cannot write `$owner`: `object.set`/`set-at` refuse every reserved name (ADR-0033).
 - A bound `object.set` that **creates** an object records the frame principal as its owner, as
   `set-at` does for the same frame: the invoker, or the deployer under `runs_as=owner`.
-- **No write records an owner on an existing ownerless object.** Ownerless legacy data stays
-  ownerless whoever writes it, so a later writer can never claim it. This includes the mediated secrets-mount value write (restact#275: a birth there is an absent object, not an absent `$owner`). A consequence: a legacy ownerless mount slot with no `$policy` can no longer be filled by anyone; the anchor owner deletes and recreates it. The subject `anonymous` is reserved so no credential can equal the ownerless owner (restact#276, ADR-0109 D8).
-- An ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it: a
-  named caller is refused unless the object's write policy admits the caller. Data-member writes to it claim nothing, and they pass the same
+- **No write records an owner on an existing ownerless object.** Ownerless data stays
+  ownerless whoever writes it, so a later writer can never claim it. This includes the mediated secrets-mount value write (restact#275: a birth there is an absent object, not an absent `$owner`). A consequence: nobody can fill an ownerless mount slot with no `$policy`; the anchor owner deletes and recreates it. The subject `anonymous` is reserved so no credential can equal the ownerless owner (restact#276, ADR-0109 D8).
+- An ownerless object's `$policy` and `$owner` writes are owner-only, and its owner is `anonymous`: no
+  authenticated caller sets its `$policy`, whatever its `write` policy admits (below a governing anchor, the anchor's
+  owner does, ADR-0062). The refusal is `403` to a caller who may read the object and `404` to one who may not.
+  Data-member writes to it claim nothing, and they pass the same
   anchor admission as a creating write (restact#375): a governing anchor's `write` policy must admit
   the caller (its `owner` matcher means the anchor's `$owner`), and with no governing anchor the write
   is admitted unless `RESTACT_GOVERNED_CREATION` is on, which refuses it. The data plane, the bound
@@ -133,16 +134,16 @@ Consequences of the rule as stated:
 
 | `owner` member | Result |
 |---|---|
-| absent | the owner is kept (as today) |
+| absent | the owner is kept |
 | a string exactly equal to the current owner | no-op; the rest of the body applies (GET-then-PUT keeps working) |
 | a string that differs | `403` `forbidden`, and nothing in the body is applied |
 | present but not a string (`null`, a number, an array, an object) | `400` `invalid-input` |
 
-The last row is a **new tightening**. Before this ADR a non-string `owner` was silently ignored. A sender that
+A non-string `owner` is refused rather than ignored: a sender that
 puts something unexpected in that member is told so, rather than having it dropped. Comparison is
 exact: no trimming and no case folding, because `GET …/policy` returns the stored string.
 
-Every other path already keeps the verb's owner: re-registration ("A replacement MUST NOT change the
+Every other path keeps the verb's owner: re-registration ("A replacement MUST NOT change the
 verb's owner"), `PUT …/code`, `PUT …/props`, and rollback. Nothing else in the host writes a stored
 verb's owner, except D3.
 
@@ -154,14 +155,14 @@ action".
 No owner-only path may stay frozen or open. Each row is recovered by
 `admin-reown` (D3) unless it says otherwise.
 
-| Owner-only path | Who holds it after this change | Recovered by `admin-reown`? |
+| Owner-only path | Who holds it | Recovered by `admin-reown`? |
 |---|---|---|
 | `PUT …:verb/policy`, `DELETE …:verb/code` (`manage`, ADR-0060 D3) | the verb's owner | yes, the verb moves |
 | Hook code replacement through `PUT …/code`, rollback and re-registration (ADR-0109 D6 c) | the hook's owner | yes. The hook arrives paused (D4) and the new owner resumes it by a code act |
 | Setting or keeping `runs_as=owner` on a replacement (ADR-0044) | the verb's owner | yes. Reown clears it and the new owner re-opts in at re-registration |
 | Setting or keeping the invoker grant (ADR-0084) | the verb's owner | yes. Reown clears it (D3) |
 | Deploying under a root on a strict-binding host (ancestor `$owner`, ADR-0030) | the ancestor's owner | yes, the ancestor object moves |
-| An object's `$policy` write and `?meta=policy` read (manage authority, ADR-0031/0034) | the object's owner, plus whomever its `write` policy admits | yes |
+| An object's `$policy` write and `?meta=policy` read (manage authority, ADR-0031/0034) | the object's owner; a `write` grant does not admit | yes |
 | A governed descendant's `$policy` (the anchor's owner, ADR-0062) | the anchor's owner | yes, the anchor moves |
 | `DELETE` and undeclared members under the default policy; the per-property `owner` matcher | the object's owner | yes |
 | A `DELETE` cascade that meets a verb owned by someone else (ADR-0030) | both owners | yes, when both are moved |
@@ -170,8 +171,8 @@ No owner-only path may stay frozen or open. Each row is recovered by
 | Grants and sub-tokens (ADR-0109, ADR-0092) | the subject | **no.** They are the subject's own credentials; they expire (D5) |
 | The whole host | the operator | `POST /admin/reset` remains the last resort |
 
-Nothing becomes newly *open*. The removal only takes away a write, and reown is a new route behind
-a new, off-by-default gate.
+No row is *open*: there is no transfer write, and reown is a route behind
+an off-by-default gate.
 
 ### D3 — `POST /admin/reown`, the operator recovery path
 
@@ -230,7 +231,7 @@ Each of these is `400` `invalid-input`, and nothing changes:
   draft reserves it for client actors. The draft requires the refusal on a server advertising
   `delegated-client-actors`;
 - `path` missing, empty, or not a data-plane object path. Not a data-plane object path means: a
-  leading `/`, a `/v1/` prefix, a `:` (a verb segment), an `@` reserved topic, `..` or an empty
+  leading `/`, a `/act/` prefix, a `:` (a verb segment), an `@` reserved topic, `..` or an empty
   segment, or anything at or under `tokens/grants`/`tokens/exchange`;
 - `subtree` or `dryRun` present but not a boolean.
 
@@ -250,9 +251,9 @@ open to a real owner.
   counted (D5).
 
 **Per verb**, one deployment-record write inside ADR-0108 D11's per-verb critical section (the
-`verb_key_locks` key that `POST /v1/modules` and every verb-management write take; under a coupled
+`verb_key_locks` key that `POST /act/modules` and every verb-management write take; under a coupled
 object binding it also takes the anchor object's lock, on every backend, so a reown serializes with
-a cascade `DELETE` of the anchor; amended 2026-11-07, below):
+a cascade `DELETE` of the anchor):
 
 - `owner := to`;
 - `runs_as_owner := false`;
@@ -279,7 +280,8 @@ watchers have nothing to repaint, and firing hooks would run code on an operator
 **Order and atomicity.** Verbs, then objects, each in sorted order, so responses and tests are
 deterministic. Each item is atomic and **the call as a whole is not**. A store error part-way
 returns `500` with the counts already done. A retry finishes the move, because the `from` filter
-makes the call idempotent: an item already moved is no longer selected.
+makes the call idempotent: an item already moved is no longer selected. A move and an operator reset on the same
+node never overlap ([ADR-0047](0047-admin-clean-reset.md)).
 
 **`dryRun: true`** runs the same validation and selection, writes nothing, and returns the same
 shape.
@@ -319,16 +321,14 @@ it carries no `actor`.
 - **Visibility.** While paused, `GET …:verb/meta` carries `"paused": true` at the top level, beside
   ADR-0109's `boundVia` (ADR-0206). It is a meta-only member, absent when false and not in discovery.
 - **Resuming.** `paused` is cleared, in the same record write, by an **owner code act**:
-  `PUT …:verb/code`, `POST …:verb/rollback`, or a re-registration through `POST /v1/modules`. For a
+  `PUT …:verb/code`, `POST …:verb/rollback`, or a re-registration through `POST /act/modules`. For a
   hook, all three are already owner-only for every caller (ADR-0109 D6 c). Redeploying
   the unchanged source is enough.
 - **What does not resume it.** A `policy` write (even an unchanged re-save), a `props` write, and
   every other record rewrite carry `paused` forward unchanged. A GET-then-PUT of a policy, which a
   client may do for an unrelated sharing change, therefore never resumes a hook by accident. A
-  newly created verb is never paused. A policy write at an instance path of a paused hook creates
-  a shadow registration for that one instance; it is not a new verb, it inherits its definition's
-  `paused`, and only an owner code act clears it.
-  *Amended by ADR-0215:* that policy write answers `404` and creates no shadow registration.
+  newly created verb is never paused. A policy write at an instance path of a paused hook answers
+  `404` and stores nothing (ADR-0215 D9).
 - **`runs_as=owner` and the invoker grant** are re-enabled only as they were first enabled: by the
   owner re-registering with `runs_as=owner` or `invoker=1`. A code `PUT` keeps both as they are
   (false after a reown).
@@ -358,7 +358,7 @@ it carries no `actor`.
   It is a row in `spec/registries/feature-tokens.md`.
 - The removal takes **no** token. Transfer was a `MAY` on the object plane and a base-profile rule
   on the verb plane. It never had a token whose contract this change could alter. Every conformant
-  server must now refuse a reassignment, so a token would announce the absence of a hole that no
+  server must refuse a reassignment, so a token would announce the absence of a hole that no
   conformant server may have. The registry rule that "a feature whose contract changes incompatibly
   takes a new token" does not apply. The cost: a client cannot learn from a pre-change server that
   transfer still works there. That is Alternative 5.
@@ -373,7 +373,7 @@ The draft (`spec/draft-byrd-restact-protocol-00.md`) changes in these sections:
 - §Object data (the `$owner` row, and the inheritance and governed-creation paragraphs);
 - §Verb properties (`meta` may carry `paused`);
 - §Deployment (Replacement: the paused hook is resumed by a code act);
-- §Authorization policy (`manage` no longer covers ownership);
+- §Authorization policy (`manage` does not cover ownership);
 - §The simple profile (the `owner` field is not a write);
 - new §Ownership is fixed;
 - new §Operator ownership recovery;
@@ -407,9 +407,9 @@ The item numbers are cited by code and tests; they are stable labels.
 7. **Provenance.** An object reown records the operator as `updated.subject`, with no `actor`.
 8. **`client:`.** The host refuses `to: "client:…"` (D3), and D1 refuses assigning a `client:` subject
    through either plane with no prefix-specific code. Because the owner at write time is the owner at any
-   time, ADR-0109's "pre-write-owner" limit no longer exists.
-9. **ADR-0109 text.** ADR-0109 says an agent can share but never give away: its D7 no longer lets a
-   delegated principal transfer ownership, and its limits and alternatives drop the ownership-transfer
+   time, ADR-0109 needs no "pre-write-owner" limit.
+9. **ADR-0109 text.** ADR-0109 says an agent can share but never give away: its D7 lets no
+   delegated principal transfer ownership, and its limits and alternatives hold no ownership-transfer
    items. The draft's §Security "Delegation" bullet says the same (D7).
 
 ### D9 — Conformance
@@ -459,11 +459,10 @@ The item numbers are cited by code and tests; they are stable labels.
 
 ## Consequences
 
-- **Behavior change for public instance verbs.** A public verb that is not `runs_as=owner`, on a
-  path with no `$policy`, now admits only the first creator's later writes: the first invoker's
-  bound `set` creates the object and owns it, and a second invoker is refused `403`. Before, the
-  object stayed ownerless and every caller could write it.
-- **restact-mcp (`mcp/`)** never sent `owner`; `put_object` passes a body through, so the host's refusal reaches the model unchanged.
+- **Public instance verbs.** A public verb that is not `runs_as=owner`, on a
+  path with no `$policy`, admits only the first creator's later writes: the first invoker's
+  bound `set` creates the object and owns it, and a second invoker is refused `403`.
+- **`restact mcp` (`cli/src/mcp/`)** sends no `owner`; `put_object` passes a body through, so the host's refusal reaches the model unchanged.
 - `RESTACT_ADMIN_REOWN` is documented in `docs/configuration.md` and the route in `docs/http-api.md`.
 
 ## Channel reach
@@ -492,32 +491,23 @@ The item numbers are cited by code and tests; they are stable labels.
    holds the host can already do worse with `/admin/reset` or the store itself.
 7. **Concurrent deploys.** A redeploy by `from` that races the reown is serialized by the per-verb
    critical section, which spans nodes on PostgreSQL like every other management write (ADR-0108
-   D11, amended 2026-11-04 for restact#204). If
+   D11). If
    `from` wins, the reown sees the new record and moves it. If the reown wins, `from` is no longer
    the owner, and its redeploy of a hook or of an elevated verb is refused.
-8. **A pre-change client that relied on transfer now gets `403`.** No discovery signal tells it in
+8. **A client that tries to transfer ownership gets `403`.** No discovery signal tells it in
    advance (D6).
 9. **Propagation windows.** A reown is one deployment-record write per verb, read from the
    store (never the node-local registry) inside the per-verb critical section. A worker process
    and a PostgreSQL peer see it when they next reload the route (on the registry NOTIFY, or the
    worker's next read of the store), and an invocation already in flight finishes under the
-   authority it started with. Writers outside that section can still race a reown: an instance-path *management* write
-   (for example a policy or property write reached through an instance path) reads the verb
-   definition without the verb lock, and that window spans the whole verb loop of the call, so it
-   admits any number of shadow records, not one. A retry of the reown (idempotent) catches them.
-   On PostgreSQL a `set_policy` on a peer whose registry is stale re-persists the pre-reown
-   `runs_as`/`paused` AND the pre-reown owner, which undoes the move for that verb. A retry of the
-   reown or the new owner's re-registration closes these windows.
-10. **Ownerless objects.** A bearer with `sub=anonymous` acts as the owner of every ownerless object, because D1 gates ownerless objects as if `anonymous` owned them (restact#276). `secret_mount_put` still claims a legacy ownerless slot, contrary to D1's rule that no write records an owner on an existing ownerless object (restact#275). Bootstrap re-deploys demo routes as anonymous-owned, so a reown of one reverts on restart (restact#286).
+   authority it started with. Every management write takes the same section and, on PostgreSQL, re-reads the
+   record inside it (ADR-0155), so none re-persists the owner from before the move. A verb that `from` deploys at a
+   new route after the call made its selection is not moved; a retry of the reown (idempotent) catches it.
+10. **Seeded verbs.** A seeded verb is owned by `anonymous`, and a seed entry is applied only where the route is
+    absent or `anonymous` owns it (ADR-0193 D4). After a reown of a seeded verb the next boot's entry fails as held by
+    another owner, which refuses the boot unless the entry is `optional`.
 
-## Amendment (2026-11-11)
-
-A `$policy` write on an existing object is owner-only: no `write` grant admits a non-owner, so the
-sentence above that a named caller is admitted when the object's `write` policy admits them no
-longer holds for `$policy`. An ownerless object is owned by `anonymous`, so no authenticated caller
-sets it. A refusal is `403` to a caller who may read the object and `404` to one who may not.
-
-## Amendment (2026-12-14): the size of a merged verb policy
+## The size of a merged verb policy
 
 A verb-policy write names any of `read`, `execute` and `write`, and an action it omits keeps its stored
 value ([ADR-0108](0108-verbs-private-by-default.md) D14). Each named action is checked when it is written: at most 64 matchers of at most 512 bytes,

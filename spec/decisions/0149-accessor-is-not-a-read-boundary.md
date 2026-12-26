@@ -15,7 +15,7 @@ token. **No `wit/` change.**
 ## Context
 
 ADR-0031 §3 lets an accessor's `execute` policy replace the `$policy` gate for the method it
-serves. Every other read path (`get-at`, `get-bytes-at`, `query`, `GET /v1` listing, SSE subscribe,
+serves. Every other read path (`get-at`, `get-bytes-at`, `query`, `GET /act` listing, SSE subscribe,
 `?meta=`, a sub-token `GET`, `readers:`) never consults the accessor. Since ADR-0108 D1 a deployed
 verb is born `execute=[owner]`, while an object with no `$policy` reads `[public]`, so on an
 authenticated host the common accessor deploy gates the bare `GET` and leaves every other path
@@ -27,7 +27,7 @@ public. Finding F5 of the #975 review.
   object's effective `$policy` and property ACLs govern every other path, for reads and writes. A
   private object needs a `$policy` or a governing anchor (ADR-0062); an accessor shapes a response
   and does not guard the data.
-- **D2 — The advisory.** `POST /v1/modules` (`201`) and `PUT …/policy` (`204`) for a verb named
+- **D2 — The advisory.** `POST /act/modules` (`201`) and `PUT …/policy` (`204`) for a verb named
   `get` or `list`, with accessor dispatch on, carry
   `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>` (an RFC 9651
   List of Tokens) when the stored `execute` is narrower than the read it fronts. `PUT …/code` and
@@ -44,7 +44,7 @@ public. Finding F5 of the #975 review.
   the anonymous caller and `execute` does not.
 - **D5 — No token, no switch.** The header is reference-host advisory output; its absence asserts
   nothing. `RESTACT_ACCESSOR_DISPATCH=off` removes it with the accessors.
-- **D6 — The name notice (2026-12-15, #2203).** A `POST /v1/modules` (`201`, create or replace) of a verb
+- **D6 — The name notice.** A `POST /act/modules` (`201`, create or replace) of a verb
   named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor dispatch on, carries the
   `Restact-Warning` member `accessor-name;verb=<name>` and one entry in the body's `warnings` saying the
   name now serves a data-plane method on its object and is not a read or write boundary. It is absent on
@@ -54,8 +54,8 @@ public. Finding F5 of the #975 review.
   knows and prints the body entry.
   The body entry is allowed here despite the first alternative below: the deploy answer is the author's own
   response. `restact deploy` and the `restact mcp` deploy tool print the header members they know and drop
-  the rest, and they know only `accessor-read-boundary`, so a header-only `accessor-name` would reach neither;
-  the body entry reaches both (the issue asked for both). `PUT …/policy` stays header-only.
+  the rest, and they do not know `accessor-name`, so a header-only `accessor-name` would reach neither;
+  the body entry reaches both. `PUT …/policy` stays header-only.
 
 ## Alternatives considered
 

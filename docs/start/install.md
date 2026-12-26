@@ -26,7 +26,7 @@ On [GitHub Releases](https://github.com/restact/restactd/releases), look for the
 
 Other platforms, Intel Macs included, build from source untested. Windows is not supported.
 
-Set `VERSION` to the release tag without its leading `v`, including any `-rc` suffix. The commands use `0.1.0-rc.1` and x86-64 Linux as examples. Replace both values with the ones you selected.
+Set `VERSION` to the release tag without its leading `v`, including any `-rc` suffix. The commands use `0.1.0-rc.2` and x86-64 Linux as examples. Replace both values with the ones you selected.
 
 ### Pick an archive
 
@@ -48,7 +48,7 @@ The host comes in two flavours. `restactd` is the default: it keeps data in memo
 Download the archives and `checksums.txt` into a fresh directory, then check them. The commands include the optional client. For a server-only install, skip the `restact-v` download and extraction. For the full server, substitute `restactd-full-v` for `restactd-v` in the filenames and paths.
 
 ```sh
-VERSION=0.1.0-rc.1
+VERSION=0.1.0-rc.2
 TARGET=x86_64-unknown-linux-gnu
 base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
@@ -85,7 +85,7 @@ Data stays in memory until you set `RESTACT_DATA_DIR`, for example `RESTACT_DATA
 Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md`, `LICENSE` and `THIRD-PARTY-LICENSES.txt`. The last lists the third-party crates that archive contains with their licences and licence texts. The host archives hold:
 
 ```text
-restactd-v0.1.0-rc.1-x86_64-unknown-linux-gnu/
+restactd-v0.1.0-rc.2-x86_64-unknown-linux-gnu/
   bin/restactd
   share/restactd/runners/js_runner.wasm
   share/restactd/runners/py_runner.wasm
@@ -127,7 +127,7 @@ crate version without the leading `v`. Include the full `-rc.N` suffix for
 a release candidate. Cargo skips prereleases unless you name one explicitly.
 
 ```sh
-VERSION=0.1.0-rc.1
+VERSION=0.1.0-rc.2
 cargo install --locked --version "$VERSION" restactd
 ```
 
@@ -165,7 +165,7 @@ Releases publish two images to `ghcr.io/restact/restactd`:
 
 Set `VERSION` in your shell to the image tag from
 [GitHub Releases](https://github.com/restact/restactd/releases), for example
-`VERSION=0.1.0-rc.1` for the slim image of release `v0.1.0-rc.1`. Omit the leading `v`.
+`VERSION=0.1.0-rc.2` for the slim image of release `v0.1.0-rc.2`. Omit the leading `v`.
 Release candidates have only the exact `VERSION` and `VERSION-full` tags.
 
 ```sh

@@ -45,7 +45,7 @@ pub(crate) async fn serve(
         return Err(BootError::refused(e));
     }
     // A site rule that would cover nothing is a fail-open (ADR-0221 D2). What this server serves is judged below.
-    if let Err(e) = site_checks::registry::SiteRegistry::validate(&builder.site_checks) {
+    if let Err(e) = site_checks::registry::SiteRegistry::validate(&builder.site_checks, builder.site_check_time_ms) {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }
@@ -524,12 +524,13 @@ pub(crate) async fn serve(
         return Err(BootError::refused("RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"));
     }
     let process_isolation = isolate;
-    let served =
-        site_checks::registry::Served { http_verbs: http_verbs.is_some(), events: events_enabled(), process_isolation };
-    let site_checks = site_checks::registry::SiteRegistry::build(&builder.site_checks, served).map_err(|e| {
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-        BootError::refused(e)
-    })?;
+    let served = site_checks::registry::Served { events: events_enabled(), process_isolation };
+    let site_checks =
+        site_checks::registry::SiteRegistry::build_timed(&builder.site_checks, served, builder.site_check_time_ms)
+            .map_err(|e| {
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+                BootError::refused(e)
+            })?;
     wexec.set_site_checks(site_checks.clone());
     // A junk value refuses boot in either executor mode; the mode only acts under process isolation.
     let confinement_mode = match std::env::var(confine::VARIABLE) {
@@ -883,6 +884,7 @@ pub(crate) async fn serve(
         checkpoint_dir,
         checkpoint_seq: AtomicU64::new(0),
         admin_lock: crate::app_state::AdminLock::default(),
+        reset_gate: Default::default(),
         openapi_base,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {
@@ -915,6 +917,7 @@ pub(crate) async fn serve(
                 .with_write_cap(registration_write_cap),
         ),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,
         // ADR-0087 D3 / ADR-0094 D4: the SAME boot-verified backend handle the
@@ -1066,8 +1069,8 @@ pub(crate) async fn serve(
                 // EVERY route including the SSE-subscribe shape that is exempt from the
                 // timeout below (`handle_act` still buffers its body, so a trickled body
                 // would otherwise hold a global concurrency permit indefinitely).
-                // A cut body is flagged so the response is the 408 `timeout` problem, not axum's
-                // 400 text/plain extractor rejection.
+                // A cut body is flagged so the response is the 408 `timeout` problem, not the 400 of an
+                // unreadable body.
                 let body_cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let req = req.map({
                     let body_cut = body_cut.clone();
@@ -1081,19 +1084,15 @@ pub(crate) async fn serve(
                         }))
                     }
                 });
-                // ADR-0125 D5: a checkpoint's copy can outlast the deadline, and the caller
-                // should get the real result; the body deadline above still applies.
-                // The reset waits for its compile lease up to one backstop and then reseeds, so it is exempt
-                // too (ADR-0164 D4); a refused or timed-out wait answers 503 itself.
-                let exempt_checkpoint = req.method() == axum::http::Method::POST
-                    && matches!(req.uri().path(), "/admin/checkpoint" | "/admin/reset");
+                // The body deadline above still applies to an exempt route.
+                let exempt_admin = admin_exempt_from_request_timeout(req.method(), req.uri().path());
                 let mut req = req;
-                if !(exempt_checkpoint || (events_on && is_sse_subscribe(&req))) {
+                if !(exempt_admin || (events_on && is_sse_subscribe(&req))) {
                     // The deploy sizes its wait for a compile slot and its child to what is left of this.
                     req.extensions_mut().insert(compile_cache::sched::RequestDeadline(std::time::Instant::now() + dur));
                 }
                 let mut outer_elapsed = false;
-                let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
+                let resp = if exempt_admin || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
@@ -1296,7 +1295,7 @@ fn install_compile_ceiling(
     wexec: &mut WasmtimeExecutor,
     child_exe: Option<std::path::PathBuf>,
 ) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
-    use crate::compile_child::{probe, ChildConfig, CompileMode, ProbeMode};
+    use crate::compile_child::{probe, CompileMode, ProbeMode};
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let limits = match wasm_exec::CompileLimits::parse(|k| std::env::var(k).ok()) {
         Ok(l) => l,
@@ -1315,7 +1314,14 @@ fn install_compile_ceiling(
                 return Err(BootError::refused(text));
             }
         },
-        None => ChildConfig::current_exe(),
+        None => match boot::running_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let text = format!("cannot find this binary to run the compile child: {e}");
+                tracing::error!(target: TARGET, "fatal: {text}");
+                return Err(BootError::refused(text));
+            }
+        },
     };
     let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
     let report = loose.clone().ok();
@@ -1410,6 +1416,13 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 pub(crate) use super::listen::apply_send_buffer;
+
+/// The two operator routes the request timeout does not cut, so that the caller gets the real result (an SSE
+/// subscribe is exempt separately). A checkpoint's copy can outlast the timeout (ADR-0125 D5). The reset waits for
+/// its compile lease up to one backstop and then reseeds (ADR-0164 D4); a refused or timed-out wait answers 503 itself.
+pub(crate) fn admin_exempt_from_request_timeout(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::POST && matches!(path, "/admin/checkpoint" | "/admin/reset")
+}
 
 /// The identity key and settings a server boots with (ADR-0173 D3). Quiet unless the host discloses real
 /// identities, or has just created the key.

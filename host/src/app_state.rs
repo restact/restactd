@@ -251,6 +251,8 @@ pub(crate) struct AppState {
     pub(crate) checkpoint_seq: AtomicU64,
     /// The admin-operation lock (ADR-0125 D5): a reset and a checkpoint never overlap.
     pub(crate) admin_lock: AdminLock,
+    /// Keeps a reset apart from the writes that hold no wasm permit (ADR-0047).
+    pub(crate) reset_gate: ResetGate,
     /// The operator-supplied OpenAPI base document (ADR-0055), loaded once at
     /// startup from `RESTACT_OPENAPI_SPEC` by `openapi_doc::load_openapi_base`.
     /// `None` (the default — no env var set) → `/openapi.json` serves exactly
@@ -260,6 +262,9 @@ pub(crate) struct AppState {
     /// Per-principal mint rate limit for `POST /act/tokens/sub` (ADR-0092 D2).
     /// In-process, fixed-window; see [`crate::sub_tokens::MintRateLimiter`].
     pub(crate) sub_token_mint_rate: crate::sub_tokens::MintRateLimiter,
+    /// Per-principal rate limit of a grant's `POST` and `PATCH` (ADR-0109 D2): the same limiter as its own
+    /// instance, so one budget never spends the other.
+    pub(crate) grant_write_rate: crate::sub_tokens::MintRateLimiter,
     /// The operator's `RESTACT_SUB_TOKENS` switch (restact#186): off leaves
     /// `POST /act/tokens/sub` unmounted and `path-scoped-tokens` unadvertised.
     /// It gates minting only; verifying an issued sub-token is unaffected.
@@ -528,5 +533,24 @@ impl AdminLock {
 impl Drop for AdminGuard {
     fn drop(&mut self) {
         *(self.0).0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// What a write that holds no wasm permit holds instead, so a reset never wipes under it (ADR-0047): each such
+/// write shares it for as long as its blocking work runs, and a reset holds it alone from before the wipe to the
+/// end of the reseed.
+#[derive(Clone, Default)]
+pub(crate) struct ResetGate(Arc<tokio::sync::RwLock<()>>);
+
+impl ResetGate {
+    /// A write's share, released when dropped. `None` while a reset holds the gate or waits for it, so a write
+    /// never queues behind one and a stream of writes cannot keep a reset out.
+    pub(crate) fn try_share(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.0.clone().try_read_owned().ok()
+    }
+
+    /// The reset's side: waits for every share to end.
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.0.clone().write_owned().await
     }
 }

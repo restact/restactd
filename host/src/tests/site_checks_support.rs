@@ -24,6 +24,12 @@ use crate::{HostBuilder, InvocationError, Principal};
 
 /// Every kind a check can leave out except errors.
 pub(super) const UNSERVED: [Skip; 5] = [Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
+/// For a check that is to judge stored objects: every other kind no hook can see yet.
+pub(super) const JUDGES_OBJECTS: [Skip; 4] = [Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
+/// For a check that is to judge stored objects, listed ones included.
+pub(super) const JUDGES_STORED: [Skip; 3] = [Skip::Responses, Skip::Actions, Skip::Events];
+/// For a check that is to judge what HTTP verbs answer.
+pub(super) const JUDGES_RESPONSES: [Skip; 4] = [Skip::Objects, Skip::Listings, Skip::Actions, Skip::Events];
 pub(super) const REFUSED: &str = "the site's rules refused this result";
 pub(super) const CHECK_FAILED: &str = "the server could not check this result";
 pub(super) const TIMED_OUT: &str = "wall-clock deadline exceeded";
@@ -40,6 +46,8 @@ pub(super) struct Seen {
     pub(super) strings: Option<Vec<String>>,
     pub(super) code: Option<String>,
     pub(super) message: Option<String>,
+    pub(super) status: Option<u16>,
+    pub(super) headers: Option<Vec<(String, String)>>,
     pub(super) route: String,
     pub(super) caller: Principal,
     pub(super) deadline: Instant,
@@ -56,6 +64,8 @@ impl Seen {
             strings: r.strings().map(|s| s.iter().map(|t| (*t).to_string()).collect()),
             code: r.code().map(str::to_string),
             message: r.message().map(str::to_string),
+            status: r.status(),
+            headers: r.headers().map(<[(String, String)]>::to_vec),
             route: r.route().to_string(),
             caller: r.caller().clone(),
             deadline: r.deadline(),
@@ -102,6 +112,52 @@ impl Log {
     pub(super) fn hook(&self, accept: impl Fn(&Seen) -> bool + Send + Sync + 'static) -> Hook {
         let log = self.clone();
         Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(UNSERVED)
+    }
+
+    /// [`Log::hook`] that leaves stored objects to be judged.
+    pub(super) fn object_hook(&self, accept: impl Fn(&Seen) -> bool + Send + Sync + 'static) -> Hook {
+        let log = self.clone();
+        Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(JUDGES_OBJECTS)
+    }
+}
+
+/// [`under`] that leaves HTTP answers to be judged.
+pub(super) fn under_responses(
+    path: &str,
+    log: &Log,
+    accept: impl Fn(&Seen) -> bool + Send + Sync + 'static,
+) -> HostBuilder {
+    let log = log.clone();
+    let hook = Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(JUDGES_RESPONSES);
+    HostBuilder::new().register_site_check(Scope::under(path), REV, hook)
+}
+
+/// [`check_objects`] that also judges the rows of a listing.
+pub(super) fn check_stored(
+    b: HostBuilder,
+    scope: Scope,
+    log: &Log,
+    accept: impl Fn(&Seen) -> bool + Send + Sync + 'static,
+) -> HostBuilder {
+    let log = log.clone();
+    let hook = Hook::new(move |r: &SiteResult<'_>| accept(&log.record(r))).skip(JUDGES_STORED);
+    b.register_site_check(scope, REV, hook)
+}
+
+pub(super) fn check_objects(
+    b: HostBuilder,
+    scope: Scope,
+    log: &Log,
+    accept: impl Fn(&Seen) -> bool + Send + Sync + 'static,
+) -> HostBuilder {
+    b.register_site_check(scope, REV, log.object_hook(accept))
+}
+
+/// Returns after the deadline it was given, and never waits longer than 20 s.
+pub(super) fn outwait(deadline: Instant) {
+    let cap = Instant::now() + Duration::from_secs(20);
+    while Instant::now() <= deadline && Instant::now() < cap {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -172,8 +228,8 @@ pub(super) fn host_tuned(
     set: impl FnOnce(&mut WasmtimeExecutor),
     set_state: impl FnOnce(&mut AppState),
 ) -> Site {
-    let served = Served { http_verbs: true, events: true, process_isolation: false };
-    let registry = SiteRegistry::build(&b.site_checks, served).expect("a valid list");
+    let served = Served { events: true, process_isolation: false };
+    let registry = SiteRegistry::build_timed(&b.site_checks, served, b.site_check_time_ms).expect("a valid list");
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     b.apply(&exec);
     exec.set_site_checks(registry.clone());

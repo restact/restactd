@@ -79,11 +79,10 @@ fn spec_read_result(uri: &str, doc: &LoadedDoc) -> ReadResourceResult {
     ReadResourceResult::new(vec![contents])
 }
 
-/// SEP-2549: protocol `2026-07-28` makes `ttlMs` and `cacheScope` REQUIRED on every list and
-/// read result (rmcp models both as `Option` only to also carry older versions; the fields
-/// skip serialization when unset, and older peers ignore them when set). Strict clients
-/// (Claude Code) reject a result without them. Never cacheable: the tool list depends on the
-/// caller's bearer and the host's live discovery, so `0` / `private`.
+/// SEP-2549: protocol `2026-07-28` requires `ttlMs` and `cacheScope` on every list and read result. rmcp
+/// fills missing ones for such a peer and strips them for an older one; the bridge sets them itself so that
+/// never caching is its own choice: the tool list depends on the caller's bearer and the host's live
+/// discovery, so `0` / `private`.
 const CACHE_TTL_MS: u64 = 0;
 const CACHE_SCOPE: rmcp::model::CacheScope = rmcp::model::CacheScope::Private;
 
@@ -3876,15 +3875,16 @@ mod tests {
         }
     }
 
-    /// A tool with no declared outputSchema (e.g. an OpenAPI-derived one) keeps a string body as text.
-    async fn tool_without_a_declared_output_schema_returns_a_string_body_as_text() {
+    /// A tool with no declared outputSchema (e.g. an OpenAPI-derived one) returns a string body as text and as
+    /// structured content; rmcp drops the latter for a peer older than 2026-07-28 (m4-transport.sh).
+    async fn tool_without_a_declared_output_schema_returns_a_string_body() {
         let (url, _h) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
         let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
         let mut entry = wrapped_entry("demo:echo");
         entry.wrapped_input = false;
         let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
-        assert!(result.structured_content.is_none());
+        assert_eq!(result.structured_content, Some(serde_json::json!("hello")));
         assert_eq!(result.content[0].as_text().unwrap().text, r#""hello""#);
     }
 
@@ -4587,7 +4587,7 @@ mod tests {
 
     #[tokio::test]
     async fn dynamic_verb_output_schema_and_input_wrapping() {
-        tool_without_a_declared_output_schema_returns_a_string_body_as_text().await;
+        tool_without_a_declared_output_schema_returns_a_string_body().await;
         output_schema_tool_with_a_non_object_body_is_a_tool_error().await;
         wrapped_tool_sends_the_input_member_as_the_body().await;
         wrapped_tool_sends_a_falsy_or_array_input_verbatim().await;
@@ -4668,6 +4668,8 @@ mod m9_verb_admin_tests {
         policy_get_status: u16,
         /// `Restact-Warning` value the policy PUT answers with
         policy_put_warning: Option<String>,
+        /// The same for the props PUT
+        props_put_warning: Option<String>,
     }
 
     fn shout() -> VerbRec {
@@ -4700,6 +4702,7 @@ mod m9_verb_admin_tests {
                 features: ALL_FEATURES.to_vec(),
                 policy_get_status: 200,
                 policy_put_warning: None,
+                props_put_warning: None,
                 object_policy: json!({"owner": "sub:wiz", "read": ["public"],
                                       "write": ["owner"], "delete": ["owner"]}),
             }
@@ -4728,6 +4731,7 @@ mod m9_verb_admin_tests {
             };
             let policy_get_status = w.policy_get_status;
             let policy_put_warning = w.policy_put_warning.clone();
+            let props_put_warning = w.props_put_warning.clone();
             let mut parts = req.path.splitn(2, '?');
             let path = unescape_route_chars(parts.next().unwrap_or(""));
             let query = parts.next().unwrap_or("").to_string();
@@ -4793,7 +4797,9 @@ mod m9_verb_admin_tests {
                         match body.get("dataProperties") {
                             Some(arr) => {
                                 rec.props = arr.clone();
-                                (204, String::new(), Vec::new())
+                                let header =
+                                    props_put_warning.map(|v| format!("restact-warning: {v}\r\n")).unwrap_or_default();
+                                (204, header, Vec::new())
                             }
                             None => problem_reply(400, "props body must be {\"dataProperties\": [...]}"),
                         }
@@ -5344,6 +5350,43 @@ mod m9_verb_admin_tests {
             "the declarations must reach the host as the dataProperties object"
         );
         assert_eq!(world.lock().unwrap().verbs[ROUTE].props, props);
+    }
+
+    async fn set_props_with_warning(warning: Option<&str>) -> CallToolResult {
+        let mut world = AdminWorld::new();
+        world.props_put_warning = warning.map(str::to_string);
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, true);
+        bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_PROPS,
+            args(json!({"object": "demo", "verb": "shout", "dataProperties": [{"name": "note"}]})),
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    async fn set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one() {
+        let plain = set_props_with_warning(None).await;
+        assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
+
+        let warned = set_props_with_warning(Some("property-overlap")).await;
+        assert_ne!(warned.is_error, Some(true), "{}", text(&warned));
+        assert_eq!(sc(&warned)["warnings"], json!(["property-overlap"]), "{:?}", sc(&warned));
+        assert_eq!(warned.content.len(), plain.content.len() + 1, "{}", text(&warned));
+        assert!(
+            text(&warned).contains("Warning: ") && text(&warned).contains("propertyOverlaps"),
+            "the text names where the overlaps are listed: {}",
+            text(&warned)
+        );
+    }
+
+    async fn set_verb_props_does_not_echo_an_unknown_warning() {
+        for value in ["pwned-unknown", "\"property-overlap;pwned\"", "property-overlap;note=pwned"] {
+            let result = set_props_with_warning(Some(value)).await;
+            let all = format!("{} {:?}", text(&result), sc(&result));
+            assert!(!all.contains("pwned"), "{value}: {all}");
+        }
     }
 
     /// The tool's `dataProperties` is an ARRAY of declarations; anything else is refused up front
@@ -6110,7 +6153,7 @@ mod m9_verb_admin_tests {
     const LISTING_ADVERTISED: &[&str] = &["object-listing", "object-query", "object-listing-prefix"];
     const LISTING_PLAIN: &[&str] = &["object-listing", "object-query"];
 
-    /// ADR-0028 amendment L10: on a host advertising `object-listing-prefix` the head of
+    /// ADR-0028 L10: on a host advertising `object-listing-prefix` the head of
     /// the prefix (through its last `/`) is sent as `prefix=`; with no tail the bridge
     /// does not filter a second time.
     async fn list_objects_prefix_is_sent_when_the_host_advertises_it() {
@@ -6401,6 +6444,8 @@ mod m9_verb_admin_tests {
         set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy().await;
         set_verb_props_puts_the_declarations_array().await;
         set_verb_props_rejects_a_non_array_and_sends_nothing().await;
+        set_verb_props_carries_the_overlap_warning_and_is_unchanged_without_one().await;
+        set_verb_props_does_not_echo_an_unknown_warning().await;
     }
 
     #[tokio::test]
@@ -7910,7 +7955,7 @@ mod verb_conditional_tests {
     }
 
     async fn get_verb_returns_the_facet_etags_under_the_token() {
-        let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
+        let host = etag_host(&[TOKEN, "data-properties"], Some("\"props-1\"")).await;
         let result = get_verb_result(&host).await;
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         let sc = result.structured_content.clone().unwrap_or(Value::Null);
@@ -7918,7 +7963,7 @@ mod verb_conditional_tests {
     }
 
     async fn get_verb_omits_a_facet_whose_get_returned_no_etag() {
-        let host = etag_host(&[TOKEN], None).await;
+        let host = etag_host(&[TOKEN, "data-properties"], None).await;
         let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
         assert!(sc["etags"].get("props").is_none(), "{sc}");
         assert_eq!(sc["etags"]["policy"], json!("\"pol-1\""), "{sc}");
@@ -7965,6 +8010,18 @@ mod verb_conditional_tests {
         deploy_verb_if_none_match_without_the_token_is_refused_and_nothing_is_written().await;
         deploy_verb_if_none_match_other_than_star_is_invalid_params().await;
         if_none_match_is_refused_on_every_other_tool().await;
+    }
+
+    #[tokio::test]
+    async fn get_verb_sends_no_props_read_to_a_host_without_data_properties() {
+        let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
+        let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
+        // The other facet reads went out, so the absence below is not a call that never ran.
+        assert_eq!(sc["etags"]["policy"], json!("\"pol-1\""), "{sc}");
+        let paths: Vec<String> = host.requests().iter().map(|r| r.path.clone()).collect();
+        assert!(!paths.iter().any(|p| p.ends_with("/props")), "{paths:?}");
+        assert!(sc.get("props").is_none() && sc.get("propsUnreadable").is_none(), "{sc}");
+        assert!(sc["etags"].get("props").is_none(), "{sc}");
     }
 
     #[tokio::test]
@@ -8336,8 +8393,7 @@ mod m10_provenance_tests {
         r.structured_content.unwrap_or(Value::Null)["propsUnreadable"].as_str().unwrap_or("").to_string()
     }
 
-    /// Without `data-properties` the bridge never reads `:props`; with only
-    /// `verb-conditional-requests` it still does, for the validator. A `meta` member named
+    /// Without `data-properties` the bridge never reads `:props`, whatever else the host offers. A `meta` member named
     /// `policy` or `props` is never overwritten: the facet read lands under `<name>Facet`.
     async fn get_verb_reads_props_only_when_offered_and_never_overwrites_meta() {
         let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -8379,10 +8435,10 @@ mod m10_provenance_tests {
         assert_eq!(body["policy"], json!("from-meta"), "{body}");
         assert_eq!(body["policyFacet"]["owner"], json!("sub:wiz"), "{body}");
 
-        let cond = mk(&["object-policy-read", "verb-conditional-requests"], hits.clone()).await;
+        let cond = mk(&["object-policy-read", "verb-conditional-requests", "data-properties"], hits.clone()).await;
         hits.lock().unwrap().clear();
         let body = call(cond.url.clone()).await;
-        assert!(hits.lock().unwrap().iter().any(|p| p.ends_with("/props")), "validator read missing");
+        assert!(hits.lock().unwrap().iter().any(|p| p.ends_with("/props")), "props read missing");
         assert_eq!(body["props"], json!("from-meta"), "{body}");
         assert_eq!(body["propsFacet"]["dataProperties"], json!([]), "{body}");
     }
@@ -9039,6 +9095,23 @@ mod http_verb_result_tests {
         assert!(texts(&r).join("\n").contains("hello"), "{:?}", texts(&r));
     }
 
+    /// A body with no declared type is never read as JSON, so it cannot meet a declared object either.
+    async fn an_undeclared_json_body_is_text_in_the_envelope() {
+        for headers in ["", "content-type: application/octet-stream\r\n"] {
+            let h = host("function", "none", &PRODUCES, None, reply(200, headers, br#"{"n":3}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_ne!(r.is_error, Some(true), "{headers:?}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": 200, "body": r#"{"n":3}"#}), "{headers:?}");
+
+            let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+            let h = host("function", "none", &PRODUCES, declared, reply(200, headers, br#"{"n":3}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_eq!(r.is_error, Some(true), "{headers:?}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": 200}), "{headers:?}");
+            assert!(texts(&r).join("\n").contains(r#"{"n":3}"#), "the body text is kept: {:?}", texts(&r));
+        }
+    }
+
     async fn a_binary_body_stays_in_its_content_block_with_no_body_member() {
         let png: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 0xff];
         let h = host("function", "none", &["image/png"], None, reply(200, "content-type: image/png\r\n", png)).await;
@@ -9263,6 +9336,7 @@ mod http_verb_result_tests {
         a_204_and_a_bodiless_202_are_a_status_only_success().await;
         the_status_is_the_one_received_never_a_member_of_the_body().await;
         a_text_body_is_the_body_member_and_follows_the_lead_in_the_text().await;
+        an_undeclared_json_body_is_text_in_the_envelope().await;
         a_binary_body_stays_in_its_content_block_with_no_body_member().await;
         an_array_body_is_the_body_member_when_no_object_output_is_declared().await;
         a_non_object_body_against_a_declared_object_keeps_the_envelope_in_the_error().await;
@@ -9558,6 +9632,68 @@ mod tool_name_pin_tests {
             an_unknown_junk_tool_name_does_not_wake_a_listen_stream(),
             the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second(),
         );
+    }
+}
+
+#[cfg(test)]
+mod stalled_listener_tests {
+    use super::*;
+    use crate::mcp::listen::{MAX_LISTENERS, SEND_TIMEOUT};
+    use rmcp::ServiceExt as _;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    /// A client that stops reading loses its stream after `SEND_TIMEOUT`, and delays no notify.
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_that_stops_reading_frees_its_slot_after_the_send_timeout() {
+        let server = BridgeServer::new(
+            vec![HostClient::new("http://127.0.0.1:1", None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        );
+        let listeners = server.listeners.clone();
+        // Every slot but one, so `is_full` says whether the stream under test still holds its own.
+        let _others: Vec<_> = (1..MAX_LISTENERS).filter_map(|_| listeners.acquire()).collect();
+
+        // Smaller than one notification, so the first one the client does not read blocks.
+        let (client, served) = tokio::io::duplex(64);
+        let running = tokio::spawn(async move { server.serve(served).await.unwrap().waiting().await });
+        let (read, mut write) = tokio::io::split(client);
+        let listen = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen", "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "stalled", "version": "0"},
+            },
+            "notifications": {"toolsListChanged": true},
+        }});
+        write.write_all(format!("{listen}\n").as_bytes()).await.unwrap();
+        let mut read = BufReader::new(read);
+        let mut ack = String::new();
+        tokio::time::timeout(Duration::from_secs(1), read.read_line(&mut ack)).await.unwrap().unwrap();
+        assert!(ack.contains("notifications/subscriptions/acknowledged"), "{ack}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(listeners.is_full(), "the stream holds the last slot");
+
+        // The client reads nothing from here on.
+        let stalled_at = tokio::time::Instant::now();
+        for _ in 0..3 {
+            listeners.notify_tools_list_changed();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stalled_at.elapsed(), Duration::from_millis(30), "notify waited on the stream");
+        tokio::time::sleep_until(stalled_at + SEND_TIMEOUT - Duration::from_millis(100)).await;
+        assert!(listeners.is_full(), "the stream was dropped before SEND_TIMEOUT");
+        tokio::time::sleep_until(stalled_at + SEND_TIMEOUT + Duration::from_millis(100)).await;
+        assert!(!listeners.is_full(), "the stalled stream still holds its slot");
+        listeners.notify_tools_list_changed();
+        running.abort();
     }
 }
 
@@ -10946,8 +11082,9 @@ mod non_json_reply_tests {
 
     const DISCOVERY: &str = "/.well-known/restact";
     const BINARY: &[u8] = b"\xff\xfe\x00BINARY-MARKER";
-    const FEATURES: [&str; 10] = [
+    const FEATURES: [&str; 11] = [
         "binary-values",
+        "data-properties",
         "verb-private-default",
         "verb-conditional-requests",
         "conditional-requests",

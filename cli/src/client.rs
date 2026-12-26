@@ -97,7 +97,7 @@ pub struct Reply {
     pub location: Option<String>,
     /// The URL that answered, which a relative `location` resolves against.
     pub url: reqwest::Url,
-    pub warnings: Vec<restact::warning::AccessorReadBoundary>,
+    pub warnings: Vec<restact::warning::Warning>,
     /// The `Restact-Write-Scope` the host says it applied.
     pub write_scope: Option<String>,
     pub body: Vec<u8>,

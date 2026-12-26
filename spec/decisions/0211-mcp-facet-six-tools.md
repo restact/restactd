@@ -9,8 +9,8 @@ summary: >-
 # ADR-0211 — The MCP facet's six tools (restactd#2232, restactd#2233)
 
 **Status.** Accepted 2026-12-21. The tool set is the text of the MCP facet draft (`draft-byrd-restact-mcp-00`,
-"Model Context Protocol Facet"). Christopher Byrd (maintainer) ruled on 2026-12-21 that `get_operation` takes
-`name` = `operations/<id>`, merged into the draft as restact/restact#347. · **Date:** 2026-12-21 ·
+"Model Context Protocol Facet"). `get_operation` takes `name` = `operations/<id>` (restact/restact#347). · **Date:**
+2026-12-21 ·
 **Amends:** ADR-0093 (D4: the fixed list is six tools, not four), ADR-0188 (D3: the read-only refusal is made by
 `call_action`, after the wrong-kind answer), ADR-0187 (the facet reads the write scope on `call_function` and
 `call_action`), ADR-0190 (D8: the bridge's `invoke_verb` is `call_function` and `call_action`) · **Feature token:** none; `mcp-facet` and `mcp-delegated-tokens` are unchanged · **Driven by:**
@@ -19,7 +19,7 @@ restactd#2232, restactd#2233 · No `wit/`, x-restact schema or registry change.
 ## Context
 
 The facet had one tool, `invoke_verb`, for functions and actions alike. A client could not tell from the tool
-whether a call would change data, so it could not mark reads as safe or ask before a write. The draft now fixes six
+whether a call would change data, so it could not mark reads as safe or ask before a write. The draft fixes six
 tools, their annotations and the outcome of each.
 
 ## Decisions

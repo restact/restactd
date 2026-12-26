@@ -151,8 +151,8 @@ pub(crate) type Spare = Option<crate::pg::test_support::Budget>;
 pub(crate) type Spare = Option<()>;
 
 /// As [`backends`], but the PostgreSQL backend is a database of its own, dropped with it: for a test that
-/// deploys a root-scope verb, which would answer for every object of the shared database, or that compares
-/// listings of the whole store.
+/// deploys a root-scope verb, which would answer for every object of the shared database, that reads listings
+/// of the whole store, or that drops every blob pin of the process.
 pub(crate) async fn backends_own_db() -> Vec<Backend> {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut v = local_backends();
@@ -1834,6 +1834,31 @@ async fn bound_by_on_a_patch_of_anothers_grant_never_names_it() {
         );
         assert!(!r.text.contains(&theirs), "[{n}] another's grant id is on the wire: {}", r.text);
     }
+}
+
+/// Each server counts its own grant writes: a caller who used up the rate on one still writes on another.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grant_write_rate_is_counted_per_server() {
+    let [a, b] = [(); 2].map(|()| state_on(Arc::new(MemStore::new())));
+    let (alice, bob) = (uniq("alice"), uniq("bob"));
+    let id = create(&a, &token(&alice), &bob, json!({})).await["id"].as_str().unwrap().to_string();
+    let uri = format!("/act/tokens/grants/{id}");
+    let mut last = None;
+    for _ in 0..100 {
+        let r = call(&a, "PATCH", &uri, Some(&token(&alice)), Some(json!({"read_only": true}))).await;
+        let done = r.status != StatusCode::OK;
+        last = Some(r);
+        if done {
+            break;
+        }
+    }
+    let post = call(&a, "POST", "/act/tokens/grants", Some(&token(&alice)), Some(json!({"actor": bob}))).await;
+    for r in [last.unwrap(), post] {
+        let r = expect(r, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(code(&r), "quota", "{}", r.text);
+        assert!(r.headers.contains_key(header::RETRY_AFTER), "a 429 carries Retry-After");
+    }
+    create(&b, &token(&alice), &bob, json!({})).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

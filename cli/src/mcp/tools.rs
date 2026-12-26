@@ -896,7 +896,7 @@ pub(crate) fn built_in_tools(
             verb_conditional,
             has_feature(restact::host::VERB_HTTP_QUERY),
         ));
-        tools.push(delete_verb_tool(multi_host, host_names, verb_conditional));
+        tools.push(delete_verb_tool(multi_host, host_names, verb_conditional, gates.allow_verb_admin));
     }
 
     // M8: the static generic invoker — ALWAYS present, gated by NEITHER `allow_deploy`
@@ -919,7 +919,7 @@ pub(crate) fn built_in_tools(
     if gates.allow_data_writes {
         let create_only = has_feature(restact::host::CONDITIONAL_REQUESTS);
         tools.push(put_object_tool(multi_host, host_names, create_only));
-        tools.push(delete_object_tool(multi_host, host_names, gates.allow_deploy));
+        tools.push(delete_object_tool(multi_host, host_names, gates.allow_deploy, gates.allow_verb_admin));
     }
 
     // M9: the read tools and whichever opt-in tools their flags open.
@@ -1448,10 +1448,26 @@ fn deploy_verb_tool(
     .annotate(forge_tool_annotations())
 }
 
+/// What opening a closed data property lets others read.
+const OPENED_READERS: &str = "everyone who may read an object can then read a value it holds under that name";
+
+/// Where opening is not the next step; the host's refusal says which is.
+const OVERLAP_EXCEPTION: &str =
+    "where that write is refused because another verb's rule overlaps, the host's detail says what to do instead";
+
 /// `delete_verb`'s input schema — see `exact_schema`'s doc comment for why this is a
 /// real (not permissive) schema, and `deploy_verb_tool`'s doc comment for
 /// `multi_host`/`host_names`.
-fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: bool) -> Tool {
+fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: bool, verb_admin: bool) -> Tool {
+    let open = if verb_admin {
+        "declare that property open with `set_verb_props` first, with `if_match` set to the tag of the current list, \
+         keeping every other declaration because that write replaces the whole list (that tool needs \
+         RESTACT_MCP_ALLOW_VERB_ADMIN)"
+    } else {
+        "that property has to be opened first (declared with scope instance and read [\"public\"], by a props write \
+         that sends the tag of the current list as `if_match` and keeps every other declaration because it replaces \
+         the whole list; this bridge lists no tool for that unless RESTACT_MCP_ALLOW_VERB_ADMIN is set)"
+    };
     let mut properties = serde_json::Map::new();
     properties.insert(
         "object".to_string(),
@@ -1479,10 +1495,13 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: boo
 
     Tool::new(
         DELETE_VERB_TOOL_NAME,
-        "Deletes a verb's code from the REST:ACT host as the caller (DELETE the \
-         route's code endpoint). On success the corresponding MCP tool disappears once \
-         a notifications/tools/list_changed notification arrives — call tools/list \
-         again to see the updated catalog.",
+        format!(
+            "Deletes a verb's code from the REST:ACT host as the caller (DELETE the \
+             route's code endpoint). Refused while the verb declares a data property that is shared or not \
+             readable by public and objects it may cover are stored: {open}; {OPENED_READERS}; {OVERLAP_EXCEPTION}. On success the \
+             corresponding MCP tool disappears once a notifications/tools/list_changed notification arrives — call \
+             tools/list again to see the updated catalog."
+        ),
         exact_schema(properties, &["object", "verb"]),
     )
     .annotate(forge_tool_annotations())
@@ -1731,18 +1750,32 @@ fn put_object_tool(multi_host: bool, host_names: &[&str], create_only: bool) -> 
 
 /// `delete_object`'s input schema — see `list_objects_tool`'s doc comment for the shared
 /// rationale.
-fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool) -> Tool {
+fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool, verb_admin: bool) -> Tool {
+    let open = if verb_admin {
+        "First declare each such property with scope instance and read [\"public\"] with `set_verb_props`, with \
+         `if_match` set to the tag of the current list, keeping every other declaration because that write replaces \
+         the whole list (that tool needs RESTACT_MCP_ALLOW_VERB_ADMIN)"
+    } else {
+        "Each such property has to be opened first (declared with scope instance and read [\"public\"], by a props \
+         write that sends the tag of the current list as `if_match` and keeps every other declaration because it \
+         replaces the whole list; this bridge lists no tool for that unless RESTACT_MCP_ALLOW_VERB_ADMIN is set)"
+    };
     // With deploys off the bridge asks the host to remove no verb, and never points the model at a tool
     // it does not list.
     let verbs = if allow_deploy {
-        "On a host with strict object binding this also deletes every verb stored on the object, with its \
-         shared state. It is refused while the object has a verb that runs as its owner or has the invoker \
-         grant; `restact_blocking_verbs` lists them: remove each with `delete_verb` first."
+        format!(
+            "On a host with strict object binding this also deletes every verb stored on the object, with its \
+             shared state. It is refused while the object has a verb that runs as its owner or has the invoker \
+             grant, or, with objects stored below it, a verb with a data property that is shared or not readable \
+             by public; `restact_blocking_verbs` lists them. {open}; {OPENED_READERS}; {OVERLAP_EXCEPTION}. Then remove each verb that \
+             runs as its owner or has the invoker grant with `delete_verb`."
+        )
     } else {
         "On a host with strict object binding it is refused while any verb is stored on the object, and \
          refused altogether where the host cannot be asked to keep verbs; nothing is deleted then. \
          `restact_blocking_verbs` lists the verbs in the way. This bridge has no tool that deletes a verb \
          directly: a person must remove those first."
+            .to_string()
     };
     let mut properties = serde_json::Map::new();
     properties.insert(
@@ -1884,25 +1917,22 @@ pub fn parse_call_verb_args(arguments: Option<JsonObject>, tool_name: &str) -> R
 }
 
 /// A JSON value as a tool result: ONE text block holding its minified form, plus `structuredContent`
-/// when it is an object (D22). For the bridge's own values and the host's JSON management endpoints;
-/// a verb or object body goes through `body_result`, which keeps the body text as received.
+/// (D22; `json_result` says which revisions admit it). For the bridge's own values and the host's JSON
+/// management endpoints; a verb or object body goes through `body_result`, which keeps the body text as received.
 pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     // M9 (D22): exactly ONE text block holding the minified body, plus
     // `structuredContent` — MCP's backwards-compatibility SHOULD for a tool with
     // structured output, and no pretty-printed or summary copy of the same bytes (an
     // agent paid for every duplicate).
-    let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
-    // MCP types `structuredContent` as an object: a string/array/number body is text only.
-    result.structured_content = body.is_object().then_some(body);
-    result
+    json_result(&body.to_string(), body)
 }
 
 /// How a successful host body is presented, by media type (ADR-0153 over HTTP). Over HTTP an
 /// undeclared verb body arrives as `application/octet-stream`, indistinguishable from a declared
-/// one, so both are classified by content (SPEC-GAPS (l)).
+/// one, so both are treated alike: neither is JSON (SPEC-GAPS (l)).
 pub(crate) enum Body<'a> {
-    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim (`None` when undeclared).
-    Json { text: &'a str, value: Value, mime: Option<&'a str> },
+    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim.
+    Json { text: &'a str, value: Value, mime: &'a str },
     /// UTF-8 text; `mime` is the response's Content-Type verbatim, `None` when undeclared.
     Text { text: &'a str, mime: Option<&'a str> },
     /// Everything else: `essence` is the lowercased media type (`None` when undeclared), `mime`
@@ -1915,7 +1945,8 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     let essence = declared
         .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty() && e != "application/octet-stream");
-    let is_json = essence.as_deref().is_none_or(|e| e == "application/json" || e.ends_with("+json"));
+    let is_json =
+        essence.as_deref().is_some_and(|e| matches!(e, "application/json" | "text/json") || e.ends_with("+json"));
     let textual = essence.as_deref().is_none_or(|e| {
         e.starts_with("text/")
             || is_json
@@ -1926,7 +1957,7 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     let mime = declared.filter(|_| essence.is_some());
     if textual {
         if let Ok(text) = std::str::from_utf8(bytes) {
-            if is_json {
+            if let Some(mime) = mime.filter(|_| is_json) {
                 if let Ok(value) = crate::mcp::strict_json::from_slice(bytes) {
                     return Body::Json { text, value, mime };
                 }
@@ -1937,15 +1968,16 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
     Body::Binary { essence, mime: mime.unwrap_or("application/octet-stream") }
 }
 
+/// Any JSON value is `structuredContent` here, which MCP admits from 2026-07-28 on. An older revision
+/// admits an object only, and rmcp drops another value before it answers such a peer (SEP-2106).
 fn json_result(text: &str, value: Value) -> CallToolResult {
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    // MCP types `structuredContent` as an object: a string/array/number body is text only.
-    result.structured_content = value.is_object().then_some(value);
+    result.structured_content = Some(value);
     result
 }
 
 /// A successful host body as a tool result: JSON and text as one text block holding the body as
-/// received (`structuredContent` for a JSON object), anything else base64 of the exact bytes.
+/// received (plus `structuredContent` for JSON), anything else base64 of the exact bytes.
 pub(crate) fn body_result(bytes: &[u8], content_type: Option<&str>, uri: &str) -> CallToolResult {
     let (essence, mime) = match classify_body(bytes, content_type) {
         Body::Json { text, value, .. } => return json_result(text, value),
@@ -2007,7 +2039,7 @@ fn non_object_sentence(route: &str) -> String {
     )
 }
 
-/// An HTTP verb's tool result (ADR-0161 Channel reach, the ADR-0137 D8 amendment). Whether the
+/// An HTTP verb's tool result (ADR-0161 Channel reach, ADR-0137 D8). Whether the
 /// verb's own answer is a success or an error is applied here, using the rule in `restact::http_verb`: a 2xx and a
 /// redirect the verb is granted are successes, an error answer in a type the verb produces is a
 /// tool error with the same envelope, and anything else keeps the host's problem shape (it may
@@ -2166,10 +2198,10 @@ fn same_origin_object_path(location: &str, base_url: &str, request_url: &str) ->
     Some(rest.to_string())
 }
 
-/// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
-/// reject a result without an object `structuredContent`, so a body that is not a JSON object under
-/// `classify_body` (a repeated member name included) is a tool error. The body text is
-/// kept for debugging. An object body passes through unvalidated.
+/// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): that schema has
+/// an object root, so on every MCP revision strict clients reject any other `structuredContent`, and a body that
+/// is not a JSON object under `classify_body` (a repeated member name included) is a tool error. The body text
+/// is kept for debugging. An object body passes through unvalidated.
 pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, route: &str) -> CallToolResult {
     // The same classification as `body_result`, so a body with a repeated member name is not an object.
     if let Body::Json { text, value, .. } = classify_body(bytes, content_type) {
@@ -2191,7 +2223,7 @@ pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, rou
 
 /// Split a `list_objects` prefix at its last `/` into the head (through the slash, what a
 /// host advertising `object-listing-prefix` can take as `prefix`) and the tail (the
-/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 amendment L10).
+/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 L10).
 pub(crate) fn split_prefix(prefix: &str) -> (&str, &str) {
     match prefix.rfind('/') {
         Some(i) => prefix.split_at(i + 1),
@@ -2647,6 +2679,32 @@ mod tests {
 
     const VERB_COND: &str = "verb-conditional-requests";
 
+    /// The bridge's own keys that overwrite a `meta` member of the same name.
+    const REPLACED: [&str; 5] = ["`reachable`", "`policyUnreadable`", "`propsUnreadable`", "`source`", "`etags`"];
+
+    fn names_the_replaced_members(text: &str) -> bool {
+        text.contains("replace") && text.contains("meta") && REPLACED.iter().all(|k| text.contains(k))
+    }
+
+    #[test]
+    fn get_verb_is_documented_with_its_facet_keys_and_the_members_it_replaces() {
+        let cat = build_catalog_with_gates(&[hd(0, "default", &conditional_doc())], false, &all_open());
+        let tool = find_tool(&cat, "get_verb").description.as_deref().unwrap();
+        for token in ["`policyFacet`", "`propsFacet`", "`data-properties`"] {
+            assert!(tool.contains(token), "the description does not name {token}: {tool}");
+        }
+        assert!(tool.split(". ").any(names_the_replaced_members), "no sentence says what is replaced: {tool}");
+
+        let readme = include_str!("../../docs/mcp/README.md");
+        assert!(
+            readme
+                .split("\n\n")
+                .any(|p| ["`policyFacet`", "`propsFacet`", "`data-properties`"].iter().all(|k| p.contains(k))),
+            "the README does not say where the facet reads land"
+        );
+        assert!(readme.split("\n\n").any(names_the_replaced_members), "the README does not say what is replaced");
+    }
+
     fn conditional_doc() -> DiscoveryDoc {
         doc_with_features(&["data-plane", "code-management", "conditional-requests", VERB_COND, "object-query"])
     }
@@ -2685,6 +2743,28 @@ mod tests {
             assert_eq!(description.contains("no tool that deletes a verb directly"), !allow_deploy, "{description}");
             if !allow_deploy {
                 assert!(description.to_lowercase().contains("refused"), "{description}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_delete_tools_name_set_verb_props_only_where_the_bridge_lists_it() {
+        let doc = doc_with_features(&[]);
+        for allow_verb_admin in [true, false] {
+            let gates = Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin, ..all_closed() };
+            let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+            for tool in ["delete_object", "delete_verb"] {
+                let description = find_tool(&catalog, tool).description.clone().unwrap_or_default();
+                assert_eq!(description.contains("set_verb_props"), allow_verb_admin, "{tool}: {description}");
+                assert_eq!(description.contains("has to be opened first"), !allow_verb_admin, "{tool}: {description}");
+                assert!(description.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"), "{tool}: {description}");
+                let readers = "everyone who may read an object can then read a value it holds under that name";
+                assert!(description.contains(readers), "{tool}: {description}");
+                assert!(description.contains("replaces the whole list"), "{tool}: {description}");
+                assert!(description.contains("tag of the current list"), "{tool}: {description}");
+                assert!(description.contains("`if_match`"), "{tool}: {description}");
+                let exception = "where that write is refused because another verb's rule overlaps";
+                assert!(description.contains(exception), "{tool}: {description}");
             }
         }
     }
@@ -4023,14 +4103,14 @@ mod tests {
 
     #[test]
     fn body_result_json_success_and_output_schema_enforcement() {
-        // json_success_result: object is minified text + structured; non-objects have None structured.
+        // json_success_result: minified text plus the same value as structured content.
         let body = json!({"a": 1, "nested": {"b": [1, 2, 3]}});
         let jr = json_success_result(body.clone());
         assert_eq!(only_text(&jr), body.to_string());
         assert!(!only_text(&jr).contains('\n') && jr.structured_content == Some(body));
         for non_obj in [json!("hi"), json!([1]), json!(3), json!(null), json!(true)] {
             let r = json_success_result(non_obj.clone());
-            assert_eq!((&r.structured_content, only_text(&r)), (&None, non_obj.to_string().as_str()));
+            assert_eq!((&r.structured_content, only_text(&r)), (&Some(non_obj.clone()), non_obj.to_string().as_str()));
         }
 
         // Image (case-insensitive & drops params), audio, binary blob.
@@ -4063,12 +4143,14 @@ mod tests {
         );
 
         // JSON object, non-object JSON, duplicate keys, unparseable JSON.
-        for ct in ["application/json", "application/problem+json; charset=utf-8"] {
+        for ct in ["application/json", "Text/JSON; x=1", "application/problem+json; charset=utf-8"] {
             let r = body_result(b"{ \"a\" : 1 }", Some(ct), URI);
             assert_eq!((only_text(&r), &r.structured_content), ("{ \"a\" : 1 }", &Some(json!({"a": 1}))), "{ct}");
         }
-        let arr = body_result(b"[1]", Some("application/json"), URI);
-        assert_eq!((only_text(&arr), &arr.structured_content), ("[1]", &None));
+        for text in ["[1]", " \"hi\"", "3", "true", "null"] {
+            let r = body_result(text.as_bytes(), Some("application/json"), URI);
+            assert_eq!((only_text(&r), &r.structured_content), (text, &serde_json::from_str(text).ok()), "{text}");
+        }
         let bad_j = body_result(b"{not json", Some("application/json"), URI);
         assert_eq!((only_text(&bad_j), &bad_j.structured_content), ("{not json", &None));
         assert_blob(&body_result(b"\xff\xfe", Some("application/json"), URI), b"\xff\xfe", "application/json");
@@ -4079,10 +4161,10 @@ mod tests {
             }
         }
 
-        // Undeclared content-type classification & never wraps in $raw.
+        // An undeclared type is never JSON, and nothing wraps in $raw.
         for ct in [None, Some("application/octet-stream"), Some("Application/Octet-Stream; x=1"), Some("")] {
-            let rj = body_result(br#"{"a":1}"#, ct, URI);
-            assert_eq!((only_text(&rj), &rj.structured_content), (r#"{"a":1}"#, &Some(json!({"a": 1}))));
+            let rj = body_result(br#"{"a":"\u0062ad"}"#, ct, URI);
+            assert_eq!((only_text(&rj), &rj.structured_content), (r#"{"a":"\u0062ad"}"#, &None), "{ct:?}");
             let rt = body_result(b"hello", ct, URI);
             assert_eq!((only_text(&rt), &rt.structured_content), ("hello", &None));
             assert_blob(&body_result(PNG, ct, URI), PNG, "application/octet-stream");
@@ -4102,7 +4184,12 @@ mod tests {
         assert_eq!((rp.is_error, rp.content[1].as_text().unwrap().text.as_str()), (Some(true), "plain"));
         let rb = object_output_result(PNG, Some("image/png"), "demo:x");
         assert_eq!(rb.content[1].as_text().unwrap().text, format!("{} bytes of image/png", PNG.len()));
-        let rraw = object_output_result(br#"{"$raw": "x"}"#, None, "demo:x");
+        for ct in [None, Some("application/octet-stream")] {
+            let r = object_output_result(br#"{"a":1}"#, ct, "demo:x");
+            assert_eq!((r.is_error, &r.structured_content), (Some(true), &None), "{ct:?}");
+            assert_eq!(r.content[1].as_text().unwrap().text, r#"{"a":1}"#, "{ct:?}");
+        }
+        let rraw = object_output_result(br#"{"$raw": "x"}"#, Some("application/json"), "demo:x");
         assert_ne!(rraw.is_error, Some(true));
         assert_eq!(rraw.structured_content, Some(json!({"$raw": "x"})));
         let rok = object_output_result(b"{ \"a\": 1 }", Some("application/json"), "demo:x");

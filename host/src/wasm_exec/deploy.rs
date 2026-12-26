@@ -139,7 +139,7 @@ fn validate_http_calls(
 /// (see its own scope note) means there is no deploy-time refusal for that
 /// verb class at all, so `llm_refusal`'s runtime purity arm (`wasm_exec.rs`,
 /// ordered AHEAD of the grant check as of fix round 1/I-1) is the D4.1
-/// PRODUCER for it. ADR-0095 amendment item 9 records this split: the
+/// PRODUCER for it. ADR-0095 D4 records this split: the
 /// deploy-time (400) half is a wasm-component-only mechanism by construction
 /// (a source verb cannot declare an import individually), the runtime (403)
 /// half covers both verb classes.
@@ -152,7 +152,7 @@ fn validate_http_calls(
 /// declared-import check to `deploy_source` would refuse EVERY function-kind
 /// source-language verb outright, not just ones that actually call
 /// `llm.complete`. The resolution is NOT a deploy-time check for that verb
-/// class at all (ADR-0095 amendment item 9): the deploy-time (400) half of
+/// class at all (ADR-0095 D4): the deploy-time (400) half of
 /// D4.1 is recorded as a wasm-component-only mechanism, and the runtime
 /// (403) half — `llm_refusal`'s purity arm, ordered ahead of the grant check
 /// — is the sole D4.1 producer for a source-language `function`/`view`
@@ -618,7 +618,7 @@ impl WasmtimeExecutor {
         // world SUPERSET, not this verb's own, so applying an import-level
         // refusal there would refuse EVERY script verb outright on a
         // token-less host, not just ones that import `llm` (ADR-0095
-        // amendment item 9's precedent). Ahead of the D4 function-purity
+        // D4's precedent). Ahead of the D4 function-purity
         // check below: on a token-less host EVERY kind is refused for this
         // import, not just `function`.
         if declares_llm(&imports) && !crate::egress::llm_connector_available(self.ctx.egress_config()) {
@@ -888,6 +888,13 @@ impl WasmtimeExecutor {
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         if let Some(wasm) = wasm {
             self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
+            // `put_blob` writes once, so the record's own code uploaded again must replace damaged bytes. A
+            // write that authors no code passes the stored bytes back and has nothing to repair.
+            if !matches!(stamp_ctx.authored, crate::store::Authored::Nothing)
+                && prior_rec.as_ref().is_some_and(|p| p.source_sha256.is_none() && p.sha256 == sha256)
+            {
+                self.store.repair_code_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
+            }
         }
         crate::http_verb::stamp_record(&mut rec);
         self.store.put_deployment(&rec).map_err(|e| DeployError::store(&e))?;
@@ -1090,8 +1097,8 @@ impl WasmtimeExecutor {
         // `granted_llm = true`, full stop, regardless of what the runner
         // declares. The genuine D4.1 producer for a source `function`/`view`
         // is `llm::Host::complete`'s runtime `forbidden-side-effect` check
-        // (`llm_refusal`'s purity arm, ordered ahead of the grant check as of
-        // fix round 1/I-1, ADR-0095 amendment item 9) — load-bearing for that
+        // (`llm_refusal`'s purity arm, ordered ahead of the grant check,
+        // ADR-0095 D4) — load-bearing for that
         // verb class, and belt-and-braces for a wasm-component verb (already
         // refused at deploy by `validate_function_llm_purity`).
         let runtime = match bound {
@@ -1228,6 +1235,12 @@ impl WasmtimeExecutor {
             .or(inherited)
             .unwrap_or_default()
             .union(declared_caps(&runtime.imports));
+        // `put_blob` writes once, so the record's own source uploaded again must replace damaged bytes.
+        if !matches!(stamp_ctx.authored, crate::store::Authored::Nothing)
+            && prior_rec.as_ref().is_some_and(|p| p.source_sha256.as_deref() == Some(source_sha.as_str()))
+        {
+            self.store.repair_code_blob(&source_sha, source).map_err(|e| DeployError::store(&e))?;
+        }
         let prior_props: Vec<PropertyDefRecord> = prior_rec
             .as_ref()
             .map(|r| {
@@ -1414,12 +1427,29 @@ impl WasmtimeExecutor {
                 imports
             }
         };
+        // `put_blob` writes once, and no redeploy repairs the shared runner, so damaged bytes are replaced here.
+        // The tier runs from the bytes in hand, so a check that fails is reported and does not withdraw it.
+        if let Err(e) = self.store.repair_code_blob(&sha256, wasm) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_WASM,
+                "warning: could not check or replace the stored copy of the {media_type} runner {sha256}: {e}"
+            );
+        }
         // A language holds one runner: the one it held before stops being pinned and is dropped with a ghost.
         self.ctx.unpin_runners(media_type, Some(&sha256));
         self.ctx
             .script_runners
             .lock_safe()
             .insert(media_type.to_string(), ScriptRuntime { sha256: sha256.clone(), imports });
+        // A start loads the verbs before the runners register, so verbs fenced over this runner are read again.
+        // One pass reads the runner once, however many verbs run on it.
+        let fenced_here = |route: &String| {
+            let (object_path, verb) = split_route(route);
+            self.ctx.registry.is_fenced_at(object_path, verb, &sha256)
+        };
+        if self.ctx.registry.uploaded_routes().iter().any(fenced_here) {
+            self.reload_all();
+        }
         Ok(sha256)
     }
 }

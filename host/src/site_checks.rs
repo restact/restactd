@@ -141,6 +141,11 @@ pub enum SiteKind {
     Function,
     /// An error a verb raised or passed on.
     Error,
+    /// A stored object, as a plain read gives it, or its readable members as a listing gives them. Its route is
+    /// `<path>:get`.
+    Object,
+    /// What an HTTP verb answers: body, status and header fields.
+    Response,
 }
 
 /// One result, as the server is about to pass it on.
@@ -152,6 +157,8 @@ pub struct SiteResult<'a> {
     strings: Option<&'a [&'a str]>,
     code: Option<&'a str>,
     message: Option<&'a str>,
+    status: Option<u16>,
+    headers: Option<&'a [(String, String)]>,
     route: &'a str,
     caller: &'a Principal,
     deadline: Instant,
@@ -182,6 +189,9 @@ impl<'a> SiteResult<'a> {
     /// and XML character references not decoded. `None` when the body is not UTF-8 or declares another charset: decide what
     /// to do with such a result.
     ///
+    /// A response then adds its header values in order, and the decoded name of an encoded `filename*`. With no body it
+    /// holds those alone.
+    ///
     /// JSON text is listed depth first, each name before its value, with members in name order.
     pub fn strings(&self) -> Option<&[&str]> {
         self.strings
@@ -195,6 +205,17 @@ impl<'a> SiteResult<'a> {
     /// An error's code and message, else `None`.
     pub fn message(&self) -> Option<&str> {
         self.message
+    }
+
+    /// An HTTP verb's status, else `None`.
+    pub fn status(&self) -> Option<u16> {
+        self.status
+    }
+
+    /// The header fields an HTTP verb set, names in lower case, in the order set, with the values that are sent, else
+    /// `None`. `Content-Type` is only in [`media_type`](Self::media_type).
+    pub fn headers(&self) -> Option<&[(String, String)]> {
+        self.headers
     }
 
     /// The address that was called, without a leading slash.

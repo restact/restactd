@@ -55,12 +55,12 @@ impl Coordinator for SpanningCoord {
     }
 }
 
-struct Node {
-    st: Arc<AppState>,
-    exec: Arc<WasmtimeExecutor>,
+pub(crate) struct Node {
+    pub(crate) st: Arc<AppState>,
+    pub(crate) exec: Arc<WasmtimeExecutor>,
 }
 
-fn node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
+pub(crate) fn node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
     let exec = Arc::new(
         WasmtimeExecutor::with_backends(
             store.clone(),
@@ -88,7 +88,7 @@ fn pair() -> (Node, Node) {
 }
 
 /// As [`pair`], with node B reading through `b`, a view of node A's store.
-fn pair_on(a: Arc<dyn Store>, b: Arc<dyn Store>) -> (Node, Node) {
+pub(crate) fn pair_on(a: Arc<dyn Store>, b: Arc<dyn Store>) -> (Node, Node) {
     let coord: Arc<dyn Coordinator> =
         Arc::new(SpanningCoord(InProcessCoordinator::new(a.clone()).expect("coordinator")));
     (node(&a, &coord), node(&b, &coord))
@@ -511,6 +511,76 @@ fn mn_props_false_concurrent_conflict_cases() {
     );
 }
 
+// ---- ADR-0047: a write the reset refuses, past the request refusal and before its re-read of the record
+
+/// The write waits for the verb's cluster lock while the reset clears the registry and stops before its
+/// wipe. Refused, it loads nothing: the registry ends with no verb the store does not hold.
+fn refused_write_loads_nothing(method: &'static str, prop: &str, body: &str) {
+    let fs = FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let (a, _b) = pair_on(store.clone(), store);
+    deploy(&a, "mrs:go");
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    let gate = rt.block_on(a.st.reset_gate.hold());
+
+    let (held_tx, held_rx) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    let co = a.st.coordinator.clone();
+    std::thread::spawn(move || {
+        let _ = co.with_locks(&["verb:mrs:go"], &mut || {
+            let _ = held_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+            Ok(())
+        });
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).expect("the cluster lock verb:mrs:go was taken");
+    let read = fs.signal_on_deployment_read("mrs:go");
+    let (tx, rx) = channel();
+    let st = a.st.clone();
+    let (uri, body) = (format!("/act/mrs:go/{prop}"), body.as_bytes().to_vec());
+    std::thread::spawn(move || {
+        let _ = tx.send(send_full(&st, "alice", method, &uri, Some("application/json"), &[], body));
+    });
+    read.recv_timeout(Duration::from_secs(10)).expect("the write read the record before the reset");
+
+    let (at_wipe_tx, at_wipe) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    fs.before_next_wipe(Box::new(move || {
+        let _ = at_wipe_tx.send(());
+        let _ = go_rx.recv_timeout(Duration::from_secs(30));
+    }));
+    let exec = a.exec.clone();
+    let reset = std::thread::spawn(move || exec.reset().is_ok());
+    at_wipe.recv_timeout(Duration::from_secs(5)).expect("the reset reached its wipe");
+    drop(release);
+    let (s, h, reply) = rx.recv_timeout(Duration::from_secs(10)).expect("the write answers while the reset runs");
+    drop(go);
+    assert!(reset.join().expect("reset thread"), "the reset completes");
+    drop(gate);
+
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{method}: {reply}");
+    assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{method}: {reply}");
+    assert!(reply.contains("the host is being reset; retry"), "{method}: {reply}");
+    assert!(a.st.store.deployment("mrs:go").expect("store read").is_none(), "control: the store is wiped");
+    assert!(a.exec.verb_registration_at("mrs:go").is_none(), "{method}: the registry holds a verb the store does not");
+}
+
+fn mn_props_write_refused_by_a_reset_loads_nothing() {
+    refused_write_loads_nothing("PUT", "props", COUNT);
+}
+
+fn mn_verb_removal_refused_by_a_reset_loads_nothing() {
+    refused_write_loads_nothing("DELETE", "code", "");
+}
+
+#[test]
+fn mn_reset_refused_write_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_props_write_refused_by_a_reset_loads_nothing,
+        mn_verb_removal_refused_by_a_reset_loads_nothing,
+    );
+}
+
 /// Maintainer ruling (2026-11-07): the props: lock is taken on EVERY backend. One in-memory node, no
 /// peers: A's declaration is parked between its check and its save; B's declaration of the same
 /// name on the sibling verb must wait for the lock and then be refused.
@@ -649,7 +719,7 @@ fn overlapping_declaration_lock_cases() {
 }
 
 /// Store a root-scope definition (an operator-only deploy over HTTP) as a copy of an ordinary one.
-fn store_root_scope(a: &Node, route: &str, write: Vec<String>) {
+pub(crate) fn store_root_scope(a: &Node, route: &str, write: Vec<String>) {
     let seed = format!("seed{}:go", a.st.store.deployments().expect("store read").len());
     deploy(a, &seed);
     let mut rec = a.st.store.deployment(&seed).expect("store read").expect("seed stored");
@@ -1102,9 +1172,22 @@ use serde_json::{json, Value};
 
 use crate::tests::fault_store_tests::FaultStore;
 
-fn send_full(
+pub(crate) fn send_full(
     st: &Arc<AppState>,
     who: &str,
+    method: &str,
+    uri: &str,
+    ctype: Option<&str>,
+    extra: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (StatusCode, HeaderMap, String) {
+    send_bearer(st, &token(who), method, uri, ctype, extra, body)
+}
+
+/// As [`send_full`], with the bearer itself.
+pub(crate) fn send_bearer(
+    st: &Arc<AppState>,
+    bearer: &str,
     method: &str,
     uri: &str,
     ctype: Option<&str>,
@@ -1114,7 +1197,7 @@ fn send_full(
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(async {
         let mut req =
-            Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+            Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {bearer}"));
         if let Some(c) = ctype {
             req = req.header(header::CONTENT_TYPE, c);
         }
@@ -1132,7 +1215,7 @@ fn send_full(
 }
 
 /// A valid component, distinct per `i`.
-fn comp(i: usize) -> Vec<u8> {
+pub(crate) fn comp(i: usize) -> Vec<u8> {
     verb_component(&format!(r#"(core module (func (export "f{i}")))"#))
 }
 
@@ -1149,7 +1232,7 @@ fn post_module_full(
     send_full(&n.st, who, "POST", &format!("/act/modules?verb={route}{q}"), Some("application/wasm"), hdrs, c.to_vec())
 }
 
-fn post_module(n: &Node, who: &str, route: &str, query: &str, create_only: bool, c: &[u8]) -> Reply {
+pub(crate) fn post_module(n: &Node, who: &str, route: &str, query: &str, create_only: bool, c: &[u8]) -> Reply {
     let (s, _, b) = post_module_full(n, who, route, query, create_only, c);
     (s, b)
 }
@@ -1168,7 +1251,7 @@ fn put_facet(
     send_full(&n.st, who, "PUT", &uri, Some(ctype), &hdrs, body.to_vec())
 }
 
-fn put_policy_as(n: &Node, who: &str, route: &str, body: Value) -> (StatusCode, HeaderMap, String) {
+pub(crate) fn put_policy_as(n: &Node, who: &str, route: &str, body: Value) -> (StatusCode, HeaderMap, String) {
     put_facet(n, who, route, "policy", "application/json", None, body.to_string().as_bytes())
 }
 
@@ -1180,11 +1263,11 @@ fn etag_of(h: &HeaderMap) -> String {
     h.get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
 }
 
-fn stored_row(n: &Node, route: &str) -> Option<crate::store::DeploymentRecord> {
+pub(crate) fn stored_row(n: &Node, route: &str) -> Option<crate::store::DeploymentRecord> {
     n.st.store.deployment(&crate::registry::canonical_route(route)).expect("store read")
 }
 
-fn row_json(n: &Node, route: &str) -> Value {
+pub(crate) fn row_json(n: &Node, route: &str) -> Value {
     serde_json::to_value(stored_row(n, route)).expect("record json")
 }
 
@@ -1195,7 +1278,8 @@ fn alice_deploys_b_learns(a: &Node, b: &Node, route: &str, query: &str) {
     b.exec.reload_route(route);
 }
 
-const PROPS_BODY: &str = r#"{"dataProperties":[{"name":"note","acl":{"read":["public"],"write":["owner"]}}]}"#;
+pub(crate) const PROPS_BODY: &str =
+    r#"{"dataProperties":[{"name":"note","acl":{"read":["public"],"write":["owner"]}}]}"#;
 
 /// Create-only on a stale peer: the owner gets 412, a non-writer 403 (authorization comes first),
 /// and neither touches the stored row.
@@ -1488,7 +1572,7 @@ fn single_node_verb_write_adds_no_store_read() {
 }
 
 /// Rewrite `route`'s stored row so it cannot load on any node: its code is a retired core module.
-fn make_unloadable(n: &Node, route: &str) {
+pub(crate) fn make_unloadable(n: &Node, route: &str) {
     let core = b"\0asm\x01\0\0\0".to_vec();
     let sha = crate::store::sha256_hex(&core);
     n.st.store.put_blob(&sha, &core).expect("put blob");

@@ -456,6 +456,10 @@ check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B
 check_body "alias /a/:x invokes a:x"          "ok"        -X GET  --data-binary 'echo ok' "$B/act/docs/:ping"
 check_body "alias on an {id}-bound route"     "bound-ok"  -X GET  --data-binary 'echo bound-ok' "$B/act/docs/42/:wc"
 check_code "alias /a/:x/meta = a:x/meta"      200         -X GET  "$B/act/docs/:ping/meta"
+# The same alias where the object's items have a route of their own.
+check_code "upload schedules:ping (fn)"       201         -X POST --data-binary @"$DEMO" "$B/act/modules?verb=schedules:ping&kind=function&$WALL"
+check_body "alias at an item route"           "ok"        -X GET  --data-binary 'echo ok' "$B/act/schedules/:ping"
+check_code "a plain id stays the item's"      404         -X GET  "$B/act/schedules/ping"
 check_code "second :verb after a verb -> 501"       501 -X GET  "$B/act/docs:ping/:y"
 check_code "second :verb via the alias -> 501"      501 -X GET  "$B/act/docs/:ping/:y"
 check_code "second :verb after a property -> 501"   501 -X GET  "$B/act/docs:ping/meta/:y"
@@ -551,6 +555,8 @@ check_code "GET /act/a%FF -> 400" 400 -X GET "$B/act/strictu8%FF"
 check_body "... with an invalid-input problem body" '"restact_code":"invalid-input"' -X GET "$B/act/strictu8%FF"
 check_code "PUT /act/a%FF -> 400" 400 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/act/strictu8%FF"
 check_body "... with an invalid-input problem body (PUT)" '"restact_code":"invalid-input"' -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/act/strictu8%FF"
+check_code "GET /operations/a%FF -> 400" 400 -X GET "$B/operations/strictu8%FF"
+check_body "... with an invalid-input problem body (operation id)" '"restact_code":"invalid-input"' -X GET "$B/operations/strictu8%FF"
 
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
 check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&kind=action&description=Counts%20the%20words.&$WALL"
@@ -1021,7 +1027,7 @@ check_body "GET /act carries a property count"   '"properties"' -X GET "$B/act"
 # (the last-examined object path) is no longer a token, and a client may not build one.
 check_code "GET /act?pageToken=things/1 (client-built) -> 400" 400 -X GET "$B/act?pageToken=things/1"
 check_body "and it is invalid-input"             "invalid-input" -X GET "$B/act?pageToken=things/1"
-# restact#456 (ADR-0028 amendment): `prefix=P` narrows the listing to the subtree; P is
+# restact#456 (ADR-0028 L2 and L4): `prefix=P` narrows the listing to the subtree; P is
 # empty or ends in '/', and a prefix no object path can begin with is a 400.
 check_body "discovery advertises object-listing-prefix" "object-listing-prefix" -X GET "$B/.well-known/restact"
 check_body "GET /act?prefix=things/ lists things/1"    '"things/1"' -X GET "$B/act?prefix=things/"

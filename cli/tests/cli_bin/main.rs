@@ -3,6 +3,8 @@
 
 #[path = "../grant_support/mod.rs"]
 mod grant_support;
+#[path = "../../../host/tests/common/kill_on_drop.rs"]
+mod kill_on_drop;
 
 mod accessor_warning;
 mod bare_status_lines;
@@ -10,6 +12,8 @@ mod call_function_input;
 mod call_kind_conflict;
 mod call_unlisted_probe;
 mod client_core;
+mod config_lock;
+mod config_symlink;
 mod deploy_calls_encoding;
 mod deploy_kind_required;
 mod deploy_lib;
@@ -30,6 +34,7 @@ mod redirect_downgrade;
 mod redirect_location;
 mod request_query;
 mod rm_blocking_verbs;
+mod rollback_lost_code;
 mod tls_provider;
 mod tls_untrusted_ca;
 mod write_scope;

@@ -57,7 +57,7 @@ mod response_budget;
 mod strict_json;
 mod unread_body;
 mod write_scope;
-// ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
+// ADR-0095 D6: the budget plane over the `<b>/state.totals`
 // envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
 // discipline, the fold, and the grid-aligned rollover. Self-contained: wired
 // into the `llm` typed-connector call path by `llm.rs`.
@@ -65,6 +65,7 @@ mod budget;
 mod canonical_json;
 // The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
 mod checkpoint;
+mod civil;
 mod claim_limiter;
 mod compile_cache;
 #[allow(dead_code)]
@@ -285,6 +286,7 @@ pub struct HostBuilder {
     compile_child_exe: Option<std::path::PathBuf>,
     // In registration order; `serve()` validates and freezes them (ADR-0221).
     site_checks: Vec<site_checks::Registration>,
+    site_check_time_ms: u32,
 }
 
 impl HostBuilder {
@@ -371,6 +373,16 @@ impl HostBuilder {
         self
     }
 
+    /// Extra time for the site checks, 0 (the default) to 30,000 ms; more stops the host at startup. A stored read and a
+    /// listing page each have it on top of their 2,000 ms, and the checks of a called verb may run this long past its
+    /// wall limit, as may the commit of an HTTP verb's checked answer. It never passes the wall of a calling verb or
+    /// the request's deadline, and neither a guest nor a preparation gets any of it. A waiting caller keeps its wasm permit and slot that much longer, and a
+    /// listing holds its blocking-read permit while its checks run. Without registrations it does nothing.
+    pub fn site_check_time_ms(mut self, ms: u32) -> Self {
+        self.site_check_time_ms = ms;
+        self
+    }
+
     /// Judge every result the hook can see at the addresses `scope` covers (ADR-0221). All covering checks must accept.
     ///
     /// `revision` names this version of the rule and its settings; change it whenever either changes. The host refuses to
@@ -378,7 +390,9 @@ impl HostBuilder {
     /// `Hook::skip` does not name, and under `RESTACT_ISOLATION=process`.
     ///
     /// The hook runs on the call's own thread and may block, but its time counts against the call's limit and nothing
-    /// interrupts it. Do not call this server from a hook.
+    /// interrupts it. Do not call this server from a hook. A stored read gives its checks 2,000 ms in all, within what the
+    /// request has left. A listing with a filter or a mask judges the members of each covered object, with 2,000 ms of hook
+    /// time for one page. [`Self::site_check_time_ms`] adds to both, and lets the check of a call run past its limit.
     pub fn register_site_check(
         mut self,
         scope: site_checks::Scope,
@@ -393,7 +407,8 @@ impl HostBuilder {
     /// predicate the preparation returns. One preparation per route.
     ///
     /// The target must be an uploaded function, not an HTTP verb, that runs as its caller and answers `application/json`;
-    /// any other call there is refused before it runs. `None` refuses the call. If the hook replaces the input, tell callers
+    /// any other call there is refused before it runs. Over `:get`, a plain read of stored data is refused too, and a
+    /// listing withholds its values. `None` refuses the call. If the hook replaces the input, tell callers
     /// that theirs is ignored.
     pub fn register_site_prepare<F, P>(
         mut self,

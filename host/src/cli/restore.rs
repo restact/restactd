@@ -29,7 +29,7 @@ use super::checkpoint::{data_dir, fail, is_store_root};
 use super::healthcheck::Failure;
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, RESTORE_MARKER};
 use crate::store::{
-    copy_snapshot, fs_store_root, old_layout_refusal, sync_dir, sync_tree, under_store_root, verify_snapshot,
+    copy_of_snapshot, fs_store_root, old_layout_refusal, sync_dir, sync_tree, under_store_root, verify_snapshot,
     verify_store_root, write_atomic, FORMAT_FILE, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS, STORE_SUBDIR,
     WEBHOOK_REPLAY_LOG,
 };
@@ -414,8 +414,7 @@ fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Fa
         let _ = remove_any(&staging);
         fail(1, msg)
     };
-    copy_snapshot(&from.join(STORE_SUBDIR), Some(&from.join(WEBHOOK_REPLAY_LOG)), &staging)
-        .map_err(|e| abandon(format!("copying the snapshot failed: {e}")))?;
+    copy_of_snapshot(from, &staging).map_err(|e| abandon(format!("copying the snapshot failed: {e}")))?;
     // Step 6.
     verify_store_root(&staging.join(STORE_SUBDIR))
         .map_err(|e| abandon(format!("the snapshot failed verification: {e}")))?;
@@ -452,3 +451,5 @@ fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Fa
 mod tests;
 #[cfg(test)]
 mod webhook_replay_tests;
+#[cfg(test)]
+mod wipe_leftover_tests;

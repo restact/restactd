@@ -18,8 +18,8 @@ use super::healthcheck::Failure;
 use crate::checkpoint::{remove_stale_partials, write_stamp, PARTIAL_PREFIX};
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, OfflineRefusal};
 use crate::store::{
-    copy_snapshot, fs_store_root, old_layout_refusal, resolve_loose, sync_dir, sync_tree, under_store_root,
-    verify_snapshot, FORMAT_FILE, STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
+    copy_of_snapshot, copy_snapshot, fs_store_root, old_layout_refusal, resolve_loose, sync_dir, sync_tree,
+    under_store_root, verify_snapshot, wipe_unfinished, FORMAT_FILE, STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
 };
 
 /// What the command line asked for.
@@ -104,7 +104,12 @@ pub(super) fn check_offline_root(dir: &Path, doing: &str, who: &str) -> Result<(
     }
     for sub in ["blobs", "state"] {
         if !store.join(sub).is_dir() {
-            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; {who} creates nothing")));
+            // A failed reset can leave no `state/`; a server start makes it.
+            let then = match sub == "state" && wipe_unfinished(&store).unwrap_or(false) {
+                true => ". It holds an interrupted reset: start the server once",
+                false => "",
+            };
+            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; {who} creates nothing{then}")));
         }
     }
     Ok(())
@@ -253,6 +258,20 @@ fn publish(
 
 /// The directory is free: copy the artifacts here, under the lock.
 fn offline(dir: &Path, data: &Path, out: Option<(PathBuf, PathBuf)>, started: Instant) -> Result<Done, Failure> {
+    // A copy opens no store, so it cannot finish an interrupted reset and waits for a start.
+    match wipe_unfinished(&fs_store_root(data)) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(fail(
+                1,
+                format!(
+                    "data directory {} holds an interrupted reset: clear what blocks store/state.wiped, if anything (correct permissions, move away a directory inside it, or unmount what is mounted there) and keep the directory itself, then start the server once and run the checkpoint again; a checkpoint through the running server is not refused. A start removes only the remaining object data. To clear verbs, schedules and grants too, run POST /admin/reset, which also deletes everything written since",
+                    shown(dir)
+                ),
+            ));
+        }
+        Err(e) => return Err(fail(1, format!("cannot read the store in {}: {e}", shown(dir)))),
+    }
     let created = now();
     let target = match out {
         Some((shown, resolved)) => out_target(shown, resolved),
@@ -477,8 +496,7 @@ fn live(dir: &Path, args: &Args, out: Option<(PathBuf, PathBuf)>, timeout: Durat
         Some((shown_out, resolved)) => {
             let target = out_target(shown_out, resolved);
             publish(&target, created, "live", |p| {
-                copy_snapshot(&snapshot.join(STORE_SUBDIR), Some(&snapshot.join(WEBHOOK_REPLAY_LOG)), p)
-                    .map_err(|e| format!("copying the snapshot failed: {e}"))
+                copy_of_snapshot(&snapshot, p).map_err(|e| format!("copying the snapshot failed: {e}"))
             })?;
             target.shown
         }

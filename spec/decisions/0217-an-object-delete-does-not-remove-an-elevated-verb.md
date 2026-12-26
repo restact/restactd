@@ -4,12 +4,14 @@ amends: [30, 208]
 summary: >-
   Under strict binding, DELETE of an object is refused 409 object-binding, removing nothing, while its cascade would
   remove a verb that runs as its owner or holds the invoker grant. The problem lists those verbs in
-  restact_blocking_verbs. The owner deletes them first. Ordinary verbs still go with the object. The cascade needs a
+  restact_blocking_verbs. The owner deletes them first. Other verbs go too, except as ADR-0222 says. The cascade
+  needs a
   direct delete's authority, and object-binding is always 409.
 ---
 # ADR-0217 — An object's DELETE does not remove an elevated verb (restactd#2190)
 
-Amended by [ADR-0219](0219-an-object-delete-can-refuse-to-cascade.md): a `DELETE` that carries `_cascade=refuse` is refused while it would remove any verb, and `restact_blocking_verbs` then lists them all.
+A `DELETE` that carries `_cascade=refuse` is refused while it would remove any verb, and `restact_blocking_verbs`
+then lists them all ([ADR-0219](0219-an-object-delete-can-refuse-to-cascade.md)).
 
 **Status.** Accepted 2026-12-22, approved by Chris Byrd. · **Date:** 2026-12-22 · **Amends:** ADR-0030 (the cascade),
 ADR-0208 (the status of `object-binding`) · **Feature token:** none; the rule is part of `object-binding` ·
@@ -48,7 +50,7 @@ refusal of ADR-0208.
 
 **D7. The cascade needs the authority of a direct verb delete** (restactd#2335, part of the same change). Where the object
 carries stored verbs, its DELETE needs for each what `DELETE :verb/code` needs: `manage` on the verb, ownership of the object
-and write access to it. Any one missing refuses the whole DELETE, as `403`, or `404` for a caller who cannot read the object.
+and write access to it. A path that holds no object needs only `manage` on each verb. Any one missing refuses the whole DELETE, as `403`, or `404` for a caller who cannot read the object.
 The refusal names a verb only if the caller's discovery shows it. A refusal over verbs the caller cannot discover names none
 and does not count them. An object with no stored verb is decided by its `delete` list as before.
 
@@ -71,7 +73,7 @@ from `422` to `409`, so a verb that passes on the refusal of its own `delete` or
 - Removing an elevated verb always takes a request that names it.
 - An object with N elevated verbs takes N + 1 requests to remove. If a teardown stops part-way, the object stays with fewer
   verbs.
-- A caller on the `delete` list who owns the anchored verbs but does not own the object, or may not write it, can no longer
+- A caller on the `delete` list who owns the anchored verbs but does not own the object, or may not write it, cannot
   remove them by deleting the object.
 - `?meta=access` still answers `delete` from the object's effective policy and the anchor authority (ADR-0199, ADR-0201). It does not cover
   the verbs, so it can be `true` where D1 or D7 refuses the DELETE.
@@ -89,7 +91,8 @@ from `422` to `409`, so a verb that passes on the refusal of its own `delete` or
 ## Residual risk
 
 - A holder of the owner's token can still delete the verbs one by one. The rule makes that visible and does not prevent it.
-- A hook or verify-gated verb that carries neither option still goes with the object unannounced.
+- A hook or verify-gated verb that carries neither option, and has no closed data property over stored objects
+  ([ADR-0222](0222-a-closed-data-property-is-kept.md)), still goes with the object unannounced.
 - Rewriting an elevated verb without the option and then deleting the object takes two requests; the first is a code write that
   names the verb.
 

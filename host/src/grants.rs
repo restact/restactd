@@ -22,7 +22,7 @@
 use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, RawQuery, State};
+use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::http_util::{json_response, options_response, problem, problem_value};
+use crate::http_util::{json_response, options_response, problem, problem_value, ItemId};
 use crate::store::{now_unix, GrantActor, GrantRecord, GrantSnapshot, PendingCode, SecretRotation};
 
 /// `grantTtl.defaultSeconds` (D12 reference value): one hour.
@@ -58,33 +58,25 @@ const PAGE_SIZE_MAX: usize = 200;
 /// The route name `problem()` reports; no `:` so `restact_verb` is empty.
 const ROUTE: &str = "tokens/grants";
 
-/// Excess requests (D2): a per-principal fixed window over the write routes,
-/// the same limiter the sub-token mint uses, as its own instance so one
-/// budget never spends the other.
-static WRITE_RATE: LazyLock<crate::sub_tokens::MintRateLimiter> =
-    LazyLock::new(crate::sub_tokens::MintRateLimiter::new);
-
 // ---- routing ------------------------------------------------------------
 
 /// The live grants routes (D2). Mounted when delegation is live, and by [`test_router`].
-pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
+pub(crate) fn live_routes(state: &Arc<AppState>) -> axum::Router<Arc<AppState>> {
     use axum::routing::{get, post};
-    axum::Router::new()
+    // The fallback 405 and the refusal of an unreadable id are `no-store` too (D2).
+    let no_store = axum::middleware::map_response(|r: Response| async move { ns(r) });
+    let router = axum::Router::new()
         .route(
             "/act/tokens/grants",
             post(create_grant).get(list_grants).options(options_collection).fallback(collection_not_allowed),
-        )
-        .route(
-            "/act/tokens/grants/{id}",
-            get(get_grant).patch(patch_grant).delete(delete_grant).options(options_item).fallback(item_not_allowed),
         )
         // The exchange (D3) and the client-actor redeem (D8). The static
         // `redeem` segment wins over `{id}`.
         .route("/act/tokens/exchange", post(exchange).options(options_post).fallback(post_not_allowed))
         .route("/act/tokens/grants/redeem", post(redeem).options(options_post).fallback(post_not_allowed))
-        // The fallback 405 and the framework's 413 / path-rejection responses are `no-store`
-        // too (D2: every response).
-        .layer(axum::middleware::map_response(|r: Response| async move { ns(r) }))
+        .layer(no_store.clone());
+    let items = get(get_grant).patch(patch_grant).delete(delete_grant).options(options_item).fallback(item_not_allowed);
+    crate::server::dispatch::with_item_route(router, state, "/act/tokens/grants/{id}", items.layer(no_store))
 }
 
 /// The most entries `restact_bound_by` holds.
@@ -143,12 +135,13 @@ pub(crate) fn is_reserved_object_path(p: &str) -> bool {
 }
 
 /// The reserved paths while delegation is not advertised (D12): every method
-/// answers `404`, `OPTIONS` and `HEAD` included, with no auth work done.
-pub(crate) fn dark_routes() -> axum::Router<Arc<AppState>> {
-    axum::Router::new()
+/// answers `404`, `OPTIONS` and `HEAD` included, with no auth work done. A verb alias
+/// (`grants/:x`) is the route `grants:x`, which the dispatcher answers.
+pub(crate) fn dark_routes(state: &Arc<AppState>) -> axum::Router<Arc<AppState>> {
+    let router = axum::Router::new()
         .route("/act/tokens/grants", any(crate::http_util::not_found))
-        .route("/act/tokens/grants/{id}", any(crate::http_util::not_found))
-        .route("/act/tokens/exchange", any(crate::http_util::not_found))
+        .route("/act/tokens/exchange", any(crate::http_util::not_found));
+    crate::server::dispatch::with_item_route(router, state, "/act/tokens/grants/{id}", any(crate::http_util::not_found))
 }
 
 /// How long a client actor's one-time `code` lives (D8 step 3).
@@ -462,8 +455,9 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn rate_limited(subject: &str) -> Option<Response> {
-    if WRITE_RATE.allow(subject) {
+/// Excess requests (D2): a per-principal fixed window over `POST` and `PATCH`.
+fn rate_limited(state: &AppState, subject: &str) -> Option<Response> {
+    if state.grant_write_rate.allow(subject) {
         return None;
     }
     let mut resp = problem(
@@ -479,7 +473,11 @@ fn rate_limited(subject: &str) -> Option<Response> {
 // ---- handlers -----------------------------------------------------------------
 
 /// `POST /act/tokens/grants` (D2): `201` with the grant.
-async fn create_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn create_grant(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    crate::http_util::RequestBody(body): crate::http_util::RequestBody,
+) -> Response {
     let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -514,7 +512,7 @@ async fn create_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, bo
     if let Err(r) = refuse_nul_snapshot(&principal) {
         return r;
     }
-    if let Some(r) = rate_limited(&subject) {
+    if let Some(r) = rate_limited(&state, &subject) {
         return r;
     }
     let now = now_unix();
@@ -655,7 +653,7 @@ fn own_live(st: &AppState, subject: &str, id: &str, now: u64) -> std::io::Result
 }
 
 /// `GET /act/tokens/grants/{id}` (D2).
-async fn get_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+async fn get_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, ItemId(id): ItemId) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -676,8 +674,8 @@ async fn get_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(
 async fn patch_grant(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
-    body: axum::body::Bytes,
+    ItemId(id): ItemId,
+    crate::http_util::RequestBody(body): crate::http_util::RequestBody,
 ) -> Response {
     let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,
@@ -694,7 +692,7 @@ async fn patch_grant(
     if let Err(r) = refuse_nul_snapshot(&principal) {
         return r;
     }
-    if let Some(r) = rate_limited(&subject) {
+    if let Some(r) = rate_limited(&state, &subject) {
         return r;
     }
     let snapshot = snapshot_of(&principal);
@@ -725,7 +723,7 @@ async fn patch_grant(
 
 /// `DELETE /act/tokens/grants/{id}` (D2): `204`, the grant is revoked (its
 /// record is removed). Again, or for another's grant: `404`.
-async fn delete_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+async fn delete_grant(State(state): State<Arc<AppState>>, headers: HeaderMap, ItemId(id): ItemId) -> Response {
     let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,

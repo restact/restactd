@@ -845,8 +845,9 @@ where
     tracing_subscriber::fmt::layer().event_format(StderrFormat { json }).with_writer(std::io::stderr)
 }
 
-/// The MCP SDK prints every message it carries, a tool answer included, at `trace`, and an answer may hold a
-/// failed verb's text. Those lines are dropped whatever `RESTACT_LOG` says (ADR-0214).
+/// The MCP SDK prints every message it carries, a tool answer included, at `trace` since `rmcp` 3.13
+/// (`host/Cargo.toml` requires 3.16), and an answer may hold a failed verb's text. Those lines are dropped
+/// whatever `RESTACT_LOG` says (ADR-0214).
 pub(crate) fn no_mcp_payloads() -> FilterFn {
     FilterFn::new(|meta: &tracing::Metadata<'_>| {
         !(*meta.level() == tracing::Level::TRACE && meta.target().split("::").next() == Some("rmcp"))
@@ -1042,7 +1043,7 @@ pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
 /// and `adr0100_c7a_d1_confinement.rs` pin both). ADR-0100 D6
 /// adds the log signal HERE too: a hand-written appender layer
 /// (`log_layer`/`LogAppenderLayer`, below) — never
-/// `opentelemetry-appender-tracing`, which D1's 2026-09-24 amendment
+/// `opentelemetry-appender-tracing`, which ADR-0100
 /// declines because its bridge copies every event field and the message body
 /// verbatim, and the SDK's own `SdkLogRecord` offers no removal.
 #[cfg(feature = "otel")]
@@ -3038,7 +3039,7 @@ mod otlp {
                 if v.contains(['?', '#']) {
                     return Err(TelemetryError::EndpointQuery(var));
                 }
-                // Follow-up (2026-09-29), amended 2026-09-30: only `http://`
+                // ADR-0100 D12: only `http://`
                 // and `https://` are exporter endpoints (TLS is the optional
                 // `https://`); anything else would export nothing while the
                 // boot line said `export=ok`. Refused, naming the variable
@@ -3250,8 +3251,8 @@ mod otlp {
     /// is UNREACHABLE from this call site (M-1, ADR-0100 C.10, 2026-09-29):
     /// D3(iv)'s misconfigured-endpoint control proved this live against a
     /// closed port, and this ADR's C.10 ruling explicitly declined to add a
-    /// reachability probe to make `failed(…)` reachable here — see D3(iv)'s
-    /// own amendment for the operator-visible consequence. `<class>` is a
+    /// reachability probe to make `failed(…)` reachable here — see ADR-0100 D3
+    /// for the operator-visible consequence. `<class>` is a
     /// closed enum, never an error string: `timeout` or `error`.
     fn boot_flush(provider: Option<&SdkTracerProvider>) -> &'static str {
         let Some(p) = provider.cloned() else {
@@ -3372,7 +3373,7 @@ mod otlp {
     /// automatically from the ambient context when the record doesn't
     /// already carry one, so this layer never has to read a span id itself).
     ///
-    /// **The body** (§3 of the D6 amendment) is set if and only if the
+    /// **The body** (ADR-0100 D6) is set if and only if the
     /// event's target is an EXACT entry of `facade::EXPORT_BODY_TARGETS` —
     /// default-deny, `==` only, never `starts_with`.
     ///
@@ -4005,8 +4006,7 @@ where
 
 /// A hand-rolled RFC 3339 UTC timestamp, millisecond precision, `std` only —
 /// this increment adds no crate beyond `tracing`/`tracing-subscriber`, and
-/// `serde_json` (already an unconditional host dependency) has no clock. The
-/// calendar arithmetic is Howard Hinnant's well-known `civil_from_days`.
+/// `serde_json` (already an unconditional host dependency) has no clock.
 fn now_rfc3339() -> String {
     let dur = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = dur.as_secs() as i64;
@@ -4018,17 +4018,7 @@ fn now_rfc3339() -> String {
     let min = (secs_of_day % 3_600) / 60;
     let sec = secs_of_day % 60;
 
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-
+    let (year, month, day) = crate::civil::date_from_days(days);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 

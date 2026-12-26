@@ -71,7 +71,7 @@ start_host_trusted() { # like start_host, plus a trusted forwarded-identity head
   return 1
 }
 start_host_strict_binding() { # like start_host, plus strict object-binding (ADR-0030) — for the
-  # ADR-0089 amendment (2026-08-12): rollback's ancestor-ownership exemption.
+  # ADR-0089 D4: rollback's ancestor-ownership exemption.
   env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_OBJECT_BINDING=strict "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
@@ -265,7 +265,7 @@ code "sub-token cannot list the object collection -> 403" 403 "${SH[@]}" -X GET 
 # The underlying object is untouched by every refused sub-token mutation.
 body "tok/ws1 unchanged after refused writes" '"name":"one"' "${AH[@]}" -X GET "$B/act/tok/ws1"
 
-# ---- v1 amendment: security fix pass (post-merge adversarial review) ------
+# ---- ADR-0092 D4: what a sub-token may do ------------------------------------
 # The findings below close a structural gap: the ORIGINAL enforcement gate
 # checked only HTTP method + object-path prefix, so verb invocation and the
 # management plane (which live BELOW that gate) were never confined at all.
@@ -299,7 +299,7 @@ code "M7: ordinary bearer with ARRAY aud still authenticates -> 201" 201 \
   -X PUT --data-binary '{"k":"v"}' "$B/act/arrayaud/1"
 stop_host
 
-say "Rollback's ancestor-ownership exemption under strict object-binding (ADR-0089 amendment 2026-08-12)"
+say "Rollback's ancestor-ownership exemption under strict object-binding (ADR-0089 D4)"
 start_host_strict_binding || { echo "host did not start under strict object-binding; see $LOG"; exit 2; }
 code "alice creates rbstrict/one (strict binding needs the object first)" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"title":"x"}' "$B/act/rbstrict/one"

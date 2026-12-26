@@ -2171,42 +2171,50 @@ fi
 # Phase P: restact#999 -- a binary value whose blob row is damaged answers 500, never 404. The row's
 # bytes are replaced (they no longer hash to the key: an integrity fault) and then the row is deleted
 # (a dangling `$blob` reference). Both are 500 on the HTTP GET and, with the JS runner built, on a
-# script verb's get-bytes-at.
+# script verb's get-bytes-at. Under isolation that read runs in the worker.
 say "Phase P: a damaged blob row is a 500 on PostgreSQL (restact#999)"
-truncate_all
-start_two || exit 2
-printf 'PGBLOBDATA999' > "$RUN_DIR/restact-pg-999.$$"
-p999_sha=$(sha256sum "$RUN_DIR/restact-pg-999.$$" | cut -d' ' -f1)
-c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$RUN_DIR/restact-pg-999.$$" "$A/act/media/p999")
-[ "$c" = 201 ] && ok "P: PUT the binary value ($c)" || bad "P: PUT: HTTP $c (want 201)"
-c=$(code_of -H "Authorization: Bearer $ALICE" "$A/act/media/p999")
-[ "$c" = 200 ] && ok "P: control: the value reads ($c)" || bad "P: control GET: HTTP $c (want 200)"
-p999_js=
-if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
-  RDAT='function invoke(i){ var r = obj.getBytesAt(i); if (r === undefined) return "undefined"; return r.contentType + ":" + r.data.length; }'
-  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RDAT" \
-    "$A/act/modules?verb=tools:p999&kind=action&lang=text/javascript&exec=public&$WALL")
-  [ "$c" = 201 ] && { p999_js=1; ok "P: deploy tools:p999 ($c)"; } || bad "P: deploy tools:p999: HTTP $c (want 201)"
-elif [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
-else echo "  (skip) JS runner not built: the get-bytes-at legs of phase P"; fi
-p999_read() { # <tag> <want>
+for mode in "" "RESTACT_ISOLATION=process"; do
+  lbl="${mode:-in-process}"
+  truncate_all
+  start_two $mode || exit 2
+  printf 'PGBLOBDATA999' > "$RUN_DIR/restact-pg-999.$$"
+  p999_sha=$(sha256sum "$RUN_DIR/restact-pg-999.$$" | cut -d' ' -f1)
+  c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$RUN_DIR/restact-pg-999.$$" "$A/act/media/p999")
+  [ "$c" = 201 ] && ok "[$lbl] P: PUT the binary value ($c)" || bad "[$lbl] P: PUT: HTTP $c (want 201)"
   c=$(code_of -H "Authorization: Bearer $ALICE" "$A/act/media/p999")
-  [ "$c" = "$2" ] && ok "P: $1: GET ($c)" || bad "P: $1: GET HTTP $c (want $2)"
+  [ "$c" = 200 ] && ok "[$lbl] P: control: the value reads ($c)" || bad "[$lbl] P: control GET: HTTP $c (want 200)"
+  p999_js=
+  if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+    RDAT='function invoke(i){ var r = obj.getBytesAt(i); if (r === undefined) return "undefined"; return r.contentType + ":" + r.data.length; }'
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RDAT" \
+      "$A/act/modules?verb=tools:p999&kind=action&lang=text/javascript&exec=public&$WALL")
+    [ "$c" = 201 ] && { p999_js=1; ok "[$lbl] P: deploy tools:p999 ($c)"; } || bad "[$lbl] P: deploy tools:p999: HTTP $c (want 201)"
+  elif [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built: the get-bytes-at legs of phase P"; fi
+  p999_read() { # <tag> <want>
+    c=$(code_of -H "Authorization: Bearer $ALICE" "$A/act/media/p999")
+    [ "$c" = "$2" ] && ok "[$lbl] P: $1: GET ($c)" || bad "[$lbl] P: $1: GET HTTP $c (want $2)"
+    if [ -n "$p999_js" ]; then
+      c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/p999' "$A/act/tools:p999")
+      [ "$c" = "$2" ] && ok "[$lbl] P: $1: script get-bytes-at ($c)" || bad "[$lbl] P: $1: script get-bytes-at HTTP $c (want $2)"
+    fi
+  }
+  # A worker that cannot run answers 500 too, so the read must be seen to work on the healthy row first.
   if [ -n "$p999_js" ]; then
-    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/p999' "$A/act/tools:p999")
-    [ "$c" = "$2" ] && ok "P: $1: script get-bytes-at ($c)" || bad "P: $1: script get-bytes-at HTTP $c (want $2)"
+    got=$(curl -s -m $REQ_MAX -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/p999' "$A/act/tools:p999")
+    [ "$got" = "image/png:13" ] && ok "[$lbl] P: control: script get-bytes-at reads the value" || bad "[$lbl] P: control: script get-bytes-at: ${got:0:300} (want image/png:13)"
   fi
-}
-n=$(pg_sql "UPDATE blobs SET bytes = 'x'::bytea WHERE sha256 = '$p999_sha'")
-case "$n" in "UPDATE 1") ok "P: the blob row's bytes replaced" ;; *) bad "P: could not damage the blob row: $n" ;; esac
-p999_read "corrupt row (bytes do not hash to the key)" 500
-n=$(pg_sql "DELETE FROM blobs WHERE sha256 = '$p999_sha'")
-case "$n" in "DELETE 1") ok "P: the blob row deleted" ;; *) bad "P: could not delete the blob row: $n" ;; esac
-p999_read "deleted row (dangling ref)" 500
-c=$(code_of -H "Authorization: Bearer $ALICE" "$A/act/media/p999-absent")
-[ "$c" = 404 ] && ok "P: an absent object stays 404 ($c)" || bad "P: absent GET: HTTP $c (want 404)"
-rm -f "$RUN_DIR/restact-pg-999.$$"
-stop_hosts
+  n=$(pg_sql "UPDATE blobs SET bytes = 'x'::bytea WHERE sha256 = '$p999_sha'")
+  case "$n" in "UPDATE 1") ok "[$lbl] P: the blob row's bytes replaced" ;; *) bad "[$lbl] P: could not damage the blob row: $n" ;; esac
+  p999_read "corrupt row (bytes do not hash to the key)" 500
+  n=$(pg_sql "DELETE FROM blobs WHERE sha256 = '$p999_sha'")
+  case "$n" in "DELETE 1") ok "[$lbl] P: the blob row deleted" ;; *) bad "[$lbl] P: could not delete the blob row: $n" ;; esac
+  p999_read "deleted row (dangling ref)" 500
+  c=$(code_of -H "Authorization: Bearer $ALICE" "$A/act/media/p999-absent")
+  [ "$c" = 404 ] && ok "[$lbl] P: an absent object stays 404 ($c)" || bad "[$lbl] P: absent GET: HTTP $c (want 404)"
+  rm -f "$RUN_DIR/restact-pg-999.$$"
+  stop_hosts
+done
 
 # ============================================================================
 # Phase T: schedules and subscriptions record their last firing outcome across nodes (restact#1002).
@@ -2288,7 +2296,7 @@ print($2)" 2>/dev/null; }
 fi
 
 # ============================================================================
-# Phase U: ADR-0148 cell 19 (restact#252) -- the object ETag is keyed by the shared host key, so
+# Phase U: ADR-0148 (restact#252) -- the object ETag is keyed by the shared host key, so
 # both nodes serve ONE tag for one object and caller; a `$policy` write on A changes the tag B
 # serves, and the tag taken before it is refused (412) on B.
 say "Phase U: the object ETag is one value across nodes and covers \$policy (ADR-0148)"

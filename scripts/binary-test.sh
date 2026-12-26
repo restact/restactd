@@ -66,7 +66,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   ET="$(curl -gs -o /dev/null -D - -X GET "$B/act/users/alice/avatar" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
   code "[$label] conditional GET (If-None-Match → 304)" 304 -X GET -H "If-None-Match: $ET" "$B/act/users/alice/avatar"
   hdr  "[$label] 304 refreshes Cache-Control" "cache-control: private, max-age=3600" -X GET -H "If-None-Match: $ET" "$B/act/users/alice/avatar"
-  # ADR-0148 cell 9 (restact#252): a binary object's ETag is an opaque keyed tag covering its
+  # ADR-0148 (restact#252): a binary object's ETag is an opaque keyed tag covering its
   # `$policy` and content type, not the content hash.
   local eo="etag/bin" e0 e1 e2 asha
   asha="$(sha256sum "$TMP/avatar.png" | cut -d' ' -f1)"
@@ -487,11 +487,60 @@ quota_matrix() {  # quota_matrix <label> [env...]: the owner's second object is 
   nbody "$P ... wr/q2 holds no bytes" "$sixty" "${BOB[@]}" "$B/act/wr/q2"
 }
 
+# A hook's binary write counts what the call that fired it has staged. One host per cell: the cap is per owner.
+hook_host() {  # hook_host <label> [env...]: cap 100, alice's wr/q (bound) and wr/mk (the hook's witness), hooks on wr/h/{id}
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_QUOTA_STORAGE_BYTES=100 RESTACT_OBJECT_BINDING=implicit "${@:2}" || return
+  code "$1 PUT wr/q" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/act/wr/q"
+  code "$1 PUT wr/mk" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"n\":\"1\",$POL}" "$B/act/wr/mk"
+}
+
+hook_deploy() {  # hook_deploy <label> <verb> [query]
+  code "$1 deploy $2" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=$2&kind=action&exec=public&$WALL${3:-}"
+}
+
+hook_quota_matrix() {  # hook_quota_matrix <label> [env...]
+  local label="$1"; shift
+  local P="[$label]" ATT=(-H "Authorization: Bearer $(mint alice)")
+  local POL='"$policy":{"read":["public"],"write":["owner"]}'
+  local a60 x50 x40; a60="$(head -c 60 /dev/zero | tr '\0' 'a')"; x50="$(head -c 50 /dev/zero | tr '\0' 'x')"; x40="$(head -c 40 /dev/zero | tr '\0' 'y')"
+  local x r
+  say "a lifecycle hook against RESTACT_QUOTA_STORAGE_BYTES — $label"
+  for x in "$x50" "$x40"; do
+    hook_host "$P" "$@" || return
+    hook_deploy "$P" wr/q:probe
+    hook_deploy "$P" 'wr/h/%7Bid%7D:onCreate'
+    hook_deploy "$P" 'wr/h/%7Bid%7D:onChange'
+    code "$P 60 bytes staged, then a hook writes ${#x} more" 200 "${ATT[@]}" -X POST \
+         --data-binary $'multi\n'"setbytes text/plain $a60"$'\n'"setat wr/h/1 hook-ops setbytesat wr/x text/plain $x;;setat wr/mk ran 1" "$B/act/wr/q:probe"
+    body "$P ... the hook ran" '"ran":"1"' "${ATT[@]}" "$B/act/wr/mk"
+    body "$P ... the caller's 60 bytes are stored" "$a60" "${ATT[@]}" "$B/act/wr/q"
+    if [ "${#x}" = 50 ]; then
+      code "$P ... the hook's 50 bytes were refused" 404 "${ATT[@]}" "$B/act/wr/x"
+    else
+      body "$P control: the hook's 40 bytes are exactly the room left" "$x" "${ATT[@]}" "$B/act/wr/x"
+    fi
+  done
+  hook_host "$P" RESTACT_CONSISTENCY=atomic-invocation "$@" || return
+  code "$P PUT wr/h/1 with its hook script" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' \
+       -d "{\"hook-ops\":\"setbytesat wr/x text/plain $x50;;setat wr/mk ran 1\",$POL}" "$B/act/wr/h/1"
+  hook_deploy "$P" 'wr/h/%7Bid%7D:probe'
+  hook_deploy "$P" 'wr/h/%7Bid%7D:onCreate'
+  hook_deploy "$P" 'wr/h/%7Bid%7D:onChange'
+  hook_deploy "$P" wr/q:probe '&calls=wr/h/1:probe'
+  r="$(curl -gs -o /dev/null -w '%{http_code}' "${ATT[@]}" -X POST --data-binary $'multi\n'"setbytes text/plain $a60"$'\ncall wr/h/1:probe set k v' "$B/act/wr/q:probe")"
+  [ "$r" = 200 ] && ok "$P atomic: a composed commit's hook does not fail the call" || bad "$P atomic composed commit: wanted 200, got $r"
+  body "$P ... the hook ran" '"ran":"1"' "${ATT[@]}" "$B/act/wr/mk"
+  body "$P ... the composed write is stored" '"k":"v"' "${ATT[@]}" "$B/act/wr/h/1"
+  code "$P ... the hook's 50 bytes were refused" 404 "${ATT[@]}" "$B/act/wr/x"
+}
+
 if [ -n "$OP" ] && command -v openssl >/dev/null 2>&1; then
   write_matrix "in-process" RESTACT_MAX_BLOB_BYTES=1048576
   write_matrix "in-process atomic-invocation" RESTACT_MAX_BLOB_BYTES=1048576 RESTACT_CONSISTENCY=atomic-invocation
   quota_matrix "in-process"
   quota_matrix "process-isolation" RESTACT_ISOLATION=process
+  hook_quota_matrix "in-process"
+  hook_quota_matrix "process-isolation" RESTACT_ISOLATION=process
 else
   say "skip: verb-level set-bytes legs need obj-probe (cargo-component) and openssl"
 fi
@@ -588,7 +637,8 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
 
   printf 'tampered-bytes-that-do-not-hash-to-the-name' > "$f"
   reads "blob file corrupt (hash mismatch)" 500 500
-  cp "$TMP/dave.blob" "$f"
+  code "[$label] PUT the same bytes over the corrupt file" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/act/$obj"
+  reads "corrupt file replaced by the same upload" 200 200
 
   rm -f "$f"; mkdir "$f"
   # A directory in place of the blob file is not a stored blob: damage, like a link.

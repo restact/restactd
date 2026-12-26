@@ -9,14 +9,14 @@ summary: >-
 ---
 # ADR-0218 — The filesystem store's object index is an append-only log (restactd#2357)
 
-**Status.** Accepted 2026-12-22 (approved by Nathan Byrd, 2026-12-22; he approved D9's rule for creates on 2026-12-23) ·
+**Status.** Accepted 2026-12-22 (approved by Nathan Byrd, 2026-12-22) ·
 **Date:** 2026-12-22 ·
 **Amends:** ADR-0028 (the `FsStore` index), ADR-0048 (items 1 and 6: the copied artifacts, the stamp), ADR-0077
-(amendment 2), ADR-0125 (D2 and D3: the live copy, the artifact list), ADR-0184 (D3 and D5) · **Feature token:** none ·
+(item 2), ADR-0125 (D2 and D3: the live copy, the artifact list), ADR-0184 (D3 and D5) · **Feature token:** none ·
 **Driven by:** restactd#2357. No `wit/`, x-restact schema, draft or registry change, and no HTTP status change.
 
-Where an earlier record says `objects.json`, the index it means is now `objects.log`. Where one names the store
-format `restact-fsstore/2`, the format is now `restact-fsstore/3`.
+Where another ADR says `objects.json`, read `objects.log`; where one names the store format `restact-fsstore/2`, read
+`restact-fsstore/3`.
 
 ## Context
 

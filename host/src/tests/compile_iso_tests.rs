@@ -2,7 +2,7 @@
 //! the memory-capped compile child, inside the host's one slot pool (ADR-0164 D4, ADR-0180).
 //!
 //! A real `restactd` worker is spawned over a stub compile child. The stub records each spawn (`COUNT`) and its own
-//! open descriptors (`fds.<n>`), parks while `gate.<n>` exists and `go.<n>` does not, and then runs the real child.
+//! open descriptors (`fds.<n>`), parks while `gate.<n>` exists and `go.<n>` does not (`park`), and then runs the real child.
 //! Only the parent is given the stub, so a spawn of it shows the compile ran in the parent's child and not in the
 //! worker's process. The worker is started through a wrapper script that sets `RESTACT_COMPILE_*` limits, which must
 //! change nothing: a worker reads no compile setting.
@@ -33,7 +33,8 @@ use crate::compile_child::{ChildConfig, CompileMode};
 use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::FsStore;
-use crate::tests::compile_deploy_tests::{call, read_lines, script, wat_unique, Reply};
+use crate::tests::compile_deploy_tests::{call, park, read_lines, script, wat_unique, Reply, PARK_LOOKS};
+use crate::tests::kill_on_drop::SpawnOwned as _;
 use crate::tests::tree_deadline_tests::chain_component;
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
@@ -58,7 +59,11 @@ fn cache_cfg(root: &Path) -> CompileCacheConfig {
 
 /// A create's exit status is not a lock with every coreutils (a uutils mkdir can exit 0 when it loses the race); the
 /// noclobber create is O_EXCL in every POSIX shell, and the subshell keeps a failed redirect on ':' from exiting the stub.
-const CLAIM: &str = r#"while ! (set -C; : > "$d/n.$n") 2>/dev/null; do n=$((n+1)); done"#;
+/// A create that can never succeed (the directory is gone) ends the stub with exit status 90.
+const CLAIM: &str = r#"while ! (set -C; : > "$d/n.$n") 2>/dev/null; do
+  if [ ! -d "$d" ] || [ "$n" -ge 1000 ]; then exit 90; fi
+  n=$((n+1))
+done"#;
 
 /// The stub compile child. Its spawn number is claimed with `CLAIM`, so concurrent spawns never share one.
 fn stub_exe(dir: &Path, real: &Path) -> PathBuf {
@@ -68,7 +73,7 @@ fn stub_exe(dir: &Path, real: &Path) -> PathBuf {
 /// The stub, with `feed` run before the real child starts: it may reassign `src`, the recorded request the child reads.
 fn stub_exe_feeding(dir: &Path, real: &Path, feed: &str) -> PathBuf {
     let exe = dir.join("stub.sh");
-    let (d, r) = (dir.display(), real.display());
+    let (d, r, park) = (dir.display(), real.display(), park(PARK_LOOKS));
     script(
         &exe,
         &format!(
@@ -81,7 +86,7 @@ echo s >> "$d/COUNT"
 cat > "$d/in.$n"
 ls -l /proc/$$/fd > "$d/fds.$n" 2>&1
 echo $$ >> "$d/PIDS"
-if [ -e "$d/gate.$n" ]; then while [ ! -e "$d/go.$n" ]; do sleep 0.02; done; fi
+{park}
 src="$d/in.$n"
 {feed}
 echo "$n $src" >> "$d/READS"
@@ -602,16 +607,6 @@ fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_
     assert_eq!(h.spawned(), 2);
 }
 
-/// Kills and reaps its child on drop, so a failed assertion never leaves it running.
-struct Reaped(std::process::Child);
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        self.0.kill().ok();
-        self.0.wait().ok();
-    }
-}
-
 fn a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor() {
     // A child that inherited the probe's descriptor (another test forking at that moment) must not keep the probe's lock.
     let dir = tempfile::tempdir().unwrap();
@@ -619,9 +614,11 @@ fn a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor()
     File::create(&slot).unwrap();
     let probe = File::open(&slot).unwrap();
     // The child's stdin is a duplicate of the probe's open file description, so it holds the descriptor like a fork would.
-    let _child = Reaped(
-        std::process::Command::new("sleep").arg("30").stdin(probe.try_clone().unwrap()).spawn().expect("spawn sleep"),
-    );
+    let _child = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(probe.try_clone().unwrap())
+        .spawn_owned()
+        .expect("spawn sleep");
 
     assert!(!probe_locked(&probe, &slot), "the slot is free when probed");
     drop(probe);
@@ -790,14 +787,13 @@ fn sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path().join("claims");
     std::fs::create_dir(&d).unwrap();
-    // `timeout` bounds each claim, so a child left behind by a panic, or a claim spinning on a vanished directory, ends.
     let children: Vec<_> = (0..64)
         .map(|_| {
             std::process::Command::new("env")
                 .args(["-i".to_string(), format!("d={}", d.display()), "PATH=/usr/bin:/bin".to_string()])
-                .args(["timeout", "60", "/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
+                .args(["/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
                 .stdout(std::process::Stdio::piped())
-                .spawn()
+                .spawn_owned()
                 .unwrap()
         })
         .collect();
@@ -819,6 +815,72 @@ fn the_report_names_a_spawn_number_that_more_than_one_child_claimed() {
     let report = request_report(tmp.path(), &[]);
     assert!(report.contains("spawn number 1 was claimed by 2 children"), "{report}");
     assert!(!report.contains("spawn number 2 was claimed"), "{report}");
+}
+
+/// Runs `script` as a stub's shell, then `started`, and returns its exit code, or `None` after killing it when it
+/// outlives `within`.
+pub(crate) fn exit_of(script: &Path, within: Duration, started: impl FnOnce()) -> Option<i32> {
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn_owned()
+        .expect("spawn the stub");
+    started();
+    let end = Instant::now() + within;
+    loop {
+        if let Some(st) = child.try_wait().expect("poll the stub") {
+            return st.code();
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn a_waiting_stub_ends_by_itself_when_its_test_is_gone() {
+    let within = Duration::from_secs(10);
+    let mut bad = Vec::new();
+    for (what, write) in [
+        ("isolation stub", (|d| stub_exe(d, Path::new("/bin/true"))) as fn(&Path) -> PathBuf),
+        ("first-use stub", crate::tests::compile_lazy_tests::stub_exe),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = write(dir.path());
+        std::fs::write(dir.path().join("gate.1"), "").unwrap();
+        // A stub that parks any other way would miss the time limit tested below.
+        assert!(std::fs::read_to_string(&exe).unwrap().contains(&park(PARK_LOOKS)), "{what}: parks with `park`");
+        let code = exit_of(&exe, within, || {
+            let end = Instant::now() + within;
+            while read_lines(&dir.path().join("PIDS")) == 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The stub writes its pid just before it looks at the gate, so give it time to park.
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_dir_all(dir.path()).unwrap();
+        });
+        if code != Some(90) {
+            bad.push(format!("{what}: parked, its directory is gone, exit {code:?}"));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    std::fs::write(dir.path().join("gate.1"), "").unwrap();
+    for (what, body) in [
+        ("parked, its directory stays", format!("d={d}\nn=1\n{}\n", park(50))),
+        ("claiming a number, its directory is gone", format!("d={d}/gone\nn=1\n{CLAIM}\n")),
+    ] {
+        let exe = dir.path().join("wait.sh");
+        script(&exe, &body);
+        let code = exit_of(&exe, within, || {});
+        if code != Some(90) {
+            bad.push(format!("{what}: exit {code:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "a waiting stub outlived its test:\n{}", bad.join("\n"));
 }
 
 fn the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_it_does_not() {
@@ -870,6 +932,7 @@ fn compile_iso_handoff_spawn_claims_and_stub_report_cases() {
         the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost_race,
         sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers,
         the_report_names_a_spawn_number_that_more_than_one_child_claimed,
+        a_waiting_stub_ends_by_itself_when_its_test_is_gone,
         the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_it_does_not,
     );
 }

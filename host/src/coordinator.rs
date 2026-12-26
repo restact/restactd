@@ -72,7 +72,9 @@ pub enum Claim {
 /// impl is the PostgreSQL backend (ADR-0050).
 ///
 /// `with_locks` acquires MULTIPLE keys in **sorted order** (deadlock-free, the
-/// `persist_atomic` pattern); any implementation must honor that ordering.
+/// `persist_atomic` pattern); any implementation must honor that ordering. A shared-state lock key
+/// (`registry::shared_lock_key`) is one more key of that one call, or of `lock_set_for`: it is never taken by a
+/// nested call or while another lock is held (ADR-0209).
 pub trait Coordinator: Send + Sync {
     /// The single-key lock (a stripe) guarding `key`'s snapshot read. In-process this is
     /// an `Arc<Mutex<()>>`; the PostgreSQL impl returns a (per-node) one too
@@ -116,6 +118,14 @@ pub trait Coordinator: Send + Sync {
     /// multi-node coordinator keeps per-process verb sections until it overrides this (restact#204).
     fn spans_nodes(&self) -> bool {
         false
+    }
+
+    /// Whether a held [`lock_for`](Self::lock_for) mutex keeps out a [`with_locks`](Self::with_locks) body on the
+    /// same key. Where it does, a verb's snapshot holds its locks until it has read the ancestors, so it does not miss
+    /// at both a value a writer moves from an ancestor to the object. Where it does not, the locks would only make
+    /// other snapshots on the stripe wait, so the snapshot takes none. The default is the answer that is always safe.
+    fn snapshot_locks_exclude_writers(&self) -> bool {
+        true
     }
 
     /// Hold exclusive write locks on `keys` (sorted internally) for the duration of
@@ -602,6 +612,11 @@ impl Coordinator for FileLockCoordinator {
         self.inner.lock_for(key)
     }
 
+    fn snapshot_locks_exclude_writers(&self) -> bool {
+        // `with_locks` takes the stripe's file lock, never its mutex.
+        false
+    }
+
     fn stripe_of(&self, key: &str) -> usize {
         self.inner.stripe_of(key)
     }
@@ -693,9 +708,10 @@ pub(crate) fn wants_cross_process_locks(isolation: Option<&str>, worker: Option<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::MemStore;
+    use crate::tests::kill_on_drop::{KillOnDrop, SpawnOwned as _};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -711,6 +727,38 @@ mod tests {
             }
         }
         assert!(distinct.len() <= LOCK_STRIPES, "{} distinct locks for 10k keys", distinct.len());
+    }
+
+    /// Whether a writer enters `with_locks` on a key whose snapshot lock is held.
+    pub(crate) fn a_writer_enters_past_a_snapshot_lock(c: &dyn Coordinator, key: &str) -> bool {
+        let lock = c.lock_for(key);
+        let guard = lock.lock_safe();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                c.with_locks(&[key], &mut || {
+                    let _ = tx.send(());
+                    Ok(())
+                })
+            });
+            let wait = if c.snapshot_locks_exclude_writers() { 300 } else { 10_000 };
+            let entered = rx.recv_timeout(Duration::from_millis(wait)).is_ok();
+            drop(guard);
+            writer.join().expect("writer").expect("with_locks");
+            entered
+        })
+    }
+
+    #[test]
+    fn a_coordinator_says_whether_its_snapshot_locks_exclude_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let flock = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        let in_process = InProcessCoordinator::new(Arc::new(MemStore::new())).unwrap();
+        let all: [(&str, &dyn Coordinator, bool); 2] = [("in-process", &in_process, true), ("flock", &flock, false)];
+        for (name, c, excludes) in all {
+            assert_eq!(c.snapshot_locks_exclude_writers(), excludes, "{name}");
+            assert_eq!(a_writer_enters_past_a_snapshot_lock(c, "snap/writer"), !excludes, "{name}");
+        }
     }
 
     // ---- #956: the stripe hash is keyed by a per-data-dir secret seed ----
@@ -1011,7 +1059,7 @@ mod tests {
     // ── Cross-process write coordination ────────────────────────────────────
     //
     // `RESTACT_ISOLATION=process` runs every invocation in a separate OS process
-    // (`process_exec.rs` spawns `current_exe()` with `RESTACT_WORKER=1`), while ALL
+    // (`process_exec.rs` re-executes this binary with `RESTACT_WORKER=1`), while ALL
     // object-write atomicity goes through this module. `InProcessCoordinator`'s
     // stripes are process-local by construction, so under isolation the mutual
     // exclusion the host advertises (`atomic-conditional`, `object-cas`) does not
@@ -1039,46 +1087,16 @@ mod tests {
     /// *coordinator* code — so unlike `process_exec.rs`'s `set_exe` seam (which
     /// redirects at the real `restactd` binary because the code under test is
     /// the PARENT half), the second process here has to be this binary.
-    fn spawn_child(role: &str, dir: &Path, n: usize) -> ChildGuard {
-        ChildGuard(
-            crate::tests::test_support::host_command(std::env::current_exe().unwrap())
-                .args(["--exact", "coordinator::tests::child_process_entrypoint", "--nocapture", "--test-threads=1"])
-                .env(CHILD_ROLE, role)
-                .env(CHILD_DIR, dir)
-                .env(CHILD_N, n.to_string())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        )
-    }
-
-    /// Kills and reaps the child on drop. Without this, an assertion that fires
-    /// BEFORE a test's explicit `kill()` leaks the process — and the `hold` role
-    /// loops forever by design, so one red run leaves a core spinning until someone
-    /// notices (four such orphans were found during this change's red phase). Both
-    /// calls are best-effort: a child the test already waited on is gone, so
-    /// `kill`/`wait` on a reaped pid legitimately error and are ignored.
-    struct ChildGuard(std::process::Child);
-
-    impl std::ops::Deref for ChildGuard {
-        type Target = std::process::Child;
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-
-    impl std::ops::DerefMut for ChildGuard {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.0
-        }
-    }
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+    fn spawn_child(role: &str, dir: &Path, n: usize) -> KillOnDrop {
+        crate::tests::test_support::host_command(std::env::current_exe().unwrap())
+            .args(["--exact", "coordinator::tests::child_process_entrypoint", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ROLE, role)
+            .env(CHILD_DIR, dir)
+            .env(CHILD_N, n.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_owned()
+            .unwrap()
     }
 
     fn read_counter(p: &Path) -> u64 {

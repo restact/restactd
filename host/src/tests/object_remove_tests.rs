@@ -1,4 +1,4 @@
-//! ADR-0127 phase B: the verb tier. `object.remove(name)` and `object.remove-at(path, name)`
+//! ADR-0127, the verb tier. `object.remove(name)` and `object.remove-at(path, name)`
 //! (feature `object-remove`), the tombstones in both commit paths, and the `NativeCtx`
 //! equivalents. Written before the implementation.
 //!
@@ -1286,8 +1286,8 @@ async fn vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_def
     }
 }
 
-/// A racing protection change drops the one removal it refuses, with a warning, and the other names commit.
-async fn vr_default_level_a_racing_final_drops_one_removal_with_a_warning() {
+/// A racing protection change refuses the removal at commit, and nothing of the frame is stored.
+async fn vr_default_level_a_racing_final_refuses_the_commit() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, None).await;
@@ -1308,14 +1308,11 @@ async fn vr_default_level_a_racing_final_drops_one_removal_with_a_warning() {
                 fx.must_put(&alice, &raced, &format!(r#"{{"k":"v0","once":"theirs","$policy":{OPEN}}}"#)).await;
             })
             .await;
-        res.expect("the invocation itself succeeds");
+        assert!(matches!(res, Err(InvokeError::PropertyFinal(_))), "[{n}] the refusal is the answer: {res:?}");
         let m = fx.members(&raced).await;
-        assert_eq!(m["once"], "theirs", "[{n}] the refused removal was dropped, the other writer's value stands: {m}");
-        assert_eq!(m["k"], "v", "[{n}] the other name in the same commit still committed: {m}");
-        assert!(
-            warns.iter().any(|w| w.contains("dropped") && w.contains("once")),
-            "[{n}] the dropped removal is logged as a warning naming the property: {warns:?}"
-        );
+        assert_eq!(m["once"], "theirs", "[{n}] the refused removal left the other writer's value: {m}");
+        assert_eq!(m["k"], "v0", "[{n}] the other name in the same commit did not commit: {m}");
+        assert!(warns.iter().all(|w| !w.contains("dropped")), "[{n}] a refusal is not a drop: {warns:?}");
     }
 }
 
@@ -1326,7 +1323,7 @@ fn vr_default_level_call_removed_racing_cases() {
         vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign_one_survives,
         vr_last_call_wins_and_reads_see_the_removal,
         vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_default,
-        vr_default_level_a_racing_final_drops_one_removal_with_a_warning,
+        vr_default_level_a_racing_final_refuses_the_commit,
     );
 }
 
@@ -2089,7 +2086,7 @@ fn vr784_core_refuses_verb_still_plane_cases() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// #955: the object-data snapshot takes the bound instance key and the `@shared/<def>` key.
+// #955: the object-data snapshot takes the bound instance key and the `@shared` lock of its definition.
 // The coordinator maps keys onto a fixed array of non-reentrant stripe locks, so two keys on one
 // stripe must be taken once, and two stripes must be taken in the order `with_locks` uses.
 // ---------------------------------------------------------------------------------------------
@@ -2103,13 +2100,13 @@ mod snapshot_stripes_955 {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    /// A root whose object `{root}/obj` and shared-definition key `@shared/{root}/{id}` satisfy `want`
+    /// A root whose object `{root}/obj` and `@shared/{root}`, the shared lock of `{root}/{id}`, satisfy `want`
     /// on their stripe indexes (`(instance_stripe, shared_stripe)`).
     /// Stripes are keyed per coordinator, so the relation is read off the coordinator under test.
     fn root_where(c: &dyn Coordinator, want: impl Fn(usize, usize) -> bool) -> String {
         (0..200_000u32)
             .map(|n| format!("sn955x{n}"))
-            .find(|r| want(c.stripe_of(&format!("{r}/obj")), c.stripe_of(&format!("@shared/{r}/{{id}}"))))
+            .find(|r| want(c.stripe_of(&format!("{r}/obj")), c.stripe_of(&format!("@shared/{r}"))))
             .expect("a root with the wanted stripe relation exists")
     }
 
@@ -2192,14 +2189,14 @@ mod snapshot_stripes_955 {
         let object = format!("{root}/obj");
         assert_eq!(
             stripe(&object),
-            stripe(&format!("@shared/{root}/{{id}}")),
+            stripe(&format!("@shared/{root}")),
             "fixture: the two snapshot keys share a stripe"
         );
         let exec = exec_over(coordinator, &root);
         invoke_bounded(&exec, &object).expect("first invoke");
         invoke_bounded(&exec, &object).expect("second invoke: no stripe was left held");
         let keys = tap.keys();
-        for want in [object.clone(), format!("@shared/{root}/{{id}}")] {
+        for want in [object.clone(), format!("@shared/{root}")] {
             assert!(keys.contains(&want), "the snapshot never locked {want}; saw {keys:?}");
         }
     }
@@ -2237,7 +2234,7 @@ mod snapshot_stripes_955 {
         let taken: Vec<usize> = tap.keys().iter().map(|k| stripe(k)).collect();
         assert_eq!(
             taken,
-            vec![stripe(&object), stripe(&format!("@shared/{root}/{{id}}"))],
+            vec![stripe(&object), stripe(&format!("@shared/{root}"))],
             "the snapshot must take the instance stripe then the (higher) shared stripe, ascending as with_locks does"
         );
     }

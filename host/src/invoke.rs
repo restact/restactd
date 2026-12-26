@@ -13,7 +13,9 @@ use axum::http::HeaderName;
 use crate::claim_limiter::Admission;
 use crate::delegation::Delegation;
 use crate::failure::Failure;
-use crate::http_util::{claim_unavailable_problem, failed_verb_problem, request_in_flight_problem, restact_status_for};
+use crate::http_util::{
+    claim_unavailable_problem, failed_verb_problem, request_in_flight_problem, restact_status_for, ItemId,
+};
 use crate::http_verb::webhook::account::CostAccount;
 use crate::management::{may_replace_code, may_replace_code_in};
 use crate::query_params::ParsedQuery;
@@ -1008,6 +1010,7 @@ fn http_verb_response(
     route: &str,
 ) -> Response {
     let body = Bytes::from(body);
+    let sent_as = chosen.clone().unwrap_or_else(|| "application/octet-stream".to_string());
     let mut resp = produced_response_with_read_set(state, Vec::new(), chosen, read_set);
     *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     resp.extensions_mut().insert(HttpVerbResponse);
@@ -1028,12 +1031,9 @@ fn http_verb_response(
     }
     // Hardening has already run on the produced response: a disposition it forced wins over the verb's,
     // rebuilt as an attachment that keeps the verb's file name.
-    let forced = resp.headers().contains_key(axum::http::header::CONTENT_DISPOSITION);
-    let disposition = match (forced, verb_disposition) {
-        (true, Some(v)) => Some(format!("attachment{}", v.find(';').map_or("", |i| &v[i..]))),
-        (true, None) => Some("attachment".to_string()),
-        (false, Some(v)) => Some(v.to_string()),
-        (false, None) => None,
+    let disposition = match verb_disposition {
+        Some(v) => Some(crate::http_util::sent_disposition(&sent_as, v)),
+        None => resp.headers().contains_key(axum::http::header::CONTENT_DISPOSITION).then(|| "attachment".to_string()),
     };
     if let Some(hv) = disposition.as_deref().and_then(|d| HeaderValue::from_str(d).ok()) {
         resp.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION, hv);
@@ -1351,6 +1351,9 @@ pub(crate) async fn invoke_http_action(
                 // The delivery runs as the anonymous sender (D19): no actor, no sub-token scope and no
                 // idempotency entry; the replay guard is its only record.
                 entry = entry.with_account(run.account.clone()).with_verified();
+                if state.site_checks.is_some() {
+                    entry = entry.with_sender(principal.clone());
+                }
                 principal = Principal::anonymous();
                 (idem, delegation) = (None, None);
                 webhook = Some(run);
@@ -2012,17 +2015,13 @@ async fn operation_response(
 /// Poll an asynchronous operation (AIP-151). Owner-scoped: a caller that is not
 /// the operation's owner is told it does not exist (404), so the sequential `op-N`
 /// id is not a handle onto another tenant's work.
-pub(crate) async fn get_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
+pub(crate) async fn get_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: ItemId) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     get_operation_inner(state, headers, id).instrument(auth_span).await
 }
 
-async fn get_operation_inner(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
+async fn get_operation_inner(State(state): State<Arc<AppState>>, headers: HeaderMap, ItemId(id): ItemId) -> Response {
     let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -2055,7 +2054,7 @@ pub(crate) async fn read_operation(
 
 /// Request cancellation of an asynchronous operation (best-effort). Owner-scoped,
 /// like `get_operation`: only the operation's owner may cancel it.
-pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: Path<String>) -> Response {
+pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: HeaderMap, id: ItemId) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
     cancel_operation_inner(state, headers, id).instrument(auth_span).await
@@ -2064,7 +2063,7 @@ pub(crate) async fn cancel_operation(state: State<Arc<AppState>>, headers: Heade
 async fn cancel_operation_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    ItemId(id): ItemId,
 ) -> Response {
     let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
@@ -2155,7 +2154,7 @@ fn decode_replay(stored: Vec<u8>) -> Option<(Option<String>, Vec<u8>)> {
 }
 
 /// Response marker: no media type was declared, so `application/octet-stream` is the host's fallback and
-/// not the verb's word. The `/mcp` facet classifies such a body by content.
+/// not the verb's word. The `/mcp` facet never reads such a body as JSON.
 #[derive(Clone, Copy)]
 pub(crate) struct UndeclaredMediaType;
 

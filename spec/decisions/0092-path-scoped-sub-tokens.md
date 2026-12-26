@@ -2,7 +2,7 @@
 status: accepted
 amends: [41]
 summary: >-
-  POST /v1/tokens/sub mints an attenuation-only HS256 credential (aud restact-subtoken) confined to one path prefix, read-only and short-lived (default 300 s, max 900 s). Its authority is a single operation: a direct GET/HEAD of a stored representation within the prefix. It carries only the minter's subject, never its scopes, roles or groups. Advertised as path-scoped-tokens.
+  POST /act/tokens/sub mints an attenuation-only HS256 credential (aud restact-subtoken) confined to one path prefix, read-only and short-lived (default 300 s, max 900 s). Its authority is a single operation: a direct GET/HEAD of a stored representation within the prefix. It carries only the minter's subject, never its scopes, roles or groups. Advertised as path-scoped-tokens.
 ---
 # ADR-0092 — Path-scoped sub-tokens (feature `path-scoped-tokens`)
 
@@ -52,10 +52,10 @@ pub struct SubScope {
 }
 ```
 
-An ordinary principal has `sub_scope: None` and behaves exactly as today — a purely additive
-field, invisible to every existing path.
+An ordinary principal has `sub_scope: None`, and no path treats it differently: the field is
+purely additive.
 
-**D2 — a mint endpoint, `POST /v1/tokens/sub`.** Available only when the feature token
+**D2 — a mint endpoint, `POST /act/tokens/sub`.** Available only when the feature token
 `path-scoped-tokens` is advertised. Request body:
 
 ```json
@@ -110,7 +110,7 @@ claims emptied. Policy evaluation therefore matches the sub-token on `public`, `
 read-only gates of D4 applied on top, which can only ever *deny*, never grant. A `role:`,
 `group:`, `scope:` or `claim:` matcher never matches a sub-token.
 
-**D4 — authorization-path enforcement: a sub-token's entire v1 authority is one operation (the "v1 amendment", "v1-amended").**
+**D4 — authorization-path enforcement: a sub-token's entire v1 authority is one operation.**
 
 > A direct `GET`/`HEAD` read of the stored representation of an object strictly within
 > `sub_scope.prefix`, matched by segment boundary (equal to the prefix, or the prefix followed by
@@ -138,7 +138,7 @@ never turn a `deny` into an `allow`. This is a v1 narrowing and reversible: a la
 add scope-checked verb reads once policy evaluation can thread the object-path scope through
 every call site a verb invocation reaches (`query`, `get-at`, composed calls).
 
-**D5 — a sub-token cannot mint a sub-token.** `POST /v1/tokens/sub` presented with a sub-token
+**D5 — a sub-token cannot mint a sub-token.** `POST /act/tokens/sub` presented with a sub-token
 is refused `403` (minting is a non-read action, so D4.2 already denies it; the endpoint states
 it explicitly to foreclose any confusion). This prevents scope-laundering and depth attacks.
 
@@ -191,7 +191,7 @@ registry's one-token-one-behavior policy.
   read-only, short-TTL sub-token is a small host-native primitive, not an IdP feature.
   Recorded as the "correct at scale, wrong for now" option.
 - **Encode the scope in a `scope:` claim on an ordinary bearer** — conflates two things:
-  `scopes` today are *additive* capability grants (they widen), and a path confinement
+  `scopes` are *additive* capability grants (they widen), and a path confinement
   *narrows*. Overloading the same field to sometimes-widen and sometimes-narrow is a footgun; a
   distinct `sub_scope` + distinct `aud` keeps "this credential is attenuated" structurally
   legible at every gate.

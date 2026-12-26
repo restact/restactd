@@ -141,11 +141,10 @@ coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the
 clippy: ## Clippy across the workspace (warnings are errors); with fmt-check, one of the two style gates
 	cargo clippy --workspace --all-targets -- -D warnings
 
-.PHONY: clippy-openbao clippy-postgres
-clippy-openbao: ## Clippy on the host with the `openbao` feature on (warnings are errors)
-	cargo clippy -p restactd --features openbao --all-targets -- -D warnings
-clippy-postgres: ## Clippy on the host with the `postgres` feature on (warnings are errors)
-	cargo clippy -p restactd --features postgres --all-targets -- -D warnings
+# One run for the three features: a release is built with none of them or all of them.
+.PHONY: clippy-features
+clippy-features: ## Clippy on the host with the `openbao`, `otel` and `postgres` features on together (warnings are errors)
+	cargo clippy -p restactd --features openbao,otel,postgres --all-targets -- -D warnings
 
 .PHONY: clippy-guests
 clippy-guests: ## Clippy (native, warnings are errors) on the workspace-excluded restact-sdk (object,json) and both runner TCBs, + the SDK unit tests
@@ -154,21 +153,17 @@ clippy-guests: ## Clippy (native, warnings are errors) on the workspace-excluded
 	cargo clippy --manifest-path $(JS_MANIFEST) --all-targets -- -D warnings
 	cargo clippy --manifest-path $(PY_MANIFEST) --all-targets -- -D warnings
 
-# ADR-0100 C.7a: the `otel` feature (OTLP export) has its own lint + test
-# surface — the default `clippy`/`test` above never compile it. `test-otel`'s
+# ADR-0100 C.7a: the `otel` feature (OTLP export) has its own test surface,
+# which the default `test` above never compiles. `test-otel`'s
 # process-level pins spawn the host against an in-repo stub collector and
 # deploy JS verbs, so it wants the JS runner (`make build-js-runner`) and
 # RESTACT_REQUIRE_JS=1 to make a missing runner a failure, not a skip.
-.PHONY: clippy-otel
-clippy-otel: ## Clippy on the host with the ADR-0100 `otel` feature on (warnings are errors)
-	cargo clippy -p restactd --features otel --all-targets -- -D warnings
-
 .PHONY: test-otel
 test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runner first; set RESTACT_REQUIRE_JS=1)
 	cargo test -p restactd --features otel
 
 .PHONY: ci-otel
-ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the lib tests the otel and openbao features add and their integration binaries (scripts/ci/otel-tests.sh)
+ci-otel: clippy-features build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the lib tests the otel and openbao features add and their integration binaries (scripts/ci/otel-tests.sh)
 	scripts/ci/otel-tests.sh
 
 .PHONY: openapi-validate
@@ -234,7 +229,7 @@ check-verb-types: ## Guard: sdk/bindings.json == wit/ == the JS/Python runners =
 	python3 -I scripts/check-verb-types.py
 
 .PHONY: check-cargo-manifests
-check-cargo-manifests: ## Guard: every Cargo.toml is a workspace member, excluded or its own workspace, and no name collides (cargo install --git)
+check-cargo-manifests: ## Guard: every Cargo.toml is a workspace member, excluded or its own workspace, no name collides (cargo install --git), and version floors hold
 	./scripts/check-cargo-manifests-selftest.sh
 	python3 scripts/check-cargo-manifests.py
 
@@ -346,6 +341,11 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 sdk-abi-check: ## Diff every SDK and cargo-component example's built component imports/exports against sdk/rust/abi-golden/ (needs wasm-tools, cargo-component; not in CI)
 	./scripts/sdk-abi-check.sh
 
+.PHONY: check-abi-goldens
+check-abi-goldens: ## Fail when an example has no ABI golden or a golden has no example (+ self-test); builds nothing, so a stale golden is found only by make sdk-abi-check
+	./scripts/sdk-abi-check-selftest.sh
+	./scripts/sdk-abi-check.sh --goldens
+
 .PHONY: sdk-package-check
 sdk-package-check: ## cargo publish --dry-run on sdk/rust, then build word-count-sdk and summarize-sdk against the unpacked package
 	./scripts/sdk-package-check.sh
@@ -421,6 +421,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 # Delete a gate's line, never comment it out: the comment would swallow every line after it.
 STATIC_GATES := \
   bootstrap-test \
+  check-abi-goldens \
   check-actions-pinned-test \
   check-bare-wait \
   check-bare-wait-selftest \
@@ -431,6 +432,8 @@ STATIC_GATES := \
   check-calibration-inputs-selftest \
   check-cargo-manifests \
   check-ci-jobs \
+  check-civil-copy \
+  check-civil-copy-selftest \
   check-cli-buildinfo \
   check-confinement-default \
   check-confinement-default-selftest \
@@ -516,7 +519,7 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-image-pins-resolve check-pull-image-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test package-check-verify crate-metadata-test
+.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-image-pins-resolve check-pull-image-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest check-civil-copy check-civil-copy-selftest package-check-test package-check-verify crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -543,6 +546,12 @@ check-playwright-image-test: ## Self-test of the Playwright image guard, then th
 
 check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
 	bash scripts/check-toolchain-pin-selftest.sh
+
+check-civil-copy: ## host/src/civil.rs and cli/src/civil.rs are the same file (two published crates, no shared library)
+	bash scripts/check-civil-copy.sh
+
+check-civil-copy-selftest: ## Self-test of check-civil-copy.sh (an edit on either side, a missing file)
+	bash scripts/check-civil-copy-selftest.sh
 
 check-host-wit: ## host/wit is a byte-identical copy of wit/ in both directions (a packaged restactd cannot read ../wit)
 	bash scripts/check-host-wit.sh
@@ -627,7 +636,7 @@ clippy-guests: clippy-wasm-runner
 ci: test-wasm-runner
 
 .PHONY: ci
-ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + the suites-host job's tests + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-features clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + the suites-host job's tests + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

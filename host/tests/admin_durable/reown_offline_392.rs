@@ -1088,9 +1088,17 @@ fn a_server_folds_the_object_index_log() {
         let d = fresh(&plain_base());
         let bloated = bloat_log(d.path());
         let h = boot(d.path(), &auth_env(backend, &[]));
-        assert_eq!(h.get(Some(&mint("bob")), "/act").0, 200, "[{name}]");
-        let len = std::fs::metadata(d.path().join("store/objects.log")).unwrap().len();
-        assert!(len < bloated / 4, "[{name}] the log was not folded: {bloated} -> {len} bytes");
+        // The sweep at boot lists too: a listing that meets its fold answers without waiting for it.
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert_eq!(h.get(Some(&mint("bob")), "/act").0, 200, "[{name}]");
+            let len = std::fs::metadata(d.path().join("store/objects.log")).unwrap().len();
+            if len < bloated / 4 {
+                break;
+            }
+            assert!(Instant::now() < end, "[{name}] the log was not folded: {bloated} -> {len} bytes");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         h.stop();
     }
 }
@@ -1603,7 +1611,7 @@ const MATRIX: &[Case] = &[
     ("dry run", "bob", "alice", "ws/acme", true, true),
 ];
 
-/// ADR-0131 D2 and Testing "Parity, byte for byte": one seeded store is copied twice; the HTTP
+/// ADR-0131 D2, parity byte for byte: one seeded store is copied twice; the HTTP
 /// route runs on a host over one copy, `restactd reown --json` on the other. The bodies match
 /// byte for byte; the stores match apart from the provenance stamp's `at` and `subject`.
 fn d2_the_command_and_the_http_route_answer_and_write_identically() {
@@ -2059,7 +2067,7 @@ mod pg {
     }
 }
 
-/// ADR-0131 D4 and Testing "PostgreSQL: the move and the parity cell": the command runs beside
+/// ADR-0131 D4 on PostgreSQL, the move and the parity: the command runs beside
 /// the database (no data directory, no lock), answers byte-identically to the HTTP route, leaves
 /// an equal store, and stamps `restactd:reown`.
 #[cfg(feature = "postgres")]

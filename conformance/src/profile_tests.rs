@@ -440,6 +440,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/ADDR-03",
     "CORE/ADDR-04",
     "CORE/ADDR-05",
+    "CORE/ADDR-06",
     "CORE/CALLS-SCHEME-01",
     "CORE/PATH-UTF8-01",
     "CORE/PATH-UTF8-02",
@@ -486,6 +487,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/RESERVED-DELEG-AUD-01",
     "CORE/RESERVED-READSET-01",
     "CORE/VPROP-HEAD",
+    "CORE/VPROP-QUERY",
     "DISC/IDENTITY-CONSISTENCY",
     "DISC/REFERENCE-DEPLOYMENT",
     "DISC/VERB-SUB-READ-GATE",
@@ -576,6 +578,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/DATAPROP-03",
     "OPT/DATAPROP-ABORT-JS",
     "OPT/DATAPROP-ABORT-PY",
+    "OPT/DATAPROP-ADDUP-01",
+    "OPT/DATAPROP-KEPT-01",
     "OPT/DATAPROP-NARROW-01",
     "OPT/DATAPROP-NARROW-02",
     "OPT/DATAPROP-NARROW-03",
@@ -684,6 +688,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJBIND-CASCADE",
     "OPT/OBJBIND-ELEVATED-DELETE",
     "OPT/OBJBIND-GATE",
+    "OPT/OBJBIND-KEPT-RULE",
     "OPT/OBJBIND-LEADING-WILDCARD",
     "OPT/OBJDELETE-01",
     "OPT/OBJDELETE-AUTHORITY",
@@ -752,10 +757,12 @@ const LEGACY_IDS: &[&str] = &[
     "REC/IDEM-01",
     "REG/OUTCOMES",
     "REG/SCHEDULE-CRUD",
+    "REG/SCHEDULE-DUE-AT",
     "REG/SCHEDULE-STRICT",
     "REG/SUBSCRIPTION-FIRES",
     "REG/SUBSCRIPTION-PUBLISHER",
     "REG/SUBSCRIPTION-PUBLISHER-HOST",
+    "REG/SUBSCRIPTION-STRICT",
 ];
 
 /// RD2 renames exactly these three (the checks that test moving features).
@@ -905,6 +912,7 @@ fn document_and_section_mappings() {
         ("CORE/QINPUT-02", "Verb invocation (the bare verb)"),
         ("CORE/META-ENTRY", "Verb properties (the program itself)"),
         ("CORE/VPROP-HEAD", "Verb properties (the program itself)"),
+        ("CORE/VPROP-QUERY", "Verb properties (the program itself)"),
         ("CORE/RESERVED-READSET-01", "Extension specifications"),
         ("CORE/RESERVED-DELEG-AUD-01", "Extension specifications"),
         ("CORE/LIM-01", "Resource Limits"),
@@ -953,6 +961,7 @@ fn document_and_section_mappings() {
         ("CORE/ADDR-03", Doc::Core, "Grammar"),
         ("CORE/ADDR-04", Doc::Core, "Grammar"),
         ("CORE/ADDR-05", Doc::Core, "Grammar"),
+        ("CORE/ADDR-06", Doc::Core, "Grammar"),
         ("CORE/CONS-01", Doc::Core, "Consistency"),
         ("CORE/ERR-01", Doc::Core, "Errors"),
         ("OPT/OBJLIST-01", Doc::Objects, "Object collection listing"),
@@ -1093,10 +1102,11 @@ fn core_tokens_and_token_gating() {
 
 // ---- restactd-defined checks (behaviour no draft defines yet) ---------------------------------
 
-const RESTACTD_ROWS: [(&str, &str); 4] = [
+const RESTACTD_ROWS: [(&str, &str); 5] = [
     ("OPT/ADMIN-RESET-01", "admin-reset"),
+    ("OPT/DATAPROP-KEPT-01", "data-properties"),
+    ("OPT/OBJBIND-KEPT-RULE", "object-binding"),
     ("OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions"),
-    ("OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions"),
     ("OPT/OPS-LIST-01", "operations-listing"),
 ];
 

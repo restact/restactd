@@ -1238,8 +1238,6 @@ fn sec_p1_f1_index_record_skip_route_is_one_escaped_record() {
 const UNDRIVEN: &[(&str, &str, &str)] = &[
     ("wasm_exec.rs", "object-data persist skipped for '{key}' (reload failed", "key"),
     ("wasm_exec.rs", "object-data persist failed for '{key}'", "key"),
-    ("wasm_exec.rs", "dropped a racing write to final property", "name"),
-    ("wasm_exec.rs", "dropped a racing write to final property", "object_path"),
     ("wasm_exec.rs", "dropped a racing undeclared write to", "name"),
     ("wasm_exec.rs", "dropped a racing undeclared write to", "object_path"),
     ("wasm_exec.rs", "became inadmissible under the lock", "key"),

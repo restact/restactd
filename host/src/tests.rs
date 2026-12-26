@@ -50,6 +50,8 @@ pub(crate) mod cors_registry_tests;
 #[cfg(test)]
 pub(crate) mod data_plane_query_tests;
 #[cfg(test)]
+pub(crate) mod fs_wipe_tests;
+#[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
 pub(crate) mod idem_lost_worker_tests;
@@ -95,9 +97,15 @@ pub(crate) mod probe_deadline_tests;
 /// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
 #[cfg(test)]
 pub(crate) mod process_artifact_tests;
+/// Declarations of one property that match at one level apply together.
+#[cfg(test)]
+pub(crate) mod property_addup_tests;
 /// Data-property declarations of two verbs whose patterns overlap.
 #[cfg(test)]
 pub(crate) mod property_overlap_tests;
+/// The work and time declaration resolution takes beside many other verbs.
+#[cfg(test)]
+pub(crate) mod property_resolution_cost_tests;
 /// Requests are refused while a reset clears and wipes.
 #[cfg(test)]
 mod reset_readiness_tests;
@@ -123,12 +131,15 @@ pub(crate) mod tree_deadline_hook_tests;
 /// restact#244: one wall-clock deadline per composition tree.
 #[cfg(test)]
 pub(crate) mod tree_deadline_tests;
-/// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
+/// restact#815 (ADR-0136 D2 and D6): typed property values in the host.
 #[cfg(test)]
 pub(crate) mod typed_values_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
 #[cfg(test)]
 pub(crate) mod unread_body_keepalive_tests;
+/// A request body that cannot be read is refused with a problem document on every route that takes one.
+#[cfg(test)]
+pub(crate) mod unreadable_body_tests;
 /// An upload states its `kind`, and a refused `PUT` on a bare verb address says how to create a verb.
 #[cfg(test)]
 pub(crate) mod upload_kind_tests;
@@ -176,6 +187,9 @@ pub(crate) mod blocking_offload_tests;
 pub(crate) mod blocking_task_detail_1820_tests;
 #[cfg(test)]
 pub(crate) mod bootstrap_allowlist_tests;
+/// A closed read rule is not dropped while objects it may cover are stored.
+#[cfg(test)]
+mod declared_read_rules_tests;
 #[cfg(test)]
 pub(crate) mod delegation_advert_tests;
 #[cfg(test)]
@@ -232,6 +246,8 @@ pub(crate) mod mcp_failed_credential_tests;
 pub(crate) mod mcp_six_tools_tests;
 #[cfg(test)]
 pub(crate) mod multi_node_mem_tests;
+#[cfg(test)]
+pub(crate) mod multi_node_repair_tests;
 /// A native verb's descriptor advertises its wall and no memory or compute limit.
 #[cfg(test)]
 pub(crate) mod native_limits_discovery_tests;
@@ -281,7 +297,7 @@ pub(crate) mod fs_batch_rollback_tests;
 pub(crate) mod fs_batch_commit_grace_tests;
 #[cfg(test)]
 pub(crate) mod http_tests;
-// ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
+// ADR-0127: a `null` member in a data-plane PUT removes that property.
 #[cfg(test)]
 pub(crate) mod put_null_tests;
 // ADR-0148: the object ETag covers $owner and $policy (restactd#252).
@@ -296,7 +312,10 @@ pub(crate) mod object_delete_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]
 pub(crate) mod elevated_delete_tests;
-// ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
+// The order of the steps of an object delete under strict binding.
+#[cfg(test)]
+pub(crate) mod delete_order_tests;
+// ADR-0127: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
 // A write refused under a declared `acl` or `final` ends the verb's frame.
@@ -309,6 +328,9 @@ pub(crate) mod origin_guard_tests;
 pub(crate) mod ownership_tests;
 #[cfg(test)]
 pub(crate) mod reserved_at_tests;
+/// ADR-0047: writes running while an admin reset wipes the store.
+#[cfg(test)]
+pub(crate) mod reset_in_flight_write_tests;
 #[cfg(test)]
 pub(crate) mod transport_guard_tests;
 // restact#622: a JSON request body with a repeated member name is refused 400.
@@ -364,6 +386,9 @@ pub(crate) mod json_ceiling_tests;
 /// The parsed size of an /mcp body is charged to the request's body budget.
 #[cfg(test)]
 pub(crate) mod json_parse_charge_tests;
+/// The owner every spawned test process goes through, shared with the integration tests.
+#[cfg(test)]
+pub(crate) mod kill_on_drop;
 #[cfg(test)]
 pub(crate) mod large_source_warning_tests;
 /// One leading '/' in a route or object path is read as the name without it.
@@ -417,6 +442,11 @@ pub(crate) mod site_checks_error_tests;
 pub(crate) mod site_checks_guard_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_http_tests;
+/// Site checks on the values a listing returns or filters on, and preparations on `:get` (ADR-0221).
+pub(crate) mod site_checks_listing_tests;
+/// Site checks on plain reads of stored objects.
+#[cfg(test)]
+pub(crate) mod site_checks_object_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_prepare_tests;
 #[cfg(test)]
@@ -424,10 +454,15 @@ pub(crate) mod site_checks_read_tests;
 /// ADR-0221: site-check registration, coverage and order.
 #[cfg(test)]
 pub(crate) mod site_checks_registry_tests;
+/// Site checks on what an HTTP verb answers.
+#[cfg(test)]
+pub(crate) mod site_checks_response_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_result_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_support;
+#[cfg(test)]
+pub(crate) mod site_checks_time_tests;
 #[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 /// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
@@ -534,6 +569,8 @@ pub(crate) mod blob_bounded_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 pub(crate) mod blob_read_tests;
+#[cfg(test)]
+pub(crate) mod blob_repair_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 pub(crate) mod blob_write_tests;
@@ -672,6 +709,9 @@ pub(crate) mod seed_apply_tests;
 /// `Allow` on a verb path names the methods the path serves.
 #[cfg(test)]
 mod allow_head_tests;
+/// The `@shared` state a delete clears at its object's path and at the patterns anchored there.
+#[cfg(test)]
+pub(crate) mod leftover_state_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;

@@ -204,7 +204,7 @@ interface RestactLlmCompletion {
     inputTokens: number;
     outputTokens: number;
     cacheReadTokens: number;
-    /** A cost estimate in millionths of a dollar, or null at meter tier 0 or when it does not fit 64 bits. */
+    /** A cost estimate in millionths of a dollar. Null at meter tier 0, or when it does not fit 64 bits. */
     estimatedUsdMicros: number | null;
     /** How the cost was measured: 0, 1 or 2. */
     meterTier: number;

@@ -4,7 +4,7 @@ amends: [29, 108, 118, 155]
 summary: >-
   Declarations of one data property that match at one level add up instead of the most specific replacing the others. A
   props write is refused 409 where an overlapping declaration of a higher owner covers the name, or where a shared name
-  meets any other declaration. An accepted overlap is reported. Adding up at run time follows in a second change.
+  meets any other declaration. An accepted overlap is reported.
 ---
 # ADR-0220 — Property rules of two owners add up (restactd#2477)
 
@@ -25,10 +25,9 @@ Property rules add up. All declarations of one name that match at the level wher
 
 ## What is in force now
 
-The refusal at save, its lock and the reports below are implemented. **Adding up at run time is not.** Until it is, the
-most specific matching declaration still replaces the others when a property is read or written. So a rule is kept from
-being replaced by a lower owner's only when it was there first. Where a lower owner's rule is the older one, the higher
-owner's later save is accepted and reported, and the more specific of the two applies alone.
+The refusal at save, its lock, the reports below and adding up at run time are implemented. Resolution returns one
+combined rule per property (`host/src/registry/property_rule.rs`), and every read and write of a declared property asks
+it, on both executor backends.
 
 ## Details
 
@@ -47,15 +46,21 @@ is unchanged is not checked again, so an older overlap does not block changes to
 the other verb only to a caller who may read it, and never gives the other owner, its lists or its default. It does
 disclose that the name is declared. A store fault while the owners are read is `503`.
 
-**D4. The lock.** `props` writes are serialised per number of path segments. Only patterns of equal length can overlap,
-so this covers every pair, wildcards in the first segment included. Unrelated trees of the same depth wait for each
-other, for the length of one save.
+**D4. The lock.** `props` writes and deletes of a verb's `code` are serialised per number of path segments. Only
+patterns of equal length can overlap, so this covers every pair, wildcards in the first segment included.
+Unrelated trees of the same depth wait for each other, for the length of one write.
 
 **D5. Reports.** An accepted save that overlaps answers `204` with the `Restact-Warning` member `property-overlap`, and
 the host logs one line with the routes and names. `GET …:verb/history` lists the overlaps in `propertyOverlaps`, deeper
 declarations that replace this verb's included, at most 256 of them; `propertyOverlapsTruncated` says that some were
 left out. That property is readable only with `write` on the verb. `meta` cannot
 hold the list, because every reader gets one body there (ADR-0206).
+
+**D6. Owners and ties at run time.** When every matching declaration is `shared` (a native's, or older stored ones),
+`owner` in each list is the owner of the verb that carries it, and the value lives on the most specific declaration's
+path. Where two declarations sit on one pattern, which only natives and older stored records can have, a native outranks
+an upload and then the smaller verb name supplies `default`, `inherit` and `type`, never the order of the writes, which
+can differ between nodes. One verb that declares a name twice has both applied, the first one chosen on that tie.
 
 ## Alternatives considered
 

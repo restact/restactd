@@ -732,17 +732,31 @@ impl WasmtimeExecutor {
     /// either. A floor here would be unsafe: a reconcile could insert K's stale record after our
     /// mark and our insert would then skip.
     pub fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        self.refresh_held_repairing(route, &crate::executors::no_repair)
+    }
+
+    /// [`refresh_held`](Self::refresh_held), also fencing a record whose code is lost when `may_repair`
+    /// admits the request, so the write's own gates decide it (ADR-0155 D4).
+    pub(crate) fn refresh_held_repairing(
+        &self,
+        route: &str,
+        may_repair: crate::executors::MayRepair<'_>,
+    ) -> std::io::Result<()> {
         match self.store.deployment(&crate::registry::canonical_route(route))? {
             Some(rec) => {
                 let mut blobs = BlobMemo::new();
-                // A fenced entry for this very record already carries its owner, policy and declarations, so a
-                // management write decides against it: the owner's redeploy or delete heals it, anyone else is
-                // refused (ADR-0016). Any other unloadable record fails the write closed.
+                // A write is decided against a fence (ADR-0016): one this node already holds for this code, or one
+                // for lost code the request may repair. Any other unloadable record fails the write closed.
                 let (object_path, verb) = split_route(&rec.route);
-                if !self.index_one(&rec, &mut blobs, false)
-                    && !self.ctx.registry.is_fenced_at(object_path, verb, &rec.sha256)
-                {
-                    return Err(Self::unloadable(&rec, &blobs));
+                if !self.index_one(&rec, &mut blobs, false) {
+                    let verdict = blobs.cached(&rec.sha256);
+                    // Lost is absent or failing verification, never a read that may work next time.
+                    let lost = matches!(verdict, Some(Ok(None) | Err(BlobFault { permanent: true, .. })));
+                    if !self.ctx.registry.is_fenced_at(object_path, verb, &rec.sha256) && !(lost && may_repair(&rec)) {
+                        return Err(Self::unloadable(&rec, &blobs));
+                    }
+                    // Fenced from the record just read, so the gates judge the stored policy.
+                    self.fence(&rec, verdict.and_then(|v| v.err()).map_or(CodeFault::Missing, |e| e.code_fault()));
                 }
             }
             None => {
@@ -812,7 +826,7 @@ impl WasmtimeExecutor {
 
     /// The error for a present record this node could not turn into a registry entry. A blob READ
     /// error is a plain error (a retry can heal it, like any store read); an absent blob or a record
-    /// that fails to index is [`UnloadableRecord`], permanent until an operator repairs it.
+    /// that fails to index is [`UnloadableRecord`], permanent until it is repaired.
     fn unloadable(rec: &DeploymentRecord, blobs: &BlobMemo) -> std::io::Error {
         match blobs.0.get(&rec.sha256) {
             Some(Err(e)) if !e.permanent => std::io::Error::other(format!("blob read failed: {}", e.text)),
@@ -937,8 +951,8 @@ impl WasmtimeExecutor {
     /// per-record core shared by startup ([`load_from_store`](Self::load_from_store)) AND
     /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
     /// verb was indexed (for the startup count). With `fence`, a record whose code cannot be read is kept as a
-    /// fenced entry ([`fence`](Self::fence)); the single-route refreshes pass `false` and report the error
-    /// instead, leaving the route for the next reconcile.
+    /// fenced entry ([`fence`](Self::fence)); the single-route refreshes pass `false` and decide what a
+    /// failure means.
     fn index_one(&self, rec: &DeploymentRecord, blobs: &mut BlobMemo, fence: bool) -> bool {
         // A script verb runs on its record's runner, so that runner's entry is pinned even when the
         // runner is withdrawn or another build is registered now (ADR-0172 D5).
@@ -1336,7 +1350,7 @@ pub(crate) fn deploy_error_of(f: crate::compile_child::CompileFailure) -> Deploy
 }
 
 /// A refresh failure caused by a PRESENT record this node cannot load (an absent code blob, a retired
-/// component): permanent until an operator repairs it, unlike a store read error.
+/// component): permanent until it is repaired, unlike a store read error.
 #[derive(Debug)]
 pub(crate) struct UnloadableRecord(pub String);
 

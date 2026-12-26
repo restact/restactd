@@ -6,8 +6,6 @@ summary: >-
 ---
 # ADR-0087 — External secrets backend and the natively mediated secrets mount (feature `secrets-management`)
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook verification is a second caller of `SecretsBackend::resolve`, behind a 30-second key cache.
-
 - Env flags: `RESTACT_SECRETS_URL` + `RESTACT_SECRETS_MOUNT` (both-or-neither; unset by
   default — unset means the feature does not exist); `RESTACT_SECRETS_TOKEN_FILE` (OpenBao
   adapter only)
@@ -15,8 +13,9 @@ Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook 
 - Cargo feature: `openbao` (the `postgres` precedent — the default build gains zero
   dependencies)
 - Extended by [ADR-0094](0094-mediated-outbound-call.md): its host-side splice-and-send call is
-  `resolve()`'s only consumer and returns no value. The "no value-returning path" clause below
-  stands verbatim.
+  `resolve()`'s caller there and returns no value. Webhook verification, at a delivery and at the deploy-time check, also calls `resolve()`, behind a
+  30-second key cache ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)). The "no value-returning
+  path" clause below stands verbatim.
 
 ## Context
 
@@ -48,8 +47,8 @@ collection listing, lifecycle events, Problem Details, and one new feature token
 
 **The scope fact: no guest ever holds a value.** `wit/world.wit` has no sockets and no
 filesystem by design. There is **no value-returning path anywhere**: values are consumed only
-host-side at the point of use, through `resolve()` (the sole consumer is the ADR-0094 mediated
-outbound call).
+host-side at the point of use, through `resolve()` (the ADR-0094 mediated outbound call, and webhook
+verification at a delivery and at the deploy-time check, ADR-0161).
 
 ## Decision
 
@@ -142,19 +141,19 @@ operations are the standard methods the draft already defines for an object path
 action that takes the value (Connectors draft §The mediated secrets mount):
 
 ```
-POST   /v1/<mount-path>:seal ← {"value":"…"}  create or rotate; value → backend, metadata only
+POST   /act/<mount-path>:seal ← {"value":"…"}  create or rotate; value → backend, metadata only
                                               persists, version bumps; answers {"version":"…"}.
                                               Optional "ifVersion" makes it conditional
-PUT    /v1/<mount-path>     ← metadata        ordinary write of the other members and `$policy`; a
+PUT    /act/<mount-path>     ← metadata        ordinary write of the other members and `$policy`; a
                                               body naming `value` or `version` is refused 400
-GET    /v1/<mount-path>     → metadata representation (the value was never stored, so there is
+GET    /act/<mount-path>     → metadata representation (the value was never stored, so there is
                                               nothing to strip; ordinary stored-representation GET)
-GET    /v1                  → the root object-collection listing (Objects draft §Object collection
+GET    /act                  → the root object-collection listing (Objects draft §Object collection
                                               listing, token `object-listing`) — ACL-filtered as
                                               always, so a reference the caller cannot read is
                                               omitted entirely (no existence oracle); paginated;
                                               `filter=`/`read_mask=` under `object-query`
-DELETE /v1/<mount-path>     → backend purge first, then the reference; fail closed (R5)
+DELETE /act/<mount-path>     → backend purge first, then the reference; fail closed (R5)
 ```
 
 One surface fact: **path-scoped enumeration of the mount is not an HTTP-plane capability** — the
@@ -189,11 +188,15 @@ for descendants of a slot. On every other path nothing answers: a call is `404` 
   given to a verb. The answer is the same for every method and does not say what is stored.
 - **Everywhere else** (a composed call, a hook's code, a schedule or subscription firing, the MCP facet) the resolver
   gives `not-found`. It is not `verb-not-deployed`: a composing verb must not read a reserved name as a missing guard.
-- **Writes.** Every deployment of a verb named `seal` is refused `403` `forbidden`, and so is a `PUT` of its code, policy
-  or properties and a rollback. The detail says that the name is reserved. A seed manifest that names one refuses the boot.
-- **A definition stored before the mount was configured** stays in the store, the mount's own pattern included. It is
-  neither resolved nor listed, its other verb properties answer `404`, and it still counts against its owner's quota.
-  `DELETE …:seal/code` removes it, under its own policy and its own `ETag`. Without the mount it runs again. Start-up names
+- **Writes.** Every deployment of a verb named `seal` is refused `403` `forbidden`, and so is a `PUT` of its
+  code, policy or properties and a rollback, except the `PUT` of properties that
+  [ADR-0222](0222-a-closed-data-property-is-kept.md) D6 lets pass. The detail says that the name is reserved. A
+  seed manifest that names one refuses the boot.
+- **A definition stored before the mount was configured** stays in the store, the mount's own pattern included.
+  It is neither resolved nor listed, its other verb properties answer `404`, except its `props` to a caller who
+  may remove it, and it still counts against its owner's quota. `DELETE …:seal/code` removes it, under its own
+  policy, its own `ETag` and [ADR-0222](0222-a-closed-data-property-is-kept.md). Without the mount it runs
+  again. Start-up names
   each in a warning. An embedder's own native verb of the name refuses the boot: the operator controls both settings.
 
 ### D5 — The pinned requirements
@@ -212,17 +215,16 @@ R1. **The `value` member is never persisted** — in any store, any log, any eve
     value path, and the refusal lives in the shared write core so in-process and
     `RESTACT_ISOLATION=process` behave identically; a **non-JSON (blob) PUT** on a mount path is
     refused — a blob is content-addressed stored bytes, i.e. a persisted value.
-    **Every write of an object below a mount path** is refused too (2026-12-24 amendment).
+    **Every write of an object below a mount path** is refused too ([below](#nothing-is-written-below-a-mount-path-restactd2531)).
     **`version` is mediation-owned**, the second reserved member on mount paths: a
     PUT naming `version`, and any verb-tier write naming it, is refused — otherwise any
     write-granted principal could PUT `{"version":"99"}`, desyncing the reference from the
     backend and forging the rotation signal R6 advertises.
     **Every creating write is born governed** (creation = `$owner` absent, the one notion
-    `check_creation_gate`, `secret_mount_put` and `write_object_props_pre` share): a NEW object
+    `check_creation_gate`, `secret_seal` and `write_object_props_held` share): a NEW object
     under the mount gets R4's birth stamp in its creating write whichever door it comes through —
     `seal`, a `PUT` of `{}` or other members, or verb-tier synchronous `set-at`/`set-at-if`. A creating
-    write carrying its OWN `$policy` is refused unless that policy is owner-only (see the 2026-11-29
-    amendment below). The stamp is inserted before the creation-admission
+    write carrying its OWN `$policy` is refused unless that policy is owner-only (see [below](#a-creating-write-may-not-widen-the-born-policy-restactd1850)). The stamp is inserted before the creation-admission
     and manage gates, so a `PUT` create is exactly as gated as a `seal` create.
     A BUFFERED verb write (bound `object.set`, or the atomic-invocation foreign `set-at`) can
     neither stamp nor clear the manage gate, so it never creates a mount object: it is refused AT
@@ -305,9 +307,9 @@ than beside it.
    absent one, which the grant implies. Setting `$policy` stays the anchor owner's act. As with any write grant, a
    refusal by the size or property-count limit, or by a `final` member, tells the caller that much about the stored
    reference. The reference's own `write` grant also works for a caller the anchor does not admit, so a grant on a
-   slot reaches past the anchor (approved by Chris Byrd, 2026-12-22).
+   slot reaches past the anchor.
 3. `seal` takes no `$`-member (R2), and a creating `PUT` may carry only an owner-only `$policy`
-   (the 2026-11-29 amendment), so the birth posture is single-valued: the owner widens it post-birth
+   ([below](#a-creating-write-may-not-widen-the-born-policy-restactd1850)), so the birth posture is single-valued: the owner widens it post-birth
    through the ordinary manage act (a grant flow, unchanged), and the creator *is* the owner. Ownership is fixed after birth (ADR-0111).
 4. **The stamp is `unmarked`, and that is safe:** an unmarked record self-governs from birth
    (ADR-0062 resolution step 1 — the reference's own policy wins over any anchor's editor/viewer
@@ -373,7 +375,7 @@ a stated capability difference between backends (the one D2b exception).
 
 - **Secret values as tight-policy objects in the object store** — loses on the Context grounds:
   verb-plane blast radius, reversed backup posture, rebuilding solved problems forever.
-- **A bespoke host route family** (`/v1/ws/{id}/secrets/*`) — re-derives authorization beside the
+- **A bespoke host route family** (`/act/ws/{id}/secrets/*`) — re-derives authorization beside the
   protocol, forfeits the listing/events/governed-creation machinery, and adds nonstandard surface
   a second implementation would not recognize.
 - **ADR-0051's `MaterialProvider` as the vehicle** — rejected, never implemented; kept only as
@@ -440,11 +442,9 @@ a stated capability difference between backends (the one D2b exception).
   (manage-tightening; D6), ADR-0031 (default-public baseline R4 removes at birth), ADR-0051
   (non-preclusion only), ADR-0094 (`resolve()`'s consumer), ADR-0111 (ownership fixed).
 
-## Amendment (2026-11-29, restactd#1850): a creating write may not widen the born policy
+## A creating write may not widen the born policy (restactd#1850)
 
-Ruled by Nathan Byrd, 2026-11-29 (restactd#1850, restact/restact#233; spec text restact/restact#238).
-
-R1's rule that a creating write carrying its own `$policy` stands is replaced. A creating write at a mount
+The spec text is restact/restact#238 (restact/restact#233). A creating write at a mount
 path, with or without `value`, is refused `400` `invalid-input` when its `$policy` is broader than
 owner-only, and nothing is created. A creating write with no `$policy` still gets R4's owner-only stamp, `$`
 members beside `value` are still refused, and the owner can widen the policy after birth with an ordinary
@@ -462,45 +462,42 @@ at an empty path, by the same refusal, so a broader policy is `400` whether or n
 owner-only one stays `404`. The verb tier cannot reach it: `$policy` is reserved there.
 Conformance covers it as `OPT/SECRETS-BIRTH-POLICY`, gated on `secrets-management`.
 
-## Amendment (2026-12-21, restactd#2224): the value arrives by `seal`, not by `PUT`
+## The value arrives by `seal`, not by `PUT` (restactd#2224)
 
-Ruled by Nathan Byrd, 2026-12-17 (restact/restact#294); the Connectors draft carries the normative text.
+The Connectors draft carries the normative text (restact/restact#294).
 
-D4, D7, R1, R2 and R5 are rewritten above for the server-provided action `seal`, R8 and R9 are new, and the residual that
-called the mount pattern undiscoverable is closed. The backends, the birth stamp, the authorization of a write, the
-events and the audit record are unchanged in substance: the mediated write core is the same function under the same lock. This breaks the wire: a `PUT` of `value`
-on a mount path that answered `2xx` answers `400`, and `If-Match` on a rotation gives way to `ifVersion`. A reference that
-carries `verifiers` or `connectors` beside a value now takes two requests, a `PUT` and a `seal`, in either order.
+The mediated write core behind `seal` (`secret_seal`, `wasm_exec/data.rs`) takes the same per-object write lock
+as a data-plane write and applies the same creation, `$policy` and write gates. A `PUT` of
+`value` on a mount path answers `400`, and a rotation is conditional on `ifVersion`, not `If-Match`. A reference that
+carries `verifiers` or `connectors` beside a value takes two requests, a `PUT` and a `seal`, in either order.
 
-Choices the ruling and the draft leave to the server:
+Choices the draft leaves to the server:
 
 - An asynchronous request and one with `Idempotency-Key` are refused `400` `invalid-input`, the answer an
   action already gives `If-Match`. The draft states no status.
-- A stored definition that holds the route is shadowed and logged, not removed (the ruling's lean).
+- A stored definition that holds the route is shadowed and logged, not removed.
 - `ifVersion` is not parsed as a number, so a string that is no version is a `412`, not a `400`.
 - U+0000 is admitted in `value`: both backends store the bytes encoded, and the draft admits any JSON string.
 - A request deadline that passes before the forward answers `504` with nothing forwarded. Once the backend has the value, the
   reference is written whatever the deadline says.
 
-No change to `wit/` or to the x-restact schema. Reach: the HTTP API; `restact call` works unchanged, with the value from
+Reach: the HTTP API; `restact call` works unchanged, with the value from
 standard input; `restact mcp` hides and refuses `seal`; the plugin skills change in text only. Conformance: `OPT/SECRETS-SEAL*` and
 `OPT/SECRETS-PUT-VALUE`, gated on `secrets-management`; `OPT/SECRETS-BIRTH-POLICY` creates its references through `seal` as well.
 
-## Amendment (2026-12-24, restactd#2531): nothing is written below a mount path
+## Nothing is written below a mount path (restactd#2531)
 
 A write that would create or change an object below a mount path is refused `invalid-input`, whichever member it
 names and whether the data plane or a verb sends it. The data plane answers `400`; a verb that does not handle the
-error answers `422`, as for any `invalid-input`. Before, `ws/w1/secrets/one/deep` was an ordinary
-object, so a secret sent there was stored readable with a success answer. The refusal is decided from the path and
+error answers `422`, as for any `invalid-input`. Without the rule `ws/w1/secrets/one/deep` would be an ordinary
+object, so a secret sent there would be stored readable with a success answer. The refusal is decided from the path and
 the configured pattern, before accessor dispatch and before any store read, so it says nothing about what is
 stored. Objects already there can be read and deleted, and a mount configured over them still boots. A path that
 does not reach a slot, such as a misspelt one, stays an ordinary object.
 
-## Amendment (2026-12-24, restactd#2330): the name `seal` is the server's at every path
+## The name `seal` is the server's at every path (restactd#2330)
 
-Ruled by Nathan Byrd, 2026-12-22 (restact/restact#348). The Connectors draft carries the normative text ("The name is the
-server's"). D4's paragraph on the pinned entry is rewritten above, residual (ii) is narrowed, and ADR-0138 D2.4 and ADR-0211 D6
-change with it.
+The Connectors draft carries the normative text ("The name is the server's", restact/restact#348).
 
 Choices the draft leaves to the server:
 
@@ -512,7 +509,7 @@ Choices the draft leaves to the server:
 - For a stored definition the start-up warning is the notice to the operator, and the boot goes on, so a tenant cannot stop it.
 - On PostgreSQL, a `seal` stored by a node that has no mount is dormant on every node that has one.
 
-Without a mount nothing is reserved and nothing changes. No change to `wit/`, to the x-restact schema or to a stored format.
+Without a mount nothing is reserved.
 Reach: the HTTP API and the `/mcp` facet on both executor backends and every store; `restact mcp` refuses every `seal` route of a
 host that advertises the token; the plugin skills change in text only. Conformance: `OPT/SECRETS-SEAL-OFF-MOUNT` and
 `OPT/SECRETS-SEAL-DEPLOY`, gated on `secrets-management`.

@@ -1,4 +1,4 @@
-//! ADR-0095 amendment §8 — the D6 budget spend plane, over the `<b>/state`
+//! ADR-0095 D6 — the budget spend plane, over the `<b>/state`
 //! `totals` envelope.
 //!
 //! Two writers share one property, `totals`, on `<b>/state`: this module (the
@@ -7,7 +7,7 @@
 //! [`ExecCtx::object_set_at_if`]) — both use the same write
 //! core and so serialize on the SAME per-object write lock
 //! (ADR-0061). Every function here reads the object fresh, mutates only the
-//! sub-members amendment §8 enumerates, carries every other sub-member (and every
+//! sub-members ADR-0095 D6 enumerates, carries every other sub-member (and every
 //! other key inside a `bySubject` entry) through verbatim, and retries on
 //! `PreconditionFailed` until the caller's wall budget is exhausted
 //! (`unavailable`).
@@ -30,7 +30,7 @@ use crate::auth::Principal;
 use crate::store::ObjectPolicyRecord;
 use crate::wasm_exec::{registrant_principal, ExecCtx, InvokeError, WritePrecondition};
 
-/// D8's error taxonomy for this plane (amendment §8).
+/// D8's error taxonomy for this plane (ADR-0095).
 pub(crate) const BUDGET_UNCONFIGURED: &str = "budget-unconfigured";
 pub(crate) const BUDGET_UNGOVERNED: &str = "budget-ungoverned";
 pub(crate) const BUDGET_EXHAUSTED: &str = "budget-exhausted";
@@ -59,13 +59,13 @@ fn busy(detail: impl Into<String>) -> InvokeError {
     InvokeError::Refused { code: "unavailable".to_string(), detail: detail.into() }
 }
 
-/// D1 rule 3 / amendment item 1's literal check: the list is EXACTLY `["owner"]`.
+/// ADR-0094 D1 rule 3's literal check: the list is EXACTLY `["owner"]`.
 fn is_owner_only(list: &[String]) -> bool {
     list.len() == 1 && list[0] == "owner"
 }
 
 /// A decimal-integer string → `u128`. Rejects empty, non-digit, and anything
-/// `u128::from_str` would (overflow, a leading `+`/`-`) — "usable" per §8's
+/// `u128::from_str` would (overflow, a leading `+`/`-`) — "usable" per D6's
 /// resolve-time check, never defaulted. `pub(crate)` so `llm.rs`'s connector
 /// validator parses `estimateUsdMicrosPerCall`/`pricing.*` with the
 /// SAME "usable decimal-integer string" rule this module's own resolve-time
@@ -139,7 +139,7 @@ fn attr_dec(attrs: &crate::store::Attrs, path: &str, key: &str) -> Result<Option
 /// (`releasedAt`). A `folded`/`foldedAt` row is deliberately NOT terminal by
 /// this test: `fold_expired` only ever banks a reservation's ESTIMATE as a
 /// placeholder, and exactly one later `reconcile` still applies to it,
-/// overwriting the placeholder with the real usage (amendment §8 items 3/4).
+/// overwriting the placeholder with the real usage (ADR-0095 D6 steps 3/4).
 fn row_is_terminal(attrs: &crate::store::Attrs) -> bool {
     attrs.contains_key("reconciledAt") || attrs.contains_key("releasedAt")
 }
@@ -330,7 +330,7 @@ pub(crate) struct BudgetRef {
     row_read_matchers: Vec<String>,
 }
 
-/// ADR-0095 amendment item 1 + D6's `budget-ungoverned` rule, restated over §8's
+/// ADR-0095 D2's owner equality and D6's `budget-ungoverned` rule, over D6's
 /// envelope: `budget_path` is the connector's own `budget` (`None` ⇒
 /// `budget-unconfigured`); `connector_owner` is the connector object's own
 /// stored `$owner`. Every refusal here is one of D8's three "no budget to spend
@@ -354,7 +354,7 @@ pub(crate) fn resolve_budget(
         .object_owner(&state_path)?
         .ok_or_else(|| unconfigured(format!("no budget root at {state_path:?} (`state` is absent)")))?;
 
-    // Amendment item 1 (B1): owner-equality on the two records' OWN `$owner` —
+    // ADR-0095 D2: owner-equality on the two records' OWN `$owner` —
     // both carry their own `$policy` (D1 rule 1 for the connector, D6's
     // write-authority rule for `state`, checked below), so this is a plain
     // string comparison, no anchor walk.
@@ -394,7 +394,7 @@ pub(crate) fn resolve_budget(
         .ok_or_else(|| unconfigured(format!("the budget at {state_path:?} is unreadable even as its own owner")))?;
     refuse_withheld(&state_path, &withheld)?;
 
-    // Amendment §8: a pre-migration flat spelling is refused, never silently
+    // ADR-0095 D6: a pre-migration flat spelling is refused, never silently
     // read as though it were the envelope.
     for legacy in FLAT_MEMBERS {
         if attrs.contains_key(legacy) {
@@ -466,7 +466,8 @@ pub(crate) enum ReconcileOutcome {
 
 /// D5's tier-2 arithmetic, integer-only: `⌈(in×inputPerMTok + out×outputPerMTok +
 /// cacheRead×cacheReadPerMTok) / 1_000_000⌉`. `*PerMTok` are usd-micros per
-/// million tokens (the connector's `pricing`).
+/// million tokens (the connector's `pricing`), any `u128` its owner wrote, so
+/// the arithmetic saturates.
 pub(crate) fn tier2_usd_micros(
     input_tokens: u64,
     output_tokens: u64,
@@ -475,17 +476,18 @@ pub(crate) fn tier2_usd_micros(
     output_per_mtok: u128,
     cache_read_per_mtok: u128,
 ) -> u128 {
-    let sum = u128::from(input_tokens) * input_per_mtok
-        + u128::from(output_tokens) * output_per_mtok
-        + u128::from(cache_read_tokens) * cache_read_per_mtok;
-    sum.div_ceil(1_000_000)
+    let cost = |tokens: u64, per_mtok: u128| u128::from(tokens).saturating_mul(per_mtok);
+    cost(input_tokens, input_per_mtok)
+        .saturating_add(cost(output_tokens, output_per_mtok))
+        .saturating_add(cost(cache_read_tokens, cache_read_per_mtok))
+        .div_ceil(1_000_000)
 }
 
 fn deadline(wall_budget: Duration) -> Instant {
     Instant::now() + wall_budget
 }
 
-/// §8 step 1 (reserve), restated: fold expired reservations, roll the period if
+/// D6 step 1 (reserve), restated: fold expired reservations, roll the period if
 /// due, admit or refuse against the two independent ceilings, then apply this
 /// reserve's own deltas — all inside one `totals` CAS, retried on `412` until
 /// `wall_budget` is exhausted (`unavailable`). On admission, births the ledger
@@ -521,11 +523,11 @@ pub(crate) fn reserve(
         let ceiling_usd = attr_dec(&attrs, &budget.state_path, "ceilingUsdMicros")?;
         let sub_ceiling = subject_ceiling(&attrs, &budget.state_path, &req.principal)?;
 
-        // §8 step 4 (fold), inside this same read-modify-write, before rollover
+        // D6 step 4 (fold), inside this same read-modify-write, before rollover
         // and before this reserve's own deltas.
         let folded = fold_expired(exec, budget, &owner_principal, &mut env, now_ms, fold_after_ms)?;
 
-        // Amendment item 3 / §8's rollover, grid-aligned.
+        // ADR-0095 D6's rollover, grid-aligned.
         apply_rollover_if_due(&budget.state_path, &mut env, now_ms, period_seconds)?;
 
         // Two independent ceiling comparisons.
@@ -606,7 +608,7 @@ pub(crate) fn reserve(
         ) {
             Ok(_) => {
                 // CAS won. Best-effort-stamp any folded rows (outside the lock;
-                // §8 step 4 tolerates a missing row).
+                // D6 step 4 tolerates a missing row).
                 stamp_folded_rows(exec, budget, &owner_principal, &folded, now_ms);
 
                 match birth_row(exec, budget, &owner_principal, seq, &req, now_ms) {
@@ -626,7 +628,7 @@ pub(crate) fn reserve(
                             &[("code", &code)],
                         );
                         // The ledger's own governance excludes the owner — the
-                        // budget's ledger is part of its governance (§8). Release
+                        // budget's ledger is part of its governance (D6). Release
                         // the reservation before refusing, so a misgoverned
                         // ledger cannot leak headroom.
                         release_reservation(
@@ -654,7 +656,7 @@ pub(crate) fn reserve(
     }
 }
 
-/// §8 step 3 (reconcile): `reservedUsdMicros -= estimate` (saturating —
+/// D6 step 3 (reconcile): `reservedUsdMicros -= estimate` (saturating —
 /// carried-through error must never go negative), `spentUsdMicros += actual`
 /// (per [`ReconcileOutcome`]), the same on `bySubject[principal]`, remove the
 /// `openReservations` entry, one `totals` CAS retried on `412` until
@@ -674,7 +676,7 @@ pub(crate) fn reserve(
 /// fix round 4) and consume that entry; (3) neither — already
 /// reconciled, already released, or the folded entry aged past the prune
 /// horizon (a documented, estimate-bounded loss of the row's own
-/// completion, never of money; §8) — a no-op on totals. This call then
+/// completion, never of money; D6) — a no-op on totals. This call then
 /// ALWAYS calls [`update_row`], regardless of which arm ran: `update_row`'s
 /// own per-row terminal check is what makes "the row is (re)written only if
 /// it lacks a terminal stamp" true, so a caller retry after a crash between
@@ -826,7 +828,7 @@ fn reconcile_totals(
 /// immediately pruned. A reconcile/release that arrives after this prune has
 /// run is arm 3 (neither `openReservations` nor `foldedReservations`): a
 /// documented, estimate-bounded loss of the row's own audit completion,
-/// never of money (§8 restates this).
+/// never of money (D6 restates this).
 fn prune_folded_reservations(env: &mut Map<String, Value>, now_ms: u128, fold_after_ms: u128) {
     let Some(folded) = env.get("foldedReservations").and_then(Value::as_object).cloned() else {
         return;
@@ -965,7 +967,7 @@ fn fold_expired(
         .collect())
 }
 
-/// Amendment item 3 / §8's rollover formula: grid-aligned (the boundary
+/// ADR-0095 D6's rollover formula: grid-aligned (the boundary
 /// CONTAINING `now_ms`, not `now_ms` itself). `reservedUsdMicros`, every
 /// `bySubject[*].reservedUsdMicros`, `nextLedgerSeq`, and `openReservations` are
 /// carried untouched. A missing/zero `periodSeconds` never rolls (no configured
@@ -1051,16 +1053,14 @@ fn birth_row(
 /// entry. `nextLedgerSeq` is NOT rolled back — the sequence is consumed,
 /// never reused.
 ///
-/// n-1/n-3, corrected by r-1/r-5 (fix round 4): the
-/// SAME three arms as [`reconcile_totals`], decided from one read of
+/// The SAME three arms as [`reconcile_totals`], decided from one read of
 /// `totals`, never from the row, and pruning `foldedReservations` first
-/// (r-4 — every totals-CAS writer prunes):
-/// 1. `openReservations[seq]` present (the `still_open` guard survives
-///    unchanged from C1/round 1 — n-3 pins it: deleting it lets a second
-///    `release` eat an UNRELATED live reservation's headroom) — today's
+/// (every totals-CAS writer prunes):
+/// 1. `openReservations[seq]` present (deleting the `still_open` guard lets a
+///    second `release` eat an unrelated live reservation's headroom) — today's
 ///    release: the exact inverse of [`reserve`]'s deltas.
 /// 2. Absent, `foldedReservations[seq]` present — the call never happened,
-///    but a fold already banked `banked` as a placeholder spend (§8 item
+///    but a fold already banked `banked` as a placeholder spend (D6 step
 ///    4); the correction is `spentUsdMicros -= banked` (r-1: never
 ///    `estimate` — that placeholder spend comes back out exactly, whatever
 ///    it actually was) — `reservedUsdMicros` is untouched, the fold already
@@ -1253,7 +1253,7 @@ fn release_row(
 /// Best-effort: stamp each folded entry's row `folded`/`foldedAt`/`estimate`
 /// if the row exists and is not yet terminal; a missing row, or a lost race
 /// against a genuine concurrent reconcile or release (`412`), is tolerated —
-/// the totals side has already landed either way (§8 step 4).
+/// the totals side has already landed either way (D6 step 4).
 ///
 /// I-1: this NEVER sets `reconciledAt` — a folded row
 /// is a placeholder, not final. Exactly one later [`reconcile`] still applies
@@ -1725,6 +1725,13 @@ mod tests {
             // Ceiling division: any remainder rounds UP.
             assert_eq!(tier2_usd_micros(1, 0, 0, 1, 0, 0), 1);
             assert_eq!(tier2_usd_micros(0, 0, 0, 0, 0, 0), 0);
+            // A price is any u128 the record's owner wrote: a wrapped product or sum would bill next to nothing.
+            let most = u128::MAX.div_ceil(1_000_000);
+            assert_eq!(tier2_usd_micros(2, 0, 0, 1 << 127, 0, 0), most);
+            assert_eq!(tier2_usd_micros(0, 2, 0, 0, 1 << 127, 0), most);
+            assert_eq!(tier2_usd_micros(0, 0, 2, 0, 0, 1 << 127), most);
+            assert_eq!(tier2_usd_micros(1, 1, 0, 1 << 127, 1 << 127, 0), most);
+            assert_eq!(tier2_usd_micros(0, 1, 1, 0, 1 << 127, 1 << 127), most);
         }
         fn reserve_then_reconcile_tier2_bills_real_usage_and_marks_warm() {
             let e = exec();
@@ -1946,7 +1953,7 @@ mod tests {
             );
         }
         /// I1: the row's birth `$policy`/`$owner` — ADR-0087's
-        /// birth idiom, and §8's "the birth `$policy`, owner-only mutability …
+        /// birth idiom, and D6's "the birth `$policy`, owner-only mutability …
         /// unchanged" sentence — had ZERO test surface before this. Pinned by
         /// reading the row back through the host's ordinary `object_owner`/
         /// `object_own_policy_raw` (the SAME accessors `resolve_budget` itself
@@ -3086,7 +3093,7 @@ mod tests {
         }
         /// The release-after-fold probe: a reservation whose row hasn't gone
         /// terminal ages into a fold (banking its estimate as a PLACEHOLDER
-        /// spend, §8 item 4), and only THEN is `release`d — the call never
+        /// spend, D6 step 4), and only THEN is `release`d — the call never
         /// actually happened. Arm 2 (folded) must reverse that placeholder spend
         /// back out, leaving `reservedUsdMicros` at 0 (already resolved by the
         /// fold) and `spentUsdMicros` back to its pre-fold value.
@@ -3734,7 +3741,7 @@ mod tests {
     }
 
     /// The independent oracle for the STRUCTURAL sequence-property test
-    /// A plain, hand-derived mirror of amendment §8's
+    /// A plain, hand-derived mirror of ADR-0095 D6's
     /// rules — it never calls any function under test. Running aggregates
     /// (`spent`, `reserved`, `calls`, per-subject) plus the two auxiliary
     /// maps (`open`, `folded`) needed to decide which of the three arms
@@ -4256,6 +4263,17 @@ mod tests {
                 }
             }
         }
+        /// The wider pattern's list leaves the owner out, the other one does not: the member is withheld.
+        fn resolve_refuses_a_member_one_of_two_declarations_hides() {
+            let e = exec();
+            seed_state(&e, "ws/b", "alice", full_state());
+            hide_from_owner(&e, "ceilingCalls");
+            let public = vec![crate::policy::Subject::Public];
+            crate::tests::test_support::declare_members(&e, "ws/b/state:open", &["ceilingCalls"], public);
+            let (r, events) =
+                crate::tests::test_support::logged(|| resolve_budget(e.ctx(), Some("ws/b"), "alice").map(|_| ()));
+            assert_withheld("ceilingCalls", r, &events);
+        }
         fn a_readable_record_and_an_unstored_member_are_as_before() {
             // `note` is stored and not the host's; the ceilings are declared but not stored.
             for (state, hidden) in [
@@ -4283,6 +4301,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             resolve_refuses_each_member_without_naming_it,
             reserve_refuses_each_member_and_writes_nothing,
+            resolve_refuses_a_member_one_of_two_declarations_hides,
             a_readable_record_and_an_unstored_member_are_as_before,
             an_open_reservation_reconciles_after_a_ceiling_became_unreadable,
         );

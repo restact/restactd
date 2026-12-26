@@ -755,8 +755,8 @@ fn query_opts(opts: Opt<Object<'_>>) -> rquickjs::Result<QueryArgs> {
         Some(p) => Some((p.get::<_, String>("key")?, p.get::<_, String>("value")?)),
         None => None,
     };
-    // The cursor is OPAQUE by contract: a verb threads back the object it was handed. Since
-    // ADR-0071's amendment (restact#291) the host seals it: `orderValue` carries a host-sealed
+    // The cursor is OPAQUE by contract: a verb threads back the object it was handed. The
+    // host seals it (ADR-0071 A1): `orderValue` carries a host-sealed
     // token and `path` is empty. A cursor the host did not issue for this exact query and
     // caller fails the invocation with `invalid-input`; this runner just forwards the fields.
     let cursor = match o.get::<_, Option<Object>>("cursor")? {

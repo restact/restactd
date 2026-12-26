@@ -258,6 +258,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/ADDR-03" Core "Grammar";
     "CORE/ADDR-04" Core "Grammar";
     "CORE/ADDR-05" Core "Grammar";
+    "CORE/ADDR-06" Core "Grammar";
     "CORE/CALLS-SCHEME-01" Core "Grammar";
     "CORE/PATH-UTF8-01" Core "Grammar";
     "CORE/PATH-UTF8-02" Core "Grammar";
@@ -300,6 +301,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/RESERVED-DELEG-AUD-01" Core "Extension specifications";
     "CORE/RESERVED-READSET-01" Core "Extension specifications";
     "CORE/VPROP-HEAD" Core "Verb properties (the program itself)";
+    "CORE/VPROP-QUERY" Core "Verb properties (the program itself)";
     "DISC/IDENTITY-CONSISTENCY" Core "Caller Identity";
     "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
     "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";
@@ -393,6 +395,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-03" Objects "Declared Data Properties";
     "OPT/DATAPROP-ABORT-JS" Objects "Declared Data Properties";
     "OPT/DATAPROP-ABORT-PY" Objects "Declared Data Properties";
+    "OPT/DATAPROP-ADDUP-01" Objects "Declared Data Properties";
+    "OPT/DATAPROP-KEPT-01" Restactd "data-properties";
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";
@@ -409,7 +413,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
-    "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Restactd "event-subscriptions";
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
     "OPT/JSG-ASYNC-HANDLE" HttpVerbs "The guest contract";
     "OPT/JSG-ASYNC-PENDING" Core "Errors";
@@ -593,6 +597,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJBIND-ELEVATED-DELETE" Objects "Object Binding";
     "OPT/OBJBIND-GATE" Objects "Object Binding";
     "OPT/OBJBIND-IMPLICIT-DELETE" Objects "Object Binding";
+    "OPT/OBJBIND-KEPT-RULE" Restactd "object-binding";
     "OPT/OBJBIND-LEADING-WILDCARD" Objects "Object Binding";
     "OPT/OBJBIND-TOKEN" Objects "Object Binding";
     "OPT/OBJDELETE-01" Objects "Object Data Access";
@@ -664,8 +669,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "REC/IDEM-01" Core "HTTP Method Semantics";
     "REG/OUTCOMES" Events "Firing outcomes";
     "REG/SCHEDULE-CRUD" Events "Events, Triggers, and Scheduling";
+    "REG/SCHEDULE-DUE-AT" Events "Schedules";
     "REG/SCHEDULE-STRICT" Events "Registration resources";
     "REG/SUBSCRIPTION-FIRES" Events "Verb subscriptions";
     "REG/SUBSCRIPTION-PUBLISHER" Events "Verb subscriptions";
     "REG/SUBSCRIPTION-PUBLISHER-HOST" Events "Verb subscriptions";
+    "REG/SUBSCRIPTION-STRICT" Events "Registration resources";
 };

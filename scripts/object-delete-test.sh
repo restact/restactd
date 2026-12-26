@@ -2,6 +2,7 @@
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/lib/pg-db.sh"
 # Verb-side object delete and binary-value removal (restactd#2234): object.delete / delete-at (feature
 # object-delete) and object.remove-bytes / remove-bytes-at (feature object-binary-write), over HTTP.
 #
@@ -13,6 +14,7 @@
 # Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
 # consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; the
 # shared state of a bound verb per binding mode; governing anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
+# Repeated-delete legs: under strict binding, a DELETE at a path with no object removes the verb left there.
 # Blob-ledger legs (ADR-0152 D3, under a 100-byte RESTACT_QUOTA_STORAGE_BYTES, with RESTACT_DEMO_NATIVE=1): a blob the
 # invocation tree committed stays charged to it after a wasm or a native child removes it, and after a child whose
 # delete committed and whose shared write then failed.
@@ -29,7 +31,7 @@ WALL=wall_ms=30000
 JA='Content-Type: application/json'
 # RESTACT_DATABASE_URL (an admin URL on a PostgreSQL server) turns on the PostgreSQL leg. It is taken out of the
 # environment so every other host start stays on its data directory.
-PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0; PG_URL=; unset RESTACT_DATABASE_URL
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_PREFIX=odpg; unset RESTACT_DATABASE_URL
 if [ -z "$PG_ADMIN_URL" ] && [ -n "${RESTACT_TEST_REQUIRE_PG:-}" ]; then
   echo "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"; exit 2
 fi
@@ -51,23 +53,7 @@ etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="et
 ctype_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="content-type:"{print $2}'; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-pg_sql() { # one SQL statement against the admin database
-  if command -v psql >/dev/null 2>&1; then
-    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
-  else
-    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
-  fi
-}
-# pg_fresh_db: drop the previous leg's database, create an empty one, and set PG_URL to it.
-pg_fresh_db() {
-  local base="${PG_ADMIN_URL%%\?*}" q=''
-  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
-  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
-  PG_N=$((PG_N+1)); PG_DB="odpg$$_$PG_N"
-  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
-  PG_URL="${base%/*}/$PG_DB$q"
-}
-cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; pg_drop_db; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -196,6 +182,29 @@ delete_matrix() {
   if [ "$binding" = strict ]; then
     shared_verb
     eq "[$p] strict: the verb went with the object, and so did its shared state" "<none>" "$(probe "$A" "$p/shd" "get cnt")"
+    pattern_verb() { # pattern_verb: deploy $p/shp/{id}:wrun and declare its shared cnt
+      code "[$p] deploy $p/shp/{id}:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+        "$B/act/modules?verb=$p/shp/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
+      code "[$p] $p/shp/{id}:wrun declares the shared cnt" 204 "${AH[@]}" -X PUT -H "$JA" \
+        -d '{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/shp/%7Bid%7D:wrun/props"
+    }
+    put "$A" "$p/shp" '{"a":"1",'"$OPEN"'}' >/dev/null
+    pattern_verb
+    put "$A" "$p/shp/1" '{"a":"1",'"$OPEN"'}' >/dev/null
+    eq "[$p] strict: the pattern's verb stores its shared cnt" "ok" "$(probe "$A" "$p/shp/1" "set cnt 5")"
+    code "[$p] strict: a stored object holds the shared cnt's rule" 409 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    curl -gs -o /dev/null "${AH[@]}" -X DELETE "$B/act/$p/shp/1"
+    code "[$p] strict: that verb is removed" 204 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    put "$A" "$p/shp/1" '{"a":"1",'"$OPEN"'}' >/dev/null
+    pattern_verb
+    eq "[$p] strict: control: removing the verb alone keeps the state" "5" "$(probe "$A" "$p/shp/1" "get cnt")"
+    curl -gs -o /dev/null "${AH[@]}" -X DELETE "$B/act/$p/shp/1"
+    code "[$p] strict: the verb is removed again" 204 "${AH[@]}" -X DELETE "$B/act/$p/shp/%7Bid%7D:wrun/code"
+    put "$A" "$p/shp/1" '{"a":"1",'"$OPEN"'}' >/dev/null
+    eq "[$p] strict: a verb deletes $p/shp" "ok" "$(probe "$A" "$p/home" "delat $p/shp")"
+    code "[$p] $p/shp is created again" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shp"
+    pattern_verb
+    eq "[$p] strict: the delete cleared the state a removed verb left at the pattern" "<none>" "$(probe "$A" "$p/shp/1" "get cnt")"
   else
     eq "[$p] implicit: the verb stayed, and so did its shared state" "5" "$(probe "$A" "$p/shd" "get cnt")"
     eq "[$p] implicit: a verb deletes $p/shd" "ok" "$(probe "$A" "$p/home" "delat $p/shd")"
@@ -342,6 +351,30 @@ kill_switch_verb_checks() {
   stop_host
 }
 
+# repeated_delete_checks LABEL ENV...: under strict binding a DELETE of a path with no object removes the verbs left
+# there, for a caller who may manage them. An implicit-binding host over the same data leaves the object's verb behind.
+repeated_delete_checks() {
+  local p="$1" A M; shift
+  A="$(mint alice)"; M="$(mint mallory)"
+  local AH=(-H "Authorization: Bearer $A") MH=(-H "Authorization: Bearer $M")
+  local BASE=(RESTACT_CONSISTENCY=conditional)
+  say "[$p] a repeated DELETE at a path with no object"
+  start_host "${BASE[@]}" RESTACT_OBJECT_BINDING=strict "$@" || return 1
+  code "[$p] seed rdel" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/rdel"
+  code "[$p] deploy rdel:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+    "$B/act/modules?verb=rdel:wrun&kind=action&exec=public&object=allow&$WALL"
+  restart_keep "${BASE[@]}" RESTACT_OBJECT_BINDING=implicit "$@" || return 1
+  code "[$p] an implicit-binding delete removes the object" 204 "${AH[@]}" -X DELETE "$B/act/rdel"
+  code "[$p] ...and leaves its verb" 200 "${AH[@]}" "$B/act/rdel:wrun/code"
+  restart_keep "${BASE[@]}" RESTACT_OBJECT_BINDING=strict "$@" || return 1
+  code "[$p] a caller who does not manage the verb gets not-found" 404 "${MH[@]}" -X DELETE "$B/act/rdel"
+  code "[$p] ...and the verb stands" 200 "${AH[@]}" "$B/act/rdel:wrun/code"
+  code "[$p] the manager's DELETE succeeds" 204 "${AH[@]}" -X DELETE "$B/act/rdel"
+  code "[$p] ...and the verb is gone" 404 "${AH[@]}" "$B/act/rdel:wrun/code"
+  code "[$p] a further DELETE is not-found" 404 "${AH[@]}" -X DELETE "$B/act/rdel"
+  stop_host
+}
+
 # ledger_probe TOKEN OBJECT: as probe, with the script on stdin (a script may be larger than one argument).
 ledger_probe() { curl -gs -X POST -H "Authorization: Bearer $1" -H 'Content-Type: text/plain' --data-binary @- "$B/act/$2:wrun"; }
 
@@ -426,6 +459,8 @@ run_leg "iso-strict"       conditional        strict   RESTACT_ISOLATION=process
 run_leg "iso-atomic"       atomic-invocation  implicit RESTACT_ISOLATION=process
 kill_switch_verb_checks "kill-inproc"
 kill_switch_verb_checks "kill-iso" RESTACT_ISOLATION=process
+repeated_delete_checks "repeat-inproc"
+repeated_delete_checks "repeat-iso" RESTACT_ISOLATION=process
 ledger_checks "ledger-inproc"        conditional
 ledger_checks "ledger-inproc-atomic" atomic-invocation
 ledger_checks "ledger-iso"           conditional       RESTACT_ISOLATION=process

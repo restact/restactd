@@ -1,7 +1,7 @@
 # restact-sdk cheatsheet
 
 Verified against `sdk/rust/src/lib.rs`, `sdk/rust/Cargo.toml`, `examples/word-count-sdk`,
-`examples/summarize-sdk`. Crate version 0.1.0-rc.1, edition 2021, `rust-version = "1.88"`.
+`examples/summarize-sdk`. Crate version 0.1.0-rc.2, edition 2021, `rust-version = "1.88"`.
 
 ## Cargo features → worlds
 
@@ -155,7 +155,7 @@ componentizes the cdylib directly.
 
 A deploy refused `400 invalid-component` names the rejected wasm feature in `detail` (for example
 `exceptions proposal not enabled`). The host refuses exception handling, GC (including `externref`, which
-wasm-bindgen emits), wide arithmetic, threads and component-model async; build without them (no
+wasm-bindgen emits), wide arithmetic, threads, component-model async and component-model maps; build without them (no
 `-C target-feature=+exception-handling`, `+wide-arithmetic` or `+atomics`). It also refuses a component
 that compiles more than `RESTACT_MAX_COMPONENT_FUNCTIONS` functions (default 50,000) or flattens to more than
 2048 component instances, or declares a component-typed import; the detail names which limit fired and both

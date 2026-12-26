@@ -390,7 +390,7 @@ d = 0.0025 ms per byte       (fits.time_ms.d_bound_ms_per_byte; 0.0019 over the 
 For ordinary code `b` already includes the functions that come with the bytes, so use one of `b` and `f` for a component, not both. `b` and `d` are the largest of (value minus `a` or `c`) divided by bytes over the ordinary-code points above, so the line lies at or above each of them. It bounds those points, the code-heavy ones and the two runners, and nothing else.
 
 <!-- calibration:begin pastbound -->
-Every other measured shape the compiler accepts goes past the line. The worst rate of each family, as (peak minus `a`) divided by bytes (`past_bound`):
+These shape families go past the line. The worst rate of each, as (peak minus `a`) divided by bytes (`past_bound`):
 
 | Shape | Bytes per byte | At |
 |---|---:|---|

@@ -6,12 +6,12 @@ summary: >-
 ---
 # ADR-0044 — Runs-as-owner verbs (`?runs_as=owner`)
 
-Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): below a switch, a verb that does not run as its owner runs only code its owner wrote with full authority.
-Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): below a switch, a verb that does not run as its owner also runs only when its owner is the lender or the owner pinned for the edge that reached it.
+See also [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): below a switch, a verb that does not run as its owner runs only code its owner wrote with full authority.
+See also [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): below a switch, a verb that does not run as its owner also runs only when its owner is the lender or the owner pinned for the edge that reached it.
 
-Amended by [ADR-0152](0152-residency-storage-quota.md): stored bytes follow `$owner`, as the object count does; fuel and calls stay the caller's.
+See also [ADR-0152](0152-residency-storage-quota.md): stored bytes follow `$owner`, as the object count does; fuel and calls stay the caller's.
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): a verified delivery bills the owner's webhook account, and clearing `verify` from a verb that runs as its owner needs an explicit `runs_as`.
+See also [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): a verified delivery bills the owner's webhook account, and clearing `verify` from a verb that runs as its owner needs an explicit `runs_as`.
 
 
 ## Context
@@ -26,7 +26,7 @@ object in; lifecycle hooks (ADR-0039) already needed exactly this as a special c
 
 ## Decision
 
-A deploy-time, **callee-side opt-in**: `POST /v1/modules?…&runs_as=owner` (default `caller`;
+A deploy-time, **callee-side opt-in**: `POST /act/modules?…&runs_as=owner` (default `caller`;
 anything else `400`). A verb deployed with it executes with its **owner's authority** — setuid
 style: the owner, by deploying the flag, accepts that their code acts as them whenever policy
 admits an invocation.
@@ -37,7 +37,7 @@ compose, accessor dispatch, and both executor backends, since the worker runs th
 1. **Execute policy is checked against the REAL caller first** — who may *trigger* the verb is
    unchanged; the flag never widens reachability.
 2. Then the frame's principal becomes the synthesized owner principal — the same conservative
-   attenuation as lifecycle hooks (`registrant_principal`, now shared): the owning **subject
+   attenuation as lifecycle hooks (`registrant_principal`, shared): the owning **subject
    only**, no roles/scopes/groups/claims; an `anonymous` owner synthesizes the anonymous
    principal (a harmless no-op switch).
 3. The switched principal **threads down the whole subtree**: the identity capability reports the
@@ -49,8 +49,9 @@ compose, accessor dispatch, and both executor backends, since the worker runs th
    caller to bill, while a runs-as-owner invocation is still the caller's request — billing the
    owner would let any caller drain the owner's quota by hammering a public runs-as-owner verb
    (denial-of-wallet). Authority switches; cost does not.
-   *Amended 2026-10-27 by [ADR-0129](0129-object-count-quota.md) D1:* the object count is the
-   exception. An object created in a runs-as-owner frame counts against its `$owner`, the verb's
+   The object count is the exception
+   ([ADR-0129](0129-object-count-quota.md) D1). An object created in a runs-as-owner frame counts
+   against its `$owner`, the verb's
    owner, because the owner holds and can delete it. Fuel and calls stay the caller's.
 
 Discovery: the verb descriptor carries `runsAs: "owner"` (absent = caller); feature token
@@ -90,7 +91,7 @@ authority as the protocol's server-initiated norm.
 
 - Composes with ADR-0043: a dispatcher (`calls=*:accept`) → `<dest>:accept` (`runs_as=owner`),
   enforced inside the tree.
-- Lifecycle hooks' registrant synthesis is now the shared `registrant_principal` helper, also the
+- Lifecycle hooks' registrant synthesis is the shared `registrant_principal` helper, also the
   basis for registered schedules/subscriptions (ADR-0014's remainder).
 - Coverage: conformance `AUTHZ/RUNS-AS-OWNER` gated on `runs-as-owner` (both backends), plus the
   host's in-crate HTTP tests.

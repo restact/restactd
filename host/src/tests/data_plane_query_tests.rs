@@ -924,6 +924,8 @@ async fn a_delete_takes_cascade_refuse_in_any_encoding_and_repeated() {
     for be in backends() {
         let fx = Fx::new(be.store.clone(), Cfg::default());
         let _s = be.scratch(&fx.root);
+        // Keeps one row under the scratch tag, which its cleanup requires.
+        fx.make(&fx.p("keep"), r#"{"v":"1"}"#).await;
         for (i, q) in ["_cascade=refuse", "%5Fcascade=refuse", "_cascade=%72efuse", "_cascade=refuse&_cascade=refuse"]
             .into_iter()
             .enumerate()
@@ -1163,24 +1165,26 @@ async fn cascade_is_refused_on_every_verb_property_and_method() {
 
 /// The request alone decides, so a caller with no authority over the verb learns nothing from the answer.
 #[tokio::test]
-async fn cascade_on_a_verb_property_is_refused_alike_whatever_is_at_the_route() {
+async fn a_parameter_on_a_verb_property_is_refused_alike_whatever_is_at_the_route() {
     for be in backends() {
         let fx = Fx::new(be.store.clone(), Cfg::default());
         let _s = be.scratch(&fx.root);
         let (route, absent) = (fx.p("obj:go"), fx.p("none:go"));
         for p in fx.verb_with_history(&route).await {
-            let here = fx.property(&p, &route, "?_cascade=refuse", Some(&fx.bob)).await;
-            let there = fx.property(&p, &absent, "?_cascade=refuse", Some(&fx.bob)).await;
-            let what = format!("[{}] {} {}", be.name, p.method, p.property);
-            assert_eq!(here.status, StatusCode::BAD_REQUEST, "{what}: {}", here.body);
-            assert_eq!(here.shape(&route), there.shape(&absent), "{what}");
+            for q in ["?_cascade=refuse", "?zz=1", "?access_token=x"] {
+                let here = fx.property(&p, &route, q, Some(&fx.bob)).await;
+                let there = fx.property(&p, &absent, q, Some(&fx.bob)).await;
+                let what = format!("[{}] {} {}{q}", be.name, p.method, p.property);
+                assert_eq!(here.status, StatusCode::BAD_REQUEST, "{what}: {}", here.body);
+                assert_eq!(here.shape(&route), there.shape(&absent), "{what}");
+            }
         }
     }
 }
 
 /// What the credential alone decides is answered first, as on an object path.
 #[tokio::test]
-async fn cascade_on_a_verb_property_keeps_the_refusals_of_the_credential() {
+async fn a_parameter_on_a_verb_property_keeps_the_refusals_of_the_credential() {
     for be in backends() {
         let fx = Fx::new(be.store.clone(), Cfg::default());
         let _s = be.scratch(&fx.root);
@@ -1195,41 +1199,143 @@ async fn cascade_on_a_verb_property_keeps_the_refusals_of_the_credential() {
             ("read-only grant", Some(reader.as_str()), StatusCode::FORBIDDEN),
         ] {
             for p in &requests {
-                let what = format!("[{}] {who} {} {}", be.name, p.method, p.property);
-                let reads = matches!(p.method, "GET" | "HEAD");
-                let with = fx.property(p, &route, "?_cascade=refuse", tok).await;
-                if reads && who != "sub-token" {
-                    assert_eq!(with.status, StatusCode::BAD_REQUEST, "{what}: {}", with.body);
-                    continue;
+                for q in ["?_cascade=refuse", "?zz=1", "?access_token=x"] {
+                    let what = format!("[{}] {who} {} {}{q}", be.name, p.method, p.property);
+                    let reads = matches!(p.method, "GET" | "HEAD");
+                    let with = fx.property(p, &route, q, tok).await;
+                    if reads && who != "sub-token" {
+                        assert_eq!(with.status, StatusCode::BAD_REQUEST, "{what}: {}", with.body);
+                        continue;
+                    }
+                    let plain = fx.property(p, &route, "", tok).await;
+                    assert_eq!(plain.status, status, "{what}: control: {}", plain.body);
+                    assert_eq!(with.shape(&route), plain.shape(&route), "{what}");
                 }
-                let plain = fx.property(p, &route, "", tok).await;
-                assert_eq!(plain.status, status, "{what}: control: {}", plain.body);
-                assert_eq!(with.shape(&route), plain.shape(&route), "{what}");
             }
         }
         assert_eq!(fx.verb_snapshot(&route).await, before, "[{}]", be.name);
     }
 }
 
-/// Only the exact name is the parameter, `OPTIONS` reads no query, and a nested path is not addressable.
+/// `OPTIONS` reads no query, a nested path is not addressable, and an empty query carries no parameter.
 #[tokio::test]
-async fn what_is_not_the_cascade_parameter_answers_as_before_on_a_verb_property() {
+async fn what_carries_no_judged_parameter_answers_as_before_on_a_verb_property() {
     for be in backends() {
         let fx = Fx::new(be.store.clone(), Cfg::default());
         let _s = be.scratch(&fx.root);
         let route = fx.p("obj:go");
         fx.verb_with_history(&route).await;
         for (method, rest, status) in [
-            ("GET", format!("{route}/meta?cascade=refuse"), StatusCode::OK),
-            ("GET", format!("{route}/meta?_Cascade=refuse"), StatusCode::OK),
-            ("GET", format!("{route}/meta?%255Fcascade=refuse"), StatusCode::OK),
-            ("GET", format!("{route}/meta?zz=_cascade"), StatusCode::OK),
+            ("GET", format!("{route}/meta?"), StatusCode::OK),
+            ("GET", format!("{route}/meta?&&"), StatusCode::OK),
             ("OPTIONS", format!("{route}/code?_cascade=refuse"), StatusCode::NO_CONTENT),
+            ("OPTIONS", format!("{route}/code?zz=1"), StatusCode::NO_CONTENT),
+            ("OPTIONS", format!("{route}/meta?access_token=x"), StatusCode::NO_CONTENT),
             ("DELETE", format!("{route}:in/code?_cascade=refuse"), StatusCode::NOT_IMPLEMENTED),
+            ("DELETE", format!("{route}:in/code?zz=1"), StatusCode::NOT_IMPLEMENTED),
         ] {
             let r = fx.req(method, &rest, Some(&fx.alice)).await;
             assert_eq!(r.status, status, "[{}] {method} {rest}: {}", be.name, r.body);
         }
         fx.verb_snapshot(&route).await;
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Any other name on a verb property: refused too, since no property defines a parameter (restactd#2576).
+// ---------------------------------------------------------------------------------------------
+
+/// A query, and the one name the refusal reports: an `access_token` or `_` name first, else the first sent.
+const UNKNOWN_QUERIES: [(&str, &str); 17] = [
+    ("zz=1", "zz"),
+    ("zz", "zz"),
+    ("%7A%7a=1", "zz"),
+    ("input=x", "input"),
+    ("raw=1", "raw"),
+    ("access_token=s3cr3t", "access_token"),
+    ("access%5Ftoken=s3cr3t", "access_token"),
+    ("_x=1", "_x"),
+    ("%5Fx=1", "_x"),
+    ("cascade=refuse", "cascade"),
+    ("_Cascade=refuse", "_Cascade"),
+    ("%255Fcascade=refuse", "%5Fcascade"),
+    ("zz=_cascade", "zz"),
+    ("zz=1&yy=2", "zz"),
+    ("zz=1&access_token=s3cr3t", "access_token"),
+    ("_x=1&access_token=s3cr3t", "_x"),
+    ("access_token=s3cr3t&_cascade=refuse", "access_token"),
+];
+
+/// Without the parameter each request answers as its row says, so the refusal is the parameter's.
+#[tokio::test]
+async fn an_unknown_name_is_refused_on_every_verb_property_and_method() {
+    for be in backends() {
+        let fx = Fx::new(be.store.clone(), Cfg::default());
+        let _s = be.scratch(&fx.root);
+        let route = fx.p("obj:go");
+        let requests = fx.verb_with_history(&route).await;
+        let before = fx.verb_snapshot(&route).await;
+        for p in &requests {
+            for (q, name) in UNKNOWN_QUERIES {
+                let what = format!("[{}] {} {}?{q}", be.name, p.method, p.property);
+                let r = fx.property(p, &route, &format!("?{q}"), Some(&fx.alice)).await;
+                if p.method == "HEAD" {
+                    assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_REQUEST, ""), "{what}");
+                } else {
+                    assert_names(&r, name, &what);
+                    assert!(!r.body.contains("s3cr3t"), "{what} echoes the value: {}", r.body);
+                }
+            }
+            assert_eq!(fx.verb_snapshot(&route).await, before, "[{}] {} {}", be.name, p.method, p.property);
+        }
+        for p in &requests {
+            let r = fx.property(p, &route, "", Some(&fx.alice)).await;
+            assert_eq!(r.status, p.plain, "[{}] {} {}: {}", be.name, p.method, p.property, r.body);
+        }
+    }
+}
+
+/// A client that sends `_cascade` here meant the object, so the detail says where the parameter belongs.
+#[tokio::test]
+async fn the_refusal_of_cascade_on_a_verb_property_points_to_the_object() {
+    let be = backends().remove(0);
+    let fx = Fx::new(be.store.clone(), Cfg::default());
+    let _s = be.scratch(&fx.root);
+    let route = fx.p("obj:go");
+    for p in fx.verb_with_history(&route).await.iter().filter(|p| p.method != "HEAD") {
+        let r = fx.property(p, &route, "?_cascade=refuse", Some(&fx.alice)).await;
+        let detail = r.json()["detail"].as_str().unwrap_or("").to_string();
+        assert!(detail.contains("only the DELETE of an object takes it"), "{} {}: {detail}", p.method, p.property);
+    }
+}
+
+/// An empty name, bytes that are not UTF-8, a stray `%` and a control character are names like any other.
+#[tokio::test]
+async fn an_odd_name_on_a_verb_property_is_refused_and_named() {
+    let be = backends().remove(0);
+    let fx = Fx::new(be.store.clone(), Cfg::default());
+    let _s = be.scratch(&fx.root);
+    let route = fx.p("obj:go");
+    fx.verb_with_history(&route).await;
+    for (q, name, shown) in [
+        ("=x", "", ""),
+        ("=", "", ""),
+        ("%FF=1", "\u{FFFD}", "\\u{fffd}"),
+        ("%zz=1", "%zz", "%zz"),
+        ("a%01b=1", "a\u{1}b", "a\\u{1}b"),
+        ("%C3%A9=1", "\u{e9}", "\\u{e9}"),
+    ] {
+        for (method, property) in [("GET", "meta"), ("GET", "code"), ("DELETE", "code"), ("PUT", "code")] {
+            let what = format!("{method} {property}?{q}");
+            let r = fx.req(method, &format!("{route}/{property}?{q}"), Some(&fx.alice)).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}: {}", r.body);
+            let j = r.json();
+            let detail = j["detail"].as_str().unwrap_or("");
+            assert!(detail.contains(&format!("'{shown}'")), "{what}: {detail}");
+            // `PUT …/code` escapes the name here too, as `POST /act/modules` does.
+            let source = if method == "PUT" { shown } else { name };
+            assert_eq!(j["errors"][0]["source"]["parameter"], source, "{what}: {}", r.body);
+        }
+    }
+    fx.verb_snapshot(&route).await;
 }

@@ -286,7 +286,7 @@ is_outcome() { [ "$(sched_field "$1" "$2" .lastOutcome)" = "$3" ]; }
 job_src() { printf 'function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.set("v","%s"); return "%s"; }' "$1" "$1"; }
 
 c17_firings() {
-  local p="$1" sid n1 n2 uid
+  local p="$1" sid n1 n2 uid want src
   say "[$p] C17 schedule and subscription firings"
   put_obj "$A" "$p-j"
   dep "$A" "$p-j:run" "kind=action&exec=owner" "$(job_src alice-v1)"; share "$A" "$p-j:run" bob
@@ -311,13 +311,23 @@ c17_firings() {
   poll_until "[$p] the replaced target's delivery is an error" is_outcome subscriptions "$uid" error
   [ "$(sched_field subscriptions "$uid" .lastError.code)" = unavailable ] && ok "[$p] with code unavailable" || bad "[$p] lastError: $(sched_field subscriptions "$uid" .lastError)"
   curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/subscriptions/$uid"
-  # A delegated write of the target: skipped as delegation-bound.
-  put_obj "$A" "$p-j3"; dep "$A" "$p-j3:run" "kind=action&exec=owner" "$(job_src alice-v1)"
-  sid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-j3:run\",\"intervalSeconds\":1}" "$B/act/schedules" | jq -r .id)"
-  poll_until "[$p] control: it fires" is_outcome schedules "$sid" ok
-  delegate; putcode "$DT" "$p-j3:run" "$(job_src agent-v2)"
-  poll_until "[$p] a delegated write of the target is skipped" is_outcome schedules "$sid" skipped
-  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/schedules/$sid"
+  # A delegated write of the target: skipped as delegation-bound, by the worker under isolation. A skip leaves the failure
+  # count alone: still 0 after a success, and not reset after a failure.
+  for want in ok error; do
+    if [ "$want" = ok ]; then src="$(job_src alice-v1)"; else src='function invoke(i){ throw new Error("boom"); }'; fi
+    put_obj "$A" "$p-j3$want"; dep "$A" "$p-j3$want:run" "kind=action&exec=owner" "$src"
+    sid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-j3$want:run\",\"intervalSeconds\":1}" "$B/act/schedules" | jq -r .id)"
+    poll_until "[$p] control: it fires ($want)" is_outcome schedules "$sid" "$want"
+    [ "$want" = ok ] || { [ "$(sched_field schedules "$sid" .lastError.code)" = script-error ] && ok "[$p] ... from its own code" || bad "[$p] lastError: $(sched_field schedules "$sid" .lastError)"; }
+    delegate; putcode "$DT" "$p-j3$want:run" "$(job_src agent-v2)"
+    poll_until "[$p] after $want, a delegated write of the target is skipped" is_outcome schedules "$sid" skipped
+    [ "$(sched_field schedules "$sid" .lastError.code)" = delegation-bound ] && ok "[$p] with code delegation-bound" || bad "[$p] lastError: $(sched_field schedules "$sid" .lastError)"
+    n1="$(sched_field schedules "$sid" .consecutiveFailures)"
+    if [ "$want" = ok ]; then [ "$n1" = 0 ]; else [ "$n1" -ge 1 ] 2>/dev/null; fi \
+      && ok "[$p] and the skip left the failure count at $n1" || bad "[$p] the skip moved the failure count: $n1 after $want"
+    [ "$(prop "$A" "$p-j3$want" v)" != agent-v2 ] && ok "[$p] the delegated code never ran" || bad "[$p] the delegated code ran under the firing"
+    curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/act/schedules/$sid"
+  done
 }
 
 # ---- reach (restactd#2156): lent authority reaches only owners its lender chose ----------------------------------

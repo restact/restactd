@@ -132,6 +132,31 @@ wantnot "a candidate never advertises :0.1" "restactd:0.1 "
 wantnot "a candidate never advertises :full" "restactd:full"
 hasre 'pre-?release|candidate|release candidate' && ok "a candidate's notes say it is a prerelease" || bad "a candidate's notes never say it is a prerelease"
 
+# ---- a changelog that does not fit on a GitHub Release page (at most 125,000 characters) ---------------
+long_repo() { # NAME ADDED-LINES CHANGED-LINES -> a candidate repo with that many long entries per section
+  R="$(fx_repo "$TMP" "$1" 0.1.0-rc.1 rc)"
+  {
+    printf '# Changelog\n\n## [Unreleased]\n\nFIXTURE-INTRO text.\n\n### Upgrading\n\n- FIXTURE-UPGRADE step.\n\n### Changed\n\n'
+    awk -v n="$3" 'BEGIN { for (i = 1; i <= n; i++) printf "- FIXTURE-CHANGED-%d %0900d\n", i, 0 }'
+    printf '\n### Added\n\n'
+    awk -v n="$2" 'BEGIN { for (i = 1; i <= n; i++) printf "- FIXTURE-ADDED-%d %0900d\n", i, 0 }'
+    printf '\n### Fixed\n\n- FIXTURE-FIXED entry.\n'
+  } > "$R/CHANGELOG.md"
+  notes "$R" --tag v0.1.0-rc.1 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
+}
+long_repo long 100 40
+[ "$RC" -eq 0 ] && ok "a changelog over the page limit exits 0" || bad "a changelog over the page limit exits 0" "rc=$RC stderr=[$ERR]"
+[ "${#OUT}" -lt 125000 ] && ok "the page stays under GitHub's limit" || bad "the page stays under GitHub's limit" "${#OUT} bytes"
+wantnot "the longest section leaves the page" "FIXTURE-ADDED-1 "
+want    "its heading stays" "### Added"
+want    "and links to the changelog at the tag" "https://github.com/restact/restactd/blob/v0.1.0-rc.1/CHANGELOG.md"
+for s in FIXTURE-INTRO FIXTURE-UPGRADE "FIXTURE-CHANGED-40 " FIXTURE-FIXED "## Downloads"; do want "the rest stays on the page: $s" "$s"; done
+long_repo fits 20 20
+want    "a changelog that fits is printed whole" "FIXTURE-ADDED-20 "
+wantnot "and has no link in place of a section" "blob/v0.1.0-rc.1/CHANGELOG.md"
+long_repo both 150 150
+[ "$RC" -eq 1 ] && [ -z "$OUT" ] && ok "a changelog still too long without its longest section is refused" || bad "a changelog still too long without its longest section is refused" "rc=$RC, ${#OUT} bytes on stdout"
+
 # ---- the WebAssembly runner pair ------------------------------------------------------------------
 R="$(fx_repo "$TMP" wasm 0.1.0 final)"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"

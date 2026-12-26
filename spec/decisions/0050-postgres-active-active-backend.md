@@ -2,22 +2,25 @@
 status: accepted
 amends: [19]
 summary: >-
-  An optional postgres Cargo feature, selected by RESTACT_DATABASE_URL, lets N stateless nodes share one PostgreSQL: a Store impl plus Coordinator (advisory-lock write exclusion, LISTEN/NOTIFY, single-fire claims) and SharedState (idempotency, operations, quota) seams. Fails safe on TLS; unset is byte-identical to today.
+  An optional postgres Cargo feature, selected by RESTACT_DATABASE_URL, lets N stateless nodes share one PostgreSQL: a Store impl plus Coordinator (advisory-lock write exclusion, LISTEN/NOTIFY, single-fire claims) and SharedState (idempotency, operations, quota) seams. Fails safe on TLS; unset, the host behaves as one built without it.
 ---
 # ADR-0050 — Optional PostgreSQL backend for active-active horizontal scaling
 
-Amended by [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md): verb management writes take a cluster-wide lock and re-read the committed row (the control-plane bullet below still describes convergence).
+See also [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md): verb management writes take a cluster-wide lock and re-read the committed row (the control-plane bullet below describes convergence).
 
-Amended by [ADR-0016](0016-persistence-content-addressed-store.md) (2026-11-21 amendment): the reconcile also re-reads the code of each fenced record.
+See also [ADR-0016](0016-persistence-content-addressed-store.md): the reconcile also re-reads the code of each fenced record.
 
-Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
-Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
-Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `event_log` carries an `onDelete`'s pre-delete read set, cleared after `RESTACT_PG_RETENTION_SECS` (migration 0016).
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the webhook replay guard joins the shared state.
-Amended by [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md) (2026-11-24): the `put_attrs_batch` contract is all or nothing on any error it returns, on every store; atomic across a crash only where the backend says so (PostgreSQL's transaction does, the filesystem store does not).
+See also [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
 
-Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0015_event_prune_mark_deletion.sql`), so a resume's gap reflects only events after the topic's last deletion (no gap carries `missed` since ADR-0169).
+See also [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
 
+See also [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `event_log` carries an `onDelete`'s pre-delete read set, cleared after `RESTACT_PG_RETENTION_SECS` (migration 0016).
+
+See also [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the webhook replay guard joins the shared state.
+
+See also [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md): the `put_attrs_batch` contract is all or nothing on any error it returns, on every store; atomic across a crash only where the backend says so (PostgreSQL's transaction does, the filesystem store does not).
+
+See also [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0015_event_prune_mark_deletion.sql`), so a resume's gap reflects only events after the topic's last deletion (no gap carries `missed`, ADR-0169).
 
 ## Context
 
@@ -46,7 +49,7 @@ that are correct in one process break under N:
 6. **Quota** — `Quotas.usage` is an in-memory `HashMap`; with N nodes the effective cumulative cap
    is N× the configured one.
 
-The single durable seam today is `trait Store` ([ADR-0016]), with `MemStore`/`FsStore` impls.
+The single durable seam in one process is `trait Store` ([ADR-0016]), with `MemStore`/`FsStore` impls.
 
 We want one dependency, genuinely cloud-agnostic, and locally testable. **PostgreSQL** collapses all
 six concerns into one well-understood service available as a managed offering on every cloud
@@ -56,22 +59,22 @@ six concerns into one well-understood service available as a managed offering on
 
 Add an **optional, feature-gated PostgreSQL backend** (`postgres` Cargo feature; default build gains
 zero dependencies) selected at runtime by `RESTACT_DATABASE_URL`. When unset, behavior is
-**byte-identical** to today — this is a *secondary* backend, not a replacement. The smallest
+**byte-identical** to a build without it — this is a *secondary* backend, not a replacement. The smallest
 correct set of seams is **two new traits plus a `Store` impl**, each with an
-in-process default that reproduces today's behavior:
+in-process default that keeps the single-node behavior:
 
 ### Seam (A): `PgStore: Store`
 
-Postgres implements the existing `Store` trait, so all current call sites
-(`WasmtimeExecutor::new(store)`, `RegState::from_env(store)`, `EventBus`) keep working unchanged.
-The `objects.json` path index is unnecessary on PG — `list_objects` is `SELECT object_path FROM
+Postgres implements the existing `Store` trait, so all call sites
+(`WasmtimeExecutor::new(store)`, `RegState::from_env(store)`, `EventBus`) work unchanged.
+The `objects.log` path index is unnecessary on PG — `list_objects` is `SELECT object_path FROM
 object_attrs` (the FS index existed only because state filenames are path hashes).
 
 ### Seam (B): `Coordinator` (new)
 
-The genuinely-distributed concerns that are *not* behind `Store` today: distributed write locks +
+The genuinely-distributed concerns that are *not* behind `Store`: distributed write locks +
 atomic write-set commit, cross-node publish, schedule single-fire claim, and subscription-fire
-dedupe. The in-process default is exactly today's striped locks + a no-op cross-node path; the PG
+dedupe. The in-process default is striped locks + a no-op cross-node path; the PG
 impl uses session-scoped `pg_advisory_lock` (not `pg_advisory_xact_lock`, see the mechanism table) and `LISTEN`/`NOTIFY`. The three write paths
 (`persist_object_data`, `persist_atomic`, `buffer_foreign_set`) are refactored to commit through a
 single `Coordinator` entry point so the lock+transaction discipline lives in one place — the PG impl
@@ -79,7 +82,7 @@ then runs the whole write set in **one transaction**.
 
 ### Seam (C): `SharedState` (new)
 
-Idempotency single-flight, async operations, and quota tallies. Default impl = today's `BoundedMap`s
+Idempotency single-flight, async operations, and quota tallies. Default impl = `BoundedMap`s
 + `Quotas` HashMap; PG impl = rows. Kept separate from `Coordinator` for clarity; the two always
 co-vary (both in-process or both PG), so one branch selects them together (`select_fs_coordinator` in `boot.rs` for the Fs side; the cross-process Fs coordinator is [ADR-0072](0072-cross-process-write-coordination.md)).
 
@@ -124,7 +127,7 @@ pin the calling thread forever (the server `statement_timeout` should fire first
 
 ### Driver
 
-`sqlx 0.8` with `tls-rustls` — preserving the deliberately **C-free** auth/crypto posture
+`sqlx` 0.9 with `tls-rustls` — preserving the deliberately **C-free** auth/crypto posture
 ([ADR-0026]'s `jsonwebtoken rust_crypto` + `ureq` rustls) — chosen for `PgListener`
 (auto-reconnecting LISTEN), compile-checked embedded migrations, and a built-in pool. The LISTEN
 connection is held separately from the query pool.
@@ -134,7 +137,7 @@ connection is held separately from the query pool.
 - **The multi-key atomic-invocation commit is atomic + isolated on PG.** The whole write set
   commits in one `sqlx` transaction (`Store::put_attrs_batch`), so a crash mid-commit rolls the
   set back (all-or-nothing) and a reader on another node sees only the pre- or post-commit state,
-  never a torn subset — the cross-node isolation the per-key autocommit path lacked. The
+  never a torn subset — the cross-node isolation a per-key autocommit path lacks. The
   reload→revalidate runs under the keys' session advisory locks (cross-node write exclusion), so
   two writers of the same set can't interleave (no lost update). The default `conditional` level
   stays per-key last-writer-wins (one short write per key). Note this is *write-set* atomicity +
@@ -167,13 +170,13 @@ connection is held separately from the query pool.
   design (the cross-node lost-update guarantee); `statement_timeout` bounds the worst case.
 - **Bounded growth is mandatory.** Postgres rows lose the `BoundedMap` FIFO cap, reintroducing the
   unbounded-table DoS unless a background prune job runs: idempotency keys + settled ops are
-  pruned by `RESTACT_PG_RETENTION_SECS`; the `event_log` is bounded on every insert (see the
-  2026-10-27 amendment below); and subscription claim state is one cursor per subscription, bounded
-  by the registration quota, so it needs no prune (2026-10-27 amendment, restact#683). The prune is **leader-elected** (a
+  pruned by `RESTACT_PG_RETENTION_SECS`; the `event_log` is bounded on every insert (see
+  *The `event_log` is bounded at every insert*, below); and subscription claim state is one cursor per subscription, bounded
+  by the registration quota, so it needs no prune (*One claim cursor per subscription*, below). The prune is **leader-elected** (a
   `pg_try_advisory_lock` per tick) so exactly one node scans/deletes per interval, not N×. The
   predicate columns are indexed. These are part of the backend, not optional.
 - **Quota overshoot widens to cluster scale.** The cap stays a *cumulative circuit breaker*
-  (`quota.rs`'s soft-cap stance), now bounded by cluster-wide in-flight rather than per-node — a
+  (`quota.rs`'s soft-cap stance), bounded by cluster-wide in-flight rather than per-node — a
   larger but still-bounded overshoot, not a hard rate limit. The cross-node usage read fails **open**
   on a DB error (a blip opens the breaker rather than blocking everyone), logged with a greppable
   `restact.pg.quota read_failed fail_open=true` marker. Under `RESTACT_ISOLATION=process` the parent
@@ -225,7 +228,7 @@ every `RESTACT_PG_RESYNC_INTERVAL_SECS` (default 60, 1 to 86400; anything else, 
 refused at startup, there is no off switch). A tick reads the deployments table once, plus one
 indexed single-row read per in-memory entry the table lacks, plus the code blob of a record whose
 code changed since the node indexed it or whose entry is fenced because its code could not be read
-(ADR-0016, 2026-11-21 amendment). It also heals a failed `pg_notify` or a failed
+(ADR-0016). It also heals a failed `pg_notify` or a failed
 single-route reload.
 
 Rules that make a reconcile safe:
@@ -239,11 +242,10 @@ Rules that make a reconcile safe:
   reconcile holding it can have read the store before the removal; so a read older than the removal
   cannot re-add the verb. With the lock free no tombstone is kept, and tombstones are discarded at the start of the next reconcile. The
   operator reset holds the lock across the registry clear and the store wipe, so no reconcile
-  interleaves between them, and the clear records no tombstones. *Amended 2026-11-07 (restact#1177,
-  approved by Nathan):* a management write inside its cluster-locked section refreshes its own held
-  key with a local write that takes no reconcile mutex (ADR-0108 D11, amended), so "no reconcile
-  interleaves" has one PostgreSQL exception: such a write can land between the reset's registry clear
-  and its store wipe. The next resync heals that window.
+  interleaves between them, and the clear records no tombstones. A management write inside its cluster-locked section refreshes its own held
+  key with a local write that takes no reconcile mutex (ADR-0108 D11). The reset waits
+  for every such write on its node before it clears the registry, so none lands between the clear and
+  the store wipe.
 - A verb that is in the store is never dropped: each drop candidate is re-checked against the
   store with an indexed single-row read. Native defaults are never candidates.
 - A record that stays unindexable is logged once, not at every tick.
@@ -255,23 +257,23 @@ Rules that make a reconcile safe:
 - The default and `FsStore`/`MemStore` paths are untouched (feature-gated, env-selected); the
   existing suites stay green on both executor backends, and a single PG node passes conformance +
   spike-smoke.
-- **Process isolation composes with the backend (Phase 8).** Under `RESTACT_ISOLATION=process` the per-request
+- **Process isolation composes with the backend.** Under `RESTACT_ISOLATION=process` the per-request
   worker subprocess inherits `RESTACT_DATABASE_URL` and re-opens the SAME database (a small,
   migration-skipping pool — the parent migrated; no prune loop or event transport, which the parent
   owns), so a worker's `object.set`/`set-at` commits serialize cluster-wide through the same advisory
-  locks instead of per-process ones, and isolation no longer needs a data dir. Worker quota stays
+  locks instead of per-process ones, and isolation needs no data dir. Worker quota stays
   ephemeral (`RESTACT_QUOTA_*` is stripped; the parent debits the reported fuel), and worker-published
-  events are captured and republished by the parent as before.
+  events are captured and republished by the parent.
 - The `Coordinator`/`SharedState` seams are reusable injection points: a future Redis/etcd or other
   coordinator could implement them without touching the protocol layer (the `Executor`-seam precedent).
 - `scripts/postgres-test.sh` runs two nodes against one Postgres and asserts the six fixes.
 
-**Amendment (2026-10-20, restact#477).** A binary built without the `postgres` feature that is given
+**A binary without the feature refuses the variable.** A binary built without the `postgres` feature that is given
 `RESTACT_DATABASE_URL` refuses to start (`fatal:` on `restact.boot`, exit 1). An operator who set the
 variable asked for the shared store, and a fallback to the filesystem or memory store would run N
 isolated nodes that silently disagree. Unset stays byte-identical to a build without the feature.
 
-**Amendment (2026-10-27, restact#595, restact#618): registrations converge exactly.** On PostgreSQL
+**Registrations converge exactly.** On PostgreSQL
 a schedule or subscription deleted on a peer must not fire once the delete has returned. The rule:
 
 - Each firing reads its registration row by primary key just before it starts, and fails closed
@@ -281,15 +283,15 @@ a schedule or subscription deleted on a peer must not fire once the delete has r
 - A reload holds the live table's write lock across the store read, so it cannot drop a
   registration created while it ran.
 
-**Amendment (2026-10-27, restact#669): the `event_log` is bounded at every insert.** The
-prune-based bound above left the log unbounded between ticks. The rule now:
+**The `event_log` is bounded at every insert.** A bound kept only by the prune would leave the log
+unbounded between ticks, so:
 
 - Every publish runs the plpgsql function `restact_event_append` as one statement. It locks the
   single row of `event_log_ledger`, deletes the oldest events until the new one fits both bounds,
   inserts the event, updates the ledger, sends the `NOTIFY` and returns the seq. The lock is taken
   before the seq is allocated, so seq order is commit order and delivery never skips a late commit.
 - `RESTACT_PG_EVENT_LOG_MAX_BYTES` (default 64 MiB, counted as the in-memory ring counts) and
-  `RESTACT_PG_EVENT_LOG_CAP` (default 10000, now a hard row cap) both hold at every insert, so the
+  `RESTACT_PG_EVENT_LOG_CAP` (default 10000, a hard row cap) both hold at every insert, so the
   log never exceeds `max(bytes, newest event)`. Boot refuses a byte bound below the largest verb
   event, and refuses junk, `0` or a value above `i64::MAX` for either variable, naming it.
 - `event_prune_marks` records, per topic (keyed by the SHA-256 of the topic), the highest trimmed
@@ -298,17 +300,17 @@ prune-based bound above left the log unbounded between ticks. The rule now:
   folding the overflow raises a floor that gaps every resume below it, which can only be a false
   gap, never silence.
 - Replay signals a `gap` when the rows a cursor needs were trimmed, when a node catches up below the
-  trim point, and when a replay query fails (no gap carries `missed`, the replay gap included: see ADR-0169 "A lag gap carries no count", accepted 2026-11-18). The
+  trim point, and when a replay query fails (no gap carries `missed`, the replay gap included: see ADR-0169 "A lag gap carries no count"). The
   gap reaches a subscriber even when the topic's object was deleted or became unreadable.
 - `reset` / `wipe_all` locks the ledger row, truncates `event_log`, the marks and
-  `subscription_cursors`, and zeroes the ledger; the seq still survives. On PostgreSQL a reset then
+  `subscription_cursors`, and zeroes the ledger; the seq survives. On PostgreSQL a reset then
   gives a pre-reset cursor a `gap`; the in-memory and filesystem buses are unchanged.
-- The leader prune no longer touches `event_log`. Migration `0010_event_log_bounds.sql`. Nodes should share the same bounds:
+- The leader prune does not touch `event_log`. Migration `0010_event_log_bounds.sql`. Nodes should share the same bounds:
   each publish applies its own node's values.
 
-**Amendment (2026-10-27, restact#683, restact#220): one claim cursor per subscription.** The
-per-event `subscription_fires` markers grew between prune ticks with every claim, including read-gate
-skips, which no quota meters. Each subscription now has one cursor in `subscription_cursors`, created
+**One claim cursor per subscription.** A
+marker per event would grow between prune ticks with every claim, including read-gate
+skips, which no quota meters. Each subscription has one cursor in `subscription_cursors`, created
 at the log head with the registration and removed with it (`ON DELETE CASCADE`). A node claims an
 event by advancing the cursor and wins only when the cursor was below the event's seq. So a
 subscription is delivered or skipped at most once per event and in seq order across the cluster; once
@@ -320,7 +322,7 @@ connected, so a node attempts only events published after it connected and a res
 published before it. Cross-node replay (`Last-Event-ID`, first-subscribe replay) still comes from
 `event_log`. Delivery is live-only on every backend. Mem and Fs are unchanged.
 
-**Amendment (2026-12-21, restactd#2230): a claim that could not be made is not one in flight.**
+**A claim that could not be made is not one in flight.**
 `409` `request-in-flight` tells a client that another run holds its key or delivery and will run at most
 once, so a node answers it only when it knows that. A failed statement or an exhausted race in
 `idem_claim` and `webhook_claim`, and a webhook start that fails or finds its row gone, answer

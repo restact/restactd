@@ -330,7 +330,7 @@ pub enum Invocation {
         /// A caller can pass it back as `if_match` (ADR-0108 D8).
         etag: Option<String>,
         /// The `Restact-Warning` members this client knows.
-        warnings: Vec<crate::warning::AccessorReadBoundary>,
+        warnings: Vec<crate::warning::Warning>,
         /// The response body exactly as received; `body` is `null` for a non-JSON, non-UTF-8 body.
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
@@ -585,7 +585,7 @@ impl HostClient {
         if let Some(mask) = read_mask {
             params.push(("readMask", mask.to_string()));
         }
-        // `object-listing-prefix` (ADR-0028 amendment L10): the head, form-encoded.
+        // `object-listing-prefix` (ADR-0028 L10): the head, form-encoded.
         if let Some(prefix) = prefix {
             params.push(("prefix", prefix.to_string()));
         }

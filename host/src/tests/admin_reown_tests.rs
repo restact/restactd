@@ -2474,7 +2474,8 @@ async fn reown_audit_line_is_written_when_the_response_is_dropped() {
     headers.insert(header::AUTHORIZATION, format!("Bearer {}", fx.op).parse().unwrap());
     headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
     let body = Bytes::from(json!({"from": "bob", "to": "alice", "path": fx.acme, "subtree": true}).to_string());
-    let mut fut = Box::pin(crate::admin_reown::admin_reown(State(fx.st.clone()), headers, body));
+    let mut fut =
+        Box::pin(crate::admin_reown::admin_reown(State(fx.st.clone()), headers, crate::http_util::RequestBody(body)));
     let started = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         tokio::select! {
             _ = &mut fut => panic!("the handler finished while its store write was gated"),
@@ -2518,7 +2519,7 @@ async fn reown_audit_line_escapes_bidi_and_format_characters_in_the_path() {
     headers.insert(header::AUTHORIZATION, format!("Bearer {}", fx.op).parse().unwrap());
     headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
     let body = Bytes::from(json!({"from": "bob", "to": "alice", "path": crafted, "subtree": true}).to_string());
-    let _ = crate::admin_reown::admin_reown(State(fx.st.clone()), headers, body).await;
+    let _ = crate::admin_reown::admin_reown(State(fx.st.clone()), headers, crate::http_util::RequestBody(body)).await;
     let lines = audit_lines(&layer);
     assert_eq!(
         lines.len(),
@@ -3043,7 +3044,7 @@ async fn reown_under_coupled_implicit_cases() {
     );
 }
 
-// ---- ADR-0148 cell 5 (restactd#252): the object ETag covers `$owner` ---------------------------
+// ---- ADR-0148, `etag_policy_tests` cell 5 (restactd#252): the object ETag covers `$owner` ------
 
 /// Reassigning a public-read object's `$owner` from alice to carol moves bob's tag, and the new
 /// owner's `PUT` with the pre-move tag is `412`, then succeeds with a fresh tag. Fails today: the

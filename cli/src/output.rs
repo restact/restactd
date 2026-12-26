@@ -27,6 +27,18 @@ fn is_line_unsafe(c: char) -> bool {
         || ('\u{e0000}'..='\u{e007f}').contains(&c)
 }
 
+/// `YYYY-MM-DD HH:MM:SS` in UTC for a Unix time.
+pub fn utc_date_time(secs: u64) -> String {
+    let (y, m, d) = crate::civil::date_from_days(i64::try_from(secs / 86_400).unwrap_or(0));
+    let rem = secs % 86_400;
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC` for a Unix time.
+pub fn utc(secs: u64) -> String {
+    format!("{} UTC", utc_date_time(secs))
+}
+
 /// `s` cleaned for ONE line of human output: everything [`sanitize`] replaces, plus `\n` and
 /// `\t`, the bidi controls (U+202A-U+202E, U+2066-U+2069) and the zero-width and format
 /// characters (U+200B-U+200F, U+2028, U+2029, U+FEFF, U+061C, U+180E, U+2060-U+2064,

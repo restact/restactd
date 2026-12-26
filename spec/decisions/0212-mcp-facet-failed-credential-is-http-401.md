@@ -8,10 +8,10 @@ summary: >-
 ---
 # ADR-0212 — A credential that fails verification at `/mcp` is an HTTP `401` (restactd#2254)
 
-**Status.** Accepted 2026-12-22. The two rules come from the ruling on restact/restact#306 (Nathan Byrd, maintainer,
-2026-12-17, with an addendum of 2026-12-18) and are the text of the MCP facet draft (`draft-byrd-restact-mcp-00`,
-"Requests" and "Parity"). Christopher Byrd (maintainer) approved the amendments to ADR-0093, ADR-0188 and ADR-0100
-listed here on 2026-12-22. · **Date:** 2026-12-22 · **Amends:** ADR-0093 (D3: every `POST /mcp` is authenticated before its message
+**Status.** Accepted 2026-12-22. The two rules are restact/restact#306 and the text of the MCP facet draft
+(`draft-byrd-restact-mcp-00`,
+"Requests" and "Parity"). · **Date:** 2026-12-22 · **Amends:** ADR-0093 (D3: every `POST /mcp` is authenticated before
+its message
 is read; D6 item 3: a refusal of the `/mcp` request itself is an HTTP response, not a tool error), ADR-0188 (D1: the
 mount no longer carries recognition; D2: authentication is per request, not per tool call; D8: `restact.auth` is a
 child of `http.server`; D11 item 3: a revoked grant is an HTTP `401` only), ADR-0100 (D4: the same change to the
@@ -25,7 +25,7 @@ An MCP client renews its credential when it sees an HTTP `401`. A tool error goe
 nothing about it. By the time a tool runs the status may no longer be open to change: over an event stream the
 response head has already been sent.
 
-The draft now requires the HTTP `401`, and keeps the other kind of `401`, the one a policy gives an anonymous
+The draft requires the HTTP `401`, and keeps the other kind of `401`, the one a policy gives an anonymous
 caller, as a tool error. It also requires one text item beside structured content: the response's bytes on success,
 a JSON serialization of the problem object on a refusal.
 
@@ -111,10 +111,10 @@ tool call goes to, and one of several hosts refusing it says nothing about the `
 
 ## Consequences
 
-- An MCP client that renews on an HTTP `401` now can. A client that looked for the `401` in a tool result must read
-  the HTTP status instead.
-- A client that sends a token the host cannot verify can no longer connect. That includes any bearer token sent to a
-  host with no authentication configured, which `/act` refuses in the same way.
+- An MCP client that renews on an HTTP `401` can. A client that looked for the `401` in a tool result must read the
+  HTTP status instead.
+- A client that sends a token the host cannot verify cannot connect. That includes any bearer token sent to a host
+  with no authentication configured, which `/act` refuses in the same way.
 - `initialize`, `tools/list` and notifications cost a verification, and a grant read for a delegated token, and can
   answer `503`. The authentication metric and the number of `restact.auth` spans rise accordingly.
 - A bad credential costs the host less: its body is neither buffered nor parsed.

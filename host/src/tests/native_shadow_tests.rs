@@ -1,4 +1,4 @@
-//! A native verb is not shadowed by an upload unless it opts in (ADR-0052 sub-decision 2, as amended).
+//! A native verb is not shadowed by an upload unless it opts in (ADR-0052 sub-decision 2).
 //!
 //! Two forms of shadowing are refused by default. A write at the native's own key (same pattern, same name) is
 //! always refused, whatever the opt-in. A definition that resolution would prefer over the native on some path (a
@@ -489,6 +489,14 @@ async fn native_shadow_an_allow_native_admits_a_policy_write_at_a_more_specific_
     assert_ne!(r.json["detail"], NATIVE_SHADOW, "{}", r.text);
 }
 
+/// A native has neither a component nor a source to lose, and one representation, so nothing varies on `Accept`.
+#[tokio::test]
+async fn native_shadow_a_natives_code_read_names_no_source() {
+    let rg = rig_over(Arc::new(MemStore::new()), &[(DENY, None)]);
+    let r = call(&rg.st, "GET", &format!("/act/{}/code", enc(DENY)), Some(&token("host")), None, Vec::new()).await;
+    assert_eq!((r.status, r.json["detail"].as_str()), (StatusCode::NOT_FOUND, Some("no code stored")), "{}", r.text);
+}
+
 /// An exact-key record stored before the native was registered is dormant. The native answers at that key,
 /// discovery lists the route once and as the native, no write path reaches the record, and it answers again once
 /// the native is no longer registered.
@@ -540,6 +548,7 @@ async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_wri
     for who in ["host", "alice"] {
         let r = call(&rg.st, "GET", &format!("/act/{e}/code"), Some(&token(who)), None, Vec::new()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{who}: a native has no stored code: {}", r.text);
+        assert_eq!(r.json["detail"], "no code stored", "{who}: a native has no source to lose");
         let r = call(&rg.st, "GET", &format!("/act/{e}/props"), Some(&token(who)), None, Vec::new()).await;
         assert_eq!(r.status, StatusCode::OK, "{who} GET :verb/props: {}", r.text);
         assert_eq!(
@@ -708,8 +717,9 @@ async fn native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal() 
     assert_eq!(r.json["restact_code"], "delegation-bound", "the grant's own refusal, not the native's: {}", r.text);
 }
 
-/// `_cascade` on a native's property: a write keeps the native's refusal, a read is `400` like any verb's (ADR-0219).
-async fn native_shadow_cascade_on_a_natives_property_changes_only_the_reads() {
+/// A query parameter on a native's property: a write keeps the native's refusal, a read is `400` like any verb's
+/// (ADR-0219).
+async fn native_shadow_a_parameter_on_a_natives_property_changes_only_the_reads() {
     let rg = rig();
     let alice = token("alice");
     let e = enc(DENY);
@@ -721,18 +731,22 @@ async fn native_shadow_cascade_on_a_natives_property_changes_only_the_reads() {
         ("PUT", "props", json, r#"{"dataProperties":[]}"#),
         ("POST", "rollback", json, r#"{"sha256":"x"}"#),
     ] {
-        let path = format!("/act/{e}/{prop}?_cascade=refuse");
-        let r = call(&rg.st, m, &path, Some(&alice), ctype, body.into()).await;
-        assert_forbidden(&r, NATIVE_KEY, &format!("{m} {path}"));
+        for q in ["_cascade=refuse", "zz=1", "access_token=x"] {
+            let path = format!("/act/{e}/{prop}?{q}");
+            let r = call(&rg.st, m, &path, Some(&alice), ctype, body.into()).await;
+            assert_forbidden(&r, NATIVE_KEY, &format!("{m} {path}"));
+        }
     }
     for at in [e.as_str(), "feed/1:tally"] {
         for prop in ["meta", "policy", "props"] {
             let path = format!("/act/{at}/{prop}");
             let r = call(&rg.st, "GET", &path, Some(&alice), None, Vec::new()).await;
             assert_eq!(r.status, StatusCode::OK, "control GET {path}: {}", r.text);
-            let r = call(&rg.st, "GET", &format!("{path}?_cascade=refuse"), Some(&alice), None, Vec::new()).await;
-            assert_eq!(r.status, StatusCode::BAD_REQUEST, "GET {path}: {}", r.text);
-            assert_eq!(r.json["errors"][0]["source"]["parameter"], "_cascade", "GET {path}: {}", r.text);
+            for (q, name) in [("_cascade=refuse", "_cascade"), ("zz=1", "zz"), ("access_token=x", "access_token")] {
+                let r = call(&rg.st, "GET", &format!("{path}?{q}"), Some(&alice), None, Vec::new()).await;
+                assert_eq!(r.status, StatusCode::BAD_REQUEST, "GET {path}?{q}: {}", r.text);
+                assert_eq!(r.json["errors"][0]["source"]["parameter"], name, "GET {path}?{q}: {}", r.text);
+            }
         }
     }
 }
@@ -762,6 +776,6 @@ async fn native_shadow_stored_dormant_reset_and_precedence_cases() {
         native_shadow_the_property_plane_refusal_takes_no_slot_or_permit,
         native_shadow_the_refusal_precedes_the_body_checks,
         native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal,
-        native_shadow_cascade_on_a_natives_property_changes_only_the_reads,
+        native_shadow_a_parameter_on_a_natives_property_changes_only_the_reads,
     );
 }

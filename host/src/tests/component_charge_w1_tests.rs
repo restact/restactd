@@ -288,7 +288,7 @@ fn hostile_shapes() -> Vec<Shape> {
     // Element segments (I1): the contents are startup code, so the loaded heap must not follow the entry count.
     // One passive segment per encoding at the upload cap, and 100,000 one-entry segments.
     // At 7.0 B of code an entry, ten million indices are over the artifact cap, so that cell is a refusal and the
-    // twin is the count that fits.
+    // twin is a count well under the cap.
     let index_cell = |entries: usize| {
         let idx: String = " 0".repeat(entries);
         core_module_component(&format!("(table 1 funcref) (func) (elem func{idx})"))

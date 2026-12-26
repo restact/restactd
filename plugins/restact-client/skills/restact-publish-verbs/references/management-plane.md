@@ -8,6 +8,9 @@ curl -is -X OPTIONS "$BASE/act/docs:summarize"        # 204 + Allow: GET, HEAD, 
 curl -is -X OPTIONS "$BASE/act/docs:summarize/code"   # the Allow set for a property
 ```
 
+No property takes a query parameter: any is `400` `invalid-input`, named in `errors[0].source.parameter`, and
+nothing changes.
+
 ## `…/code` — the verb's code
 
 | Op | Request | Result |
@@ -27,16 +30,16 @@ invalidates the code tag, or the reverse). `If-Match` is honoured on
 (compared with the current code tag — use the `ETag` of the default, source
 representation of `GET …/code`, not of an `Accept: application/wasm` read);
 a stale tag → `412 precondition-failed`,
-nothing changes. Without the feature only `PUT …/code` honours `If-Match` and
+nothing changes; `*` matches every verb that exists, lost code included. Without the feature only `PUT …/code` honours `If-Match` and
 the others ignore it, so never rely on it there. The tag names the stored code,
 so a guarded `PUT …/code` may upload another language. Preconditions are checked after
 authorization: no right → `401`/`403`, never `412`.
 
 A store or lock fault on a `:verb` request or a deploy is `503` `unavailable` with `Retry-After: 1`, reads of
 `…/code` and `…/history` included; a write refused because a store file is damaged has no `Retry-After` (an
-operator restores it), except that one refused because a `readers:` rule could not be checked carries it. Missing or damaged code is not a store fault: a component's read is `404`, a rollback to it or
+operator restores it), except that one refused because a `readers:` rule could not be checked carries it. Missing or damaged code is not a store fault: a read is `404` ("no code stored" for a component, "no source stored" for a source verb), a rollback to it or
 a component's policy write `409`, and a component's props write or a source verb's policy write a `503` with no `Retry-After`
-(redeploy it).
+(redeploy it, with the same code or new code; only the owner can when a PostgreSQL node cannot load the verb).
 
 An HTTP verb's declaration (`http`, `request_headers`, `request_query`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /act/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
 
@@ -118,10 +121,23 @@ A name can be declared by another verb too, on a pattern that matches the same o
 The `PUT` is `409` `conflict`, storing nothing, when the other rule's owner owns the higher object on the path both
 patterns share, when neither owner owns one there (the later save loses), when your rule is `shared`, or when both
 verbs sit on the same pattern. The detail lists the names:
-rename them, or ask the other owner. Otherwise it is `204` with `Restact-Warning: property-overlap`, and the more
-specific pattern's rule applies alone. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
+rename them, or ask the other owner. Otherwise it is `204` with `Restact-Warning: property-overlap`, and both rules
+apply: every read or write list must admit the caller, one `final` is enough, one `instance` rule makes the value the
+object's own, and `default`, `inherit` and `type` come from the more specific rule of that scope. A pattern with more
+segments replaces them instead. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
 (`name`, `kind`: `same-level`, `instance-over-shared` or `deeper`, and `route` if you may read that verb; at most 256, with
-`propertyOverlapsTruncated: true` when cut).
+`propertyOverlapsTruncated: true` when cut). `restact put` prints the warning as a `warning:` line, and the bridge's
+`set_verb_props` returns it in `warnings`.
+
+A property that is `shared`, or whose `read` list has no `public`, stays while an object its rule may cover is stored:
+below the path's part before the first `{…}`, at that object too for a path with no `{…}`, and any object for a path
+that begins with one. A `PUT` leaving the name out, and `DELETE …/code` of the verb, are `409` `conflict`, naming the
+properties. Write each with `scope: instance`, `read: ["public"]` first, then remove it. An `instance` name that
+another staying verb declares with the same `read` list for all those objects is not held. Where the opening write is
+refused for another verb's rule, the detail says what to do.
+The root operator (a root-scope verb), whoever may remove a reserved-name verb and, under `strict` binding, whoever
+may delete the missing object a verb with such a property is bound to may also `GET …/props` and send the opening
+`PUT` with `If-Match`.
 
 ## Idempotent redeploys
 
@@ -129,7 +145,7 @@ specific pattern's rule applies alone. `GET …/history` (needs `write`) lists t
 seed scripts. With `verb-private-default` the re-run keeps the policy you set
 (`exec` overrides `execute` only); add `If-None-Match: *` (feature
 `verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. Under `strict` object binding,
-deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at it, but is `409` `object-binding` while one runs as its owner or has the invoker grant: delete that verb's code first. `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go. Send it on the object only: on a `:verb/<property>` route it is `400` and nothing changes.
+deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at it, but is `409` `object-binding` while one runs as its owner or has the invoker grant: delete that verb's code first (or, with objects stored below, while one declares a property that is `shared` or not readable by `public`: see `…/props` above). `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go. Send it on the object only: a `:verb/<property>` route refuses it like any parameter.
 
 **Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /act/modules` redeploy on a
 lifecycle hook (`onCreate`, `onChange`, `onDelete`) are owner-only for every caller: a non-owner
