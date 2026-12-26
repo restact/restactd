@@ -508,18 +508,9 @@ pub(crate) fn naming<'a>(
     p: &Principal,
     members: impl Iterator<Item = (&'a String, &'a serde_json::Value)>,
 ) -> crate::store::Attrs {
-    naming_by(p, members, |_, _, compare| compare())
-}
-
-/// [`naming`] for a caller that remembers verdicts, as [`ObjectPolicy::allows_read_by`].
-pub(crate) fn naming_by<'a>(
-    p: &Principal,
-    members: impl Iterator<Item = (&'a String, &'a serde_json::Value)>,
-    named: impl Fn(&str, &str, &dyn Fn() -> bool) -> bool,
-) -> crate::store::Attrs {
     let Some(subject) = p.subject.as_deref() else { return Default::default() };
     members
-        .filter(|(name, value)| named(name, subject, &|| names_subject(value, subject)))
+        .filter(|(_, value)| names_subject(value, subject))
         .map(|(name, _)| (name.clone(), serde_json::Value::from(subject)))
         .collect()
 }
@@ -792,22 +783,9 @@ impl ObjectPolicy {
     pub fn allows_read_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
-    /// [`Self::allows_read_ctx`] for a caller that remembers verdicts: `named` gets each `prop:` name, the
-    /// subject and the comparison, and answers for it.
-    pub(crate) fn allows_read_by(
-        &self,
-        p: &Principal,
-        owner: &str,
-        attrs: &crate::store::Attrs,
-        named: impl Fn(&str, &str, &dyn Fn() -> bool) -> bool,
-    ) -> bool {
-        self.read.iter().any(|s| {
-            let compare = || s.matches_ctx(p, owner, Some(attrs));
-            match (s, p.subject.as_deref()) {
-                (Subject::Prop(name), Some(subject)) => named(name, subject, &compare),
-                _ => compare(),
-            }
-        })
+    /// Whether a read verdict asks the record for a `prop:` name.
+    pub(crate) fn read_names_a_property(&self) -> bool {
+        self.read.iter().any(|s| matches!(s, Subject::Prop(_)))
     }
     pub fn allows_write_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))

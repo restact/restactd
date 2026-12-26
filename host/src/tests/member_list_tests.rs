@@ -629,9 +629,13 @@ async fn a_list_of_an_object_without_an_owner_is_not_changed_by_a_verb() {
                     let rule = json!({ "read": ["public", "prop:members"], "write": ["sub:bob"], "delete": [] });
                     let row = json!({ "$policy": rule.to_string(), "members": ["v0"] });
                     n.fx.st.store.put_attrs(&target, &serde_json::from_value(row).unwrap()).unwrap();
+                    if caller == "bob" {
+                        let c = n.run(who, &target, "set note new").await;
+                        assert_eq!(c.0, "ok", "[{} atomic={atomic}] control, bob writes: {c:?}", b.name);
+                    }
                     let o = n.run(who, &target, op).await;
                     let now = n.prop(&target, "members");
-                    if o.0 == "ok" || now != Some(json!(["v0"])) {
+                    if o.0 == "ok" || (caller == "bob" && !banned(&o)) || now != Some(json!(["v0"])) {
                         failed.push(format!("[{} atomic={atomic}] {caller}, {op}: {o:?}, now {now:?}", b.name));
                     }
                 }
