@@ -220,7 +220,7 @@ R1. **The `value` member is never persisted** — in any store, any log, any eve
     PUT naming `version`, and any verb-tier write naming it, is refused — otherwise any
     write-granted principal could PUT `{"version":"99"}`, desyncing the reference from the
     backend and forging the rotation signal R6 advertises.
-    **Every creating write is born governed** (creation = `$owner` absent, the one notion
+    **Every creating write is born governed** (creation = no stored object, or one with neither `$owner` nor `$policy`, the one notion
     `check_creation_gate`, `secret_seal` and `write_object_props_held` share): a NEW object
     under the mount gets R4's birth stamp in its creating write whichever door it comes through —
     `seal`, a `PUT` of `{}` or other members, or verb-tier synchronous `set-at`/`set-at-if`. A creating
@@ -229,7 +229,7 @@ R1. **The `value` member is never persisted** — in any store, any log, any eve
     A BUFFERED verb write (bound `object.set`, or the atomic-invocation foreign `set-at`) can
     neither stamp nor clear the manage gate, so it never creates a mount object: it is refused AT
     THE CALL (the guest sees `forbidden`, so the invocation's other writes are not silently lost)
-    when the target has no `$owner`, and the commit re-checks under the lock as the race backstop
+    when the target has neither `$owner` nor `$policy`, and the commit re-checks under the lock as the race backstop
     (dropped for a bound set, discarded for an atomic write set). The two consistency modes therefore diverge on
     one shape: in conditional mode the anchor owner's synchronous `set-at` create is admitted
     (and stamped); in atomic-invocation mode the same create is refused. A reference is born only through `seal`

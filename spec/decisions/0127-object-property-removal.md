@@ -236,8 +236,8 @@ At a free path there is no policy to remove. A `PUT` whose only member is `"$pol
   they judge `PUT {}` there. If they admit it, it creates an empty slot owned by the caller, with
   the birth policy and no value. So on the mount the answer depends on what is stored: `422` at an
   existing slot, a create at a free one. Neither leaves a policy-less slot. A legacy slot that holds
-  attributes but no `$owner` is judged as a creating write, as `PUT {}` is there: it gets the
-  owner-only birth policy.
+  attributes but neither `$owner` nor `$policy` is judged as a creating write, as `PUT {}` is there: it
+  gets the owner-only birth policy. One that holds a `$policy` of its own is governed by it.
 - Elsewhere it runs the creation gate with no `$policy` of its own and no manage gate, and it
   creates an empty object owned by the caller, with no policy of its own.
 

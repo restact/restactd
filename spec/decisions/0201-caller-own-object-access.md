@@ -38,11 +38,11 @@ request's principal and credential, taken from the one effective policy the read
 - `read` is the object read gate; it is always `true` in a `200`.
 - `write` is the object grant a data member write meets (the object-level `write` decision, from the object's own
   policy, a governing anchor's or the default), and the creation gate (`check_creation_gate`) admitting the write: a
-  row with no `$owner` is not yet created, so under a marked anchor the anchor's `write` policy must admit the
+  row with neither `$owner` nor `$policy` is not yet created, so under a marked anchor the anchor's `write` policy must admit the
   caller, and under `RESTACT_GOVERNED_CREATION` with no anchor a write without its own `$policy` is refused. A
   declared member's `acl` is not consulted.
 - `delete` is `allows_delete` and, for a governing anchor, the authority to write its `$policy` (ADR-0199).
-- `manage` is whether the caller may set `$policy`: `may_set_policy`, and on a row with no `$owner` also the creation
+- `manage` is whether the caller may set `$policy`: `may_set_policy`, and on a row with neither `$owner` nor `$policy` also the creation
   gate admitting a write that carries its own `$policy`, the decision a `$policy` write gets. Holding it also admits
   `?meta=policy`, which is gated on `may_set_policy` alone.
 
