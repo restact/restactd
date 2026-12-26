@@ -332,13 +332,12 @@ impl ExecCtx {
             };
             let creator = buffered.is_some_and(|b| b.pending_create).then(|| principal.label());
             let owner = acl_owner_of(attrs, creator);
-            // What names the caller here, once per record; a list of a stored one once per read.
+            // What names the caller here, for every rule asked below.
             let named = std::cell::OnceCell::new();
             let name_all = || {
-                crate::policy::naming_by(principal, attrs.iter(), |name, subject, compare| match &found.record {
-                    Some(record) if buffered.is_none() => super::remembered(record, name, subject, compare),
-                    _ => compare(),
-                })
+                let kept = found.record.as_ref().filter(|_| buffered.is_none());
+                kept.and_then(|record| super::memoised_naming(record, principal))
+                    .unwrap_or_else(|| Rc::new(crate::policy::naming(principal, attrs.iter())))
             };
             let mut own: Option<Option<bool>> = None;
             for (rule, slot) in wanted.iter().zip(&mut slots) {

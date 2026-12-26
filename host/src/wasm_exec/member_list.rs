@@ -103,6 +103,17 @@ mod tests {
     }
 
     #[test]
+    fn many_lists_of_one_record_parse_its_policy_once() {
+        let policy = json!({ "read": ["prop:members"] }).to_string();
+        let mut lists = row(Some(json!(policy)), json!("bob"));
+        lists.extend(["a", "b", "c"].map(|n| (n.to_string(), json!(["x"]))));
+        let names: Vec<String> = lists.keys().filter(|n| *n != "$policy").cloned().collect();
+        let start = crate::store::policy_parses::count();
+        assert!(check_all(&lists, &names, &Attrs::new()).is_ok());
+        assert_eq!(crate::store::policy_parses::count() - start, 1);
+    }
+
+    #[test]
     fn a_policy_that_does_not_parse_names_every_property() {
         let named = json!({ "read": ["prop:members"] }).to_string();
         let other = json!({ "read": ["prop:other"] }).to_string();

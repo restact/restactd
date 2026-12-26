@@ -2316,17 +2316,18 @@ fn persist_object_data_checked(
         let rule = |name: &String| rules.get(name).and_then(Option::as_ref);
         // Every name of both records is decided before the first write.
         let mut moved = false;
+        let row = (&fresh, &std::cell::OnceCell::new());
         for name in sorted_names(&d.wrote_instance) {
             // A closed gate drops the object's own writes; a shared value meets no object gate.
             if open.is_none() && !rule(name).is_some_and(PropertyRule::is_shared) {
                 continue;
             }
             let (removal, named) = (!d.instance_attrs.contains_key(name), (name.as_str(), rule(name)));
-            moved |= judge_at_commit(principal, &d.object_path, named, removal, &d.object_path, &fresh, &records)?;
+            moved |= judge_at_commit(principal, &d.object_path, named, removal, &d.object_path, row, &records)?;
         }
         for name in sorted_names(&d.wrote_shared) {
             let (removal, named) = (!d.shared_attrs.contains_key(name), (name.as_str(), rule(name)));
-            moved |= judge_at_commit(principal, &d.object_path, named, removal, &own.row, &fresh, &records)?;
+            moved |= judge_at_commit(principal, &d.object_path, named, removal, &own.row, row, &records)?;
         }
         if moved {
             return Err(redeclared());
@@ -2434,7 +2435,7 @@ fn redeclared() -> InvokeError {
 }
 
 /// One buffered set or removal of `name` on `path`, judged by `rule`, as read for it at this commit. `row`
-/// is the object's fresh row, `held_in` the record the write was buffered for, `records` the other locked records.
+/// is the object's fresh row and what names the caller in it, found once for all names, `held_in` the record the write was buffered for, `records` the other locked records.
 /// `Ok(true)`: the rule admits it but keeps the value in a record other than `held_in`.
 #[allow(clippy::too_many_arguments)]
 fn judge_at_commit(
@@ -2443,7 +2444,7 @@ fn judge_at_commit(
     (name, rule): (&str, Option<&PropertyRule>),
     removal: bool,
     held_in: &str,
-    row: &crate::store::Attrs,
+    (row, naming): (&crate::store::Attrs, &std::cell::OnceCell<crate::store::Attrs>),
     records: &BTreeMap<&str, crate::store::Attrs>,
 ) -> std::result::Result<bool, InvokeError> {
     let Some(rule) = rule else {
@@ -2466,7 +2467,8 @@ fn judge_at_commit(
         let created = row.is_empty();
         data::acl_owner_of(row, created.then(|| principal.label()))
     };
-    if !rule.admits_write(principal, &owner, row) {
+    let naming = naming.get_or_init(|| crate::policy::naming(principal, row.iter()));
+    if !rule.admits_write(principal, &owner, naming) {
         return Err(InvokeError::PropertyForbidden(format!("may not write property '{name}'")));
     }
     if rule.is_final() && kept.is_some_and(|r| r.contains_key(name)) {
@@ -3060,6 +3062,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             // The names this record's own gates decide. A shared value, and one the rule now keeps in shared
             // state, is judged here by its rule alone.
             let mut written: Vec<&String> = Vec::with_capacity(p.written.len());
+            let naming = std::cell::OnceCell::new();
             for name in sorted_names(p.written) {
                 let path = p.object_path.unwrap_or(&d.object_path);
                 // This read picks the record's gates and the refusal the caller gets; the object gates resolve the name
@@ -3075,7 +3078,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 };
                 let empty = crate::store::Attrs::new();
                 let (removal, named) = (!p.src.contains_key(name), (name.as_str(), rule.as_ref()));
-                let row = row.unwrap_or(&empty);
+                let row = (row.unwrap_or(&empty), &naming);
                 moved |= judge_at_commit(principal, path, named, removal, &p.key, row, &records)?;
                 if p.object_path.is_none() {
                     written.push(name);

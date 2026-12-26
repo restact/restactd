@@ -6604,37 +6604,26 @@ struct AncestorMemo {
     bound: Option<usize>,
     record_bytes: HeldBytes,
     note_bytes: HeldBytes,
-    /// Whether the long member lists of the anchors held name `listed_subject`, by record and property. The
-    /// `Weak` keeps an address from naming a second record.
-    listed: std::collections::HashMap<*const crate::store::Attrs, ListVerdicts>,
-    listed_subject: String,
+    /// What names `naming_subject` in the records judged, by record. The `Weak` keeps an address from naming a
+    /// second record.
+    naming: std::collections::HashMap<*const crate::store::Attrs, Naming>,
+    naming_subject: Option<String>,
 }
 
-/// An anchor's record, and for each long member list asked about, whether it names the subject.
-type ListVerdicts = (std::rc::Weak<crate::store::Attrs>, std::collections::BTreeMap<String, bool>);
+/// A record, and its members that name the subject ([`crate::policy::naming`]).
+type Naming = (std::rc::Weak<crate::store::Attrs>, std::rc::Rc<crate::store::Attrs>);
 
 impl AncestorMemo {
-    /// `compare`, once for each record, property and subject.
-    fn listed(
-        &mut self,
-        anchor: &std::rc::Rc<crate::store::Attrs>,
-        name: &str,
-        subject: &str,
-        compare: impl FnOnce() -> bool,
-    ) -> bool {
-        if self.listed_subject != subject {
-            self.listed.clear();
-            self.listed_subject = subject.to_string();
+    /// What names `p` in `record`, found once for each record and subject.
+    fn naming(&mut self, record: &std::rc::Rc<crate::store::Attrs>, p: &Principal) -> std::rc::Rc<crate::store::Attrs> {
+        if self.naming_subject != p.subject {
+            self.naming.clear();
+            self.naming_subject = p.subject.clone();
         }
-        let key = std::rc::Rc::as_ptr(anchor);
-        let (_, verdicts) =
-            self.listed.entry(key).or_insert_with(|| (std::rc::Rc::downgrade(anchor), Default::default()));
-        if let Some(verdict) = verdicts.get(name) {
-            return *verdict;
-        }
-        let verdict = compare();
-        verdicts.insert(name.to_string(), verdict);
-        verdict
+        let (_, named) = self.naming.entry(std::rc::Rc::as_ptr(record)).or_insert_with(|| {
+            (std::rc::Rc::downgrade(record), std::rc::Rc::new(crate::policy::naming(p, record.iter())))
+        });
+        named.clone()
     }
 
     fn answer(&self, path: &str, floor: u64, need: Need<'_>) -> Option<(u64, Ancestor)> {
@@ -6708,7 +6697,7 @@ impl AncestorMemo {
             }
         }
         self.record_bytes.clear();
-        self.listed.clear();
+        self.naming.clear();
         if self.note_bytes.bytes() > bound {
             self.drop_notes();
         }
@@ -6722,7 +6711,7 @@ impl AncestorMemo {
     fn drop_held(&mut self) {
         self.entries.clear();
         self.record_bytes.clear();
-        self.listed.clear();
+        self.naming.clear();
         self.drop_notes();
     }
 }
@@ -6735,35 +6724,24 @@ fn note_size(note: &Note) -> usize {
     }
 }
 
-/// A member list longer than this is compared once per record and page.
-const LONG_MEMBER_LIST: usize = 64;
-
-/// The read verdict of an anchor's policy over its own record. Under an open memo a long member list is
-/// compared once, not once for each row below the anchor.
+/// The read verdict of an anchor's policy over its own record. Under an open memo a member list is read once,
+/// not once for each row below the anchor.
 fn anchor_admits_read(
     policy: &crate::policy::ObjectPolicy,
     owner: &str,
     anchor: &std::rc::Rc<crate::store::Attrs>,
     p: &Principal,
 ) -> bool {
-    policy.allows_read_by(p, owner, anchor, |name, subject, compare| remembered(anchor, name, subject, compare))
+    let named = if policy.read_names_a_property() { memoised_naming(anchor, p) } else { None };
+    policy.allows_read_ctx(p, owner, Some(named.as_deref().unwrap_or(anchor)))
 }
 
-/// Whether `name` of `record` names `subject`: `compare`, whose answer for a long list an open memo keeps.
-fn remembered(
+/// What names `p` in a held record, kept by the open memo; `None` with none open.
+fn memoised_naming(
     record: &std::rc::Rc<crate::store::Attrs>,
-    name: &str,
-    subject: &str,
-    compare: &dyn Fn() -> bool,
-) -> bool {
-    let long = record.get(name).and_then(serde_json::Value::as_array).is_some_and(|l| l.len() > LONG_MEMBER_LIST);
-    if !long {
-        return compare();
-    }
-    ANCESTOR_MEMO.with(|m| match m.borrow_mut().as_mut() {
-        Some(memo) => memo.listed(record, name, subject, compare),
-        None => compare(),
-    })
+    p: &Principal,
+) -> Option<std::rc::Rc<crate::store::Attrs>> {
+    ANCESTOR_MEMO.with(|m| m.borrow_mut().as_mut().map(|memo| memo.naming(record, p)))
 }
 
 /// The members of a marked anchor a verdict reads: its policy, its owner and what its policy names.
@@ -10112,7 +10090,9 @@ mod tests {
         fn a_member_list_of_a_holder_is_read_once_for_all_inherited_properties() {
             let exec = thirty_by_member(true, false);
             let reads = || crate::policy::LIST_READS.with(std::cell::Cell::get);
-            exec.ctx.store.put_attrs("ws/h", &listing_bob(true, None)).expect("seed");
+            let mut holder = listing_bob(true, None);
+            holder.extend(["s0", "s1"].map(|n| (n.to_string(), serde_json::json!(["dave"]))));
+            exec.ctx.store.put_attrs("ws/h", &holder).expect("seed");
             for row in ["ws/h/a", "ws/h/b"] {
                 seed(&exec, row, "alice", &[("note", "n")]);
             }
@@ -10123,9 +10103,30 @@ mod tests {
                     let got = exec.ctx.read_object_checked(row, &who).expect("no fault").expect("readable");
                     assert_eq!(got.len(), shown, "{row} {who:?}: {:?}", got.keys());
                 }
-                assert_eq!(reads() - start, 1, "{who:?}: both rows");
+                assert_eq!(reads() - start, 3, "{who:?}: the holder's three lists, once for both rows");
                 drop(scope);
             }
+            // A buffered holder is judged by its buffer, not by what the memo kept of the stored record.
+            let _scope = AncestorMemoScope::open();
+            let get = |foreign: &ForeignBufs| {
+                exec.ctx
+                    .object_get_at_checked("ws/h/a", "p00", &bob(), Held { foreign, deleted_bound: None })
+                    .expect("no fault")
+            };
+            let none = ForeignBufs::new();
+            assert_eq!(get(&none), Some(serde_json::json!("v")), "control: the stored list names bob");
+            let mut attrs = holder.clone();
+            attrs.insert("m".into(), serde_json::json!(["dave"]));
+            let buffer = ForeignBuf {
+                attrs,
+                stored: holder.clone(),
+                wrote: HashSet::from(["m".to_string()]),
+                pending_create: false,
+                ancestry_checked: None,
+                deleted: false,
+            };
+            assert_eq!(get(&ForeignBufs::from([("ws/h".to_string(), buffer)])), None);
+            assert_eq!(get(&none), Some(serde_json::json!("v")));
         }
         /// A holder read fresh is judged by an anchor read after it, not by one memoised for an earlier
         /// row. The holder's own gate walks to the anchor, and that walk starts above the holder's stamp.
