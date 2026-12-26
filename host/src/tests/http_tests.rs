@@ -2631,8 +2631,13 @@ async fn composition_errors_surface_frozen_cases() {
         assert_eq!(delete(&st, "/act/thing/1").await, StatusCode::UNAUTHORIZED);
         assert_eq!(put_json_as(&st, "/act/thing/1", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
 
-        // Reads stay open for anonymous (default $policy.read = public).
-        assert_eq!(get(&st, "/act/thing/1").await.0, StatusCode::OK, "anonymous read must not be blocked");
+        // alice's object with no policy is hers alone to read.
+        assert_eq!(get(&st, "/act/thing/1").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(get_as(&st, "/act/thing/1", &alice).await.0, StatusCode::OK);
+        // An anonymous read that a policy admits is not held back with the anonymous writes.
+        let body = br#"{"k":"v","$policy":{"read":["public"],"write":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/thing/2", &alice, body).await, StatusCode::CREATED);
+        assert_eq!(get(&st, "/act/thing/2").await.0, StatusCode::OK, "anonymous read must not be blocked");
         // A public action is still INVOKABLE anonymously (execute is public).
         let (s, b) = post(&st, "/act/pub:run", b"echo hi").await;
         assert_eq!(s, StatusCode::OK, "public action invokable anonymously: {b}");
@@ -3455,8 +3460,20 @@ async fn rollback_object_binding_ownership_cases() {
         // Alice owns the concrete object; bob owns nothing.
         exec.object_put("gate/one", &alice, Default::default(), None).expect("object_put");
 
-        // Non-exempt (a real deploy/property write, enforce_ancestor_ownership=true):
-        // unowned object -> still Reject.
+        // A real deploy (enforce_ancestor_ownership=true) on an object bob may not read is
+        // answered as on an absent one.
+        match object_binding_gate(crate::policy::ObjectBinding::Strict, &exec, &bob, "gate/one:v", true) {
+            GateDecision::Hidden { status, code, .. } => {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(code, "object-binding");
+            }
+            other => panic!("an unreadable object must be answered as an absent one: {other:?}"),
+        }
+        let mut public = crate::store::Attrs::new();
+        public.insert("$policy".into(), r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#.into());
+        exec.object_put("gate/one", &alice, public, None).expect("publish gate/one");
+
+        // Readable but not his: still refused.
         match object_binding_gate(crate::policy::ObjectBinding::Strict, &exec, &bob, "gate/one:v", true) {
             GateDecision::Reject { status, .. } => assert_eq!(status, StatusCode::FORBIDDEN),
             other => panic!("non-exempt caller must still be refused ownership: {other:?}"),
@@ -3523,7 +3540,8 @@ async fn rollback_object_binding_ownership_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
         // Strict requires the object to exist before a verb can be deployed on it.
-        assert_eq!(put_json_as(&st, "/act/strictrb/one", &alice, br#"{"title":"alice's"}"#).await, StatusCode::CREATED);
+        let body = br#"{"title":"alice's","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/strictrb/one", &alice, body).await, StatusCode::CREATED);
         assert_eq!(upload_as(&st, "verb=strictrb/one:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
         // Give history something to roll back to.
         assert_eq!(put_code_as(&st, "/act/strictrb/one:v/code", &alice, &wc).await, StatusCode::NO_CONTENT);
@@ -4272,7 +4290,8 @@ async fn implicit_binding_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         // A neutral object path (no principal name in it) so the no-oracle
         // assertion below is about the RESPONSE, not about the path bob supplied.
-        assert_eq!(put_json_as(&st, "/act/hq/one", &alice, br#"{"title":"alice's"}"#).await, StatusCode::CREATED);
+        let body = br#"{"title":"alice's","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/hq/one", &alice, body).await, StatusCode::CREATED);
         // (a) The object exists and bob does not own it -> 403 forbidden.
         let (s, body) = upload_as(&st, "verb=hq/one:evil&kind=action", &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
@@ -4313,7 +4332,8 @@ async fn implicit_binding_cases() {
         assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
 
         // Seed creates + owns the collection root, then deploys the engine verbs.
-        assert_eq!(put_json_as(&st, "/act/ws", &seed, br#"{"kind":"root"}"#).await, StatusCode::CREATED);
+        let root = br#"{"kind":"root","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/ws", &seed, root).await, StatusCode::CREATED);
         assert_eq!(
             upload_as(&st, "verb=ws/%7Bid%7D:pageView&kind=action&exec=public", &seed, &demo).await.0,
             StatusCode::CREATED
@@ -4365,7 +4385,8 @@ async fn implicit_binding_cases() {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         // Alice wins the root (first PUT owns it), bob owns only his entity.
         assert_eq!(put_json_as(&st, "/act/ws", &alice, br#"{}"#).await, StatusCode::CREATED);
-        assert_eq!(put_json_as(&st, "/act/ws/bobws", &bob, br#"{"title":"bob"}"#).await, StatusCode::CREATED);
+        let body = br#"{"title":"bob","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/ws/bobws", &bob, body).await, StatusCode::CREATED);
         // Alice's wildcard verb resolves on BOB's object, and runs as its caller.
         assert_eq!(
             upload_as(&st, "verb=ws/%7Bid%7D:classView&kind=action&exec=public", &alice, &demo).await.0,
@@ -5124,7 +5145,8 @@ async fn subtree_delivery_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert_eq!(put_json_as(&st, "/act/ws3", &alice, br#"{"title":"root"}"#).await, StatusCode::CREATED);
+        let root = br#"{"title":"root","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/ws3", &alice, root).await, StatusCode::CREATED);
         assert_eq!(
             put_json_as(
                 &st,
@@ -5477,8 +5499,12 @@ async fn async_operation_lifecycle_cases() {
         assert_eq!(s, StatusCode::NO_CONTENT);
 
         // vault/1 has both props; vault/2 has ONLY the alice-only prop.
-        assert_eq!(put_json_as(&st, "/act/vault/1", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::CREATED);
-        assert_eq!(put_json_as(&st, "/act/vault/2", &alice, br#"{"sec":"s"}"#).await, StatusCode::CREATED);
+        // Both objects are public to read, so only the property ACLs decide what bob sees.
+        let public = r#""$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+        let one = format!(r#"{{"pub":"p","sec":"s",{public}}}"#);
+        let two = format!(r#"{{"sec":"s",{public}}}"#);
+        assert_eq!(put_json_as(&st, "/act/vault/1", &alice, one.as_bytes()).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/act/vault/2", &alice, two.as_bytes()).await, StatusCode::CREATED);
 
         // Count the `properties` reported for `path` in a `GET /act` body, or None if absent.
         let count = |body: &str, path: &str| -> Option<u64> {
@@ -5537,13 +5563,14 @@ async fn prop_matcher_per_instance_cases() {
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
 
-        // Two letters: mail/1 for bob, mail/2 for carol.
+        // Two letters: mail/1 for bob, mail/2 for carol. Each letter is public to read as an
+        // object, so the property ACL alone hides its body.
         assert_eq!(
-            put_json_as(&st, "/act/mail/1", &alice, br#"{"for":"bob","body":"meet at dawn"}"#).await,
+            put_json_as(&st, "/act/mail/1", &alice, br#"{"for":"bob","body":"meet at dawn","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await,
             StatusCode::CREATED
         );
         assert_eq!(
-            put_json_as(&st, "/act/mail/2", &alice, br#"{"for":"carol","body":"the cake is ready"}"#).await,
+            put_json_as(&st, "/act/mail/2", &alice, br#"{"for":"carol","body":"the cake is ready","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await,
             StatusCode::CREATED
         );
 
@@ -6262,16 +6289,13 @@ async fn adr64_manage_gates_cases() {
         let st = auth_state(); // inheritance OFF
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(
-                &st,
-                "/act/ws",
-                &alice,
-                br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
-            )
-            .await,
-            StatusCode::CREATED
-        );
+        // A marked write is refused with folder rules off, so the stored record is planted.
+        let marked = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+        let mut attrs = crate::store::Attrs::new();
+        attrs.insert("$owner".into(), "alice".into());
+        attrs.insert("$policy".into(), marked.into());
+        st.store.put_attrs("ws", &attrs).expect("seed");
+        assert_eq!(get_as(&st, "/act/ws", &bob).await.0, StatusCode::OK, "control: the planted record is served");
         assert_eq!(
             put_json_as(
                 &st,
@@ -8421,8 +8445,11 @@ async fn object_capability_shape_read_cases() {
         assert_eq!(put_json_as(&st, "/act/vault/{id}:probe/props", &alice, acl).await, StatusCode::NO_CONTENT);
 
         // Parent vault has both props; child vault/1 holds ONLY the alice-only prop.
-        assert_eq!(put_json_as(&st, "/act/vault", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::CREATED);
-        assert_eq!(put_json_as(&st, "/act/vault/1", &alice, br#"{"sec":"s"}"#).await, StatusCode::CREATED);
+        // Both objects are public to read, so only the property ACLs decide what bob sees.
+        let parent = br#"{"pub":"p","sec":"s","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        let child = br#"{"sec":"s","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/vault", &alice, parent).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/act/vault/1", &alice, child).await, StatusCode::CREATED);
 
         // PROPERTY filter: bob's shape(vault) shows `pub`, never `sec`; alice sees both.
         let (_, b) = post_as(&st, "/act/vault:probe", &bob, b"shape").await;
@@ -8856,12 +8883,13 @@ async fn discovery_advertises_set_list_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
-        // bob owns hooklog (default $policy.write = owner → only bob may write it).
+        // bob owns hooklog: with no policy, only bob may read or write it.
         assert_eq!(put_json_as(&st, "/act/hooklog", &bob, br#"{"seed":"x"}"#).await, StatusCode::CREATED);
-        // Confirm the gate is real: alice cannot write bob's hooklog directly.
+        // Confirm the gate is real: alice cannot write bob's hooklog directly. She cannot read it
+        // either, so the refusal is the one for an absent object.
         assert_eq!(
             put_json_as(&st, "/act/hooklog", &alice, br#"{"x":"y"}"#).await,
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
             "alice must not be able to write bob's hooklog directly"
         );
 
@@ -8869,8 +8897,9 @@ async fn discovery_advertises_set_list_cases() {
         let (s, b) = upload_as(&st, "verb=widget/{id}:onCreate&kind=action&object=allow", &bob, &hook).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
 
-        // alice creates widget/1 → onCreate fires. The hook records on bob's hooklog.
-        assert_eq!(put_json_as(&st, "/act/widget/1", &alice, br#"{"color":"red"}"#).await, StatusCode::CREATED);
+        // alice creates widget/1, which bob may read → onCreate fires. The hook records on bob's hooklog.
+        let widget = br#"{"color":"red","$policy":{"read":["owner","sub:bob"],"write":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/widget/1", &alice, widget).await, StatusCode::CREATED);
 
         // The hook's write LANDED on bob's hooklog → it ran as bob (registrant). Under
         // caller authority it would have run as alice and been denied (no `last` key).
@@ -12485,7 +12514,8 @@ async fn subject_functions_link_js_cases() {
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
         // Seed the object so $owner = alice.
-        assert_eq!(put_json_as(&st, "/act/box", &alice, br#"{"note":"x"}"#).await, StatusCode::CREATED);
+        let body = br#"{"note":"x","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/box", &alice, body).await, StatusCode::CREATED);
 
         // The descriptor advertises the authority switch.
         let (_, disc) = get(&st, "/.well-known/restact").await;
@@ -12823,9 +12853,11 @@ async fn invoker_hook_per_frame_cases() {
             )
             .await;
             assert_eq!(s, StatusCode::CREATED, "[hook] {b}");
-            let s = put_json_as(&st, "/act/hki/z1", &bob, br#"{"v":"1"}"#).await;
+            // alice's hook fires only for an object she may read.
+            let body = br#"{"v":"1","$policy":{"read":["owner","sub:alice"],"write":["owner"]}}"#;
+            let s = put_json_as(&st, "/act/hki/z1", &bob, body).await;
             assert_eq!(s, StatusCode::CREATED);
-            let (_, b) = get(&st, "/act/hookwitness").await;
+            let (_, b) = get_as(&st, "/act/hookwitness", &alice).await;
             let saw: serde_json::Value =
                 serde_json::from_str(&b).unwrap_or_else(|_| panic!("[hook] hookwitness body: {b}"));
             let (h_subj, h_inv) =
@@ -13403,8 +13435,9 @@ async fn object_binding_cases() {
         let st = with_reset_policy(st, &["sub:ops"]);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        // Alice creates object `proj` (hers), then deploys a verb on it.
-        assert_eq!(put_json_as(&st, "/act/proj", &alice, br#"{}"#).await, StatusCode::CREATED);
+        // Alice creates object `proj` (hers, public to read), then deploys a verb on it.
+        let public = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/proj", &alice, public).await, StatusCode::CREATED);
         let (s, b) = upload_as(&st, "verb=proj:a&kind=action", &alice, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         // Bob may NOT add a verb to Alice's object → 403 (no cross-owner verb table).
@@ -13511,13 +13544,13 @@ async fn object_binding_delete_owner_enforced_cases() {
         );
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        // Alice creates (owns) the object.
+        // Alice creates (owns) the object, public to read so bob's refusal is about deleting.
         let req = Request::builder()
             .method("PUT")
             .uri("/act/owned")
             .header(header::AUTHORIZATION, format!("Bearer {alice}"))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(&br#"{"k":"v"}"#[..]))
+            .body(Body::from(&br#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#[..]))
             .unwrap();
         assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
         // Bob may not delete Alice's object → 403.
@@ -15851,7 +15884,8 @@ async fn sub_token_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert_eq!(put_json_as(&st, "/act/ws/1", &alice, br#"{"name":"x"}"#).await, StatusCode::CREATED);
+        let body = br#"{"name":"x","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/ws/1", &alice, body).await, StatusCode::CREATED);
         let mut last_status = StatusCode::OK;
         for _ in 0..40 {
             let req = Request::builder()
@@ -15870,16 +15904,16 @@ async fn sub_token_cases() {
         assert_eq!(last_status, StatusCode::TOO_MANY_REQUESTS, "budget exhausted within 40 attempts");
 
         // Bob, a DIFFERENT principal, is unaffected by alice's exhausted budget —
-        // an independent window (ws/1 is default public-read, so bob CAN read it
+        // an independent window (ws/1 is public to read, so bob CAN read it
         // and mint succeeds, proving the rate limiter — not the read gate — is
         // what's being exercised here).
         let (s, b) = post_as(&st, "/act/tokens/sub", &bob, br#"{"prefix":"ws/1"}"#).await;
         assert_eq!(s, StatusCode::OK, "bob has his own independent rate-limit budget: {b}");
     }
     /// D3/D4: an in-scope GET reads exactly as the minter's own read would (here,
-    /// the default public-read object); an out-of-scope GET is refused
-    /// structurally, independent of the target's own `$policy` (a SIBLING object,
-    /// also public, is still denied).
+    /// the minter's own object); an out-of-scope GET is refused structurally,
+    /// independent of the target's policy (a SIBLING the minter also owns is
+    /// still denied).
     async fn sub_token_read_in_scope_ok_out_of_scope_denied() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -19250,7 +19284,7 @@ async fn readers_on_a_public_cases() {
         assert_eq!(list(&pol, "execute"), ["readers:rds/ws"], "{pol}");
     }
     /// A store error while resolving the governing ANCHOR leaves the matcher undecided
-    /// (`503`), never a fall-through to the default `read=[public]`. FsStore, inheritance
+    /// (`503`), never a fall-through to the object's own read rule. FsStore, inheritance
     /// on, the fault injected below the store at the anchor only.
     async fn readers_fails_closed_when_the_governing_anchor_record_is_unreadable() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -20890,8 +20924,8 @@ async fn anonymous_open_host_root_cases() {
         assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
     }
     /// (c) the operator deploys an unreserved root verb and carol (non-operator, auth on) tries to declare a data property at root: 403. Bob's write of
-    /// that property on alice's owner-only object (explicit `$policy`, and under a
-    /// governed `inherit:true` anchor) stays 403 and the value is unchanged.
+    /// that property on alice's objects (one he cannot read, one he can read but not
+    /// write) stays refused and the value is unchanged.
     async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
         let mut fails = Vec::new();
         for backend in [RootBackend::Mem, RootBackend::Fs] {
@@ -20910,10 +20944,16 @@ async fn anonymous_open_host_root_cases() {
                     &st,
                     "/act/app",
                     &alice,
-                    br#"{"name":"app","$policy":{"read":["owner"],"write":["owner"],"inherit":true}}"#,
+                    br#"{"name":"app","$policy":{"read":["owner"],"write":["owner"]}}"#,
                 )
                 .await;
-                put_json_as(&st, "/act/app/doc1", &alice, br#"{"secret":"doc-secret"}"#).await;
+                put_json_as(
+                    &st,
+                    "/act/app/doc1",
+                    &alice,
+                    br#"{"secret":"doc-secret","$policy":{"read":["public"],"write":["owner"]}}"#,
+                )
+                .await;
                 let before = put_json_as(&st, "/act/alicepriv", &bob, br#"{"secret":"bob-wrote"}"#).await;
                 assert_eq!(before, StatusCode::NOT_FOUND, "{ctx}: precondition: bob is refused before any declaration");
 
@@ -20927,8 +20967,7 @@ async fn anonymous_open_host_root_cases() {
                     fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 from the root rule ({pb})"));
                 }
                 // The owner-only object is unreadable to bob (404, as for an absent one); `app/doc1`
-                // is readable to him (inheritance is off here, so its own default policy applies)
-                // but not writable (403).
+                // is readable to him by its own policy but not writable (403).
                 for (uri, expect, want) in [
                     ("/act/alicepriv", "alice-priv", StatusCode::NOT_FOUND),
                     ("/act/app/doc1", "doc-secret", StatusCode::FORBIDDEN),
@@ -21749,7 +21788,9 @@ async fn hb_cnar_fixture(st: &Arc<AppState>, obj: &[u8]) -> (String, String, Str
         .await,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(put_json_as(st, "/act/cnar/1", &alice, br#"{"seed":"0"}"#).await, StatusCode::CREATED);
+    // Public to read, so bob's refused writes are about the write grant.
+    let body = br#"{"seed":"0","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(st, "/act/cnar/1", &alice, body).await, StatusCode::CREATED);
     (alice, bob, carol)
 }
 
@@ -21878,7 +21919,8 @@ async fn narrow_http_cases() {
             StatusCode::NO_CONTENT,
             "the operator may declare at root scope (#279)"
         );
-        assert_eq!(put_json_as(&st, "/act/anyobj", &alice, br#"{"seed":"0"}"#).await, StatusCode::CREATED);
+        let body = br#"{"seed":"0","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/anyobj", &alice, body).await, StatusCode::CREATED);
         assert_eq!(
             put_json_as(&st, "/act/anyobj", &bob, br#"{"pub":"x"}"#).await,
             StatusCode::FORBIDDEN,
@@ -22617,7 +22659,7 @@ async fn c1_foreign_set_cases() {
                 Some(t) => get_as(&st, "/act/ws/p1", t).await,
                 None => get(&st, "/act/ws/p1").await,
             };
-            assert!(!body.contains("SECRET205"), "{who}: the public default leaked the body: {body}");
+            assert!(!body.contains("SECRET205"), "{who}: the unreadable ancestor opened the read: {body}");
             assert!(s.is_server_error(), "{who}: an unreadable ancestor is a store fault (5xx), got {s} {body}");
         }
         assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
@@ -22681,7 +22723,8 @@ async fn c1_foreign_set_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert_eq!(put_json_as(&st, "/act/room/gone", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        let body = br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/room/gone", &alice, body).await, StatusCode::CREATED);
         let mut bob_stream = sse_open_as(&st, "room/gone", &bob).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
         assert_eq!(send_method_as(&st, "DELETE", "/act/room/gone", &alice).await, StatusCode::NO_CONTENT);
@@ -22694,7 +22737,8 @@ async fn c1_foreign_set_cases() {
             "onDelete",
             "{\"event\":\"onDelete\",\"object\":\"room/gone\",\"tag\":\"set-less-159\"}",
         );
-        assert_eq!(put_json_as(&st, "/act/room/gone", &alice, br#"{"k":"again"}"#).await, StatusCode::CREATED);
+        let again = br#"{"k":"again","$policy":{"read":["owner","sub:bob"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/room/gone", &alice, again).await, StatusCode::CREATED);
         let b = read_through_sentinel(&st, &mut bob_stream, "room/gone").await;
         assert!(!b.contains("set-less-159"), "a set-less onDelete must be withheld from an exact-topic stream: {b:?}");
     }
@@ -22748,7 +22792,8 @@ async fn issue_308_exact_topic_cases() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert_eq!(put_json_as(&st, "/act/room/snap", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        let body = br#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/room/snap", &alice, body).await, StatusCode::CREATED);
         let mut bob_stream = sse_open_as(&st, "room/snap", &bob).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
         let set = |atoms: Vec<ReadAtom>| Arc::new(PreDeleteRead::from_atoms(atoms));
@@ -23438,7 +23483,9 @@ const HB407_NOOP: &str = r#"function invoke(i){ return "decl"; }"#;
 /// Alice owns holder `ih` (`sec` owner-only, `pub` public) and the probe `ih/{id}:rd`.
 async fn hb_407_setup(st: &Arc<AppState>, alice: &str) {
     hb_c1_deploy(st, alice, "ih:decl", HB407_NOOP, HB407_PROPS).await;
-    assert_eq!(put_json_as(st, "/act/ih", alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await, StatusCode::CREATED);
+    // The holder is public to read, so only the member rules decide what a child's reader gets from it.
+    let body = br#"{"sec":"S3CRET","pub":"OPEN","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(st, "/act/ih", alice, body).await, StatusCode::CREATED);
     hb_c1_deploy(
         st,
         alice,
@@ -23499,7 +23546,8 @@ async fn hb_407_bound_get_cases() {
         let Some(st) = hb_c1_state(false) else { return };
         let (alice, bob) = (tok("alice"), tok("bob"));
         hb_407_setup(&st, &alice).await;
-        assert_eq!(put_json_as(&st, "/act/ih/8", &bob, br#"{"x":"1"}"#).await, StatusCode::CREATED);
+        let child = br#"{"x":"1","$policy":{"read":["owner","sub:alice"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/ih/8", &bob, child).await, StatusCode::CREATED);
         let (s, b) = get_as(&st, "/act/ih/8", &bob).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert!(b.contains("OPEN"), "vacuity: {b}");
@@ -23698,7 +23746,9 @@ async fn hb_407_prop_oracle_run(atomic: bool, blocked: &str) -> (String, String)
         r#"{"dataProperties":[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"blocked","acl":{"read":["owner"],"write":["owner"]}}]}"#,
     )
     .await;
-    let body = format!(r#"{{"pub":"OPEN","blocked":"{blocked}"}}"#);
+    // The holder is public to read, so bob's own declaration is the only thing that could show `pub`.
+    let public = r#""$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+    let body = format!(r#"{{"pub":"OPEN","blocked":"{blocked}",{public}}}"#);
     assert_eq!(put_json_as(&st, "/act/po", &alice, body.as_bytes()).await, StatusCode::CREATED);
     assert_eq!(put_json_as(&st, "/act/po/c", &bob, br#"{"x":"1","blocked":"bob"}"#).await, StatusCode::CREATED);
     hb_c1_deploy(
@@ -23926,7 +23976,8 @@ async fn hb_407_prop_oracle_cases() {
             r#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]}"#,
         )
         .await;
-        assert_eq!(put_json_as(&st, "/act/nw/1", &alice, br#"{"pub":"orig"}"#).await, StatusCode::CREATED);
+        let body = br#"{"pub":"orig","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/nw/1", &alice, body).await, StatusCode::CREATED);
         let (s, b) = post_as(&st, "/act/nw/1:cas", &bob, b"").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert!(b.contains("refused:"), "bob is refused: {b}");
@@ -24013,7 +24064,8 @@ async fn n2_451(atomic: bool) {
     let (alice, bob) = (tok("alice"), tok("bob"));
     // Alice owns the holder `ih` and the verb that declares both members `inherit`.
     hb_c1_deploy(&st, &alice, "ih:decl", r#"function invoke(i){ return "d"; }"#, N2_451_PROPS).await;
-    assert_eq!(put_json_as(&st, "/act/ih", &alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await, StatusCode::CREATED);
+    let holder = br#"{"sec":"S3CRET","pub":"OPEN","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/act/ih", &alice, holder).await, StatusCode::CREATED);
     // The reader declares neither member; they are declared only by `ih:decl`.
     hb_c1_deploy(
         &st,
@@ -24024,7 +24076,8 @@ async fn n2_451(atomic: bool) {
     )
     .await;
     // An existing child with data of its own.
-    assert_eq!(put_json_as(&st, "/act/ih/7", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
+    let child = br#"{"x":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/act/ih/7", &alice, child).await, StatusCode::CREATED);
     // The data plane resolves inheritance registry-wide (the rule to match).
     let (_, d) = get_as(&st, "/act/ih/7", &bob).await;
     assert!(d.contains("OPEN"), "vacuity: GET /act/ih/7 shows the inherited public value: {d}");
@@ -24818,7 +24871,8 @@ async fn put_if_none_match_current_etag_cases() {
     async fn create_only_put_does_not_bypass_write_authority() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
-        assert_eq!(put_json_as(&st, "/act/co182/owned", &alice, br#"{"v":"alice"}"#).await, StatusCode::CREATED);
+        let body = br#"{"v":"alice","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/co182/owned", &alice, body).await, StatusCode::CREATED);
         let req = Request::builder()
             .method("PUT")
             .uri("/act/co182/owned")
@@ -24962,10 +25016,13 @@ async fn non_writer_gets_403_cases() {
     async fn blob_put_precondition_does_not_bypass_write_authority() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
+        // Public to read, so bob's refusal is about writing.
+        let public = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/bl182/own", &alice, public).await, StatusCode::CREATED);
         let (s, _, _) =
             send(&st, raw_req("PUT", "/act/bl182/own", Some(&alice), "application/octet-stream", b"alice-bytes", &[]))
                 .await;
-        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(s, StatusCode::NO_CONTENT);
         let etag = etag182(&st, "/act/bl182/own", Some(&alice)).await;
         for (name, val) in [
             ("if-match", etag.as_bytes()),
@@ -30701,8 +30758,12 @@ async fn adv_core(st: Arc<AppState>, t: &str) {
     adv_put_obj(&st, &format!("{t}ws1"), &alice, &adv_pol(r#"["owner"]"#, false)).await;
     let w = adv_deploy_ok(&st, &format!("verb={t}ws1:get&kind=function"), a, &demo).await;
     assert_eq!(w, None, "owner-only accessor over owner-only read");
-    // ... and a default (public) object does not.
-    adv_put_obj(&st, &format!("{t}ws2"), &alice, r#"{"a":"1"}"#).await;
+    // An object with no policy is read by its owner alone, so owner-only execute covers it.
+    adv_put_obj(&st, &format!("{t}wsp"), &alice, r#"{"a":"1"}"#).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}wsp:get&kind=function"), a, &demo).await;
+    assert_eq!(w, None, "owner-only accessor over an object with no policy");
+    // ... and it does not cover a public read.
+    adv_put_obj(&st, &format!("{t}ws2"), &alice, &adv_pol(r#"["public"]"#, false)).await;
     let w = adv_deploy_ok(&st, &format!("verb={t}ws2:get&kind=function"), a, &demo).await;
     assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET));
 }
@@ -30755,8 +30816,8 @@ async fn adv_policy_write(st: Arc<AppState>, t: &str) {
 async fn adv_non_manager(st: Arc<AppState>, t: &str) {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let (alice, bob) = alice_bob();
-    adv_put_obj(&st, &format!("{t}bob1"), &bob, r#"{"a":"1"}"#).await;
-    adv_put_obj(&st, &format!("{t}bob2"), &bob, r#"{"a":"1"}"#).await;
+    adv_put_obj(&st, &format!("{t}bob1"), &bob, &adv_pol(r#"["public"]"#, false)).await;
+    adv_put_obj(&st, &format!("{t}bob2"), &bob, &adv_pol(r#"["public"]"#, false)).await;
 
     // Control: the owner of a public-read object is told.
     let w = adv_deploy_ok(&st, &format!("verb={t}bob2:get&kind=function"), Some(&bob), &demo).await;
@@ -30786,8 +30847,8 @@ async fn adv_readers(st: Arc<AppState>, t: &str) {
     assert_eq!(w, None, "readers: of the object itself covers its read");
 
     // readers: at an object the caller cannot manage contributes nothing.
-    adv_put_obj(&st, &format!("{t}rdb"), &bob, r#"{"a":"1"}"#).await;
-    adv_put_obj(&st, &format!("{t}rd2"), &alice, r#"{"a":"1"}"#).await;
+    adv_put_obj(&st, &format!("{t}rdb"), &bob, &adv_pol(r#"["public"]"#, false)).await;
+    adv_put_obj(&st, &format!("{t}rd2"), &alice, &adv_pol(r#"["public"]"#, false)).await;
     let w = adv_deploy_ok(&st, &format!("verb={t}rd2:get&kind=function&exec=public"), a, &demo).await;
     assert_eq!(w, None);
     let body = format!(r#"{{"execute":["owner","readers:{t}rdb"]}}"#);
@@ -30795,7 +30856,7 @@ async fn adv_readers(st: Arc<AppState>, t: &str) {
     assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "an unmanaged readers: target is not trusted");
 
     // The scan is bounded: eight readers: entries are expanded (none cover), nine give up.
-    adv_put_obj(&st, &format!("{t}rd3"), &alice, r#"{"a":"1"}"#).await;
+    adv_put_obj(&st, &format!("{t}rd3"), &alice, &adv_pol(r#"["public"]"#, false)).await;
     let w = adv_deploy_ok(&st, &format!("verb={t}rd3:get&kind=function&exec=public"), a, &demo).await;
     assert_eq!(w, None);
     let entries = |n: usize| {
@@ -30843,7 +30904,7 @@ async fn adv_verb_read_gate(st: Arc<AppState>, t: &str) {
     assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "a caller holding verb read is told");
 
     // Manage without read: the verb's owner whose own read list excludes them is still told.
-    adv_put_obj(&st, &format!("{t}vg2"), &alice, r#"{"a":"1"}"#).await;
+    adv_put_obj(&st, &format!("{t}vg2"), &alice, &adv_pol(r#"["public"]"#, false)).await;
     let route2 = format!("{t}vg2:get");
     let w = adv_deploy_ok(&st, &format!("verb={route2}&kind=function"), Some(&alice), &demo).await;
     assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "control: the owner is told");
@@ -30888,7 +30949,7 @@ async fn adv_inherit(st: Arc<AppState>, t: &str) {
     let w = adv_deploy_ok(&st, &format!("verb={t}own/%7Bid%7D:get&kind=function"), a, &demo).await;
     assert_eq!(w, None, "owner-only anchor, owner-only accessor, same owner");
 
-    // No marked anchor: the default public read applies.
+    // No marked anchor: an instance is read by its own owner, who may be anyone.
     adv_put_obj(&st, &format!("{t}plain"), &alice, r#"{"a":"1"}"#).await;
     let w = adv_deploy_ok(&st, &format!("verb={t}plain/%7Bid%7D:get&kind=function"), a, &demo).await;
     assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET));
@@ -31434,7 +31495,8 @@ mod live_floor_tests {
             let st = auth_state_shared_bus();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
             let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-            assert_eq!(put_json_as(&st, "/act/ws9", &alice, br#"{"title":"root"}"#).await, StatusCode::CREATED);
+            let root = br#"{"title":"root","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+            assert_eq!(put_json_as(&st, "/act/ws9", &alice, root).await, StatusCode::CREATED);
             let private = br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
             assert_eq!(put_json_as(&st, "/act/ws9/priv", &alice, private).await, StatusCode::CREATED);
             let (status, mut stream) = open_sse(&st, "ws9", &bob, true).await;
