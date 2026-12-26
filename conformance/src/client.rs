@@ -446,7 +446,7 @@ impl Client {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<Resp, String> {
-        // `GET` content is only a MAY for a server, so a check that relies on it must say so.
+        // `GET` content is only a MAY for a server, so no check sends a function's input that way.
         if method.eq_ignore_ascii_case("GET") && body.is_some_and(|b| !b.is_empty()) {
             return Err(format!("{method} {path}: a GET with content; send a function's input in ?input="));
         }
