@@ -728,6 +728,9 @@ pub(crate) mod seed_apply_tests;
 /// `Allow` on a verb path names the methods the path serves.
 #[cfg(test)]
 mod allow_head_tests;
+/// Which forms of `$policy.inherit` a write may carry.
+#[cfg(test)]
+mod inherit_form_tests;
 /// The `@shared` state a delete clears at its object's path and at the patterns anchored there.
 #[cfg(test)]
 pub(crate) mod leftover_state_tests;
