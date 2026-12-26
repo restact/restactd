@@ -164,7 +164,7 @@ hook_quota_matrix() { # hook_quota_matrix <label> [KEY=VAL env...]
   code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/act/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
   code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PINGSRC" "$B/act/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKESRC" "$B/act/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/act/hq/w"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/hq/w"
   code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary 'x' "$B/act/bobping:ping"
 
   code "[$p] alice's verb write fires the hook -> 200" 200 -X POST -H "$A" --data-binary 'one' "$B/act/poke:go"
@@ -213,7 +213,7 @@ timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at i
   code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/act/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$TW"
   code "[$p] carol deploys spin:go (her own verb spins to its time limit)" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$SPIN" "$B/act/modules?verb=spin:go&kind=action&exec=public&lang=text/javascript&$TW"
   code "[$p] carol deploys carolping:ping" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$PING" "$B/act/modules?verb=carolping:ping&kind=action&exec=public&lang=text/javascript&$TW"
-  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/act/hq/w"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/hq/w"
   code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/act/bobping:ping"
   code "[$p] control: carol can invoke" 200 -X POST -H "$Ca" --data-binary x "$B/act/carolping:ping"
 
@@ -239,7 +239,7 @@ undeploy_matrix() { # undeploy_matrix <label> [KEY=VAL env...]: a hook that fini
   code "[$p] bob deploys a long-running hook" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$LONG" "$B/act/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$W"
   code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/act/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$W"
   code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/act/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$W"
-  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/act/hq/w"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/hq/w"
   code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/act/bobping:ping"
 
   local t0 t1; t0=$(mono_s)
@@ -263,7 +263,7 @@ cap_in_invocation_matrix() { # cap_in_invocation_matrix <label> [KEY=VAL env...]
   code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/act/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
   code "[$p] bob deploys bobping:ping (his deploys leave him just under the cap)" 201 -X POST -H "$Bo" -H "$JSH" --data-binary 'function invoke(i){ return "p"; }' "$B/act/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$p] alice deploys poke:go (five writes in one invocation)" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE5" "$B/act/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"x"}' "$B/act/hq/w"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"x","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/hq/w"
   code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary x "$B/act/bobping:ping"
   code "[$p] one invocation writes the hooked object five times -> 200" 200 -X POST -H "$A" --data-binary one "$B/act/poke:go"
   body "[$p] control: the first hook run landed (intercept is live)" '"n":' -H "$Bo" "$B/act/hqlog"
@@ -674,7 +674,7 @@ pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
   # Object reads are charged to the same buckets: a held anonymous share refuses an
   # anonymous GET/HEAD at once, and alice's full cap refuses her next GET; bob and alice-vs-anonymous
   # are untouched. The holders are sleepers, so the share is full for a known time.
-  curl -gsf -o /dev/null -X PUT -H "Authorization: Bearer $A" -H 'Content-Type: application/json' --data-binary '{"a":1}' "$B/act/pi-read/obj" && ok "[$p] alice seeds an object to read" || bad "[$p] seeding the object failed"
+  curl -gsf -o /dev/null -X PUT -H "Authorization: Bearer $A" -H 'Content-Type: application/json' --data-binary '{"a":1,"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/pi-read/obj" && ok "[$p] alice seeds an object to read" || bad "[$p] seeding the object failed"
   out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
   pi_fire "$out" 3 - 3000
   sleep 1
@@ -753,7 +753,7 @@ sse_share_matrix() { # sse_share_matrix <label> [KEY=VAL env...]
   out="$(mktemp -d "${TMPDIR:-/tmp}/restact-sse-share.XXXXXX")"
   SSE_PIDS=()
   grep -q 'event stream shares: per principal 2, anonymous .* 1$' "$LOG" && ok "[$p] the start line names both shares" || bad "[$p] no start line with the shares"
-  curl -gsf -o /dev/null -X PUT -H "Authorization: Bearer $A" -H 'Content-Type: application/json' --data-binary '{"a":1}' "$B/act/sse-share/obj" && ok "[$p] alice seeds an object" || bad "[$p] seeding the object failed"
+  curl -gsf -o /dev/null -X PUT -H "Authorization: Bearer $A" -H 'Content-Type: application/json' --data-binary '{"a":1,"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/sse-share/obj" && ok "[$p] alice seeds an object" || bad "[$p] seeding the object failed"
   sse_open "$out" a1 "$A" /act/sse-share/obj && ok "[$p] alice opens a stream" || bad "[$p] alice's first stream"
   first="$SSE_PID"
   sse_open "$out" a2 "$A" /act/@host/checkpoint && ok "[$p] alice opens a second one, on a host topic" || bad "[$p] alice's second stream"
