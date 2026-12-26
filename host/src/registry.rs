@@ -787,22 +787,34 @@ impl Registry {
     /// Run `read`, which judges stored objects against the registry. It is refused when the registry is not
     /// ready before it, or changed while it ran.
     pub(crate) fn judged<T>(&self, read: impl FnOnce() -> T) -> Result<T, Unready> {
-        let before = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        let before = self.note();
         if let Some(why) = Unready::of(before) {
             return Err(why);
         }
         let out = read();
-        let after = self.state.load(std::sync::atomic::Ordering::SeqCst);
-        if after == before {
-            Ok(out)
-        } else {
-            Err(Unready::of(after).unwrap_or(Unready::Rebuilding))
-        }
+        self.since(before).map_or(Ok(out), Err)
     }
 
     /// Why the registry may not describe the store right now.
     pub(crate) fn unready(&self) -> Option<Unready> {
         Unready::of(self.state.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// What [`since`](Self::since) compares against. Take it before a look-up.
+    pub(crate) fn note(&self) -> u64 {
+        self.state.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Why a look-up made after `note` may have missed what the store holds: `None` if the registry was ready
+    /// then and has not changed.
+    pub(crate) fn since(&self, note: u64) -> Option<Unready> {
+        let after = self.state.load(std::sync::atomic::Ordering::SeqCst);
+        Unready::of(note).or_else(|| (after != note).then(|| Unready::of(after).unwrap_or(Unready::Rebuilding)))
+    }
+
+    /// Whether the registry was ready at `note` and is ready now, changed in between or not.
+    pub(crate) fn ready_since(&self, note: u64) -> bool {
+        Unready::of(note).is_none() && self.unready().is_none()
     }
 
     /// Whether the list fault is set, a rebuild in progress or not.

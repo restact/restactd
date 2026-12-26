@@ -7101,10 +7101,30 @@ fn both(first: io::Result<()>, then: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// A reset that failed after it had removed the objects, carried inside an `io::Error` so the caller tells it
+/// apart by type, never by message text.
+#[derive(Debug)]
+struct ObjectsGone(String);
+
+impl std::fmt::Display for ObjectsGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ObjectsGone {}
+
+/// Whether `e` is a failed `wipe_all` that had already removed the objects.
+pub(crate) fn objects_are_gone(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<ObjectsGone>())
+}
+
 /// A reset's error says whether the objects are still there.
 fn reset_error(gone: bool, e: io::Error) -> io::Error {
-    let said = if gone { "the objects are removed, but " } else { "not reset: " };
-    io::Error::new(e.kind(), format!("{said}{e}"))
+    match gone {
+        true => io::Error::new(e.kind(), ObjectsGone(format!("the objects are removed, but {e}"))),
+        false => io::Error::new(e.kind(), format!("not reset: {e}")),
+    }
 }
 
 /// `e`, saying what could not be done to `path`.

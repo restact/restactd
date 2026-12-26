@@ -102,6 +102,12 @@ impl Executor for WasmtimeExecutor {
     fn restore_refusal(&self) -> Option<InvokeError> {
         WasmtimeExecutor::restore_refusal(self)
     }
+    fn lookup_note(&self) -> u64 {
+        WasmtimeExecutor::lookup_note(self)
+    }
+    fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        WasmtimeExecutor::miss_refusal(self, note)
+    }
     fn descriptors(&self) -> Vec<VerbInfo> {
         WasmtimeExecutor::descriptors(self)
     }

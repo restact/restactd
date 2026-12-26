@@ -3103,6 +3103,13 @@ fn property_op_locked(
     let (_, verb) = crate::wasm_exec::split_route(route);
     let reserved = crate::registry::is_reserved_name(state.secrets_mount.is_some(), verb);
     let removes_reserved = reserved && matches!((prop, method), ("code", &Method::DELETE));
+    // Taken before the first look-up: a verb one of them does not find is not said to be absent during a reset or
+    // a rebuild. The writes that look again hold a permit or a share a reset waits for.
+    let note = crate::invoke::lookup_note(state);
+    let absent = |detail: &str| {
+        crate::invoke::miss_response(state, note, route)
+            .unwrap_or_else(|| problem(StatusCode::NOT_FOUND, "not-found", detail.into(), route))
+    };
     // So both the policy and the ETag come from the exact registration.
     let mut stored_etag = None;
     let code_write = match (prop, method) {
@@ -3134,16 +3141,12 @@ fn property_op_locked(
         Some(p) => p,
         None if opens_reserved => return native_write_refusal(NativeConflict::Reserved, route),
         None => {
-            // A host that cannot say what is deployed does not answer that a verb is not there.
-            if let Some(e) = state.exec.restore_refusal() {
-                return invoke_error_to_problem(route, e);
-            }
             let detail = if code_write.is_some() {
                 format!("no verb is defined or inherited at '{route}'; create one with POST /act/modules")
             } else {
                 format!("no verb deployed at '{route}'")
             };
-            return problem(StatusCode::NOT_FOUND, "not-found", detail, route);
+            return absent(&detail);
         }
     };
     // A props write that only opens closed declarations is admitted where removing the verb is.
@@ -3235,7 +3238,7 @@ fn property_op_locked(
                 Ok(Some(found)) => found,
                 Ok(None) => {
                     let what = if negotiated && !wants_wasm { "no source stored" } else { "no code stored" };
-                    return varying(problem(StatusCode::NOT_FOUND, "not-found", what.into(), route));
+                    return varying(absent(what));
                 }
                 Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
             };
@@ -3448,7 +3451,7 @@ fn property_op_locked(
             match state.exec.verb_info(route) {
                 // One body for every reader allowed to read it (ADR-0206).
                 Some(info) => json_response(StatusCode::OK, verb_meta_json(&info)),
-                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+                None => absent("verb not found"),
             }
         }
         // Declared data properties (ADR-0020). GET returns the declarations; PUT
@@ -3468,7 +3471,7 @@ fn property_op_locked(
                     let etag = json_facet_etag(&v);
                     etag_response(StatusCode::OK, &etag, "application/json", serde_json::to_vec(&v).unwrap_or_default())
                 }
-                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+                None => absent("verb not found"),
             }
         }
         ("props", &Method::PUT) => {
@@ -3482,8 +3485,10 @@ fn property_op_locked(
                 Err(()) => return bad_if_match(route),
             } {
                 let cur = current().map(|p| json_facet_etag(&props_json(&p)));
-                if !cur.is_some_and(|c| if_match_admits(im, Some(&c))) {
-                    return precondition_failed(route);
+                if !cur.as_deref().is_some_and(|c| if_match_admits(im, Some(c))) {
+                    // No declarations to compare with may be no verb to compare with.
+                    let missed = cur.is_none().then(|| crate::invoke::miss_response(state, note, route)).flatten();
+                    return missed.unwrap_or_else(|| precondition_failed(route));
                 }
             }
             let props = match parse_props_body(&body) {
@@ -3545,7 +3550,7 @@ fn property_op_locked(
                         read_fault_problem("the verb declarations could not be read from the store; retry", &e, route)
                     }
                 },
-                Ok(None) => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+                Ok(None) => absent("verb not found"),
                 Err(e) => read_fault_problem("the verb's record could not be read from the store; retry", &e, route),
             }
         }
@@ -3702,10 +3707,15 @@ pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&
         Some(p) if verb_property_methods(p).is_none() => {
             problem(StatusCode::NOT_FOUND, "not-found", "no such verb property".into(), route)
         }
-        _ => match verb_allowed_methods(state, route, property) {
-            Some(methods) => options_response(&methods),
-            None => problem(StatusCode::NOT_FOUND, "not-found", format!("no verb deployed at '{route}'"), route),
-        },
+        _ => {
+            let note = crate::invoke::lookup_note(state);
+            match verb_allowed_methods(state, route, property) {
+                Some(methods) => options_response(&methods),
+                None => crate::invoke::miss_response(state, note, route).unwrap_or_else(|| {
+                    problem(StatusCode::NOT_FOUND, "not-found", format!("no verb deployed at '{route}'"), route)
+                }),
+            }
+        }
     }
 }
 
@@ -3756,6 +3766,7 @@ pub(crate) fn with_allow_on_405(
     mut resp: Response,
 ) -> Response {
     if resp.status() == StatusCode::METHOD_NOT_ALLOWED && !resp.headers().contains_key(axum::http::header::ALLOW) {
+        let note = crate::invoke::lookup_note(state);
         match verb_allowed_methods(state, route, property) {
             Some(methods) => {
                 if let Ok(hv) = axum::http::HeaderValue::from_str(&methods.join(", ")) {
@@ -3763,7 +3774,8 @@ pub(crate) fn with_allow_on_405(
                 }
             }
             None if property.is_none() => {
-                return problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route);
+                return crate::invoke::miss_response(state, note, route)
+                    .unwrap_or_else(|| problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route));
             }
             None => {}
         }

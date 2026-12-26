@@ -1738,8 +1738,10 @@ within 10 s, or the cap is `0` (unbounded) or above `4294967295` (more than it c
 `503` with a detail that says the reset changed nothing; a timeout can be run again, and the unbounded cap needs
 `RESTACT_MAX_WASM_INFLIGHT` between 1 and `4294967295` first. Once the running invocations have
 drained, and until the reset returns, an ownership move other than a dry run, and a property write or a verb removal
-that would store something, answer `503` `unavailable` with `Retry-After: 1`. A schedule, a subscription or a
-delegation grant whose creation overlaps the reset can remain afterwards, as if it had been created just after it.
+that would store something, answer `503` `unavailable` with `Retry-After: 1`. A schedule or subscription that is still being
+created when the wipe starts answers `503` `unavailable` with `Retry-After: 1` and is not stored. A delegation grant
+whose creation overlaps the reset, or a schedule or subscription created after the wipe while the reset still runs, can
+remain afterwards, as if it had been created just after it.
 
 The reset takes the compile scheduler's priority lease after the drain and before it wipes
 anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it
@@ -1764,6 +1766,13 @@ write is in flight, reset on one, then restart them.
 From the moment a reset clears the host until the store is wiped, every request except the probes, discovery,
 `/openapi.json` and this route answers `503` `unavailable` with `Retry-After: 1` and the detail "the host is being
 reset; retry". So does a listing, a `?meta` read or an event subscription that is still running then.
+
+While the reset then applies the seeds, and until it returns, a request that looks for a verb and finds none gets the same
+`503`, not the answer for a verb that is not deployed. That covers a `:verb` management request and, unless
+`RESTACT_ACCESSOR_DISPATCH` is off, a request for an object that has no accessor verb for its method.
+
+On PostgreSQL, a request that finds no verb and was running when the host reloaded its verbs from the store and dropped one answers `503`
+`unavailable` with `Retry-After: 1` and the detail "the deployed verbs changed while this request was answered; retry".
 
 When the wipe fails, this route answers `500` `internal`, with the reason in the server log only. The host
 rebuilds its registry from what the store still holds, so property declarations keep applying. If it cannot list the store either, or the clear or the wipe stops unexpectedly, it answers every request
