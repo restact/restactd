@@ -397,9 +397,9 @@ routes are outside site checks. The
 same code called at an address outside the scope is not checked, and a verb outside the scope can read an object under it and
 return the content. Use `Scope::under("/")` for a rule that must hold everywhere.
 
-The host does not yet run checks in worker processes: with any registration it refuses to start under
-`RESTACT_ISOLATION=process`. It also refuses to start on a scope that is not one concrete address (a pattern, a percent
-escape, an empty segment), a second preparation on one route, or more than 256 registrations.
+The host refuses to start on a scope that is not one concrete address (a pattern, a percent escape, an empty segment), a
+second preparation on one route, or more than 256 registrations. Under `RESTACT_ISOLATION=process` it also refuses scope
+names too long in all to hand to a worker.
 
 The second argument of both methods is the revision, 1 to 128 visible ASCII characters. It names this version of the rule and
 appears in the log. Change it whenever the rule or its settings change.
@@ -464,7 +464,7 @@ from the original caller's data, also when that verb runs as its owner, so its a
 
 ### Hooks and time
 
-Hooks are ordinary blocking functions on the call's own thread. Their time counts against the call: it ends at the earliest wall
+Hooks are ordinary blocking functions, and they run on the call's own thread. Their time counts against the call: it ends at the earliest wall
 of the verb and of the verbs that called it (`deadline()`), and a verdict given later is dropped. The checks of a stored read
 have 2,000 ms in all, and never more than the request has left.
 
@@ -486,6 +486,14 @@ an HTTP verb wrote is saved after its answer is accepted, and that save may use 
 [lifecycle hook](guides/lifecycle-hooks.md) that it fires gets none of it: when the wall limit of the outermost verb of the
 call has passed, the hook does not run, and the host logs `[hook <object>:<hook>] not fired` with the reason. A call waiting on a check keeps its wasm
 permit and its slot that much longer. A listing also holds its blocking-read permit while its checks run.
+
+Under `RESTACT_ISOLATION=process` every hook still runs in the server process, so what it keeps in memory lasts from one
+call to the next. The worker that runs the call asks the server for each verdict and waits, on the same time limits. A hook
+runs there on a thread of its own: if it is still running when the worker's time is up, the call ends `504`, and the hook
+keeps the call's wasm permit and slot until it returns. A hook that aborts the process or overflows its stack ends the
+server. Your `main` also runs in every worker to build the same builder, with only the
+[allowlisted environment](configuration.md), so it must not depend there on a setting or a connection that only the hooks
+need. Open connections on a hook's first use.
 
 A hook returns `bool`, or `Result<bool, E>` when it can fail; a preparation returns `Option<Preparation>`, or a `Result` of one.
 An error or a panic is logged, and the caller gets a fixed `500`. A refusal is logged only at `debug` (add

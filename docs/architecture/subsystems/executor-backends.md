@@ -9,6 +9,8 @@ sources:
   - path: host/src/worker.rs
   - path: host/src/phase_timing.rs
   - path: host/src/frames.rs
+  - path: host/src/site_checks/parent.rs
+  - path: host/src/site_checks/asking.rs
   - path: host/src/compile_cache/artifact.rs
   - path: host/src/compile_cache/instance.rs
   - path: host/src/compile_cache/slots.rs
@@ -52,7 +54,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   re-opens the parent's durable store, runs the whole composition tree, and ends with ONE reply frame on
   stdout. The host gives the executor the feature set the server advertises (it refuses a verb that
   requires another token until it has one), and the parent sends that set to the worker in
-  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries, commit requests, trapped-frame forfeits, the objects it is about to mark, and its reply), and every diagnostic is `eprintln!`. An
+  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries, commit requests, trapped-frame forfeits, the objects it is about to mark, its requests for site-check verdicts, and its reply), and every diagnostic is `eprintln!`. An
   HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
   paragraph of [http-verbs](http-verbs.md).
   A worker marks itself non-dumpable (ADR-0178) first, before it reads stdin or any secret, and
@@ -299,6 +301,21 @@ own cap is tested before the host's, and an identity already present answers bef
   never `InProgress`.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
+
+## Site checks under isolation
+
+Every hook of an embedding application runs in the parent (`site_checks/parent.rs`); the worker holds none
+(`site_checks/asking.rs`). On a host with registrations the parent sends a `CheckedRequest` frame in place of
+`Request`: the request plus each registration's scope, hook type and skipped kinds, and the site's check time, which
+the worker uses only to know when to ask. It then sends a `Judge` frame for a covered result, before any commit request,
+or a `Prepare` frame for a prepared call, and waits for the `Answer`. A preparation's predicate stays in the parent
+under a ticket. A frame names no principal: the parent takes the request's own, or looks up the registrant of the hook
+route named.
+
+The parent runs each hook on a thread of its own, so it can kill the worker while a hook blocks; that thread keeps the
+wasm permit and the principal's slot until the hook returns. It reads the root result's kind from its own record before
+it spawns, keeps what the hooks accepted for the root, and answers `500 internal` if the reply differs where a check
+judges that kind. A worker whose own builder has registrations refuses a plain `Request` before any guest code.
 
 ## The write scope under isolation (ADR-0187)
 
