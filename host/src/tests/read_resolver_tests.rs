@@ -35,8 +35,6 @@ type Want = [bool; 5];
 
 const EVERYONE: Want = [Y, Y, Y, Y, Y];
 const OWNER_ONLY: Want = [Y, N, N, N, N];
-/// Who may read cannot be told, so nobody may, as when the object's own policy cannot be read.
-const NOBODY: Want = [N, N, N, N, N];
 
 const DOWN_PUBLIC: &str = r#"{"read":["public"],"inherit":["read"]}"#;
 const UNPARSEABLE: &str = "{not json";
@@ -162,10 +160,11 @@ fn rows() -> Vec<Row> {
         row("folder rules on, no anchor, f hands down sub:bob",
             Some(r#"{"read":["sub:bob"],"inherit":["read"]}"#), None, [Y, Y, N, N, N])
             .inheritance_on(),
-        row("unparseable deciding rule", Some(DOWN_PUBLIC), Some(UNPARSEABLE), NOBODY)
+        // The owner of x reads it whatever a folder says, so no folder has to be read for that.
+        row("unparseable deciding rule", Some(DOWN_PUBLIC), Some(UNPARSEABLE), OWNER_ONLY)
             .broken(Broken::Unparseable),
         row("store fault on the deciding folder",
-            Some(DOWN_PUBLIC), Some(DOWN_PUBLIC), NOBODY)
+            Some(DOWN_PUBLIC), Some(DOWN_PUBLIC), OWNER_ONLY)
             .broken(Broken::StoreFault),
     ]
 }
@@ -353,7 +352,11 @@ async fn ask_direct(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec
             wrong.push(format!("{at} / {who} / {face}: expected {}, got {}", yn(want), yn(got)));
         }
     }
-    if r.broken != Broken::Nothing {
+    if r.broken != Broken::Nothing && want {
+        if w.store.injected() != injected {
+            wrong.push(format!("{at} / {who}: a folder was read for the owner of x"));
+        }
+    } else if r.broken != Broken::Nothing {
         if r.broken == Broken::StoreFault && w.store.injected() == injected {
             wrong.push(format!("{at} / {who}: the deciding folder was never read, so the fault did not fire"));
         }
