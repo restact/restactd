@@ -5,11 +5,11 @@ auth-test.sh 359 5
 binary-test.sh 509 14
 body-budget-test.sh 170 3
 body-deadline-test.sh 45 1
-cas-test.sh 1053 11
+cas-test.sh 1081 12
 check-verb-types-test.sh 127 0
 checkpoint-test.sh 152 4
 cli-test.sh 1375 1
-compile-ceiling-test.sh 456 1
+compile-ceiling-test.sh 478 1
 component-limits-test.sh 78 3
 conformance-test.sh 15 7
 connection-limit-test.sh 83 1
@@ -33,7 +33,7 @@ quota-test.sh 384 14
 read-limit-test.sh 71 0
 replay-floor-test.sh 338 6
 response-budget-test.sh 95 2
-schedule-test.sh 268 8
+schedule-test.sh 290 8
 sdk-http-world-test.sh 6 0
 seed-test.sh 99 2
 source-validate-test.sh 82 7

@@ -441,6 +441,7 @@ impl Executor for SpyExec {
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {
+        self.probe.on_object_put(p);
         self.inner.object_put_origin(p, who, incoming, removals, pre, origin)
     }
     fn query_objects(
@@ -1164,6 +1165,30 @@ fn seed_apply_coupled_anchors_and_locking_cases() {
         a_coupled_verb_compiles_outside_every_section_and_commits_inside_the_one_holding_its_anchor,
         an_uncoupled_verb_still_commits_inside_a_section_and_compiles_outside,
     );
+}
+
+/// Gives the executor the creation list read from `value`.
+fn allow(exec: &mut WasmtimeExecutor, value: &str) {
+    exec.set_creation_allow(crate::policy::allow_list_or_nobody("RESTACT_CREATION_ALLOW", Some(value.as_ref())));
+}
+
+/// Seeds are the operator's own writes: `RESTACT_CREATION_ALLOW` is not asked about them, nor about the objects
+/// made for seeded verbs.
+#[test]
+fn seeds_load_under_a_creation_list_naming_nobody_on_them() {
+    let r = rig_with(ObjectBinding::Strict, |e| allow(e, "sub:somebody"));
+    let attrs = std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]);
+    r.st.exec
+        .object_put("free/x", &crate::wasm_exec::registrant_principal("bob"), attrs, None)
+        .expect_err("control: the list is in force");
+    let d = bundle(
+        vec![verb("seeded/things:run", "v.wasm", false), json!({ "object": "seeded/o", "members": { "k": 1 } })],
+        &[("v.wasm", &wat_unique(960))],
+    );
+    apply(&r, &plan_for(&r, &d)).expect("the bundle applies");
+    assert!(registered(&r, "seeded/things:run"));
+    assert!(r.st.exec.object_owner("seeded/things").unwrap().is_some(), "the verb's object was made");
+    assert!(r.st.exec.object_owner("seeded/o").unwrap().is_some(), "the seeded object was made");
 }
 
 #[test]

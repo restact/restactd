@@ -648,6 +648,8 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_DISABLE_EVENTS",
     "RESTACT_POLICY_INHERITANCE",
     "RESTACT_GOVERNED_CREATION",
+    // The worker runs the creation gate itself (ADR-0085 D8).
+    "RESTACT_CREATION_ALLOW",
     "RESTACT_MAX_VERB_MEMORY_MB",
     "RESTACT_MAX_BLOB_BYTES",
     // The native verbs `configure_host` registers when a worker re-runs it; a non-secret switch.
@@ -9078,6 +9080,16 @@ mod tests {
         );
     }
 
+    /// A worker decides creations itself, so it reads the creation list; only the server takes registrations.
+    #[test]
+    fn the_worker_gets_the_creation_list_and_not_the_registration_list() {
+        let vars = [("RESTACT_CREATION_ALLOW", "role:editor"), ("RESTACT_REGISTRATION_ALLOW", "role:editor")];
+        let Some((seen, _)) = env_seen_by_worker(false, &vars) else { return };
+        assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: the worker command");
+        assert_eq!(seen.get("RESTACT_CREATION_ALLOW").map(String::as_str), Some("role:editor"));
+        assert!(!seen.contains_key("RESTACT_REGISTRATION_ALLOW"));
+    }
+
     #[test]
     fn no_otel_spelling_the_parent_holds_reaches_a_worker() {
         fn check_no_otel_spelling() {
@@ -9466,6 +9478,7 @@ mod tests {
         "RESTACT_QUOTA_EGRESS_WALL_MS",
         "RESTACT_QUOTA_VERBS",
         "RESTACT_QUOTA_WINDOW_SECS",
+        "RESTACT_REGISTRATION_ALLOW",
         "RESTACT_REQUEST_TIMEOUT_MS",
         "RESTACT_RESERVED_SUBJECT_PREFIXES",
         "RESTACT_SCHEDULE_MIN_INTERVAL_SECS",

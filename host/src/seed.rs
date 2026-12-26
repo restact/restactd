@@ -6,6 +6,7 @@
 //! the same paths an HTTP deploy and a data-plane `PUT` take. Reading the environment makes this file server-only
 //! (`SERVER_ONLY_SOURCES`): the variable is the serving parent's, never a worker's.
 
+use crate::ancestry_guard::CreateOrigin;
 use crate::auth::Principal;
 use crate::management::GateDecision;
 use crate::policy::{Policy, Subject};
@@ -1127,7 +1128,7 @@ fn apply_object(state: &AppState, root: &Root, o: &ObjectSeed) -> Result<Done, F
     let attrs = resolve_object(root, o).ok_or_else(|| Failure::new("a text file changed during seeding"))?;
     state
         .exec
-        .object_put(&o.path, &Principal::anonymous(), attrs, None)
+        .object_put_origin(&o.path, &Principal::anonymous(), attrs, Default::default(), None, CreateOrigin::Seed)
         .map(|_| Done::Object)
         .map_err(|err| Failure::new(err.to_string()))
 }
@@ -1233,6 +1234,20 @@ mod tests {
             let Err(refused) = plan_of(&dir_with(&m, &[])) else { panic!("{policy} was planned") };
             assert!(refused.to_string().contains("'$policy' must be an object"), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_seed_policy_with_a_faulty_list_is_refused() {
+        let mut failed = Vec::new();
+        for (case, policy, member) in crate::tests::policy_list_tests::faults() {
+            let m = manifest(vec![json!({ "object": "plano/o", "members": { "$policy": policy } })]);
+            match plan_of(&dir_with(&m, &[])) {
+                Ok(_) => failed.push(format!("{case}: planned")),
+                Err(e) if !e.to_string().contains(member) => failed.push(format!("{case}: {e}")),
+                Err(_) => {}
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     #[test]

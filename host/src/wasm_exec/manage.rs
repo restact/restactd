@@ -300,7 +300,7 @@ pub(super) fn unaccepted_matchers(rec: &DeploymentRecord, held: &[String]) -> Ve
     for p in rec.data_properties.iter().filter(|p| !is_reserved_property(&p.name)) {
         let read: &[String] = if held.contains(&p.name) { &[] } else { &p.acl.read };
         for (list, words) in [("read", read), ("write", &p.acl.write[..])] {
-            for word in words.iter().filter(|w| !crate::policy::Subject::accepted_in_props(w)) {
+            for word in words.iter().filter(|w| !crate::policy::Subject::accepted_in_list(w)) {
                 let word: String = word.chars().flat_map(char::escape_default).take(64).collect();
                 found.push(format!("'{word}' in the {list} list of '{}'", p.name));
             }

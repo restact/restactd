@@ -720,6 +720,9 @@ pub(crate) mod fs_object_log_tests;
 // Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
 #[cfg(test)]
 pub(crate) mod write_rules_char_tests;
+// The lists of an object `$policy`: refusals, the read-backs and stored records.
+#[cfg(test)]
+pub(crate) mod policy_list_tests;
 // The write core's `$policy` rule, as an embedder's route meets it.
 #[cfg(test)]
 pub(crate) mod policy_core_tests;
@@ -730,9 +733,11 @@ pub(crate) mod seed_apply_tests;
 /// `Allow` on a verb path names the methods the path serves.
 #[cfg(test)]
 mod allow_head_tests;
+mod creation_allow_tests;
 /// The `@shared` state a delete clears at its object's path and at the patterns anchored there.
 #[cfg(test)]
 pub(crate) mod leftover_state_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;
+mod registration_allow_tests;

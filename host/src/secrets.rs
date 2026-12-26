@@ -881,9 +881,9 @@ pub(crate) fn birth_policy_json() -> String {
 }
 
 /// ADR-0087 R1: the refusal detail for a creating write at the mount whose own `$policy`
-/// grants more than the owner, or `None` when it is owner-only. Judged by what the stored record would
-/// grant: an omitted or empty `read` list falls back to the object default (public read), so it is
-/// broader too; an unparseable value fails closed. An `inherit` mark widens no access to the reference itself.
+/// grants more than the owner, or `None` when it is owner-only. An omitted or empty `read` list is refused
+/// too, as no write may hold one; an unparseable value fails closed. An `inherit` mark widens no access to the
+/// reference itself.
 /// The detail names the rule, never a principal.
 pub(crate) fn birth_policy_refusal(raw: Option<&str>) -> Option<String> {
     use crate::policy::Subject;
@@ -891,7 +891,7 @@ pub(crate) fn birth_policy_refusal(raw: Option<&str>) -> Option<String> {
     let only_owner = |l: &[Subject]| !l.is_empty() && l.iter().all(|s| *s == Subject::Owner);
     let owner_only = serde_json::from_str::<crate::store::ObjectPolicyRecord>(raw).is_ok_and(|rec| {
         let p = rec.to_policy();
-        only_owner(&p.read) && only_owner(&p.write) && only_owner(&p.delete)
+        !rec.read.is_empty() && only_owner(&p.read) && only_owner(&p.write) && only_owner(&p.delete)
     });
     (!owner_only).then(|| "a secret reference is born owner-only; widen its policy after creating it".to_string())
 }
@@ -1286,7 +1286,7 @@ mod tests {
         ok(&birth_policy_json());
         ok(r#"{"read":["owner"]}"#);
         ok(r#"{"read":["owner"],"write":["owner"]}"#);
-        no(r#"{"write":["owner"]}"#); // an omitted read is the public default
+        no(r#"{"write":["owner"]}"#); // no write may omit read
         no(r#"{"read":[],"write":["owner"],"delete":["owner"]}"#);
         no(r#"{"read":["owner","sub:bob"]}"#);
         no(r#"{"read":["owner"],"delete":["public"]}"#);

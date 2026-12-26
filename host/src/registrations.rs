@@ -110,6 +110,8 @@ pub(crate) struct RegState {
     /// `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`: creates and deletes in flight per caller. Firings
     /// take no slot (the pool bounds them).
     write_slots: Arc<crate::principal_inflight::PrincipalInflight>,
+    /// `RESTACT_REGISTRATION_ALLOW` (ADR-0045): who may create a registration; `None` is no limit.
+    pub(crate) allow: Option<Vec<crate::policy::Subject>>,
     /// Test seam: awaited with a schedule's id just before the sweep reserves and claims it,
     /// outside every lock, so a test can change the registry between two claims of one sweep.
     #[cfg(test)]
@@ -158,6 +160,12 @@ impl RegState {
         self
     }
 
+    /// Set the operator's registration list, as boot read it.
+    pub(crate) fn with_allow(mut self, allow: Option<Vec<crate::policy::Subject>>) -> Self {
+        self.allow = allow;
+        self
+    }
+
     pub(crate) fn new(
         store: Arc<dyn Store>,
         schedules_enabled: bool,
@@ -182,6 +190,7 @@ impl RegState {
             sub_min_gap_ms,
             pool: FiringPool::new(FIRING_SLOTS),
             write_slots: Arc::new(crate::principal_inflight::PrincipalInflight::new(Some(DEFAULT_WRITE_CAP), None)),
+            allow: None,
             #[cfg(test)]
             sweep_hook: Mutex::new(None),
             #[cfg(test)]
@@ -603,6 +612,17 @@ async fn create_registration(
     // grant. Under a write grant it is not refused (PX-5: that is the consumer's).
     if let Some(resp) = crate::delegation::deny_change(&deleg, &Method::POST, noun) {
         return resp;
+    }
+    // ADR-0045: the operator's list, asked at the create alone; a firing, list, read or delete never asks.
+    if !crate::policy::allow_list_admits(state.regs.allow.as_deref(), &principal) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "registering schedules and subscriptions is limited to the accounts the operator allows \
+             (RESTACT_REGISTRATION_ALLOW)"
+                .into(),
+            noun,
+        );
     }
     // The slot is taken without waiting, before any store work, and moves into the blocking closure below
     // so it is held for the write's real duration even if the client goes away.
