@@ -533,11 +533,12 @@ fn policy_action(description: &str) -> Value {
     })
 }
 
-/// The host's per-action matcher bounds (management.rs MAX_MATCHERS_PER_ACTION / MAX_MATCHER_LEN).
+/// The host's per-action matcher bounds (management.rs MAX_MATCHERS_PER_ACTION / MAX_MATCHER_LEN); it refuses an empty list.
 fn prop_acl_action() -> Value {
     json!({
         "type": "array",
-        "description": "Matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"), at most 64 of at most 512 bytes each.",
+        "description": "Matcher strings: public, owner, sub:, role:, group:, scope:, claim:k=v or prop:. 1 to 64, at most 512 bytes each.",
+        "minItems": 1,
         "maxItems": 64,
         "items": {"type": "string"},
     })

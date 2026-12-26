@@ -121,6 +121,13 @@ The values one read inherits, together with the declared defaults it uses, may t
 
 A verb bound to the object is not refused for what the object inherits. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription firing read an inherited value each time they ask, so repeated `get` calls may see a concurrent write. In a verb that runs as its caller, the host loads the inherited values the verb declares before it runs. When they are over 32 MiB together it loads none, and each `get` resolves its own value when the verb asks, whatever that value's size. Such a verb keeps at most 32 MiB of inherited values for repeated `get` calls: a value that does not fit is returned and resolved again by the next `get`, so repeated `get` calls may then see a concurrent write.
 
+The object and its ancestors are separate records, and a read takes them one after the other. If another request moves a value from an ancestor to the object in that moment, the read can miss the move:
+
+- It finds the value in neither place, and answers with a value from higher up, the declared `default`, or nothing.
+- If the ancestor also gets a new value right after the move, it can answer with that one instead of the object's own.
+
+What is stored is correct, and a later request reads it. A `GET`, a listing, a query, `get-at`, and a `get` that looks the value up when the verb asks can meet this on any host. The values loaded before a verb runs can meet it only on PostgreSQL or under `RESTACT_ISOLATION=process`, and the verb then keeps what was loaded for the whole call. To avoid the first case, set the value on the object and leave the ancestor's in place: the object's own value comes first.
+
 ## List objects and page through them
 
 `GET /act` lists the objects with stored data that the caller may read, ordered by path in byte order. Seed five notes, then list the first two that are notes:
@@ -156,12 +163,14 @@ To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). 
 
 ### Accessor verbs and privacy
 
-A `get` or `list` accessor changes what `GET /act/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /act` listing, event subscriptions and `?meta=` still read under the object's own `$policy` and property ACLs, and an object with no `$policy` is readable by everyone. To keep notes private, set a `$policy` on the parent (or on an anchor above it) first, then deploy the accessor:
+A `get` or `list` accessor changes what `GET /act/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /act` listing, event subscriptions and `?meta=` still read under the object's effective `$policy` and property ACLs, and an object with no `$policy` of its own and no anchor above it is readable by everyone. To keep every note private, start the host with [`RESTACT_POLICY_INHERITANCE=1`](../configuration.md) and mark the parent as an anchor with `"inherit": true`, then deploy the accessor:
 
 ```sh
-echo '{"$policy":{"read":"owner","write":"owner"}}' | restact put notes --content-type application/json
+echo '{"$policy":{"read":["owner"],"write":["owner"],"inherit":true}}' | restact put notes --content-type application/json
 restact deploy get.js --verb 'notes/{id}:get' --kind function
 ```
+
+Here `owner` is the owner of `notes`, for every note below it that has no `$policy` of its own. Without the variable or the marker, the policy covers only `notes` itself and `notes/1` stays readable by everyone, unless each note carries a `$policy` of its own that restricts `read`.
 
 If the accessor's `execute` is narrower than the read it fronts, the deploy prints a `warning:` line. See [HTTP API](../http-api.md#deploy-a-verb).
 

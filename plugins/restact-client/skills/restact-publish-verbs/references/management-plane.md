@@ -114,7 +114,7 @@ clamp?"). Every reader gets the same body. Every property that serves `GET` also
 `GET …/props` reads the verb's data-property profile, a JSON object whose only member is
 `dataProperties`, the array of declarations; `PUT …/props` takes that same object (a bare array is `400`, and so is a declaration or `acl` that is not an object) and replaces
 every declaration (name, `scope: instance|shared`, `final`, per-property read/write
-`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` at most 64 matchers of at most 512 bytes, `default` at most 64 KiB (measured as a stored value), the whole array at most 2 MiB once parsed, else `400 invalid-input`; an unknown member, or a missing `dataProperties`, is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; body: only `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
+`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` 1 to 64 known matchers of at most 512 bytes (an unknown matcher, an empty name such as `role:`, or `[]` is refused; leave a list out for its default), `default` at most 64 KiB (measured as a stored value), the whole array at most 2 MiB once parsed, else `400 invalid-input`; an unknown member, or a missing `dataProperties`, is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; body: only `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
 plane and in-verb `obj.get`/`obj.set`.
 
 A name can be declared by another verb too, on a pattern that matches the same objects (`notes/{id}` and `notes/7`).
@@ -134,7 +134,7 @@ below the path's part before the first `{…}`, at that object too for a path wi
 that begins with one. A `PUT` leaving the name out, and `DELETE …/code` of the verb, are `409` `conflict`, naming the
 properties. Write each with `scope: instance`, `read: ["public"]` first, then remove it. An `instance` name that
 another staying verb declares with the same `read` list for all those objects is not held. Where the opening write is
-refused for another verb's rule, the detail says what to do.
+refused for another verb's rule, or would repeat a stored matcher the server does not accept, the detail says what to do.
 The root operator (a root-scope verb), whoever may remove a reserved-name verb and, under `strict` binding, whoever
 may delete the missing object a verb with such a property is bound to may also `GET …/props` and send the opening
 `PUT` with `If-Match`.

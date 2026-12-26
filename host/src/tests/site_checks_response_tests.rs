@@ -986,17 +986,16 @@ async fn a_response_refused_as_a_whole_is_checked_although_responses_are_skipped
     checked_although_responses_are_skipped(src).await;
 }
 
-// ---- what stays skipped ------------------------------------------------------------------------------
+// ---- plain actions -----------------------------------------------------------------------------------
 
 #[test]
-fn a_plain_action_is_still_a_skipped_kind() {
+fn a_check_that_names_no_skip_for_actions_starts() {
     let skips = [Skip::Objects, Skip::Listings, Skip::Responses, Skip::Events];
     let b = HostBuilder::new().register_site_check(
         Scope::under("club"),
         REV,
         Hook::new(|_: &SiteResult<'_>| true).skip(skips),
     );
-    let served = Served { events: true, process_isolation: false };
-    let Err(e) = SiteRegistry::build(&b.site_checks, served) else { panic!("a check must name actions in skip") };
-    assert!(e.contains("actions"), "{e}");
+    let served = Served { process_isolation: false };
+    assert!(matches!(SiteRegistry::build(&b.site_checks, served), Ok(Some(_))));
 }

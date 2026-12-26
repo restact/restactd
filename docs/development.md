@@ -297,7 +297,8 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 `feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job but `postgres-lib`. The ASan cells run when a changed path is under
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
 
-The `postgres` job runs the PostgreSQL store's own tests, the other library tests its steps name, and the black-box PostgreSQL suites. A
+The `postgres` job runs the PostgreSQL store's own tests, the other library tests its steps name, the `admin_durable` test
+target, and the black-box PostgreSQL suites. A
 library test that uses a database and lives outside `host/src/pg/` needs its name in one of those steps to run with a database on a pull request. The
 `postgres-lib` job runs every library test with a database and both runners required. It is slower than every other job, so it runs in the clean nightly
 and on a manual run only. A failure there makes the nightly red; it is not part of the required check.

@@ -238,7 +238,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   bound object before the verb runs.
 - `set-at(path, name, value)` writes a property on another object. The host checks the same
   permissions as for `PUT /act/<path>`. Each `set-at` commits immediately unless the host uses
-  `atomic-invocation` or the verb is an HTTP verb, in which case the host buffers it.
+  `atomic-invocation` or the verb is an HTTP verb, in which case the host buffers it. A write that has committed stays when an
+  embedding application's [site check](building-applications.md#what-is-checked-and-what-you-can-skip) refuses the action's answer.
 - `remove(name)` removes a property of the bound object and `remove-at(path, name)` removes one
   from another object (feature `object-remove`). Each is authorized exactly as the matching
   `set` or `set-at`. Removing a property that is not

@@ -101,7 +101,10 @@ fn pinned_off_proposals_are_refused_like_restactd() {
         ("atomics", core_verb("", "(drop (i32.atomic.load (i32.const 0))) i32.const 0")),
         // backpressure is a component-model async builtin; without the proposal it does not validate.
         ("component-model async builtin", fixtures::wat(&format!("(component (core func $bp (canon backpressure.inc)) {INVOKE_FIELDS})"))),
+        ("component-model map type", fixtures::wat(&format!("(component (type (map string u32)) {INVOKE_FIELDS})"))),
     ];
+    // The same shape with a type that is allowed, so the map case cannot pass on a broken fixture.
+    both_accept("a list type", &fixtures::wat(&format!("(component (type (list u32)) {INVOKE_FIELDS})")));
     for (label, wasm) in cases {
         both_refuse(label, &wasm, "invalid-component");
     }
@@ -271,8 +274,8 @@ fn pool_precedence_imported_core_modules_and_pinned_artifact_hashes() {
     // pinned: the pool check reads a component and writes nothing, and a change to what VALIDATE emits
     // for the same input is a deliberate one, re-blessed here.
     for (name, wasm, want) in [
-        ("trivial verb", fixtures::verb_component(""), "5a025c07e7cb2b0f8d957bac959da8880fecafef6439b5d814e982cdde0cbd21"),
-        ("oob component", fixtures::oob_component(), "beab239d4db9766b6619d04d7dcabbf3c51a4fc455f36705f1832ac1a16256dc"),
+        ("trivial verb", fixtures::verb_component(""), "80c37c49ac9ec0071750ac648938a958dcdd4e126c0223464d174fe4a0d474b5"),
+        ("oob component", fixtures::oob_component(), "4248a13befb4c58e480299f3366b163df8c59098dc862019c76db34bab221301"),
     ] {
         let env = Pair::get().validate(&wasm).unwrap_or_else(|e| panic!("{name}: {}: {}", e.code, e.message));
         assert_eq!(hex(&env.sha256), want, "{name}: the artifact changed");

@@ -640,6 +640,17 @@ async function loadProps() {
   }
 }
 
+// A declaration's acl from the two comma-separated fields. An empty field leaves its list out, so the host's default
+// applies; the host refuses an empty list.
+function aclFrom(read, write) {
+  const acl = {};
+  for (const [action, text] of [["read", read], ["write", write]]) {
+    const list = text.split(",").map((t) => t.trim()).filter(Boolean);
+    if (list.length) acl[action] = list;
+  }
+  return acl;
+}
+
 // Replace a verb's data-property declarations with the grid's contents
 // (PUT /act/<verb>/props). The PUT is a whole-set replace, so removing a row and
 // saving deletes that property; blank-named rows are skipped.
@@ -647,7 +658,6 @@ async function saveProps() {
   const route = $("p-route").value.trim().replace(/^\//, "");
   const out = $("p-out");
   if (!route) { out.innerHTML = `<span class="bad">enter a verb route</span>`; return; }
-  const tokens = (s) => s.split(",").map((t) => t.trim()).filter(Boolean);
   const props = [];
   for (const tr of $("p-rows").querySelectorAll("tr[data-prop-row]")) {
     const name = tr.querySelector(".p-name").value.trim();
@@ -666,10 +676,7 @@ async function saveProps() {
       scope,
       final: tr.querySelector(".p-final").checked,
       inherit,
-      acl: {
-        read: tokens(tr.querySelector(".p-read").value),
-        write: tokens(tr.querySelector(".p-write").value),
-      },
+      acl: aclFrom(tr.querySelector(".p-read").value, tr.querySelector(".p-write").value),
     };
     const ty = tr.querySelector(".p-type").value.trim();
     const dflt = tr.querySelector(".p-default").value;
