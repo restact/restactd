@@ -24,7 +24,8 @@ other `$owner` value is `403`, and only the operator's `POST /admin/reown` reass
 
 **2. A raw policy view: `GET /act/<obj>?meta=policy&raw=1`** returns the **stored** `$policy` with
 only the members it sets, instead of the effective (defaults-filled) policy. An unset list is left out,
-never shown as an empty one, so the answer can be sent back as it is.
+never shown as an empty one, so the object's own owner can send the answer back as it is. Anyone else
+who may set the `$policy` adds the lists that are missing (ADR-0031).
 The gate (only the principal that may set `$policy` may read it, ADR-0031; under inheritance the
 nearest marked anchor's owner, `anonymous` for an ownerless object) is identical for both views; `raw`
 only changes the rendering. An object without a `$policy` answers `{}`: its

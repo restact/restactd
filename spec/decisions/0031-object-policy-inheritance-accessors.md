@@ -58,6 +58,15 @@ whose `$policy` breaks this, or holds a matcher or member the host does not know
 list or the member, and nothing of it is stored. A stored record is read closed: a list that is absent or
 empty is `[owner]`, `read` included, and an unrecognized matcher is `Subject::Never`.
 
+A `$policy` on somebody else's object names `read`, `write` and `delete`; one that leaves a list out is a
+`400` that names the list. Only a marked anchor's owner can write one
+([ADR-0062](0062-prefix-inherited-object-policy.md)). `owner` in it is the object's own owner, often the
+person who created the object, so an omitted list would give that person, or every anonymous caller where
+the owner is `anonymous`, an access nobody wrote down. Ownership is judged on the row the write would
+store: a creating write is its caller's own, and an object with no recorded owner is `anonymous`'s. The
+check runs under the object's lock, after the permission checks and the preconditions, so a caller who may
+not set the `$policy` still gets the `403` or `404` and learns nothing from it.
+
 `ObjectPolicy::default()` is `read=[public]`, `write=[owner]`, `delete=[owner]`, with `owner`
 resolving against `$owner`, so the gate is transparent until an owner sets a restrictive `$policy`.
 
