@@ -99,7 +99,8 @@ never the definition, runs preparations after the component load and before fuel
 raised error once, after the frame ends and before its writes commit; `invoke_native` does the same for a native. A stored
 object read plainly runs no frame, so the data plane (`data_plane_op`) judges the bytes it sends, and the page loop of
 `wasm_exec/data.rs` judges the members of each covered row of a listing that filters on or returns values, under one time
-bound per page (`PageChecks`). Nothing else is judged at the
+bound per page (`PageChecks`). An event runs no frame either: the streams in `sse.rs` judge each one per subscriber
+(`Judge::of_event`), after the read gate. Nothing else is judged at the
 HTTP, MCP or operation edge, so every way out of a frame must pass the judge. A covered frame also cuts the tree's
 record of host-minted codes back when it ends (`CoveredRecord`), so nothing its code chose stays attested. `TreeDeadline` tracks
 the earliest wall of the running frames, which bounds preparation and hook time; the hooks on a frame's result may also

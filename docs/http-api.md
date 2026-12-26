@@ -601,6 +601,8 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
   event published before a later change to who may read the object is withheld.
   The topic's own `onDelete` is checked against the read policy the object had when it was deleted, on every
   store, and is withheld from anyone that policy did not admit.
+- **Site checks:** an embedding application's [site checks](building-applications.md#site-checks) can leave an event out of a
+  stream, live or replayed. The stream goes on and sends no `gap` for it.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. Replay never includes events from before the object was
   last deleted, and neither does a live stream: an event published before the deletion that the stream has
@@ -1199,7 +1201,7 @@ the presentation verbs in [the REST:ACT specification](https://github.com/restac
 ## Cross-cutting semantics
 
 An embedding application may register [site checks](building-applications.md#site-checks) on addresses. An answer from a covered
-verb or object, or from `GET /act` with a `filter` or `readMask` under a prefix a rule reaches, is `private` or stricter in `Cache-Control` (verb properties are not marked), a function result, HTTP verb answer, raised error or plainly read stored object it refuses is `422` `result-refused`, a listed object it refuses shows no values, and
+verb or object, or from `GET /act` with a `filter` or `readMask` under a prefix a rule reaches, is `private` or stricter in `Cache-Control` (verb properties are not marked), a function result, HTTP verb answer, raised error or plainly read stored object it refuses is `422` `result-refused`, a listed object it refuses shows no values, an event it refuses is left out of the stream, and
 a response carries no `Restact-Read-Set` where the application replaced a function's input. Discovery does not advertise them.
 
 A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
