@@ -8,6 +8,7 @@ thread_local! {
     static LIVE: Cell<usize> = const { Cell::new(0) };
     static LOADED: Cell<usize> = const { Cell::new(0) };
     static PEAK: Cell<usize> = const { Cell::new(0) };
+    static KEPT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The inherited-values bound set for this thread, read by the pass in place of its constant.
@@ -58,7 +59,18 @@ pub(crate) fn loaded_and_peak() -> (usize, usize) {
     (LOADED.get(), PEAK.get())
 }
 
+/// The parsed size of the inherited values the pass holds now.
+pub(crate) fn note_kept(bytes: usize) {
+    KEPT.set(KEPT.get().max(bytes));
+}
+
+/// The most inherited values the pass held at once since the last `reset`.
+pub(crate) fn kept_peak() -> usize {
+    KEPT.get()
+}
+
 pub(crate) fn reset() {
     LOADED.set(0);
     PEAK.set(LIVE.get());
+    KEPT.set(0);
 }

@@ -1043,7 +1043,80 @@ fn the_nearer_fallback_wins(store: &dyn Fn() -> Arc<dyn Store>) {
     assert_eq!(read_values(&r, &leaf).get("p"), Some(&Value::from("nearer")));
 }
 
+/// Values on holders the reader is refused take none of the room of a farther value they may read.
+fn refused_holders_leave_room_for_a_farther_value(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let v = part(6_000);
+    let (mut r, leaf) = seeded(
+        store(),
+        &[&[("q", &v)], &[("$owner", "carol"), ("r", &v)], &[("$owner", "carol"), ("p", &v)], &[("note", "n")]],
+    );
+    Arc::get_mut(&mut r.exec).expect("sole owner").set_policy_inheritance(false);
+    let got = read_values(&r, &leaf);
+    assert_eq!(got.get("q"), Some(&Value::from(v.as_str())), "the value anyone reads");
+    assert!(!got.contains_key("p") && !got.contains_key("r"), "carol's values are not shown");
+}
+
+/// A read whose values fit is served when one comes from the nearest holder and one from a farther holder.
+fn a_near_value_beside_a_farther_one_is_served(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let own = policy_json(false, "public");
+    let (big, small) = (part(9_900), part(200));
+    let (r, leaf) = seeded(
+        store(),
+        &[
+            &[("$policy", &own), ("p", &small), ("q", &big)],
+            &[("$owner", "carol"), ("p", &big)],
+            &[("$owner", "bob"), ("q", &small)],
+            &[("$policy", &own)],
+        ],
+    );
+    let got = read_values(&r, &leaf);
+    assert_eq!(got.get("p"), Some(&Value::from(small.as_str())), "the farther value");
+    assert_eq!(got.get("q"), Some(&Value::from(small.as_str())), "the nearest value");
+}
+
+/// What a read holds of farther holders while nearer ones are undecided stays within a few times the bound.
+fn values_of_farther_holders_are_held_within_the_bound(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let names: Vec<String> = (0..29).map(|i| format!("n{i:02}")).collect();
+    let props = names.iter().map(|n| prop(n, Subject::Public, None)).collect();
+    let r = rig_with(store(), props, false);
+    let v = part(6_000);
+    for (i, name) in names.iter().enumerate() {
+        r.put(&r.at(i + 1), &[("$owner", "bob"), (name, &v)]);
+    }
+    let mut near = vec![("$owner", "carol")];
+    near.extend(names.iter().map(|n| (n.as_str(), "x")));
+    r.put(&r.at(30), &near);
+    let leaf = r.at(31);
+    r.put(&leaf, &[("$policy", &policy_json(false, "public"))]);
+    hooks::reset();
+    assert_too_large("farther values", r.read(&leaf, &bob()));
+    let kept = hooks::kept_peak();
+    // One bound for each way the pending verdict can go.
+    assert!(kept > 0 && kept <= 6 * SMALL_BOUND, "{kept} bytes held at once");
+}
+
+#[test]
+fn refused_holders_leave_room_for_a_farther_value_mem() {
+    refused_holders_leave_room_for_a_farther_value(&mem);
+}
+
+#[test]
+fn a_near_value_beside_a_farther_one_is_served_mem() {
+    a_near_value_beside_a_farther_one_is_served(&mem);
+}
+
+#[test]
+fn values_of_farther_holders_are_held_within_the_bound_mem() {
+    values_of_farther_holders_are_held_within_the_bound(&mem);
+}
+
 fn verdict_totals(store: &dyn Fn() -> Arc<dyn Store>) {
+    refused_holders_leave_room_for_a_farther_value(store);
+    a_near_value_beside_a_farther_one_is_served(store);
+    values_of_farther_holders_are_held_within_the_bound(store);
     a_settled_value_counts_beside_a_fallback(store);
     an_admitted_region_counts_under_a_refused_one(store);
     a_dropped_fallback_is_not_counted(store);
