@@ -167,7 +167,8 @@ scales to dozens of verbs sharing one helper file).
 - A write that a **declared property's** `acl` (`403 forbidden`) or `final` (`409 property-final`) refuses ends the
   call with that refusal even when the script catches it: later writes, `compose` and `publish` are refused and the
   writes still held are dropped. Writes to other objects that already committed stay (all but `atomic-invocation` and
-  HTTP verbs commit them at the call). A verb that composed the refused one may catch its error and go on. The object's own policy, a failed
+  HTTP verbs commit them at the call). The rule is checked again when the held writes commit, so a change made by another
+  call can still end this one with the same refusal and none of them stored. A verb that composed the refused one may catch its error and go on. The object's own policy, a failed
   `setAtIf` and other refusals stay catchable.
 - The source is re-parsed on **every invocation** (no bytecode cache) — keep
   hot verbs small.

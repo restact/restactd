@@ -2537,7 +2537,7 @@ dependencies = [
 
 [[package]]
 name = "restact"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "restact-conformance"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "getrandom 0.4.4",
  "hmac",
@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "restact-cwasm"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "hmac",
  "libc",
@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "restactd"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "axum",
