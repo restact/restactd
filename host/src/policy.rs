@@ -606,7 +606,7 @@ pub(crate) fn parse_allow_list(
             Subject::Sub(id) => named(id) && id != "anonymous",
             Subject::Role(v) | Subject::Group(v) | Subject::Scope(v) => named(v),
             Subject::Claim(k, v) => named(k) && named(v),
-            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never => false,
+            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) => false,
         };
         if !usable {
             return Err(format!(
