@@ -3792,11 +3792,10 @@ fn policy_json(p: &Policy) -> serde_json::Value {
     })
 }
 
-/// Bounds on a single policy action's matcher list (input hygiene on the
-/// untrusted management path; the body size is already capped, these keep the
-/// list sane). An action almost never needs more than a handful of matchers.
-const MAX_MATCHERS_PER_ACTION: usize = 64;
-const MAX_MATCHER_LEN: usize = 512;
+/// Bounds on a matcher list: verb policy, property ACLs and object `$policy`. The body size is already capped;
+/// these keep one list sane.
+pub(crate) const MAX_MATCHERS_PER_ACTION: usize = 64;
+pub(crate) const MAX_MATCHER_LEN: usize = 512;
 
 /// Parse one action: a single matcher string OR an array of matcher strings, into
 /// an OR-list. Fails CLOSED — an unrecognized matcher (`"Owner"`, `"private"`,

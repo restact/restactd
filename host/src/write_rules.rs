@@ -9,6 +9,7 @@
 
 use crate::*;
 
+use crate::management::{MAX_MATCHERS_PER_ACTION, MAX_MATCHER_LEN};
 use crate::policy::Subject;
 use crate::registry::DeclaredGrants;
 use std::collections::{BTreeMap, BTreeSet};
@@ -285,22 +286,60 @@ fn policy_shape_refusal(e: impl std::fmt::Display) -> String {
     format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}")
 }
 
-/// The `$policy` rule every writer meets (ADR-0031): known members, the record's shape and recognised subject
-/// matchers. `Ok` is the canonical text to store, `Err` the refusal detail.
+/// The `$policy` rule every writer meets (ADR-0031): known members, `read` named, and in each list sent 1 to 64 known
+/// matchers. `Ok` is the canonical text to store, `Err` the refusal detail, which names the list or member.
 fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
     if let Some(m) = store::policy_unknown_member(v) {
         return Err(format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"));
     }
-    let rec: store::ObjectPolicyRecord = serde_json::from_value(v.clone()).map_err(policy_shape_refusal)?;
+    let rec: store::ObjectPolicyRecord = serde_json::from_value(v.clone()).map_err(|e| match mistyped_member(v) {
+        Some(m) => policy_shape_refusal(format!("'{m}': {e}")),
+        None => policy_shape_refusal(e),
+    })?;
     // serde also reads a struct from an array, by position.
     if !v.is_object() {
         return Err(policy_shape_refusal("an array is not a policy"));
     }
-    if !rec.all_tokens_valid() {
-        return Err("'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)"
-            .to_string());
+    // A rule that leaves `read` out could open an object its writer meant to keep closed.
+    if v.get("read").is_none() {
+        return Err("'$policy' must name 'read', the list of who may read".to_string());
+    }
+    for (name, list) in [("read", &rec.read), ("write", &rec.write), ("delete", &rec.delete)] {
+        if let Some(fault) = v.get(name).and_then(|_| list_fault(list)) {
+            return Err(format!("'$policy' list '{name}' {fault}"));
+        }
     }
     Ok(serde_json::to_string(&rec).unwrap_or_default())
+}
+
+/// The first member of a `$policy` object whose value has the wrong JSON type.
+fn mistyped_member(v: &serde_json::Value) -> Option<&'static str> {
+    let strings = |x: &serde_json::Value| x.as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_string));
+    let list = ["read", "write", "delete"].into_iter().find(|n| v.get(*n).is_some_and(|x| !strings(x)));
+    list.or_else(|| v.get("inherit").is_some_and(|x| !x.is_boolean()).then_some("inherit"))
+}
+
+/// What is wrong with a list a `$policy` sends.
+fn list_fault(list: &[String]) -> Option<String> {
+    if list.is_empty() {
+        return Some("is empty; [\"owner\"] admits nobody else".to_string());
+    }
+    if list.len() > MAX_MATCHERS_PER_ACTION {
+        return Some(format!("has {} matchers; the limit is {MAX_MATCHERS_PER_ACTION}", list.len()));
+    }
+    list.iter().find_map(|word| {
+        if word.len() > MAX_MATCHER_LEN {
+            Some(format!("holds a matcher of {} bytes; the limit is {MAX_MATCHER_LEN}", word.len()))
+        } else if !Subject::accepted_in_list(word) {
+            Some(
+                "holds an unrecognized subject matcher, or one without its name \
+                 (use public/owner/sub:/role:/group:/scope:/claim:/prop:)"
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    })
 }
 
 /// [`canonical_policy`] for the write core, which is handed JSON text. It is read as a request body is, so a

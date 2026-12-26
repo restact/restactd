@@ -323,7 +323,7 @@ pub(crate) struct BudgetRef {
     /// `<b>/state`'s own stored `$owner` — every host write on this plane runs
     /// AS this principal (the [ADR-0044] setuid idiom).
     pub(crate) owner: String,
-    /// `<b>/state`'s own `$policy.read` matchers, captured at resolve time —
+    /// `<b>/state`'s own `$policy.read` matchers (`["owner"]` when it names none), captured at resolve time —
     /// stamped verbatim onto a row's birth `$policy` (the [ADR-0087] birth
     /// idiom: a row inherits the aggregate's read matchers as of when it is
     /// born, not a live re-resolution).
@@ -419,7 +419,10 @@ pub(crate) fn resolve_budget(
         )));
     }
 
-    Ok(BudgetRef { state_path, ledger_prefix, owner, row_read_matchers: policy.read })
+    // A stored list that is absent or empty admits the owner alone, and the row's birth `$policy` must name `read`.
+    let row_read_matchers = if policy.read.is_empty() { vec!["owner".to_string()] } else { policy.read };
+
+    Ok(BudgetRef { state_path, ledger_prefix, owner, row_read_matchers })
 }
 
 /// What a reserve bills, before the call is performed.

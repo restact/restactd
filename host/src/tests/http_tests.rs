@@ -18904,7 +18904,7 @@ async fn readers_matcher_malformed_forms_cases() {
         assert!(b.contains("invalid-input"), "problem type must be invalid-input: {b}");
     }
     /// D7 — refused in an object `$policy` (400); the write stores nothing.
-    /// (`all_tokens_valid` rejects the unknown token); it is the guard that
+    /// (the object write rule rejects the unknown token); it is the guard that
     /// must stay green if a verb-policy parser ever learns `readers:`.
     async fn readers_matcher_refused_in_object_policy() {
         let st = auth_state();
