@@ -2319,7 +2319,7 @@ impl Executor for ConflictExec {
     fn object_read_grants_use(
         &self,
         object_path: &str,
-        principal: &Principal,
+        principal: &crate::Principal,
     ) -> std::result::Result<bool, crate::wasm_exec::InvokeError> {
         self.inner.object_read_grants_use(object_path, principal)
     }

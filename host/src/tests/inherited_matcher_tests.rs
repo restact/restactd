@@ -229,7 +229,7 @@ fn listed(fx: &Fx, prefix: &str, path: &str) -> [bool; 4] {
 /// The set an `onDelete` of `path` would carry, asked for the same four.
 fn read_set(fx: &Fx, path: &str) -> [bool; 4] {
     let attrs = fx.st.store.get_attrs(path).expect("read");
-    let set = fx.exec.ctx.effective_object_policy(path, &attrs).pre_delete_read();
+    let set = fx.exec.ctx().effective_object_policy(path, &attrs).pre_delete_read();
     let named = |s: String| crate::auth::Principal { subject: Some(s), ..Default::default() };
     [named("carol".to_string()), named(format!("bo{}", fx.root)), crate::auth::Principal::default(), named(fx.owner())]
         .map(|p| set.admits(&p))
