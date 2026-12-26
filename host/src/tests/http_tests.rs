@@ -165,6 +165,7 @@ pub(crate) fn mk_state_bound(
         // request holds a second `Arc` reference.
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
         // ADR-0093: off by default; `mcp_facet`'s own tests override via
         // `with_mcp_enabled` before building any router.
@@ -580,6 +581,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
@@ -11570,6 +11572,7 @@ fn oidc_state() -> Arc<AppState> {
         reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
@@ -31996,13 +31999,13 @@ async fn management_get_read_fault_cases() {
         fs.fail_get_blob(&runner);
         assert_retryable("runner read fault", &get("GET", "application/wasm").await);
         fs.heal();
-        // Lost source bytes: the component is served, as for any verb with nothing else to show.
+        // Lost source bytes: the runner is not the verb's code, so it is served only when asked for.
         fs.hide_blob(&source);
-        let (s, h, _) = get("GET", "*/*").await;
-        assert_eq!((s, h[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "application/wasm"));
+        assert_lasting("missing source", StatusCode::NOT_FOUND, &get("GET", "*/*").await);
+        assert_eq!(get("GET", "application/wasm").await.0, StatusCode::OK, "the runner is not lost");
         fs.heal();
         fs.corrupt_get_blob(&source);
-        assert_eq!(get("GET", "*/*").await.0, StatusCode::OK);
+        assert_lasting("corrupt source", StatusCode::NOT_FOUND, &get("GET", "*/*").await);
     }
 
     async fn a_refused_reader_is_answered_before_any_blob_read() {

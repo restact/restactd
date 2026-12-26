@@ -25,7 +25,7 @@
 #            grants*, delegation* (all delegation_*_tests; the prov_/idactor_ filters live in
 #            delegation_provenance_tests.rs and delegation_actor_tests.rs, their backends() helper
 #            in grants_tests.rs), provenance.rs (code under the prov_ tests), the test scripts the job runs (postgres-test.sh,
-#            replay-floor-test.sh, query-test.sh, lent-authority-test.sh, compile-ceiling-test.sh) and three of the verbs it
+#            replay-floor-test.sh, schedule-test.sh, query-test.sh, lent-authority-test.sh, compile-ceiling-test.sh) and three of the verbs it
 #            builds and deploys (examples/{js-runner,obj-probe,demo}/**).
 #   postgres also: host/tests/admin_durable/**, seed.rs, reown.rs and datadir_lock.rs (the job runs that test target).
 #   plugins_e2e  plugins/**, .claude-plugin/**, cli/** (the client and its `restact mcp` bridge), scripts/plugins-e2e.sh,
@@ -77,7 +77,7 @@ while IFS= read -r p || [ -n "$p" ]; do
     host/src/provenance.rs) plugins=true; mcp=true; postgres=true ;;
     host/src/cli/token.rs) plugins=true ;;
     host/src/shared_state.rs) postgres=true ;;
-    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|host/src/tests/grants*|host/src/tests/delegation*|host/tests/admin_durable/*|host/src/seed.rs|host/src/reown.rs|host/src/datadir_lock.rs|scripts/postgres-test.sh|scripts/replay-floor-test.sh|scripts/query-test.sh|scripts/lent-authority-test.sh|scripts/compile-ceiling-test.sh|examples/obj-probe/*) postgres=true ;;
+    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|host/src/tests/grants*|host/src/tests/delegation*|host/tests/admin_durable/*|host/src/seed.rs|host/src/reown.rs|host/src/datadir_lock.rs|scripts/postgres-test.sh|scripts/replay-floor-test.sh|scripts/schedule-test.sh|scripts/query-test.sh|scripts/lent-authority-test.sh|scripts/compile-ceiling-test.sh|examples/obj-probe/*) postgres=true ;;
     host/src/server/*|host/src/custom_routes.rs|host/src/demo.rs|host/src/edge_auth.rs|host/src/sse.rs) postgres=true ;;
     examples/http-probe-gated/*) postgres=true ;;                  # the pg HTTP-frame cells install it
     examples/js-runner/*) postgres=true; plugins=true; mcp=true ;;

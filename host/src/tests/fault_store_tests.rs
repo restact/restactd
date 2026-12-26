@@ -70,6 +70,7 @@ pub(crate) struct FaultStore {
     count_reads: AtomicUsize,
     /// Every `probe_foreign_descendant` call.
     probes: AtomicUsize,
+    fail_probe: std::sync::atomic::AtomicBool,
     probe_delay: Mutex<Option<std::time::Duration>>,
     park_probe: Mutex<Option<Arc<Park>>>,
     timeout_query: std::sync::atomic::AtomicBool,
@@ -154,6 +155,7 @@ impl FaultStore {
             fail_count: std::sync::atomic::AtomicBool::new(false),
             count_reads: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
+            fail_probe: std::sync::atomic::AtomicBool::new(false),
             probe_delay: Mutex::new(None),
             park_probe: Mutex::new(None),
             timeout_query: std::sync::atomic::AtomicBool::new(false),
@@ -235,6 +237,10 @@ impl FaultStore {
     /// Arm: `wipe_all()` now returns `Err` before touching the inner store (counted by `injected()`), until `heal()`.
     pub(crate) fn fail_wipe(&self) {
         self.fail_wipe.store(true, Ordering::SeqCst);
+    }
+    /// Arm: every `probe_foreign_descendant` now returns `Err`.
+    pub(crate) fn fail_probe(&self) {
+        self.fail_probe.store(true, Ordering::SeqCst);
     }
     /// Arm (restact#1202): `deployment(route)` now returns `Err` (counted by `injected()`).
     pub(crate) fn fail_deployment_read(&self, route: &str) {
@@ -431,6 +437,7 @@ impl FaultStore {
         self.fail_routes.store(false, Ordering::SeqCst);
         self.fail_deployments.store(false, Ordering::SeqCst);
         self.fail_wipe.store(false, Ordering::SeqCst);
+        self.fail_probe.store(false, Ordering::SeqCst);
         self.fail_page_keys.store(false, Ordering::SeqCst);
         self.fail_deployment_reads.lock().unwrap().clear();
         self.fail_put_attrs.lock().unwrap().clear();
@@ -891,6 +898,11 @@ impl Store for FaultStore {
         let delay = *self.probe_delay.lock().unwrap();
         if let Some(by) = delay {
             std::thread::sleep(by);
+        }
+        if self.fail_probe.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(std::io::Error::other("injected probe failure"));
         }
         if self.force_probe_bound.load(Ordering::SeqCst) {
             return Ok(crate::store::Probe::BoundReached);

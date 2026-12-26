@@ -579,6 +579,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/DATAPROP-ABORT-JS",
     "OPT/DATAPROP-ABORT-PY",
     "OPT/DATAPROP-ADDUP-01",
+    "OPT/DATAPROP-KEPT-01",
     "OPT/DATAPROP-NARROW-01",
     "OPT/DATAPROP-NARROW-02",
     "OPT/DATAPROP-NARROW-03",
@@ -687,6 +688,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJBIND-CASCADE",
     "OPT/OBJBIND-ELEVATED-DELETE",
     "OPT/OBJBIND-GATE",
+    "OPT/OBJBIND-KEPT-RULE",
     "OPT/OBJBIND-LEADING-WILDCARD",
     "OPT/OBJDELETE-01",
     "OPT/OBJDELETE-AUTHORITY",
@@ -1100,8 +1102,10 @@ fn core_tokens_and_token_gating() {
 
 // ---- restactd-defined checks (behaviour no draft defines yet) ---------------------------------
 
-const RESTACTD_ROWS: [(&str, &str); 3] = [
+const RESTACTD_ROWS: [(&str, &str); 5] = [
     ("OPT/ADMIN-RESET-01", "admin-reset"),
+    ("OPT/DATAPROP-KEPT-01", "data-properties"),
+    ("OPT/OBJBIND-KEPT-RULE", "object-binding"),
     ("OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions"),
     ("OPT/OPS-LIST-01", "operations-listing"),
 ];

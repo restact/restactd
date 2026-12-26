@@ -3,7 +3,8 @@
 //! with exactly one owner, the same on both nodes.
 //!
 //! The database comes from `RESTACT_DATABASE_URL` in the test process's environment (CI's postgres
-//! job sets it); without it the cases skip, and `RESTACT_TEST_REQUIRE_PG=1` turns the skip into a failure. Names carry a per-run suffix so a shared database needs no cleanup.
+//! job sets it); without it the cases skip, and `RESTACT_TEST_REQUIRE_PG=1` turns the skip into a failure.
+//! Names carry a per-run suffix so a shared database needs no cleanup.
 //! Needs the JS runner. Run: `cargo test -p restactd --features postgres --test admin_durable -- seed_dirs_pg::`.
 
 #![cfg(feature = "postgres")]

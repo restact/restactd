@@ -70,7 +70,7 @@ t "false true true true" host/src/provenance.rs                      # code unde
 t "false true false false" scripts/postgres-test.sh scripts/replay-floor-test.sh
 for p in host/tests/admin_durable/data_dir_lock_508.rs host/src/seed.rs host/src/reown.rs host/src/datadir_lock.rs; do t "false true false false" "$p"; done   # the job runs the admin_durable target
 # The postgres job runs these scripts and deploys these two verbs.
-for p in scripts/query-test.sh scripts/lent-authority-test.sh scripts/compile-ceiling-test.sh examples/obj-probe/src/lib.rs examples/demo/src/lib.rs; do t "false true false false" "$p"; done
+for p in scripts/schedule-test.sh scripts/query-test.sh scripts/lent-authority-test.sh scripts/compile-ceiling-test.sh examples/obj-probe/src/lib.rs examples/demo/src/lib.rs; do t "false true false false" "$p"; done
 # both: host/src/process_exec.rs and host/src/telemetry/facade.rs carry both feature texts.
 t "true true false false" host/src/process_exec.rs
 t "true true false false" host/src/telemetry/facade.rs
