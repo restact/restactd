@@ -2759,11 +2759,7 @@ impl ExecCtx {
             let Some(v) = attrs.get(name) else { continue };
             // A buffered creation is its creator's, to the read gate too.
             let creator = buf.is_some_and(|b| b.pending_create).then(|| principal.label());
-            let mut gated = attrs.clone();
-            if let Some(creator) = creator {
-                gated.entry("$owner".to_string()).or_insert_with(|| creator.into());
-            }
-            if !self.reference_reads(ancestor, &gated, principal)? {
+            if !self.reference_reads(ancestor, &as_created(attrs, creator), principal)? {
                 continue;
             }
             let h_owner = acl_owner_of(attrs, creator);
@@ -4501,9 +4497,12 @@ impl ExecCtx {
         // against the REQUESTING principal, which may differ from `principal` here
         // under `runs_as=owner` (ADR-0044).
         observe_read(path);
+        let creator = pending_create.then(|| principal.label());
+        // What the object-level read gate judges; the property rules read `attrs`.
+        let judged = as_created(attrs, creator);
         Ok(match self.registry.resolve_property(path, name) {
             Some(rule) => {
-                let owner = acl_owner_of(attrs, pending_create.then(|| principal.label()));
+                let owner = acl_owner_of(attrs, creator);
                 if let Some(home) = rule.shared_path() {
                     // `shared` state is single-valued component-private state on the
                     // DEFINITION object, not part of the concrete object's data; it is
@@ -4517,7 +4516,7 @@ impl ExecCtx {
                     if !rule.admits_read(principal, &owner, attrs) {
                         return Ok(None);
                     }
-                    if !self.object_read_allowed_checked(path, attrs, principal)? {
+                    if !self.object_read_allowed_checked(path, &judged, principal)? {
                         return Ok(None);
                     }
                     let key = format!("@shared/{home}");
@@ -4538,7 +4537,7 @@ impl ExecCtx {
                         held,
                         keep: Keep::Bounded,
                         project: Projection::All,
-                        gate: Some(attrs),
+                        gate: Some(&*judged),
                         defaults: Some((attrs, &owner)),
                     };
                     let Pass::Admitted { members, .. } = self.inherit_pass(ask, &[&rule])? else {
@@ -4554,7 +4553,7 @@ impl ExecCtx {
                 }
                 // Instance scope: gate on the object-level `$policy.read` (C1 — the
                 // same whole-object baseline the data plane's `read_object` applies).
-                if !self.object_read_allowed_checked(path, attrs, principal)? {
+                if !self.object_read_allowed_checked(path, &judged, principal)? {
                     return Ok(None);
                 }
                 // The target's own value, gated by the rule in effect at THIS object.
@@ -4565,7 +4564,7 @@ impl ExecCtx {
             // phantom path stores nothing, so this is `None` — no inheritance for an
             // undeclared property, hence no existence oracle here either.
             None => {
-                if !self.object_read_allowed_checked(path, attrs, principal)? {
+                if !self.object_read_allowed_checked(path, &judged, principal)? {
                     return Ok(None);
                 }
                 attrs.get(name).cloned()
@@ -4641,6 +4640,7 @@ impl ExecCtx {
         instance_attrs: &crate::store::Attrs,
         principal: &Principal,
         name: &str,
+        pending_create: bool,
     ) -> std::result::Result<bool, InvokeError> {
         if is_reserved_property(name)
             || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
@@ -4650,7 +4650,8 @@ impl ExecCtx {
         // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
         observe_read(object_path);
         // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
-        self.object_read_allowed_checked(object_path, instance_attrs, principal)
+        let judged = as_created(instance_attrs, pending_create.then(|| principal.label()));
+        self.object_read_allowed_checked(object_path, &judged, principal)
     }
 
     /// Read decision for the `object` capability's bound `get` on `this`, evaluated
@@ -4748,7 +4749,7 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Option<serde_json::Value> {
-        if !self.bound_read_allowed(object_path, instance_attrs, principal, name).unwrap_or(false) {
+        if !self.bound_read_allowed(object_path, instance_attrs, principal, name, pending_create).unwrap_or(false) {
             return None;
         }
         self.buffered_prop_read_checked(
@@ -6729,6 +6730,19 @@ pub(crate) fn object_write_grant_unrecorded(
     principal: &Principal,
 ) -> bool {
     object_grant_by(current, Some(effective), |eff| eff.allows_write(principal))
+}
+
+/// The record the read gate judges for an object the invocation is creating: `creator` stands as its `$owner`,
+/// as the commit stamps it (ADR-0112 D5). With nothing written there is no creation to judge.
+pub(super) fn as_created<'a>(attrs: &'a crate::store::Attrs, creator: Option<&str>) -> Cow<'a, crate::store::Attrs> {
+    match creator {
+        Some(creator) if !attrs.is_empty() && !attrs.contains_key("$owner") => {
+            let mut stamped = attrs.clone();
+            stamped.insert("$owner".to_string(), creator.into());
+            Cow::Owned(stamped)
+        }
+        _ => Cow::Borrowed(attrs),
+    }
 }
 
 /// F1: the identity an `owner` matcher in a property ACL resolves
@@ -15609,7 +15623,8 @@ mod tests {
     fn bound_get(exec: &WasmtimeExecutor, d: &ObjData, who: &Principal, name: &str) -> Option<String> {
         // Resolve inheritance lazily once the invocation's own write makes the object
         // exist, as `HostState::get_value` does.
-        if !exec.ctx.bound_read_allowed(&d.object_path, &d.instance_attrs, who, name).expect("no store fault") {
+        let admitted = exec.ctx.bound_read_allowed(&d.object_path, &d.instance_attrs, who, name, d.pending_create);
+        if !admitted.expect("no store fault") {
             return None;
         }
         let mut inherited = d.inherited.clone();

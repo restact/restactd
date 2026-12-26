@@ -3888,22 +3888,19 @@ impl HostState {
     }
 
     /// The invocation's view of `path` when it has a `set-bytes` staged for it: the bound object's
-    /// overlay, or (at `atomic-invocation`) a foreign buffer's. A pending creator stands in as the
-    /// owner, as every buffered read of a not-yet-committed object resolves it (ADR-0112 D5).
+    /// overlay, or (at `atomic-invocation`) a foreign buffer's.
     fn staged_blob_view(&self, path: &str) -> Option<crate::store::Attrs> {
         let d = self.data.as_ref()?;
-        let (mut attrs, pending_create) = if d.object_path == path {
-            d.wrote_instance.contains("$blob").then(|| (d.instance_attrs.clone(), d.pending_create))?
+        let (attrs, pending_create) = if d.object_path == path {
+            d.wrote_instance.contains("$blob").then_some((&d.instance_attrs, d.pending_create))?
         } else if self.atomic() {
             let b = d.foreign.get(path).filter(|b| b.wrote.contains("$blob"))?;
-            (b.attrs.clone(), b.pending_create)
+            (&b.attrs, b.pending_create)
         } else {
             return None;
         };
-        if pending_create && !attrs.contains_key("$owner") {
-            attrs.insert("$owner".to_string(), self.principal.label().into());
-        }
-        Some(attrs)
+        let judged = data::as_created(attrs, pending_create.then(|| self.principal.label()));
+        Some(judged.into_owned())
     }
 
     fn compose_invoke_inner(&mut self, verb: String, input: Vec<u8>) -> std::result::Result<Vec<u8>, InvocationError> {
@@ -4068,7 +4065,8 @@ impl HostState {
         }
         {
             let Some(d) = self.data.as_ref() else { return Ok(None) };
-            if !self.ctx.bound_read_allowed(&d.object_path, &d.instance_attrs, &self.principal, &name)? {
+            let (path, attrs, creating) = (&d.object_path, &d.instance_attrs, d.pending_create);
+            if !self.ctx.bound_read_allowed(path, attrs, &self.principal, &name, creating)? {
                 return Ok(None);
             }
         }
@@ -4262,7 +4260,7 @@ impl HostState {
     /// values (ADR-0080). Until the store holds an object this call created, `get`'s existence rule
     /// decides the unwritten instance names (restact#539), so an inherited member reads as `get` does and a swap
     /// on it cannot match before the object is stored. A `shared` name is the definition's state, not the
-    /// object's, so it is always a fresh read.
+    /// object's, so it is always a fresh read, gated until then by the object as this call is creating it.
     fn get_at_bound(
         &mut self,
         path: &str,
@@ -4273,11 +4271,11 @@ impl HostState {
             return self.get_value(name);
         }
         let shared = self.ctx.registry.resolve_property(path, &name).is_some_and(|r| r.is_shared());
-        if !shared
-            && d.pending_create
-            && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty()
-        {
-            return self.get_value(name);
+        if d.pending_create && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty() {
+            if !shared {
+                return self.get_value(name);
+            }
+            return self.ctx.object_get_at_in(path, &name, &self.principal, &d.instance_attrs, true, d.held());
         }
         self.ctx.object_get_at_checked(path, &name, &self.principal, d.held())
     }
