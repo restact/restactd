@@ -433,11 +433,12 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     one fixes its owner S. Every higher-precedence candidate owned by anyone other than S is
     ineligible, and the highest eligible one wins, so the class owner can still specialize its own
     definitions. The check at resolution is authoritative, because a seal may be added after a
-    shadow exists; a refusal at deploy only tells the deployer why.
+    shadow exists; a server should also refuse such a definition at deploy (`409` `verb-sealed`),
+    which only tells the deployer why.
   - **Scope.** It applies to verbs, accessors and hooks.
-  - **Who sets it.** Only the definition's owner, through the deployment declaration, as
-    `runs_as=owner` is. A replacement by anyone else, a replacement of the code alone and a rollback
-    preserve it.
+  - **Who sets and clears it.** Only the definition's owner, through the deployment declaration on a
+    deploy or replacement, as `runs_as=owner` is. A replacement by anyone else, a replacement of the
+    code alone and a rollback preserve it.
   - **Consent.** Sealing lets a class owner withdraw instance customization after the fact; that is
     the consent given by creating under the ancestor. Declared properties need no seal (ADR-0220).
   - **Order.** It depends on D1, because without the guard a squatter's seal would make the hijack

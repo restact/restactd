@@ -1055,10 +1055,9 @@ fn birth_row(
 ///
 /// The SAME three arms as [`reconcile_totals`], decided from one read of
 /// `totals`, never from the row, and pruning `foldedReservations` first
-/// (r-4 — every totals-CAS writer prunes):
-/// 1. `openReservations[seq]` present (the `still_open` guard survives
-///    unchanged from C1/round 1 — n-3 pins it: deleting it lets a second
-///    `release` eat an UNRELATED live reservation's headroom) — today's
+/// (every totals-CAS writer prunes):
+/// 1. `openReservations[seq]` present (deleting the `still_open` guard lets a
+///    second `release` eat an unrelated live reservation's headroom) — today's
 ///    release: the exact inverse of [`reserve`]'s deltas.
 /// 2. Absent, `foldedReservations[seq]` present — the call never happened,
 ///    but a fold already banked `banked` as a placeholder spend (D6 step

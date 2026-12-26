@@ -49,9 +49,6 @@ its copies (ADR-0116). The x-restact schema is unchanged.
   A `meta` read is refused rather than `404`. The deploy-time function-purity check names a deployed
   action callee, and a call-graph edge's `kind` is resolved against the registry. None of these
   enumerates: each needs the route first.
-- **ADR-0138 P4**, in the draft's §Resolution through restact/restact#35: a server that
-  withholds a deployed verb from a caller's discovery "MUST answer that caller's invocations of it,
-  direct or composed, as for an absent verb". The reference host withheld none, so it never applied.
 
 ## Decisions
 

@@ -36,8 +36,8 @@ Paths with no directory are under `host/src/`.
 1. **Edge.** `edge_auth.rs` treats a bearer as delegated only while the router recognises delegation. It reads the
    grant from the store on every request, checks that it is live and exchanged and that its subject and actor match
    the token, and builds the principal from the grant's snapshot with no sub-scope. The delegation record
-   `{actor, grant, read_only}` rides beside the principal, never on it. A trusted identity header with a delegated
-   bearer is `401` (ADR-0109), and so is an OIDC token naming the audience.
+   `{actor, grant, read_only}` rides beside the principal, never on it. A trusted identity header beside a
+   bearer whose `aud` names `restact-delegated` is `401` (ADR-0109), and so is an OIDC token that names it.
 2. **The read-only refusal.** `delegation::deny_change` refuses every method but `GET`/`HEAD` under a read-only
    grant. The HTTP handlers call it before policy and existence, on the object arm and the verb arm. It is a handler
    check, not a frame check: nothing below the handler repeats it.

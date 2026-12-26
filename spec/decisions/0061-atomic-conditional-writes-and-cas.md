@@ -47,7 +47,8 @@ against the freshly reloaded committed state under the object's per-key lock:
 - `Executor::object_put` and `object_delete` take an `if_match: Option<&str>`.
   `write_object_props_held` evaluates the precondition under that lock, after the write-authority
   gates; `object_delete` evaluates it under its own lock, after existence and delete authority, so an
-  absent object is `404` and a caller who may not delete gets `403`, never `412`.
+  absent object is `404`, a caller who may not delete gets `403` (`404` if they may not read it), and
+  neither gets `412`.
 - The precondition is a `WritePrecondition` enum: `IfMatch(String)` (ETag over the caller-readable
   representation, byte-identical to the old handler check) and `Cas { name, expected }` (below).
   Its ancestor reads (ETag inheritance) are lock-free `get_attrs` snapshots, so the no-nested-lock

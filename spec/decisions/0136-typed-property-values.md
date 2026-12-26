@@ -23,7 +23,7 @@ This ADR amends the following:
 It also fits [ADR-0127](0127-object-property-removal.md). There a `null` member removes,
 so `null` is never a stored value.
 
-**Standard changes, in this decision:**
+**Standard changes:**
 
 - The `wit/object.wit` diff in D1. It is a breaking change before adoption
   ([ADR-0116](0116-wit-freeze-scope.md) D2/D3) and includes a re-bless of `wit/.contract-baseline`.
@@ -194,7 +194,8 @@ A location inside a value is a JSON Pointer (RFC 6901). This ADR names only that
 they share `query_objects`. The literal stays a string. A caller-readable value matches in two
 cases:
 
-- It is a string equal to the literal byte for byte.- It is a non-string, the literal parses as JSON under D2, and the canonical forms are equal.
+- It is a string equal to the literal byte for byte.
+- It is a non-string, the literal parses as JSON under D2, and the canonical forms are equal.
 
 So `filter=n=3` matches both `"3"` and `3`. The PostgreSQL pushdown is
 `(jsonb_typeof(attrs->k)='string' AND attrs->>k=$raw) OR (jsonb_typeof(attrs->k)<>'string' AND attrs->k=$parsed::jsonb)`.
