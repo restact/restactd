@@ -1706,8 +1706,8 @@ bridge-side, so one rule holds on every path-shaped argument.
 - **`rollback_verb`** sends `sourceSha256`/`sourceMediaType` when given and omits them otherwise.
   For a source verb the history `sha256` is the shared runner hash, so the full triple from
   `verb_history` is needed to name one source version.
-- **`set_verb_policy` merges per action**: only the actions named are sent, an absent action keeps
-  its value on the host. A non-object policy is `invalid_params`. An `owner` key (any case) is
+- **`set_verb_policy` merges per key**: only the keys named are sent, an absent one keeps
+  its value on the host (`invokerVia: []` clears that list). A non-object policy is `invalid_params`. An `owner` key (any case) is
   refused with a tool error: a verb's owner is fixed on the host (ownership never changes hands, so there is
   no ownership transfer) and the web UI has none, so channel parity holds by omission.
 - **`set_verb_props`** takes an ARRAY of declarations and sends it as the host's `{"dataProperties": [...]}` body (a bare array is a 400 there).
@@ -1718,12 +1718,10 @@ bridge-side, so one rule holds on every path-shaped argument.
   verb's route and kind but swaps its version, and with it the tool's schema. The other admin
   tools do not notify.
 
-**`set_verb_policy` keys are closed.** The host reads exactly `read`, `execute`,
-`write` (and `owner`) and silently ignores any other key, answering 204, so a forwarded `exec`,
-`Execute` or `"execute "` would have reported success while the verb stayed as it was. The bridge
-refuses (`invalid_params`, nothing sent) any key but exactly those three, hints `execute` for
-`exec`, refuses an empty policy, and the schema carries `additionalProperties: false` and
-`minProperties: 1`. `owner` stays one case of the same refusal, with its no-transfer wording.
+**`set_verb_policy` keys are closed.** The bridge refuses (`invalid_params`, nothing sent) any key but
+`read`, `execute`, `write` and `invokerVia`, exactly so spelled, as the host does with `400`. It hints
+`execute` for `exec` and `invokerVia` for `invoker_via`, refuses an empty policy, and the schema carries
+`additionalProperties: false` and `minProperties: 1`. `owner` stays one case of the same refusal, with its no-transfer wording.
 
 **Data-plane last step.** The URL parser trims leading and trailing whitespace from the whole URL,
 so `ws/a ` reached `ws/a`. `data_path` refuses it and `cli/src/host.rs` re-checks (`route::check_data_url`)

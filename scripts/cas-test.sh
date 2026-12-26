@@ -1959,6 +1959,8 @@ code_write_options_matrix() {
   say "[$p] a code write and a rollback keep runs_as=owner and invoker"
   v1='function invoke(i){ var x=obj.getAt("cw/secret","note"), n=x==null?"none":String(x); return JSON.stringify({v:"v1", note:n, inv:caller.invoker()||null}); }'
   v2="${v1/v1/v2}"
+  # cw-plain has no invoker grant, so its code may not ask.
+  local ask='caller.invoker()||null'
   code "[$p] alice creates the owner-only object" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d "{\"note\":\"$mark\",\"\$policy\":{\"read\":[\"owner\"],\"write\":[\"owner\"]}}" "$B/act/cw/secret"
   # seen_by_bob WHAT VERSION ELEVATED: which code ran, and with whose authority and grant.
   seen_by_bob() {
@@ -1976,7 +1978,7 @@ code_write_options_matrix() {
   for route in cw-owned:run cw-plain:run; do
     case "$route" in
       cw-owned:*) opts='&runs_as=owner&invoker=1'; want='["owner",true]'; ver=yes ;;
-      *) opts=; want='[null,null]'; ver=no ;;
+      *) opts=; want='[null,null]'; ver=no; v1="${v1/"$ask"/null}"; v2="${v2/"$ask"/null}" ;;
     esac
     code "[$p] alice deploys $route" 201 -X POST "${ALICE_H[@]}" -H 'Content-Type: text/javascript' --data-binary "$v1" "$B/act/modules?verb=$route&kind=action&lang=text/javascript&exec=public&$WALL$opts"
     seen_by_bob "as deployed" v1 "$ver"

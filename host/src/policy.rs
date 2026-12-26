@@ -509,6 +509,34 @@ pub fn parse_verb_subjects(tokens: &[String]) -> Vec<Subject> {
     tokens.iter().map(|s| Subject::parse_verb(s)).collect()
 }
 
+/// The most accounts a verb's `invokerVia` lists, and the most bytes in one entry (ADR-0084 rule 7).
+pub(crate) const MAX_INVOKER_VIA: usize = 64;
+pub(crate) const MAX_INVOKER_VIA_BYTES: usize = 512;
+
+/// The one answer to every refused `invokerVia`: the member and its limits.
+pub(crate) const INVOKER_VIA_ERROR: &str =
+    "'invokerVia' takes one \"sub:<id>\" matcher or an array of at most 64, each at most 512 bytes, with a non-empty id";
+
+/// An `invokerVia` list in its stored form. Only `sub:` matchers: any wider matcher would let an account the
+/// owner never named ask in another's name.
+pub(crate) fn parse_invoker_via(tokens: &[String]) -> Result<Vec<String>, &'static str> {
+    if tokens.len() > MAX_INVOKER_VIA {
+        return Err(INVOKER_VIA_ERROR);
+    }
+    tokens
+        .iter()
+        .map(|t| match Subject::parse(t) {
+            Subject::Sub(id) if !id.is_empty() && t.len() <= MAX_INVOKER_VIA_BYTES => Ok(Subject::Sub(id).as_token()),
+            _ => Err(INVOKER_VIA_ERROR),
+        })
+        .collect()
+}
+
+/// Whether an `invokerVia` list names the account `subject`.
+pub(crate) fn invoker_via_names(list: &[String], subject: &str) -> bool {
+    list.iter().any(|e| e.strip_prefix("sub:") == Some(subject))
+}
+
 /// Render matchers back to wire tokens, dropping [`Subject::Never`]: a stored word this host does not know
 /// matches nobody, and only the verb's own declarations show it ([`render_stored_subjects`]).
 pub fn render_subjects(subs: &[Subject]) -> Vec<String> {

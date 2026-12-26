@@ -7627,6 +7627,7 @@ mod tests {
             data_properties: vec![prop.into()],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             elevated: None,
             paused: false,
             code_fault: None,

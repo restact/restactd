@@ -95,7 +95,7 @@ Ambient except for `invoker`. This interface reports the effective principal. Re
 | `scopes()` | The effective principal’s scopes. | `caller-identity` |
 | `groups()` | The effective principal’s group memberships. | `caller-groups` |
 | `claim(name)` | One scalar token claim, stringified, or `none`. `none` unless the host discloses or the operator lists the name. | `caller-identity` |
-| `invoker()` | The subject on whose behalf an authority-switched invocation tree runs. `none` unless the verb was deployed with `?invoker=1`. | `identity-invoker` |
+| `invoker()` | The subject on whose behalf the invocation tree runs, or `none` when anonymous. Ends the verb with `forbidden` unless it was deployed with `?invoker=1` and may ask here; see [Who started the call](../authoring-verbs.md#who-started-the-call). | `identity-invoker` |
 | `actor()` | The string `delegated` when a delegation bounds this frame, or `none`; a disclosing host returns the actor's id instead. Never reveals the delegating subject. | `identity-actor` |
 | `subject-kind()` | `subject-form` (`enum { real, pairwise }`): the form of every subject this interface returns on this host. Script tiers return the case name as a string. | `identity-subject-kind` |
 

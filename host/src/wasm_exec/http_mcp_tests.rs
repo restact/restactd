@@ -92,6 +92,7 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
                 data_properties: vec![],
                 runs_as_owner: false,
                 invoker_grant: false,
+                invoker_via: Vec::new(),
                 elevated: None,
                 paused: false,
                 code_fault: None,

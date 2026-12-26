@@ -194,6 +194,9 @@ pub struct DeploymentRecord {
     // (deny-by-default), so pre-existing records are unaffected.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub invoker_grant: bool,
+    // The policy's `invokerVia` accounts, as `sub:<id>` (ADR-0084 rule 7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invoker_via: Vec<String>,
     // ADR-0111 D4: a lifecycle hook paused by an operator reown does not fire until its owner
     // runs a code act. Absent in older manifests -> false (unpaused).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -8790,6 +8793,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             paused: false,
             deployed_by: None,
             first_deployed_at_unix: None,

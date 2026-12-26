@@ -39,8 +39,9 @@ pub(crate) async fn serve(
     if governed_creation_refused() {
         return Err(BootError::refused("RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"));
     }
-    // A custom route under `/act` would shadow the object plane: refuse to start.
-    if let Err(e) = builder.check_routes() {
+    // A custom route under `/act` would shadow the object plane, and a native verb's bad `invokerVia` list is
+    // never read as a shorter one: refuse to start.
+    if let Err(e) = builder.check_routes().and_then(|()| builder.check_native_verbs()) {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }

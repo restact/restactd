@@ -299,6 +299,10 @@ pub(crate) mod fs_batch_rollback_tests;
 pub(crate) mod fs_batch_commit_grace_tests;
 #[cfg(test)]
 pub(crate) mod http_tests;
+#[cfg(test)]
+pub(crate) mod invoker_chain_native_tests;
+#[cfg(test)]
+pub(crate) mod invoker_chain_tests;
 // ADR-0127: a `null` member in a data-plane PUT removes that property.
 #[cfg(test)]
 pub(crate) mod put_null_tests;

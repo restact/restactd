@@ -50,8 +50,9 @@ additions rather than a version bump or a sibling package.
   no new authority — the verb already executes *as* this caller — so they are linked with no
   deploy-time grant or attenuation; a verb still imports it, so it stays visible in the manifest.
   `groups` is advertised as `caller-groups`. Two methods disclose a second identity:
-  `invoker` names the frame originator and is the one non-ambient method — none
-  unless the reading verb was deployed with the `?invoker=1` grant (`identity-invoker`);
+  `invoker` names the frame originator and is the one non-ambient method: it ends the
+  verb with `forbidden` unless the reading verb was deployed with the `?invoker=1` grant
+  and can rely on the call chain (`identity-invoker`);
   `actor` names the delegation actor whose grant bounds the frame, and is
   ambient — it discloses the actor id only, never the delegating subject
   (`identity-actor`). Every verb a delegated tree reaches can read it, other owners' included.

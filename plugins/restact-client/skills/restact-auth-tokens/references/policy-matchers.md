@@ -25,6 +25,8 @@ grants). In a verb policy a single matcher may be a bare string; an object
 
 - Dimensions: `read` (see code/meta), `execute` (invoke), `write` (replace
   code/policy/props). `owner` is set at deploy and readable in `…/policy`.
+  `invokerVia` (`sub:` only) is not an action and admits nobody: it names the accounts whose
+  `runs_as=owner` verbs may call this verb for somebody else and let it read `caller.invoker()`.
 - Defaults: on a host advertising `verb-private-default` (ADR-0108) a verb
   deployed through `POST /act/modules` is born `owner` for `read`, `execute` and
   `write`; `exec=public` at deploy opens `execute`. Older hosts: `read`/`execute`

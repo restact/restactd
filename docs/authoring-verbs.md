@@ -344,7 +344,8 @@ A verb reads and writes data through the capability. The data is stored through 
 
 The read-only `identity` interface describes the principal the host uses for authorization.
 For example, `subject()` identifies the owner inside a `runs_as=owner` verb. To identify
-the original caller across that switch, deploy with `invoker=1` and use `invoker()`.
+the original caller across that switch, deploy with `invoker=1` and use `invoker()`
+([Who started the call](#who-started-the-call)).
 In Rust, choose `plugin-identity` or an object world.
 
 ```rust
@@ -385,6 +386,47 @@ access to the property can then read the real value.
   deployer or when a verb switches to `runs_as=owner`. It continues through calls to other
   verbs owned by the same principal. A third party calling your verb from their own code
   does not start your chain just because you invoked their code.
+
+### Who started the call
+
+`invoker()` names the principal for whom the whole call tree runs: the caller of its first verb, or the
+owner of the hook, schedule or subscription that started it. It is the one function of this interface
+that can end your verb.
+
+- Deploy the verb with `invoker=1`. Without it the call ends the verb with `403` `forbidden`. Discovery shows
+  the grant to your callers.
+- No value means that nobody is signed in, and nothing else. A verb that keeps a list of blocked people
+  has to decide what it does then.
+- Another owner's `runs_as=owner` verb may call yours. The person who started that call did not choose
+  yours, and may not know about it, so `invoker()` ends your verb with `403` there as well, unless you list that owner's
+  account in `invokerVia` in your verb's policy.
+
+Your own verbs pass the name on to each other, and so does a verb that runs as its caller.
+
+For example, a site asks a hook of each member whether a visitor may enter, from a `runs_as=owner` verb.
+The member's hook is deployed with `runs_as=owner` and `invoker=1`, so it reads the member's own list whoever
+calls it:
+
+```js
+function invoke(input) {
+  const visitor = caller.invoker();
+  if (visitor === undefined) return "no";           // not signed in
+  const blocked = obj.get("blocked") ?? [];         // identifiers this hook stored earlier
+  return blocked.includes(visitor) ? "no" : "yes";
+}
+```
+
+The member lets the site's account call the hook, and lets it call for others:
+
+```sh
+echo '{"execute":["sub:site"],"invokerVia":["sub:site"]}' |
+  restact put mel/room:accept/policy --content-type application/json
+```
+
+Without `invokerVia` every call from the site ends with `403`, so a forgotten entry shows at once and
+lets nobody in. List only accounts you trust: the entry covers every `runs_as=owner` verb the account has
+or will have. The verb cannot catch the refusal, so ask for the name before you write anything. A verb that
+composed yours gets an ordinary `forbidden` error.
 
 ### When the caller scopes your writes
 
@@ -478,7 +520,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | string arrays (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
-| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
+| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `undefined` when nobody is signed in |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
@@ -667,7 +709,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant, raises when denied |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 | `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |
-| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `None` unless the verb was deployed with `?invoker=1` |
+| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `None` when nobody is signed in |
 
 The `obj` and `caller` methods, `compose`, `publish` and `llm.complete` check their arguments
 before they call the host. A missing argument, a value that is not a string where one is

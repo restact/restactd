@@ -243,9 +243,11 @@ pub struct DeployedVerb {
     /// The invoker grant (ADR-0084): this verb may read `identity.invoker()` —
     /// the frame originator of an authority-switched invocation — opted in at
     /// deploy with `?invoker=1`. Deny-by-default: false means `invoker()`
-    /// returns none in every frame this verb runs in, regardless of whether an
+    /// is refused in every frame this verb runs in, regardless of whether an
     /// ancestor frame switched authority.
     pub invoker_grant: bool,
+    /// The accounts the verb's owner lets call it in another's name (`invokerVia`, ADR-0084 rule 7).
+    pub invoker_via: Vec<String>,
     /// ADR-0109 D6 c: the elevated-code stamp (`elevatedUnderGrant`) -- the
     /// delegation under which this verb was last written while running as its
     /// owner (or as a lifecycle hook). Checked at every authority switch into
@@ -1969,6 +1971,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             elevated: None,
             paused: false,
             code_fault: None,
