@@ -338,7 +338,7 @@ The host compares only the `shared` values that this verb's own code read with `
 
 `get` returns the value as it was when the verb started. If a verb composes another one that changes the same `shared` property, and then reads it with `get` and writes it, every attempt answers `409`. Read it with `obj.getAt(obj.path(), name)` after the composed call instead.
 
-A lifecycle hook, a schedule or a subscription has no caller that could send the call again. If one of them counts and gets the `409`, that count is missing, so let the caller's own verb do the counting.
+A lifecycle hook, a schedule or a subscription has no caller that could send the call again. If one of them counts and gets the `409`, that count is missing. Where every count matters, count in a verb that a client calls and can call again.
 
 ## Make an invocation atomic
 
