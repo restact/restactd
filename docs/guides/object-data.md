@@ -302,9 +302,9 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `removeAt`, `deleteAt` and `removeBytesAt`, commits together when the verb returns, and is discarded if it fails.
 
-The level does not check that a value the verb read is still current when its writes commit. If two overlapping calls read the same property and each writes a new value based on what it read, both can answer `200` and one of the updates is lost. A verb that only reads two balances and writes two new ones would lose money this way.
+The level does not check that a value the verb read is still current when its writes commit. If two overlapping calls read the same property and each writes a new value based on what it read, both can answer `200` and one of the updates is lost. With a verb that only reads two balances and writes two new ones, the balances would no longer add up.
 
-This transfer verb guards against that with a numbered marker object for each account. Each call deletes the current marker and creates the next one. Only one call can delete a given marker, so of two calls that overlap on an account, one commits and the other stores nothing. The verb writes the source account before it checks for enough funds, to show that a failed call keeps none of its writes:
+This transfer verb guards against that with a numbered marker object for each account. Each call deletes the current marker and creates the next one. If two calls claim the same turn of an account, at most one of them commits, and the other stores nothing. The verb writes the source account before it checks for enough funds, to show that a failed call keeps none of its writes:
 
 ```js
 // transfer.js
@@ -317,6 +317,7 @@ function claim(account) {
 
 function invoke(input) {
   const t = JSON.parse(input);
+  if (t.from === t.to) throw new Error("from and to are the same account");
   claim(t.from);                                       // claim both before reading a balance
   claim(t.to);
   const from = Number(obj.getAt(t.from, "balance"));
@@ -344,7 +345,7 @@ With `atomic-invocation`:
 
 ```json
 {"from":70,"to":80}
-{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"message":"Error: insufficient funds","line":16,"column":38,…},…}
+{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"message":"Error: insufficient funds","line":17,"column":38,…},…}
 {"balance":70,"turn":1}
 ```
 
@@ -354,11 +355,16 @@ A transfer that loses to an overlapping one answers `409` `conflict`, or `404` `
 
 The markers protect a balance only if:
 
-- the verb claims an account before it reads the balance, as `claim` does here;
+- the verb claims an account before it reads the balance, in the same call that writes it and not through a composed verb;
 - everything that writes the balance claims the account first, since a plain `PUT` of the balance skips the check;
+- every caller may delete the markers;
 - the host runs `atomic-invocation`, or the verb is an HTTP verb.
 
-Each transfer also costs one delete and one create for each account, and calls that keep overlapping on one account have to be sent again many times. For a collection, such as the posts of a room, no marker is needed: store each item as its own object instead of keeping a list in one property, and overlapping calls do not touch each other's items.
+On a host with authentication, the caller who creates a marker owns it, and by default only the owner may delete it. If several callers use the verb, deploy it with `runs_as=owner`, create the accounts and the first markers as that owner, and have the verb check who may transfer from which account.
+
+A `503` can mean that the outcome is unknown, so read the accounts before you send that transfer again. On the filesystem store, a host that crashes in the middle of a commit can leave some of the writes in place (see [Multi-key commits](../operate/storage.md#multi-key-commits)), so check the accounts and their markers after a crash.
+
+Each transfer also costs one delete and one create for each account, and calls that keep overlapping on one account have to be sent again many times. For a collection, such as the posts of a room, no marker is needed: store each item as its own object, under a name no other call uses, instead of keeping a list in one property.
 
 Two things change at this level. `setAtIf` is refused with `unsupported-consistency` (`501`), because a compare-and-swap commits immediately and cannot join a buffered set, and the host stops advertising `object-cas`. Check `consistency` in the [discovery document](../concepts/discovery.md) to see which level a host runs.
 
