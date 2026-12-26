@@ -564,7 +564,7 @@ suite_inherit_auth() {
   local PROPS='{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"pv","inherit":true,"acl":{"read":["prop:reader"],"write":["owner"]}}]}'
 
   say "[$m] Inherited values are gated at the holder (restact#407)"
-  code "[$m] alice PUT ih (the holder)"            201 "${A[@]}" -X PUT -H "$JA" -d '{"note":"root"}' "$B/act/ih"
+  code "[$m] alice PUT ih (the holder)"            201 "${A[@]}" -X PUT -H "$JA" -d '{"note":"root","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/ih"
   code "[$m] alice deploys ih:decl"                201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih:decl&kind=action&exec=public&$WALL"
   code "[$m] alice declares the three members"     204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ih:decl/props"
   code "[$m] alice stores the holder values"       204 "${A[@]}" -X PUT -H "$JA" -d '{"sec":"S3CRET","pub":"OPEN","reader":"alice","pv":"PVSECRET"}' "$B/act/ih"
@@ -578,7 +578,7 @@ suite_inherit_auth() {
   body  "[$m] alice: bound get sec on ih/13"              'S3CRET' "${A[@]}"   -X POST --data $'multi\nset note z\nget sec' "$B/act/ih/13:probe"
 
   # A child bob owns: the data plane and get-at/shape-at must not unlock the holder either.
-  code  "[$m] bob PUT ih/8 (his own child)"              201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1","reader":"bob"}' "$B/act/ih/8"
+  code  "[$m] bob PUT ih/8 (his own child)"              201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1","reader":"bob","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/ih/8"
   nbody "[$m] bob GET ih/8 hides sec"                    'S3CRET'   "${BOB[@]}" "$B/act/ih/8"
   nbody "[$m] bob GET ih/8 hides pv (prop:reader names alice on ih)" 'PVSECRET' "${BOB[@]}" "$B/act/ih/8"
   body  "[$m] bob GET ih/8 shows pub (vacuity)"          'OPEN'     "${BOB[@]}" "$B/act/ih/8"
@@ -775,9 +775,11 @@ suite_advisory() {
   nowarn "[$m] a non-accessor verb name is quiet"           201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv/{id}:summarize&kind=function&$WALL"
   nbody  "[$m] the 201 body carries no warning text"        'accessor-read-boundary' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advb2/{id}:get&kind=function&$WALL"
 
-  # A concrete route fronting a default (public) object.
-  code   "[$m] alice PUT advc/c1"                           201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/advc/c1"
-  warns  "[$m] concrete get over a default object warns"    201 "$WARN_OBJECT_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c1:get&kind=function&$WALL"
+  # A concrete route fronting a public object, and one with no policy, which its owner alone reads.
+  code   "[$m] alice PUT advc/c3 with no policy"            201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/advc/c3"
+  nowarn "[$m] owner-only get over an object with no policy" 201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c3:get&kind=function&$WALL"
+  code   "[$m] alice PUT advc/c1 read=[public]"             201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/advc/c1"
+  warns  "[$m] concrete get over a public object warns"     201 "$WARN_OBJECT_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c1:get&kind=function&$WALL"
   code   "[$m] alice PUT advc/c2 read=[owner]"              201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/advc/c2"
   nowarn "[$m] owner-only get over an owner-only read"      201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c2:get&kind=function&$WALL"
 
@@ -787,8 +789,8 @@ suite_advisory() {
   nowarn "[$m] widening execute is quiet"                   204 "${A[@]}" -X PUT -H "$JA" -d '{"execute":"public"}' "$B/act/adv2/{id}:get/policy"
 
   # A caller who does not manage the object learns nothing; absent and refused look alike.
-  code   "[$m] bob PUT bobx/1 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/bobx/1"
-  code   "[$m] bob PUT bobx/2 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/bobx/2"
+  code   "[$m] bob PUT bobx/1 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/bobx/1"
+  code   "[$m] bob PUT bobx/2 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/bobx/2"
   warns  "[$m] the object's owner is warned (control)"      201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/2:get&kind=function&$WALL"
   nowarn "[$m] a non-manager gets no advisory"              201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/1:get&kind=function&$WALL"
   # A code-grantee without verb read learns nothing; with read it is told.
