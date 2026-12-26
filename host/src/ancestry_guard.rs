@@ -28,8 +28,8 @@ pub enum AncestryGuard {
 
 impl AncestryGuard {
     /// On wherever authentication is configured, since an ancestor's `$policy` can hand reading down in every
-    /// mode (ADR-0226); definitions are counted under a coupled mode. Folder rules change nothing here.
-    pub fn from_config(auth_configured: bool, coupled: bool, _folder_rules: bool) -> AncestryGuard {
+    /// mode (ADR-0226); definitions are counted under a coupled mode.
+    pub fn from_config(auth_configured: bool, coupled: bool) -> AncestryGuard {
         if !auth_configured {
             AncestryGuard::Off
         } else if coupled {
@@ -127,11 +127,9 @@ mod tests {
     fn the_switch_is_auth_and_definitions_are_counted_under_coupled() {
         for auth in [false, true] {
             for coupled in [false, true] {
-                for inh in [false, true] {
-                    let g = AncestryGuard::from_config(auth, coupled, inh);
-                    assert_eq!(g.is_on(), auth, "auth={auth} coupled={coupled} inh={inh}");
-                    assert_eq!(g == AncestryGuard::ObjectsAndDefinitions, auth && coupled);
-                }
+                let g = AncestryGuard::from_config(auth, coupled);
+                assert_eq!(g.is_on(), auth, "auth={auth} coupled={coupled}");
+                assert_eq!(g == AncestryGuard::ObjectsAndDefinitions, auth && coupled);
             }
         }
     }

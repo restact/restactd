@@ -519,7 +519,7 @@ pub(crate) fn meta_op(
         ),
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
             Err(e) => read_fault_problem(object_path, e),
-            Ok(Some((owner, rec, source))) => {
+            Ok(Some(crate::executors::PolicyReadback { owner, record: rec, source, read_from })) => {
                 let body = if raw {
                     // Only the members set (an unset list is left out), so the answer can be sent back as `$policy`.
                     serde_json::json!(rec)
@@ -536,10 +536,8 @@ pub(crate) fn meta_op(
                     if let Some(src) = source {
                         body["source"] = serde_json::Value::String(src);
                     }
-                    match state.exec.object_policy_read_from(object_path) {
-                        Ok(Some(folder)) => body["readFrom"] = serde_json::Value::String(folder),
-                        Ok(None) => {}
-                        Err(e) => return read_fault_problem(object_path, e),
+                    if let Some(folder) = read_from {
+                        body["readFrom"] = serde_json::Value::String(folder);
                     }
                     body
                 };

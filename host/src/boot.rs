@@ -1304,11 +1304,7 @@ pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard, 
         return Err(msg.to_string());
     }
     let (binding, _) = policy::resolve_object_binding(raw_binding.as_deref(), auth);
-    let guard = ancestry_guard::AncestryGuard::from_config(
-        auth,
-        binding.is_coupled(),
-        wasm_exec::policy_inheritance_from_env(),
-    );
+    let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled());
     Ok((auth, guard, binding))
 }
 

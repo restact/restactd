@@ -481,7 +481,7 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+    ) -> std::result::Result<Option<crate::executors::PolicyReadback>, InvokeError> {
         self.ctx.registry.judged(|| -> std::result::Result<_, InvokeError> {
             if !is_addressable_object_path(object_path) {
                 return Ok(None);
@@ -552,23 +552,8 @@ impl WasmtimeExecutor {
             } else {
                 None
             };
-            Ok(Some((owner, record, source)))
-        })?
-    }
-
-    /// The folder whose `read` list governs reading `object_path`, for the `readFrom` member of `?meta=policy`.
-    /// It gates nothing: ask it only for a caller [`object_policy`](Self::object_policy) has answered.
-    pub fn object_policy_read_from(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
-        self.ctx.registry.judged(|| -> std::result::Result<_, InvokeError> {
-            if !is_addressable_object_path(object_path) {
-                return Ok(None);
-            }
-            let attrs = self.ctx.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-            let eff = self
-                .ctx
-                .effective_object_policy_checked(object_path, &attrs)
-                .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
-            Ok(eff.handed.map(|handed| handed.path))
+            let read_from = eff.handed.map(|handed| handed.path);
+            Ok(Some(crate::executors::PolicyReadback { owner, record, source, read_from }))
         })?
     }
 
@@ -998,8 +983,7 @@ impl HandDown {
     /// Whether an object below with no `$policy`, owned by `owner`, is read by `p`: its own signed-in owner
     /// does, whatever the folder lists.
     fn admits(&self, owner: &str, p: &Principal) -> bool {
-        p.subject.as_deref() == Some(owner)
-            || self.read.iter().any(|s| s.matches_ctx(p, &self.owner, Some(&self.attrs)))
+        p.subject.as_deref() == Some(owner) || crate::policy::list_admits(&self.read, p, &self.owner, Some(&self.attrs))
     }
 }
 
@@ -1292,9 +1276,9 @@ impl ExecCtx {
         let policy_span = crate::telemetry::facade::policy_span();
         let _policy_entered = policy_span.enter();
         let mut effective = self.effective_object_policy(object_path, attrs);
-        // Handed-down reading gives no authority to delete: where it cannot be told, the delete's own policy stands,
-        // and the `onDelete` read set it leaves is the narrower one.
-        if matches!(effective.source, PolicySource::Unresolvable) {
+        // The owner's authority needs no walk, so what cannot be told above does not take it away; the `onDelete`
+        // read set it leaves is then the narrower one.
+        if matches!(effective.source, PolicySource::Unresolvable) && self.owner_needs_no_walk(attrs, principal) {
             effective = self.write_policy(object_path, attrs, principal);
         }
         effective.require_resolved()?;
@@ -2649,6 +2633,62 @@ impl ExecCtx {
         Ok(found)
     }
 
+    /// The object-level read rule of ADR-0226, written out for the reference walk so it shares nothing with the
+    /// resolver: an own `$policy`, else a marked folder above, else what the nearest folder with one hands down.
+    #[cfg(test)]
+    fn reference_reads(
+        &self,
+        path: &str,
+        attrs: &crate::store::Attrs,
+        p: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        use crate::store::{parse_object_policy, Attrs, Inherit};
+        let malformed_owner = |a: &Attrs| a.get("$owner").is_some_and(|v| !v.is_string());
+        let parsed = |a: &Attrs| a.str_of("$policy").and_then(parse_object_policy);
+        let owner_of = |a: &Attrs| a.str_of("$owner").unwrap_or("anonymous").to_string();
+        let judged = |a: &Attrs| parsed(a).is_some_and(|r| r.to_policy().allows_read_ctx(p, &owner_of(a), Some(a)));
+        if malformed_owner(attrs) {
+            return Ok(false);
+        }
+        if attrs.contains_key("$policy") {
+            return Ok(judged(attrs));
+        }
+        let owner = owner_of(attrs);
+        let owns = p.subject.as_deref() == Some(owner.as_str());
+        if owns && !self.policy_inheritance {
+            return Ok(true);
+        }
+        let mut nearest = None;
+        for ancestor in ancestor_paths(path) {
+            let above = self.store.get_attrs(&ancestor).map_err(|e| store_fault(&ancestor, "read", &e))?;
+            if !above.contains_key("$policy") {
+                continue;
+            }
+            if self.policy_inheritance {
+                match parsed(&above) {
+                    None => return Ok(false),
+                    Some(r) if r.inherit == Inherit::Folder => return Ok(!malformed_owner(&above) && judged(&above)),
+                    Some(_) => {}
+                }
+            }
+            if nearest.is_none() {
+                nearest = Some(above);
+                if !self.policy_inheritance {
+                    break;
+                }
+            }
+        }
+        let unwritten = owns || owner == "anonymous";
+        let Some(folder) = nearest else { return Ok(unwritten) };
+        let Some(record) = parsed(&folder) else { return Ok(false) };
+        if record.inherit != Inherit::Read {
+            return Ok(unwritten);
+        }
+        let folder_owner = owner_of(&folder);
+        let listed = record.to_policy().allows_read_ctx(p, &folder_owner, Some(&folder));
+        Ok(!malformed_owner(&folder) && (owns || listed))
+    }
+
     /// The reference walk the differential test holds [`ExecCtx::inherit_pass`] against: one property at a time,
     /// each candidate holder judged by a gate walk of its own. `table` holds every instance declaration in force,
     /// all at one depth; the walk asks every list in it itself, so it shares no rule with what it checks.
@@ -2685,7 +2725,7 @@ impl ExecCtx {
                 continue;
             }
             let Some(v) = attrs.get(name) else { continue };
-            if !self.object_read_allowed_checked(ancestor, attrs, principal)? {
+            if !self.reference_reads(ancestor, attrs, principal)? {
                 continue;
             }
             let h_owner = acl_owner_of(attrs, buf.is_some_and(|b| b.pending_create).then(|| principal.label()));
@@ -2777,14 +2817,9 @@ impl ExecCtx {
         let rules = self.registry.effective_properties(object_path);
         let wanted: Vec<&PropertyRule> =
             rules.iter().filter(|r| r.inherits() && !attrs.contains_key(r.name())).collect();
-        // Object-level read gate (ADR-0031 baseline, ADR-0062 resolution): the
-        // effective `$policy.read` — the object's own, else the nearest marked
-        // ancestor anchor's, else the global default — gates the WHOLE object,
-        // layered above the per-property ACLs below. The default policy is
-        // public-read, so this is transparent until an owner sets a restrictive
-        // `$policy` (or a governing anchor does). A denial reads as `None` → 404
-        // (and the object is omitted from `GET /act` listing), matching the
-        // absent-indistinguishable convention — no existence oracle.
+        // Object-level read gate (ADR-0062, ADR-0226): the effective `$policy.read` gates the whole object,
+        // above the per-property ACLs below. A denial reads as absent (`404`, and left out of `GET /act`), so
+        // it is no existence oracle.
         let ask = Ask {
             path: object_path,
             principal,
@@ -3078,12 +3113,10 @@ impl ExecCtx {
             && incoming.str_of("$policy").is_some_and(crate::store::object_policy_hands_read_down)
             && self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))?.is_some()
         {
-            return Err(InvokeError::Refused {
-                code: "invalid-input".to_string(),
-                detail: "'$policy' may not carry inherit [\"read\"] below a governing anchor, whose policy decides \
-                         there"
+            return Err(InvokeError::BadRequest(
+                "'$policy' may not carry inherit [\"read\"] below a governing anchor, whose policy decides there"
                     .to_string(),
-            });
+            ));
         }
         // ADR-0127 D4: removing `$policy` leaves the object without a policy of its own, which
         // some paths never allow. Decided after the authority decision, on the path.
@@ -5643,7 +5676,7 @@ impl ExecCtx {
         if own_attrs.contains_key("$policy") {
             return Ok(self.effective_object_policy_from(own_attrs, Above::Nothing));
         }
-        match self.above(object_path) {
+        match self.walk_above(object_path) {
             Ok(above) => Ok(self.effective_object_policy_from(own_attrs, above)),
             Err(e) => {
                 // A malformed ancestor record denies and a store fault errs; neither ever
@@ -5663,7 +5696,7 @@ impl ExecCtx {
     /// What the ancestors of `object_path` give an object that stores no `$policy`, in one walk: a marked anchor
     /// anywhere above, else what the nearest ancestor that stores a `$policy` hands down. With folder rules off
     /// no anchor exists, so the walk stops at that ancestor.
-    fn above(&self, object_path: &str) -> std::result::Result<Above, AnchorWalkError> {
+    fn walk_above(&self, object_path: &str) -> std::result::Result<Above, AnchorWalkError> {
         let mut floor = ancestor_memo_floor(object_path);
         let mut nearest = None;
         for anc in ancestor_paths(object_path) {
@@ -5672,7 +5705,7 @@ impl ExecCtx {
             match &found.governance {
                 Governance::GovernsNothing => {}
                 Governance::Anchor(record) => return Ok(Above::Anchor((anc, record.clone()))),
-                Governance::Malformed(why) => return Err(AnchorWalkError::Malformed(*why)),
+                Governance::Malformed(why) => return Err(AnchorWalkError::Malformed(why)),
             }
             if nearest.is_none() && found.record.as_deref().is_some_and(|r| r.contains_key("$policy")) {
                 nearest = Some((anc, found));
@@ -5689,20 +5722,38 @@ impl ExecCtx {
         Ok(handed.map_or(Above::Nothing, Above::HandsDown))
     }
 
+    /// Whether `principal` is answered for the object `own_attrs` without reading anything above it: with folder
+    /// rules off nothing there takes from an object's signed-in owner, or adds to what they have (ADR-0226).
+    pub(super) fn owner_needs_no_walk(&self, own_attrs: &crate::store::Attrs, principal: &Principal) -> bool {
+        !self.policy_inheritance && principal.subject.as_deref().is_some_and(|s| own_attrs.str_of("$owner") == Some(s))
+    }
+
+    /// [`effective_object_policy_checked`](Self::effective_object_policy_checked) for one `principal`'s request:
+    /// right about what they may do, not about who else may read.
+    fn policy_for_checked<'a>(
+        &self,
+        object_path: &str,
+        own_attrs: &'a crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<EffectivePolicy<'a>, AnchorWalkError> {
+        if self.owner_needs_no_walk(own_attrs, principal) {
+            return Ok(self.effective_object_policy_from(own_attrs, Above::Nothing));
+        }
+        self.effective_object_policy_checked(object_path, own_attrs)
+    }
+
     /// The policy a write or delete is judged by. Handed-down reading changes no such authority, so with folder
-    /// rules off nothing above is read where it cannot change the answer: for an absent object, and for the
-    /// object's signed-in owner (ADR-0226).
+    /// rules off nothing above an absent object is read either.
     pub(crate) fn write_policy_checked<'a>(
         &self,
         object_path: &str,
         own_attrs: &'a crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<EffectivePolicy<'a>, AnchorWalkError> {
-        let owns = principal.subject.as_deref().is_some_and(|s| own_attrs.str_of("$owner") == Some(s));
-        if !self.policy_inheritance && (own_attrs.is_empty() || owns) {
+        if !self.policy_inheritance && own_attrs.is_empty() {
             return Ok(self.effective_object_policy_from(own_attrs, Above::Nothing));
         }
-        self.effective_object_policy_checked(object_path, own_attrs)
+        self.policy_for_checked(object_path, own_attrs, principal)
     }
 
     /// [`write_policy_checked`](Self::write_policy_checked), deny-all where it cannot tell.
@@ -5796,7 +5847,7 @@ impl ExecCtx {
         // level `$policy.read` decision.
         let span = crate::telemetry::facade::policy_span();
         let _entered = span.enter();
-        let eff = match self.effective_object_policy_checked(object_path, attrs) {
+        let eff = match self.policy_for_checked(object_path, attrs, principal) {
             Ok(eff) => eff,
             Err(_) => {
                 crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
@@ -5862,7 +5913,9 @@ impl ExecCtx {
             // error cannot read as a denial. The same `restact.policy` span as object_read_allowed_checked.
             let span = crate::telemetry::facade::policy_span();
             let _entered = span.enter();
-            let eff = self.effective_object_policy(path, &attrs);
+            let eff = self
+                .policy_for_checked(path, &attrs, principal)
+                .unwrap_or_else(|_| EffectivePolicy::unresolvable(&attrs));
             if matches!(eff.source, PolicySource::Unresolvable) {
                 crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
                 return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
@@ -5955,8 +6008,10 @@ impl ExecCtx {
                         return Decision::Refuses;
                     }
                     self.effective_object_policy_from(&attrs, Above::Nothing)
+                } else if self.owner_needs_no_walk(&attrs, principal) {
+                    self.effective_object_policy_from(&attrs, Above::Nothing)
                 } else {
-                    match self.above(path) {
+                    match self.walk_above(path) {
                         Ok(above) => self.effective_object_policy_from(&attrs, above),
                         Err(e) => {
                             warn(&e.to_string());
@@ -9787,7 +9842,7 @@ mod tests {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             declare_inherit_props(&exec, "t/", P);
             let path = deep_path("t/", D, "leaf");
-            seed(&exec, &path, "alice", &[("body", "x")]);
+            seed(&exec, &path, "anonymous", &[("body", "x")]);
             let before = mem.read_calls();
             let got = exec.ctx.read_object_checked(&path, &bob()).expect("no fault").expect("readable");
             let reads = mem.read_calls() - before;
@@ -9815,7 +9870,7 @@ mod tests {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             declare_inherit_props(&exec, "t/", P);
             for i in 0..N {
-                seed(&exec, &deep_path("t/", D, &format!("r{i:03}")), "alice", &[("body", "x")]);
+                seed(&exec, &deep_path("t/", D, &format!("r{i:03}")), "anonymous", &[("body", "x")]);
             }
             let before = mem.read_calls();
             let (rows, _) = list_all(&exec, "t/", Some(("body", "never")), &bob(), 10_000);
@@ -9839,7 +9894,7 @@ mod tests {
             for i in 0..N {
                 let p = deep_path(&format!("t/d{i:03}/"), D, "leaf");
                 assert!(p.len() <= 1024, "fixture path within the path cap");
-                seed(&exec, &p, "alice", &[("body", "x")]);
+                seed(&exec, &p, "anonymous", &[("body", "x")]);
                 want.push(p);
             }
             want.sort();
@@ -9966,7 +10021,7 @@ mod tests {
             exec.ctx.registry.insert("h/", "decl", verb_owned_by("alice", pd));
             put_protected(&exec, "h", "alice", r#"{"read":["public"]}"#, &[("x", "held")]);
             for p in ["h/r1", "h/r2"] {
-                seed(&exec, p, "alice", &[("note", "n")]);
+                put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("note", "n")]);
             }
             let (rows, _) = list_all(&exec, "h/", None, &bob(), 10_000);
             assert_eq!(rows.len(), 2, "control: both rows list");
@@ -10245,7 +10300,7 @@ mod tests {
             declare_inherit_props(&exec, "t/", 1);
             let rows = ["t/x1/x2/rA/leaf", "t/x1/x2/rB/leaf"];
             for r in rows {
-                seed(&exec, r, "alice", &[("note", "n")]);
+                seed(&exec, r, "anonymous", &[("note", "n")]);
             }
             let attrs: Vec<_> = rows.iter().map(|r| exec.ctx.store.get_attrs(r).expect("attrs")).collect();
 
@@ -10286,7 +10341,7 @@ mod tests {
             let mut want: Vec<String> = Vec::new();
             for i in 0..N {
                 let p = deep_path(&format!("t/d{i:03}/"), D, "leaf");
-                seed(&exec, &p, "alice", &[("body", "x")]);
+                seed(&exec, &p, "anonymous", &[("body", "x")]);
                 want.push(p);
             }
             want.sort();
@@ -10332,9 +10387,9 @@ mod tests {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             declare_inherit_props(&exec, "t/", 8);
             let parent = deep_path("t/", D, "parent");
-            seed(&exec, &parent, "alice", &[("body", "x")]);
+            seed(&exec, &parent, "anonymous", &[("body", "x")]);
             for i in 0..N {
-                seed(&exec, &format!("{parent}/c{i:03}"), "alice", &[("body", "x")]);
+                seed(&exec, &format!("{parent}/c{i:03}"), "anonymous", &[("body", "x")]);
             }
             let before = mem.read_calls();
             let shape = exec.ctx.object_shape_checked(&parent, &bob()).expect("no fault");
@@ -11952,12 +12007,12 @@ mod tests {
             assert_eq!(anchor2, "ws/team", "the nearest of two marked ancestors wins");
         }
         fn feature_off_never_walks_and_child_is_public() {
-            // Same seed, feature OFF: no anchor is ever resolved, a policy-less child
-            // is world-readable (byte-identical to pre-ADR-0062).
+            // Same seed, feature OFF: no anchor is ever resolved, so an `anonymous` child with no `$policy`
+            // stays world-readable.
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor"); // inheritance OFF
             seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
-            seed(&exec, "ws/p1", "alice", &[("body", "secret")]);
+            seed(&exec, "ws/p1", "anonymous", &[("body", "secret")]);
             assert!(exec.ctx.nearest_marked_anchor("ws/p1").expect("walk").is_none(), "feature off → never walks");
             assert!(
                 exec.object_get("ws/p1", &bob()).is_some(),
@@ -11973,7 +12028,7 @@ mod tests {
             seed(&exec, "ws/pages/p1", "alice", &[("body", "hi")]);
             seed(&exec, "ws/pages/p1/blocks/b1", "alice", &[("text", "deep")]);
             // A policy-less SIBLING tree outside the anchor stays public.
-            seed(&exec, "other/x1", "alice", &[("body", "public")]);
+            seed(&exec, "other/x1", "anonymous", &[("body", "public")]);
 
             // Stranger: child is absent-indistinguishable (None → 404) at both depths.
             assert!(exec.object_get("ws/pages/p1", &bob()).is_none());
@@ -13565,7 +13620,7 @@ mod tests {
             assert_eq!(rec.read, vec!["owner".to_string()]);
             assert_eq!(rec.write, vec!["owner".to_string()]);
             assert_eq!(rec.delete, vec!["owner".to_string()]);
-            assert!(!rec.inherit, "D6.4: unmarked");
+            assert_eq!(rec.inherit, crate::store::Inherit::Off, "D6.4: unmarked");
         }
         crate::tests::test_support::run_cases!(
             a_verb_tier_create_under_the_connector_prefix_is_refused,
@@ -13704,7 +13759,7 @@ mod tests {
             .unwrap();
             assert_eq!(rec.read, vec!["owner".to_string()]);
             assert_eq!(rec.write, vec!["owner".to_string()]);
-            assert!(!rec.inherit, "unmarked, like every birth policy");
+            assert_eq!(rec.inherit, crate::store::Inherit::Off, "unmarked, like every birth policy");
             let err = seal_core(&exec, &bob(), MOUNT_PATH, b"v2").unwrap_err();
             // The refusal is the one the same write gets at an ABSENT slot under the anchor.
             let absent = seal_core(&exec, &bob(), "ws/w1/secrets/r4-absent-sibling", b"v2").unwrap_err();
@@ -14699,7 +14754,7 @@ mod tests {
         exec.set_policy_inheritance(true);
         seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
         seed(&exec, "ws/p1", "alice", &[("body", "SECRET")]);
-        seed(&exec, "other/x1", "alice", &[("body", "public")]);
+        seed(&exec, "other/x1", "anonymous", &[("body", "public")]);
         (exec, fs)
     }
 

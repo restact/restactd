@@ -351,11 +351,7 @@ pub(crate) async fn serve(
     let (object_binding, binding_reason) = policy::resolve_object_binding(raw_binding.as_deref(), auth_configured);
     // The ancestor-creation guard (restact#292): computed once, here, and handed to the
     // executor (and, through it, to every isolation worker).
-    let ancestry_guard = ancestry_guard::AncestryGuard::from_config(
-        auth_configured,
-        object_binding.is_coupled(),
-        wasm_exec::policy_inheritance_from_env(),
-    );
+    let ancestry_guard = ancestry_guard::AncestryGuard::from_config(auth_configured, object_binding.is_coupled());
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(
         store.clone(),
         coordinator.clone(),

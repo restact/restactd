@@ -781,6 +781,11 @@ impl Default for ObjectPolicy {
     }
 }
 
+/// Whether an entry of one object `$policy` list admits `p`. Such a list holds no `readers:`.
+pub(crate) fn list_admits(list: &[Subject], p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
+    list.iter().any(|s| s.matches_ctx(p, owner, attrs))
+}
+
 impl ObjectPolicy {
     /// The policy of an object that stores none and takes none from above (ADR-0226): an object nobody owns,
     /// or one `anonymous` owns, is public to read.

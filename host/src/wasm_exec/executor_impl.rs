@@ -472,11 +472,8 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+    ) -> std::result::Result<Option<crate::executors::PolicyReadback>, InvokeError> {
         WasmtimeExecutor::object_policy(self, object_path, principal, raw)
-    }
-    fn object_policy_read_from(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
-        WasmtimeExecutor::object_policy_read_from(self, object_path)
     }
     fn object_access(
         &self,

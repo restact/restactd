@@ -5,7 +5,7 @@
 //! later. Meanwhile the pass keeps that value beside the nearest one already admitted below the anchor, and
 //! counts the two outcomes apart, so a value the verdict hides never causes a refusal. With no anchor above, the
 //! holder, like the object read, is judged by what the nearest ancestor that stores a `$policy` hands down
-//! (ADR-0226).
+//! (ADR-0226). With folder rules off, the signed-in owner of the object or of a holder needs no walk for it.
 
 use super::*;
 use crate::policy::ObjectPolicy;
@@ -284,16 +284,20 @@ fn parse_policy(record: &crate::store::Attrs) -> Option<Rc<ObjectPolicy>> {
 }
 
 /// Condition 1 for a holder its own record judges; `None` for one with no `$policy`, which what is above it
-/// judges. `parsed` is the record's `$policy` when the read already parsed it.
+/// judges, unless `owned` says its owner is reading. `parsed` is the record's `$policy` when the read already
+/// parsed it.
 fn holder_verdict(
     attrs: &crate::store::Attrs,
     parsed: Option<Rc<ObjectPolicy>>,
     principal: &Principal,
+    owned: bool,
 ) -> Option<bool> {
     let allowed = if attrs.get("$owner").is_some_and(|v| !v.is_string()) {
         false
     } else if attrs.contains_key("$policy") {
         parsed.or_else(|| parse_policy(attrs)).is_some_and(|p| judge(&p, attrs, principal))
+    } else if owned {
+        true
     } else {
         return None;
     };
@@ -368,8 +372,8 @@ impl ExecCtx {
         } else {
             wanted
         };
-        // An object's own `$policy` decides it without a walk.
-        if let Some(attrs) = gate.filter(|a| a.contains_key("$policy")) {
+        // An object's own `$policy`, or its owner where nothing above can matter, decides it without a walk.
+        if let Some(attrs) = gate.filter(|a| a.contains_key("$policy") || self.owner_needs_no_walk(a, principal)) {
             let (allowed, effective) = self.object_read_gate(path, attrs, principal)?;
             if !allowed {
                 return Ok(Pass::Denied { unresolvable: matches!(effective.source, PolicySource::Unresolvable) });
@@ -497,7 +501,7 @@ impl ExecCtx {
                 // Condition 1, once per record.
                 let verdict = *own.get_or_insert_with(|| {
                     let parsed = found.policy.clone().filter(|_| buffered.is_none());
-                    holder_verdict(attrs, parsed, principal)
+                    holder_verdict(attrs, parsed, principal, self.owner_needs_no_walk(attrs, principal))
                 });
                 let size = size_of(value);
                 let (fits, place) = match verdict {
@@ -566,7 +570,7 @@ impl ExecCtx {
             if let Some(holder) = slot.hidden {
                 hidden.push(Withheld { name: name.clone(), place: Place::Ancestor(holder) });
             }
-            if let Some(Found { holder, value }) = slot.settled {
+            if let Some(Found { holder, value, .. }) = slot.settled {
                 // A value not kept has put the total past the bound.
                 if let Some(value) = value {
                     members.push(Member { name, value, holder: Some(holder) });
