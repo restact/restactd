@@ -175,8 +175,10 @@ root and capture every bare data-plane request, running as the caller.
   A path `/a/:x` is first rewritten to `/a:x` (draft, Addressing) and is not such a path; it
   reaches this gate as its canonical form (`{id}/:get` is `{id}:get`, `403` to a non-operator). A leading `:verb`
   or one after an empty segment is never joined, so `/:get`, `//:get` and `a//:x` stay refused.
-- **Operator clean-up.** The operator may `DELETE :code` of any root-scope verb on an auth-on host
-  (find one with `GET /act/:onCreate/meta` or discovery). The core draft's "Verbs at Root Scope" section permits
+- **Operator clean-up.** The operator may `DELETE :code` of any root-scope verb on an auth-on host (find one
+  with `GET /act/:onCreate/meta` or discovery). While a closed data property of the verb may cover a stored
+  object, the operator opens the property first ([ADR-0222](0222-a-closed-data-property-is-kept.md)), which
+  needs no `write` on the verb either. The core draft's "Verbs at Root Scope" section permits
   this (a MAY, restact#197): a server may let an operator subject remove a verb at root scope without that verb's
   `write` authority, because removal introduces no code.
 - **Root `:props`.** `PUT :verb/props` at root scope is operator-only (`403` otherwise): a declared

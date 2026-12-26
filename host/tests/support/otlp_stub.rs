@@ -365,7 +365,7 @@ pub fn has_span_named(reqs: &[Recorded], name: &str) -> bool {
 /// scope NAMED after the target, so on the wire an event's `tracing` target
 /// is `scopeLogs[].scope.name` — the only place a record can carry it
 /// without an attribute key (and attribute keys are pinned to the three
-/// D6-amendment keys).
+/// keys of ADR-0100 D6).
 #[derive(Clone, Debug)]
 pub struct LogRec {
     /// Request path the record arrived on (`/v1/logs` under F4).

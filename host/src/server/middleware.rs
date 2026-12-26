@@ -542,7 +542,7 @@ mod cors_tests {
             "`*` → wildcard allow-origin"
         );
 
-        // 5. ADR-0092 D6 (v1-amended, H2 fix): an explicit origin list (NOT
+        // 5. ADR-0092 D6: an explicit origin list (NOT
         // `*`) still narrowly allows `Origin: null` for a GENUINE sub-token
         // read — declared at preflight (Access-Control-Request-Headers:
         // authorization + Access-Control-Request-Method: GET/HEAD) and, on

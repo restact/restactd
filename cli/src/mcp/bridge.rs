@@ -6153,7 +6153,7 @@ mod m9_verb_admin_tests {
     const LISTING_ADVERTISED: &[&str] = &["object-listing", "object-query", "object-listing-prefix"];
     const LISTING_PLAIN: &[&str] = &["object-listing", "object-query"];
 
-    /// ADR-0028 amendment L10: on a host advertising `object-listing-prefix` the head of
+    /// ADR-0028 L10: on a host advertising `object-listing-prefix` the head of
     /// the prefix (through its last `/`) is sent as `prefix=`; with no tail the bridge
     /// does not filter a second time.
     async fn list_objects_prefix_is_sent_when_the_host_advertises_it() {

@@ -25,7 +25,7 @@ An MCP client renews its credential when it sees an HTTP `401`. A tool error goe
 nothing about it. By the time a tool runs the status may no longer be open to change: over an event stream the
 response head has already been sent.
 
-The draft now requires the HTTP `401`, and keeps the other kind of `401`, the one a policy gives an anonymous
+The draft requires the HTTP `401`, and keeps the other kind of `401`, the one a policy gives an anonymous
 caller, as a tool error. It also requires one text item beside structured content: the response's bytes on success,
 a JSON serialization of the problem object on a refusal.
 

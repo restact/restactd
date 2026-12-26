@@ -404,12 +404,12 @@ async fn handle_act_inner(
                 }
             }
             // Classified up front (before the sub-token gate below needs
-            // them) so the v1 confinement amendment can refuse SSE/`?meta=`
+            // them) so ADR-0092 D4 can refuse SSE/`?meta=`
             // reads STRUCTURALLY rather than relying on the branches further
             // down to individually remember to check `sub_scope`.
             let wants_sse = method == Method::GET && wants_event_stream(&headers) && state.events_enabled;
             let wants_meta_facet = method == Method::GET && params.contains_key("meta");
-            // ADR-0092 D4 (v1-amended): a path-scoped sub-token's ENTIRE
+            // ADR-0092 D4: a path-scoped sub-token's ENTIRE
             // authority is a direct GET/HEAD read of the stored
             // representation of an in-scope object — checked before anything
             // else can run. See `sub_tokens`'s module doc for the full
@@ -561,7 +561,7 @@ async fn handle_act_inner(
             // policy governs (the object-level override). Dispatch fires only when an
             // accessor is actually deployed, so default deployments are unchanged.
             //
-            // NEVER for a sub-scoped principal (v1 amendment): dispatching to an
+            // NEVER for a sub-scoped principal (ADR-0092 D4): dispatching to an
             // accessor is VERB invocation, which is refused for a sub-token
             // unconditionally — an in-scope GET always falls through to the raw
             // stored-representation read below instead.
@@ -805,8 +805,9 @@ async fn handle_act_inner(
         return crate::server::seal::answer(&state, request, body).await;
     }
     // ADR-0052: a write at a native verb's route, or one that would override it, is refused here, before the
-    // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota and reads no
-    // store. An anonymous caller on an authenticated host is 401 first, as everywhere.
+    // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota. It reads the
+    // store only for a `props` write that may open a closed rule under a reserved name. An anonymous caller on an
+    // authenticated host is 401 first, as everywhere.
     if let Some(prop) = property.as_deref() {
         if let Some(resp) =
             management::native_property_refusal(&state, &principal, deleg.is_some(), &route, prop, &method)
@@ -818,7 +819,27 @@ async fn handle_act_inner(
             {
                 return r;
             }
-            return resp;
+            // A write that only opens the closed rules of a reserved-name verb the caller can remove goes on.
+            let opens = prop == "props"
+                && method == Method::PUT
+                && management::may_open_under_reserved_name(&state, &route)
+                && {
+                    // ADR-0175: the permit is taken before the hop.
+                    let permit = match state.acquire_read(&principal, &route).await {
+                        Ok(p) => p,
+                        Err(resp) => return resp,
+                    };
+                    let (st, who, at, sent) = (state.clone(), principal.clone(), route.clone(), body.clone());
+                    let delegated = deleg.is_some();
+                    invoke::run_blocking_read(permit, move || {
+                        management::opens_reserved_verb(&st, &who, delegated, &at, &sent)
+                    })
+                    .await
+                    .unwrap_or(false)
+                };
+            if !opens {
+                return resp;
+            }
         }
     }
     // A JSON body that repeats a member name is refused after authentication (an
@@ -839,7 +860,7 @@ async fn handle_act_inner(
             return resp;
         }
     }
-    // ADR-0092 D4 (v1-amended): a path-scoped sub-token has NO authority on
+    // ADR-0092 D4: a path-scoped sub-token has NO authority on
     // this arm at all — verb invocation (function via GET or action via
     // POST) and every management-plane property read/write
     // (`:verb/code|policy|props|history`) are refused unconditionally,

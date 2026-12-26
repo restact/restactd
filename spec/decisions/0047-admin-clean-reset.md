@@ -1,19 +1,15 @@
 ---
 status: accepted
 summary: >-
-  An opt-in operator endpoint, POST /admin/reset (RESTACT_ADMIN_RESET, subject matchers; unset means 404), wipes all tenant state and re-runs the startup bootstrap, equivalent to stopping the process, deleting durable state and restarting. The event seq counter, compile caches and the per-key lock stripes survive. Feature admin-reset.
+  An opt-in operator endpoint, POST /admin/reset (RESTACT_ADMIN_RESET, subject matchers; unset means 404), wipes all tenant state and re-runs the startup bootstrap, equivalent to stopping the process, deleting durable state and restarting. The event seq counter, the loaded script runners, the disk compile cache and the per-key lock stripes survive. Feature admin-reset.
 ---
 # ADR-0047 — Operator clean-reset (`POST /admin/reset`, feature `admin-reset`)
 
-**Amended by [ADR-0164](0164-compile-child-process-ceiling.md) (2026-11-11):** the reset takes a compile slot after its quiesce and before its wipe, answers `503 unavailable` having changed nothing when none comes in time, and is exempt from the request timeout.
+See also [ADR-0164](0164-compile-child-process-ceiling.md): the reset takes a compile slot after its quiesce and before its wipe, answers `503 unavailable` having changed nothing when none comes in time, and is exempt from the request timeout.
 
-**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** the reset drops every unpinned loaded component and every ghost; the registered script runners stay loaded and the disk compile cache survives, so the content-addressed `InstancePre`/wasmtime compile caches that survive below are, for uploads, only the disk cache; in process their deploys warm them again, and under process isolation the parent never warmed uploads.
+See also [ADR-0168](0168-loaded-component-cache-byte-bound.md): the reset drops every unpinned loaded component and every ghost; the registered script runners stay loaded and the disk compile cache survives.
 
-**Amended (2026-12-08, restactd#1405):** a reset whose quiesce cannot complete refuses with `503` and changes nothing; see the amendment at the end.
-
-**Amended by [ADR-0193](0193-startup-seeding.md) (D6, 2026-12-09):** a reset plans the `RESTACT_SEED_DIRS` manifests before it wipes and re-applies them after; a plan error refuses the reset with `500` and wipes nothing.
-
-**Amended (2026-12-24, accepted by Christopher Byrd):** see *In-flight work*.
+See also [ADR-0193](0193-startup-seeding.md) (D6): a reset plans the `RESTACT_SEED_DIRS` manifests before it wipes and re-applies them after; a plan error refuses the reset with `500` and wipes nothing.
 
 ## Context
 
@@ -45,8 +41,8 @@ process, delete the durable state, start the process"** — without restarting:
 - **Deliberately survives**: the event `seq` counter (replay filters on `seq > after`; resetting
   it would make every client holding an old `Last-Event-ID` silently skip all post-reset events —
   the same reason `EventBus::with_store` resumes it past the persisted max), the async-op counter
-  (id uniqueness), the content-addressed `InstancePre`/wasmtime compile caches (keyed by hash of
-  immutable bytes — they can never serve wrong code, and they keep the runners warm), and the
+  (id uniqueness), the registered script runners, which stay loaded, and the disk compile cache (keyed by hash of
+  immutable bytes, so it can never serve wrong code; [ADR-0168](0168-loaded-component-cache-byte-bound.md)), and the
   per-key lock stripes (`coordinator.rs`'s fixed striped array, ADR-0053; it is never cleared, so
   an in-flight frame's lock stays valid). Auth config, feature flags, and
   limiters are untouched.
@@ -61,13 +57,13 @@ process, delete the durable state, start the process"** — without restarting:
 - **In-flight work**: a quiesce first holds the whole `RESTACT_MAX_WASM_INFLIGHT` permit budget
   (bounded, ~10 s) so running wasm drains before the wipe, then the registry clears; until
   it matches the store again every request but the exempt ones gets `503 unavailable` with `Retry-After: 1`;
-  a reset that cannot quiesce refuses (amendment below). The reset also waits, within its quiesce limit, for a
+  a reset that cannot quiesce refuses (*A reset that cannot quiesce refuses*, below). The reset also waits, within its quiesce limit, for a
   running property write, verb removal or ownership move on its node, which hold no in-flight permit. A schedule, a
   subscription or a delegation grant whose creation overlaps the reset can remain afterwards, as if it had been created
   just after it. Live SSE streams end when their topic senders drop;
   `EventSource` clients auto-reconnect with `Last-Event-ID` and replay only post-reset events.
-- **Beside a checkpoint** ([ADR-0125](0125-data-directory-lock-checkpoint-restore.md) D5,
-  proposed). A reset and every checkpoint share one admin-operation lock. A reset that finds a
+- **Beside a checkpoint** ([ADR-0125](0125-data-directory-lock-checkpoint-restore.md) D5).
+  A reset and every checkpoint share one admin-operation lock. A reset that finds a
   checkpoint or another reset running is refused 409 (`conflict`, naming the operation in
   progress) and never queued, so a reset never deletes blobs under a live copy (restact#551). The
   reset takes the lock before its quiesce, so a refused reset drains no permits, and holds it in
@@ -82,8 +78,11 @@ process, delete the durable state, start the process"** — without restarting:
   past the registry check and its own lock) can land after the wipe and leave residue — the
   FsStore index read-merge-write will faithfully re-index it. Closing this would need a global
   write lock the reference host deliberately does not have; the residue self-heals on the next
-  reset and is acceptable for an operator/demo tool. A 500 from a failed wipe step may likewise
-  leave partial state; the operator retries or restarts.
+  reset and is acceptable for an operator/demo tool. After a 500 from a failed wipe step the store
+  serves either every object and `shared` value or none of them. On the filesystem store verbs,
+  schedules, grants and blobs may be partly removed; on PostgreSQL the whole wipe is one transaction.
+  The operator corrects the cause the log names, then runs the reset again or, once the objects are
+  gone, restarts the server.
 - Blobs are wiped for full fresh-data-dir equivalence; bootstrap re-puts the demo/runner blobs
   from their on-disk artifacts, re-checking the `RESTACT_*_RUNNER_SHA` TCB pins — the same
   integrity guarantee as a restart. A deployment whose artifacts are absent simply comes back
@@ -94,11 +93,9 @@ process, delete the durable state, start the process"** — without restarting:
   and conformance `OPT/ADMIN-RESET-01` (skips when not advertised; runs late because a `public`
   host really resets).
 
-## Amendment (2026-12-08, restactd#1405): a reset that cannot quiesce refuses
+## A reset that cannot quiesce refuses
 
-Accepted by Christopher Byrd, 2026-11-12; recorded here 2026-12-08.
-
-The quiesce was best-effort: on timeout, and when `RESTACT_MAX_WASM_INFLIGHT` is `0` (no permits to hold), the reset went on with invocations still able to run. A deploy of an already compiled component could then claim a built-in's route before the reseed registered it.
+A reset that went on after its quiesce timed out, or with `RESTACT_MAX_WASM_INFLIGHT` at `0` (no permits to hold), would proceed while invocations can still run. A deploy of an already compiled component could then claim a built-in's route before the reseed registered it.
 
 - **Refuse, change nothing.** A reset whose quiesce timed out, or was skipped because the wasm in-flight cap is unbounded (`RESTACT_MAX_WASM_INFLIGHT=0`), answers `503 unavailable` with `Retry-After: 1` before it wipes anything. The detail says the reset changed nothing; a timeout says to run it again, and the unbounded cap says that the reset cannot quiesce.
 - **Same shape as the compile-lease refusal** (ADR-0164 D4): the admin lock and every permit held are released, and nothing is wiped.

@@ -57,7 +57,7 @@ mod response_budget;
 mod strict_json;
 mod unread_body;
 mod write_scope;
-// ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
+// ADR-0095 D6: the budget plane over the `<b>/state.totals`
 // envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
 // discipline, the fold, and the grid-aligned rollover. Self-contained: wired
 // into the `llm` typed-connector call path by `llm.rs`.

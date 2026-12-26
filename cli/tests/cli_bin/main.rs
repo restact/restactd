@@ -34,6 +34,7 @@ mod redirect_downgrade;
 mod redirect_location;
 mod request_query;
 mod rm_blocking_verbs;
+mod rollback_lost_code;
 mod tls_provider;
 mod tls_untrusted_ca;
 mod write_scope;

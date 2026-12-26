@@ -1,4 +1,4 @@
-//! Sealed continuation tokens (ADR-0071 amendment, restact#291 and #380).
+//! Sealed continuation tokens (ADR-0071 A1 to A8, restact#291 and #380).
 //!
 //! The listing's `nextPageToken` and `object.query`'s cursor are an AEAD seal of the scan
 //! position, so a token discloses nothing about the row it resumes after and a client cannot

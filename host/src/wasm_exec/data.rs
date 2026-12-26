@@ -55,7 +55,7 @@ pub(crate) fn blob_row_owner(current: &crate::store::Attrs, principal: &Principa
 /// (no HTTP request), and the plain data-plane `GET /act` listing, which shares
 /// `query_objects_capped` with the verb-tier `object.query` (ADR-0071) but never
 /// runs inside [`crate::request::with_request`]. Called only from the `object`
-/// CAPABILITY's read surfaces (`buffered_prop_read`, `object_get_at_in`,
+/// CAPABILITY's read surfaces (`bound_read_allowed`, `buffered_prop_read_checked`, `object_get_at_in`,
 /// `object_get_blob_checked`, `object_shape`, and per-row from the query core) — never from
 /// the lower-level cores those share with the data plane (`read_object`,
 /// `object_get_repr`), so a plain data-plane GET is never recorded even on the rare
@@ -129,7 +129,7 @@ impl WasmtimeExecutor {
     /// Ordered, prefix-scoped, ACL-filtered object query (the Collections query
     /// conventions; backs the native `query` capability). Delegates to
     /// the [`ExecCtx::query_objects`] core on the listing plane; the token is sealed
-    /// (ADR-0071 amendment A1).
+    /// (ADR-0071 A1).
     #[allow(clippy::too_many_arguments)]
     pub fn query_objects(
         &self,
@@ -318,7 +318,7 @@ impl WasmtimeExecutor {
     /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
     /// the `wasm_exec` module tree — a thin wrapper over
     /// [`ExecCtx::object_set_at_if`], the same relationship [`Self::object_put`]
-    /// has to `write_object_props_as`. Added for ADR-0095 amendment §8's budget
+    /// has to `write_object_props_as`. Added for ADR-0095 D6's budget
     /// plane (`budget.rs`): its concurrency tests drive the embedder's
     /// exact writer shape (a verb-tier `set-at-if` retry loop on the single
     /// `totals` property) to prove it serializes against the host's own
@@ -1040,6 +1040,110 @@ impl ExecCtx {
         }
     }
 
+    /// Whether an object is stored strictly below `path`.
+    fn any_object_below(&self, path: &str) -> std::io::Result<bool> {
+        // With no owner every descendant is foreign, so the first one answers.
+        Ok(!matches!(self.store.probe_foreign_descendant(path, None, 1)?, crate::store::Probe::None))
+    }
+
+    /// Whether any object is stored. Internal `@` keys are no objects, and the keys below `@` sort first.
+    fn any_object_stored(&self) -> std::io::Result<bool> {
+        let first_after = |cursor: Option<&str>| -> std::io::Result<Option<String>> {
+            let (keys, _) = self.store.page_keys(&crate::store::Query {
+                prefix: String::new(),
+                order_by: None,
+                descending: false,
+                predicate: None,
+                limit: 1,
+                cursor: cursor.map(|c| crate::store::Cursor::new(c, c)),
+                deadline: None,
+            })?;
+            Ok(keys.into_iter().next().map(|k| k.path))
+        };
+        match first_after(None)? {
+            Some(k) if k.starts_with('@') => Ok(first_after(Some("@\u{10FFFF}"))?.is_some()),
+            first => Ok(first.is_some()),
+        }
+    }
+
+    /// Whether an object is stored that a rule declared by the verb at `route` may cover: strictly below the literal
+    /// start of its path, at that start too when the path has no parameter, and any object when it has no start.
+    pub(crate) fn rule_may_cover_stored(&self, route: &str) -> std::io::Result<bool> {
+        let route = crate::registry::canonical_route(route);
+        let Some(start) = crate::registry::concrete_ancestor(&route) else {
+            return self.any_object_stored();
+        };
+        if !crate::registry::has_wild_segment(split_route(&route).0) && !self.store.get_attrs(&start)?.is_empty() {
+            return Ok(true);
+        }
+        self.any_object_below(&start)
+    }
+
+    fn manages_all_left(&self, recs: &[crate::store::DeploymentRecord], principal: &Principal) -> bool {
+        let readers_resolver = crate::discovery::RequestReaders::new(self);
+        !recs.is_empty()
+            && recs
+                .iter()
+                .all(|r| r.policy().allows(crate::policy::Action::Manage, principal, &readers_resolver).admits())
+    }
+
+    /// Whether the `DELETE` of the object the verb at `route` is bound to would remove that verb, the object being
+    /// absent and the verb's closed declarations aside. A fault or a doubt is `false`.
+    pub(crate) fn absent_delete_removes(&self, route: &str, principal: &Principal) -> bool {
+        let route = crate::registry::canonical_route(route);
+        let Some(object_path) = crate::registry::concrete_ancestor(&route) else { return false };
+        if !is_addressable_object_path(&object_path) || refuse_over_cap(&object_path).is_err() {
+            return false;
+        }
+        let absent = self.store.get_attrs(&object_path).is_ok_and(|a| a.is_empty());
+        let Ok(recs) = self.anchored_definitions(&object_path) else { return false };
+        absent
+            && recs.iter().any(|r| r.route == route)
+            && self.manages_all_left(&recs, principal)
+            && kept_routes(&recs, CascadeMode::Cascade).is_empty()
+    }
+
+    /// The verbs among `recs` with a closed declaration, while an object is stored below the one being deleted. Only
+    /// the data plane's cascade asks: `_cascade=refuse` lists every verb already, and a verb's delete removes none.
+    /// A name that a verb staying after the delete keeps (`names_held`) does not count.
+    fn closed_rule_routes(
+        &self,
+        object_path: &str,
+        recs: &[crate::store::DeploymentRecord],
+        mode: CascadeMode,
+    ) -> std::result::Result<KeptRules, InvokeError> {
+        let mut kept = KeptRules::default();
+        let closed = |r: &crate::store::DeploymentRecord| r.data_properties.iter().any(|p| p.to_def().closed());
+        if mode != CascadeMode::Cascade || !recs.iter().any(closed) {
+            return Ok(kept);
+        }
+        let fault = |e: std::io::Error| store_fault(object_path, "read", &e);
+        if !self.any_object_below(object_path).map_err(fault)? {
+            return Ok(kept);
+        }
+        let gone: Vec<String> = recs.iter().map(|r| crate::registry::canonical_route(&r.route)).collect();
+        let closed_defs = |r: &crate::store::DeploymentRecord| {
+            let defs = r.data_properties.iter().map(crate::store::PropertyDefRecord::to_def);
+            defs.filter(|d| d.closed()).collect::<Vec<_>>()
+        };
+        let going: Vec<_> = recs.iter().map(|r| (r.route.as_str(), closed_defs(r))).collect();
+        for (rec, held) in recs.iter().zip(self.names_held(&going, &gone).map_err(fault)?) {
+            if held.is_empty() {
+                continue;
+            }
+            kept.routes.push(rec.route.clone());
+            let refused = self
+                .opening_refused(rec, &held)
+                .map_err(|_| fault(std::io::Error::other("the declarations could not be judged")))?;
+            kept.openable |= refused.as_ref().is_none_or(|o| o.names.len() < held.len());
+            if let Some(overlapped) = refused {
+                kept.higher_owner = Some(kept.higher_owner == Some(true) || overlapped.higher);
+                kept.remove_only |= overlapped.remove_only;
+            }
+        }
+        Ok(kept)
+    }
+
     /// A delete as both the data plane's `DELETE` and a verb's `delete-at` at the call run it: the addressability
     /// refusals, the locked body, then the `onDelete` hook once the lock is released. A delete that commits with its
     /// frame runs the same checks and removal there. See [`WasmtimeExecutor::object_delete`].
@@ -1305,6 +1409,9 @@ impl ExecCtx {
         // A shared-member write locks its anchor's one shared key, so the object and that key cover every value the
         // delete removes, in one call and from the path alone (ADR-0209: no lock is taken while holding one). The
         // definitions and the state are listed under the locks, after the caller's authority.
+        // No `props` lock: a verb that stays keeps a going verb's rule only with a wider pattern (`takes_in`), so no
+        // removal under that lock can count on the going verb to keep the staying one's rule. A second object
+        // DELETE follows by the same order.
         let shared_lock = mode.shared_lock(object_path);
         let keys: Vec<&str> = std::iter::once(object_path).chain(shared_lock.as_deref()).collect();
         self.coordinator.with_locks(&keys, &mut || {
@@ -1385,14 +1492,14 @@ impl ExecCtx {
             return self.absent_delete_checks(object_path, principal, mode, pre, pre_check);
         }
         let DeleteAuthority { read_set, can_read, anchor } = self.delete_authority(object_path, &attrs, principal)?;
+        let mut recs = Vec::new();
         let mut routes: Vec<String> = Vec::new();
-        let mut kept: Vec<String> = Vec::new();
         let mut span = None;
         if mode.cascades() {
             // The definitions come from the STORE (not this node's registry), so one
             // another node deployed is removed, and its authority checked, before this
             // node has loaded it.
-            let recs = self.anchored_definitions(object_path)?;
+            recs = self.anchored_definitions(object_path)?;
             routes = recs.iter().map(|r| r.route.clone()).collect();
             if mode == CascadeMode::RefuseIfAnchored {
                 Self::refuse_anchored_definitions(&recs)?;
@@ -1406,7 +1513,6 @@ impl ExecCtx {
                 self.cascade_object_authority(object_path, &attrs, principal, can_read)?;
                 self.cascade_verb_authority(object_path, &recs, principal, can_read)?;
             }
-            kept = kept_routes(&recs, mode);
         }
         // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane `If-Match` / `If-None-Match` run inside
         // the lock, after the existence, delete-authority and (coupled mode) bound-verb authority gates, so a
@@ -1415,8 +1521,10 @@ impl ExecCtx {
             self.check_http_preconditions(object_path, principal, &attrs, pre)?;
         }
         pre_check(&attrs)?;
-        if !kept.is_empty() {
-            return Err(blocked_cascade_refusal(object_path, principal, mode, true, kept));
+        let kept = kept_routes(&recs, mode);
+        let closed = self.closed_rule_routes(object_path, &recs, mode)?;
+        if !kept.is_empty() || !closed.routes.is_empty() {
+            return Err(blocked_cascade_refusal(object_path, principal, mode, true, kept, closed));
         }
         // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
         if anchor {
@@ -1441,11 +1549,7 @@ impl ExecCtx {
             return Err(InvokeError::NotFound);
         }
         let recs = self.anchored_definitions(object_path)?;
-        let readers_resolver = crate::discovery::RequestReaders::new(self);
-        let manages = |r: &crate::store::DeploymentRecord| {
-            r.policy().allows(crate::policy::Action::Manage, principal, &readers_resolver).admits()
-        };
-        if recs.is_empty() || !recs.iter().all(manages) {
+        if !self.manages_all_left(&recs, principal) {
             return Err(InvokeError::NotFound);
         }
         let attrs = crate::store::Attrs::new();
@@ -1460,8 +1564,9 @@ impl ExecCtx {
         }
         pre_check(&attrs)?;
         let kept = kept_routes(&recs, mode);
-        if !kept.is_empty() {
-            return Err(blocked_cascade_refusal(object_path, principal, mode, false, kept));
+        let closed = self.closed_rule_routes(object_path, &recs, mode)?;
+        if !kept.is_empty() || !closed.routes.is_empty() {
+            return Err(blocked_cascade_refusal(object_path, principal, mode, false, kept, closed));
         }
         Ok(DeleteChecked {
             attrs,
@@ -1539,7 +1644,7 @@ impl ExecCtx {
     /// Returns each object's FULL readable map + the next cursor (`None` when exhausted). Backs the native
     /// `query` capability (ADR-0052); `GET /act` is [`list_page`](Self::list_page).
     ///
-    /// The continuation is a SEALED token (ADR-0071 amendment A1): `token` in, token out, bound
+    /// The continuation is a SEALED token (ADR-0071 A1): `token` in, token out, bound
     /// to `plane`, the query and the caller; a token not issued for exactly this is
     /// `Err(Refused)` before any store read.
     #[allow(clippy::too_many_arguments)]
@@ -2572,7 +2677,7 @@ impl ExecCtx {
         // `$owner` (ownerless objects are owned by `anonymous`, ADR-0111), never the
         // declaring verb's owner.
         let acl_owner = acl_owner_of(&attrs, None);
-        // Value inheritance (ADR-0031, ADR-0112 Amendment): a declared `inherit`
+        // Value inheritance (ADR-0031, ADR-0112 A1): a declared `inherit`
         // property this object does NOT store takes the nearest ancestor value that
         // `principal` could read on that ancestor (gated at the holder), else the
         // declared `default`, which is gated by the rule in effect at this object.
@@ -2865,7 +2970,7 @@ impl ExecCtx {
             if verb_remove && !removals.iter().any(|n| fresh.contains_key(n)) {
                 return Ok((false, None));
             }
-            // ADR-0087 R1 (2026-11-29 amendment): a reference is born owner-only. `mount_birth` was read
+            // ADR-0087 R1: a reference is born owner-only. `mount_birth` was read
             // under this lock; the hidden answer gives a non-reader the same.
             if mount_birth {
                 if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
@@ -4101,10 +4206,12 @@ impl ExecCtx {
                 wall_check(deadline)?;
                 let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
                 let attrs = Cow::Owned(row.attrs);
-                if let Members::Readable(_, _, members, _) =
+                if let Members::Readable(_, holders, members, _) =
                     self.read_members(&row.path, attrs, principal, Keep::Unbounded, Projection::Names)?
                 {
                     if members > 0 || owner_is_caller {
+                        // An inherited member can be all that lists the child.
+                        holders.iter().for_each(|h| observe_read(h));
                         children.push(row.path);
                     }
                 }
@@ -4224,7 +4331,7 @@ impl ExecCtx {
                         .cloned());
                 }
                 // An `inherit` property on an object that EXISTS (`!attrs.is_empty()` is the existence
-                // gate): the nearest holder value the caller could read on the holder (ADR-0112 Amendment),
+                // gate): the nearest holder value the caller could read on the holder (ADR-0112 A1),
                 // else the default gated here. The pass decides this object's gate on the same walk.
                 if rule.inherits() && !attrs.is_empty() && !attrs.contains_key(name) {
                     let ask = Ask {
@@ -4328,18 +4435,40 @@ impl ExecCtx {
             .transpose()
     }
 
+    /// Whether the bound `get` on `this` may look for member `name` at all: the name is not a hidden one and the
+    /// object's `$policy.read` admits `principal`. Asked before any ancestor is read for the member.
+    pub(super) fn bound_read_allowed(
+        &self,
+        object_path: &str,
+        instance_attrs: &crate::store::Attrs,
+        principal: &Principal,
+        name: &str,
+    ) -> std::result::Result<bool, InvokeError> {
+        if is_reserved_property(name)
+            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+        {
+            return Ok(false);
+        }
+        // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
+        observe_read(object_path);
+        // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
+        self.object_read_allowed_checked(object_path, instance_attrs, principal)
+    }
+
     /// Read decision for the `object` capability's bound `get` on `this`, evaluated
     /// against the in-invocation buffer (`instance_attrs`/`shared_attrs`) so reads
     /// see this invocation's own writes (read-your-writes). Mirrors the data plane's
-    /// `read_object` authorization exactly (C1): the whole-object `$policy.read` gate
-    /// uses the OBJECT's `$owner`, and each property's rule is resolved REGISTRY-WIDE
+    /// `read_object` authorization exactly (C1): each property's rule is resolved REGISTRY-WIDE
     /// (so a key another verb declared on this object is honored) — never from the single
     /// invoking verb's props/owner.
     ///
     /// `Err` is a store fault reading a foreign verb's `@shared/<def>` record (`Unavailable`),
     /// never "no value".
+    ///
+    /// The whole-object `$policy.read` gate and the hidden names are [`bound_read_allowed`](Self::bound_read_allowed)'s,
+    /// which the caller has asked.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn buffered_prop_read_checked(
+    pub(super) fn buffered_prop_read_checked(
         &self,
         object_path: &str,
         instance_attrs: &crate::store::Attrs,
@@ -4350,17 +4479,6 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        if is_reserved_property(name)
-            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
-        {
-            return Ok(None);
-        }
-        // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
-        observe_read(object_path);
-        // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
-        if !self.object_read_allowed_checked(object_path, instance_attrs, principal)? {
-            return Ok(None);
-        }
         Ok(match self.registry.resolve_property(object_path, name) {
             Some(rule) => {
                 // F1: `owner` in an instance-scope ACL is the bound object's `$owner`; a
@@ -4412,7 +4530,7 @@ impl ExecCtx {
                 prop_read(Some(&rule), principal, &owner, instance_attrs, shared_attrs, name)
             }
             // Undeclared → instance-scoped, public per-property read; the value comes
-            // from the buffer. (The object `$policy.read` gate above already ran.)
+            // from the buffer. (`bound_read_allowed` already asked the object's `$policy.read`.)
             None => instance_attrs.get(name).cloned(),
         })
     }
@@ -4432,6 +4550,9 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Option<serde_json::Value> {
+        if !self.bound_read_allowed(object_path, instance_attrs, principal, name).unwrap_or(false) {
+            return None;
+        }
         self.buffered_prop_read_checked(
             object_path,
             instance_attrs,
@@ -4569,7 +4690,7 @@ impl ExecCtx {
             name,
             pending_create,
         )?;
-        // ADR-0094 amendment item 6 / restact#327: the connector birth rule, AFTER
+        // ADR-0094 D1 rule 1 / restact#327: the connector birth rule, AFTER
         // the authorization gates (an unauthorized writer never learns the prefix),
         // at the call so the guest sees the refusal. Shared state writes no object.
         if !shared {
@@ -5449,8 +5570,8 @@ impl ExecCtx {
             return EffectivePolicy::unresolvable(own_attrs);
         }
         if let Some(raw) = own_attrs.get("$policy") {
-            // restact#205: an unparseable own `$policy` denies (ADR-0062 amendment);
-            // it no longer defaults to `read=[public]`. A non-string one is unparseable (D6).
+            // restact#205: an unparseable own `$policy` denies (ADR-0062, "Fail-closed
+            // resolution"); it never defaults to `read=[public]`. A non-string one is unparseable (D6).
             if !raw.as_str().is_some_and(crate::store::object_policy_parseable) {
                 return EffectivePolicy::unresolvable(own_attrs);
             }
@@ -6867,6 +6988,19 @@ const OBJECT_BINDING_VERB_DELETE_DETAIL: &str =
 /// The most definition paths the refusal of a cascade lists.
 const MAX_BLOCKING_VERBS: usize = 16;
 
+/// The verbs a delete keeps for a closed rule.
+#[derive(Default)]
+struct KeptRules {
+    routes: Vec<String>,
+    /// One of them holds a rule whose opening write the overlap rule does not refuse.
+    openable: bool,
+    /// Set where the overlap rule refuses the write that opens one of their rules: whether a higher owner's rule is
+    /// among the causes.
+    higher_owner: Option<bool>,
+    /// A higher owner's rule stays in the way even with the same read list.
+    remove_only: bool,
+}
+
 /// The verbs among `recs` a delete may not remove: the elevated ones, or every one where the request asked.
 fn kept_routes(recs: &[crate::store::DeploymentRecord], mode: CascadeMode) -> Vec<String> {
     let asked = mode == CascadeMode::RefuseAfterAuthority;
@@ -6874,15 +7008,19 @@ fn kept_routes(recs: &[crate::store::DeploymentRecord], mode: CascadeMode) -> Ve
 }
 
 /// An object delete never removes a verb that runs as its owner or has the invoker grant (ADR-0217), nor any
-/// verb where the request asked for none (ADR-0219): the refusal lists them, sorted and bounded, so the caller
-/// can delete each one.
+/// verb where the request asked for none (ADR-0219), nor one with a closed declaration while objects are stored
+/// below (`ruled_by`): the refusal lists them, sorted and bounded, so the caller can deal with each one.
 fn blocked_cascade_refusal(
     object_path: &str,
     principal: &Principal,
     mode: CascadeMode,
     holds_object: bool,
     mut verbs: Vec<String>,
+    ruled_by: KeptRules,
 ) -> InvokeError {
+    let elevated = !verbs.is_empty();
+    let ruled = !ruled_by.routes.is_empty();
+    verbs.extend(ruled_by.routes);
     verbs.sort();
     verbs.dedup();
     let total = verbs.len();
@@ -6893,14 +7031,85 @@ fn blocked_cascade_refusal(
     let asked = mode == CascadeMode::RefuseAfterAuthority;
     let which = if asked {
         "are bound and the request asked not to remove any"
-    } else {
+    } else if !ruled {
         "run as their owner or have the invoker grant"
+    } else {
+        "were kept: at least one has a closed read rule"
     };
     tracing::warn!(
         target: TARGET_MGMT,
         "object-binding: refused delete of '{x}' by {who}: verbs {which} ({total}, first {first:?})"
     );
     let count = if total > MAX_BLOCKING_VERBS { format!("more than {MAX_BLOCKING_VERBS}") } else { total.to_string() };
+    let outcome = if holds_object {
+        format!("object '{object_path}' was not deleted")
+    } else {
+        format!("nothing was removed at '{object_path}', which holds no object")
+    };
+    if ruled {
+        let one = total == 1;
+        let (noun, declare) = if one { ("verb", "declares") } else { ("verbs", "declare") };
+        let what = "a data property that is shared or not readable by public";
+        let why = if elevated {
+            let (run, have) = if one { ("runs as its owner", "has") } else { ("run as their owner", "have") };
+            format!(
+                "{count} {noun} would be removed with it that {run}, {have} the invoker grant, or {declare} {what} \
+                 while objects are stored below it"
+            )
+        } else {
+            format!("objects are stored below it, and {count} {noun} that would be removed with it {declare} {what}")
+        };
+        let open =
+            "GET /act/<verb>/props and PUT that list back with its ETag as If-Match, changing only each such property \
+             to scope instance and read [\"public\"] and leaving every other name and field as it is, because a PUT \
+             replaces the whole list; everyone who may read an object can then read a value it holds under that name";
+        // An opening write the overlap rule refuses (ADR-0220) is not offered.
+        let overlap = ruled_by.higher_owner.map(|higher| {
+            if higher {
+                let or_same = if ruled_by.remove_only { "" } else { " or give it the same read list" };
+                format!(
+                    "At least one of these rules overlaps a rule of a higher owner, who has to remove that rule{or_same} \
+                     first; opening theirs is not enough."
+                )
+            } else {
+                let how = if ruled_by.openable { " the same way".to_string() } else { format!(": {open}") };
+                format!(
+                    "At least one of these rules overlaps another verb's rule, so opening it here is refused. Where \
+                     one of the two rules is open, or both are instance rules with the same read list, first delete one \
+                     verb's code (DELETE /act/<verb>/code), the open one if there is one, then open the rule that \
+                     stays{how}. Then delete the object. Two overlapping closed rules that differ, or are shared, \
+                     have no step besides deleting the objects stored below."
+                )
+            }
+        });
+        let delete_elevated =
+            "Delete each verb there that runs as its owner or has the invoker grant (DELETE /act/<verb>/code)";
+        let steps = match overlap {
+            Some(overlap) => {
+                let opening = if ruled_by.openable {
+                    format!("Where opening a rule of a verb in restact_blocking_verbs is not refused, {open}. ")
+                } else {
+                    String::new()
+                };
+                let removing = if elevated { format!("{delete_elevated}. ") } else { String::new() };
+                format!("{opening}{removing}{overlap}")
+            }
+            None if elevated => format!(
+                "Where a verb in restact_blocking_verbs has such a property, {open}. {delete_elevated}, then delete \
+                 the object."
+            ),
+            None => format!("On each verb in restact_blocking_verbs, {open}. Then delete the object."),
+        };
+        // Only a kept verb needs the object again: the write that opens a closed rule is admitted without it.
+        let create = if holds_object || !elevated { "" } else { "Create the object again first. " };
+        return InvokeError::BlockedByVerbs {
+            detail: format!(
+                "{outcome}: {why}, '{first}' first. This is not retryable: resubmitting the request unchanged will \
+                 not succeed. {create}{steps}"
+            ),
+            verbs,
+        };
+    }
     let why = match (asked, total) {
         (true, 1) => format!("{count} verb is bound to it and the request asked not to remove any (_cascade=refuse)"),
         (true, _) => {
@@ -6912,11 +7121,7 @@ fn blocked_cascade_refusal(
         }
     };
     // With no object, a strict binding refuses a verb's own delete until the object is there again.
-    let (outcome, first_step) = if holds_object {
-        (format!("object '{object_path}' was not deleted"), "Delete")
-    } else {
-        (format!("nothing was removed at '{object_path}', which holds no object"), "Create the object again, delete")
-    };
+    let first_step = if holds_object { "Delete" } else { "Create the object again, delete" };
     InvokeError::BlockedByVerbs {
         detail: format!(
             "{outcome}: {why}, '{first}' first. This is not retryable: resubmitting the request unchanged will not \
@@ -10114,7 +10319,7 @@ mod tests {
         );
     }
 
-    // ---- restact#291 / ADR-0071 amendment: sealed cursors ---------------------------
+    // ---- restact#291 / ADR-0071 A1: sealed cursors ---------------------------
 
     fn token_chars_ok(t: &str) -> bool {
         !t.is_empty() && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
@@ -11422,7 +11627,7 @@ mod tests {
         fn if_match_retry_loop_has_no_lost_updates_under_contention() {
             if_match_retry_loop(None);
         }
-        /// ADR-0148 cell 12 variant: the same loop with `ctr/1` storing a `$policy` (which the tag now
+        /// ADR-0148, `etag_policy_tests` cell 12 variant: the same loop with `ctr/1` storing a `$policy` (which the tag now
         /// covers), the map and the tag taken from ONE snapshot. A tag computed from the readable map
         /// alone would miss its own `If-Match` and spin forever.
         fn if_match_retry_loop_has_no_lost_updates_when_the_object_stores_a_policy() {
@@ -13074,7 +13279,7 @@ mod tests {
     #[test]
     fn a_verb_tier_create_cases() {
         /// M1: the VERB-TIER half of ADR-0094's creating-write
-        /// rule (amendment item 6). The data-plane half is pinned in `http_tests`;
+        /// rule (D1 rule 1). The data-plane half is pinned in `http_tests`;
         /// this is the other entry into the same engine gate — and it matters more,
         /// because a verb can never write `$policy` at all (ADR-0062 R2), so a verb
         /// can never create an object under the declared connector prefix, whether the
@@ -14819,7 +15024,7 @@ mod tests {
         text.lines().filter(|l| l.contains(&format!("policy anchor walk failed closed for '{path}'"))).count()
     }
 
-    // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 amendment, inherited
+    // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 A1, inherited
     // values are gated at the holding ancestor, never at the inheriting object. ----
 
     /// An instance-scoped `inherit` declaration with the given ACL.
@@ -14867,6 +15072,9 @@ mod tests {
     fn bound_get(exec: &WasmtimeExecutor, d: &ObjData, who: &Principal, name: &str) -> Option<String> {
         // Resolve inheritance lazily once the invocation's own write makes the object
         // exist, as `HostState::get_value` does.
+        if !exec.ctx.bound_read_allowed(&d.object_path, &d.instance_attrs, who, name).expect("no store fault") {
+            return None;
+        }
         let mut inherited = d.inherited.clone();
         if !d.instance_attrs.is_empty() && !inherited.contains_key(name) {
             if let Some(Some(hv)) = exec

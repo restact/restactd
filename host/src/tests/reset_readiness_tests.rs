@@ -957,6 +957,34 @@ async fn a_failed_wipe_then_a_successful_reset() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn verb_management_after_a_failed_reset_with_no_list_is_refused() {
+    let Some(wc) = word_count() else { return };
+    for name in ["mem", "fs"] {
+        let w = World::new(name, &wc).await;
+        // Past the router's guard, as a request is that it let in before the reset.
+        let read = |prop: &str| {
+            let mut who = Principal::anonymous();
+            who.subject = Some(w.ids.owner.clone());
+            let route = format!("{}/{{id}}:open", w.root);
+            let get = axum::http::Method::GET;
+            let none = axum::http::HeaderMap::new();
+            crate::management::property_op(&w.st, &route, prop, &get, &who, &None, &none, Default::default(), None)
+        };
+        assert_eq!(read("policy").status(), StatusCode::OK, "[{name}] control");
+        w.fault.fail_wipe();
+        w.fault.fail_deployments();
+        let r = finished_reset(&w).await;
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "[{name}]: {}", r.text);
+        for prop in ["policy", "code"] {
+            let a = read(prop);
+            assert_eq!(a.status(), StatusCode::SERVICE_UNAVAILABLE, "[{name}] {prop}");
+            assert!(a.headers().contains_key(header::RETRY_AFTER), "[{name}] {prop}");
+        }
+        recovers(&w, "no list").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn new_listing_during_the_reindex_after_a_failed_wipe_is_refused() {
     let Some(wc) = word_count() else { return };
     let mut problems = Vec::new();
