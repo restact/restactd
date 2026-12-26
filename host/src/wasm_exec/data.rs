@@ -3031,6 +3031,15 @@ impl ExecCtx {
         if was_created {
             fresh.entry("$owner".to_string()).or_insert_with(|| caller.to_string().into());
         }
+        // ADR-0031: `owner` in a rule is the object's owner, so anybody else who sets one names every list.
+        // A host row's rule is the host's own.
+        if !host_row {
+            if let Some(rule) = incoming.str_of("$policy").filter(|_| !owns(principal, &fresh)) {
+                if let Some(detail) = crate::write_rules::unnamed_lists_refusal(rule) {
+                    return Err(InvokeError::BadRequest(detail));
+                }
+            }
+        }
         let newly = self.newly_governed(was_created, policy_before.as_ref(), fresh.get("$policy"));
         // ADR-0209: the hold comes before the count and the guard, so a pass that stops there leaves
         // nothing behind.

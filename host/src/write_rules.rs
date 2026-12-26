@@ -312,6 +312,20 @@ fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
     Ok(serde_json::to_string(&rec).unwrap_or_default())
 }
 
+/// Why a `$policy` is refused from a writer who does not own the object (ADR-0031): the lists it leaves out.
+/// `None` when it names all three. `text` is the canonical form, which holds no list that was not sent.
+pub(crate) fn unnamed_lists_refusal(text: &str) -> Option<String> {
+    let rule: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let missing: Vec<String> =
+        ["read", "write", "delete"].iter().filter(|l| rule.get(**l).is_none()).map(|l| format!("'{l}'")).collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "'$policy' on an object that somebody else owns must name {}; 'owner' in it is the object's owner, not the caller",
+            missing.join(" and ")
+        )
+    })
+}
+
 /// The first member of a `$policy` object whose value has the wrong JSON type.
 fn mistyped_member(v: &serde_json::Value) -> Option<&'static str> {
     let strings = |x: &serde_json::Value| x.as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_string));
