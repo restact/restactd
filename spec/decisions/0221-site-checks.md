@@ -12,7 +12,8 @@ summary: >-
 **Status.** Accepted. Accepted by: Nathan Byrd, 2026-12-23, with its amendments to ADR-0052, 0083, 0147 and 0214. ·
 **Date:** 2026-12-23 ·
 **Amends:** ADR-0052 (HostBuilder; a native's word), ADR-0083 (when the read set is withheld), ADR-0147 (one conditional
-reserved code; the refusal record of a covered frame), ADR-0214 (a failure can carry another outward code) ·
+reserved code; the refusal record of a covered frame), ADR-0175 (checks on events hold part of the read limit), ADR-0214
+(a failure can carry another outward code) ·
 **Feature token:** none, by contract: no protocol, discovery, x-restact schema, WIT or upload change ·
 **Driven by:** https://github.com/restact/restactd/issues/2373 and the shared contract in restact/restact
 `USAGE-CONSTRAINTS.md`, "Shared contract for embedding applications" · **Relates to:** ADR-0019, ADR-0027, ADR-0031,
@@ -132,8 +133,9 @@ falls back to an untargeted refresh.
 
 **D10. Threads, time and panics.** Hooks run on the invocation's blocking thread, holding its wasm permit and principal
 slot, with no host lock held. A stored read holds the same two. A listing and an event hold a read permit.
-Checks on events hold at most half of the read permits, and at most half of the anonymous share, so slow ones cannot use
-up what listings and discovery need.
+Checks on events hold at most half of the read permits, and at most half of the anonymous share, but at least one of
+each. So slow ones cannot use up what listings and discovery need, unless the limit or the share is 1: then a check and a
+listing cannot hold it at the same time.
 `HostBuilder::site_check_time_ms` gives judging more time: an integer from 0 to 30,000, 0 by default. A larger value
 refuses to start. Without registrations it has no effect. A stored read gives its hooks 2,000 ms plus that time, a listing
 page the same in all, and never more than the request has left. An event gives its hooks 2,000 ms and none of that time.
