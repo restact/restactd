@@ -1914,6 +1914,124 @@ async fn a_reserved_name_in_a_stored_declaration_keeps_no_rule() {
     }
 }
 
+// ---- a stored matcher the host does not know ------------------------------
+
+/// Gives the first declaration of `route` the lists `acl`, past the write rules.
+fn store_acl(fx: &Fx, route: &str, acl: Value) {
+    fx.rewrite_record(route, |v| v["data_properties"][0]["acl"] = acl);
+}
+
+fn detail(r: &Resp) -> &str {
+    r.json["detail"].as_str().unwrap_or_default()
+}
+
+/// `GET …/props` and the opening write judge one tag, also where a stored list holds an unknown matcher.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_with_an_unknown_reader_is_opened_with_the_tag_its_declarations_are_read_with() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Strict);
+        let o = fx.obj("reader");
+        let route = stranded(&fx, &o, FORMS[0], closed()).await;
+        store_acl(&fx, &route, json!({"read": ["rol:admin"]}));
+        let shown = send(&fx.st, "GET", &props_uri(&route), Some(&fx.id.alice), None).await;
+        assert!(shown.text.contains("rol:admin"), "[{n}] premise: the stored word is shown: {}", shown.text);
+        let tag = shown.headers.get(header::ETAG).cloned().expect("an entity tag");
+        assert_no_content(n, &declare_if(&fx.st, &fx.id.alice, &route, &tag, &[opened()]).await);
+        assert_no_content(n, &fx.delete_obj(&fx.id.alice, &o).await);
+    }
+}
+
+/// The opening write repeats the `write` list, so a matcher in it that no write may hold is named first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_names_a_stored_matcher_that_has_to_be_corrected_before_the_rule_is_opened() {
+    let correct = "First, whoever may write the declarations has to correct each matcher this server does not accept, \
+                   because a PUT that repeats it is refused: ";
+    for b in backends() {
+        let fx = Fx::new(b.store.clone(), Strict);
+        for (i, word) in ["rol:admin", "role:"].into_iter().enumerate() {
+            let n = format!("{} {word}", b.name);
+            let o = fx.obj(&format!("writer{i}"));
+            let route = fx.guarded(&o, FORMS[0], closed()).await;
+            store_acl(&fx, &route, json!({"read": ["owner"], "write": ["owner", word]}));
+            let before = fx.declared(&route);
+
+            let named = format!("{correct}'{word}' in the write list of 'phone'");
+            for r in [fx.delete_code(Some(&fx.id.alice), &route).await, fx.declare(&route, &[]).await] {
+                assert_write_refused(&n, &r, &[PROP]);
+                assert!(detail(&r).contains(&format!("{named}. Then GET /act/<verb>/props")), "[{n}] {}", r.text);
+            }
+            let r = fx.delete_obj(&fx.id.alice, &o).await;
+            assert_cascade_refused(&n, &r, &[&route]);
+            assert!(detail(&r).contains(&format!("{named} on '{route}'. On each verb")), "[{n}] {}", r.text);
+
+            // The step the detail puts second is refused until the first is done.
+            let repeated = json!({"name": PROP, "acl": {"read": ["public"], "write": ["owner", word]}});
+            let r = fx.declare(&route, &[repeated]).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {}", r.text);
+            assert_eq!(fx.declared(&route), before, "[{n}] unchanged");
+
+            fx.declare_ok(&route, &[closed()]).await;
+            let r = fx.delete_obj(&fx.id.alice, &o).await;
+            assert_cascade_refused(&n, &r, &[&route]);
+            assert!(!detail(&r).contains("has to correct"), "[{n}] corrected: {}", r.text);
+            fx.declare_ok(&route, &[opened()]).await;
+            assert_no_content(&n, &fx.delete_obj(&fx.id.alice, &o).await);
+        }
+    }
+}
+
+/// An opening write replaces the `read` list of the name it opens and repeats every other list.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_matcher_the_opening_write_repeats_is_named() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Strict);
+        let o = fx.obj("repeats");
+        let route = fx.guarded(&o, FORMS[0], closed()).await;
+        store_acl(&fx, &route, json!({"read": ["rol:admin"]}));
+        let r = fx.delete_code(Some(&fx.id.alice), &route).await;
+        assert_write_refused(n, &r, &[PROP]);
+        assert!(!r.text.contains("rol:admin"), "[{n}] {}", r.text);
+
+        fx.rewrite_record(&route, |v| {
+            let other = json!({"name": "colour", "acl": {"read": ["public", "rol:a"], "write": ["rol:b"]}});
+            v["data_properties"] = json!([closed(), other]);
+        });
+        let r = fx.delete_code(Some(&fx.id.alice), &route).await;
+        let want = "is refused: 'rol:a' in the read list of 'colour' and 1 more. Then GET";
+        assert!(detail(&r).contains(want), "[{n}] {}", r.text);
+    }
+}
+
+/// With the bound object missing no other `props` write is taken, so the matcher is corrected once it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_writer_is_corrected_once_the_missing_object_is_back() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Strict);
+        let o = fx.obj("missing");
+        let route = stranded(&fx, &o, FORMS[0], closed()).await;
+        // A write that leaves the unknown word out changes more than the readers, whatever else the list holds.
+        store_acl(&fx, &route, json!({"read": ["owner"], "write": ["owner", "rol:admin"]}));
+        let before = fx.declared(&route);
+        let tag = props_tag(&fx.st, &fx.id.alice, &route).await;
+        for def in [opened(), closed()] {
+            let r = declare_if(&fx.st, &fx.id.alice, &route, &tag, &[def]).await;
+            assert_eq!(r.json["restact_code"], json!("object-binding"), "[{n}] {}", r.text);
+            assert_eq!(fx.declared(&route), before, "[{n}] unchanged");
+        }
+        let r = fx.delete_obj(&fx.id.alice, &o).await;
+        assert_cascade_refused(n, &r, &[&route]);
+        let want = "Create the object again first. Then whoever may write the declarations has to correct";
+        assert!(detail(&r).contains(want), "[{n}] {}", r.text);
+
+        fx.put(&fx.id.alice, &o, json!({"k": "v"})).await;
+        fx.declare_ok(&route, &[opened()]).await;
+        assert_no_content(n, &fx.delete_obj(&fx.id.alice, &o).await);
+    }
+}
+
 // ---- the texts ----------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
