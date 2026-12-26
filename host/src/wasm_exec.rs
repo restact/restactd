@@ -6301,9 +6301,14 @@ fn judging_ends(
     ends.into_iter().flatten().min().unwrap_or_else(std::time::Instant::now)
 }
 
-/// The type a function's answer is served as: a native root's own choice, else the declared one.
-fn answered_type(request: Option<&Arc<crate::request::RequestContext>>, dv: &DeployedVerb) -> Option<String> {
-    request.and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
+/// The type a plain answer is served as: a native root's own choice, else the declared one. The root of a lifecycle
+/// hook tree sees the request that fired it, whose choice of type is about another answer.
+fn answered_type(
+    request: Option<&Arc<crate::request::RequestContext>>,
+    hook_root: bool,
+    dv: &DeployedVerb,
+) -> Option<String> {
+    request.filter(|_| !hook_root).and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
 }
 
 /// Note that the host minted `code` for a guest in the current tree.
@@ -7505,6 +7510,7 @@ fn invoke_core_resolved(
             effective,
             native_fn,
             request,
+            caller.hook_root,
             judge.as_ref(),
         );
         if let Some(covered) = covered {
@@ -7727,7 +7733,7 @@ fn invoke_core_resolved(
                             })
                         }
                         (Ok(bytes), None) => {
-                            let media_type = answered_type(request.as_ref(), &dv);
+                            let media_type = answered_type(request.as_ref(), caller.hook_root, &dv);
                             if dv.kind == VerbKind::Function {
                                 j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
                             } else {
@@ -8208,6 +8214,7 @@ fn invoke_native(
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
+    hook_root: bool,
     judge: Option<&Judge<'_>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, _verb) = split_route(route);
@@ -8340,7 +8347,7 @@ fn invoke_native(
         // A plain action's answer is judged here, before its commit; a function commits nothing and is judged below.
         let mut answer_checked = false;
         if let (Some(j), Ok(bytes), VerbKind::Action) = (judge, &result, dv.kind) {
-            let media_type = answered_type(checked_request.as_ref(), dv);
+            let media_type = answered_type(checked_request.as_ref(), hook_root, dv);
             match j.action(bytes, media_type.as_deref(), ends(j)) {
                 Ok(checked) => answer_checked = checked,
                 Err(instead) => store_fault = Some(instead),
@@ -8429,7 +8436,7 @@ fn invoke_native(
     match gate_guest_codes(result.map_err(rewrite_not_deployed), delegation_refusal) {
         // A function commits nothing, so its answer is judged here.
         Ok(bytes) if dv.kind == VerbKind::Function => {
-            let media_type = answered_type(checked_request.as_ref(), dv);
+            let media_type = answered_type(checked_request.as_ref(), hook_root, dv);
             // No preparation covers a native: such a call was refused before it ran.
             j.function(&bytes, media_type.as_deref(), ends(j), Default::default()).map(|()| bytes)
         }
