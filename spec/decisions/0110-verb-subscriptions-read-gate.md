@@ -411,10 +411,10 @@ exception. Each channel only has to surface the `404`/`403` refusal.
    fires, as its owner, on a descendant's mutation with the payload `{event, object, subject}`.
    [ADR-0120](0120-event-and-hook-integrity.md) D8 skips a hook whose registrant cannot read the
    object, with the same subject-only principal and the same pre-delete rule as D3 here.
-5. **Adjacent gap: `event.publish` needs no authority over its topic.** Any verb granted the `event`
-   capability can publish onto any addressable topic. That is an integrity gap, not a confidentiality
-   one. [ADR-0120](0120-event-and-hook-integrity.md) refuses the lifecycle names to verbs (D1) and
-   has the host add a `$publisher` member to every event's data (D3 to D5).
+5. **The read gate says nothing about who may publish.** That is a question of integrity, not of
+   confidentiality. The topic's publish list decides it ([ADR-0223](0223-who-may-publish-to-a-topic.md)).
+   [ADR-0120](0120-event-and-hook-integrity.md) refuses the lifecycle names to verbs (D1) and has the
+   host add a `$publisher` member to every event's data (D3 to D5).
 6. **A skip whose claim errors is not final.** `claim_subscription_fire` fails closed on a PostgreSQL
    error: it returns `false` and writes no row (`pg/coordinator.rs`). A skip whose claim errors
    drops the event now and records nothing. The next decided event of that subscription closes the
