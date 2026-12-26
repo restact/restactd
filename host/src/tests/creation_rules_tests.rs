@@ -854,7 +854,7 @@ SetAt atomic=true twice: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, ge
 SetAtIf atomic=false create: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetAtIf atomic=false update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetBytes atomic=false create: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetBytes atomic=false update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
+SetBytes atomic=false update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
 SetBytes atomic=false twice: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
 SetBytes atomic=true create: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
 SetBytes atomic=true update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\

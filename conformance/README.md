@@ -161,7 +161,8 @@ A server can be tested again without a reset. A run leaves its objects and verbs
 needs a new one puts an id for the run in its name. The schedules and subscriptions its registration checks create, and the
 grants of `AUTHZ/DELEG-GRANT-NOT-YOURS` and `AUTHZ/DELEG-PREFIXES-REFUSED`, are deleted afterwards as far as
 the server allows. A deploy that replaces a verb from an earlier run may answer `200` or `201`; one to a new
-route answers `201`. The script's `iso` leg runs the full suite a second time on the same host.
+route answers `201`. The script's `inproc` leg runs the full suite a second time on the same host, and so does its `iso` leg with
+`RESTACT_CONFORMANCE_REPEAT_ISO=1`.
 
 Against an arbitrary server: set `RESTACT_BASE_URL` (it may carry a path prefix, such as `https://h.example/restact`; the runner joins its own paths to it as text and resolves `Location` and `service.openapi` as RFC 3986 references, so a prefixed server must write those with the prefix), optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),
 and either let the runner deploy fixtures via the management plane or pre-deploy the `conf:*` verbs

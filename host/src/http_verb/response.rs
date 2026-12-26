@@ -228,8 +228,42 @@ fn decode_ext_value(v: &str) -> Result<String, Refusal> {
     String::from_utf8(out).or_else(|_| cd_refuse("filename* is not valid UTF-8"))
 }
 
+/// A parsed `Content-Disposition`: the type, `filename`, and the decoded name of `filename*`.
+struct Disposition {
+    ty: String,
+    plain: Option<String>,
+    ext: Option<String>,
+}
+
+/// The decoded name of a `filename*` parameter, which the header as sent holds only percent-encoded.
+pub(crate) fn encoded_filename(value: &str) -> Option<String> {
+    parse_content_disposition(value).ok().and_then(|d| d.ext)
+}
+
 /// Parse a `Content-Disposition` and return the value the host builds from its parts.
 pub(crate) fn rebuild_content_disposition(value: &str) -> Result<String, Refusal> {
+    let Disposition { ty, plain, ext } = parse_content_disposition(value)?;
+    // filename* wins over filename, as RFC 6266 has it.
+    let name = ext.filter(|n| !n.is_empty()).or(plain.filter(|n| !n.is_empty()));
+    let mut out = ty;
+    if let Some(n) = name {
+        let fallback: String = n.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+        out.push_str(&format!("; filename=\"{fallback}\""));
+        if !n.is_ascii() {
+            out.push_str("; filename*=UTF-8''");
+            for b in n.bytes() {
+                if is_attr_char(b) {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_content_disposition(value: &str) -> Result<Disposition, Refusal> {
     let chars: Vec<char> = value.chars().collect();
     let mut i = 0;
     let skip_ws = |i: &mut usize| {
@@ -322,24 +356,7 @@ pub(crate) fn rebuild_content_disposition(value: &str) -> Result<String, Refusal
             _ => return cd_refuse("a parameter other than filename and filename* is not allowed"),
         }
     }
-    // filename* wins over filename, as RFC 6266 has it.
-    let name = ext.filter(|n| !n.is_empty()).or(plain.filter(|n| !n.is_empty()));
-    let mut out = ty;
-    if let Some(n) = name {
-        let fallback: String = n.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
-        out.push_str(&format!("; filename=\"{fallback}\""));
-        if !n.is_ascii() {
-            out.push_str("; filename*=UTF-8''");
-            for b in n.bytes() {
-                if is_attr_char(b) {
-                    out.push(b as char);
-                } else {
-                    out.push_str(&format!("%{b:02X}"));
-                }
-            }
-        }
-    }
-    Ok(out)
+    Ok(Disposition { ty, plain, ext })
 }
 
 /// `Cache-Control` from a function: only `no-store` and `must-revalidate`.

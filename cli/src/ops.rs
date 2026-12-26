@@ -13,7 +13,7 @@ use clap::{Args, Subcommand};
 use restact::cmdargs::{data_url_path, route_url_path};
 use restact::exit;
 use restact::history::{History, TargetError};
-use restact::output::{json_text, sanitize_line, sanitize_text};
+use restact::output::{json_text, sanitize_line, sanitize_text, utc_date_time};
 use restact::sse::{is_event_stream, SseError, SseParser};
 use serde_json::{json, Value};
 use std::io::Write as _;
@@ -96,23 +96,6 @@ async fn gate(cx: &Ctx<'_>, token: &str) -> Result<(), CliError> {
 
 // ---- history -----------------------------------------------------------------------------
 
-/// `unix` as `YYYY-MM-DD HH:MM:SS` in UTC.
-fn utc(unix: u64) -> String {
-    let days = (unix / 86_400) as i64;
-    let rem = unix % 86_400;
-    // Civil date from a day count (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
-}
-
 fn short(h: &str) -> String {
     sanitize_line(&h.chars().take(16).collect::<String>())
 }
@@ -137,7 +120,7 @@ fn history_table(h: &History) -> String {
         short(h.current_display_hash()),
         cell(h.current_kind.as_deref()),
         cell(h.current_deployed_by.as_deref()),
-        h.current_deployed_at_unix.map(|u| format!(" since {}", utc(u))).unwrap_or_default()
+        h.current_deployed_at_unix.map(|u| format!(" since {}", utc_date_time(u))).unwrap_or_default()
     ));
     for (i, e) in h.entries.iter().enumerate() {
         t.push_str(&format!(
@@ -146,7 +129,7 @@ fn history_table(h: &History) -> String {
             short(e.display_hash()),
             cell(e.kind.as_deref()),
             cell(e.deployed_by.as_deref()),
-            e.superseded_at_unix.map(utc).unwrap_or_else(|| "-".to_string())
+            e.superseded_at_unix.map(utc_date_time).unwrap_or_else(|| "-".to_string())
         ));
     }
     t

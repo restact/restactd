@@ -449,6 +449,9 @@ pub(crate) mod site_checks_read_tests;
 /// ADR-0221: site-check registration, coverage and order.
 #[cfg(test)]
 pub(crate) mod site_checks_registry_tests;
+/// Site checks on what an HTTP verb answers.
+#[cfg(test)]
+pub(crate) mod site_checks_response_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_result_tests;
 #[cfg(test)]

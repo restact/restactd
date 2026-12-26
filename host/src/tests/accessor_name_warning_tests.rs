@@ -46,13 +46,13 @@ fn name_entries(r: &Resp) -> Vec<String> {
     r.warnings().into_iter().filter(|w| w.contains("accessor")).collect()
 }
 
-fn assert_warned(r: &Resp, name: &str, ctx: &str) {
+fn assert_warned(r: &Resp, object: &str, name: &str, ctx: &str) {
     assert_eq!(r.status, StatusCode::CREATED, "[{ctx}] {name}: {}", r.text());
     let entries = name_entries(r);
     assert_eq!(entries.len(), 1, "[{ctx}] {name}: exactly one accessor entry in warnings: {}", r.text());
     let e = &entries[0];
     assert!(e.contains(name), "[{ctx}] the entry names the verb {name}: {e}");
-    assert!(e.contains("notes"), "[{ctx}] the entry names the path it serves: {e}");
+    assert!(e.contains(object), "[{ctx}] the entry names the path it serves: {e}");
     assert!(methods(name).iter().any(|m| e.contains(m)), "[{ctx}] the entry names the method {:?}: {e}", methods(name));
     assert!(e.contains("$policy"), "[{ctx}] the entry says the object's $policy is the boundary: {e}");
     let m = name_members(r);
@@ -85,9 +85,9 @@ async fn a_deploy_under_each_accessor_name_warns_and_a_replacement_does_too() {
             // exec=public: the read-boundary advisory of a narrow get/list stays out of this cell.
             let route = format!("notes/{{id}}:{name}");
             let first = w.deploy(&route, kind(name), JS, SRC, "exec=public", Some("alice")).await;
-            assert_warned(&first, name, ctx);
+            assert_warned(&first, "notes", name, ctx);
             let again = w.deploy(&route, kind(name), JS, SRC, "exec=public", Some("alice")).await;
-            assert_warned(&again, name, &format!("{ctx} replace"));
+            assert_warned(&again, "notes", name, &format!("{ctx} replace"));
         }
     })
     .await;
@@ -116,9 +116,10 @@ async fn with_accessor_dispatch_off_no_name_warns() {
 #[tokio::test]
 async fn a_get_narrower_than_its_object_read_carries_both_warnings() {
     for_each_backend(true, true, async |w, ctx| {
-        // No exec=: a born-private get over a default (public) instance read.
-        let r = w.deploy("notes/{id}:get", "function", JS, SRC, "", Some("alice")).await;
-        assert_warned(&r, "get", ctx);
+        // No exec=: a born-private get over a default (public) instance read. The route is this test's own: a
+        // redeploy would keep the stored exec= of another test's verb.
+        let r = w.deploy("narrowget/{id}:get", "function", JS, SRC, "", Some("alice")).await;
+        assert_warned(&r, "narrowget", "get", ctx);
         // The read-boundary member comes first, the name member after it.
         assert_eq!(
             r.header_members(),

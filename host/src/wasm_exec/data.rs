@@ -917,7 +917,6 @@ filled: delete and recreate the slot as the anchor owner"
                     InvokeError::Unavailable(format!("secrets backend unreachable for '{object_path}': {e}"))
                 })
             },
-            &std::cell::Cell::new(false),
         );
         match &result {
             // Only verbs went from an empty slot, so no secret was deleted.
@@ -1041,9 +1040,9 @@ impl ExecCtx {
         }
     }
 
-    /// A delete as both the data plane's `DELETE` and a verb's `delete`/`delete-at` run it: the addressability
-    /// refusals, the locked body, then the `onDelete` hook once the lock is released. See
-    /// [`WasmtimeExecutor::object_delete`].
+    /// A delete as both the data plane's `DELETE` and a verb's `delete-at` at the call run it: the addressability
+    /// refusals, the locked body, then the `onDelete` hook once the lock is released. A delete that commits with its
+    /// frame runs the same checks and removal there. See [`WasmtimeExecutor::object_delete`].
     pub(crate) fn object_delete_as(
         &self,
         object_path: &str,
@@ -1051,31 +1050,12 @@ impl ExecCtx {
         mode: CascadeMode,
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
-        self.object_delete_as_tracked(object_path, principal, mode, pre, &std::cell::Cell::new(false))
-    }
-
-    /// [`Self::object_delete_as`], recording in `entered` whether the locked body ran, so a caller can tell a lock the
-    /// coordinator could not take from an error the body returned.
-    pub(crate) fn object_delete_as_tracked(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        mode: CascadeMode,
-        pre: Option<&crate::Preconditions>,
-        entered: &std::cell::Cell<bool>,
-    ) -> std::result::Result<(), InvokeError> {
-        refuse_over_cap(object_path)?;
-        // Reserved internal keys are not client-addressable objects (a
-        // `DELETE /act/@shared/<def>` would forge component-private state, review C1).
-        if !is_addressable_object_path(object_path) {
-            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
-        }
-        self.object_delete_then_hook(object_path, principal, mode, pre, &mut |_| Ok(()), &mut |_| Ok(()), entered)
+        refuse_unaddressable_delete(object_path)?;
+        self.object_delete_then_hook(object_path, principal, mode, pre, &mut |_| Ok(()), &mut |_| Ok(()))
     }
 
     /// The locked delete body, then the `onDelete` hook once the lock is released. The hook fires whenever the store
     /// reported the object's row removed, also where a later step failed; that failure is still the result.
-    #[allow(clippy::too_many_arguments)] // the body's arguments, passed through
     fn object_delete_then_hook(
         &self,
         object_path: &str,
@@ -1084,19 +1064,10 @@ impl ExecCtx {
         pre: Option<&crate::Preconditions>,
         pre_check: &mut DeletePreStep<'_>,
         pre_step: &mut DeletePreStep<'_>,
-        entered: &std::cell::Cell<bool>,
     ) -> std::result::Result<(), InvokeError> {
         let mut removed = None;
-        let result = self.object_delete_locked_tracked(
-            object_path,
-            principal,
-            mode,
-            pre,
-            pre_check,
-            pre_step,
-            entered,
-            &mut removed,
-        );
+        let result =
+            self.object_delete_locked_tracked(object_path, principal, mode, pre, pre_check, pre_step, &mut removed);
         // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
         // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
         // the lock; a non-reentrant std mutex). Then fire it under registrant authority
@@ -1285,7 +1256,7 @@ impl ExecCtx {
         Ok(())
     }
 
-    /// [`Self::object_delete_locked_tracked`] without its probes: the read set of a removed row, its hook not fired.
+    /// [`Self::object_delete_locked_tracked`], returning the read set of a removed row, its hook not fired.
     #[cfg(test)]
     pub(crate) fn object_delete_locked(
         &self,
@@ -1297,21 +1268,12 @@ impl ExecCtx {
         pre_step: &mut DeletePreStep<'_>,
     ) -> std::result::Result<Option<Arc<crate::policy::PreDeleteRead>>, InvokeError> {
         let mut removed = None;
-        self.object_delete_locked_tracked(
-            object_path,
-            principal,
-            mode,
-            pre,
-            pre_check,
-            pre_step,
-            &std::cell::Cell::new(false),
-            &mut removed,
-        )?;
+        self.object_delete_locked_tracked(object_path, principal, mode, pre, pre_check, pre_step, &mut removed)?;
         Ok(removed)
     }
 
-    /// The locked body of [`WasmtimeExecutor::object_delete`], and of a verb's delete: existence, delete
-    /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
+    /// The locked body of [`WasmtimeExecutor::object_delete`], of the secrets mount's delete and of a `delete-at` at
+    /// the call: existence, delete authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
     /// (restact#983), `pre_step`, the store delete and the cascade all run
     /// under one `with_locks`. Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE
     /// the boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
@@ -1319,10 +1281,9 @@ impl ExecCtx {
     /// recorded, before anything is removed; the secrets mount uses it to purge the backend inside the
     /// same critical section as the reference removal.
     ///
-    /// `entered` is set once the coordinator has the locks and the body runs. `removed` gets the pre-delete read set
-    /// (the one the `onDelete` event carries) once the store reports the object's row removed, whether or not a
-    /// later step fails, for the caller to fire the `onDelete` hook AFTER the lock is released (the mutex is not
-    /// reentrant). It stays `None` where the path held no object and only verbs left there were removed.
+    /// `removed` gets the pre-delete read set (the one the `onDelete` event carries) once the store reports the
+    /// object's row removed, whether or not a later step fails, for the caller to fire the `onDelete` hook AFTER the
+    /// lock is released (the mutex is not reentrant). It stays `None` where the path held no object and only verbs left there were removed.
     #[allow(clippy::too_many_arguments)] // the shared body plus what it reports back
     fn object_delete_locked_tracked(
         &self,
@@ -1332,7 +1293,6 @@ impl ExecCtx {
         pre: Option<&crate::Preconditions>,
         pre_check: &mut DeletePreStep<'_>,
         pre_step: &mut DeletePreStep<'_>,
-        entered: &std::cell::Cell<bool>,
         removed: &mut Option<Arc<crate::policy::PreDeleteRead>>,
     ) -> std::result::Result<(), InvokeError> {
         // The existence/policy gate + cascade + delete all run under the object's
@@ -1344,50 +1304,61 @@ impl ExecCtx {
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
         // A shared-member write locks its anchor's one shared key, so the object and that key cover every value the
         // delete removes, in one call and from the path alone (ADR-0209: no lock is taken while holding one). The
-        // definitions and the state are listed under the locks, after the caller's authority. A mode that leaves verbs
-        // alone removes no shared state, so it takes the object's lock only.
-        let shared_lock = mode.cascades().then(|| crate::registry::shared_lock_key(object_path));
+        // definitions and the state are listed under the locks, after the caller's authority.
+        let shared_lock = mode.shared_lock(object_path);
         let keys: Vec<&str> = std::iter::once(object_path).chain(shared_lock.as_deref()).collect();
         self.coordinator.with_locks(&keys, &mut || {
-            entered.set(true);
             let checked =
                 self.delete_checks_locked(object_path, principal, mode, pre, pre_check, &Default::default())?;
-            // Listed before anything is published or removed, so a failed listing changes nothing.
-            let mut shared = self.cleared_shared_keys(mode, object_path, &checked)?;
-            // With no object, only the verbs and the shared state go: nothing is published or purged for it.
-            if !checked.holds_object() {
-                if !shared.is_empty() {
-                    self.store.put_delete_batch(&[], &shared).map_err(|e| store_fault(object_path, "write", &e))?;
-                }
-                return self.delete_cascade_locked(mode, &checked);
-            }
-            self.delete_prepare_locked(object_path, principal, &checked, pre_step)?;
-            // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
-            // actual store delete (which fires in every mode).
-            let op_span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "delete");
-            let _op_entered = op_span.enter();
-            let op_start = std::time::Instant::now();
-            // The row and the shared state go in one step, so a failure keeps both and no reader sees a value without
-            // its object.
-            let result = if shared.is_empty() {
-                self.store.delete_attrs(object_path)
-            } else {
-                shared.push(object_path.to_string());
-                self.store.put_delete_batch(&[], &shared)
-            }
-            .map_err(|e| store_fault(object_path, "write", &e));
-            crate::telemetry::facade::record_store_op_duration(
-                self.store.backend_tag(),
-                "delete",
-                result.is_ok(),
-                op_start.elapsed().as_secs_f64(),
-            );
-            result?;
-            // The `onDelete` hook's registrant check decides on the pre-delete read set (ADR-0159 D4).
-            *removed = Some(checked.read_set.clone());
-            // The row goes before its verbs, so no verb is removed when the store refuses to remove the row.
-            self.delete_cascade_locked(mode, &checked)
+            self.object_delete_checked(object_path, principal, mode, checked, pre_step, removed)
         })
+    }
+
+    /// The effects of a delete whose [`Self::delete_checks_locked`] passed under locks still held.
+    pub(crate) fn object_delete_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        mode: CascadeMode,
+        checked: DeleteChecked,
+        pre_step: &mut DeletePreStep<'_>,
+        removed: &mut Option<Arc<crate::policy::PreDeleteRead>>,
+    ) -> std::result::Result<(), InvokeError> {
+        // Listed before anything is published or removed, so a failed listing changes nothing.
+        let mut shared = self.cleared_shared_keys(mode, object_path, &checked)?;
+        // With no object, only the verbs and the shared state go: nothing is published or purged for it.
+        if !checked.holds_object() {
+            if !shared.is_empty() {
+                self.store.put_delete_batch(&[], &shared).map_err(|e| store_fault(object_path, "write", &e))?;
+            }
+            return self.delete_cascade_locked(mode, &checked);
+        }
+        self.delete_prepare_locked(object_path, principal, &checked, pre_step)?;
+        // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
+        // actual store delete (which fires in every mode).
+        let op_span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "delete");
+        let _op_entered = op_span.enter();
+        let op_start = std::time::Instant::now();
+        // The row and the shared state go in one step, so a failure keeps both and no reader sees a value without
+        // its object.
+        let result = if shared.is_empty() {
+            self.store.delete_attrs(object_path)
+        } else {
+            shared.push(object_path.to_string());
+            self.store.put_delete_batch(&[], &shared)
+        }
+        .map_err(|e| store_fault(object_path, "write", &e));
+        crate::telemetry::facade::record_store_op_duration(
+            self.store.backend_tag(),
+            "delete",
+            result.is_ok(),
+            op_start.elapsed().as_secs_f64(),
+        );
+        result?;
+        // The `onDelete` hook's registrant check decides on the pre-delete read set (ADR-0159 D4).
+        *removed = Some(checked.read_set.clone());
+        // The row goes before its verbs, so no verb is removed when the store refuses to remove the row.
+        self.delete_cascade_locked(mode, &checked)
     }
 
     /// The refusals of the locked delete body, in its order, against the row stored now: existence, delete
@@ -6867,6 +6838,12 @@ impl CascadeMode {
         }
     }
 
+    /// The lock a delete at `object_path` takes beside the object's, for the shared state it removes. A mode that
+    /// leaves verbs alone removes none.
+    pub(crate) fn shared_lock(self, object_path: &str) -> Option<String> {
+        self.cascades().then(|| crate::registry::shared_lock_key(object_path))
+    }
+
     /// Whether the anchored-definition set is read at all.
     pub(super) fn cascades(self) -> bool {
         self != CascadeMode::None
@@ -6950,7 +6927,18 @@ fn blocked_cascade_refusal(
     }
 }
 
-/// The step [`ExecCtx::object_delete_locked_tracked`] runs once a delete is authorized.
+/// The refusals a delete makes from the path alone, before any lock or read.
+pub(crate) fn refuse_unaddressable_delete(object_path: &str) -> std::result::Result<(), InvokeError> {
+    refuse_over_cap(object_path)?;
+    // Reserved internal keys are not client-addressable objects: a `DELETE /act/@shared/<def>` would forge
+    // component-private state.
+    if !is_addressable_object_path(object_path) {
+        return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
+    }
+    Ok(())
+}
+
+/// A caller's step in a delete: `pre_check` or `pre_step` of [`ExecCtx::object_delete_locked_tracked`].
 type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<(), InvokeError> + 'a;
 
 /// The refusal an anonymous `set-subject` meets once every check has passed (ADR-0173 D7).
@@ -15254,7 +15242,7 @@ mod tests {
         /// #295 M7, order dependence: the conditional commit decides each
         /// member against a reload that already holds the members folded before it, so
         /// `doc` (`write:[prop:editor]`) lands whenever HashSet order visits `editor`
-        /// first. The data plane decides against the pre-write state: `doc` is dropped.
+        /// first. The data plane decides against the pre-write state, so the commit is refused.
         /// Each fresh `HashSet` has its own random seed, so each iteration is an
         /// independent ~50% coin: 64 of them all falling the safe way is 2^-64, which
         /// makes the RED a certainty.
@@ -15278,12 +15266,15 @@ mod tests {
                         d.instance_attrs.insert(k.into(), v.into());
                         d.wrote_instance.insert(k.into());
                     }
-                    super::persist_object_data(&exec.ctx, &d, &bob());
-                    let after = exec.ctx.store.get_attrs("d7/1").expect("attrs");
-                    assert_eq!(after.str_of(src), Some("bob"), "{src} iteration {i}: {after:?}");
+                    let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
                     assert!(
-                        !after.contains_key("doc"),
-                        "{src} iteration {i}: doc was admitted by a member written in the SAME commit: {after:?}"
+                        matches!(r, Err(InvokeError::PropertyForbidden(_))),
+                        "{src} iteration {i}: doc was admitted by a member written in the SAME commit: {r:?}"
+                    );
+                    let after = exec.ctx.store.get_attrs("d7/1").expect("attrs");
+                    assert!(
+                        !after.contains_key(src) && !after.contains_key("doc"),
+                        "{src} iteration {i}: a refused commit stores nothing: {after:?}"
                     );
                 }
             }

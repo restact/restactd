@@ -14,6 +14,7 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::Store;
+use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
@@ -37,16 +38,19 @@ fn def(name: &str, scope: PropScope, final_: bool, write: Subject) -> PropertyDe
     }
 }
 
-/// `locked`/`slocked` admit no writer; `once`/`sonce`/`who` are write-once; `s*` are shared.
+/// `locked`/`slocked` admit no writer; `once`/`sonce`/`who` are write-once; `gated`/`sgated` admit whom `keeper` names;
+/// `s*` are shared.
 fn declared() -> Vec<PropertyDef> {
     let nobody = || Subject::Sub("nobody".into());
     vec![
         def("locked", PropScope::Instance, false, nobody()),
         def("once", PropScope::Instance, true, Subject::Public),
         def("who", PropScope::Instance, true, Subject::Public),
+        def("gated", PropScope::Instance, false, Subject::Prop("keeper".into())),
         def("sh", PropScope::Shared, false, Subject::Public),
         def("slocked", PropScope::Shared, false, nobody()),
         def("sonce", PropScope::Shared, true, Subject::Public),
+        def("sgated", PropScope::Shared, false, Subject::Prop("keeper".into())),
     ]
 }
 
@@ -56,7 +60,11 @@ struct Seen {
     runs: Arc<AtomicUsize>,
     /// For `shut`, which changes the store under the running call tree.
     store: Option<Arc<dyn Store>>,
+    /// What the `mid` command does, once: a change made while the call is open.
+    mid: Mid,
 }
+
+type Mid = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 fn line<T>(r: Result<T, InvocationError>) -> String {
     match r {
@@ -84,6 +92,7 @@ fn interpreter(seen: Seen) -> NativeHandler {
                 "subj" => line(ctx.set_subject(a(1))),
                 "subjat" => line(ctx.set_subject_at(a(1), a(2))),
                 "delat" => line(ctx.delete_at(a(1))),
+                "del" => line(ctx.delete()),
                 "pub" => line(ctx.publish(a(1), a(2), "{}")),
                 "call" => match ctx.compose(a(1), rest(2).replace(";;", "\n").into_bytes()) {
                     Ok(b) => String::from_utf8_lossy(&b).replace('\n', ";;"),
@@ -98,6 +107,12 @@ fn interpreter(seen: Seen) -> NativeHandler {
                     let mut m = store.get_attrs(a(1)).unwrap();
                     m.insert("$policy".into(), SHUT.into());
                     store.put_attrs(a(1), &m).unwrap();
+                    "ok".into()
+                }
+                "mid" => {
+                    if let Some(f) = seen.mid.lock().unwrap().take() {
+                        f();
+                    }
                     "ok".into()
                 }
                 "raise" => {
@@ -142,8 +157,13 @@ impl Resp {
 
 impl Fx {
     async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
+        Fx::build(store, atomic, false, runner).await
+    }
+
+    async fn build(store: Arc<dyn Store>, atomic: bool, inheritance: bool, runner: Option<&str>) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_atomic_invocation(atomic);
+        exec.set_policy_inheritance(inheritance);
         let tag: String = uniq("rp").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
         let root = format!("rp{tag}");
         let seen = Seen { store: Some(store.clone()), ..Seen::default() };
@@ -162,6 +182,8 @@ impl Fx {
         // A second verb of one object: a verb composing itself is a cycle.
         exec.register_native_verb(&route("kid"), spec(declared(), 60_000), interpreter(seen.clone()));
         exec.register_native_verb(&route("slow"), spec(Vec::new(), 1_000), interpreter(seen.clone()));
+        // It declares nothing, so its frame starts with none of the shared state the other two declare.
+        exec.register_native_verb(&route("bare"), spec(Vec::new(), 60_000), interpreter(seen.clone()));
         let theirs = vec![def("theirs", PropScope::Shared, false, Subject::Public)];
         // Declared one level up, so it is not the shared state of any `{id}` verb.
         exec.register_native_verb(&format!("{root}:other"), spec(theirs, 60_000), interpreter(seen.clone()));
@@ -195,6 +217,15 @@ impl Fx {
     fn members(&self, path: &str) -> Value {
         let m = self.st.store.get_attrs(path).unwrap_or_default();
         Value::Object(m.into_iter().filter(|(k, _)| !k.starts_with('$')).collect())
+    }
+
+    fn mid(&self, f: impl FnOnce() + Send + 'static) {
+        *self.seen.mid.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// The record `{id}` verbs keep their shared values in.
+    fn shared_record(&self) -> String {
+        format!("@shared/{}/{{id}}", self.root)
     }
 
     async fn http(&self, method: &str, uri: &str, who: &str, extra: &[(&str, &str)], ctype: &str, body: &str) -> Resp {
@@ -236,6 +267,34 @@ impl Fx {
             .map(|(_, v)| v["event"].as_str().unwrap_or("published").to_string())
             .collect()
     }
+}
+
+/// Another writer's member, stored past every gate.
+fn poke(store: &Arc<dyn Store>, path: &str, name: &str, value: &str) {
+    let mut m = store.get_attrs(path).expect("store read");
+    m.insert(name.into(), value.into());
+    store.put_attrs(path, &m).expect("poke");
+}
+
+/// A declaration saved while a call is open: `later`, undeclared until then, becomes shared.
+fn share_later(exec: &WasmtimeExecutor, root: &str) {
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+    spec.data_properties = vec![def("later", PropScope::Shared, false, Subject::Public)];
+    exec.register_native_verb(&format!("{root}/{{id}}:late"), spec, Arc::new(|_: &mut NativeCtx| Ok(Vec::new())));
+}
+
+/// `{id}:onDelete`, which records what it reads of `sh`.
+fn on_delete_hook(fx: &Fx) {
+    let seen = fx.seen.clone();
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+    spec.granted_data = true;
+    spec.data_properties = declared();
+    let hook = move |ctx: &mut NativeCtx| {
+        let sh = ctx.get("sh").expect("read").unwrap_or_else(|| "<none>".into());
+        seen.lines.lock().unwrap().push(format!("hook sh={sh}"));
+        Ok(Vec::new())
+    };
+    fx.exec.register_native_verb(&format!("{}/{{id}}:onDelete", fx.root), spec, Arc::new(hook));
 }
 
 fn check(bad: &mut Vec<String>, ok: bool, what: impl FnOnce() -> String) {
@@ -880,6 +939,400 @@ async fn rp_a_component_verbs_refusal_ends_its_frame() {
     none(&bad);
 }
 
+/// A frame buffers a write, then composes a verb that commits first and makes a declared `final` or `acl` refuse
+/// it. The refusal shows only when the frame commits, and it is still the answer.
+async fn rp_a_declared_refusal_found_at_commit_ends_the_call() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            // What the frame writes, whether that is on the other object, what its child writes, and the refusal.
+            let cells = [
+                ("final", "set once parent", false, "set once child", 409, "property-final"),
+                ("final removal", "rm once", false, "set once child", 409, "property-final"),
+                ("final shared", "set sonce parent", false, "set sonce child", 409, "property-final"),
+                ("final foreign", "once parent", true, "set once child", 409, "property-final"),
+                ("acl", "set gated parent", false, "set keeper child", 403, "forbidden"),
+                ("acl shared", "set sgated parent", false, "set keeper child", 403, "forbidden"),
+                ("acl foreign", "gated parent", true, "set keeper child", 403, "forbidden"),
+            ];
+            for (label, write, foreign, child_write, status, code) in cells {
+                // Below the atomic level a foreign write commits at its call, so nothing is left to refuse.
+                if foreign && !atomic {
+                    continue;
+                }
+                let what = format!("[{} atomic={atomic} {label}]", b.name);
+                let fx = Fx::new(b.store.clone(), atomic, None).await;
+                let (home, side) = (fx.p("home"), fx.p("side"));
+                // `gated` admits the subject `keeper` names, which is the caller until the child writes it.
+                let seed = json!({"k":"0","keeper":"bob"});
+                fx.seed(&home, seed.clone(), OPEN);
+                fx.seed(&side, seed.clone(), OPEN);
+                let target = if foreign { &side } else { &home };
+                let write = if foreign { format!("setat {side} {write}") } else { write.to_string() };
+                let ops = format!("set mine 1\n{write}\ncall {target}:kid set child 1;;{child_write}\nset after 2");
+                let r = fx.run(&home, "run", &ops).await;
+                let lines = fx.take_lines();
+                let accepted = lines.iter().filter(|l| l.ends_with("=> ok")).count();
+                assert_eq!(accepted, 5, "{what}: every write is accepted at its call: {lines:?}");
+                check(&mut bad, r.is(status, code), || format!("{what}: {} {}", r.status, r.body));
+                // The child's own commit stays; nothing of the refused frame lands.
+                let name = child_write.split(' ').nth(1).unwrap();
+                let kept = fx.run(target, "run", &format!("get {name}")).await;
+                check(&mut bad, kept.body == "child", || format!("{what}: {name} is now {:?}", kept.body));
+                let mut want = seed.clone();
+                want["child"] = json!("1");
+                if name != "sonce" {
+                    want[name] = json!("child");
+                }
+                let got = fx.members(target);
+                check(&mut bad, got == want, || format!("{what}: stored {got}"));
+                let shared = fx.run(&home, "run", "get sgated").await;
+                check(&mut bad, shared.body == "<none>", || format!("{what}: sgated is now {:?}", shared.body));
+                if foreign {
+                    let got = fx.members(&home);
+                    check(&mut bad, got == seed, || format!("{what}: home {got}"));
+                }
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// A verb that does not declare the shared write-once name itself is refused all the same, whether the value was
+/// stored before the call or during it. Where the host finds it, at the call or at commit, does not matter.
+async fn rp_a_shared_final_holds_for_a_verb_that_does_not_declare_it() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            for write in ["set sonce second", "rm sonce"] {
+                for during in [false, true] {
+                    let what = format!("[{} atomic={atomic} {write} during={during}]", b.name);
+                    let fx = Fx::new(b.store.clone(), atomic, None).await;
+                    let home = fx.p("home");
+                    fx.seed(&home, json!({"k":"0"}), OPEN);
+                    let mut ops = format!("set mine 1\n{write}");
+                    if during {
+                        ops.push_str(&format!("\ncall {home}:kid set sonce first"));
+                    } else {
+                        let r = fx.run(&home, "run", "set sonce first").await;
+                        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+                    }
+                    let r = fx.run(&home, "bare", &ops).await;
+                    check(&mut bad, r.is(409, "property-final"), || format!("{what}: {} {}", r.status, r.body));
+                    let kept = fx.run(&home, "run", "get sonce").await;
+                    check(&mut bad, kept.body == "first", || format!("{what}: sonce is now {:?}", kept.body));
+                    let got = fx.members(&home);
+                    check(&mut bad, got == json!({"k":"0"}), || format!("{what}: home {got}"));
+                }
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// A racing change to the object's own `$policy` is not a declared property's refusal: below the atomic level
+/// the write is dropped and the call still succeeds.
+async fn rp_a_policy_drop_at_commit_stays_silent() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let home = fx.p("home");
+        fx.seed(&home, json!({"k":"0"}), OPEN);
+        let r = fx.run_as("carol", &home, "run", &[], &format!("set open 1\nshut {home}")).await;
+        check(&mut bad, r.status == StatusCode::OK, || format!("[{}] {} {}", b.name, r.status, r.body));
+        let got = fx.members(&home);
+        check(&mut bad, got == json!({"k":"0"}), || format!("[{}] stored {got}", b.name));
+    }
+    none(&bad);
+}
+
+/// A `prop:` list is judged against what is stored, so a call that names itself in the property and then writes
+/// the guarded one is refused at the write, with no other writer involved.
+async fn rp_a_call_cannot_admit_itself_by_writing_the_named_property() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            for (guarded, stored) in [
+                ("gated", json!({"k":"0"})),
+                ("gated", json!({"k":"0","keeper":"alice"})),
+                ("sgated", json!({"k":"0"})),
+                ("sgated", json!({"k":"0","keeper":"alice"})),
+            ] {
+                let what = format!("[{} atomic={atomic} {guarded} stored={stored}]", b.name);
+                let fx = Fx::new(b.store.clone(), atomic, None).await;
+                let home = fx.p("home");
+                fx.seed(&home, stored.clone(), OPEN);
+                fx.take_lines();
+                let r = fx.run(&home, "run", &format!("set keeper bob\nset {guarded} mine")).await;
+                let lines = fx.take_lines();
+                let admitted = lines.first().is_some_and(|l| l == "set keeper bob => ok");
+                assert!(admitted, "{what}: the named property itself is open: {lines:?}");
+                let saw = format!("set {guarded} mine => ERR:forbidden:");
+                let refused = lines.get(1).is_some_and(|l| l.starts_with(&saw));
+                check(&mut bad, refused, || format!("{what}: the call admitted it: {lines:?}"));
+                check(&mut bad, r.is(403, "forbidden"), || format!("{what}: {} {}", r.status, r.body));
+                let got = fx.members(&home);
+                check(&mut bad, got == stored, || format!("{what}: stored {got}"));
+                let shared = fx.run(&home, "run", "get sgated").await;
+                check(&mut bad, shared.body == "<none>", || format!("{what}: sgated is now {:?}", shared.body));
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// A verb that composed the frame refused at commit gets the refusal as an ordinary error and goes on.
+async fn rp_a_parent_catches_a_childs_refusal_at_commit() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let what = format!("[{} atomic={atomic}]", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (home, side) = (fx.p("home"), fx.p("side"));
+            fx.seed(&home, json!({"k":"0"}), OPEN);
+            fx.seed(&side, json!({"k":"0"}), OPEN);
+            let ops =
+                format!("call {home}:kid set mine 1;;set once first;;call {home}:run set once second\nset after 2");
+            let r = fx.run(&side, "run", &ops).await;
+            assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+            check(&mut bad, r.body.starts_with("ERR:property-final:"), || format!("{what}: parent got {}", r.body));
+            let got = fx.members(&home);
+            check(&mut bad, got == json!({"k":"0","once":"second"}), || format!("{what}: home {got}"));
+            let got = fx.members(&side);
+            check(&mut bad, got == json!({"k":"0","after":"2"}), || format!("{what}: side {got}"));
+        }
+    }
+    none(&bad);
+}
+
+/// A write the atomic commit drops in silence hides no other record's refusal, whichever is judged first.
+async fn rp_a_silent_drop_does_not_hide_another_refusal() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for (dropped, refused) in [("a", "b"), ("b", "a")] {
+            // How the first record is dropped: the object's own `$policy`, or its size cap.
+            for full in [false, true] {
+                for (write, want) in [
+                    ("gated", Some((403, "forbidden"))),
+                    ("once", Some((409, "property-final"))),
+                    ("later", Some((503, "unavailable"))),
+                    ("free", None),
+                ] {
+                    let what = format!("[{} dropped={dropped} full={full} {write}]", b.name);
+                    let fx = Fx::new(b.store.clone(), true, None).await;
+                    let (x, y) = (fx.p(dropped), fx.p(refused));
+                    fx.seed(&x, json!({}), OPEN);
+                    fx.seed(&y, json!({"keeper":"bob"}), OPEN);
+                    let (store, exec, root) = (fx.st.store.clone(), fx.exec.clone(), fx.root.clone());
+                    let (x2, y2) = (x.clone(), y.clone());
+                    fx.mid(move || {
+                        if full {
+                            poke(&store, &x2, "filler", &"f".repeat((1 << 20) - 300));
+                        } else {
+                            poke(&store, &x2, "$policy", OWNER_WRITES);
+                        }
+                        match write {
+                            "gated" => poke(&store, &y2, "keeper", "alice"),
+                            "once" => poke(&store, &y2, "once", "first"),
+                            "later" => share_later(&exec, &root),
+                            _ => {}
+                        }
+                    });
+                    let note = "n".repeat(500);
+                    let ops = format!("setat {x} note {note}\nsetat {y} {write} mine\nmid");
+                    let r = fx.run(&fx.p("z"), "run", &ops).await;
+                    let answered = match want {
+                        Some((status, code)) => r.is(status, code),
+                        None => r.status == StatusCode::OK,
+                    };
+                    check(&mut bad, answered, || format!("{what}: {} {}", r.status, r.body));
+                    let dropped_stored = fx.members(&x).get("note").is_some();
+                    let other = fx.members(&y).get(write).cloned();
+                    let kept = if write == "once" { Some(json!("first")) } else { None };
+                    check(&mut bad, !dropped_stored && other == kept, || {
+                        format!("{what}: stored note={dropped_stored} {write}={other:?}")
+                    });
+                }
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// A name made shared after the commit resolved it answers `503`, never a silent drop.
+async fn rp_a_scope_change_inside_the_commit_is_not_a_silent_drop() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        let fault = FaultStore::new(b.store.clone());
+        let fx = Fx::build(fault.clone(), true, true, None).await;
+        let (x, parent) = (fx.p("deep/x"), fx.p("deep"));
+        fx.seed(&x, json!({}), OPEN);
+        // `x` loses its own `$policy` mid-call, so only the commit walks to its parent, after it has resolved `later`.
+        let (fault2, exec, root) = (fault.clone(), fx.exec.clone(), fx.root.clone());
+        let saved = Arc::new(AtomicUsize::new(0));
+        let saved2 = saved.clone();
+        let (store, x2) = (fx.st.store.clone(), x.clone());
+        fx.mid(move || {
+            store.put_attrs(&x2, &crate::store::Attrs::new()).expect("strip");
+            let save = move || {
+                share_later(&exec, &root);
+                saved2.fetch_add(1, Ordering::SeqCst);
+            };
+            fault2.after_next_get_attrs(&parent, Box::new(save));
+        });
+        let r = fx.run(&fx.p("z"), "run", &format!("setat {x} later mine\nmid")).await;
+        assert_eq!(saved.load(Ordering::SeqCst), 1, "[{}] the declaration was never saved", b.name);
+        check(&mut bad, r.is(503, "unavailable"), || format!("[{}] {} {}", b.name, r.status, r.body));
+        let got = fx.members(&x);
+        check(&mut bad, got == json!({}), || format!("[{}] stored {got}", b.name));
+    }
+    none(&bad);
+}
+
+/// A bound delete beside a shared write the commit refuses: nothing is deleted, hooked or announced.
+async fn rp_a_delete_beside_a_refused_shared_write_does_nothing() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let what = format!("[{} atomic={atomic}]", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            on_delete_hook(&fx);
+            let d = fx.p("d");
+            fx.seed(&d, json!({"k":"0"}), OPEN);
+            let (store, record) = (fx.st.store.clone(), fx.shared_record());
+            fx.mid(move || poke(&store, &record, "sonce", "first"));
+            fx.take_lines();
+            let r = fx.run(&d, "run", "set sonce mine\ndel\nmid").await;
+            check(&mut bad, r.is(409, "property-final"), || format!("{what}: {} {}", r.status, r.body));
+            let got = fx.members(&d);
+            check(&mut bad, got == json!({"k":"0"}), || format!("{what}: stored {got}"));
+            let lines = fx.take_lines();
+            check(&mut bad, !lines.iter().any(|l| l.starts_with("hook ")), || format!("{what}: {lines:?}"));
+            let events = fx.events(&d);
+            check(&mut bad, events.is_empty(), || format!("{what}: events {events:?}"));
+        }
+    }
+    none(&bad);
+}
+
+/// A delete's own refusal comes before a refused shared write, so a caller who lost access is answered the same
+/// whether the object is still there or another call removed it.
+async fn rp_a_refused_delete_answers_before_a_refused_shared_write() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            for (during, status, code) in
+                [("hidden", 409, "conflict"), ("gone", 409, "conflict"), ("shut", 403, "forbidden")]
+            {
+                let what = format!("[{} atomic={atomic} {during}]", b.name);
+                let fx = Fx::new(b.store.clone(), atomic, None).await;
+                on_delete_hook(&fx);
+                let d = fx.p("d");
+                fx.seed(&d, json!({"k":"0"}), OPEN);
+                let (store, record, path) = (fx.st.store.clone(), fx.shared_record(), d.clone());
+                fx.mid(move || {
+                    poke(&store, &record, "sonce", "first");
+                    match during {
+                        "gone" => store.delete_attrs(&path).expect("delete"),
+                        "hidden" => poke(&store, &path, "$policy", OWNER_ONLY),
+                        _ => poke(&store, &path, "$policy", SHUT),
+                    }
+                });
+                fx.take_lines();
+                let r = fx.run(&d, "run", "set sh mine\nset sonce mine\ndel\nmid").await;
+                check(&mut bad, r.is(status, code), || format!("{what}: {} {}", r.status, r.body));
+                let shared = fx.st.store.get_attrs(&fx.shared_record()).expect("store read");
+                let kept = shared.len() == 1 && shared.get("sonce").is_some_and(|v| v == "first");
+                check(&mut bad, kept, || format!("{what}: shared {shared:?}"));
+                let got = fx.members(&d);
+                let want = if during == "gone" { json!({}) } else { json!({"k":"0"}) };
+                check(&mut bad, got == want, || format!("{what}: stored {got}"));
+                let lines = fx.take_lines();
+                check(&mut bad, !lines.iter().any(|l| l.starts_with("hook ")), || format!("{what}: {lines:?}"));
+                let events = fx.events(&d);
+                check(&mut bad, events.is_empty(), || format!("{what}: events {events:?}"));
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// The `503` of a redeclared property releases the Idempotency-Key: the same send runs again.
+async fn rp_a_redeclared_answer_releases_the_key() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let what = format!("[{} atomic={atomic}]", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let x = fx.p("x");
+            fx.seed(&x, json!({}), OPEN);
+            let (exec, root) = (fx.exec.clone(), fx.root.clone());
+            fx.mid(move || share_later(&exec, &root));
+            let key = format!("\"again-{}\"", fx.root);
+            let headers = [("Idempotency-Key", key.as_str())];
+            let ops = "set later mine\nmid";
+            let first = fx.run_as("bob", &x, "run", &headers, ops).await;
+            check(&mut bad, first.is(503, "unavailable"), || format!("{what}: {} {}", first.status, first.body));
+            let second = fx.run_as("bob", &x, "run", &headers, ops).await;
+            let runs = fx.seen.runs.load(Ordering::SeqCst);
+            let ran = second.status == StatusCode::OK && runs == 2;
+            check(&mut bad, ran, || format!("{what}: {runs} runs, {} {}", second.status, second.body));
+        }
+    }
+    none(&bad);
+}
+
+/// `onDelete` runs once the call's shared writes are stored, and reads the new value.
+async fn rp_a_delete_hook_reads_the_shared_write() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let what = format!("[{} atomic={atomic}]", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            on_delete_hook(&fx);
+            let d = fx.p("d");
+            fx.seed(&d, json!({"k":"0"}), OPEN);
+            poke(&fx.st.store, &fx.shared_record(), "sh", "old");
+            fx.take_lines();
+            let r = fx.run(&d, "run", "set sh new\ndel").await;
+            check(&mut bad, r.status == StatusCode::OK, || format!("{what}: {} {}", r.status, r.body));
+            let got = fx.members(&d);
+            check(&mut bad, got == json!({}), || format!("{what}: stored {got}"));
+            let lines = fx.take_lines();
+            check(&mut bad, lines.last().is_some_and(|l| l == "hook sh=new"), || format!("{what}: {lines:?}"));
+        }
+    }
+    none(&bad);
+}
+
+/// The shared put fails after the bound delete: `503`. Below the atomic level the delete stands, with its hook.
+async fn rp_a_shared_put_that_fails_after_a_delete() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let what = format!("[{} atomic={atomic}]", b.name);
+            let fault = FaultStore::new(b.store.clone());
+            let fx = Fx::new(fault.clone(), atomic, None).await;
+            on_delete_hook(&fx);
+            let d = fx.p("d");
+            fx.seed(&d, json!({"k":"0"}), OPEN);
+            fault.fail_put_attrs(&fx.shared_record());
+            fx.take_lines();
+            let r = fx.run(&d, "run", "set sh new\ndel").await;
+            check(&mut bad, r.is(503, "unavailable"), || format!("{what}: {} {}", r.status, r.body));
+            let got = fx.members(&d);
+            let want = if atomic { json!({"k":"0"}) } else { json!({}) };
+            check(&mut bad, got == want, || format!("{what}: stored {got}"));
+            let hooked = fx.take_lines().iter().any(|l| l.starts_with("hook "));
+            let events = fx.events(&d);
+            // The delete's boundary is on the bus before the batch, so a failed batch leaves it behind.
+            let kept = hooked != atomic && events == ["onDelete"];
+            check(&mut bad, kept, || format!("{what}: hook={hooked} events={events:?}"));
+        }
+    }
+    none(&bad);
+}
+
 macro_rules! cases {
     ($($name:ident => $case:ident,)+) => {
         $(
@@ -910,4 +1363,16 @@ cases! {
     refused_property_write_heap_limit_decides => rp_a_heap_limit_after_the_refusal_decides,
     refused_property_write_hook_not_stored => rp_a_hooks_refusal_is_not_stored_for_the_caller,
     refused_property_write_no_binary_write => rp_no_binary_write_takes_effect_after_the_refusal,
+    refused_property_write_at_commit => rp_a_declared_refusal_found_at_commit_ends_the_call,
+    refused_property_write_names_itself => rp_a_call_cannot_admit_itself_by_writing_the_named_property,
+    refused_property_write_shared_undeclared => rp_a_shared_final_holds_for_a_verb_that_does_not_declare_it,
+    refused_property_write_at_commit_policy_is_silent => rp_a_policy_drop_at_commit_stays_silent,
+    refused_property_write_at_commit_caught => rp_a_parent_catches_a_childs_refusal_at_commit,
+    refused_property_write_at_commit_behind_a_drop => rp_a_silent_drop_does_not_hide_another_refusal,
+    refused_property_write_at_commit_one_rule => rp_a_scope_change_inside_the_commit_is_not_a_silent_drop,
+    refused_property_write_at_commit_delete => rp_a_delete_beside_a_refused_shared_write_does_nothing,
+    refused_property_write_delete_answers_first => rp_a_refused_delete_answers_before_a_refused_shared_write,
+    refused_property_write_at_commit_key => rp_a_redeclared_answer_releases_the_key,
+    refused_property_write_delete_hook_order => rp_a_delete_hook_reads_the_shared_write,
+    refused_property_write_delete_then_fault => rp_a_shared_put_that_fails_after_a_delete,
 }

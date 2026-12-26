@@ -146,6 +146,8 @@ pub(crate) struct Opts {
     native_caller: bool,
     /// `(node permits, anonymous share, wait)` for the blocking-read limiter; the default host's is off.
     read_limit: Option<(usize, Option<usize>, Duration)>,
+    /// Register this builder's site checks.
+    checks: Option<crate::HostBuilder>,
 }
 
 impl Opts {
@@ -160,7 +162,13 @@ impl Opts {
             atomic: false,
             native_caller: false,
             read_limit: None,
+            checks: None,
         }
+    }
+
+    /// An in-process rig with `b`'s site checks.
+    pub(crate) fn checked(b: crate::HostBuilder) -> Self {
+        Opts { checks: Some(b), ..Opts::new(Be::InProc) }
     }
 }
 
@@ -250,6 +258,11 @@ impl Rig {
         inner.set_secrets_mount_pattern(Some(MOUNT.to_string()));
         inner.pin_secret_seal(MOUNT);
         inner.set_secrets_backend(wrapped.clone());
+        let checks = o.checks.and_then(|b| {
+            let served = crate::site_checks::registry::Served { events: true, process_isolation: false };
+            crate::site_checks::registry::SiteRegistry::build(&b.site_checks, served).expect("a valid list")
+        });
+        inner.set_site_checks(checks.clone());
         let exec: Arc<dyn crate::executors::Executor> = match o.be {
             Be::InProc => Arc::new(inner),
             Be::Proc => {
@@ -278,6 +291,7 @@ impl Rig {
         st.secrets_backend = Some(wrapped);
         st.webhook_keys = Some(cache);
         st.mcp_enabled = o.mcp;
+        st.site_checks = checks;
         if let Some((n, share, wait)) = o.read_limit {
             st.read_limiter = Arc::new(crate::read_limiter::ReadLimiter::new(Some(n), share, wait));
         }
@@ -324,7 +338,7 @@ impl Rig {
     }
 
     /// The identities the replay guard holds for `owner`, pending and accepted.
-    fn held(&self, owner: &str) -> usize {
+    pub(crate) fn held(&self, owner: &str) -> usize {
         self.st.shared.webhook_replay_fill(&owner_tag(owner)).owner_count
     }
 
@@ -362,7 +376,7 @@ pub(crate) struct R {
     pub(crate) status: StatusCode,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) text: String,
-    json: Value,
+    pub(crate) json: Value,
 }
 
 impl R {
@@ -377,7 +391,7 @@ impl R {
     }
 }
 
-async fn send(
+pub(crate) async fn send(
     st: &Arc<AppState>,
     method: &str,
     uri: &str,
@@ -416,7 +430,7 @@ pub(crate) const RUN: &str = r#"function handle(i){ var n = Number(obj.get("n") 
 const RUN_PLAIN: &str =
     r#"function invoke(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return "ran:" + n; }"#;
 const RUN_422: &str = r#"function handle(i){ return {status: 422, body: "no"}; }"#;
-const WHO: &str = r#"function handle(i){ var a = null; try { a = typeof caller.actor === "function" ? (caller.actor() || null) : null; } catch (e) {} return {status: 200, body: JSON.stringify({anon: caller.isAnonymous(), sub: caller.subject() || null, actor: a, scopes: caller.scopes()})}; }"#;
+pub(crate) const WHO: &str = r#"function handle(i){ var a = null; try { a = typeof caller.actor === "function" ? (caller.actor() || null) : null; } catch (e) {} return {status: 200, body: JSON.stringify({anon: caller.isAnonymous(), sub: caller.subject() || null, actor: a, scopes: caller.scopes()})}; }"#;
 
 /// A verb that spins until its own object holds `release` = `1` (the cell writes it through the data plane),
 /// then commits like `RUN`. The latch is read live with `getAt`: a bound `get` is served from the invocation's
@@ -469,7 +483,8 @@ async fn deploy_gated(
     src: &str,
     extra: &str,
 ) {
-    let q = format!("verb={route}&kind=action&exec=public&http=true&request_headers=x-github-event&verify={scheme}&verify_secret={reference}&llm=deny&lang=text/javascript&wall_ms=30000{extra}");
+    let wall = if extra.contains("wall_ms=") { "" } else { "&wall_ms=30000" };
+    let q = format!("verb={route}&kind=action&exec=public&http=true&request_headers=x-github-event&verify={scheme}&verify_secret={reference}&llm=deny&lang=text/javascript{wall}{extra}");
     let r = send(
         st,
         "POST",
@@ -484,7 +499,7 @@ async fn deploy_gated(
 }
 
 /// A plain (not verify-gated) JS verb at `route`.
-async fn plain(st: &Arc<AppState>, who: &str, route: &str, kind: &str, src: &str, extra: &str) {
+pub(crate) async fn plain(st: &Arc<AppState>, who: &str, route: &str, kind: &str, src: &str, extra: &str) {
     let q = format!("verb={route}&kind={kind}&exec=public&lang=text/javascript&wall_ms=30000{extra}");
     let r = send(
         st,

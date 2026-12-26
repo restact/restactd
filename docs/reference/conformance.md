@@ -145,8 +145,8 @@ Select legs by name with `RESTACT_CONFORMANCE_LEGS`. Each starts its own host. T
 
 | Leg | What runs |
 |---|---|
-| `inproc` | In-process executor with an in-memory store and implicit binding. Run the full suite with HS256 tokens, repeat with `--profile core`, then run the core profile on a host with eventing and delegation switched off. |
-| `iso` | The same runs with a separate worker process per request, a temporary filesystem store and policy inheritance enabled. The full suite then runs again on the same host, and everything that passed the first time must pass. |
+| `inproc` | In-process executor with an in-memory store and implicit binding. Run the full suite with HS256 tokens twice on one host, where everything that passed the first time must pass again. Repeat with `--profile core`, then run the core profile on a host with eventing and delegation switched off. |
+| `iso` | The same runs with a separate worker process per request, a temporary filesystem store and policy inheritance enabled. The full suite runs once here; `RESTACT_CONFORMANCE_REPEAT_ISO=1` adds the second run, as the nightly CI run does. |
 | `objbind` | Strict binding without fixtures. Check object binding, fresh keys, write authority, cascades and their refusal, ancestor claims and root scope. |
 | `strict` | Strict binding with fixtures. Run the core profile, HTTP verb checks and selected checks for object reads, hook code ownership, delegated rollbacks and a grantee's rights on another principal's verb (`AUTHZ/REDEPLOY-GRANTEE`, `AUTHZ/REDEPLOY-MANAGE-403`, `OPT/VERB-OWNED-04`, which reach the grantee's write through a rollback here). The in-process run also checks atomic discard, twice on one host. |
 | `webhook` | Verify webhooks, check discovery of the supported schemes and check the initial policy on secret references. |

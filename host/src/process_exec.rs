@@ -842,9 +842,6 @@ impl Drop for ReapGuard<'_> {
     }
 }
 
-/// What a worker is told of a stored component over the upload cap; it names no principal or sha.
-const OVERSIZED_BLOB_DETAIL: &str = "the stored component is larger than this host accepts";
-
 pub struct ProcessExecutor {
     inner: WasmtimeExecutor,
     /// The durable data dir handed to the worker as `RESTACT_DATA_DIR`. `None` when the
@@ -1402,33 +1399,17 @@ impl ProcessExecutor {
         // The worker is untrusted: its time left can only bring the deadline closer.
         let deadline = Instant::now().checked_add(Duration::from_millis(left_ms)).map_or(deadline, |d| d.min(deadline));
         let store = self.inner.store();
-        // A component past the upload cap is never held: the store bounds the read itself. A store error
-        // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
-        // operator's only sight of it.
-        let too_big = std::cell::Cell::new(false);
+        // A component past the upload cap is never held: the store bounds the read itself, and logs it. Any other
+        // store error answers missing, so the warn is the operator's only sight of it.
         let load = |s: &str| {
             loaded.set(true);
-            match crate::store::read_blob(&**store, s, crate::store::BlobClass::Component) {
-                Ok(b) => b,
-                Err(e) if crate::store::blob_oversize_len(&e).is_some() => {
-                    too_big.set(true);
-                    None
-                }
-                Err(e) => {
+            crate::store::read_blob(&**store, s, crate::store::BlobClass::Component).inspect_err(|e| {
+                if crate::store::blob_oversize_len(e).is_none() {
                     tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
-                    None
                 }
-            }
+            })
         };
         let got = server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load);
-        if let (Got::Missing, true) = (&got, too_big.get()) {
-            return failed(&crate::compile_cache::lazy::LazyFailure {
-                class: crate::compile_child::Class::Refused,
-                detail: OVERSIZED_BLOB_DETAIL.to_string(),
-                retry_after: 0,
-                charge: false,
-            });
-        }
         match got {
             Got::Entry(bytes) => Answer::Ok { id, fields: serde_json::json!({"outcome": "entry"}), tail: bytes },
             Got::Failed(f) => {
