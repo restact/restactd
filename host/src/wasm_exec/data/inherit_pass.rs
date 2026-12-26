@@ -185,9 +185,14 @@ struct Totals {
     refused: Total,
 }
 
-/// The read verdict of a holder's own policy over its record.
-fn judge(policy: &ObjectPolicy, record: &crate::store::Attrs, principal: &Principal) -> bool {
-    policy.allows_read_ctx(principal, record.str_of("$owner").unwrap_or("anonymous"), Some(record))
+/// The read verdict of a holder's own policy over its record, of which `named` is what names the caller.
+fn judge(
+    policy: &ObjectPolicy,
+    record: &crate::store::Attrs,
+    named: &crate::store::Attrs,
+    principal: &Principal,
+) -> bool {
+    policy.allows_read_ctx(principal, record.str_of("$owner").unwrap_or("anonymous"), Some(named))
 }
 
 fn parse_policy(record: &crate::store::Attrs) -> Option<Rc<ObjectPolicy>> {
@@ -361,7 +366,7 @@ impl ExecCtx {
                 // Condition 1, once per record.
                 let verdict = *own.get_or_insert_with(|| {
                     let parsed = found.policy.clone().filter(|_| buffered.is_none());
-                    self.holder_verdict(attrs, parsed, principal)
+                    self.holder_verdict(attrs, named.get_or_init(name_all), parsed, principal)
                 });
                 let (fits, place) = match verdict {
                     Some(false) => {
@@ -454,17 +459,18 @@ impl ExecCtx {
     fn holder_verdict(
         &self,
         attrs: &crate::store::Attrs,
+        named: &crate::store::Attrs,
         parsed: Option<Rc<ObjectPolicy>>,
         principal: &Principal,
     ) -> Option<bool> {
         let allowed = if attrs.get("$owner").is_some_and(|v| !v.is_string()) {
             false
         } else if attrs.contains_key("$policy") {
-            parsed.or_else(|| parse_policy(attrs)).is_some_and(|p| judge(&p, attrs, principal))
+            parsed.or_else(|| parse_policy(attrs)).is_some_and(|p| judge(&p, attrs, named, principal))
         } else if self.policy_inheritance {
             return None;
         } else {
-            judge(&ObjectPolicy::default(), attrs, principal)
+            judge(&ObjectPolicy::default(), attrs, named, principal)
         };
         verdict_span(allowed);
         Some(allowed)

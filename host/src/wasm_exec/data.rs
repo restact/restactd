@@ -6600,7 +6600,8 @@ struct AncestorMemo {
     next: u64,
     next_counted: u64,
     misses: usize,
-    /// Most parsed bytes of records, and of notes, held; unset keeps all and sizes none.
+    /// Most parsed bytes of records, and of notes, held; unset keeps all and sizes none. `naming` holds at most
+    /// as much again: each map is a part of one held record, and is forgotten with it.
     bound: Option<usize>,
     record_bytes: HeldBytes,
     note_bytes: HeldBytes,
@@ -6624,6 +6625,11 @@ impl AncestorMemo {
             (std::rc::Rc::downgrade(record), std::rc::Rc::new(crate::policy::naming(p, record.iter())))
         });
         named.clone()
+    }
+
+    /// `naming` ends with its record: a shared ancestor is read again for each row with a parent of its own.
+    fn forget_naming(&mut self, record: &std::rc::Rc<crate::store::Attrs>) {
+        self.naming.remove(&std::rc::Rc::as_ptr(record));
     }
 
     fn answer(&self, path: &str, floor: u64, need: Need<'_>) -> Option<(u64, Ancestor)> {
@@ -6669,12 +6675,18 @@ impl AncestorMemo {
         }
         if let Some((_, old)) = self.entries.remove(path) {
             self.record_bytes.give_back(old.bytes);
+            if let Some(record) = &old.record {
+                self.forget_naming(record);
+            }
         }
         if let Some(bound) = self.bound.filter(|b| self.record_bytes.bytes().saturating_add(entry.bytes) > *b) {
             self.note_all(bound);
         }
         if let Some(note) = self.notes.remove(path) {
             self.note_bytes.give_back(note_size(&note));
+            if let Governance::Anchor(cut) = &note.governance {
+                self.forget_naming(cut);
+            }
         }
         self.next += 1;
         self.record_bytes.add(entry.bytes);
@@ -9990,7 +10002,7 @@ mod tests {
                 "bob read ws/g/k/c under an anchor narrowed to owner-only, judged by the stale memo: {memoised:?}"
             );
         }
-        /// Under a scope a long list is compared once for each record, property and subject.
+        /// Under a scope a list is compared once for each record and subject.
         fn a_long_member_list_of_an_anchor_is_compared_once_in_a_scope() {
             let names = |first: &str| {
                 let mut l = vec![first.to_string()];
@@ -10020,6 +10032,46 @@ mod tests {
             assert!(anchor_admits_read(&policy, "alice", &with_bob, &bob()));
             assert_eq!(compares() - start, 4, "dropped with the records");
             drop(scope);
+        }
+        /// Rows with a parent each read the shared holder and anchor again; what names the caller in the record
+        /// before goes with it, for a held record as for one cut to a note.
+        fn what_names_the_caller_is_held_for_no_more_than_the_held_records() {
+            for bound in [None, Some(1), Some(1 << 20)] {
+                let exec = thirty_by_member(true, false);
+                let anchor = policy_json(true, &["prop:m"], &["owner"], &["owner"]);
+                exec.ctx.store.put_attrs("ws/h", &listing_bob(true, Some(anchor))).expect("seed");
+                let scope = AncestorMemoScope::open();
+                with_memo(|m| m.bound = bound);
+                for i in 0..20 {
+                    let row = format!("ws/h/d{i}/r");
+                    seed(&exec, &row, "alice", &[("note", "n")]);
+                    let got = exec.ctx.read_object_checked(&row, &bob()).expect("no fault").expect("readable");
+                    assert_eq!(got.len(), 31, "{bound:?} {row}: {:?}", got.keys());
+                    with_memo(|m| {
+                        let used = bound == Some(1) || !m.naming.is_empty();
+                        assert!(used, "{bound:?} {row}: control, the memo is used");
+                        let live = m.naming.values().filter(|(record, _)| record.strong_count() > 0).count();
+                        assert_eq!(live, m.naming.len(), "{bound:?} {row}: a map outlived its record");
+                    });
+                }
+                drop(scope);
+            }
+            // A record read again after it was cut to a note.
+            let anchor = policy_json(true, &["prop:m"], &["owner"], &["owner"]);
+            let read = || {
+                let record = std::rc::Rc::new(listing_bob(true, Some(anchor.clone())));
+                let (governance, policy) = Governance::of(&record, true);
+                Ancestor { governance, record: Some(record), policy, bytes: 0 }
+            };
+            let mut memo = AncestorMemo { bound: Some(1 << 20), ..Default::default() };
+            memo.keep("ws/h", read());
+            memo.note_all(1 << 20);
+            let (_, noted) = memo.answer("ws/h", 0, Need::Governance).expect("the note answers");
+            let Governance::Anchor(cut) = noted.governance else { panic!("the note keeps its anchor") };
+            assert!(memo.naming(&cut, &bob()).contains_key("m"));
+            assert_eq!(memo.naming.len(), 1, "control");
+            memo.keep("ws/h", read());
+            assert_eq!(memo.naming.len(), 0, "the note's map went with the note");
         }
         /// Thirty properties, each read and written by `prop:m`, under `ws/`.
         fn thirty_by_member(inherit: bool, default: bool) -> WasmtimeExecutor {
@@ -10090,16 +10142,23 @@ mod tests {
             for row in ["ws/h/a", "ws/h/b"] {
                 seed(&exec, row, "alice", &[("note", "n")]);
             }
-            for (who, shown) in [(bob(), 31), (carol(), 1)] {
+            let own = policy_json(false, &["prop:m"], &["owner"], &["owner"]);
+            for (who, shown, own) in
+                [(bob(), 31, None), (carol(), 1, None), (bob(), 31, Some(&own)), (carol(), 1, Some(&own))]
+            {
+                let mut stored = holder.clone();
+                stored.extend(own.map(|p| ("$policy".to_string(), serde_json::json!(p))));
+                exec.ctx.store.put_attrs("ws/h", &stored).expect("seed");
                 let scope = AncestorMemoScope::open();
                 let start = reads();
                 for row in ["ws/h/a", "ws/h/b"] {
                     let got = exec.ctx.read_object_checked(row, &who).expect("no fault").expect("readable");
-                    assert_eq!(got.len(), shown, "{row} {who:?}: {:?}", got.keys());
+                    assert_eq!(got.len(), shown, "{row} {who:?} {own:?}: {:?}", got.keys());
                 }
-                assert_eq!(reads() - start, 3, "{who:?}: the holder's three lists, once for both rows");
+                assert_eq!(reads() - start, 3, "{who:?} {own:?}: the holder's three lists, once for both rows");
                 drop(scope);
             }
+            exec.ctx.store.put_attrs("ws/h", &holder).expect("seed");
             // A buffered holder is judged by its buffer, not by what the memo kept of the stored record.
             let _scope = AncestorMemoScope::open();
             let get = |foreign: &ForeignBufs| {
@@ -10161,6 +10220,7 @@ mod tests {
             a_later_row_is_not_judged_by_an_anchor_memoised_for_an_earlier_row,
             a_holder_read_fresh_is_not_judged_by_an_anchor_memoised_earlier,
             a_long_member_list_of_an_anchor_is_compared_once_in_a_scope,
+            what_names_the_caller_is_held_for_no_more_than_the_held_records,
             a_member_list_is_read_once_for_all_properties_of_one_object,
             a_member_list_of_a_holder_is_read_once_for_all_inherited_properties,
         );
