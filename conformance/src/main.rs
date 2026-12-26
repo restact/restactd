@@ -13765,7 +13765,7 @@ fn invoker_chain_check(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         r.skip("IDENT/INVOKER-CHAIN", "needs a JS source tier");
         return;
     }
-    if !gate(r, "IDENT/INVOKER-CHAIN", "runs-as-owner") {
+    if !(gate(r, "IDENT/INVOKER-CHAIN", "runs-as-owner") && gate(r, "IDENT/INVOKER-CHAIN", "composition")) {
         return;
     }
     let Some(gina) = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()) else {

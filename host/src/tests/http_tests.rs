@@ -12378,7 +12378,7 @@ fn ident(b: &str) -> (Option<String>, Option<String>) {
     (v["subj"].as_str().map(str::to_string), v["inv"].as_str().map(str::to_string))
 }
 
-/// `invoker_equals_subject_in_an_unswitched_tree`: Rule 2: "total within a granted frame, never trap" — in a tree with NO
+/// `invoker_equals_subject_in_an_unswitched_tree`: In a tree with NO
 /// authority switch, invoker() equals subject() for every caller, granted
 /// and not-a-setuid-frame alike.
 ///

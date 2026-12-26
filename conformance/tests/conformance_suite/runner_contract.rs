@@ -2216,7 +2216,11 @@ const NEEDS: [Needs; 12] = [
     Needs { id: "OPT/ADMIN-REOWN-02", tokens: &["runs-as-owner"], deploy: ["verb=confrw2", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER", tokens: &["runs-as-owner"], deploy: ["verb=inv:who", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER-PY", tokens: &["runs-as-owner"], deploy: ["verb=invpy:who", "runs_as=owner"] },
-    Needs { id: "IDENT/INVOKER-CHAIN", tokens: &["runs-as-owner"], deploy: ["verb=invca:hook", "runs_as=owner"] },
+    Needs {
+        id: "IDENT/INVOKER-CHAIN",
+        tokens: &["runs-as-owner", "composition"],
+        deploy: ["verb=invca:hook", "runs_as=owner"],
+    },
     Needs { id: "IDENT/INVOKER-PAIRWISE", tokens: &["runs-as-owner"], deploy: ["verb=ipw", "lang=text/javascript"] },
     Needs { id: "IDENT/INVOKER-PAIRWISE-PY", tokens: &["runs-as-owner"], deploy: ["verb=ipw", "lang=text/x-python"] },
     Needs { id: "OPT/VND-04", tokens: &["composition"], deploy: ["verb=vnd4hall:go", "calls="] },

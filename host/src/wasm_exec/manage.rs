@@ -1479,7 +1479,7 @@ impl WasmtimeExecutor {
     /// ADR-0111 D3: reown ONE verb, `from` -> `to`, in a single deployment-record write. The
     /// caller holds the per-verb critical section. The record is read from the STORE, never the
     /// node-local registry, so a stale registry cannot re-persist a pre-reown owner. Sets
-    /// `owner`, clears `runs_as_owner` and `invoker_grant`, and pauses a lifecycle hook.
+    /// `owner`, clears `runs_as_owner`, `invoker_grant` and `invoker_via`, and pauses a lifecycle hook.
     /// Policy actions, `deployed_by` and history are untouched (no `apply_history`).
     pub fn reown(
         &self,

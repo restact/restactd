@@ -2,7 +2,7 @@
 //! and `NativeVerbSpec::invoker_via` is a native's list.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use serde_json::json;
@@ -40,6 +40,8 @@ fn world(natives: &[(&str, bool, &[&str], NativeHandler)]) -> Option<W> {
     for (name, grant, via, handler) in natives {
         let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));
         spec.invoker_grant = *grant;
+        spec.granted_data = true;
+        spec.granted_event = true;
         spec.invoker_via = via.iter().map(|s| (*s).to_string()).collect();
         exec.register_native_verb(&format!("{p}:{name}"), spec, handler.clone());
     }
@@ -71,6 +73,29 @@ async fn a_native_that_ignores_the_refusal_still_fails() {
     }
 }
 
+/// A guest stops at its refusal; a native handler goes on, so each later effect answers the refusal.
+async fn a_native_that_ignores_the_refusal_has_no_later_effect() {
+    let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let log = seen.clone();
+    let writes: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+        let _ = ctx.invoker();
+        let path = String::from_utf8_lossy(ctx.input()).into_owned();
+        let done = [ctx.set_at(&path, "n", "1").is_ok(), ctx.publish(&path, "tick", "{}").is_ok()];
+        log.lock().unwrap().extend(done);
+        Ok(b"swallowed".to_vec())
+    });
+    let Some(w) = world(&[("w", true, &[], writes)]) else { return };
+    let route = w.r("w");
+    let sw = w.link("mallory", "sw", "&runs_as=owner", &route).await;
+    let (kept, lost) = (w.object("kept"), w.object("lost"));
+    let r = w.call(Some("bob"), &route, &kept).await;
+    assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "swallowed"), "control: direct");
+    assert_eq!(w.stored(&kept, "n"), Some(json!("1")), "control: the write is stored");
+    refused(&w.call(Some("bob"), &sw, &lost).await, CHAIN, "below mallory's switch");
+    assert_eq!(*seen.lock().unwrap(), [true, true, false, false], "set_at and publish, direct then refused");
+    assert_eq!(w.stored(&lost, "n"), None, "nothing is stored after the refusal");
+}
+
 async fn a_native_without_the_grant_is_refused() {
     let Some(w) = world(&[("i", false, &[], ignoring(false)), ("ri", false, &[], ignoring(true))]) else { return };
     for name in ["i", "ri"] {
@@ -99,6 +124,7 @@ async fn invoker_chain_native() {
     run_async_cases!(
         native_readings_follow_the_chain_rule,
         a_native_that_ignores_the_refusal_still_fails,
+        a_native_that_ignores_the_refusal_has_no_later_effect,
         a_native_without_the_grant_is_refused,
     );
 }

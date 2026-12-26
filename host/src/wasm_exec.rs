@@ -3704,7 +3704,7 @@ impl HostState {
     }
 
     /// The host's refusal of a read of the originator in this frame (ADR-0084): no grant, else a call step on the
-    /// way down that does not pass it on. Attested, so a guest cannot forge it (ADR-0147).
+    /// way down that does not pass it on. It ends a guest as a trap, which the guest cannot catch.
     fn invoker_refusal(&self) -> Option<InvokeError> {
         let detail = if !self.invoker_granted {
             INVOKER_NOT_GRANTED_DETAIL
@@ -7284,11 +7284,8 @@ fn invoke_core_resolved(
     call_stack: &Arc<CallStack>,
     principal: &Principal,
     // The frame originator (ADR-0084): the tree's ROOT principal, set once by
-    // `run_tree` and passed down UNCHANGED by every recursive call in this
-    // function (including the one just below `principal`'s own runs_as_owner
-    // reassignment) — never re-derived, never switched. This is what makes
-    // "total within a granted frame, no re-anchor on nested switch" true by
-    // construction rather than by a separate bookkeeping pass.
+    // `run_tree` and passed down UNCHANGED across every hop and every
+    // `runs_as=owner` switch. Whether a frame may read it is `CallerCtx::invoker_known`.
     invoker: &Principal,
     // The delegation record (ADR-0109 D6 a): the actor whose grant bounds the
     // work, carried on the frame BESIDE `invoker`, set once by `run_tree`,

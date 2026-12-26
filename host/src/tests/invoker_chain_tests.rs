@@ -126,6 +126,15 @@ impl W {
         format!("{}:{name}", self.p)
     }
 
+    /// An object path of this world.
+    pub(super) fn object(&self, name: &str) -> String {
+        format!("{}{name}", self.p)
+    }
+
+    pub(super) fn stored(&self, path: &str, prop: &str) -> Option<Value> {
+        self.store.get_attrs(path).expect("attrs").get(prop).cloned()
+    }
+
     /// Deploys the action `route` as `owner`; `extra` is appended to the query.
     async fn put_verb(&self, owner: &str, route: &str, media: &str, extra: &str, src: &str) {
         let uri = format!("/act/modules?verb={}&kind=action&exec=public&lang={media}&wall_ms=30000{extra}", enc(route));
@@ -269,6 +278,18 @@ async fn a_later_step_cannot_repair_an_unlisted_edge() {
     // The edge is judged against the list of the verb it calls, which need not ask anything itself.
     w.allow_via("site", &site, &["sub:mallory"]).await;
     w.reads(&w.call(Some("bob"), &sw, "").await, "alice", "bob", "every edge is allowed");
+}
+
+async fn a_write_made_before_a_refused_read_is_not_stored() {
+    let Some(w) = world() else { return };
+    let src = r#"function invoke(i){ obj.set(i, "1"); return String(caller.invoker()); }"#;
+    let writer = w.js("site", "writer", RAO, src).await;
+    let sw = w.link("mallory", "sw", "&runs_as=owner", &writer).await;
+    let r = w.call(Some("bob"), &writer, "kept").await;
+    assert_eq!(r.status, StatusCode::OK, "control: direct: {}", r.text);
+    assert_eq!(w.stored(&w.p, "kept"), Some(json!("1")), "control: the write is stored");
+    refused(&w.call(Some("bob"), &sw, "lost").await, CHAIN, "below mallory's switch");
+    assert_eq!(w.stored(&w.p, "lost"), None, "the held write is dropped");
 }
 
 /// Unchanged by the rule.
@@ -602,6 +623,7 @@ async fn invoker_chain() {
         a_ban_list_and_an_allow_list_never_answer_below_a_strangers_switch,
         a_chain_of_the_callers_or_the_owners_own_frames_reads_the_caller,
         a_later_step_cannot_repair_an_unlisted_edge,
+        a_write_made_before_a_refused_read_is_not_stored,
         a_verb_that_does_not_ask_works_below_any_switch,
         an_anonymous_originator_still_reads_none,
         an_anonymous_originator_below_an_unlisted_switch_is_refused,

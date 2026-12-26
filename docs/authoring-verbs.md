@@ -404,7 +404,8 @@ that can end your verb.
 Your own verbs pass the name on to each other, and so does a verb that runs as its caller.
 
 For example, a site asks a hook of each member whether a visitor may enter, from a `runs_as=owner` verb.
-The member's hook is deployed with `invoker=1`:
+The member's hook is deployed with `runs_as=owner` and `invoker=1`, so it reads the member's own list whoever
+calls it:
 
 ```js
 function invoke(input) {
