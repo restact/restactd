@@ -175,7 +175,6 @@ wasmtime::component::bindgen!({
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
-        "rest-act:plugin/request.api-root": trappable,
         "rest-act:plugin/request.query": trappable,
         "rest-act:plugin/request.query-all": trappable,
         "rest-act:plugin/response.set-status": trappable,
@@ -3569,6 +3568,11 @@ impl rest_act::plugin::types::Host for HostState {}
 // here at all; it is only recorded, and reported later (batched, per
 // request root) by `guest_log_limiter::flush_drops`.
 impl rest_act::plugin::host::Host for HostState {
+    /// This host's base URL has no prefix (ADR-0163), so the value is `/act` in every frame, never read from the request.
+    fn api_root(&mut self) -> String {
+        "/act".to_string()
+    }
+
     fn log(&mut self, level: LogLevel, message: String) {
         // The WIT enum's own names, lowercase, not Rust's `{:?}` form.
         let level = match level {
@@ -5875,10 +5879,6 @@ impl rest_act::plugin::request::Host for HostState {
     fn query_all(&mut self, name: String) -> wasmtime::Result<std::result::Result<Vec<String>, InvocationError>> {
         self.script_http_guard(crate::http_verb::frame::HttpCall::RequestQueryAll)?;
         Ok(self.http_frame().call_query_all(&name).map_err(|d| ie("invalid-input", d)))
-    }
-    fn api_root(&mut self) -> wasmtime::Result<String> {
-        self.script_http_guard(crate::http_verb::frame::HttpCall::ApiRoot)?;
-        Ok(self.http_frame().api_root().to_string())
     }
 }
 

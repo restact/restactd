@@ -627,10 +627,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         features.push(crate::http_verb::TOKEN_HANDLERS);
         // Declared query parameters ride the same switch: one field decides both (restactd#2206).
         features.push(crate::http_verb::TOKEN_QUERY);
-        // Both are served by the same switch: the frame resolves a relative `Location` and answers `api-root`.
+        // Served by the same switch: the frame resolves a relative `Location`.
         features.push(crate::http_verb::TOKEN_RELATIVE_LOCATION);
-        features.push(crate::http_verb::TOKEN_API_ROOT);
     }
+    // Every verb reads the API root's path, an HTTP one or not (ADR-0204 D4).
+    features.push("host-api-root");
     // Webhook verification (ADR-0161 D17): on exactly when the verifier is wired, the field the entry gate reads.
     if state.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) {
         features.push(crate::http_verb::TOKEN_WEBHOOK);

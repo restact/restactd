@@ -27,7 +27,7 @@
 //! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
-//! frame, `request.method()`/`request.apiRoot()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
+//! frame, `request.method()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
 //! `setContentType(v)` (ADR-0161 D6) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
@@ -98,7 +98,7 @@ mod web_url_tests;
 
 #[cfg(not(test))]
 use bindings::rest_act::plugin::host::log;
-use bindings::rest_act::plugin::host::LogLevel;
+use bindings::rest_act::plugin::host::{api_root, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 use bindings::{Guest, InvocationError, Payload};
 #[cfg(test)]
@@ -877,6 +877,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     console.set("error", log_fn(ctx, LogLevel::Error)?)?;
     g.set("console", console)?;
 
+    // apiRoot() → host.api-root, the path a link to an object or a verb starts with.
+    g.set("apiRoot", Function::new(ctx.clone(), api_root)?)?;
+
     // compose(verb, input?) → callee output string; throws on a compose error.
     let compose_fn =
         Function::new(ctx.clone(), |ctx: Ctx, verb: String, input: Opt<String>| -> rquickjs::Result<String> {
@@ -1190,7 +1193,6 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // in a verb deployed without `http=true` any call, `method()` and `header()` included, ends 500 `trap`.
     let request_obj = Object::new(ctx.clone())?;
     request_obj.set("method", Function::new(ctx.clone(), request::method)?)?;
-    request_obj.set("apiRoot", Function::new(ctx.clone(), request::api_root)?)?;
     request_obj.set(
         "header",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {

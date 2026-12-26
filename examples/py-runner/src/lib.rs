@@ -55,11 +55,11 @@ mod bindings;
 // import stubs (they abort), so under `cfg(test)` the same names resolve to the recording
 // double in `test_host.rs` (restact#770). The release component uses the real imports.
 #[cfg(not(test))]
-use bindings::rest_act::plugin::host::{log, LogLevel};
+use bindings::rest_act::plugin::host::{api_root, log, LogLevel};
 #[cfg(not(test))]
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 #[cfg(test)]
-use test_host::host::{log, LogLevel};
+use test_host::host::{api_root, log, LogLevel};
 #[cfg(test)]
 use test_host::{compose, event, identity, llm, object, request, response};
 #[cfg(test)]
@@ -542,7 +542,7 @@ fn llm_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Llm", LLM_CLASS), MontyUuid::from_u128(LLM_INSTANCE), [])
 }
 
-/// `request` resolves to this host class instance (ADR-0161 D6): `.method()`, `.api_root()`, `.header(name)`,
+/// `request` resolves to this host class instance (ADR-0161 D6): `.method()`, `.header(name)`,
 /// `.query(name)` and `.query_all(name)`.
 fn request_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Request", REQUEST_CLASS), MontyUuid::from_u128(REQUEST_INSTANCE), [])
@@ -972,7 +972,7 @@ fn ret(v: MontyObject) -> ExtFunctionResult {
 }
 
 /// Top-level external function names the host resolves as callables.
-const EXTERNALS: &[&str] = &["log", "compose", "publish"];
+const EXTERNALS: &[&str] = &["log", "api_root", "compose", "publish"];
 
 /// Resolve one external/method call to its `ExtFunctionResult`. `receiver` is the instance id
 /// of a method call's receiver, `None` for a bare function call. An `obj.*` method states
@@ -988,6 +988,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
             log(LogLevel::Info, &as_text(a(0)));
             ExtFunctionResult::Return(MontyObject::none())
         }
+        // api_root() → host.api-root
+        "api_root" if bare => with_strs(function_name, args, [], |[]| ret(MontyObject::string(api_root()))),
         // compose(verb, input?) → compose.invoke; str in / str out; throws on error.
         "compose" if bare => with_strs_opt(function_name, args, ["verb", "input"], 1, |[v, i]| {
             compose_result(compose::invoke(&v, i.as_bytes()))
@@ -1075,13 +1077,10 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "subject_kind" if on(CALLER_INSTANCE) => {
             with_strs(function_name, args, [], |[]| ret(MontyObject::string(subject_kind_name())))
         }
-        // request.method() / request.api_root() / request.header(name) and response.set_status / set_header /
+        // request.method() / request.header(name) and response.set_status / set_header /
         // set_content_type (ADR-0161 D6): the host validates each call.
         "method" if on(REQUEST_INSTANCE) => {
             with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::method())))
-        }
-        "api_root" if on(REQUEST_INSTANCE) => {
-            with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::api_root())))
         }
         "header" if on(REQUEST_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| match request::header(&n) {
             Ok(v) => ret(opt_string_to_obj(v)),

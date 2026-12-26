@@ -4,7 +4,7 @@
 //! `rest-act:plugin@0.1.0` contract. Writing one by hand means a per-crate
 //! `bindings` module (cargo-component) and the raw generated `Guest` trait. This
 //! crate generates the `wit-bindgen` bindings ONCE, exposes the host capabilities
-//! as plain functions (`log`, and, under features, `compose`, `object`, `identity` and `event`), and reduces a
+//! as plain functions (`log`, `api_root`, and, under features, `compose`, `object`, `identity` and `event`), and reduces a
 //! verb to a `Verb` impl plus one `export_verb!` line.
 //!
 //! ## World selection is by feature (keeps the capability manifest exact)
@@ -14,12 +14,12 @@
 //!
 //! | features | world | reachable host capabilities |
 //! |---|---|---|
-//! | *(none)* | `plugin` | `log` |
-//! | `compose` | `plugin-compose` | `log`, `compose` |
-//! | `object` | `plugin-object` | `log`, `object`, `identity` |
-//! | `compose,object` | `plugin-object-compose` | `log`, `compose`, `object`, `identity` |
-//! | `event` (implies `object`) | `plugin-object-event` | `log`, `object`, `identity`, `event` |
-//! | `compose,event` | `plugin-object-compose-event` | `log`, `compose`, `object`, `identity`, `event` |
+//! | *(none)* | `plugin` | `host` (`log`, `api_root`) |
+//! | `compose` | `plugin-compose` | `host`, `compose` |
+//! | `object` | `plugin-object` | `host`, `object`, `identity` |
+//! | `compose,object` | `plugin-object-compose` | `host`, `compose`, `object`, `identity` |
+//! | `event` (implies `object`) | `plugin-object-event` | `host`, `object`, `identity`, `event` |
+//! | `compose,event` | `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` |
 //!
 //! The `http` feature adds the `request`/`response` imports and picks the smallest curated HTTP
 //! world: `http` alone is `plugin-http-handler`, `http,object` is `plugin-object-http-handler`, and
@@ -181,6 +181,13 @@ pub fn log(level: LogLevel, message: &str) {
     bindings::rest_act::plugin::host::log(level, message);
 }
 
+/// The path of the API root as a client reaches it: the path prefix of the server's base URL, then
+/// `/act`. The same in every frame. Every verb may call it (no world feature needed); the server
+/// advertises `host-api-root`.
+pub fn api_root() -> String {
+    bindings::rest_act::plugin::host::api_root()
+}
+
 /// Invoke another verb by its REST:ACT route id (e.g. `"docs:wordCount"`) under
 /// the shared per-request budget, with the caller's attenuated authority. Only
 /// available with the `compose` feature (the `plugin-compose`/`plugin-object-compose`
@@ -221,11 +228,6 @@ pub mod http {
         /// other frame sees.
         pub fn method() -> String {
             raw::method()
-        }
-        /// The path of the API root as a client reaches it: the path prefix of the server's base URL,
-        /// then `/act`. The same in every frame. Needs feature `request-api-root`.
-        pub fn api_root() -> String {
-            raw::api_root()
         }
         /// The value of a request header the verb declared in `request_headers` (case-insensitive),
         /// or `None` when the request does not carry it. An undeclared name is `invalid-input`.
