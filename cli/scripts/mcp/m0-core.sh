@@ -497,10 +497,8 @@ m1_run_auth_round() {
     bad "seed vault/secret as wiz failed ($RC): $BODY"
     return 0
   fi
-  # Default object policy is read:public (http-api.md ADR-0023/0031) — even under
-  # RESTACT_JWT_SECRET, an anonymous caller can read an object it didn't write. Restrict read to
-  # the owner so the anonymous round below actually exercises a denied read rather than the
-  # anonymous-open default quietly admitting it.
+  # The read policy is stated, so the anonymous round below meets a denied read whatever the
+  # seeding write left on the object.
   # The '$policy' below is a literal JSON member name, not a shell variable to expand.
   # shellcheck disable=SC2016
   req PUT "$BASE/act/vault/secret" '{"$policy":{"read":["owner"]}}' "$WIZ_JWT"
