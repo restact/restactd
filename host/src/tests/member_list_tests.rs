@@ -203,10 +203,14 @@ fn unnamed() -> Value {
     json!({ "read": ["public"], "write": ["owner", "sub:bob"], "delete": ["owner"] })
 }
 
-/// `unnamed()` with `prop:members` added to `list`.
+/// `unnamed()` with `prop:members` added to `list`; `publish by code` is a `publish` list whose code entry it narrows.
 fn naming(list: &str) -> Value {
     let mut rule = unnamed();
-    rule[list].as_array_mut().unwrap().push(json!("prop:members"));
+    match list {
+        "publish" => rule["publish"] = json!(["prop:members"]),
+        "publish by code" => rule["publish"] = json!([{ "code": "owner", "principal": "prop:members" }]),
+        _ => rule[list].as_array_mut().unwrap().push(json!("prop:members")),
+    }
     rule
 }
 
@@ -350,7 +354,7 @@ async fn a_native_verb_cannot_change_a_list_that_the_object_policy_names() {
                 ("over nothing", &WRITING_A_LIST, None),
             ];
             let mut i = 0;
-            for list in ["read", "write", "delete"] {
+            for list in ["read", "write", "delete", "publish", "publish by code"] {
                 for (state, ops, stored) in &tables {
                     for op in ops.iter() {
                         for (caller, who) in [("owner", &n.alice), ("editor", &n.bob)] {

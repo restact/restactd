@@ -668,9 +668,12 @@ async fn a_principal_entry_is_judged_on_the_principal_the_frame_runs_as() {
             cases.push(Case { topic, called, lent });
         }
         for (rest, speaker, called, lent) in [
-            ("prop-caller", r.member.sub.as_str(), true, false),
-            ("prop-author", r.ops.sub.as_str(), false, true),
-            ("prop-other", "nobody", false, false),
+            ("prop-caller", json!(r.member.sub), true, false),
+            ("prop-author", json!(r.ops.sub), false, true),
+            ("prop-other", json!("nobody"), false, false),
+            ("prop-list-caller", json!(["nobody", r.member.sub]), true, false),
+            ("prop-list-author", json!([r.ops.sub]), false, true),
+            ("prop-list-other", json!(["nobody", 5, [r.member.sub]]), false, false),
         ] {
             let body = json!({"speaker": speaker});
             let topic = r.listed_with(&r.kim, rest, body, json!(["prop:speaker"]), &mut fails).await;
@@ -994,9 +997,11 @@ async fn a_principal_in_an_entry_narrows_the_code_in_every_kind_of_frame() {
             let topic = r.listed(owner, rest, entry, &mut fails).await;
             cases.push(Case { topic, called, lent });
         }
-        for (rest, speaker, called, lent) in
-            [("prop-caller", r.member.sub.as_str(), true, false), ("prop-author", r.ops.sub.as_str(), false, true)]
-        {
+        for (rest, speaker, called, lent) in [
+            ("prop-caller", json!(r.member.sub), true, false),
+            ("prop-author", json!(r.ops.sub), false, true),
+            ("prop-list-caller", json!(["nobody", r.member.sub]), true, false),
+        ] {
             let entry = json!([{"code": author, "principal": "prop:speaker"}]);
             let topic = r.listed_with(&r.kim, rest, json!({"speaker": speaker}), entry, &mut fails).await;
             cases.push(Case { topic, called, lent });

@@ -950,6 +950,15 @@ impl PublishList {
         })
     }
 
+    /// The properties its `prop:` matchers name, those that narrow a code entry included.
+    pub(crate) fn named_properties(&self) -> impl Iterator<Item = &str> {
+        self.publishers.iter().filter_map(|entry| match entry {
+            Publisher::Principal(Subject::Prop(name))
+            | Publisher::Code { principal: Some(Subject::Prop(name)), .. } => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
     /// The one validator, for `$policy.publish` and the host default alike. A refusal names the entry's place.
     pub fn from_value(v: &serde_json::Value) -> Result<Self, String> {
         let items = v.as_array().ok_or("publish must be a list")?;
