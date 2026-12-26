@@ -874,7 +874,7 @@ jobs:
     runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.postgres != 'false' }}
-    # Passing runs take up to 25 minutes.
+    # Passing runs take up to 30 minutes.
     timeout-minutes: 35
     services:
       postgres:
@@ -1063,6 +1063,13 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_REQUIRE_JS: "1"
         run: bash scripts/replay-floor-test.sh
+      # ADR-0045: schedules and topic subscriptions over the PostgreSQL backend, in-process and under isolation, each
+      # fresh host start on a new database of the service container. The JS runner (built above) is required.
+      - name: schedules and subscriptions against PostgreSQL (ADR-0045)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_REQUIRE_JS: "1"
+        run: bash scripts/schedule-test.sh
       # ADR-0071: the verb-tier object query's PostgreSQL leg (row-dependent ordering placed as on Mem and Fs), in-process
       # and under isolation, each on a fresh database of the service container, with the suite's other legs left to lane C.
       # The JS runner (built above) is required.

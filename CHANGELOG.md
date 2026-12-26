@@ -215,6 +215,8 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Fixed
 
+- `restact mcp` takes a tool's `outputSchema` from an OpenAPI document only when the document describes an object response. The placeholder that a server's own document gives a verb with no declared schema no longer becomes one, so a client that validates results accepts a list or a string from such a verb.
+- `restact` and `restact mcp` treat an `application/problem+json` body that is not a JSON object as unreadable and make the problem from the HTTP status.
 - `Restact-Read-Set` also names the objects whose inherited values a listed child of a verb's `shape` or `shape-at` depends on. A verb's `get` now asks whether the caller may read the object before it searches for an inherited value that another verb declares.
 - The conformance runner can test a server again without a reset: the checks that need a new object or verb name it for the run, and the schedule checks, the subscription checks and two delegation checks delete what they created, also when they fail.
 - The conformance checks `AUTHZ/COND-VERB-CODE`, `AUTHZ/HOOK-CODE-OWNER-ONLY` and `OPT/VERB-SCHEMAS-01` no longer fail a server whose code `ETag` is not the hash of the code: they take the version to restore from the verb's history. Where a server has no `rollback`, they pass with a note that the rollback part did not run, except that `AUTHZ/HOOK-CODE-OWNER-ONLY` skips under strict object binding. That check no longer needs `verb-history`: it sees whether the code changed by `ETag` where the server advertises `verb-conditional-requests`, else by the hash in the history, and with neither it says in a note that it did not compare. It skips where `OPTIONS` shows no `PUT` on the hook's `policy` or `code`. A server that advertises `verb-history` and serves no history fails all three.
@@ -308,6 +310,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 - Deleting a governing anchor under `RESTACT_POLICY_INHERITANCE` reads the objects below it a few megabytes at a time. The check could hold 500 whole objects at once.
 - A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.
 - A verb reads a `shared` property that another verb of its pattern declares.
+- Without process isolation, a verb that is running when a property's declaration changes from `instance` to `shared` now reads the stored shared value. It got no value for the rest of the call.
 - A read of an object with many declared properties goes through the deployed verbs once, not once or twice for each property, so it takes less time on a server with many verbs.
 - With `RESTACT_QUOTA_STORAGE_BYTES` set, bytes that a call tree wrote stay charged until the call ends after a native verb deletes their object or removes the binary value, as they do after a Wasm or script verb.
 - A compile-cache write is no longer skipped because a child process that was just starting still held a copy of the released lock. A compile slot is freed at once for the same reason.

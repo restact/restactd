@@ -165,6 +165,7 @@ pub(crate) fn mk_state_bound(
         // request holds a second `Arc` reference.
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
         // ADR-0093: off by default; `mcp_facet`'s own tests override via
         // `with_mcp_enabled` before building any router.
@@ -580,6 +581,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
@@ -5649,7 +5651,13 @@ async fn prop_matcher_per_instance_cases() {
 
         // alice creates the object (first-writer-owns) and delegates WRITE to bob.
         assert_eq!(
-            put_json_as(&st, "/act/proj", &alice, br#"{"k":"v","$policy":{"write":["owner","sub:bob"]}}"#).await,
+            put_json_as(
+                &st,
+                "/act/proj",
+                &alice,
+                br#"{"k":"v","$policy":{"read":["public"],"write":["owner","sub:bob"]}}"#
+            )
+            .await,
             StatusCode::CREATED
         );
         // bob is a write-manager but NOT the owner; carol has no authority.
@@ -11570,6 +11578,7 @@ fn oidc_state() -> Arc<AppState> {
         reset_gate: Default::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        grant_write_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
@@ -23774,7 +23783,13 @@ async fn n2_448_bound(atomic: bool) {
     .await;
     // The data plane's verdict for the same two members in one PUT (the rule to match).
     assert_eq!(
-        put_json_as(&st, "/act/dd/2", &alice, br#"{"editor":"alice","$policy":{"write":["public"]}}"#).await,
+        put_json_as(
+            &st,
+            "/act/dd/2",
+            &alice,
+            br#"{"editor":"alice","$policy":{"read":["public"],"write":["public"]}}"#
+        )
+        .await,
         StatusCode::CREATED
     );
     assert_eq!(
@@ -23822,7 +23837,13 @@ async fn n2_448_bound(atomic: bool) {
     )
     .await;
     assert_eq!(
-        put_json_as(&st, "/act/dd/3", &alice, br#"{"editor":"alice","$policy":{"write":["public"]}}"#).await,
+        put_json_as(
+            &st,
+            "/act/dd/3",
+            &alice,
+            br#"{"editor":"alice","$policy":{"read":["public"],"write":["public"]}}"#
+        )
+        .await,
         StatusCode::CREATED
     );
     assert_eq!(put_json_as(&st, "/act/dd/3", &alice, br#"{"doc":"orig"}"#).await, StatusCode::NO_CONTENT);

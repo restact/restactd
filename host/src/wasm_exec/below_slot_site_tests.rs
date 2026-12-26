@@ -64,6 +64,7 @@ fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: bool) -> ObjDa
         instance_attrs: a.clone(),
         stored_instance: a,
         shared_attrs: BTreeMap::new(),
+        shared_loaded: true,
         wrote_instance: HashSet::new(),
         wrote_shared: HashSet::new(),
         blob_holds: HashMap::new(),

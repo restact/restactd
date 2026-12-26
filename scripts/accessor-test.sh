@@ -255,10 +255,10 @@ suite() {
   nbody "[$m] \$policy never in representation"  '$policy' -X GET "$B/act/priv/1"
   code "[$m] malformed \$policy -> 400"         400 -X PUT -H "$JA" -d '{"$policy":{"read":["nope:x"]}}' "$B/act/priv/1"
   code "[$m] PUT wg/1 -> 201"                   201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/wg/1"
-  code "[$m] lock write=nobody -> 204"          204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/act/wg/1"
+  code "[$m] lock write=nobody -> 204"          204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"],"write":["sub:nobody"]}}' "$B/act/wg/1"
   code "[$m] undeclared write now 403"          403 -X PUT -H "$JA" -d '{"b":"2"}' "$B/act/wg/1"
   code "[$m] PUT dg/1 -> 201"                   201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/dg/1"
-  code "[$m] lock delete=nobody -> 204"         204 -X PUT -H "$JA" -d '{"$policy":{"delete":["sub:nobody"]}}' "$B/act/dg/1"
+  code "[$m] lock delete=nobody -> 204"         204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"],"delete":["sub:nobody"]}}' "$B/act/dg/1"
   code "[$m] DELETE dg/1 denied -> 403"         403 -X DELETE "$B/act/dg/1"
 
   say "[$m] Object policy read-back (?meta=policy, feature object-policy-read)"
@@ -273,7 +273,7 @@ suite() {
   nbody "[$m] plain GET still omits \$policy"    '$policy' -X GET "$B/act/pol/1"
   code "[$m] unknown ?meta facet -> 400"         400 -X GET "$B/act/pol/1?meta=bogus"
   code "[$m] ?meta=policy on missing obj -> 404" 404 -X GET "$B/act/pol/absent?meta=policy"
-  code "[$m] lock write=nobody -> 204"           204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/act/pol/1"
+  code "[$m] lock write=nobody -> 204"           204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"],"write":["sub:nobody"]}}' "$B/act/pol/1"
   # The owner holds manage whatever its write list says (restact draft: `$policy` is the owner's alone).
   code "[$m] owner outside its own write list still reads the policy" 200 -X GET "$B/act/pol/1?meta=policy"
   body "[$m] but public read of body still works" '"a"' -X GET "$B/act/pol/1"
@@ -286,7 +286,7 @@ suite() {
   say "[$m] Ownership is fixed (\$owner may only restate the owner, ADR-0111)"
   # write=public keeps anonymous a MANAGER (so it can still read the policy). Nobody,
   # the owner included, can change who owns the object; restating the owner is a no-op.
-  code "[$m] PUT own/1 (write=public) -> 201"    201 -X PUT -H "$JA" -d '{"a":"1","$policy":{"write":["public"]}}' "$B/act/own/1"
+  code "[$m] PUT own/1 (write=public) -> 201"    201 -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["public"]}}' "$B/act/own/1"
   code "[$m] owner gives \$owner -> bob 403"      403 -X PUT -H "$JA" -d '{"$owner":"bob"}' "$B/act/own/1"
   body "[$m] owner is still anonymous"            '"owner":"anonymous"' -X GET "$B/act/own/1?meta=policy"
   code "[$m] owner restating \$owner -> 204"      204 -X PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/act/own/1"
