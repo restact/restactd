@@ -6002,6 +6002,31 @@ impl ExecCtx {
         self.object_directly_readable_checked(path, principal).unwrap_or(false)
     }
 
+    /// Whether the hook at `route`, owned by `owner`, is skipped for an object at its pattern that stores no
+    /// `$policy` and is somebody else's: the read gate that fires it (ADR-0035), asked before any write. A pattern
+    /// with a wildcard is judged on an object below its literal part, one without on its stored object if there
+    /// is one. A fault answers yes.
+    pub(crate) fn hook_reader_gap(&self, route: &str, owner: &str) -> bool {
+        let route = crate::registry::canonical_route(route);
+        let (pattern, _) = split_route(&route);
+        let below = pattern.is_empty() || crate::registry::has_wild_segment(pattern);
+        let path = if below {
+            crate::registry::concrete_ancestor(&route).map_or_else(|| "_".to_string(), |p| format!("{p}/_"))
+        } else {
+            pattern.to_string()
+        };
+        let hook = registrant_principal(owner);
+        let readable = self.registry.judged(|| -> Option<bool> {
+            let mut attrs = if below { crate::store::Attrs::new() } else { self.store.get_attrs(&path).ok()? };
+            if attrs.is_empty() {
+                attrs.insert("$owner".to_string(), crate::store::UNMATCHABLE_OWNER.into());
+            }
+            let allowed = self.policy_for_checked(&path, &attrs, &hook).ok()?.allows_read(&hook);
+            Some(allowed)
+        });
+        !matches!(readable, Ok(Some(true)))
+    }
+
     /// [`object_directly_readable`](Self::object_directly_readable) that reports a store fault
     /// from this one read: `Err` is `Unavailable` (the record, or a governing policy that cannot
     /// be resolved), never `Ok(false)` (restact#1082).

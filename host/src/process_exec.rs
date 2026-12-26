@@ -2635,6 +2635,9 @@ impl Executor for ProcessExecutor {
     ) -> Option<crate::executors::AccessorAdvisory> {
         self.inner.accessor_read_advisory(route, caller, anonymous_only)
     }
+    fn hook_reader_gap(&self, route: &str, owner: &str) -> bool {
+        self.inner.hook_reader_gap(route, owner)
+    }
     fn object_delete(
         &self,
         object_path: &str,

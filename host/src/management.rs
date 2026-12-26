@@ -1767,6 +1767,8 @@ async fn upload_module_inner(
     let carry_span = tracing::Span::current();
     let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
     let advisory_on = state.accessor_dispatch;
+    // Only a hook can be skipped, and only where hooks fire and callers sign in.
+    let judge_hook = state.lifecycle_hooks && root_gate_auth && route_is_lifecycle_hook(&p.verb);
     // ADR-0164 D4: one charge for the whole deploy, armed by the work it costs the host.
     let charge = {
         let (exec, tenant) = (state.exec.clone(), principal.label().to_string());
@@ -1995,7 +1997,7 @@ async fn upload_module_inner(
         let recorded = stated_grants.resolve(prior.as_ref().map(|r| r.declared));
         (opts.grant_compose, opts.grant_data, opts.grant_event, opts.grant_llm) =
             (recorded.compose, recorded.data, recorded.event, recorded.llm);
-        let warnings = resolve_verify(
+        let mut warnings = resolve_verify(
             exec.as_ref(),
             &who,
             &verb,
@@ -2020,6 +2022,10 @@ async fn upload_module_inner(
             Some(done) => done?,
             None => return Err(GateOrDeploy::Deploy(skipped_prepare_error())),
         };
+        // Judged before the commit, so it neither fails nor delays a stored deploy.
+        if judge_hook && exec.hook_reader_gap(&verb, &opts.policy.owner) {
+            warnings.push(HOOK_UNREADABLE_WARNING.to_string());
+        }
         match exec.commit_deploy(&verb, &bytes, prepared, opts) {
             Ok(info) => Ok((info, DeployExtras { warnings, http: effective_http, grants: recorded })),
             Err(e) => Err(GateOrDeploy::Deploy(e)),
@@ -2217,6 +2223,9 @@ fn withheld_warnings(
     })
     .collect()
 }
+
+/// The deploy warning for a lifecycle hook that is skipped for other callers' objects (ADR-0035).
+pub(crate) const HOOK_UNREADABLE_WARNING: &str = "this hook is skipped for an object its owner may not read: an object at this pattern without a $policy is readable only by its own owner; set $policy.read on the object, or \"inherit\": [\"read\"] on a folder above it";
 
 /// What a deploy reports beyond the stored hash: its warnings and the declaration it left (ADR-0161 D5).
 struct DeployExtras {

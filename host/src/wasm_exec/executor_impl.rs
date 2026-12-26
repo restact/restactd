@@ -497,6 +497,9 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<crate::executors::AccessorAdvisory> {
         WasmtimeExecutor::accessor_read_advisory(self, route, caller, anonymous_only)
     }
+    fn hook_reader_gap(&self, route: &str, owner: &str) -> bool {
+        self.ctx.hook_reader_gap(route, owner)
+    }
     fn object_delete(
         &self,
         object_path: &str,
