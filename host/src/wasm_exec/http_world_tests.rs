@@ -215,6 +215,43 @@ fn wit_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("wit")
 }
 
+// ---- `host.api-root` (ADR-0204) ----
+
+/// A component whose `invoke` returns what `host.api-root` answered.
+const RETURNS_API_ROOT: &str = r#"(component
+  (import "rest-act:plugin/host@0.1.0" (instance $h (export "api-root" (func (result string)))))
+  (core module $mem
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 512))
+  (core instance $mi (instantiate $mem))
+  (alias export $h "api-root" (func $root))
+  (core func $lowered (canon lower (func $root) (memory (core memory $mi "memory")) (realloc (core func $mi "realloc"))))
+  (core instance $hi (export "api-root" (func $lowered)))
+  (core module $m
+    (import "m" "memory" (memory 1))
+    (import "h" "api-root" (func $root (param i32)))
+    (func (export "invoke") (param i32 i32) (result i32)
+      i32.const 260
+      call $root
+      i32.const 256))
+  (core instance $i (instantiate $m (with "m" (instance $mi)) (with "h" (instance $hi))))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $mi "memory")) (realloc (core func $mi "realloc")))))"#;
+
+/// The function belongs to every verb: this executor advertises no `verb-http-handler` and the verb is not an HTTP one.
+#[test]
+fn a_component_importing_host_api_root_links_and_reads_act_with_the_http_switch_off() {
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new()) as Arc<dyn Store>).expect("executor");
+    let bytes = wat::parse_str(RETURNS_API_ROOT).expect("fixture is valid WAT");
+    exec.deploy("http:apiRootProbe", &bytes, opts(VerbKind::Function, false, false)).expect("the component links");
+    let anonymous = Principal::anonymous();
+    let out = exec.invoke("http:apiRootProbe", Some(VerbKind::Function), &anonymous, Vec::new()).expect("runs");
+    assert_eq!(String::from_utf8_lossy(&out), "/act");
+}
+
 /// D24: four worlds and no others, in `wit/http.wit`, and the contract baseline blesses the file.
 #[test]
 fn wit_http_declares_exactly_the_four_approved_worlds() {

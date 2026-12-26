@@ -115,8 +115,28 @@ fn http_run_forwarding_and_denied_calls() {
     let query = [("tag", "a"), ("other", "b"), ("tag", "c")].map(|(k, v)| (k.to_string(), v.to_string()));
     let d = Doubles { request_query: query.into(), ..request() };
     let r = Pair::get().run_envelope_http(&calls, FUEL, MEMORY, b"", d);
-    assert_eq!(r.ok(), b"/act;a;a|c", "{:?}", r.result);
-    assert_eq!(http_lines(&r), ["request.api-root()", "request.query(tag)", "request.query-all(tag)"]);
+    assert_eq!(r.ok(), b"/restact/act;a;a|c", "{:?}", r.result);
+    assert_eq!(http_lines(&r), ["request.query(tag)", "request.query-all(tag)"]);
+    let root = r.trace.lines().iter().filter(|l| *l == "host.api-root()").count();
+    assert_eq!(root, 1, "{:?}", r.trace);
+}
+
+/// `api-root` is a function of `host`, so a component that imports it from `request` is refused as any unknown member is.
+#[test]
+fn api_root_is_a_function_of_host_and_not_of_request() {
+    let importing = |interface: &str| {
+        fixtures::verb_component(&format!(r#"(import "{interface}" (instance (export "api-root" (func (result string)))))"#))
+    };
+    const HOST: &str = "rest-act:plugin/host@0.1.0";
+    let ok = Pair::get().validate(&importing(HOST)).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    assert_eq!(ok.functions, [format!("{HOST}#api-root")]);
+    assert!(Direct::get().precheck(&importing(HOST)).is_ok(), "restactd's engine links it");
+
+    let old = importing(REQUEST);
+    assert_eq!(Direct::get().precheck(&old).expect_err("restactd refuses").code, "disallowed-import");
+    let e = Pair::get().validate(&old).expect_err("runner refuses");
+    assert_eq!(e.code, "disallowed-import");
+    assert!(e.message.contains(REQUEST), "{}", e.message);
 }
 
 #[test]

@@ -51,11 +51,11 @@ manifest stays exact):
 
 | features | world | reachable host capabilities |
 |---|---|---|
-| *(none)* | `plugin` | `log` |
-| `compose` | `plugin-compose` | `log`, `compose` |
-| `object` | `plugin-object` | `log`, `object`, `identity` (`caller`) |
+| *(none)* | `plugin` | `host` (`log`, `api_root`) |
+| `compose` | `plugin-compose` | `host`, `compose` |
+| `object` | `plugin-object` | `host`, `object`, `identity` (`caller`) |
 | `compose,object` | `plugin-object-compose` | all of the above |
-| `event` (implies `object`) | `plugin-object-event` | `log`, `object`, `identity`, `event` |
+| `event` (implies `object`) | `plugin-object-event` | `host`, `object`, `identity`, `event` |
 | `compose,event` | `plugin-object-compose-event` | + `compose` |
 
 ## The Verb trait + export_verb!
