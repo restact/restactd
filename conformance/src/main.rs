@@ -1467,6 +1467,160 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
     }
 }
 
+const PUBLISH_POLICY: &str = "event-publish-policy";
+
+/// A `PUT` body with this `publish` list in its `$policy`. Anyone may read, so a refusal is never a hidden object.
+fn publish_list_body(publish: &serde_json::Value) -> String {
+    serde_json::json!({"k": "v", "$policy": {"read": ["public"], "publish": publish}}).to_string()
+}
+
+/// Whether `list` admits a publish by `owner`, through a verb `owner` wrote, to an object `owner` owns. `None` where
+/// that depends on roles, claims or routes the runner cannot see.
+fn publish_list_admits_owner(list: &[serde_json::Value], owner: &str) -> Option<bool> {
+    let entry = |e: &serde_json::Value| -> Option<bool> {
+        match e.as_str() {
+            Some("public" | "owner" | "code:owner") => Some(true),
+            Some(s) => s.strip_prefix("code:sub:").or_else(|| s.strip_prefix("sub:")).map(|sub| sub == owner),
+            None => match e["code"].as_str() {
+                Some(code) if code != "owner" && code.strip_prefix("sub:") != Some(owner) => Some(false),
+                _ => None,
+            },
+        }
+    };
+    let verdicts: Vec<Option<bool>> = list.iter().map(entry).collect();
+    if verdicts.contains(&Some(true)) {
+        Some(true)
+    } else if verdicts.iter().all(|v| *v == Some(false)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Runs `publish` (which names its event `ping`) with a subscriber on the topic, then opens the list and publishes
+/// `after`, and says whether `ping` arrived. `after` must arrive, or the stream proves nothing.
+fn publish_list_ping_arrives(
+    c: &Client,
+    e: &Evt,
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let frames = evt_stream(
+        c,
+        &e.topic,
+        &[],
+        |fs| evt_has(fs, "after"),
+        || {
+            publish()?;
+            let open = publish_list_body(&serde_json::json!(["public"]));
+            let json = [("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{}", e.topic), &json, Some(open.as_bytes()))?)?;
+            status(&evt_publish(c, e, "after", "{}")?, 200).map_err(|x| format!("control: a public topic: {x}"))
+        },
+    )?;
+    if !evt_has(&frames, "after") {
+        return Err("the event published to the opened topic never arrived, so the stream proves nothing".into());
+    }
+    Ok(evt_has(&frames, "ping"))
+}
+
+/// The `publish` list of an object's `$policy`: who may publish to its topic. A server's default is its own, so it is read
+/// from the effective policy and never assumed.
+fn publish_policy_checks(r: &mut Runner, has_js: bool) {
+    let json = [("content-type", "application/json")];
+    if gate(r, "OPT/EVENT-PUBLISH-LIST-DEFAULT", PUBLISH_POLICY)
+        && gate(r, "OPT/EVENT-PUBLISH-LIST-DEFAULT", "object-policy-read")
+        && js_gate(r, has_js, "OPT/EVENT-PUBLISH-LIST-DEFAULT", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-PUBLISH-LIST-DEFAULT", Level::Optional("event-publish-policy"), |c| {
+            let e = evt_setup(c, "confpld")?;
+            let got = c.send("GET", &format!("/act/{}?meta=policy", e.topic), &[], None)?;
+            status(&got, 200)?;
+            let view: serde_json::Value = serde_json::from_str(&got.body).map_err(|x| x.to_string())?;
+            let list = view["publish"].as_array().filter(|l| !l.is_empty()).ok_or_else(|| {
+                format!(
+                    "the effective policy of an object without a list must name the default: {}",
+                    truncate(&got.body)
+                )
+            })?;
+            let owner = view["owner"].as_str().unwrap_or("anonymous");
+            let Some(admits) = publish_list_admits_owner(list, owner) else {
+                return Err(format!("{UNAVAILABLE}the runner cannot judge this server's default list: {list:?}"));
+            };
+            let arrived = publish_list_ping_arrives(c, &e, || {
+                let resp = evt_publish(c, &e, "ping", "{}")?;
+                let judged = if admits { status(&resp, 200) } else { evt_refused(&resp, 403, "forbidden") };
+                judged.map_err(|x| format!("the owner's publish under the default {list:?}: {x}"))
+            })?;
+            if arrived != admits {
+                return Err(format!("the default {list:?} admits the owner: {admits}; the event arrived: {arrived}"));
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/EVENT-PUBLISH-LIST-REFUSES", PUBLISH_POLICY)
+        && js_gate(r, has_js, "OPT/EVENT-PUBLISH-LIST-REFUSES", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-PUBLISH-LIST-REFUSES", Level::Optional("event-publish-policy"), |c| {
+            let e = evt_setup(c, "confplr")?;
+            let nobody = publish_list_body(&serde_json::json!([format!("sub:nobody-{}", run_uid())]));
+            stored(&c.send("PUT", &format!("/act/{}", e.topic), &json, Some(nobody.as_bytes()))?)?;
+            let arrived = publish_list_ping_arrives(c, &e, || {
+                evt_refused(&evt_publish(c, &e, "ping", "{}")?, 403, "forbidden")
+                    .map_err(|x| format!("a publish the list does not admit: {x}"))
+            })?;
+            if arrived {
+                return Err("a refused publish was delivered".into());
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/EVENT-PUBLISH-LIST-FORM", PUBLISH_POLICY) {
+        r.run("OPT/EVENT-PUBLISH-LIST-FORM", Level::Optional("event-publish-policy"), |c| {
+            let ns = format!("confplf{}", run_uid());
+            let subs = |n: usize| serde_json::json!((0..n).map(|i| format!("sub:u{i}")).collect::<Vec<_>>());
+            let route = "confplf/{id}:pub";
+            for (i, list) in [subs(64), serde_json::json!([{"code": "owner", "verb": route}])].iter().enumerate() {
+                let put =
+                    c.send("PUT", &format!("/act/{ns}/ok{i}"), &json, Some(publish_list_body(list).as_bytes()))?;
+                stored(&put).map_err(|x| format!("control: a list of the right form: {x}"))?;
+            }
+            let code_in_read = serde_json::json!({"k": "v", "$policy": {"read": ["code:owner"]}}).to_string();
+            let refused = [
+                ("an empty list", publish_list_body(&serde_json::json!([]))),
+                ("65 entries", publish_list_body(&subs(65))),
+                ("a route without its author", publish_list_body(&serde_json::json!([route]))),
+                ("an entry object without 'code'", publish_list_body(&serde_json::json!([{"verb": route}]))),
+                ("a 'code:' entry in 'read'", code_in_read),
+            ];
+            for (what, body) in &refused {
+                let put = c.send("PUT", &format!("/act/{ns}/bad"), &json, Some(body.as_bytes()))?;
+                evt_refused(&put, 400, "invalid-input").map_err(|x| format!("{what}: {x}"))?;
+                let got = c.send("GET", &format!("/act/{ns}/bad"), &[], None)?;
+                status(&got, 404).map_err(|x| format!("{what} must store nothing: {x}"))?;
+            }
+            Ok(())
+        });
+    }
+    // A server that takes the member and does not judge it tells an owner a topic is limited when it is not.
+    if r.features.contains(PUBLISH_POLICY) {
+        r.skip("OPT/EVENT-PUBLISH-LIST-UNKNOWN", "the server has the 'publish' list");
+    } else if gate(r, "OPT/EVENT-PUBLISH-LIST-UNKNOWN", "event-subscriptions")
+        && gate(r, "OPT/EVENT-PUBLISH-LIST-UNKNOWN", "object-policy")
+    {
+        r.run("OPT/EVENT-PUBLISH-LIST-UNKNOWN", Level::Optional("event-subscriptions"), |c| {
+            let ns = format!("confplu{}", run_uid());
+            let plain = br#"{"k":"v","$policy":{"read":["public"]}}"#;
+            stored(&c.send("PUT", &format!("/act/{ns}/ok"), &json, Some(plain))?)
+                .map_err(|x| format!("control: a policy without the member: {x}"))?;
+            let body = publish_list_body(&serde_json::json!(["owner"]));
+            let put = c.send("PUT", &format!("/act/{ns}/bad"), &json, Some(body.as_bytes()))?;
+            status(&put, 400).map_err(|x| format!("a list the server does not judge: {x}"))?;
+            status(&c.send("GET", &format!("/act/{ns}/bad"), &[], None)?, 404)
+                .map_err(|x| format!("the refused policy must store nothing: {x}"))
+        });
+    }
+}
+
 /// Core "API root", "A leading / in a name": a route or object path a server is given with one leading '/' is the
 /// name without it, a second '/' is refused, and nothing stored or returned carries one. These are the places no
 /// other check reaches; the listing and query prefix, the `readers:` path and the write-scope member are pinned in
@@ -5540,6 +5694,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Event integrity: reserved names, the name and payload rules, the `$publisher` stamp on the
     // stream and in subscription deliveries. Most probes are JS source, so they need that tier.
     event_integrity_checks(r, disc.body.contains("text/javascript"));
+    publish_policy_checks(r, disc.body.contains("text/javascript"));
     leading_slash_checks(r, disc.body.contains("text/javascript"));
     mcp_tool_checks(r, disc.body.contains("text/javascript"));
 

@@ -593,6 +593,10 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/EVENT-ONDELETE-TOPIC-GATE",
     "OPT/EVENT-PAYLOAD-OBJECT",
     "OPT/EVENT-PUBLISH",
+    "OPT/EVENT-PUBLISH-LIST-DEFAULT",
+    "OPT/EVENT-PUBLISH-LIST-FORM",
+    "OPT/EVENT-PUBLISH-LIST-REFUSES",
+    "OPT/EVENT-PUBLISH-LIST-UNKNOWN",
     "OPT/EVENT-PUBLISHER-ESCAPE",
     "OPT/EVENT-PUBLISHER-SSE",
     "OPT/EVENT-PUBLISHER-VERB-SSE",
@@ -1102,11 +1106,15 @@ fn core_tokens_and_token_gating() {
 
 // ---- restactd-defined checks (behaviour no draft defines yet) ---------------------------------
 
-const RESTACTD_ROWS: [(&str, &str); 5] = [
+const RESTACTD_ROWS: [(&str, &str); 9] = [
     ("OPT/ADMIN-RESET-01", "admin-reset"),
     ("OPT/DATAPROP-KEPT-01", "data-properties"),
     ("OPT/OBJBIND-KEPT-RULE", "object-binding"),
     ("OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions"),
+    ("OPT/EVENT-PUBLISH-LIST-DEFAULT", "event-publish-policy"),
+    ("OPT/EVENT-PUBLISH-LIST-FORM", "event-publish-policy"),
+    ("OPT/EVENT-PUBLISH-LIST-REFUSES", "event-publish-policy"),
+    ("OPT/EVENT-PUBLISH-LIST-UNKNOWN", "event-publish-policy"),
     ("OPT/OPS-LIST-01", "operations-listing"),
 ];
 

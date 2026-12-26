@@ -410,6 +410,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-ONDELETE-TOPIC-GATE" Restactd "event-subscriptions";
     "OPT/EVENT-PAYLOAD-OBJECT" Events "Publishing events";
     "OPT/EVENT-PUBLISH" Events "Publishing events";
+    "OPT/EVENT-PUBLISH-LIST-DEFAULT" Restactd "event-publish-policy";
+    "OPT/EVENT-PUBLISH-LIST-FORM" Restactd "event-publish-policy";
+    "OPT/EVENT-PUBLISH-LIST-REFUSES" Restactd "event-publish-policy";
+    "OPT/EVENT-PUBLISH-LIST-UNKNOWN" Restactd "event-publish-policy";
     "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
