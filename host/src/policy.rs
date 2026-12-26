@@ -767,7 +767,37 @@ pub struct PublishList {
     pub publishers: Vec<Publisher>,
 }
 
+/// A running verb, as a publish list judges it (ADR-0223 D2 to D4).
+#[derive(Clone, Debug)]
+pub(crate) struct Publishing {
+    /// The principal the frame runs as.
+    pub principal: Principal,
+    /// The owner of the running definition.
+    pub verb_owner: String,
+    /// That owner wrote the running code. Never true for a native verb.
+    pub owner_written: bool,
+    /// The route the running definition is deployed at, in canonical spelling.
+    pub route: String,
+}
+
 impl PublishList {
+    /// Does an entry admit `who`, where `owner` and `attrs` are the governing record's (ADR-0223 D2 to D6)?
+    pub(crate) fn admits(&self, who: &Publishing, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
+        let principal = |m: &Subject| m.matches_ctx(&who.principal, owner, attrs);
+        self.publishers.iter().any(|entry| match entry {
+            Publisher::Principal(m) => principal(m),
+            Publisher::Code { author, verb, principal: runs_as } => {
+                who.owner_written
+                    && match author {
+                        CodeAuthor::Owner => who.verb_owner == owner,
+                        CodeAuthor::Sub(id) => who.verb_owner == *id,
+                    }
+                    && verb.as_ref().is_none_or(|v| *v == who.route)
+                    && runs_as.as_ref().is_none_or(principal)
+            }
+        })
+    }
+
     /// The one validator, for `$policy.publish` and the host default alike. A refusal names the entry's place.
     pub fn from_value(v: &serde_json::Value) -> Result<Self, String> {
         let items = v.as_array().ok_or("publish must be a list")?;

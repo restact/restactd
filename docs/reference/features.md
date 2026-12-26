@@ -108,6 +108,7 @@ for the feature registry.
 |---|---|---|---|
 | `lifecycle-hooks` | A committed `PUT` or `DELETE` runs the object's `onCreate`, `onChange` or `onDelete` verb. | **default**; off with `RESTACT_LIFECYCLE_HOOKS=off` | [Lifecycle hooks](../guides/lifecycle-hooks.md) |
 | `event-subscriptions` | A verb can publish events and a client can tail a topic over Server-Sent Events. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
+| `event-publish-policy` | The owner of an object says who may publish to its topic, with the `publish` list of `$policy`. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions` | A registered subscription runs a verb when an event arrives on a topic. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
 | `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. The headers are sent only while this token is advertised, never beyond it. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |

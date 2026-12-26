@@ -191,6 +191,7 @@ pub(crate) fn override_options(dv: &DeployedVerb, copy: &OverrideWrite) -> Deplo
         paused: _,
         owner_authored: _,
         code_writer: _,
+        anonymous_code: _,
         code_fault: _,
         native: _,
     } = dv;
@@ -1599,6 +1600,12 @@ impl WasmtimeExecutor {
             }
         }
         owners
+    }
+
+    /// A worker's second look (ADR-0223 D9): after its commits, drop each queued event that what is stored
+    /// now refuses.
+    pub(crate) fn judge_held_publishes(&self) {
+        self.ctx.event_bus.retain_held(|topic, who| self.ctx.check_publish(topic, who, false).is_ok());
     }
 
     /// Hook usage recorded by a worker's ledger, drained (see `Quotas::for_worker`).

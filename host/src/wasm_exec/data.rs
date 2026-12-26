@@ -10,7 +10,7 @@ use super::governor_hold::MetHidden;
 use super::*;
 mod inherit_pass;
 use crate::ancestry_guard::CreateOrigin;
-use crate::policy::{Decision, Subject};
+use crate::policy::{Decision, Publishing, Subject};
 use crate::site_checks::judge::{PageChecks, RowVerdict};
 use crate::store::AttrsExt;
 use crate::telemetry::facade::TARGET_MGMT;
@@ -5866,6 +5866,66 @@ impl ExecCtx {
         }
     }
 
+    /// May `who` publish to `topic`? The one decision for every verb's event, on the record stored now
+    /// (ADR-0223 D2 to D8). `creating` says the frame is creating the object and has not stored it. `Ok(true)`
+    /// says nothing was stored, so an event that waits for the commit is judged again after it.
+    pub(crate) fn check_publish(
+        &self,
+        topic: &str,
+        who: &Publishing,
+        creating: bool,
+    ) -> std::result::Result<bool, InvokeError> {
+        let span = crate::telemetry::facade::policy_span();
+        let _entered = span.enter();
+        let verdict = self
+            .store
+            .get_attrs(topic)
+            .map_err(|e| store_fault(topic, "read", &e))
+            .and_then(|attrs| self.publish_verdict(topic, &attrs, who, creating).map(|()| attrs.is_empty()));
+        match &verdict {
+            Ok(_) => crate::telemetry::facade::record_policy_allow(&span),
+            Err(_) => {
+                crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy)
+            }
+        }
+        verdict
+    }
+
+    /// [`Self::check_publish`] over `attrs`, the record at `topic`, or an empty one.
+    fn publish_verdict(
+        &self,
+        topic: &str,
+        attrs: &crate::store::Attrs,
+        who: &Publishing,
+        creating: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        let unreadable = || InvokeError::Unavailable("the governing policy could not be resolved".to_string());
+        let effective = self.effective_object_policy_checked(topic, attrs).map_err(|_| unreadable())?;
+        let list = effective.publish_list().map_err(|_| unreadable())?;
+        let list = list.as_ref().unwrap_or(&self.publish_default);
+        // With nothing stored and no anchor the path has no owner, unless this frame is creating it (ADR-0223 D5).
+        let ownerless = attrs.is_empty() && matches!(effective.source, PolicySource::Default);
+        let owner: &str = match (ownerless, creating) {
+            (false, _) => &effective.owner,
+            (true, true) => who.principal.label(),
+            (true, false) => crate::store::UNMATCHABLE_OWNER,
+        };
+        if list.admits(who, owner, Some(&effective.ctx_attrs)) {
+            return Ok(());
+        }
+        let refused = InvokeError::Forbidden("may not publish to this topic".to_string());
+        if attrs.is_empty() {
+            return Err(if effective.allows_read(&who.principal) { refused } else { InvokeError::NotFound });
+        }
+        // A non-reader is answered as the same publish with nothing stored would be (ADR-0223 D8).
+        Err(self.hide_unreadable(&effective, attrs, &who.principal, refused, || {
+            match self.publish_verdict(topic, &crate::store::Attrs::new(), who, false) {
+                Ok(()) => InvokeError::NotFound,
+                Err(e) => e,
+            }
+        }))
+    }
+
     /// Creation-admission gate for a governed tree (ADR-0062 rule 5), extended by
     /// ADR-0085's governed-creation gate: a FIRST write (object creation) at a
     /// path under a marked anchor requires that anchor's `write` policy to admit
@@ -7594,6 +7654,7 @@ mod tests {
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
+            anonymous_code: false,
             http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,

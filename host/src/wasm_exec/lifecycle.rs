@@ -1173,6 +1173,7 @@ impl WasmtimeExecutor {
                 paused: rec.paused,
                 owner_authored: rec.owner_authored(),
                 code_writer: rec.code_writer(),
+                anonymous_code: rec.anonymous_code(),
                 code_fault,
                 native: None,
             },

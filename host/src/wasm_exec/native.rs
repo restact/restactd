@@ -669,6 +669,7 @@ fn native_definition(route: &str, spec: NativeVerbSpec, handler: NativeHandler) 
     DeployedVerb {
         owner_authored: false,
         code_writer: crate::registry::CodeWriter::NotOwner,
+        anonymous_code: false,
         http: None,
         sha256: format!("native:{route}"),
         kind: spec.kind,

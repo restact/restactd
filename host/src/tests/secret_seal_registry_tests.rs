@@ -138,6 +138,7 @@ pub(crate) fn uploaded(props: Vec<crate::policy::PropertyDef>) -> DeployedVerb {
         declared: Default::default(),
         owner_authored: false,
         code_writer: CodeWriter::NotOwner,
+        anonymous_code: false,
         http: None,
         sha256: "deadbeef".into(),
         kind: VerbKind::Action,

@@ -609,6 +609,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let unknown_outcome = marks.unknown_outcome;
         let property_refused = marks.property_refused;
         let store_fault = reply_store_fault(restore_fault, marks.store_fault, &req.root, result.is_err());
+        exec.judge_held_publishes();
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();

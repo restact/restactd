@@ -451,6 +451,7 @@ fn plant_requiring(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: Verb
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
+            anonymous_code: false,
             sha256: "entry-kind-test".to_string(),
             kind,
             limits: Limits::default(),

@@ -592,6 +592,12 @@ impl DeploymentRecord {
         }
     }
 
+    /// Does anonymous own the verb with no named principal having replaced its code (ADR-0223 D4)? An
+    /// anonymous write records no writer.
+    pub fn anonymous_code(&self) -> bool {
+        self.owner == "anonymous" && self.code_written_by.is_none()
+    }
+
     /// Did the record's owner write its code, its declarations and its data-property declarations
     /// (ADR-0191 D7)? A missing writer is another principal's.
     pub fn owner_authored(&self) -> bool {
