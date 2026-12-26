@@ -233,13 +233,15 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
 /// Replace a root `$ref` with the members of the definition it leads to. The bridge adds its own
 /// arguments (`__path`, `__query`) at the root, and a definition with `additionalProperties: false`
 /// behind a reference would forbid them. The reference stays where a copy would change the meaning:
-/// a constraint beside it, or an identifier in the definition, which a copy would declare twice.
+/// a constraint beside it, or an identifier in the definition, which a copy could declare twice or lose.
+/// `$schema` is never copied: the root keeps the dialect that MCP assumes.
 ///
 /// Call it only on a schema that `resolved_schema_is_object` accepted: that check rules out a cycle.
 fn definition_at_root(resolved: Value) -> Value {
     // `type` constrains, but the definition is an object and so is every tool input.
-    const COPIED_BESIDE: [&str; 13] = [
+    const ALLOWED_BESIDE: [&str; 14] = [
         "$ref",
+        "$schema",
         "$defs",
         "$comment",
         "type",
@@ -262,12 +264,12 @@ fn definition_at_root(resolved: Value) -> Value {
         let Some(component) = pointer.strip_prefix("/$defs/").and_then(|rest| rest.split('/').next()) else {
             return resolved;
         };
-        if members.keys().any(|key| !COPIED_BESIDE.contains(&key.as_str()) && !key.starts_with("x-"))
+        if members.keys().any(|key| !ALLOWED_BESIDE.contains(&key.as_str()) && !key.starts_with("x-"))
             || resolved.get("$defs").and_then(|defs| defs.get(component)).is_some_and(holds_identifier)
         {
             return resolved;
         }
-        for (key, value) in members.iter().filter(|(key, _)| !matches!(key.as_str(), "$ref" | "$defs")) {
+        for (key, value) in members.iter().filter(|(key, _)| !matches!(key.as_str(), "$ref" | "$defs" | "$schema")) {
             root.entry(key.clone()).or_insert_with(|| value.clone());
         }
         components.push(component.to_string());
@@ -1080,7 +1082,11 @@ mod tests {
                     "Hold": {"properties": {"body": {"type": "object", "title": "inner"}}},
                     "Draft7": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object"},
                     "NamedId": {"type": "object", "properties": {"$id": {"type": "string"}}},
+                    "Chain": {"type": "object", "properties": {"next": {
+                        "anyOf": [{"$ref": "#/components/schemas/Chain"}, {"type": "null"}]
+                    }}},
                     "Id": {"$id": "https://example.com/id", "type": "object"},
+                    "InList": {"type": "object", "allOf": [{"$anchor": "part"}]},
                     "Anchor": {"type": "object", "properties": {"leaf": {"$anchor": "leaf"}}},
                     "Dynamic": {"type": "object", "$defs": {"T": {"$dynamicAnchor": "T"}}},
                     "DynamicRef": {"type": "object", "properties": {"t": {"$dynamicRef": "#T"}}}
@@ -1119,12 +1125,20 @@ mod tests {
         assert!(node["$defs"]["Node"].is_object(), "another definition still refers to it: {node}");
         assert_eq!(input(to("Hold/properties/body")), serde_json::json!({"type": "object", "title": "inner"}));
         assert_eq!(input(to("Draft7")), serde_json::json!({"type": "object"}), "a copy keeps the root's dialect");
+        let mut dialect = to("Draft7");
+        dialect["$schema"] = serde_json::json!("https://json-schema.org/draft/2020-12/schema");
+        assert_eq!(
+            input(dialect),
+            serde_json::json!({"type": "object"}),
+            "a dialect beside the reference is no constraint"
+        );
+        assert!(input(to("Chain"))["$defs"]["Chain"].is_object(), "a reference in a list counts as a use");
         assert!(input(to("NamedId"))["properties"]["$id"].is_object());
 
         // Copying these would change what the schema means, so the reference stays.
         let mut beside = to("Obj");
         beside["required"] = serde_json::json!(["b"]);
-        for kept in [beside, to("Need"), to("Id"), to("Anchor"), to("Dynamic"), to("DynamicRef")] {
+        for kept in [beside, to("Need"), to("Id"), to("InList"), to("Anchor"), to("Dynamic"), to("DynamicRef")] {
             assert!(input(kept.clone()).get("$ref").is_some(), "{kept}");
         }
     }
