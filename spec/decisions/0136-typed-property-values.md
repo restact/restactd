@@ -80,7 +80,7 @@ A string crosses the interface raw. Any other value crosses as JSON text. The `w
 Three things stay as they are:
 
 - **`query-cursor.order-value` stays `string`.** It carries the sealed page token (ADR-0071
-  amendment), not a value.
+  A1), not a value.
 - **The `query` `predicate` stays `tuple<string, string>`.** It holds a filter literal (D4).
 - **`path`, `shape*` and `get-bytes*` are untouched.**
 
@@ -318,19 +318,17 @@ No deployed verb's source has to change. The observable changes:
 ## Channel reach
 
 - **HTTP API:** typed members, `filter=` and the ETag, all string-compatible.
-- **`restact mcp` bridge:** resources relay the `GET` JSON, so no bridge code changes. One typed
-  resource cell is added to the m-suites.
-- **`plugins/`:** the cheat-sheets that say "values are strings" are updated in #816
-  (`make plugins-sync`).
+- **`restact mcp` bridge:** resources relay the `GET` JSON, so the bridge has no code for typed values.
+- **`plugins/`:** the client and builder cheat-sheets describe typed values.
 
 ## Residual risk
 
 1. The ECMAScript number layout is subtle, and a bug would split ETag and CAS equality from a
    second implementation. The RFC vectors mitigate this.
-2. Whether the locked rmcp 3.5.1 unifies `preserve_order` is unverified (3.2.0 enables only
-   schemars' `chrono04`). This is harmless, because the canonicalizer sorts keys itself.
+2. Whether a dependency turns on `serde_json`'s `preserve_order` does not matter, because the
+   canonicalizer sorts keys itself.
 3. Host-side parsing is not fuel-metered. It is bounded by the 1 MiB object cap, a nesting depth of
-   128 and the body limits.
+   64 (D6) and the body limits.
 4. Mixed-type properties during adoption (D7 row 4) are an application hazard the host cannot see.
 
 ## References

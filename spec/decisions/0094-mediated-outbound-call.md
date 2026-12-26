@@ -20,7 +20,7 @@ summary: >-
   returns no value. Webhook verification, at a delivery and at the deploy-time check, also calls `resolve()`
   ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)), and `SecretValue` lives in `secrets.rs`.
 - Anchors: the labels **A1–A6** (refinements to D2.1, D4.4, D1 rule 3, D6, scope and D1
-  respectively; code cites A*N* as "amendment item N"), **OQ5** (the connector prefix) and the scrub-hardening labels in D7.1 are cited
+  respectively), **OQ5** (the connector prefix) and the scrub-hardening labels in D7.1 are cited
   from `host/src/egress.rs`; they are stable names, not a history.
 
 ## Context

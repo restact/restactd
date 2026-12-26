@@ -20,8 +20,7 @@ prefix-squatting residual, ADR-0031 §4 "Not covered", ADR-0030 (coupled `DELETE
 
 Feature token: `ancestor-creation-guard` (provisional name), advertised exactly when the guard is
 on (D5). Command: `restactd audit ancestry` (D11, ADR-0124). The operator exemption reuses
-`RESTACT_ADMIN_REOWN` (D1). Sealing (D10, token `verb-sealing`) is not accepted by this ADR and
-moves to its own proposed ADR.
+`RESTACT_ADMIN_REOWN` (D1). Sealing (D10) is not accepted by this ADR.
 
 ## Context
 
@@ -78,7 +77,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
 
 ## Decisions
 
-### Phase 1: the ancestor-creation guard
+### The ancestor-creation guard
 
 - **D1 — The rule.** When the guard applies (D2), a write by principal P that would create object
   X is refused if any stored object strictly below X (path prefix `X/`) is owned by a principal
@@ -160,9 +159,9 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     - Test cells on an HS256-only host with the binding mode unset, under
       `RESTACT_ISOLATION=process`: a verb-tier `set-at` and a bound `set` above a foreign object
       each return 409, at both consistency levels.
-  - **Sites.** It applies at every creating site: the six `check_creation_gate` sites listed in
-    ADR-0085 D3 (`write_object_props_pre`, `object_put_blob`, the buffered bound `object.set`
-    commit, `persist_atomic`, `buffer_foreign_set`, `secret_mount_put`).
+  - **Sites.** It applies at every creating site: the write paths ADR-0085 D3 names, which
+    are the data plane and `set-at`, the binary write, the mount's `seal`, a buffered `set-at`, and the
+    commit of a bound `object.set` and of an atomic invocation.
   - **What counts as creating.** A creating write is one where the object had no stored state before this
     write. Each creating site computes that value once, under the object lock, as `fresh.is_empty()`. That is
     the local it already uses to stamp `$owner` and provenance (`data.rs:1279`/`:1375`, `:1462`;
@@ -280,7 +279,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   - **With policy inheritance off** no parent lock is taken: `X`'s `$policy` does not govern `X/d` then, so both objects
     stored is what creating `X` first gives. That window is residual H7b.
 
-- **D4 — The refusal.** `409` with the new `restact_code` `ancestor-claim`. The detail of every
+- **D4 — The refusal.** `409` with the `restact_code` `ancestor-claim`. The detail of every
   `ancestor-claim` refusal is exactly:
 
   > cannot create 'X': objects or verb definitions at or below it might belong to another
@@ -297,7 +296,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     `object.set` pre-check (D2).
   - The strict `object-binding` detail (`management.rs:385`) adds that creating the object may
     itself be refused with `ancestor-claim`.
-  - `restact_status` (`host/src/http_util.rs:111-211`) gains `"ancestor-claim" => 409`, with a
+  - `restact_status` (`host/src/http_util.rs`) maps `ancestor-claim` to `409`, with a
     unit test, so the data plane, a verb's propagated error, an isolation worker and the
     deploy all render the same status and code. Tested on both backends.
   - **Operator log.** One stable target, prefix `ancestor-claim:`, every field escaped per ADR-0100
@@ -318,16 +317,10 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   object-binding mode is `strict` or the server advertises
   `object-policy-inheritance` (the ADR-0110 `verb-subscriptions-read-gate` precedent).
   - **The `object-binding` advertisement.** The reference host advertises `object-binding`
-    unconditionally (`discovery.rs:96`), while its registry row (`feature-tokens.md:57`) says a
-    coupled mode is in force. That divergence is tracked as a separate issue, #388, and is resolved
-    toward the registry outside the phase-1 diff. Until it is, the companion sentence on the
-    `object-binding` row does not hold on an authenticated `implicit` host without inheritance.
+    only while a coupled mode (`strict`) is in force, as the token's registry row says.
   - **Older servers.** A client that needs the guarantee from a server that does not advertise
     `ancestor-creation-guard` can check each ancestor's creator through `?meta=provenance` where
-    `object-provenance` is advertised. This is advice, not a requirement. restact-mcp's
-    `host_features` result and its startup log flag a host that lacks the token while its
-    `service.objectBinding` is `strict`, or while it advertises
-    `object-policy-inheritance`. The flag is never keyed on the `object-binding` token. There is no
+    `object-provenance` is advertised. This is advice, not a requirement. There is no
     501 path, because a client never asks for the guard.
   - **Conformance.** A two-principal check gated on the token and on `RESTACT_TOKEN_ALICE`/`BOB`,
     which the runner already reads for `authz_checks`, plus the exemption's MUST NOT side with
@@ -430,52 +423,26 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   the stored representation (`sub_tokens.rs:11-40`, `server/dispatch.rs`). So for a reader it bypasses a
   shadow accessor entirely.
 
-### Phase 2: sealing (not accepted by this ADR)
+### Sealing (not accepted by this ADR)
 
-- **D10 — Opt-in sealing (`verb-sealing`).** Not accepted by this ADR. It moves to its own proposed
-  ADR, and none of its text goes into the phase-1 restact-specs PR. The draft text below, with
-  these points, is the intent that ADR starts from:
-  - **Interface.** A seal (reference profile `sealed=1`) is set and cleared through the deployment
-    declaration on the owner's deploy or replacement, as `runs_as=owner` is.
+- **D10 — Opt-in sealing.** The host has no sealing: no token, no `sealed` declaration and no refusal
+  code exist. Sealing would let a class owner mark a definition so that no other principal's
+  higher-precedence definition is eligible, which would make a validator or an audit hook impossible
+  to bypass on its instances. It needs its own ADR. The points that ADR starts from:
   - **Rule.** Taking the matching candidates from lowest precedence to highest, the first sealed
     one fixes its owner S. Every higher-precedence candidate owned by anyone other than S is
     ineligible, and the highest eligible one wins, so the class owner can still specialize its own
     definitions. The check at resolution is authoritative, because a seal may be added after a
-    shadow exists; the deploy-time `409 verb-sealed` tells the deployer why.
-  - **Cost.** A per-verb-name count of sealed entries keeps today's early-return walk when none
-    exist.
-  - **Interactions.** Sealing applies to verbs, accessors and hooks: it is how a class owner makes
-    a validator or an audit hook impossible to bypass on its instances. Declared
-    properties need no seal (ADR-0220). Sealing lets a class
-    owner withdraw instance customization after the fact; that is the consent given by creating
-    under the ancestor.
+    shadow exists; a refusal at deploy only tells the deployer why.
+  - **Who sets it.** Only the definition's owner, through the deployment declaration, as
+    `runs_as=owner` is. A replacement by anyone else, a replacement of the code alone and a rollback
+    preserve it.
+  - **Consent.** Sealing lets a class owner withdraw instance customization after the fact; that is
+    the consent given by creating under the ancestor. Declared properties need no seal (ADR-0220).
   - **Order.** It depends on D1, because without the guard a squatter's seal would make the hijack
     impossible to override, and on D8's order.
-  - **Off-switch.** `RESTACT_VERB_SEALING=off` withdraws the token, refuses new `sealed`
-    declarations (`501 unsupported-feature`), ignores stored seals, and boots with a warning that
-    gives the number of seals it is ignoring.
-  - **Older servers.** An older server would deploy a sealed verb unsealed and say nothing, which is
-    why the client MUST NOT below exists.
-  - **Registry.** `verb-sealing` is registered as `reserved`, if it is registered at all, until
-    phase 2 is implemented and tested.
-  - **Review inputs:** the Architect's accessor-preference and guard-only conditions (arch-12),
-    Security's phase-2 preconditions (sec-9), the AI Expert's delegated-stamping rule (ai-10), and
-    the DX Expert's question whether `RESTACT_VERB_SEALING=off` earns its place.
-
-  > **Sealed definitions (OPTIONAL, feature `verb-sealing`).** A definition's owner MAY declare it
-  > sealed. When a sealed definition matches, every definition that would otherwise take precedence
-  > over it and is owned by a different principal is ineligible, and resolution proceeds among the
-  > eligible definitions. Only the definition's owner may set or clear the seal; a replacement by
-  > anyone else, a replacement of the code alone and a rollback preserve it. A server MUST apply the
-  > rule at resolution and SHOULD also refuse at deployment a definition the rule would make
-  > ineligible (`409`, `verb-sealed`). A server that implements sealing but does not advertise the
-  > token MUST refuse a sealed declaration (`501`). A client MUST NOT request a seal from a server
-  > that does not advertise the token.
-
-  It also adds a `verb-sealed` §Errors row (409, "a sealed definition makes the deployed
-  definition ineligible"), `sealed` in the §deployment declaration list and the verb's `meta`, and
-  an x-restact descriptor field (`sealed: boolean`, a `$defs` addition). No verb-property-name row
-  is needed, because the seal is a declaration and not a property.
+  - **Older servers.** A server without the feature would deploy a sealed verb unsealed and say
+    nothing, so a client must not request a seal from a server that does not advertise it.
 
 ### Migration
 
@@ -521,13 +488,13 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     the number of other owners, what it hosts (bound verbs, hooks, declarations or an anchor) and
     the remediation call. The run ends with
     `ancestry-audit: done (<claims> claimed ancestors, <pairs> precedence changes, <orphans> orphan definitions)`.
-  - **When serving,** the host prints one boot line, counted off the serving path after the listener is bound, from the registry alone and only when N > 0: `warning: N same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them`.
+  - **When serving,** the host prints one boot line, counted off the serving path after the listener is bound, from the registry alone and only when N > 0: `warning: N same-level pattern pairs are won by the leftmost literal where literal count alone would tie or pick the other route; run restactd audit ancestry to list them`.
   - **Remediation** uses existing tools: `POST /admin/reown` on A (ADR-0111 pauses hooks and
     withdraws runs-as-owner), deleting the reaching verbs, or accepting the pair. An orphan
     definition is reowned with `subtree: true`, or with a plain reown of its anchor path, which
     also selects the deployments anchored there (D6).
   - **Test.** In `object-binding-test.sh`: exit 3 on a seeded claim, exit 0 on a clean store.
-  - **Runbook.** `docs/configuration.md` gains "Recovering from `ancestor-claim`". It covers reading
+  - **Runbook.** "Recovering from `ancestor-claim`" in `docs/operate/troubleshooting.md` covers reading
     the operator-log line (D4); the three remedies (use a different path; the descendants' owners
     delete first; or the operator creates X directly, then reowns X, not `subtree`, to the intended
     owner); reowning with `subtree: true` for orphan definitions, and D6's escape for an orphan at
@@ -645,10 +612,8 @@ binding mode ([ADR-0189](0189-remove-auto-create-binding.md)). restactd emits no
   principal created while the host was open persist, and objects created below them later accept
   them as ancestors; the audit lists them and the operator reowns them.
 - Deleting an object that has other principals' descendants cannot be undone without the operator:
-  its path cannot be re-created while they exist. `docs/configuration.md` (beside the coupled-DELETE
-  text) and the client `objects.md` say so. The same paragraph says that a coupled DELETE also
-  removes every verb bound under the object's patterns, and that the deployer redeploys them after
-  re-creating the object.
+  its path cannot be re-created while they exist. A coupled DELETE also removes every verb bound under
+  the object's patterns, and the deployer redeploys them after re-creating the object.
 - Host-internal restore, reset and replication writes are not principal creations and are not
   probed (the ADR-0085 D3 precedent).
 - A principal with K or more own objects and definitions at or below an absent X needs the operator
@@ -662,40 +627,17 @@ binding mode ([ADR-0189](0189-remove-auto-create-binding.md)). restactd emits no
 
 ## Channel reach
 
-Host-side, and the same refusal on every channel: the HTTP API, the restact-mcp bridge (Problem
-Details pass through) and the `plugins/` skills all see the same 409 and detail. Edits:
-- `docs/http-api.md`: split the 409 row by `restact_code`.
-- `docs/configuration.md`: the "Who may define a verb where" section (its "create every collection
-  root" mitigation becomes an enforced rule), the `RESTACT_ADMIN_REOWN` row with the operator
-  signal beside it, the "Recovering from `ancestor-claim`" runbook (D11, which runs
-  `restactd audit ancestry`) and the deletion note (Consequences).
-- `mcp/src/guide/authoring-core.md`: "What fails when" rows for `object-binding` and
-  `ancestor-claim`, plus "bind a forged verb to an object you own".
-- The 409 row split by `restact_code` in the client
-  `plugins/restact-client/skills/restact-http-basics/references/error-codes.md`,
-  `restact-publish-verbs/SKILL.md`, `restact-publish-verbs/references/publish-options.md` and the
-  builder `seeding-playbook.md`. The client `error-codes.md` `ancestor-claim` row reads "not
-  retryable. An automated client never retries it on a timer or poll; surface it with the path."
-  and names the next step.
-- The token row in `discovery.md`, and the client `objects.md` deletion note.
-- `authoring-core.md` and the `obj.setAt` row of `script-verb-contract.md:51` gain "a verb that
-  writes a path its caller supplies validates the path against the caller's own namespace first."
-- The DX list: the builder `app-architecture.md`, `config-cheatsheet.md`, `docs/authoring-verbs.md`,
-  `script-verb-contract.md` and `sdk-cheatsheet.md`. `docs/authoring-verbs.md`, the builder
-  `app-architecture.md` and `seeding-playbook.md`, and the client `restact-data-plane` skill gain:
-  "When more than one principal will write inside a subtree, create the container object first, as
-  the principal who should own it. The host refuses a container created after another principal's
-  children (409 `ancestor-claim`), and only the operator can override that."
-- The agent-facing `restact-data-plane` skill also says to create container objects before their
-  children and to prefer server-unique ids for children.
-- H6's sentence goes in `plugins/restact-client/skills/restact-auth-tokens/SKILL.md` and
-  `plugins/README.md`.
-- restact-mcp: the `host_features` flag (D5), route kinds resolved in D8 order
-  (`restact::route::resolve_route_kind`), the operator signal kept out of its forwarded header set (D1), and
-  an error hint for `ancestor-claim` if the bridge maps codes to hints. One assertion in
-  `cli/scripts/mcp/m7-data-blobs.sh`: `put_object` above a foreign object returns a tool result with `isError:
-  true`, never a JSON-RPC error, and both its first text line and `structuredContent.detail` contain "not
-  retryable".
+Host-side, and the same refusal on every channel: the HTTP API, the `restact mcp` bridge (Problem
+Details pass through) and the `plugins/` skills all see the same 409 and detail.
+
+- **Docs:** `docs/http-api.md` and `docs/reference/errors.md` (the 409 by `restact_code`),
+  `docs/configuration.md` (the guard, and the operator signal beside `RESTACT_ADMIN_REOWN`),
+  `docs/operate/troubleshooting.md` (the runbook) and `docs/operate/storage.md` (the audit).
+- **Plugins:** the client's `error-codes.md`, `discovery.md` and `objects.md`, and the builder's
+  `config-cheatsheet.md`.
+- **`restact mcp` bridge:** route kinds resolve in D8 order (`restact::route::resolve_route_kind`), and the
+  bridge does not forward the operator signal (D1). `cli/scripts/mcp/m7-data-blobs.sh` checks that
+  `put_object` above a foreign object returns a tool result with `isError: true`, never a JSON-RPC error.
 
 ## Residual risk
 
@@ -734,7 +676,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   sort before the first foreign one, and a creator can plant rows to amplify that difference and
   locate foreign paths by bisection. K bounds the amplification. The class is the same as the
   listing's ACL post-filter (`data.rs:845`, `:976-987`) and is tracked beside restact#291.
-- **H5, the confused deputy through shadows (D9).** Phase 1 leaves it open. A shadow action can
+- **H5, the confused deputy through shadows (D9).** This ADR leaves it open. A shadow action can
   spend a visitor's model budget; a read-only delegated grant prevents it, and is the visitor's
   mitigation (D9). A host that does not advertise `delegated-tokens` gives the visitor no such credential. The client definition pin (S5) is a follow-up issue (#390); it names the
   restact-mcp dynamic tools and the facet's `call_function` and `call_action` as first consumers, and the draft's

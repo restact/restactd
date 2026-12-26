@@ -226,7 +226,7 @@ names (ADR-0172 D5), so one deployed earlier keeps the unkeyed hash until it is 
 - **The uncatchable-stop guarantees matter on every host.** Allocation refusals and stack overflows are runner-level stops on
   restactd too, so patch 0104 and the runner's backstop (ADR-0179 D9) keep a stopped call from running on or acting through a host import.
 
-## Approval: named cost rows and controls
+## Named cost rows and controls
 
 The limits are held in `scripts/quickjs-differential-gate.sh`, gated as under Consequences. Each named row is over the
 default budget for the reason given:
@@ -293,7 +293,7 @@ Patch 0099's buffer grows by `realloc`, charged and polled per copy over 1 MiB (
   short-needle search, and for a global regexp replace with an empty replacement, whose matches unpatched QuickJS never
   charged; 2.5% on a 16-element input, where fixed per-call work dominates), except the named rows in `scripts/quickjs-differential-gate.sh`, up to 3.0%:
   `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6, `json_parse/2047` and `/2049` 2.5, `json_parse/100000`
-  2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 ([named rows](#approval-named-cost-rows-and-controls)). A row is gated on the
+  2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 ([named rows](#named-cost-rows-and-controls)). A row is gated on the
   overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses, so one layout
   moves a row's overhead by 1 to 1.5 points with no change to the code. The number of names in the runner moves the controls
   and the `json_parse` rows too, so those are measured with 32 counts of added names, 0 to 992 in steps of 32, at each

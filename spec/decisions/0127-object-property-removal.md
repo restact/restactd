@@ -11,15 +11,14 @@ summary: >-
 # ADR-0127 — Removing an object property (restactd #197)
 
 Accepted 2026-10-29 (proposed 2026-10-23). Driven by restactd #197, a migration need from
-a downstream embedder. Implemented. Amends [ADR-0023](0023-object-data-capability.md) and
+a downstream embedder. Amends [ADR-0023](0023-object-data-capability.md) and
 [ADR-0033](0033-object-capability-shape-and-set-at.md) (the `object` interface gains two functions,
 and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
 (the atomic write set carries removals).
 
-This ADR asks for standard changes, each needing the maintainer's approval: two functions added to
-`wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2), two feature tokens in the
-restact-specs registry and the `featureToken` enum of `openapi/x-restact-extension.schema.json`, and
-draft text listed under "Draft and registry changes".
+The two functions are in `wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2). The two
+feature tokens are in the feature-token registry of restact/restact and in the `featureToken` enum of
+`openapi/x-restact-extension.schema.json`. D8 names the draft sections that state the rules.
 
 ## Context
 
@@ -39,10 +38,10 @@ an `inherit` property no longer falls back to its ancestor's value or its defaul
 
 ### D1. The verb tier: `remove` and `remove-at`
 
-Two functions join the existing `object` interface. Proposed text for `wit/object.wit`:
+Two functions of the `object` interface, in `wit/object.wit`:
 
 ```wit
-    /// Remove a data property of `this` (ADR-0127, feature `object-remove`).
+    /// Remove a data property of `this` (feature `object-remove`).
     /// Afterwards it reads as a property that was never set: none, or, for an
     /// `inherit` property, the inherited value or its default. Authorized
     /// exactly as `set` of the same name. Returns an error on a write-ACL denial
@@ -54,12 +53,13 @@ Two functions join the existing `object` interface. Proposed text for `wit/objec
     /// invocation succeeds.
     remove: func(name: string) -> result<_, invocation-error>;
 
-    /// Remove a data property of ANOTHER object by path (ADR-0127, feature
+    /// Remove a data property of ANOTHER object by path (feature
     /// `object-remove`), under the same cross-object write-policy intersection
     /// as `set-at`: permitted only if the caller could have removed it through
     /// the data plane, so a verb is never a confused deputy. Like `set-at`, it
-    /// commits synchronously at the call (buffered at the `atomic-invocation`
-    /// level), and a `remove-at` of the verb's OWN bound object is equivalent
+    /// commits synchronously at the call (held until the whole invocation
+    /// succeeds at the `atomic-invocation` level, and for a verb deployed with
+    /// `http=true`), and a `remove-at` of the verb's OWN bound object is equivalent
     /// to `remove`. Returns `not-found` when no object is stored at `path`: a
     /// removal never creates one. Rejects the reserved `@`/`$` namespaces and
     /// `shared`-scoped properties.
@@ -110,9 +110,6 @@ on what is stored for a caller who lacks authority. The write scope is decided b
 every refusal that does not depend on stored state ([ADR-0023](0023-object-data-capability.md) A4 and
 the draft's non-reader rule), so a scoped call cannot use a removal to learn whether an object outside
 its scope exists.
-
-The WIT doc comments land without the "ADR-0127, " prefix shown above, since `wit/` carries no
-ADR ids.
 
 **Not included: `remove-at-if`.** No consumer asked for a conditional removal, and both #197 cases
 are one-time migrations. It would be refused at `atomic-invocation` as `set-at-if` is, for the same
@@ -171,7 +168,7 @@ On a server advertising `put-null-removes`, a member whose value is JSON `null` 
 The registry's rule is one token per independently observable behaviour. A server can have one
 without the other (a data plane with no verb tier, or the reverse), and each has precedent as a
 pair: `binary-values` with `object-binary`, `object-query` with `verb-object-query`, and
-`atomic-conditional` with `object-cas`. The names are proposals for the registry PR.
+`atomic-conditional` with `object-cas`.
 
 The reference host advertises both unconditionally, with no environment variable, as it does
 `object-self-path`; the off-switch is the token's absence. Removal grants nothing beyond `set`. A
@@ -187,12 +184,12 @@ and the rule `llm` follows ([ADR-0095](0095-typed-connectors-llm.md) D8). The re
 
 A verb that declares `object-remove` in its descriptor's `requiresFeatures` is a separate case.
 Draft §Conformance and Feature Discovery has a host that cannot meet a declared requirement refuse
-to deploy or invoke the verb, and it SHOULD answer `501` `unsupported-feature`. That rule is unchanged here; the reference host
-does not read `requiresFeatures` today. Clients and the SDK gate on the token.
+to deploy or invoke the verb, and it SHOULD answer `501` `unsupported-feature`. The reference host does so for a
+token it does not advertise, at the deploy and at the run. Clients and the SDK gate on the token.
 
-A host without `put-null-removes` answers a `null` member with `400`. The draft should
-also forbid storing a `null` member as a value on any server, since coercing `null` to a string is
-how a key like `secretRef: "null"` comes to exist.
+A host without `put-null-removes` answers a `null` member with `400`. The draft also forbids storing a
+`null` member as a value on any server, since coercing `null` to a string is how a key like
+`secretRef: "null"` comes to exist.
 
 ### D4. `$policy` removal
 
@@ -217,7 +214,7 @@ removal would make an object the host would not have let anyone create:
 - a secrets-mount path: `422` `invalid-input`. A policy-less slot is the exposed legacy state that
   ADR-0087 D6 item 6 repairs on the owner's next value write;
 - a path under the connector prefix: the born-governed refusal of
-  [ADR-0094](0094-mediated-outbound-call.md) (amendment item 6), the same answer a creating write
+  [ADR-0094](0094-mediated-outbound-call.md) (D1), the same answer a creating write
   without a `$policy` gets there;
 - on a host with governed creation, a path no governing anchor reaches: the governed-creation `403`
   of ADR-0085.
@@ -259,7 +256,9 @@ A removal joins the invocation's write set like a `set` of the same name.
   is re-checked against fresh state under the object's write lock. One that a racing `$policy`
   change now refuses is dropped with a warning, and the other names commit. One that a declared
   property's `final` or `acl` now refuses ends the call with `409` `property-final` or `403`
-  `forbidden`, and none of the frame's buffered writes commit. A foreign `remove-at` commits
+  `forbidden`, and none of the frame's buffered writes commit. One whose property moved between
+  `instance` and `shared` during the call ends it with `503` `unavailable`, again with nothing
+  buffered committed. A foreign `remove-at` commits
   synchronously at the call, under the same lock `set-at` takes (and the cross-node lock of
   [ADR-0072](0072-cross-process-write-coordination.md) on PostgreSQL), and survives a later trap.
 - **HTTP verbs.** An HTTP verb's removals are buffered and discarded with its other writes
@@ -328,33 +327,19 @@ An effective removal is a change.
 - The script-visible surface: rows in `sdk/bindings.json` and the stubs in `sdk/js/restact.d.ts`,
   `sdk/python/restact.pyi` and `sdk/python/__builtins__.pyi` (`make check-verb-types`); committed
   example bindings regenerated (`make check-bindings`).
-- Native verbs: `NativeCtx` (`host/src/wasm_exec/native.rs`) gains `remove` and `remove_at`, so an
+- Native verbs: `NativeCtx` (`host/src/wasm_exec/native.rs`) has `remove` and `remove_at`, so an
   embedder's verbs have the same primitive. This is a Rust API addition, not a standard change.
 
-### D8. Draft and registry changes
+### D8. Where the Standard says it
 
-A separate restact-specs PR, after this ADR is accepted:
-
-1. `registries/feature-tokens.md`: rows for `object-remove` and `put-null-removes`.
-2. `registries/capability-interfaces.md`: the `rest-act:plugin/object` row adds `remove` and
-   `remove-at`.
-3. §Object Data Access: bullets for `remove` and `remove-at` (D1's order of checks, `not-found` on a
-   missing object, the `object-remove` token, and the `403` `disallowed-import` refusal of D3 by a
-   server with `object-data-access` but without `object-remove`).
-4. §Declared Data Properties: the definition of `final` covers "a write to a value that is already
-   set". Extend it to a removal of a value that is already set, so the `property-final` `409` for a
-   removal has a normative source.
-5. §Refusing a caller who may not read: add `remove` and `remove-at` to the covered writes, and give
-   their free-path answer as `not-found`, since a removal never creates.
-6. §Object data (the noun) and §Native representation: D2's `null` rule under `put-null-removes`,
-   including the `$policy` and `$owner` cases, and a rule that no server stores a `null` member as a
-   value.
-7. The WIT appendix: the `object` function list adds `remove` and `remove-at`.
-8. §Consistency and §Publishing events: a removal is part of the write set, and an effective one is
-   a change (`onChange`).
-
-In this repository, the `featureToken` enum in `openapi/x-restact-extension.schema.json` gains both
-tokens (a standard change), then `python3 openapi/scripts/validate.py`.
+- **Objects draft.** "Object Data Access" has `remove` and `remove-at`, D1's order of checks and the
+  `disallowed-import` refusal of a server without `object-remove`. "Declared Data Properties" has D2's
+  `null` rule, the `$policy` and `$owner` cases, and `final` covering a removal of a value that is set. The
+  non-reader rule covers both functions and gives `not-found` as their answer at a free path.
+- **Core draft.** No server stores a `null` member as a value.
+- **Events draft.** An effective removal is a change of the object.
+- **Registries.** `feature-tokens.md` has `object-remove` and `put-null-removes`, and
+  `capability-interfaces.md` names both functions in the `rest-act:plugin/object` row.
 
 ## Alternatives considered
 
@@ -385,74 +370,33 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 
 ## Consequences
 
-- The embedder's migrations can strip `secretRef` and the stale `nextLedgerSeq` once a host
-  advertises the tokens, closing both #197 cases downstream.
-- `final` gains a sharper meaning: a set `final` property cannot be blanked or removed.
-- A client that sent `null` and relied on the `400` now changes data on a host with the token.
-  restactd has no deployments, so no compatibility mode is kept.
+- The embedder's migrations can strip `secretRef` and the stale `nextLedgerSeq` on a host that
+  advertises the tokens, which covers both #197 cases.
+- `final` covers removal: a set `final` property cannot be blanked or removed.
+- A client that sends `null` and relies on the `400` changes data on a host with the token. There is no
+  compatibility mode.
 - The commit code carries a tombstone set beside the written-name set, in both the bound buffer and
   the foreign buffer. That is the main implementation cost.
 
 ## Channel reach
 
 - **HTTP API:** D2 on `PUT /act/<obj>`, and D1 through any deployed verb.
-- **restact-mcp bridge:** `put_object` passes `value` through unchanged (`cli/src/mcp/tools.rs:1170`),
-  so `null` reaches the host; its description (`:1086`, "String-valued properties") gains the rule,
-  and `cli/src/mcp/guide/authoring-js.md` and `authoring-core.md` list the new methods.
-- **`restact` CLI:** `put_object` (`cli/src/host.rs:869`) passes the JSON through; docs only.
+- **`restact mcp` bridge:** `put_object` passes `value` through unchanged, so `null` reaches the host, and
+  its tool description states the rule. `cli/src/mcp/guide/authoring-js.md` lists the verb methods.
+- **`restact` CLI:** passes the JSON through.
 - **Plugins:** `restact-client`'s `restact-data-plane/references/objects.md` and
   `restact-publish-verbs/references/script-verb-contract.md`; `restact-builder`'s
   `restact-rust-verb-sdk` skill and `sdk-cheatsheet.md`, and `restact-embed-host`'s
-  `hostbuilder.md`. Then `make plugins-sync` and `make plugins-check`.
+  `hostbuilder.md`.
 - **Docs:** `docs/http-api.md`, `docs/guides/object-data.md`, `docs/guides/javascript.md`,
   `docs/guides/python.md`, `docs/guides/rust.md`, `docs/authoring-verbs.md`,
   `docs/reference/wit.md`, `docs/reference/features.md`.
 
 ## Testing
 
-Tests come first and run on both executor backends and every store, with the PostgreSQL leg for
-the store and cross-node cases.
-
-- **Authority.** Refused without the `write` grant, by a declared write ACL, and for a
-  `shared`-scoped property. A set `final` property gives `property-final`; an unset one is removed
-  with no effect. `"$owner": null` gives `400`. A function verb gets `forbidden-side-effect` and
-  nothing changes. Reserved and mount-reserved names are refused at the verb tier.
-- **`$policy`.** An owner removes an ungoverned object's policy and an anonymous read then succeeds
-  under the default. A governed descendant's removal needs the anchor owner; a marked anchor's needs
-  its own owner and ungoverns its policy-less descendants. D4's three refusals hold, and an
-  all-`null` `PUT` at a free secrets-mount path creates a birth-stamped slot.
-- **Non-reader.** `remove-at` on an existing object the caller may neither read nor write gives the
-  status, code and message of a free path (`not-found`); a `null` `PUT` gets the creation answer.
-- **Consistency.** Default level: a buffered `remove` is discarded on a trap and a foreign
-  `remove-at` survives it. `atomic-invocation`: bound and foreign removals commit or discard
-  together and count toward the 32-path cap. A racing `$policy` change drops one name with a warning;
-  a declared `final` or `acl` that now refuses ends the call; a commit with no effective change
-  leaves no provenance, event or hook. Read-your-writes,
-  including an `inherit` fallback; set-then-remove and remove-then-set; set-then-remove on a fresh
-  object creates nothing.
-- **Data plane and lifecycle.** `null` mixed with sets is one stamp, one event, one hook; `null` for
-  an absent property behaves as `PUT {}`; an all-`null` `PUT` on a free path creates an empty owned
-  object. An effective removal fires `onChange` only and changes the `ETag`; removing the last data
-  member leaves the object readable. A removal survives a restart on Fs and PostgreSQL and is seen
-  on another PostgreSQL node.
-- **Where.** Unit tests beside the object-capability tests; a new black-box group in `scripts/cas-test.sh` (HS256
-  auth, JS and Python probes); `spike-smoke.sh` assertions for `null`; conformance checks gated on
-  each token (JS probes `SKIP` without a source tier, as `CORE/METH-06` does); one `mcp/scripts`
-  check; `make check-verb-types check-sdk-wit check-bindings`.
-
-## Implementation plan
-
-Each task starts with test-engineer's failing tests and ends with code-reviewer.
-
-1. **Approval.** The maintainer approves this ADR, D1's WIT text, both tokens and the restact-specs PR (D8).
-2. **Data plane.** `host/src/data_plane.rs` (the `PUT` loop), `write_object_props_held` in
-   `host/src/wasm_exec/data.rs` (removals, D4), the `put-null-removes` token, the schema enum.
-3. **Verb tier.** `wit/object.wit`, the linker, the `ObjData` and foreign-buffer tombstones and both
-   commit paths in `host/src/wasm_exec.rs`, `NativeCtx`, the `object-remove` token.
-4. **Runners and SDK.** Both runners, `sdk/rust`, `sdk/js`, `sdk/python`, `sdk/bindings.json`, and
-   regenerated example bindings.
-5. **Conformance**, then **bridge** (mcp-engineer: the `put_object` description), then **docs**
-   (docs-keeper: Channel reach, `make plugins-sync plugins-check`).
+The tests are `object_remove_tests.rs` (the verb tier) and `put_null_tests.rs` (the data plane) in
+`host/src/tests/`, the property-removal groups of `scripts/cas-test.sh`, `scripts/spike-smoke.sh`, and the conformance checks `OPT/PUTNULL-*` and
+`OPT/OBJREMOVE-*`, each gated on its token.
 
 ## Residual risk
 

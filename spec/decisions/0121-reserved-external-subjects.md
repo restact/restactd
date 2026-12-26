@@ -247,16 +247,16 @@ minting code has a reason to emit one. This is the only rule of this ADR that HS
 
 ## Consequences
 
-- `host/src/edge_auth.rs`: `reserve_subject` takes the mechanism and the rules; `reserved_subject_refused`
-  becomes a classifier returning the refusal class. `AppState` holds the parsed rules. `serve()` parses
-  both variables and merges the builder's entries; a parse error is boot-fatal. `HostBuilder` gains
+- `host/src/edge_auth.rs`: `reserve_subject` takes the mechanism, and `SubjectRules::classify` (`auth.rs`)
+  returns the refusal class. `AppState` holds the parsed rules. `serve()` parses
+  both variables and merges the builder's entries; a parse error is boot-fatal. `HostBuilder` has
   `reserve_subject_prefix`. The parsers live in `auth.rs` next to `TrustedHeaders`, as pure functions.
 - In-process and process isolation behave the same because only the parent authenticates. The refusal
   happens before any store access, so Mem, Fs and PostgreSQL behave the same, and D7 removes one
   existing divergence between them.
 - A deployment whose IdP issues colon subjects gets `401` for every such user until it sets
   `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`. The boot line and the per-request warning name the variable.
-- ADR-0026's "flat subject namespace" trade-off is partly enforced in code from here on: reserved
+- ADR-0026's "flat subject namespace" trade-off is partly enforced in code: reserved
   namespaces and colon- or whitespace-bearing subjects are closed to external sources. Plain
   overlapping names (`alice` from both OIDC and HS256) still rely on the deployment rule. ADR-0052 §3
   lists four `HostBuilder` methods.
@@ -264,14 +264,9 @@ minting code has a reason to emit one. This is the only rule of this ADR that HS
   an `agent:` subject is a legitimate operator act, since the agent authenticates over HS256.
 - Standard impact: none. The draft names subjects only in the `client:` reservation (ADR-0109 D8) and
   in saying the anonymous principal has no `sub`; it specifies no authentication mechanism and no
-  subject syntax. An informative Security Considerations note about mixing identity sources could be
-  offered to restact-specs later; this ADR does not need it.
-- Docs: `docs/configuration.md` §"Authentication & authorization"
-  gets two rows, D7 in the `RESTACT_JWT_SECRET` row, the "One identity source per subject namespace"
-  note rewritten around D3 and D4 with the colon issuers listed, and a line in the trusted-header
-  caveat. The two variables go into the restact-builder `config-cheatsheet.md` (re-bless with
-  `./plugins/tools/sync-vendored.sh --update-lock`). The root `CLAUDE.md` postures list gains a bullet
-  for D4.
+  subject syntax.
+- `docs/configuration.md` has both variables, and its "One identity source per subject namespace" note
+  lists the issuers that put a colon in `sub`.
 
 ### Downstream
 

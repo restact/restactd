@@ -156,11 +156,11 @@ stored policy alone.
 
 ### D3 — Existence: two tests, decided under the target's write lock (conjunct (a), tightened)
 
-Both tests are decided inside `write_object_props_pre`'s existing `with_locks(&[object_path])`
-critical section, against the freshly reloaded attrs — the same place
-`was_created` is decided today.
+Both tests are decided inside `write_object_props_held`, which runs
+under the lock on the object path, against the freshly reloaded attrs — the same place
+`was_created` is decided.
 
-1. **The path holds no stored data.** The notion is `write_object_props_pre`'s `was_created =
+1. **The path holds no stored data.** The notion is `write_object_props_held`'s `was_created =
    fresh.is_empty()`
    which the host's own comment calls *"the same notion of
    existence the object listing (`GET /act`) uses"* — **not** `check_creation_gate`'s
@@ -197,12 +197,12 @@ a governing anchor: the anchor's `write` policy must admit the frame's principal
 existing 403/404 oracle split unchanged. An owner who is not in their own anchor's `write` list is
 refused here, exactly as their client `PUT` would be. Ordering is D2 → D3 → D4 → the write: the
 manage authority is decided before existence so that an unauthorized principal receives the
-authorization refusal and never an existence oracle (the same reason `write_object_props_pre`
+authorization refusal and never an existence oracle (the same reason `write_object_props_held`
 places the connector birth refusal after its authorization gates).
 
 ### D5 — The template: B0, marked, host-serialized
 
-The host builds the record and writes it through `write_object_props_pre` as the frame's
+The host builds the record and writes it through `write_object_props_held` as the frame's
 principal, in the creating write, so `$owner` is stamped by first-writer-owns to that principal:
 
 ```text
@@ -235,7 +235,7 @@ are named); `prop:<name>` admits when the anchor's stored `<name>` equals `S` (t
 author chose that rule, and a writer of `<name>` could already grant `S` the anchor by it — no new
 authority). The literal string match is recorded as a rejected alternative with the cliff it
 produces. B0's *bound* is that the record's audience never exceeds the anchor's; the evaluation form
-preserves exactly that bound, and it is flagged in Open questions so the interpretation is not
+preserves exactly that bound, and it is flagged in "Open design choices" so the interpretation is not
 silent.
 
 **Per-grant conjunction, independently.** `read` and `write` are decided separately: an anchor
@@ -292,7 +292,7 @@ read; this ADR claims no more.
   exactly the `object-cas` disposition (ADR-0046). Reason: D3's two
   existence tests and the plant must be decided as one step against committed state under the
   target lock; a buffered plant would be decided at buffer time and re-validated at commit,
-  which is implementable (ADR-0085 D3 site 4 re-validates) but is more surface than the first
+  which is implementable (the atomic commit asks ADR-0085's gate again) but is more surface than the first
   use needs, and the reference host's default level is `conditional`. Lifting the refusal is
   additive — no conformant guest can depend on it — and is left for a write-intent journal, as
   `set-at-if`'s is.
@@ -490,8 +490,8 @@ Nothing in this repo enforces it.
   are amended to say exactly that (see "On acceptance").
 - **Implementation surface:** the WIT function; `ExecCtx::object_create_private` composing
   `authorize_policy_write`, the two D3 tests, `check_creation_gate` and
-  `write_object_props_pre` under the existing lock, with the D2 `Ok(false)` refusal **in the
-  function itself, ahead of the write core** (handing the record to `write_object_props_pre` would
+  `write_object_props_held` under the existing lock, with the D2 `Ok(false)` refusal **in the
+  function itself, ahead of the write core** (handing the record to `write_object_props_held` would
   admit an ungoverned path as an ADR-0085 branch-2 self-anchoring create); a js-runner global and a
   real `js_runner.wasm` rebuild; the conditional discovery push and its shared deploy-gate
   predicate; the `atomic-invocation` refusal and token withdrawal; the `unsupported-feature`
@@ -559,14 +559,11 @@ The sentence that carries D3's weight is unchanged and is made true by the funct
 a verb *"cannot create an object at an ungoverned path: the self-anchoring branch is structurally
 unavailable to it, so branch 3 refuses."* `create-private` refuses whenever no marked anchor
 governs the path (`nearest_marked_anchor` is `None`) **before**
-`check_creation_gate` runs, so it never reaches branch 2. The six call sites enumerated in D3 keep
-their `incoming_has_policy` values: the function adds no site. It is another caller of site 1's
-shared write core (`write_object_props_pre`), passing a host-built record exactly as
-`budget::birth_row` does today. Site 1's rationale (*"the only one where `true` can come from a
-client"*) is refreshed: a `true` there implies a client `PUT` or a host-built template
-(`budget::birth_row` since ADR-0095, `create-private` under ADR-0099), never a verb-authored
-string. The D2 boot interlock's reasoning (with inheritance off, every verb-driven create refuses)
-is untouched: on such a host the function is not advertised and refuses `unsupported-feature`.
+`check_creation_gate` runs, so it never reaches branch 2. The function adds no write path to the ones
+D3 lists: it calls the shared write core (`write_object_props_held`) with a host-built record, as
+`budget::birth_row` does, never with a verb-authored string. The D2 boot interlock's reasoning (with
+inheritance off, every verb-driven create refuses) is untouched: on such a host the function is not
+advertised and refuses `unsupported-feature`.
 
 ## Appendix A — spec-text deltas for the implementing change (lift verbatim)
 
@@ -621,12 +618,12 @@ methods gains one entry:
 >   `set-at-if` (feature `object-cas`), `query` (feature `verb-object-query`), `path` (feature
 >   `object-self-path`) and `create-private` (feature `object-create-private`) ({{object-data}}).
 
-**A.4 `spec/registries/feature-tokens.md`** — one row in the Registered table, after
+**A.4 `registries/feature-tokens.md`** (restact/restact) — one row in the Registered table, after
 `object-self-path`:
 
 > | `object-create-private` | The `object` capability additionally exposes `create-private`: a verb whose runs-as-caller principal owns the governing anchor may create a non-existent object born with a **host-templated**, marked `$policy` admitting `owner` and at most one subject the anchor itself already admits for that grant; the verb supplies no policy text, an ungoverned path refuses, and an existing object is never re-policied. Advertised only alongside `object-policy-inheritance` and withdrawn at the `atomic-invocation` level. | provisional | draft §Object Data Access; [ADR-0099](../decisions/0099-object-create-private.md) |
 
-**A.5 `spec/registries/capability-interfaces.md`** — the `rest-act:plugin/object` row's
+**A.5 `registries/capability-interfaces.md`** (restact/restact) — the `rest-act:plugin/object` row's
 "Authority granted" cell gains, after the `path` clause and before "— ACL- and scope-aware":
 
 > , and **create a non-existent object born with a host-templated, marked `$policy` (`create-private` — admitted only when the runs-as-caller principal owns the governing anchor; the record admits `owner` and at most one subject the anchor already admits for that grant; no guest policy text; ADR-0099, feature `object-create-private`)**

@@ -110,7 +110,7 @@ claims emptied. Policy evaluation therefore matches the sub-token on `public`, `
 read-only gates of D4 applied on top, which can only ever *deny*, never grant. A `role:`,
 `group:`, `scope:` or `claim:` matcher never matches a sub-token.
 
-**D4 — authorization-path enforcement: a sub-token's entire v1 authority is one operation (the "v1 amendment", "v1-amended").**
+**D4 — authorization-path enforcement: a sub-token's entire v1 authority is one operation.**
 
 > A direct `GET`/`HEAD` read of the stored representation of an object strictly within
 > `sub_scope.prefix`, matched by segment boundary (equal to the prefix, or the prefix followed by

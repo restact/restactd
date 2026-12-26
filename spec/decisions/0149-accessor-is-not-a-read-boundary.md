@@ -44,7 +44,7 @@ public. Finding F5 of the #975 review.
   the anonymous caller and `execute` does not.
 - **D5 — No token, no switch.** The header is reference-host advisory output; its absence asserts
   nothing. `RESTACT_ACCESSOR_DISPATCH=off` removes it with the accessors.
-- **D6 — The name notice (2026-12-15, #2203).** A `POST /act/modules` (`201`, create or replace) of a verb
+- **D6 — The name notice.** A `POST /act/modules` (`201`, create or replace) of a verb
   named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor dispatch on, carries the
   `Restact-Warning` member `accessor-name;verb=<name>` and one entry in the body's `warnings` saying the
   name now serves a data-plane method on its object and is not a read or write boundary. It is absent on
@@ -55,7 +55,7 @@ public. Finding F5 of the #975 review.
   The body entry is allowed here despite the first alternative below: the deploy answer is the author's own
   response. `restact deploy` and the `restact mcp` deploy tool print the header members they know and drop
   the rest, and they do not know `accessor-name`, so a header-only `accessor-name` would reach neither;
-  the body entry reaches both (the issue asked for both). `PUT …/policy` stays header-only.
+  the body entry reaches both. `PUT …/policy` stays header-only.
 
 ## Alternatives considered
 
