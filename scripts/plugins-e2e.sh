@@ -11,7 +11,8 @@
 # pointing at it (the same short-circuit a dev checkout or CI would use), plus
 # a download path served from a local file:// fixture through
 # RESTACT_MCP_RELEASE_BASE_URL (no network; those cells run `--version` through the
-# bootstrap rather than a full MCP session), and drives the bridge as an MCP client over stdio.
+# bootstrap rather than a full MCP session), and drives the bridge as an MCP client over stdio, once
+# with a bearer and once on a read-only grant context (RESTACT_CONTEXT).
 # Starts its own host with auth ON (HS256) and RESTACT_OBJECT_BINDING=strict —
 # the pickiest client-visible mode.
 #
@@ -282,6 +283,104 @@ fi
 MCP_SRV_PID=""
 if [ -s "$MCP_STDERR_LOG" ]; then
   ok "bootstrap: diagnostics went to stderr, not stdout ($(wc -l <"$MCP_STDERR_LOG" | tr -d ' ') line(s))"
+fi
+
+# --- the bridge on a grant context --------------------------------------------
+# What a user of the plugin does (plugins/restact-client/README.md): create a read-only grant, then
+# start the bundled bridge with RESTACT_CONTEXT naming it and no host URL or bearer variable.
+say "restact MCP bridge on a grant context (RESTACT_CONTEXT, read-only)"
+# On macOS the grant's secret goes to the login keychain, which is found through the real HOME.
+if [ "$(uname -s)" = Darwin ]; then
+  echo "  skipped on macOS: scripts/mac-grant-check.sh covers grants there"
+else
+  GCFG="$DATA_DIR/grant-cfg"
+  GMCP_STDERR_LOG="$DATA_DIR/grant-mcp-stderr.log"
+  mkdir -p "$GCFG/home"
+  # gcli ARGS...: restact with its own config file and none of this suite's variables.
+  gcli() { env -i PATH="$PATH" HOME="$GCFG/home" RESTACT_CONFIG="$GCFG/config.toml" "$RESTACT" "$@" 2>"$GCFG/cli.err"; }
+
+  # actor() is "delegated" only while a delegation bounds the call.
+  printf 'function invoke() { return "actor=" + (caller.actor() || "none"); }\n' >"$DATA_DIR/actor.js"
+  if RESTACT_TOKEN="$TOKEN" deploy e2e:actor "$DATA_DIR/actor.js" --kind function --wall-ms 30000 >/dev/null; then
+    ok "deployed e2e:actor (function)"
+  else
+    bad "deploy of e2e:actor failed"
+  fi
+  out="$(RESTACT_TOKEN="$TOKEN" "$RESTACT" call e2e:actor 2>/dev/null)"
+  case "$out" in
+    *actor=none*) ok "control: with the user's own token the call runs under no grant" ;;
+    *) bad "control: e2e:actor with the user's own token returned: $out" ;;
+  esac
+
+  if printf '%s\n' "$TOKEN" | gcli context add owner --url "$B" --token-stdin --use >/dev/null; then
+    ok "context owner holds the user's token"
+  else
+    bad "restact context add failed: $(head -c 300 "$GCFG/cli.err")"
+  fi
+  if gcli grant create agent </dev/null >/dev/null; then
+    ok "restact grant create agent (read-only)"
+  else
+    bad "restact grant create agent failed: $(head -c 300 "$GCFG/cli.err")"
+  fi
+
+  coproc GMCP {
+    env -i PATH="$PATH" HOME="$GCFG/home" TMPDIR="${TMPDIR:-/tmp}" \
+        RESTACT_MCP_BOOTSTRAP_BIN="$MCP_BIN" \
+        RESTACT_CONFIG="$GCFG/config.toml" \
+        RESTACT_CONTEXT=agent \
+        "$BOOTSTRAP" mcp 2>"$GMCP_STDERR_LOG"
+  }
+  MCP_SRV_PID=$!
+  # Copies, since bash unsets GMCP when the bridge exits; empty when it already has.
+  GIN="${GMCP[1]:-}"
+  GOUT="${GMCP[0]:-}"
+
+  # gmcp ID METHOD PARAMS: one request; GREPLY is the reply with that id, empty when none came.
+  gmcp() {
+    local line
+    GREPLY=""
+    printf '{"jsonrpc":"2.0","id":%s,"method":"%s","params":%s}\n' "$1" "$2" "$3" >&"$GIN" || return
+    while read -r -t 60 -u "$GOUT" line; do
+      if printf '%s' "$line" | jq -e --argjson id "$1" '.id == $id' >/dev/null 2>&1; then
+        GREPLY="$line"
+        return
+      fi
+    done
+  }
+  # greply_is JQ_FILTER: the last reply satisfies it.
+  greply_is() { [ -n "$GREPLY" ] && printf '%s' "$GREPLY" | jq -e "$1" >/dev/null 2>&1; }
+
+  trap '' PIPE   # a bridge that exits early must fail the rows below, not end the suite
+  gmcp 0 initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"plugins-e2e","version":"0.0.0"}}'
+  if greply_is 'has("result")'; then
+    ok "grant context: the bundled bridge starts from RESTACT_CONTEXT alone"
+  else
+    bad "grant context: initialize failed: $GREPLY; stderr: $(head -c 300 "$GMCP_STDERR_LOG")"
+  fi
+  printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&"$GIN"
+
+  gmcp 1 tools/call '{"name":"e2e__actor","arguments":{}}'
+  if greply_is '.result.isError != true and ([.result.content[]?.text] | join(" ") | contains("actor=delegated"))'; then
+    ok "grant context: a tool call runs under the grant (actor=delegated)"
+  else
+    bad "grant context: e2e__actor did not run under the grant: $GREPLY"
+  fi
+
+  gmcp 2 tools/call '{"name":"put_object","arguments":{"path":"e2e/refused","value":{"a":1}}}'
+  if greply_is '.result.isError == true and ([.result.content[]?.text] | join(" ") | contains("delegation-bound"))'; then
+    ok "grant context: put_object is refused as delegation-bound"
+    code="$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/act/e2e/refused")"
+    if [ "$code" = 404 ]; then ok "grant context: the refused write stored nothing"; else bad "grant context: GET /act/e2e/refused -> $code (want 404)"; fi
+  else
+    bad "grant context: put_object under a read-only grant: $GREPLY"
+  fi
+
+  if [ -n "${MCP_SRV_PID:-}" ]; then
+    kill "$MCP_SRV_PID" 2>/dev/null
+    wait "$MCP_SRV_PID" 2>/dev/null
+  fi
+  MCP_SRV_PID=""
+  trap - PIPE
 fi
 
 # --- bootstrap public release download (#930) --------------------------------

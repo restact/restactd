@@ -745,7 +745,7 @@ async fn write_rules_char_put_members_exact() {
         ),
         (
             "$policy unknown member, escaped",
-            r#"{"$policy":{"b\u0001x":1}}"#.into(),
+            r#"{"$policy":{"read":["public"],"b\u0001x":1}}"#.into(),
             "'$policy' has an unknown member 'b\\u{1}x'; the members are read, write, delete and inherit",
             false,
         ),
