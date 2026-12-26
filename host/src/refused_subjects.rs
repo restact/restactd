@@ -73,7 +73,8 @@ pub(crate) struct Full;
 pub(crate) struct List(BTreeMap<String, Entry>);
 
 impl List {
-    /// Read the document. Anything else than a whole, well-formed list is an error, never a shorter list.
+    /// Read the document. Anything else than a whole, well-formed list is an error, never a shorter list. Only the
+    /// command enforces [`MAX_NAMES`]: a longer list written by hand is refused by in full.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let document: Document = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut list = Self::default();
@@ -147,7 +148,7 @@ impl Refused {
         self.0.as_ref().is_some_and(|set| set.contains(name))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_none()
     }

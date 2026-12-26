@@ -97,7 +97,22 @@ pub(crate) async fn start(source: Source) -> Result<Watching, String> {
     Ok(Watching { _stop: stop })
 }
 
+/// Says that no further change to the list is read, when the reader's thread ends by a panic.
+struct Ended;
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_AUTH,
+                "the reader of the refused subjects stopped, so the last list read stays until a restart"
+            );
+        }
+    }
+}
+
 fn run(source: Source, first: oneshot::Sender<Result<(), String>>, stopped: &mpsc::Receiver<()>) {
+    let _ended = Ended;
     let read_once = Reader::open(source).and_then(|mut reader| reader.read().map(|names| (reader, names)));
     let mut reader = match read_once {
         Ok((reader, names)) => {

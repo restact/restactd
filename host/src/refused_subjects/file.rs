@@ -111,9 +111,15 @@ pub(crate) fn change(
         warn(&format!("this filesystem cannot lock ({e}); do not run two of these commands at once"));
     }
     let path = path(data_dir);
-    let mut list = read(&path).map_err(ChangeError::Failed)?.unwrap_or_default();
+    let found = read(&path).map_err(ChangeError::Failed)?;
+    let is_new = found.is_none();
+    let mut list = found.unwrap_or_default();
     if !edit(&mut list).map_err(|Full| ChangeError::Full)? {
         return Ok(false);
+    }
+    // A server keeps refusing by a file that vanished, until this one takes its place.
+    if is_new {
+        warn(&format!("there was no {}, so this starts a new list", shown(&path)));
     }
     let cannot = |e: io::Error| ChangeError::Failed(format!("cannot write {}: {e}", shown(&path)));
     let bytes = list.to_bytes().map_err(|e| cannot(io::Error::other(e)))?;
@@ -132,6 +138,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::datadir_lock::FlockProbe;
 
     struct NoLocks;
     impl LockProbe for NoLocks {
@@ -161,8 +168,22 @@ mod tests {
         let said = RefCell::new(Vec::new());
         let warn = |m: &str| said.borrow_mut().push(m.to_string());
         assert!(change(dir.path(), &NoLocks, Duration::ZERO, &warn, refuse, has_sam).unwrap());
-        assert_eq!(said.borrow().len(), 1, "it says so");
+        assert!(said.borrow().iter().any(|m| m.contains("cannot lock")), "it says so: {said:?}");
         assert!(has_sam(&read(&path(dir.path())).unwrap().unwrap()));
+    }
+
+    #[test]
+    fn a_new_list_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = RefCell::new(Vec::new());
+        let warn = |m: &str| said.borrow_mut().push(m.to_string());
+        let wait = Duration::ZERO;
+        assert!(!change(dir.path(), &FlockProbe, wait, &warn, |l| Ok(l.allow("sam")), |_| true).unwrap());
+        assert!(said.borrow().is_empty(), "nothing is written: {said:?}");
+        assert!(change(dir.path(), &FlockProbe, wait, &warn, refuse, has_sam).unwrap());
+        assert!(change(dir.path(), &FlockProbe, wait, &warn, refuse, has_sam).unwrap());
+        assert_eq!(said.borrow().len(), 1, "{said:?}");
+        assert!(said.borrow()[0].contains(LIST_FILE), "{said:?}");
     }
 
     #[test]

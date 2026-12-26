@@ -23,6 +23,11 @@ fn out(line: &str) -> Result<(), Failure> {
     out_line(line).map_err(|m| fail(1, m))
 }
 
+/// A line about a change that is already stored, so that a failed print is not read as a change that failed.
+fn out_stored(change: &str, line: &str) -> Result<(), Failure> {
+    out_line(line).map_err(|m| fail(1, format!("{change} is stored, but {m}")))
+}
+
 /// Where the list is.
 enum Target {
     Fs(PathBuf),
@@ -146,16 +151,18 @@ fn refuse(target: &Target, name: &str, text: Option<&str>) -> Result<(), Failure
         #[cfg(feature = "postgres")]
         Target::Pg(table) => table.refuse(name, text, now).map_err(database)?,
     }
-    out(&format!("{} is refused. Each server applies this when it next reads the list.", visible(name)))?;
+    let line = format!("{} is refused. Each server applies this when it next reads the list.", visible(name));
+    out_stored("the refusal", &line)?;
     let owned = owned(target, name)
         .map_err(|e| fail(1, format!("the refusal is stored, but what the name owns could not be counted: {e}")))?;
-    out(&format!(
+    let line = format!(
         "Work it owns that stops: {}, {}, {}, {}.",
         counted(owned.schedules, "schedule"),
         counted(owned.subscriptions, "subscription"),
         counted(owned.hooks, "lifecycle hook"),
         counted(owned.verbs, "runs_as=owner verb"),
-    ))
+    );
+    out_stored("the refusal", &line)
 }
 
 fn counted(n: usize, what: &str) -> String {
@@ -215,7 +222,8 @@ fn allow(target: &Target, name: &str) -> Result<(), Failure> {
         note(&format!("{} is not on the list; nothing changed", visible(name)));
         return Ok(());
     }
-    out(&format!("{} is no longer refused. Each server applies this when it next reads the list.", visible(name)))
+    let line = format!("{} is no longer refused. Each server applies this when it next reads the list.", visible(name));
+    out_stored("the change", &line)
 }
 
 fn list(target: &Target) -> Result<(), Failure> {
