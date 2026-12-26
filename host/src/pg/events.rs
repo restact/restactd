@@ -1901,6 +1901,85 @@ mod tests {
         .await;
     }
 
+    /// The topic claim's answer for each state of the log: an event before the topic's delete is refused, whether
+    /// the delete row is retained or only its prune mark is, and an event after it, on a topic never deleted or on
+    /// one only trimmed is won. Every decided cursor moves, so nothing is claimed twice, and an id with no cursor
+    /// row gets the same answer through the insert arm.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_topic_claim_answers_by_the_log() {
+        use crate::coordinator::Claim::{Lost, Refused, Won};
+        with_scratch_db(bounds(1 << 30, 6), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let t = &pg.event_transport;
+            for id in ["s1339a", "s1339b", "s1339n"] {
+                pg.store.put_registration(&sub_rec(id, "pgev/c1339")).expect("put");
+            }
+            let on = |ids: &[&str], seq: u64, topic: &str| pg.coordinator.claim_subscription_fires_on(ids, seq, topic);
+            let plain = t.publish("pgev/plain", "onChange", "{}", None);
+            assert_eq!(on(&["s1339a"], plain, "pgev/plain"), [Won], "no delete");
+
+            let before = t.publish("pgev/c1339", "onChange", "{}", None);
+            let del = t.publish("pgev/c1339", "onDelete", "{}", None);
+            sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's1339n'")
+                .execute(&mut c)
+                .await
+                .expect("delete");
+            assert_eq!(
+                on(&["s1339n", "nope", "s1339a"], before, "pgev/c1339"),
+                [Refused, Lost, Refused],
+                "before the delete"
+            );
+            for id in ["s1339n", "s1339a"] {
+                assert_eq!(cursor(&mut c, id).await, Some(before as i64), "a refused claim moves {id}'s cursor");
+            }
+            assert_eq!(on(&["s1339n", "s1339a"], before, "pgev/c1339"), [Lost, Lost], "decided once");
+            assert_eq!(on(&["s1339a"], del, "pgev/c1339"), [Won], "the delete itself");
+            let after = t.publish("pgev/c1339", "onCreate", "{}", None);
+            assert_eq!(on(&["s1339a"], after, "pgev/c1339"), [Won], "after the delete");
+
+            let trimmed = t.publish("pgev/trim", "onChange", "{}", None);
+            for _ in 0..12 {
+                t.publish("pgev/trim", "onChange", "{}", None);
+            }
+            let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM event_log WHERE name = 'onDelete'")
+                .fetch_one(&mut c)
+                .await
+                .expect("count");
+            assert_eq!(kept, 0, "setup: the delete row is trimmed and only its mark is left");
+            assert_eq!(on(&["s1339b"], before, "pgev/c1339"), [Refused], "before a delete only the mark knows");
+            assert_eq!(on(&["s1339b"], trimmed, "pgev/trim"), [Won], "a trim is not a deletion");
+        })
+        .await;
+    }
+
+    /// The statement that moves the cursors reads the log itself, so the deletion check costs no round trip of
+    /// its own. A statement trigger on the cursor table records the text of each statement that updates it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_topic_claim_reads_the_log_in_the_statement_that_moves_the_cursors() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            for id in ["s1339x", "s1339y"] {
+                pg.store.put_registration(&sub_rec(id, "pgev/one")).expect("put");
+            }
+            for ddl in [
+                "CREATE TABLE claim_log (q text NOT NULL)",
+                "CREATE FUNCTION log_claim() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN INSERT INTO claim_log VALUES (current_query()); RETURN NULL; END $$",
+                "CREATE TRIGGER log_claim AFTER UPDATE ON subscription_cursors \
+                 FOR EACH STATEMENT EXECUTE FUNCTION log_claim()",
+            ] {
+                sqlx::query(ddl).execute(&mut c).await.expect("statement log");
+            }
+            let seq = pg.event_transport.publish("pgev/one", "onChange", "{}", None);
+            let got = pg.coordinator.claim_subscription_fires_on(&["s1339x", "s1339y"], seq, "pgev/one");
+            assert_eq!(got, [crate::coordinator::Claim::Won; 2]);
+            let ran: Vec<String> = sqlx::query_scalar("SELECT q FROM claim_log").fetch_all(&mut c).await.expect("log");
+            assert_eq!(ran.len(), 1, "one statement moves every cursor: {ran:?}");
+            assert!(ran[0].contains("event_log") && ran[0].contains("event_prune_marks"), "{ran:?}");
+        })
+        .await;
+    }
+
     /// Two nodes race batched claims over the same subscriptions for each seq: every (subscription, seq) has
     /// exactly one winner. Before each round one id's cursor row is deleted, so its insert arm races too.
     /// Kills: a batch whose statements let both nodes take the same id, on the UPDATE or on the insert arm
