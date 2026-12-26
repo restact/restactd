@@ -259,7 +259,7 @@ impl Rig {
         inner.pin_secret_seal(MOUNT);
         inner.set_secrets_backend(wrapped.clone());
         let checks = o.checks.and_then(|b| {
-            let served = crate::site_checks::registry::Served { events: true, process_isolation: false };
+            let served = crate::site_checks::registry::Served { process_isolation: false };
             crate::site_checks::registry::SiteRegistry::build(&b.site_checks, served).expect("a valid list")
         });
         inner.set_site_checks(checks.clone());

@@ -442,6 +442,11 @@ pub(crate) mod serde_json_nesting_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_error_tests;
 #[cfg(test)]
+pub(crate) mod site_checks_event_limit_tests;
+/// ADR-0221: site checks on the events streams send.
+#[cfg(test)]
+pub(crate) mod site_checks_event_tests;
+#[cfg(test)]
 pub(crate) mod site_checks_guard_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_http_tests;
