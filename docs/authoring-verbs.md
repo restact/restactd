@@ -261,7 +261,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   committed state), a write to it answers `conflict` (`409`) and a second delete or a removal answers `not-found`; the verb cannot
   re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
   an atomic write set that held a delete is discarded because the commit refused one of its writes, the call answers `409` `conflict` (a set of only
-  puts is discarded silently).
+  puts is discarded silently). A write that a declared property's `final` or `acl` refuses at commit answers `409` `property-final` or `403`
+  `forbidden` instead, with or without a delete, and none of the call's held writes commit.
 - `remove-bytes()` and `remove-bytes-at(path)` remove an object's binary value and nothing else (feature `object-binary-write`; JavaScript
   `obj.removeBytes()` / `obj.removeBytesAt(path)`, Python `obj.remove_bytes()` / `obj.remove_bytes_at(path)`, the script tiers included).
   They are authorized as `set-bytes` is, answer `not-found` where no object is stored, and succeed without writing, firing or stamping
@@ -310,16 +311,15 @@ the verb's call, on every tier and also when the verb catches the error:
 - Every later write, `compose` and `publish` of the call is refused with the same error.
 - The writes the call still held are dropped, with their events and lifecycle hooks.
 - A trap, a timeout or a resource limit after the refusal still decides the answer.
+- The rule is checked again when the call's held writes commit. If another call set the `final` property or changed a
+  property the `acl` names in the meantime, the call answers with the same refusal and none of its held writes commit
+  ([Store failures at commit](http-api.md#store-failures-at-commit)).
 - Only the verb whose write was refused ends. A verb that composed it receives the refusal as an ordinary error,
   may catch it and keeps its own writes.
 
 A write to another object that already committed stays. At the default `conditional` level `set-at`, `remove-at`,
 `set-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not
 undone. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
-
-One case is found only when the call commits: another verb set the same `final` property after this verb wrote it, for
-example one that this verb composed. The write is then discarded and the call answers as it would without it
-([Store failures at commit](http-api.md#store-failures-at-commit)).
 
 Other refusals stay the verb's to handle: the object's own policy, a reserved name, the caller's write scope, a size
 limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. To avoid the

@@ -594,6 +594,21 @@ fn is_operator(operator: Option<&[Subject]>, principal: &Principal, delegated: b
             .is_some_and(|me| operator.is_some_and(|subs| root_scope_operator_subjects(subs).any(|id| id == me)))
 }
 
+/// The operator's delete of any verb at root scope, on a host with authentication.
+fn is_operator_root_delete(
+    state: &AppState,
+    route: &str,
+    prop: &str,
+    method: &Method,
+    principal: &Principal,
+    delegated: bool,
+) -> bool {
+    matches!((prop, method), ("code", &Method::DELETE))
+        && state.auth_configured()
+        && is_root_scope(route)
+        && is_operator(state.reset_policy.as_deref(), principal, delegated)
+}
+
 fn root_scope_decision(
     auth_configured: bool,
     operator: Option<&[Subject]>,
@@ -981,15 +996,16 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
 /// coupled `anchor`'s object lock (if any) and, when the coordinator spans nodes (PostgreSQL),
 /// a cluster lock on the verb key, in ONE `with_locks` call (never nested), then the in-process
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
-/// store (`refresh`'s `refresh_held`, no reconcile mutex, restact#1177) so `f` decides on the
-/// latest commit (restact#204). `held` are extra keys the caller needs locked in the same call
-/// (the coupled anchor, and `props:<segment count>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
-/// definition refresh) must run BEFORE this call. Any failure to lock or re-read is
+/// store (`refresh`'s executor, `refresh_held_repairing` under its predicate, no reconcile mutex,
+/// restact#1177) so `f` decides on the latest commit (restact#204). `held` are extra keys the caller needs
+/// locked in the same call (the coupled anchor, and `props:<segment count>` for a `PUT :props`, on every
+/// backend; never nested). Anything that may wait on the reconcile mutex (the definition refresh) must run
+/// BEFORE this call. Any failure to lock or re-read is
 /// a 503, nothing written: `InvokeError::Busy` when a retry can clear it, else `InvokeError::Unavailable`.
 /// Mem/Fs with no `held` key: no extra lock, no extra read, exactly the per-process section.
 pub(crate) fn verb_section<R>(
     coord: &dyn crate::coordinator::Coordinator,
-    refresh: Option<&dyn crate::executors::Executor>,
+    refresh: Option<(&dyn crate::executors::Executor, crate::executors::MayRepair<'_>)>,
     held: &[&str],
     route: &str,
     f: impl FnOnce() -> R,
@@ -1002,8 +1018,8 @@ pub(crate) fn verb_section<R>(
     }
     let body = move || -> Result<R, InvokeError> {
         if multi {
-            if let Some(e) = refresh {
-                e.refresh_held(route).map_err(|e| {
+            if let Some((e, may_repair)) = refresh {
+                e.refresh_held_repairing(route, may_repair).map_err(|e| {
                     tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the route could not be re-read from the store: {e}");
                     crate::wasm_exec::refresh_failure(&e)
                 })?;
@@ -1028,10 +1044,11 @@ pub(crate) fn verb_section<R>(
 }
 
 /// A strong comparison of an `If-Match` value against the current validator
-/// (RFC 9110 §13.1.1): `*` matches an existing representation, a comma list
-/// matches when any member is byte-equal, a weak tag never matches.
-fn if_match_admits(im: &str, current: &str) -> bool {
-    im.trim() == "*" || im.split(',').any(|t| t.trim() == current)
+/// (RFC 9110 §13.1.1): `*` matches, because every caller has already found the verb, a comma list
+/// matches when any member is byte-equal, a weak tag never matches. `None` is a verb whose code is
+/// lost: it has no validator, so only `*` admits a write.
+fn if_match_admits(im: &str, current: Option<&str>) -> bool {
+    im.trim() == "*" || current.is_some_and(|c| im.split(',').any(|t| t.trim() == c))
 }
 
 /// An `If-Match` that is present but not visible ASCII can never match a tag, so
@@ -1140,14 +1157,30 @@ fn props_json(props: &[store::PropertyDefRecord]) -> serde_json::Value {
     serde_json::json!({ "dataProperties": props })
 }
 
-/// The code validator `GET …/code` returns by default (source hash for a
-/// source-language verb, else the component's).
+/// Whether `route` resolves to a source-language verb.
+fn is_script_verb(state: &Arc<AppState>, route: &str) -> bool {
+    state.exec.verb_info(route).is_some_and(|i| {
+        !["application/wasm", crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE].contains(&i.source_media_type.as_str())
+    })
+}
+
+/// What `GET …/code` returns by default: bytes, hash and media type of the source for a source-language verb, else
+/// of the component. A lost source is `None`: the runner that would run it is not the verb's code.
+fn default_code(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+    if is_script_verb(state, route) {
+        return state.exec.try_verb_source(route);
+    }
+    component_code(state, route)
+}
+
+/// The component `route` runs, the shared runner for a source-language verb.
+fn component_code(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+    Ok(state.exec.try_verb_code(route)?.map(|(b, sha)| (b, sha, "application/wasm".to_string())))
+}
+
+/// The code validator `GET …/code` returns by default.
 fn current_code_etag(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<String>> {
-    let sha = match state.exec.try_verb_source(route)? {
-        Some((_, sha, _)) => Some(sha),
-        None => state.exec.try_verb_code(route)?.map(|(_, sha)| sha),
-    };
-    Ok(sha.map(|sha| format!("\"{sha}\"")))
+    Ok(default_code(state, route)?.map(|(_, sha, _)| format!("\"{sha}\"")))
 }
 
 /// ADR-0109 D6 c: the delegation a management write is made under -- the grant,
@@ -1821,7 +1854,11 @@ async fn upload_module_inner(
         }
         };
         let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
-        let deployed = verb_section(&*coordinator, Some(&*exec), anchor.as_deref().as_slice(), &verb, run)
+        // Lost code is repaired by the stored record's owner, and never by a create-only write (ADR-0155 D4).
+        let may_repair =
+            |rec: &crate::store::DeploymentRecord| !create_only && Subject::Owner.matches(&who, &rec.owner);
+        let refresh = (&*exec, &may_repair as crate::executors::MayRepair<'_>);
+        let deployed = verb_section(&*coordinator, Some(refresh), anchor.as_deref().as_slice(), &verb, run)
             .map_err(GateOrDeploy::Invoke)?;
         let (info, extras) = deployed?;
         // Advisory only, after the write committed and every lock is released.
@@ -2414,9 +2451,15 @@ fn property_op_inner(
         format!("props:{}", crate::registry::split_segments(object).len())
     });
     let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
+    // Lost code is repaired by the stored record's owner, or by the operator's root delete (ADR-0155 D4).
+    let may_repair = |rec: &crate::store::DeploymentRecord| {
+        let repairs = matches!((prop, method), ("code", &Method::PUT | &Method::DELETE) | ("rollback", &Method::POST));
+        (repairs && Subject::Owner.matches(principal, &rec.owner))
+            || is_operator_root_delete(state, route, prop, method, principal, deleg.is_some())
+    };
     // A write the reset refuses re-reads nothing: that re-read takes no reconcile lock, so it could load a verb
     // into the registry the reset has cleared (ADR-0047).
-    let refresh = (!reset_waits).then_some(&*state.exec);
+    let refresh = (!reset_waits).then_some((&*state.exec, &may_repair as crate::executors::MayRepair<'_>));
     match verb_section(&*state.coordinator, refresh, &held, route, run) {
         Ok(mut r) => match r.extensions_mut().remove::<Refusal>() {
             Some(Refusal(refused)) => {
@@ -2541,7 +2584,7 @@ fn save_override(
         Err(()) => return bad_if_match(route),
         Ok(None) => {}
         Ok(Some(im)) => match current_code_etag(state, route) {
-            Ok(cur) if if_match_admits(im, cur.as_deref().unwrap_or_default()) => {}
+            Ok(cur) if if_match_admits(im, cur.as_deref()) => {}
             Ok(_) => return precondition_failed(route),
             Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
         },
@@ -2960,10 +3003,7 @@ fn property_op_locked(
     // code, and it is the only clean-up. Such a delete skips the verb's own
     // `manage` check and the object-binding gate (which refuses leading-wildcard
     // routes under a coupled mode). Everyone else is unchanged.
-    let operator_root_delete = matches!((prop, method), ("code", &Method::DELETE))
-        && state.auth_configured()
-        && is_root_scope(route)
-        && is_operator(state.reset_policy.as_deref(), principal, deleg.is_some());
+    let operator_root_delete = is_operator_root_delete(state, route, prop, method, principal, deleg.is_some());
     if is_verb_mutation && !operator_root_delete {
         let enforce_ancestor_ownership = prop != "rollback";
         match object_binding_gate(
@@ -2999,25 +3039,24 @@ fn property_op_locked(
             // `Accept: application/wasm` returns the executable (the shared
             // runner). A wasm verb only has the wasm representation.
             let wants_wasm = header_str(headers, ACCEPT).unwrap_or("*/*").contains("application/wasm");
-            let source = if wants_wasm { Ok(None) } else { state.exec.try_verb_source(route) };
-            let found = source.and_then(|s| match s {
-                Some(s) => Ok(Some(s)),
-                None => Ok(state.exec.try_verb_code(route)?.map(|(b, s)| (b, s, "application/wasm".to_string()))),
-            });
-            let (bytes, sha, ctype) = match found {
-                Ok(Some(found)) => found,
-                Ok(None) => return problem(StatusCode::NOT_FOUND, "not-found", "no code stored".into(), route),
-                Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
-            };
-            let etag = format!("\"{sha}\"");
             // A script verb has two representations and `Accept` picks one, so every answer varies on it.
-            let negotiated = state.exec.verb_info(route).is_some_and(|i| i.source_media_type != "application/wasm");
+            let negotiated = is_script_verb(state, route);
             let varying = |mut r: Response| {
                 if negotiated {
                     r.headers_mut().append(axum::http::header::VARY, HeaderValue::from_static("Accept"));
                 }
                 r
             };
+            let found = if wants_wasm { component_code(state, route) } else { default_code(state, route) };
+            let (bytes, sha, ctype) = match found {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    let what = if negotiated && !wants_wasm { "no source stored" } else { "no code stored" };
+                    return varying(problem(StatusCode::NOT_FOUND, "not-found", what.into(), route));
+                }
+                Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
+            };
+            let etag = format!("\"{sha}\"");
             // Conditional GET (F-2): If-None-Match → 304.
             if let Some(inm) = header_str(headers, IF_NONE_MATCH) {
                 if inm == "*" || inm.split(',').any(|t| t.trim() == etag) {
@@ -3070,10 +3109,10 @@ fn property_op_locked(
                 Err(()) => return bad_if_match(route),
             } {
                 let cur = match current_code_etag(state, route) {
-                    Ok(cur) => cur.unwrap_or_default(),
+                    Ok(cur) => cur,
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 };
-                if !if_match_admits(im, &cur) {
+                if !if_match_admits(im, cur.as_deref()) {
                     return problem(
                         // MOD-E1: pair the 412 with `precondition-failed` (consistent
                         // with the data plane), not `conflict` — which maps to 409 and
@@ -3134,7 +3173,7 @@ fn property_op_locked(
             } {
                 let current = stored_etag.map_or_else(|| current_code_etag(state, route), |tag| Ok(Some(tag)));
                 match current {
-                    Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
+                    Ok(current) if if_match_admits(im, current.as_deref()) => {}
                     Ok(_) => return precondition_failed(route),
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 }
@@ -3181,7 +3220,7 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                if !if_match_admits(im, &json_facet_etag(&policy_json(&policy))) {
+                if !if_match_admits(im, Some(&json_facet_etag(&policy_json(&policy)))) {
                     return precondition_failed(route);
                 }
             }
@@ -3252,7 +3291,7 @@ fn property_op_locked(
                 Err(()) => return bad_if_match(route),
             } {
                 let cur = state.exec.verb_props(route).map(|p| json_facet_etag(&props_json(&p)));
-                if !cur.is_some_and(|c| if_match_admits(im, &c)) {
+                if !cur.is_some_and(|c| if_match_admits(im, Some(&c))) {
                     return precondition_failed(route);
                 }
             }
@@ -3346,7 +3385,7 @@ fn property_op_locked(
                 Err(()) => return bad_if_match(route),
             } {
                 match current_code_etag(state, route) {
-                    Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
+                    Ok(current) if if_match_admits(im, current.as_deref()) => {}
                     Ok(_) => return precondition_failed(route),
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 }

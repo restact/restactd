@@ -38,6 +38,14 @@ use crate::wasm_exec::{
     PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind,
 };
 
+/// Whether the request may repair this record, whose stored code is lost (ADR-0155 D4).
+pub(crate) type MayRepair<'a> = &'a dyn Fn(&crate::store::DeploymentRecord) -> bool;
+
+/// The [`MayRepair`] of a caller that repairs nothing.
+pub(crate) fn no_repair(_: &crate::store::DeploymentRecord) -> bool {
+    false
+}
+
 /// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
 pub const DAMAGED_VALUE: &str = "the stored value is damaged";
 
@@ -472,8 +480,14 @@ pub(crate) trait Executor: Send + Sync {
     /// critical section (restact#204, #1177): re-read the route the caller holds the cluster lock
     /// on, taking neither the reconcile mutex nor a floor. A failed re-read must refuse the write, not decide on
     /// stale local state. It also fails when a record IS stored but this node cannot build its
-    /// registry entry from it. No default: a silent no-op would fail open.
+    /// registry entry from it, unless it already fenced that code. No default: a silent no-op would fail open.
     fn refresh_held(&self, route: &str) -> std::io::Result<()>;
+
+    /// [`refresh_held`](Self::refresh_held) that also lets through, fenced, a record whose code is lost when
+    /// `may_repair` admits the request. The default admits nobody.
+    fn refresh_held_repairing(&self, route: &str, _may_repair: MayRepair<'_>) -> std::io::Result<()> {
+        self.refresh_held(route)
+    }
 
     /// Re-read every stored definition that could resolve for the instance path (and drop local
     /// ones the store lacks), for a caller holding no cluster lock (restact#1167, #1177). No default: a silent no-op would fail open.

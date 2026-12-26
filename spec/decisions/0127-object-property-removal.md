@@ -256,10 +256,11 @@ A removal joins the invocation's write set like a `set` of the same name.
   `remove` of the same name replaces the tombstone, and a `remove` after a `set` replaces the value;
   the last call wins.
 - **Default (`conditional`) level.** The commit is best effort per name, as for `set`. Each removal
-  is re-checked against fresh state under the object's write lock. One that a racing protection
-  change now refuses (a policy or ACL change, or a `final` property that became set) is dropped with
-  a warning, and the other names commit. A foreign `remove-at` commits synchronously at the call,
-  under the same lock `set-at` takes (and the cross-node lock of
+  is re-checked against fresh state under the object's write lock. One that a racing `$policy`
+  change now refuses is dropped with a warning, and the other names commit. One that a declared
+  property's `final` or `acl` now refuses ends the call with `409` `property-final` or `403`
+  `forbidden`, and none of the frame's buffered writes commit. A foreign `remove-at` commits
+  synchronously at the call, under the same lock `set-at` takes (and the cross-node lock of
   [ADR-0072](0072-cross-process-write-coordination.md) on PostgreSQL), and survives a later trap.
 - **HTTP verbs.** An HTTP verb's removals are buffered and discarded with its other writes
   ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)).
@@ -424,8 +425,9 @@ the store and cross-node cases.
   status, code and message of a free path (`not-found`); a `null` `PUT` gets the creation answer.
 - **Consistency.** Default level: a buffered `remove` is discarded on a trap and a foreign
   `remove-at` survives it. `atomic-invocation`: bound and foreign removals commit or discard
-  together and count toward the 32-path cap. A racing protection change drops one name with a
-  warning; a commit with no effective change leaves no provenance, event or hook. Read-your-writes,
+  together and count toward the 32-path cap. A racing `$policy` change drops one name with a warning;
+  a declared `final` or `acl` that now refuses ends the call; a commit with no effective change
+  leaves no provenance, event or hook. Read-your-writes,
   including an `inherit` fallback; set-then-remove and remove-then-set; set-then-remove on a fresh
   object creates nothing.
 - **Data plane and lifecycle.** `null` mixed with sets is one stamp, one event, one hook; `null` for
