@@ -343,6 +343,7 @@ impl Store for ReadStore {
 
 pub(super) struct RFx {
     pub(super) st: Arc<AppState>,
+    pub(super) exec: Arc<WasmtimeExecutor>,
     inner: Arc<dyn Store>,
     pub(super) gate: Arc<ReadGate>,
     pub(super) tok: String,
@@ -367,10 +368,11 @@ pub(super) fn rfx(leg: &str, runner: &str, limiter: Option<ReadLimiter>, gate_qu
     } else {
         Arc::new(Quotas::from_env())
     };
-    let exec =
+    let exec = Arc::new(
         WasmtimeExecutor::with_backends(store.clone(), coord.clone(), quotas, crate::wasm_exec::StoreRole::Server)
-            .expect("executor");
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+            .expect("executor"),
+    );
+    let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
     st.coordinator = coord;
@@ -379,7 +381,7 @@ pub(super) fn rfx(leg: &str, runner: &str, limiter: Option<ReadLimiter>, gate_qu
         st.read_limiter = Arc::new(l);
     }
     crate::bootstrap::bootstrap_js_runner(&st, runner);
-    RFx { st: Arc::new(st), inner, gate, tok: token("alice"), _dir: dir }
+    RFx { st: Arc::new(st), exec, inner, gate, tok: token("alice"), _dir: dir }
 }
 
 pub(super) async fn raw_h(

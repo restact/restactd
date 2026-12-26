@@ -1,4 +1,4 @@
-//! The filter behind `Restact-Read-Set` reads the store once per recorded path (restact#2692). Those reads
+//! The filter behind `Restact-Read-Set` reads the store once per recorded path (restactd#2692). Those reads
 //! belong to the run: on the blocking pool, under the wasm permit the call already holds, and never refused
 //! once the verb has run.
 //!
@@ -13,18 +13,25 @@ use crate::http_verb::HttpVerbsConfig;
 use crate::read_limiter::ReadLimiter;
 use crate::tests::registration_blocking_tests::{have_runner, uniq, LEGS};
 use crate::tests::registration_read_blocking_tests::{raw_h, rfx, RFx};
+use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind};
 
 const INVOKE: &str = r#"function invoke(i){ return JSON.stringify(obj.getAt("PATH", "k")); }"#;
 const HANDLE: &str = r#"function handle(i){ return {body: JSON.stringify(obj.getAt("PATH", "k"))}; }"#;
 
-/// Every way a run reaches a fresh response: (name, method, deploy flags, source, idempotency key).
-const RUNS: [(&str, &str, &str, &str, bool); 6] = [
-    ("function", "GET", "kind=function", INVOKE, false),
-    ("action", "POST", "kind=action", INVOKE, false),
-    ("keyed action", "POST", "kind=action", INVOKE, true),
-    ("HTTP function", "GET", "kind=function&http=true", HANDLE, false),
-    ("HTTP action", "POST", "kind=action&http=true", HANDLE, false),
-    ("keyed HTTP action", "POST", "kind=action&http=true", HANDLE, true),
+/// How a verb that answers a view is deployed. An uploaded action that declares the view type is refused,
+/// so the actions here are native ones.
+#[derive(Clone, Copy)]
+enum Verb {
+    Upload(&'static str, &'static str),
+    NativeAction,
+}
+
+/// (name, method, verb, idempotency key)
+const RUNS: [(&str, &str, Verb, bool); 4] = [
+    ("function", "GET", Verb::Upload("kind=function", INVOKE), false),
+    ("HTTP function", "GET", Verb::Upload("kind=function&http=true", HANDLE), false),
+    ("action", "POST", Verb::NativeAction, false),
+    ("keyed action", "POST", Verb::NativeAction, true),
 ];
 
 /// A host that serves HTTP verbs, and the path of an object alice stored on it.
@@ -40,8 +47,21 @@ async fn world(leg: &str, runner: &str, limiter: Option<ReadLimiter>) -> (RFx, S
 }
 
 /// Deploy one of [`RUNS`] as a verb that reads `path` and answers a view; its route.
-async fn deploy(f: &RFx, flags: &str, src: &str, path: &str) -> String {
+async fn deploy(f: &RFx, verb: Verb, path: &str) -> String {
     let route = format!("rv{}:view", uniq());
+    let (flags, src) = match verb {
+        Verb::Upload(flags, src) => (flags, src),
+        Verb::NativeAction => {
+            let policy = crate::policy::Policy::default_for("alice");
+            let mut spec = NativeVerbSpec::new(VerbKind::Action, policy);
+            spec.granted_data = true;
+            spec.produces = Some(crate::discovery::PRESENTATION_MEDIA_TYPE.to_string());
+            let path = path.to_string();
+            let run: NativeHandler = Arc::new(move |ctx| Ok(ctx.get_at(&path, "k")?.unwrap_or_default().into_bytes()));
+            f.exec.register_native_verb(&route, spec, run);
+            return route;
+        }
+    };
     let (s, _, b) = raw_h(
         &f.st,
         "POST",
@@ -92,8 +112,8 @@ async fn the_read_set_filter_reads_on_the_blocking_pool_under_the_runs_permit() 
             let on_runtime = std::thread::current().id() == runtime;
             seen2.lock().unwrap().push((on_runtime, limiter.available_permits()));
         });
-        for (name, method, flags, src, keyed) in RUNS {
-            let route = deploy(&f, flags, src, &path).await;
+        for (name, method, verb, keyed) in RUNS {
+            let route = deploy(&f, verb, &path).await;
             f.gate.arm_attrs(&path, false);
             seen.lock().unwrap().clear();
             let (s, set, b) = call(&f, method, &route, keyed).await;
@@ -115,8 +135,8 @@ async fn a_full_read_limiter_neither_refuses_a_finished_run_nor_drops_its_read_s
     let limiter = ReadLimiter::new(Some(1), Some(1), Duration::from_millis(50));
     let (f, path) = world("mem", &runner, Some(limiter)).await;
     let mut routes = Vec::new();
-    for (name, method, flags, src, keyed) in RUNS {
-        routes.push((name, method, deploy(&f, flags, src, &path).await, keyed));
+    for (name, method, verb, keyed) in RUNS {
+        routes.push((name, method, deploy(&f, verb, &path).await, keyed));
     }
     let alice = crate::auth::Principal { subject: Some("alice".into()), ..crate::auth::Principal::anonymous() };
     let _held = f.st.acquire_read(&alice, "test").await.unwrap_or_else(|_| panic!("the only read permit"));
@@ -127,4 +147,33 @@ async fn a_full_read_limiter_neither_refuses_a_finished_run_nor_drops_its_read_s
         assert_eq!(s, StatusCode::OK, "{name}: {b}");
         assert_eq!(set.as_deref(), Some(path.as_str()), "{name}: the read set");
     }
+}
+
+/// A revalidated view is answered `304` without the filter's reads.
+#[tokio::test]
+async fn a_revalidated_view_costs_no_filter_reads() {
+    use tower::ServiceExt;
+    let Some(runner) = have_runner() else { return };
+    let (f, path) = world("mem", &runner, None).await;
+    let route = deploy(&f, Verb::Upload("kind=function", INVOKE), &path).await;
+    let reads: Arc<Mutex<usize>> = Default::default();
+    let reads2 = reads.clone();
+    f.gate.observe(move || *reads2.lock().unwrap() += 1);
+    f.gate.arm_attrs(&path, false);
+    let get = |etag: Option<String>| {
+        let mut b = axum::http::Request::builder()
+            .uri(format!("/act/{route}"))
+            .header("authorization", format!("Bearer {}", f.tok));
+        if let Some(e) = etag {
+            b = b.header("if-none-match", e);
+        }
+        crate::build_router(f.st.clone(), Vec::new()).oneshot(b.body(axum::body::Body::empty()).unwrap())
+    };
+    let first = get(None).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let etag = first.headers()["etag"].to_str().unwrap().to_string();
+    let full = std::mem::take(&mut *reads.lock().unwrap());
+    assert_eq!(get(Some(etag)).await.unwrap().status(), StatusCode::NOT_MODIFIED);
+    let revalidated = *reads.lock().unwrap();
+    assert_eq!(revalidated + 1, full, "the 304 makes the run's reads and not the filter's");
 }
