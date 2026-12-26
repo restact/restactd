@@ -88,8 +88,12 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
     with it. The store batch (ADR-0184) gains delete operations on Mem, Fs and PostgreSQL. `onDelete` boundaries and
     tombstones are recorded before the batch; hooks fire after it (the alternative, refusal with
     `unsupported-consistency` in atomic frames, was rejected).
-  - A discarded atomic write set that held a delete answers `409 conflict` (nothing commits, the object remains, no
-    `onDelete` fires), where a put-only discarded set keeps ADR-0046's silent discard.
+  - At commit the deletes are decided again first, and a refused one answers with its own code. A property write or
+    removal that a declared `final` or `acl` refuses answers `409 property-final` or `403 forbidden`, and one whose
+    property moved between `instance` and `shared` during the call answers `503 unavailable` (ADR-0046). In each case
+    nothing commits.
+  - A write set that ADR-0046 would discard silently (`$policy`, a size cap, the creation gate) answers `409 conflict`
+    when it held a delete: nothing commits, the object remains, and no `onDelete` fires.
 - **D6. Reads after a delete.**
   - After the frame's own delete of a path, `get`, `get-at`, `get-bytes` and `get-bytes-at` answer as for a free
     path.
@@ -142,8 +146,8 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 
 - **ADR-0030.** Under `strict`, an object to which a definition is anchored cannot be deleted by a verb. Only a
   data-plane `DELETE`, which cascades, removes it. The cascade is unchanged.
-- **ADR-0046.** The atomic write set holds deletes as well as puts. A discarded set that held a delete answers `409
-  conflict`; a put-only set stays silent.
+- **ADR-0046.** The atomic write set holds deletes as well as puts. A set that is otherwise
+  discarded silently answers `409 conflict` when it held a delete (D5).
 - **ADR-0156.** D8: the worker's own post-delete `onCreate` is kept.
 - **ADR-0127.** The reserved-tombstone refusal exempts the three blob keys tombstoned together by `remove-bytes`.
 - **ADR-0157.** A binary-value removal publishes `onChange` like a binary write.
@@ -151,7 +155,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   never dropped: it is recorded with a deny-all read set and one gap when it is over budget, its read set is bad or
   the reply's events are not allowed.
 - **ADR-0199.** The verb delete calls the same body as `DELETE` (D6), so D1-D4 apply to it unchanged, and the governing-anchor check counts creates pending in the same atomic
-  frame. A discarded set holding a delete answers 409.
+  frame. A set discarded silently answers 409 when it holds a delete (D5).
 - **ADR-0152.** No change of rule: a verb delete or `remove-bytes` follows D3 (D8 above).
 
 ## Alternatives considered

@@ -1,4 +1,4 @@
-//! ADR-0100 D12 amendment (2026-09-30) -- optional TLS for the OTLP exporter.
+//! ADR-0100 D12 -- optional TLS for the OTLP exporter.
 //!
 //! Chris, 2026-09-30: "If it is an easy change, I'd like to add the ability to
 //! have it be encrypted as an option." The scheme IS the option: an

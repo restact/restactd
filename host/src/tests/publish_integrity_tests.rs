@@ -1,4 +1,4 @@
-//! restact#311 (ADR-0120 D1, D3, D4, D5, tests 8, 9 and 10): the in-crate half of the publish-integrity
+//! restact#311 (ADR-0120 D1, D3, D4, D5): the in-crate half of the publish-integrity
 //! tests. The black-box half (script verbs, both backends, the durable log) is
 //! `host/tests/adr0120_publish_integrity.rs`.
 //!

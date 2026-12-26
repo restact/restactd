@@ -682,7 +682,7 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// more read for the write decision. Under the
 /// anonymous-open default every caller is `anonymous`, so the check is transparent.
 ///
-/// `enforce_ancestor_ownership` (ADR-0089 amendment, 2026-08-12): when `false`, the
+/// `enforce_ancestor_ownership` (ADR-0089 D4): when `false`, the
 /// ANCESTOR-OWNERSHIP branch below (the object exists but the caller doesn't own it)
 /// and the owner's write check are skipped — every other branch (the unbound/root exemption, the wildcard-rooted
 /// SEC-1 refusal, and the missing-ancestor existence check) is unaffected. The ONLY
@@ -696,8 +696,7 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// (`deployed_by`), and itself reversible by another rollback — strictly smaller
 /// than deployment, which stays ownership-and-write-gated (`enforce_ancestor_ownership:
 /// true` everywhere else, including `upload_module` and every other verb-mutating
-/// property write). See the ADR-0089 amendment section for the downstream finding
-/// this closes.
+/// property write). See ADR-0089 D4, "Rollback exemption".
 pub(crate) fn object_binding_gate(
     binding: crate::policy::ObjectBinding,
     exec: &dyn crate::executors::Executor,
@@ -796,7 +795,7 @@ fn object_binding_gate_decide(
         Err(_) => return binding_gate_unavailable(),
     };
     match owner {
-        // ADR-0089 amendment (2026-08-12): rollback is exempt from ancestor
+        // ADR-0089 D4: rollback is exempt from ancestor
         // ownership and from the write check specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
         // The owner must also be allowed to write the object, as the data plane would decide it
@@ -2980,10 +2979,10 @@ fn property_op_locked(
     // which is the known footgun and gets its own test" — see
     // `object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback` and
     // `rollback_object_binding_ownership_exempt_for_write_grantee`, which pin what
-    // membership still buys rollback post-amendment). `history` (GET) is a read
+    // membership still buys rollback). `history` (GET) is a read
     // and deliberately excluded, exactly like `code`/`policy`/`meta` GET above it.
     //
-    // ADR-0089 amendment (2026-08-12): rollback stays in this list — it still
+    // ADR-0089 D4: rollback stays in this list — it still
     // clears the wildcard-rooted (SEC-1) refusal and the missing-ancestor
     // existence check below — but is EXEMPT from the gate's ancestor-OWNERSHIP
     // branch specifically, since it can only rebind code to a hash triple already

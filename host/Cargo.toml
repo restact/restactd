@@ -168,8 +168,8 @@ sqlx = { version = "0.9", optional = true, default-features = false, features = 
     "json",
 ] }
 
-# MCP facet at `/mcp` (ADR-0093), off unless `RESTACT_MCP=1`; keep the major equal to `cli/Cargo.toml`'s.
-rmcp = { version = "3.7", default-features = false, features = [
+# MCP facet at `/mcp` (ADR-0093), off unless `RESTACT_MCP=1`; keep the major equal to `cli/Cargo.toml`'s. It logs `/mcp` payloads at `trace` since 3.13.
+rmcp = { version = "3.16", default-features = false, features = [
     "server",
     "transport-streamable-http-server",
 ] }

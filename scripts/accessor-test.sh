@@ -546,7 +546,7 @@ suite_precond() {
   code "[$m] plain PUT current tag -> 204"          204 -X PUT -H "$JA" -H "If-Match: $PT" -d '{"a":"1"}' "$B/act/plain/p1"
 }
 
-# suite_inherit_auth <label> — restact#407 (ADR-0112 amendment): an inherited value is gated
+# suite_inherit_auth <label> — restact#407 (ADR-0112 A1): an inherited value is gated
 # at the HOLDING ancestor, never at the child, under HS256 auth. RESTACT_OBJECT_BINDING=implicit
 # is deliberate (as conformance-test.sh): it lets bob define a verb on his own child.
 SECRET="accessor-inherit-secret-$$-padding-to-32-bytes"

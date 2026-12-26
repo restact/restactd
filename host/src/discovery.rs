@@ -283,7 +283,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-listing",
         // Object-collection query: `filter=`/`readMask=` on `GET /act` (ADR-0038).
         "object-query",
-        // `prefix=` on `GET /act` (ADR-0028 amendment, restact#456). Its own token because
+        // `prefix=` on `GET /act` (ADR-0028 L1, restact#456). Its own token because
         // `object-query` hosts ignore `prefix`.
         "object-listing-prefix",
         // Verb-tier object query (ADR-0071): the `object.query` capability method (and
@@ -535,7 +535,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // the object write lock, `precondition-failed` on mismatch. A SEPARATE token
     // from `atomic-conditional` because a component importing `set-at-if` cannot
     // link on an older host (the `object-binary` precedent). Withdrawn at the
-    // `atomic-invocation` consistency level (ADR-0046's amendment, 2026-08-08):
+    // `atomic-invocation` consistency level (ADR-0046):
     // a synchronous CAS cannot join a buffered frame, so the host refuses the
     // call outright at that level (`wasm_exec.rs`'s `set_at_if`) and this token
     // must not advertise a capability it refuses. Reads the SAME
@@ -559,7 +559,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.secrets_mount.is_some() {
         features.push("secrets-management");
     }
-    // Path-scoped sub-tokens (ADR-0092, v1-amended). L10 fix: advertised ONLY
+    // Path-scoped sub-tokens (ADR-0092 D7): advertised ONLY
     // when an HS256 issuer is actually configured (`RESTACT_JWT_SECRET`) —
     // the mint endpoint 503s unconditionally without one
     // (`sub_tokens::mint_sub_token`), so an anonymous-only deployment

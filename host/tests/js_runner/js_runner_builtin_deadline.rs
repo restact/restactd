@@ -271,7 +271,7 @@ fn hot_under(name: &str, body: &str, bound: u64) {
     assert!(gap <= bound, "{name}: max gap {gap} fuel between clock reads exceeds {bound} ({} reads)", r.reads.len());
 }
 
-/// The ceiling of a cell that holds one realloc's copy of a buffer of megabytes (restactd#1578; ADR-0182, Approval 2026-12-09): the copy
+/// The ceiling of a cell that holds one realloc's copy of a buffer of megabytes (restactd#1578; ADR-0182, Named cost rows and controls): the copy
 /// is charged after it, not split.
 const REALLOC_RESIDUAL_GAP_FUEL: u64 = 20_000_000;
 

@@ -27,7 +27,7 @@
 #       read-denied property is no information-leak oracle;
 #   (7) the same matrix under process isolation (the capability runs in the worker,
 #       which re-opens the same store);
-#   (8) the cursor is SEALED (restact#291, ADR-0071 amendment): `cursor.orderValue` is an
+#   (8) the cursor is SEALED (restact#291, ADR-0071 A1): `cursor.orderValue` is an
 #       opaque base64url token and `cursor.path` is always "", so a page cursor never
 #       names a row the caller may not read. A cursor the host did not issue for this
 #       exact query and caller (forged, a path set, empty, from another query or

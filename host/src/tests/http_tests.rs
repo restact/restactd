@@ -3384,8 +3384,8 @@ async fn rollback_object_binding_ownership_cases() {
     /// route's own history, named by an unforgeable expected-echo — it can never
     /// introduce code the caller doesn't already have a write grant for, so the
     /// object gate's reason for existing, stopping the introduction of new code
-    /// onto an object the caller doesn't own, doesn't apply to it). See the ADR-0089
-    /// amendment section for the full rationale. What remains true about
+    /// onto an object the caller doesn't own, doesn't apply to it). See ADR-0089
+    /// D4 for the full rationale. What remains true about
     /// `is_verb_mutation` membership is pinned separately, not here:
     /// `object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback`
     /// (below) exercises the gate function directly to show the exemption is
@@ -4037,7 +4037,7 @@ hook_pg_case!(hook_owner_replace_and_rollback_pg, hook_owner_may_replace_and_rol
 #[cfg(feature = "postgres")]
 hook_pg_case!(hook_control_plain_verb_unchanged_pg, plain_verb_write_grantee_unchanged);
 
-/// restact#378 / ADR-0028 amendment L7: PostgreSQL pages come back in BYTE order, as Mem and
+/// restact#378 / ADR-0028 L7: PostgreSQL pages come back in BYTE order, as Mem and
 /// Fs do. The `postgres:16` image's `en_US.utf8` collation orders case- and
 /// punctuation-insensitively, so `ws-a` would land between `WS/a` and `ws/1`.
 #[cfg(feature = "postgres")]
@@ -6462,7 +6462,7 @@ async fn listing_refuses_a_client_cases() {
 }
 
 // =========================================================================
-// restact#456 / ADR-0028 amendment (L1-L11): the `prefix` parameter on `GET /act`
+// restact#456 / ADR-0028 L1-L11: the `prefix` parameter on `GET /act`
 // =========================================================================
 
 const PFX_TOKEN_DETAIL: &str = "not a token this server issued";
@@ -9846,7 +9846,7 @@ fn js_governed_state() -> Option<Arc<AppState>> {
 // bumped, unless every existing caller learned to pass `&llm=deny` first.
 // That is a correctness regression (it breaks view verbs, which are
 // ubiquitous), not a D4 compliance gain, so this task does NOT add a
-// deploy-time refusal for source verbs — ADR-0095 amendment item 9 records
+// deploy-time refusal for source verbs — ADR-0095 D4 records
 // this split as intentional, not a gap: the deploy-time (400) half of D4.1
 // is a wasm-component-only mechanism by construction.
 //
@@ -10008,7 +10008,7 @@ fn llm_connector_attrs(port: u16) -> crate::store::Attrs {
 
 /// [`llm_connector_attrs`]'s paired `<LLM_JS_BUDGET>/state` — alice-owned
 /// (B1 owner-equality with the connector), owner-only `write`/`delete`
-/// (`budget-ungoverned` otherwise), and the §8 `totals` envelope
+/// (`budget-ungoverned` otherwise), and the D6 `totals` envelope
 /// (`periodStart`/`nextLedgerSeq`, no ceilings configured) — the same shape
 /// `budget.rs`'s own `base_totals`/`seed_state` test fixtures use. At this
 /// rev (943490c) only PRESENCE is checked (`resolve_budget`'s D2
@@ -13123,11 +13123,11 @@ async fn invoker_hook_per_frame_cases() {
         assert!(repr.contains(r#""owner":"alice""#), "foreign commit stamped $owner: {repr}");
     }
     async fn atomic_invocation_refuses_set_at_if() {
-        // ADR-0046's amendment (2026-08-08): `set-at-if` is refused inside an
+        // ADR-0046: `set-at-if` is refused inside an
         // atomic-invocation frame — no compare, no write — because ADR-0061's
         // always-synchronous CAS commit cannot join a buffered frame (a mere trap,
         // no crash needed, would otherwise durably commit a CAS reference ahead of
-        // its still-buffered referent; see ADR-0046's set-at-if amendment). The
+        // its still-buffered referent). The
         // guest sees `unsupported-consistency` and the target property is never
         // created.
         let st = match js_atomic_state() {
@@ -13171,7 +13171,7 @@ async fn invoker_hook_per_frame_cases() {
 
 // NOTE: the token-withdrawal half (discovery omits `object-cas` at the
 // `atomic-invocation` level) is deliberately NOT an in-crate unit test here.
-// Discovery's `"consistency"` field — and, by this amendment, the `object-cas`
+// Discovery's `"consistency"` field — and the `object-cas`
 // gate beside it — reads `consistency_from_env()` LIVE from the process
 // environment (ADR-0046's own anti-drift pattern: the advert and the engine's
 // commit strategy share one source), not a per-`AppState` captured flag the
@@ -15935,8 +15935,8 @@ async fn sub_token_cannot_mint_a_further_cases() {
         let (s, b) = get_as(&st, "/act/ws/1", &forged).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
     }
-    // ADR-0092 v1 amendment: a sub-token's ENTIRE authority is a direct GET/HEAD read of the
-    // stored representation of an in-scope object; everything else is refused structurally (see the addendum in
+    // ADR-0092 D4: a sub-token's ENTIRE authority is a direct GET/HEAD read of the
+    // stored representation of an in-scope object; everything else is refused structurally (see
     // spec/decisions/0092-path-scoped-sub-tokens.md and `sub_tokens`'s module doc).
 
     /// verb invocation is refused for a sub-token — even a plain
@@ -16116,7 +16116,7 @@ fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> 
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).expect("seed connector");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     if configured {
-        // The creating-write rule (ADR-0094 amendment item 6) lives in the
+        // The creating-write rule (ADR-0094 D1 rule 1) lives in the
         // ENGINE, inside the object write lock — via the executor's own captured
         // prefix, set here rather than through process env (which would race a
         // parallel test).
@@ -16249,7 +16249,7 @@ async fn mediated_call_by_a_cases() {
     }
     /// D2.1: a path-scoped sub-token never reaches the surface at all — the custom
     /// route wrapper refuses it centrally BEFORE the embedder's handler runs (the
-    /// ADR-0092 v1 amendment), and `mediated_call` refuses it again on its own
+    /// ADR-0092 D4), and `mediated_call` refuses it again on its own
     /// (`a_sub_token_principal_is_denied`). Both, deliberately.
     async fn a_sub_token_never_reaches_the_mediated_call() {
         let st = egress_state(true);
@@ -16340,7 +16340,7 @@ async fn a_handler_cannot_forge_cases() {
         assert_eq!(body, "egress-denied");
     }
     /// OQ5's creating-write rule at the real data plane
-    /// (ADR-0094 amendment item 6). An object CREATED under the declared connector
+    /// (ADR-0094 D1 rule 1). An object CREATED under the declared connector
     /// prefix must be born governed: its creating write carries its own `$policy`
     /// whose `write`/`delete` are each exactly `["owner"]`. What the prefix removes
     /// is the window in which an ungoverned connector object sits
@@ -17173,7 +17173,7 @@ async fn other_registration_sites_keep_cases() {
     }
     /// D10 — existence is decided on the canonical key (the reference host drops
     /// empty segments and treats any `{name}` as the wildcard). A native default's key takes no
-    /// write at all (ADR-0052, amended), so a create-only upload there is refused `403`, not `412`.
+    /// write at all (ADR-0052), so a create-only upload there is refused `403`, not `412`.
     async fn create_only_matches_canonical_key_and_native_defaults() {
         let comp = component_with_no_imports();
         let store = Arc::new(MemStore::new());
@@ -23370,7 +23370,7 @@ fn native_publish_cases() {
 
 // ======================================================================
 // restact#407 (= #295 M10) + #295 M1/M3/M7/M9 over HTTP, JS verbs, both consistency
-// modes: an inherited value is gated at the HOLDING ancestor (ADR-0112 amendment),
+// modes: an inherited value is gated at the HOLDING ancestor (ADR-0112 A1),
 // never at the inheriting child. RED tests say so in their doc comment.
 // ======================================================================
 
@@ -28200,12 +28200,12 @@ async fn unlabelled_put_cases() {
 }
 
 // =========================================================================
-// restact#815 (ADR-0136 D6, D8 step 1): typed values in the store, no observable change
+// restact#815 (ADR-0136 D2 and D6): typed values in the store
 // ==================================================================
 #[tokio::test]
 async fn issue_815_cases() {
     // =========================================================================
-    // restact#815 (ADR-0136 D6, D8 step 1): typed values in the store, no observable change
+    // restact#815 (ADR-0136 D2 and D6): typed values in the store
     // ==================================================================
     /// Regression pin (flipped by #816, ADR-0136 D6): the data plane admits a non-string member and
     /// stores it typed; before #816 it answered `400 must be a string value`.
@@ -28376,7 +28376,7 @@ async fn issue_815_cases() {
 }
 
 // =========================================================================
-// ADR-0127 phase A: `"$policy": null` and `null` members on the secrets mount and the connector
+// ADR-0127: `"$policy": null` and `null` members on the secrets mount and the connector
 // prefix (feature `put-null-removes`). The rest of the data-plane cells are in `put_null_tests.rs`.
 // =========================================================================
 
@@ -29394,7 +29394,7 @@ async fn pre_mount_blob_slot_cases() {
         );
         assert!(ok.is_ok(), "{ok:?}");
     }
-    /// ADR-0148 cell 14 (restactd#252): a secrets-mount slot keeps the JSON basis and keeps its
+    /// ADR-0148, `etag_policy_tests` cell 14 (restactd#252): a secrets-mount slot keeps the JSON basis and keeps its
     /// conditional rules. Its `GET` tag is not the blob hash and not the
     /// bare sha256 of the readable map either; on `DELETE`, `If-Match` is `400` and `If-None-Match: *` is `412` while
     /// the slot exists.
