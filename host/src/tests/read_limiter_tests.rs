@@ -26,7 +26,7 @@ const PROTOCOL: &str = "2025-11-25";
 /// The wait test limiters use: long enough to measure, short enough to keep the suite quick.
 const WAIT: Duration = Duration::from_millis(50);
 
-fn mint(sub: &str) -> String {
+pub(crate) fn mint(sub: &str) -> String {
     crate::auth::mint_hs256(&json!({"sub": sub, "exp": 9_999_999_999u64}), SECRET)
 }
 

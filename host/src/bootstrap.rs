@@ -38,9 +38,14 @@ pub(crate) fn ensure_backing_object(state: &AppState, route: &str) {
             // The ancestor-creation guard may refuse this create (a stored object another
             // principal owns sits below it). That degrades like any other bootstrap miss: a
             // boot warning, and the verb deploys without its backing object.
-            if let Err(e) =
-                state.exec.object_put(&obj, &Principal::anonymous(), std::collections::BTreeMap::new(), None)
-            {
+            if let Err(e) = state.exec.object_put_origin(
+                &obj,
+                &Principal::anonymous(),
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeSet::new(),
+                None,
+                crate::ancestry_guard::CreateOrigin::Seed,
+            ) {
                 let obj = crate::egress::escape_field(&obj);
                 let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
                 tracing::warn!(

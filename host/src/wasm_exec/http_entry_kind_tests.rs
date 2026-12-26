@@ -35,6 +35,12 @@ impl Executor for RecordExec {
     fn identity_disclosed(&self) -> bool {
         self.inner.identity_disclosed()
     }
+    fn lookup_note(&self) -> u64 {
+        self.inner.lookup_note()
+    }
+    fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        self.inner.miss_refusal(note)
+    }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
         self.inner.verb_creation_gate(route, owner)
     }
@@ -365,9 +371,6 @@ impl Executor for RecordExec {
     ) -> Result<Option<(String, Vec<u8>)>, InvokeError> {
         self.inner.object_get_blob_checked(p, who)
     }
-    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool {
-        self.inner.object_directly_readable(p, who)
-    }
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_directly_readable_checked(p, who)
     }
@@ -451,6 +454,7 @@ fn plant_requiring(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: Verb
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,
+            anonymous_code: false,
             sha256: "entry-kind-test".to_string(),
             kind,
             limits: Limits::default(),
@@ -479,6 +483,7 @@ fn plant_requiring(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: Verb
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            invoker_via: Vec::new(),
             elevated: None,
             paused: false,
             code_fault: None,

@@ -56,9 +56,10 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"
   treat an unbroken stream as proof that nothing else happened.
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
   `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it, or whose `kind` you do not recognize, is unattested.
-- Streams are capped in number (`503` past the cap, or when the server cannot read its event log; retry) and in lifetime (the server
+- Streams are capped in number (`503` past the server's cap, or when the server cannot read its event log; retry. `429` `quota`
+  past your account's share: close a stream first) and in lifetime (the server
   ends them periodically; clients are expected to auto-reconnect —
-  `EventSource` does).
+  `EventSource` does, but not after a refused subscribe: it closes, and cannot see the status).
 - With eventing disabled server-side, the same request just returns the normal
   representation — handle both.
 
@@ -72,7 +73,8 @@ SSE same-origin. curl/server-side clients are unaffected.
 
 ## Events from verbs
 
-Verbs publish to their object's stream via the gated `event` capability; the
-host also auto-publishes data-plane changes. If you need a *verb invoked* on an
+Verbs publish to their object's stream via the gated `event` capability, where the object's `publish` list admits
+them (feature `event-publish-policy`; without a list, the owner and the owner's code; `403 forbidden`; a caller who may
+not read the topic can get `404 not-found`). The host also auto-publishes data-plane changes. If you need a *verb invoked* on an
 event instead of a client stream, that's a subscription — see the
 `restact-schedules-events` skill.

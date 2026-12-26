@@ -646,8 +646,11 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_CONSISTENCY",
     "RESTACT_LIFECYCLE_HOOKS",
     "RESTACT_DISABLE_EVENTS",
+    "RESTACT_EVENT_PUBLISH_DEFAULT",
     "RESTACT_POLICY_INHERITANCE",
     "RESTACT_GOVERNED_CREATION",
+    // The worker runs the creation gate itself (ADR-0085 D8).
+    "RESTACT_CREATION_ALLOW",
     "RESTACT_MAX_VERB_MEMORY_MB",
     "RESTACT_MAX_BLOB_BYTES",
     // The native verbs `configure_host` registers when a worker re-runs it; a non-secret switch.
@@ -2140,6 +2143,13 @@ impl Executor for ProcessExecutor {
     fn restore_refusal(&self) -> Option<InvokeError> {
         self.inner.restore_refusal()
     }
+    // Every look-up reads that registry too.
+    fn lookup_note(&self) -> u64 {
+        self.inner.lookup_note()
+    }
+    fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        self.inner.miss_refusal(note)
+    }
     // State + management plane stay in the parent process.
     #[cfg(test)]
     fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> {
@@ -2232,6 +2242,9 @@ impl Executor for ProcessExecutor {
     }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         self.inner.verb_policy(route)
+    }
+    fn invoker_via(&self, route: &str) -> Vec<String> {
+        self.inner.invoker_via(route)
     }
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         self.inner.verb_registration_at(route)
@@ -2335,11 +2348,12 @@ impl Executor for ProcessExecutor {
         &self,
         route: &str,
         policy: Policy,
+        invoker_via: Option<Vec<String>>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
         hint: Option<crate::wasm_exec::PreparedReplace>,
     ) -> Option<Result<(), DeployError>> {
-        self.inner.set_policy_hinted(route, policy, deployed_by, via, hint)
+        self.inner.set_policy_hinted(route, policy, invoker_via, deployed_by, via, hint)
     }
     fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
         self.inner.compile_scheduler()
@@ -2561,19 +2575,16 @@ impl Executor for ProcessExecutor {
     fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         // A stored-attribute read over already-committed shared-store state, not
         // verb execution — safe to answer in-process, exactly like
-        // `object_directly_readable` below.
+        // `object_directly_readable_checked` below.
         self.inner.object_own_policy_raw(object_path)
-    }
-    fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
-        // A policy check over already-committed shared-store state, not verb
-        // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
-        self.inner.object_directly_readable(object_path, principal)
     }
     fn object_directly_readable_checked(
         &self,
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
+        // A policy check over already-committed shared-store state, not verb
+        // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
         self.inner.object_directly_readable_checked(object_path, principal)
     }
     fn object_write_allowed_checked(
@@ -9074,6 +9085,16 @@ mod tests {
         );
     }
 
+    /// A worker decides creations itself, so it reads the creation list; only the server takes registrations.
+    #[test]
+    fn the_worker_gets_the_creation_list_and_not_the_registration_list() {
+        let vars = [("RESTACT_CREATION_ALLOW", "role:editor"), ("RESTACT_REGISTRATION_ALLOW", "role:editor")];
+        let Some((seen, _)) = env_seen_by_worker(false, &vars) else { return };
+        assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: the worker command");
+        assert_eq!(seen.get("RESTACT_CREATION_ALLOW").map(String::as_str), Some("role:editor"));
+        assert!(!seen.contains_key("RESTACT_REGISTRATION_ALLOW"));
+    }
+
     #[test]
     fn no_otel_spelling_the_parent_holds_reaches_a_worker() {
         fn check_no_otel_spelling() {
@@ -9187,6 +9208,23 @@ mod tests {
             a_postgres_parents_worker_is_cleared_too_but_keeps_the_connection_settings,
             the_worker_keeps_what_it_needs_and_nothing_else_is_added,
         );
+    }
+
+    /// A worker decides a publish itself, so it needs the operator's default for topics without a list (ADR-0223 D5).
+    #[test]
+    fn the_worker_gets_the_publish_default_from_its_parent() {
+        let value = r#"["owner",{"code":"sub:ops","verb":"rooms/{id}:say"}]"#;
+        for postgres_parent in [false, true] {
+            let vars = [("RESTACT_DISABLE_EVENTS", "0"), ("RESTACT_EVENT_PUBLISH_DEFAULT", value)];
+            let Some((seen, _)) = env_seen_by_worker(postgres_parent, &vars) else { return };
+            assert_eq!(seen.get("RESTACT_DISABLE_EVENTS").map(String::as_str), Some("0"), "control: a listed variable");
+            assert_eq!(
+                seen.get("RESTACT_EVENT_PUBLISH_DEFAULT").map(String::as_str),
+                Some(value),
+                "postgres parent {postgres_parent}: {:?}",
+                seen.keys().collect::<Vec<_>>()
+            );
+        }
     }
 
     // ---- the allowlist's selection, and the classification guard --------------------
@@ -9436,6 +9474,8 @@ mod tests {
         "RESTACT_MAX_ROUTE_BYTES",
         "RESTACT_MAX_SCHEDULES",
         "RESTACT_MAX_SSE_STREAMS",
+        "RESTACT_MAX_SSE_STREAMS_ANONYMOUS",
+        "RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL",
         "RESTACT_MAX_SUBSCRIPTIONS",
         "RESTACT_MAX_VERB_FUEL",
         "RESTACT_MAX_VERB_WALL_MS",
@@ -9460,6 +9500,7 @@ mod tests {
         "RESTACT_QUOTA_EGRESS_WALL_MS",
         "RESTACT_QUOTA_VERBS",
         "RESTACT_QUOTA_WINDOW_SECS",
+        "RESTACT_REGISTRATION_ALLOW",
         "RESTACT_REQUEST_TIMEOUT_MS",
         "RESTACT_RESERVED_SUBJECT_PREFIXES",
         "RESTACT_SCHEDULE_MIN_INTERVAL_SECS",

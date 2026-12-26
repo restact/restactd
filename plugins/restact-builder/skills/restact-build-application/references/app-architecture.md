@@ -98,6 +98,14 @@ Design the token vocabulary alongside the ACLs — they must agree:
 
 Keep the set small and mint tokens whose claims exactly match the matchers your ACLs use.
 
+## Who publishes to a topic
+
+A verb with the `event` grant publishes only where the topic object's `$policy.publish` list admits it (feature
+`event-publish-policy`). Without a list only the owner and verbs the owner wrote may. Choose per object: `code:owner`
+for the application's own verbs whoever runs them, a `{"code","verb"}` entry for one route, or
+`RESTACT_EVENT_PUBLISH_DEFAULT=owner,code:owner,code:sub:<app>` when members own the objects and `<app>` owns the
+verbs. A verb that forwards a topic and payload from its input is open to anyone who may run it.
+
 ## Browser SSE — the same-origin / reverse-proxy caveat
 
 An object supports Server-Sent Events: a bare-object `GET` with `Accept: text/event-stream`
@@ -109,8 +117,9 @@ subscribes to its topic. For a **browser** client:
   one that needs a preflight (a JSON body or another non-simple `Content-Type`, or a non-POST method; the bearer header alone does not count); a form or `text/plain` POST is
   refused (ADR-0117).
 - **An open SSE stream is exempt from the request timeout** (its request body is still bounded by it), but the stream is capped by
-  `RESTACT_MAX_SSE_STREAMS` and `RESTACT_SSE_MAX_SECS` (after which the client reconnects with
-  `Last-Event-ID`). Each open stream also holds a connection counted by `RESTACT_MAX_CONNECTIONS`. Design the client to reconnect and resume from the cursor.
+  `RESTACT_MAX_SSE_STREAMS` (one account holds at most a quarter of it, then `429`) and `RESTACT_SSE_MAX_SECS` (after
+  which the client reconnects with `Last-Event-ID`). A browser `EventSource` does not retry after a refusal and cannot
+  see its status: watch for `readyState` `CLOSED`, or use `fetch`. Each open stream also holds a connection counted by `RESTACT_MAX_CONNECTIONS`. Design the client to reconnect and resume from the cursor.
 - Every verb response gets `nosniff` + a strict CSP from the host (SVG/XML downloads as an attachment), so a verb
   emitting attacker-controlled data cannot run script in the browser (the CSP blocks it) and cannot be sniffed into another type, but **don't serve such output same-origin with privileged cookies** — keep the API on its
   own origin, or rely on bearer auth (no ambient cookie authority). The CSP's bare `sandbox` gives the response an opaque origin and stops a meta refresh from navigating the reader, but remote images and CSS URLs still load. Its `frame-ancestors 'self'` means an app on
