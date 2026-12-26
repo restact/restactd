@@ -9785,7 +9785,7 @@ mod tests {
             // policy is not an anchor (fail-safe to non-governance).
             assert!(object_policy_marked_inherit(r#"{"inherit":true,"read":["owner"]}"#));
             assert!(!object_policy_marked_inherit(r#"{"read":["owner"]}"#));
-            assert!(!object_policy_marked_inherit(r#"{"inherit":false}"#));
+            assert!(!object_policy_marked_inherit(r#"{"inherit":false,"read":["public"]}"#));
             assert!(!object_policy_marked_inherit("{not json"));
 
             // restact#221: an unknown top-level member is refused, never silently
@@ -9794,7 +9794,9 @@ mod tests {
             assert!(!object_policy_parseable(r#"{"inherit":true,"read":["owner"],"extra":"ignored"}"#));
             assert!(!object_policy_parseable(r#"{"read":["public"],"deny":["sub:mallory"]}"#));
             assert!(!object_policy_parseable(r#"{"rules":[{"effect":"allow","subject":"owner","action":"read"}]}"#));
-            assert!(object_policy_parseable(r#"{"inherit":true,"read":["owner"],"write":[],"delete":["owner"]}"#));
+            assert!(object_policy_parseable(
+                r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#
+            ));
             let rec: ObjectPolicyRecord = serde_json::from_str(r#"{"inherit":true,"read":["owner"]}"#).unwrap();
             assert!(rec.inherit);
             assert_eq!(rec.read, vec!["owner".to_string()]);
