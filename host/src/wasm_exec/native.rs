@@ -39,6 +39,8 @@ pub struct NativeCtx {
     keyless_fault: std::sync::atomic::AtomicBool,
     // Set when `invoker()`/`real_invoker()` were refused (ADR-0084); the frame then fails in the same way.
     invoker_refused: std::sync::atomic::AtomicBool,
+    // The root of a lifecycle hook tree holds the request that fired it, but its answer is not that request's.
+    hook_root: bool,
 }
 
 impl NativeCtx {
@@ -48,7 +50,13 @@ impl NativeCtx {
             input,
             keyless_fault: std::sync::atomic::AtomicBool::new(false),
             invoker_refused: std::sync::atomic::AtomicBool::new(false),
+            hook_root: false,
         }
+    }
+
+    pub(super) fn with_hook_root(mut self, hook_root: bool) -> Self {
+        self.hook_root = hook_root;
+        self
     }
 
     /// The frame's wall, for the at-return verdict.
@@ -393,9 +401,9 @@ impl NativeCtx {
         self.inner.request.as_ref().map(|r| r.method.as_str()).unwrap_or("")
     }
     /// Set the response `Content-Type` for THIS invocation, overriding the deploy-time
-    /// `produces` (the verb chose a representation by `accept`). No-op off the root frame.
+    /// `produces` (the verb chose a representation by `accept`). No-op off the root frame and in a lifecycle hook.
     pub fn set_content_type(&self, content_type: &str) {
-        if let Some(r) = self.inner.request.as_ref() {
+        if let Some(r) = self.inner.request.as_ref().filter(|_| !self.hook_root) {
             r.set_content_type(content_type);
         }
     }

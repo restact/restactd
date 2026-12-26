@@ -375,7 +375,7 @@ impl HostBuilder {
 
     /// Extra time for the site checks, 0 (the default) to 30,000 ms; more stops the host at startup. A stored read and a
     /// listing page each have it on top of their 2,000 ms, and the checks of a called verb may run this long past its
-    /// wall limit, as may the commit of an HTTP verb's checked answer. It never passes the wall of a calling verb or
+    /// wall limit, as may the commit of a checked answer of an action or an HTTP verb. It never passes the wall of a calling verb or
     /// the request's deadline, and neither a guest nor a preparation gets any of it. A waiting caller keeps its wasm permit and slot that much longer, and a
     /// listing holds its blocking-read permit while its checks run. Without registrations it does nothing.
     pub fn site_check_time_ms(mut self, ms: u32) -> Self {
@@ -386,8 +386,8 @@ impl HostBuilder {
     /// Judge every result the hook can see at the addresses `scope` covers (ADR-0221). All covering checks must accept.
     ///
     /// `revision` names this version of the rule and its settings; change it whenever either changes. The host refuses to
-    /// start on an invalid registration, on a kind of result the scope can reach that no hook can see yet and
-    /// `Hook::skip` does not name, and under `RESTACT_ISOLATION=process`.
+    /// start on an invalid registration and under `RESTACT_ISOLATION=process`. Every kind of result is judged unless
+    /// [`site_checks::Hook::skip`] names it.
     ///
     /// The hook runs on the call's own thread and may block, but its time counts against the call's limit and nothing
     /// interrupts it. Do not call this server from a hook. A stored read gives its checks 2,000 ms in all, within what the

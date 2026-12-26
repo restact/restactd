@@ -495,6 +495,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_worker_confine = restactd.host.worker -> restactd.host.confine "uses" "" "Minor"
         r_worker_lib = restactd.host.worker -> restactd.host.lib "uses" "" "Minor"
         r_write_rules_lib = restactd.host.write_rules -> restactd.host.lib "uses" "" "Minor"
+        r_write_rules_management = restactd.host.write_rules -> restactd.host.management "uses" "" "Minor"
         r_write_rules_policy = restactd.host.write_rules -> restactd.host.policy "uses" "" "Minor"
         r_write_rules_registry = restactd.host.write_rules -> restactd.host.registry "uses" "" "Minor"
         r_write_rules_secrets = restactd.host.write_rules -> restactd.host.secrets "uses" "" "Minor"
