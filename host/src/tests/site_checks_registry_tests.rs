@@ -21,9 +21,9 @@ fn refuse(_: &mut PrepareCall<'_>) -> Option<Preparation> {
     None
 }
 
-/// The stock host: events on, in process.
+/// The stock host: in process.
 fn stock() -> Served {
-    Served { events: true, process_isolation: false }
+    Served { process_isolation: false }
 }
 
 fn check(b: HostBuilder, scope: Scope, revision: &str) -> HostBuilder {
@@ -65,7 +65,7 @@ fn covering(reg: &SiteRegistry, route: &str, bare_read: bool) -> Option<Vec<Stri
 #[test]
 fn an_empty_list_builds_nothing() {
     for process_isolation in [false, true] {
-        let served = Served { process_isolation, ..stock() };
+        let served = Served { process_isolation };
         assert!(matches!(build(&HostBuilder::new(), served), Ok(None)), "isolation={process_isolation}");
     }
 }
@@ -235,30 +235,23 @@ fn too_many_registrations_are_refused() {
 #[test]
 fn each_reachable_kind_must_be_skipped() {
     let scopes = [
-        ("under /", Scope::under("/"), true),
-        ("under a path", Scope::under("club"), true),
-        ("route", Scope::route("club:pick"), false),
-        ("get route", Scope::route("club:get"), false),
+        ("under /", Scope::under("/")),
+        ("under a path", Scope::under("club")),
+        ("route", Scope::route("club:pick")),
+        ("get route", Scope::route("club:get")),
     ];
-    for (what, scope, subtree) in scopes {
-        for events in [false, true] {
-            let served = Served { events, process_isolation: false };
-            // `responses` is judged, so no list has to name it.
-            let mut required = vec![(Skip::Actions, "actions")];
-            if subtree && events {
-                required.push((Skip::Events, "events"));
-            }
-            let naming = |skips: Vec<Skip>| {
-                HostBuilder::new().register_site_check(scope.clone(), "r1", Hook::new(accept).skip(skips))
-            };
-            let what = format!("{what}, events={events}");
-            let all = naming(required.iter().map(|(k, _)| *k).collect());
-            assert!(matches!(build(&all, served), Ok(Some(_))), "{what}: {required:?} is enough");
-            for (missing, name) in &required {
-                let b = naming(required.iter().map(|(k, _)| *k).filter(|k| k != missing).collect());
-                let e = refused(&b, served, &format!("{what}, without {name}"));
-                assert!(e.to_lowercase().contains(name), "{what}: the message names {name}: {e}");
-            }
+    for (what, scope) in scopes {
+        // `responses` and `events` are judged, so no list has to name them.
+        let required = [(Skip::Actions, "actions")];
+        let naming = |skips: Vec<Skip>| {
+            HostBuilder::new().register_site_check(scope.clone(), "r1", Hook::new(accept).skip(skips))
+        };
+        let all = naming(required.iter().map(|(k, _)| *k).collect());
+        assert!(matches!(build(&all, stock()), Ok(Some(_))), "{what}: {required:?} is enough");
+        for (missing, name) in &required {
+            let b = naming(required.iter().map(|(k, _)| *k).filter(|k| k != missing).collect());
+            let e = refused(&b, stock(), &format!("{what}, without {name}"));
+            assert!(e.to_lowercase().contains(name), "{what}: the message names {name}: {e}");
         }
     }
 }
@@ -277,17 +270,16 @@ fn a_preparation_needs_no_skip() {
 
 #[test]
 fn naming_an_unserved_kind_is_allowed() {
-    let served = Served { events: false, process_isolation: false };
     for scope in [Scope::under("/"), Scope::route("club:pick")] {
         let all = [Skip::Errors, Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events];
         let b = HostBuilder::new().register_site_check(scope, "r1", Hook::new(accept).skip(all));
-        assert!(matches!(build(&b, served), Ok(Some(_))));
+        assert!(matches!(build(&b, stock()), Ok(Some(_))));
     }
 }
 
 #[test]
 fn any_registration_is_refused_under_process_isolation() {
-    let served = Served { process_isolation: true, ..stock() };
+    let served = Served { process_isolation: true };
     for (what, b) in
         [("a check", one(Scope::route("club:pick"))), ("a preparation", prepare(HostBuilder::new(), "club:pick", "r1"))]
     {
