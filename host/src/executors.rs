@@ -677,10 +677,8 @@ pub(crate) trait Executor: Send + Sync {
 
     /// Whether the lifecycle hook at `route`, owned by `owner`, is skipped for another's object at its pattern
     /// that holds no `$policy`, for the deploy's warning. Stored state only, so `ProcessExecutor` answers it
-    /// in-process. The default is the answer of an executor that cannot judge.
-    fn hook_reader_gap(&self, _route: &str, _owner: &str) -> bool {
-        true
-    }
+    /// in-process.
+    fn hook_reader_gap(&self, route: &str, owner: &str) -> bool;
 
     /// Could `principal` write the existing object `object_path` as the data plane would (its
     /// effective `$policy.write`, never a path-confined credential)? `Err` is a store fault or a

@@ -2293,6 +2293,9 @@ impl Executor for ConflictExec {
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_directly_readable_checked(p, who)
     }
+    fn hook_reader_gap(&self, route: &str, owner: &str) -> bool {
+        self.inner.hook_reader_gap(route, owner)
+    }
     fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_write_allowed_checked(p, who)
     }
