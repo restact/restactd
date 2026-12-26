@@ -5570,7 +5570,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let fpath = "/act/modules?verb=confrmfn/%7Bid%7D:rm&kind=function&lang=text/javascript&wall_ms=30000";
             deploy_replaced(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(src))?)?;
             stored(&c.send("PUT", "/act/confrmfn/1", j, Some(br#"{"a":"1","b":"2"}"#))?)?;
-            let f = c.send_get_content("/act/confrmfn/1:rm", &[], b"rm b")?;
+            let f = c.send("GET", &qin("/act/confrmfn/1:rm", "rm b"), &[], None)?;
             status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
             let keep = c.send("GET", "/act/confrmfn/1", &[], None)?;
             status(&keep, 200)?;
@@ -5682,8 +5682,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let j = &[("content-type", "application/json")];
             stored(&c.send("PUT", "/act/confdelfn/1", j, Some(br#"{"a":"1"}"#))?)?;
             stored(&c.send("PUT", "/act/confdelfn/2", j, Some(br#"{"a":"1"}"#))?)?;
-            for body in ["del", "at confdelfn/2"] {
-                let f = c.send_get_content("/act/confdelfn/1:del", &[], body.as_bytes())?;
+            for input in ["del", "at confdelfn/2"] {
+                let f = c.send("GET", &qin("/act/confdelfn/1:del", input), &[], None)?;
                 status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
             }
             for o in ["1", "2"] {
@@ -18076,7 +18076,7 @@ fn chk_set_subject(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -
     let froute = format!("{of}/%7Bid%7D:claim");
     ident_deploy(c, ah, &froute, "function", "&exec=public&object=allow", py, src)?;
     put(&of, "1")?;
-    let f = c.anonymous().send_get_content(&format!("/act/{of}/1:claim"), &[("authorization", bh)], b"sv")?;
+    let f = c.anonymous().send("GET", &qin(&format!("/act/{of}/1:claim"), "sv"), &[("authorization", bh)], None)?;
     status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
     if get(ah, &of, "1")?.contains("\"for\"") {
         return Err("a function's refused set-subject must write nothing".into());
@@ -18554,8 +18554,10 @@ mod tests {
         assert!(e.contains("GET with content"), "{e}");
         let ok = c.send("GET", "/act/x:f", &[], Some(b"")).err().unwrap_or_default();
         assert!(!ok.contains("GET with content"), "{ok}");
-        let allowed = c.send_get_content("/act/x:f", &[], b"in").err().unwrap_or_default();
-        assert!(allowed.starts_with("transport"), "{allowed}");
+        let alone = c.send_get_content("/act/x:f", &[], b"in").err().unwrap_or_default();
+        assert!(alone.contains("content alone"), "{alone}");
+        let both = c.send_get_content("/act/x:f?input=a", &[], b"in").err().unwrap_or_default();
+        assert!(both.starts_with("transport"), "{both}");
 
         assert_eq!(quiet_window_secs(10), 16);
         assert_eq!(quiet_window_secs(2), 8);
