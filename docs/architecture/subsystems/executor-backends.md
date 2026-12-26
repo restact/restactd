@@ -216,7 +216,7 @@ implementations, so it has the same bound.
 ## Blob reference counting and reclamation (ADR-0151)
 
 Binary object values are deleted when nothing references them. The `Store` trait carries the pieces:
-`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores; `put_blob` stays the
+`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores, and replaces stored bytes that fail their hash check; `put_blob` stays the
 code path and marks the blob as code), `repair_code_blob(sha, bytes)` (replaces stored bytes that fail their hash check, on a
 redeploy of the same code and when a runner is registered; `put_blob` never checks what is stored), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
 and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op

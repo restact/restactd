@@ -975,7 +975,7 @@ impl Store for PgStore {
     }
 
     fn repair_code_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
-        if !crate::store::code_blob_is_damaged(self, sha256, bytes)? {
+        if !crate::store::blob_is_damaged(self, sha256, bytes)? {
             return Ok(());
         }
         let pool = self.backend.pool();
@@ -993,7 +993,7 @@ impl Store for PgStore {
         let bytes = bytes.to_vec();
         let (scope, tree) = (pin.scope.clone(), pin.tree.clone());
         self.backend.block(async move {
-            // Under the blob's row lock: pin it, then write the bytes if absent, so a reclaim that
+            // Under the blob's row lock: pin it, then write the bytes if absent or damaged, so a reclaim that
             // takes the lock first leaves nothing to find and one that takes it later sees the pin.
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query(
@@ -1015,12 +1015,20 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await
             .map_err(to_io)?;
-            sqlx::query("INSERT INTO blobs (sha256, bytes) VALUES ($1, $2) ON CONFLICT (sha256) DO NOTHING")
-                .bind(&sha)
-                .bind(&bytes)
-                .execute(&mut *tx)
-                .await
-                .map_err(to_io)?;
+            // The stored bytes are hashed in the database, so checking them never sends them here. Bytes that do
+            // not hash to the name replace nothing.
+            sqlx::query(
+                "INSERT INTO blobs (sha256, bytes) VALUES ($1, $2) \
+                 ON CONFLICT (sha256) DO UPDATE SET bytes = EXCLUDED.bytes \
+                 WHERE (octet_length(blobs.bytes) <> octet_length(EXCLUDED.bytes) \
+                        OR encode(sha256(blobs.bytes), 'hex') <> EXCLUDED.sha256) \
+                   AND encode(sha256(EXCLUDED.bytes), 'hex') = EXCLUDED.sha256",
+            )
+            .bind(&sha)
+            .bind(&bytes)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
             tx.commit().await.map_err(to_io)?;
             Ok(())
         })
