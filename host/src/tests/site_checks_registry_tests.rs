@@ -268,13 +268,13 @@ fn naming_an_unserved_kind_is_allowed() {
 }
 
 #[test]
-fn any_registration_is_refused_under_process_isolation() {
+fn a_registry_builds_under_process_isolation() {
     let served = Served { process_isolation: true };
     for (what, b) in
         [("a check", one(Scope::route("club:pick"))), ("a preparation", prepare(HostBuilder::new(), "club:pick", "r1"))]
     {
-        let e = refused(&b, served, what);
-        assert!(e.to_lowercase().contains("isolation"), "{what}: the message says why: {e}");
+        let built = build(&b, served).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(built.is_some(), "{what}");
     }
 }
 
