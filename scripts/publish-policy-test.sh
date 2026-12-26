@@ -22,7 +22,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-# Before the cleanup trap, which would stop a restactd another session runs on this port.
+# Another session's host is never reused or stopped: this suite only stops the pids it started.
 test_host_port_in_use "$RESTACT_TEST_PORT" && { echo "error: port $RESTACT_TEST_PORT is in use; pick a free RESTACT_TEST_PORT" >&2; exit 2; }
 WALL=wall_ms=30000
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
@@ -61,7 +61,7 @@ OPS="$(mint ops)"; MIA="$(mint mia ',"groups":["team"]')"; NOA="$(mint noa)"; AG
 
 stop_stream() { [ -n "$STREAM" ] && { kill "$STREAM" 2>/dev/null; wait "$STREAM" 2>/dev/null; }; STREAM=; }
 stop_host() { stop_stream; [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 spawn_host() { # [KEY=VAL...]: on a fresh data directory
@@ -456,6 +456,7 @@ nothing_stored() {
 just_created() { # P composed|- : at atomic-invocation a composed frame shares the call's writes, so that case is left out
   local p="$1" t
   say "[$p] an object the running call makes belongs to its caller"
+  dep "$NOA" "$p-noa:other" "" "$PUB"
   dep "$OPS" "$p-mk/{id}:make" "" 'function invoke(i){ var a = JSON.parse(i); obj.set("k", "v"); publish(a.t, a.n, a.d); return "ok"; }'
   dep "$OPS" "$p-mk/{id}:makeat" "" 'function invoke(i){ var a = JSON.parse(i); obj.setAt(a.t, "k", "v"); publish(a.t, a.n, a.d); return "ok"; }'
   dep "$OPS" "$p-mk/{id}:makehttp" "http=true" 'function handle(i){ var a = JSON.parse(i); obj.setAt(a.t, "k", "v"); publish(a.t, a.n, a.d); return {status: 200, body: "ok"}; }'
@@ -465,7 +466,7 @@ just_created() { # P composed|- : at atomic-invocation a composed frame shares t
   # A buffered set is saved when the frame ends, after the event; at atomic-invocation setAt is buffered too.
   forget "$p-mk/b1"; [ "$2" = composed ] || forget "$p-made/1"
   for t in "$p-mk/b1" "$p-made/1" "$p-made/2"; do
-    refuse "[$p] $t: someone else's verb right after" "$NOA" "$p-mia:say" "$t"
+    refuse "[$p] $t: someone else's verb right after" "$NOA" "$p-noa:other" "$t"
     admit  "[$p] $t: its owner, once it is saved" "$MIA" "$p-rooms/1:say" "$t"
     trace  "[$p] $t" "$MIA" "$t"
     eq "[$p] $t belongs to the caller" mia "$(curl -gs -H "$(auth "$MIA")" "$B/act/$t?meta=policy" | jq -r .owner 2>/dev/null)"
@@ -476,7 +477,7 @@ just_created() { # P composed|- : at atomic-invocation a composed frame shares t
   req -H "$(auth "$MIA")" -X POST -H "$JA" \
     -d "{\"t\":\"$t\",\"n\":\"note\",\"d\":\"{}\",\"c\":\"{}\",\"r\":\"$p-rooms/1:say\"}" "$B/act/$t:pair"
   eq "[$p] the parent's unsaved object is not there for a verb it composes" "200 child:forbidden" "$ST $BODY"
-  refuse "[$p] $t: someone else's verb once it is saved" "$NOA" "$p-mia:say" "$t"
+  refuse "[$p] $t: someone else's verb once it is saved" "$NOA" "$p-noa:other" "$t"
   admit  "[$p] $t: the composed verb once it is saved" "$MIA" "$p-rooms/1:say" "$t"
   trace "[$p] $t" "$MIA" "$t"
 }
