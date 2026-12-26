@@ -9654,6 +9654,142 @@ fn code_override_checks(r: &mut Runner, alice: Option<String>, bob: Option<Strin
     }
 }
 
+/// Private objects and reading handed down (feature `object-read-inheritance`). A server without the token
+/// keeps its own default for an object with no `$policy`, so none of these runs against it.
+fn private_object_checks(r: &mut Runner, ah: &str, bh: &str) {
+    const TOK: &str = "object-read-inheritance";
+    let folder_rules = r.features.contains("object-policy-inheritance");
+    let reads_back = r.features.contains("object-policy-read");
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    let bj = [("authorization", bh), ("content-type", "application/json")];
+    let (a_only, b_only) = ([("authorization", ah)], [("authorization", bh)]);
+
+    // Draft §Authorization policy: an object that stores no `$policy` is its owner's alone.
+    r.run("AUTHZ/OBJPRIVATE-DEFAULT", Level::Optional(TOK), |c| {
+        let path = format!("/act/confpriv{}/own", run_uid());
+        stored(&c.send("PUT", &path, &aj, Some(br#"{"k":"v"}"#))?)?;
+        status(&c.send("GET", &path, &a_only, None)?, 200).map_err(|e| format!("control: the owner reads: {e}"))?;
+        status(&c.send("GET", &path, &b_only, None)?, 404).map_err(|e| format!("another principal reads: {e}"))?;
+        status(&c.anonymous().send("GET", &path, &[], None)?, 404)
+            .map_err(|e| format!("a caller with no credentials reads: {e}"))?;
+        status(&c.send("PUT", &path, &bj, Some(br#"{"k":"bob"}"#))?, 404)
+            .map_err(|e| format!("another principal writes: {e}"))?;
+        status(&c.send("DELETE", &path, &b_only, None)?, 404).map_err(|e| format!("another principal deletes: {e}"))?;
+        let kept = c.send("GET", &path, &a_only, None)?;
+        status(&kept, 200)?;
+        contains(&kept.body, "\"k\":\"v\"")?;
+        let public = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &path, &aj, Some(public))?)?;
+        status(&c.send("GET", &path, &b_only, None)?, 200)
+            .map_err(|e| format!("control: the same caller once everyone may read: {e}"))
+    });
+
+    // Draft §Handing reading down: `inherit: ["read"]` hands the `read` list, and reading alone, to the
+    // objects below that store no `$policy`. The nearest object above that stores one decides.
+    r.run("AUTHZ/READ-HANDDOWN", Level::Optional(TOK), |c| {
+        let uid = run_uid();
+        let folder = format!("confhd{uid}");
+        let rule =
+            br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"],"inherit":["read"]}}"#;
+        stored(&c.send("PUT", &format!("/act/{folder}"), &aj, Some(rule))?)?;
+        let page = format!("/act/{folder}/page");
+        stored(&c.send("PUT", &page, &aj, Some(br#"{"k":"v"}"#))?)?;
+        let got = c.send("GET", &page, &b_only, None)?;
+        status(&got, 200).map_err(|e| format!("a reader of the folder reads below it: {e}"))?;
+        contains(&got.body, "\"k\":\"v\"")?;
+        status(&c.anonymous().send("GET", &page, &[], None)?, 404)
+            .map_err(|e| format!("a caller the folder does not name: {e}"))?;
+        status(&c.send("PUT", &page, &bj, Some(br#"{"k":"bob"}"#))?, 403)
+            .map_err(|e| format!("reading handed down does not let a reader write: {e}"))?;
+        status(&c.send("DELETE", &page, &b_only, None)?, 403)
+            .map_err(|e| format!("reading handed down does not let a reader delete: {e}"))?;
+        let kept = c.send("GET", &page, &a_only, None)?;
+        status(&kept, 200)?;
+        contains(&kept.body, "\"k\":\"v\"")?;
+        if reads_back {
+            let back = c.send("GET", &format!("{page}?meta=policy"), &a_only, None)?;
+            status(&back, 200)?;
+            let from = serde_json::from_str::<serde_json::Value>(&back.body).map_err(|e| e.to_string())?;
+            if from["readFrom"] != folder.as_str() {
+                return Err(format!("?meta=policy must name the folder in readFrom: {}", truncate(&back.body)));
+            }
+        }
+        // An object with its own `$policy` takes nothing from above.
+        let own = format!("/act/{folder}/own");
+        let owner_only = br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &own, &aj, Some(owner_only))?)?;
+        status(&c.send("GET", &own, &a_only, None)?, 200)?;
+        status(&c.send("GET", &own, &b_only, None)?, 404).map_err(|e| format!("its own policy decides: {e}"))?;
+        // It also stands between the folder and what is below it.
+        let below = format!("{own}/below");
+        stored(&c.send("PUT", &below, &aj, Some(br#"{"k":"v"}"#))?)?;
+        status(&c.send("GET", &below, &a_only, None)?, 200)?;
+        status(&c.send("GET", &below, &b_only, None)?, 404)
+            .map_err(|e| format!("the nearest stored policy decides, not one farther up: {e}"))
+    });
+
+    // Draft §Handing reading down: a delete that would give an object below new readers is refused.
+    r.run("AUTHZ/READ-HANDDOWN-DELETE", Level::Optional(TOK), |c| {
+        let outer = format!("/act/confhdd{}", run_uid());
+        let inner = format!("{outer}/shut");
+        let page = format!("{inner}/page");
+        let open = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":["read"]}}"#;
+        let shut = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &outer, &aj, Some(open))?)?;
+        stored(&c.send("PUT", &inner, &aj, Some(shut))?)?;
+        stored(&c.send("PUT", &page, &aj, Some(br#"{"k":"v"}"#))?)?;
+        status(&c.send("GET", &page, &b_only, None)?, 404).map_err(|e| format!("before the delete: {e}"))?;
+        refused_as(&c.send("DELETE", &inner, &a_only, None)?, "governing-anchor")?;
+        status(&c.send("GET", &inner, &a_only, None)?, 200).map_err(|e| format!("the refused delete: {e}"))?;
+        status(&c.send("GET", &page, &b_only, None)?, 404).map_err(|e| format!("after the refused delete: {e}"))?;
+        status(&c.send("DELETE", &page, &a_only, None)?, 204)?;
+        status(&c.send("DELETE", &inner, &a_only, None)?, 204)
+            .map_err(|e| format!("control: with nothing below it the delete goes through: {e}"))?;
+        status(&c.send("DELETE", &outer, &a_only, None)?, 204)
+    });
+
+    // Draft §Authorization policy: a `$policy` the server would not apply is refused and stores nothing.
+    r.run("AUTHZ/POLICY-REFUSED-FORMS", Level::Optional(TOK), |c| {
+        let base = format!("/act/confform{}", run_uid());
+        let rule = |inherit: &str| {
+            format!(r#"{{"k":"v","$policy":{{"read":["owner"],"write":["owner"],"delete":["owner"]{inherit}}}}}"#)
+        };
+        let mut forms = vec![
+            ("inherit [write]", rule(r#","inherit":["write"]"#)),
+            ("inherit [read, write]", rule(r#","inherit":["read","write"]"#)),
+            ("inherit as a string", rule(r#","inherit":"read""#)),
+            ("no read list", r#"{"k":"v","$policy":{"write":["owner"],"delete":["owner"]}}"#.to_string()),
+        ];
+        if !folder_rules {
+            forms.push(("inherit true without folder rules", rule(r#","inherit":true"#)));
+        }
+        for (n, (what, body)) in forms.iter().enumerate() {
+            let path = format!("{base}/{n}");
+            let r = c.send("PUT", &path, &aj, Some(body.as_bytes()))?;
+            status(&r, 400).map_err(|e| format!("{what}: {e}"))?;
+            if problem_code(&r) != "invalid-input" {
+                return Err(format!("{what}: restact_code must be invalid-input: {}", truncate(&r.body)));
+            }
+            status(&c.send("GET", &path, &a_only, None)?, 404).map_err(|e| format!("{what}: stored: {e}"))?;
+        }
+        let stated = format!("{base}/stated");
+        stored(&c.send("PUT", &stated, &aj, Some(rule(r#","inherit":false"#).as_bytes()))?)
+            .map_err(|e| format!("control: inherit false states the default: {e}"))?;
+        status(&c.send("GET", &stated, &a_only, None)?, 200)?;
+        if folder_rules {
+            let anchor = format!("{base}/anchor");
+            stored(&c.send("PUT", &anchor, &aj, Some(rule(r#","inherit":true"#).as_bytes()))?)?;
+            let under = format!("{anchor}/under");
+            status(&c.send("PUT", &under, &aj, Some(rule(r#","inherit":["read"]"#).as_bytes()))?, 400)
+                .map_err(|e| format!("handing reading down below a marked folder: {e}"))?;
+            status(&c.send("GET", &under, &a_only, None)?, 404)?;
+            stored(&c.send("PUT", &under, &aj, Some(br#"{"k":"v"}"#))?)
+                .map_err(|e| format!("control: an ordinary write below the marked folder: {e}"))?;
+        }
+        Ok(())
+    });
+}
+
 /// `OPT/OBJACCESS-*`: a caller's own access to an object, answered without the side effect of trying.
 fn object_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>) {
     const TOK: &str = "object-access-read";
@@ -11311,10 +11447,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // reveals more than a direct read") fixes the bob half; alice's read through bob's
     // child is host-defined, so it is deliberately NOT asserted. Binding-aware: alice
     // creates the holder BEFORE deploying on it, so a strict server passes too.
+    let open = public_read_member(r.features.contains("object-policy"));
     r.run("OPT/PROPDEF-02", Level::Optional("property-inheritance"), |c| {
         let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
-        stored(&c.send("PUT", "/act/cinh", &aj, Some(br#"{"seed":"0"}"#))?)?;
+        // Bob reads the public value through his child, which takes a readable holder.
+        let holder = format!(r#"{{"seed":"0"{open}}}"#);
+        stored(&c.send("PUT", "/act/cinh", &aj, Some(holder.as_bytes()))?)?;
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         deploy_replaced(&c.send("POST", "/act/modules?verb=cinh:decl&kind=action", &aw, Some(&demo))?)?;
@@ -11924,7 +12063,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             // Interleave closed and open, so a hook fired for the closed object has the same
             // chance to land as the open object's.
             stored(&c.send("PUT", &format!("/act/confhgc/{id}"), &aj, Some(closed.as_bytes()))?)?;
-            stored(&c.send("PUT", &format!("/act/confhgo/{id}"), &aj, Some(br#"{"color":"red"}"#))?)?;
+            let opened = format!(r#"{{"color":"red"{}}}"#, public_read_member(true));
+            stored(&c.send("PUT", &format!("/act/confhgo/{id}"), &aj, Some(opened.as_bytes()))?)?;
             stored(&c.send("PUT", &format!("/act/confhgc/{id}"), &aj, Some(closed2.as_bytes()))?)?;
             stored(&c.send("PUT", &format!("/act/confhgo/{id}"), &aj, Some(br#"{"color":"blue"}"#))?)?;
             status(&c.send("DELETE", &format!("/act/confhgc/{id}"), &a_only, None)?, 204)?;
@@ -12389,6 +12529,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("GET", "/act/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
         status(&c.send("GET", "/act/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
     });
+    private_object_checks(r, &ah, &bh);
     // Writing `$policy` is the owner's alone (core draft, the `$policy` row): a caller the `write`
     // policy admits still gets `403` on an object it may read and the absent answer (`404`) on one
     // it may not, and nothing of the write is stored. Controls: that caller's ordinary write and the
@@ -12840,6 +12981,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // readable only by alice MUST be omitted from bob's `GET /act` (listing ⊆
     // readable). Gated on the object-listing feature (review CI-2 / T-F1). Draft
     // §Object collection listing.
+    let open = public_read_member(r.features.contains("object-policy"));
     r.run("AUTHZ/OBJLIST-FILTER", Level::Optional("object-listing"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         // alice deploys a verb on confvault/{id} declaring an alice-only-read,
@@ -12862,7 +13004,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?,
             204,
         )?;
-        stored(&c.send("PUT", "/act/confvault/1", &h_json, Some(br#"{"sec":"s"}"#))?)?;
+        // The object is readable, so leaving it out of bob's listing is the property rule's doing.
+        let entry = format!(r#"{{"sec":"s"{open}}}"#);
+        stored(&c.send("PUT", "/act/confvault/1", &h_json, Some(entry.as_bytes()))?)?;
         // alice (can read `sec`) sees it; bob (cannot) must not.
         let (a, b) = ([("authorization", ah.as_str())], [("authorization", bh.as_str())]);
         listed_object(c, "/act", &a, "confvault/1")?.ok_or("alice's listing must hold confvault/1")?;
@@ -12894,7 +13038,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?,
             204,
         )?;
-        stored(&c.send("PUT", "/act/confpvault/1", &h_json, Some(br#"{"sec":"s"}"#))?)?;
+        // The object is readable, so leaving it out of bob's listing is the property rule's doing.
+        let entry = format!(r#"{{"sec":"s"{open}}}"#);
+        stored(&c.send("PUT", "/act/confpvault/1", &h_json, Some(entry.as_bytes()))?)?;
         let (a, b) = ([("authorization", ah.as_str())], [("authorization", bh.as_str())]);
         let uri = "/act?prefix=confpvault/";
         listed_object(c, uri, &a, "confpvault/1")?.ok_or("alice's prefixed listing must hold confpvault/1")?;
@@ -12974,6 +13120,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // declared `read:[prop:for]` is readable only by the subject the INSTANCE's
     // `for` value names; and `prop:` is rejected (400) in verb policy, where no
     // instance exists to resolve it.
+    let open = public_read_member(r.features.contains("object-policy"));
     r.run("ACL/PROP-MATCHER", Level::Optional("prop-matchers"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -12997,7 +13144,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         )?;
         // A letter addressed to bob: bob reads the body; alice (writer, not the
         // addressee) does not — the matcher resolves against the instance.
-        stored(&c.send("PUT", "/act/confmail/1", &h_json, Some(br#"{"for":"bob","body":"private note"}"#))?)?;
+        // The object is readable, so what bob and alice see is the property rule's doing.
+        let letter = format!(r#"{{"for":"bob","body":"private note"{open}}}"#);
+        stored(&c.send("PUT", "/act/confmail/1", &h_json, Some(letter.as_bytes()))?)?;
         let rb = c.send("GET", "/act/confmail/1", &[("authorization", bh.as_str())], None)?;
         status(&rb, 200).and_then(|_| contains(&rb.body, "private note"))?;
         let ra = c.send("GET", "/act/confmail/1", &[("authorization", ah.as_str())], None)?;
@@ -13731,6 +13880,15 @@ fn route_listed(c: &Client, route: &str) -> Result<bool, String> {
 const KEPT_CLOSED: &[u8] = br#"{"dataProperties":[{"name":"note","acl":{"read":["owner"],"write":["owner"]}}]}"#;
 const KEPT_OPENED: &[u8] =
     br#"{"dataProperties":[{"name":"note","scope":"instance","acl":{"read":["public"],"write":["owner"]}}]}"#;
+
+/// The `$policy` member that lets everyone read, for a check whose object a second caller reads. A server
+/// without `object-policy` has no member to state.
+fn public_read_member(objpol: bool) -> &'static str {
+    match objpol {
+        true => r#","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}"#,
+        false => "",
+    }
+}
 
 /// A `409` problem carrying `code`.
 fn refused_as(r: &Resp, code: &str) -> Result<(), String> {

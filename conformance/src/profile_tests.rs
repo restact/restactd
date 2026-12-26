@@ -101,6 +101,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
             "Object collection listing",
             "Object Binding",
             "Prefix-inherited object policy",
+            "Handing reading down",
             "Optional JSON:API representation",
             "Deployment history and rollback",
             "Conditional verb management",
