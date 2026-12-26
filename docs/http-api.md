@@ -421,7 +421,7 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   leaves the properties as they are, and a JSON `PUT` merges properties and leaves the binary value in
   place. A verb still reads the properties with `get` and `get-at`.
 - **Active content is neutralized.** Because the bytes *and* the `Content-Type` are caller-controlled
-  and served on the host's own origin (the default read policy is public),
+  and served on the host's own origin, to everyone who may read the object,
   a served blob carries the same restrictive `Content-Security-Policy` as every verb response, and a
   **script-capable** type (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, any `*+xml`) is additionally served
   `Content-Disposition: attachment` — i.e. it **downloads instead of rendering inline**, so a stored
@@ -931,6 +931,7 @@ The host validates the upload, checks the import allow-list (rejecting disallowe
 
 - When you omit `fuel`, the host warns if parsing the source on every call could exhaust the compute budget and cause `429` `cpu-budget`. At the default 200 million fuel, the warning appears above 163,840 bytes for JavaScript or 65,536 bytes for Python. Setting `RESTACT_MAX_VERB_FUEL` below 200 million lowers both thresholds proportionally. The warning names the language, source size and effective default fuel, and suggests raising `?fuel=`. When the default already equals the ceiling, reduce the source size or ask the operator to raise the ceiling.
 - A verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor dispatch on, gets one entry saying the name is an accessor, which method and path it now serves on its object, and that it is not a read or write boundary: the object's `$policy` is. It also carries the `Restact-Warning` member `accessor-name;verb=<name>`.
+- A [lifecycle hook](guides/lifecycle-hooks.md#objects-the-hooks-owner-cannot-read), on a server with authentication and with hooks on, gets one entry when the hook's owner could not read somebody else's object at its pattern that stores no `$policy`: the hook is skipped for such an object. The entry names two ways out, `$policy.read` on the object or `"inherit": ["read"]` on a folder above it.
 
 **`Restact-Warning`.** A `POST /act/modules` of a verb under an accessor name, with accessor dispatch on, carries the member `accessor-name;verb=<name>` (see the warnings above), beside the member below when that applies. Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
 

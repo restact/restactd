@@ -124,6 +124,8 @@ A hook runs the definition its authority was checked against. The host looks the
 
 A hook fires only if its owner could read the object it fired for. If the object is private to somebody else, or its `$policy` leaves the hook's owner out, the hook is skipped: it does not run, no ancestor's hook runs in its place, and nothing is charged to the owner's quota. The check uses the owner's own identity, not the writer's, and not any role, group or scope the owner's token happens to carry. For `onDelete` it uses the object's policy as it stood just before the delete. The server logs one line naming the hook's route, not the object, with `reason=not-readable`. A subscription skips an event published before its topic's last deletion with `reason=pre-delete`, whatever the owner can read.
 
+The deploy tells you. On a server with authentication, a hook whose owner could not read somebody else's object at its pattern with no `$policy` answers `201` with an entry in [`warnings`](../http-api.md#deploy-a-verb). Name the owner in the object's `$policy.read`, or store `"inherit": ["read"]` on a folder above that the owner may read.
+
 ## Failure behaviour
 
 Hooks are best-effort. If a hook throws, restactd logs the failure and keeps the write that triggered it. Deploy a hook that always fails and write an object it covers:
