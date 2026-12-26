@@ -38,7 +38,7 @@ capabilities and the object/verb policy. The one deliberate exception is `?runs_
 `host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller. That narrows C1 for what the switched frame composes: a frame whose authority is lent (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription firing) runs a verb that does not switch itself only when `DeployedVerb.code_writer` shows its owner wrote the current code with a full-authority credential (ADR-0196; the check is in `invoke_core_resolved`, before the switch). Before that writer check, a lent frame refuses a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`CallerCtx.pinned_owner`, read from `DeploymentRecord.call_owners` when the calling verb was written, or from `RegistrationRecord.target_owner` for a firing's root), so a `*:` pattern or a shadowing definition never runs a stranger's code on lent authority (ADR-0197).
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
-`get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
+`get-at`/`remove-at` resolve through `ExecCtx::bound_read_allowed` (the object's gate, asked before any ancestor is read), `buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
 `host/src/wasm_exec/data.rs`. They apply the SAME whole-object `$policy` gate
 (`object_read_allowed_checked` in `host/src/wasm_exec/data.rs`, `object_policy_from_attrs` in `host/src/store.rs`) and resolve each
 property's ACL registry-wide against the object's `$owner` — identical to the data plane's

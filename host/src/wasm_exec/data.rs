@@ -4130,10 +4130,12 @@ impl ExecCtx {
                 wall_check(deadline)?;
                 let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
                 let attrs = Cow::Owned(row.attrs);
-                if let Members::Readable(_, _, members, _) =
+                if let Members::Readable(_, holders, members, _) =
                     self.read_members(&row.path, attrs, principal, Keep::Unbounded, Projection::Names)?
                 {
                     if members > 0 || owner_is_caller {
+                        // An inherited member can be all that lists the child.
+                        holders.iter().for_each(|h| observe_read(h));
                         children.push(row.path);
                     }
                 }
@@ -4357,16 +4359,37 @@ impl ExecCtx {
             .transpose()
     }
 
+    /// Whether the bound `get` on `this` may look for member `name` at all: the name is not a hidden one and the
+    /// object's `$policy.read` admits `principal`. Asked before any ancestor is read for the member.
+    pub(super) fn bound_read_allowed(
+        &self,
+        object_path: &str,
+        instance_attrs: &crate::store::Attrs,
+        principal: &Principal,
+        name: &str,
+    ) -> std::result::Result<bool, InvokeError> {
+        if is_reserved_property(name)
+            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+        {
+            return Ok(false);
+        }
+        // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
+        observe_read(object_path);
+        // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
+        self.object_read_allowed_checked(object_path, instance_attrs, principal)
+    }
+
     /// Read decision for the `object` capability's bound `get` on `this`, evaluated
     /// against the in-invocation buffer (`instance_attrs`/`shared_attrs`) so reads
     /// see this invocation's own writes (read-your-writes). Mirrors the data plane's
-    /// `read_object` authorization exactly (C1): the whole-object `$policy.read` gate
-    /// uses the OBJECT's `$owner`, and each property's rule is resolved REGISTRY-WIDE
+    /// `read_object` authorization exactly (C1): each property's rule is resolved REGISTRY-WIDE
     /// (so a key another verb declared on this object is honored) — never from the single
     /// invoking verb's props/owner.
     ///
     /// `Err` is a store fault reading a foreign verb's `@shared/<def>` record (`Unavailable`),
     /// never "no value".
+    ///
+    /// The whole-object `$policy.read` gate is [`bound_read_allowed`](Self::bound_read_allowed), which the caller has asked.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn buffered_prop_read_checked(
         &self,
@@ -4379,17 +4402,6 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        if is_reserved_property(name)
-            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
-        {
-            return Ok(None);
-        }
-        // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
-        observe_read(object_path);
-        // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
-        if !self.object_read_allowed_checked(object_path, instance_attrs, principal)? {
-            return Ok(None);
-        }
         Ok(match self.registry.resolve_property(object_path, name) {
             Some(rule) => {
                 // F1: `owner` in an instance-scope ACL is the bound object's `$owner`; a
@@ -4441,7 +4453,7 @@ impl ExecCtx {
                 prop_read(Some(&rule), principal, &owner, instance_attrs, shared_attrs, name)
             }
             // Undeclared → instance-scoped, public per-property read; the value comes
-            // from the buffer. (The object `$policy.read` gate above already ran.)
+            // from the buffer. (`bound_read_allowed` already asked the object's `$policy.read`.)
             None => instance_attrs.get(name).cloned(),
         })
     }
@@ -4461,6 +4473,9 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Option<serde_json::Value> {
+        if !self.bound_read_allowed(object_path, instance_attrs, principal, name).unwrap_or(false) {
+            return None;
+        }
         self.buffered_prop_read_checked(
             object_path,
             instance_attrs,
