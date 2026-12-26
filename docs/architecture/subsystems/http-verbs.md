@@ -94,7 +94,8 @@ record by `management::resolve_verify`, inside the verb's critical section:
 
 - A verify-gated verb keeps its scheme, reference and whole `http` declaration when a profile
   deployment omits `verify`; `verify=none` clears them, and that deployment declares `http` again or drops it with the warning. Only the owner sets, keeps or clears it
-  (`403` otherwise, on a deployment, `PUT :code` and a rollback).
+  (`403` otherwise, on a deployment, `PUT :code` and a rollback). A kept declaration meets the same `produces` and
+  import checks as a stated one: the import check runs against it before the lock and again in the commit.
 - `verify=none` on a verb that runs as its owner needs a stated `runs_as`.
 - `http_verb::check_record` holds the record's invariants and runs from the commit in
   `wasm_exec/deploy.rs`, so every write of the record meets them, `PUT :verb/policy` included. It also
