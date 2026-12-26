@@ -48,8 +48,14 @@ object owner through the data plane — `$policy` is the **one** `$`-prefixed fi
 (a documented exception to the reserved-field rule), with no `write` grant involved. An ownerless object
 is owned by `anonymous` (ADR-0111); under `RESTACT_POLICY_INHERITANCE=1` a governed object's `$policy`
 belongs to the owner of its nearest marked anchor
-(ADR-0062/0064, [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)). A malformed policy (unrecognized matcher) is a `400`, fail-closed (`Subject::Never`). A stored `$policy`
+(ADR-0062/0064, [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)). A stored `$policy`
 that does not parse at all is deny-all, even with inheritance off (ADR-0062, restact#205).
+
+A `$policy` names `read`; an omitted `write` or `delete` is `[owner]`. Each list holds 1 to 64 entries of
+at most 512 bytes, and none is empty: an owner who wants to admit nobody else writes `[owner]`. A write
+whose `$policy` breaks this, or holds a matcher or member the host does not know, is a `400` that names the
+list or the member, and nothing of it is stored. A stored record is read closed: a list that is absent or
+empty is `[owner]`, `read` included, and an unrecognized matcher is `Subject::Never`.
 
 `ObjectPolicy::default()` is `read=[public]`, `write=[owner]`, `delete=[owner]`, with `owner`
 resolving against `$owner`, so the gate is transparent until an owner sets a restrictive `$policy`.

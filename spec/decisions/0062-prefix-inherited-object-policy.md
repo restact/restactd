@@ -99,10 +99,10 @@ confers ownership; ownership is fixed (ADR-0111). Extended by ADR-0085 (governed
 ### Manage-tightening (Q3)
 
 On a descendant under a governing anchor, a nested anchor included
-([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)), writing the descendant's own `$policy` (including the `{}`
-opt-out) is a **manage** act (the `Action::Manage` spirit of ADR-0060): it requires the **anchor's
+([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md)), writing the descendant's own `$policy`
+is a **manage** act (the `Action::Manage` spirit of ADR-0060): it requires the **anchor's
 owner**, not mere `write` access. Otherwise any editor the anchor's `write` admits could write
-`$policy:{}` on a child and make it world-readable. An **ungoverned** object's `$policy` is its own
+a `$policy` on a child and make it world-readable. An **ungoverned** object's `$policy` is its own
 owner's (ADR-0031, ADR-0111). An anchor's OWN `$policy` is manage-gated too (ADR-0064).
 
 ### Deleting a marked anchor
@@ -153,10 +153,9 @@ Additivity is kept at three layers, honestly weaker at the third:
 
 ### Round-trip compatibility
 
-`ObjectPolicyRecord` has no `deny_unknown_fields`, so an **older** host ignores the `inherit` member
-(governance stays per-object). The marker survives storage because `$policy` is a client-`PUT`
-opaque string stored verbatim; `inherit` is `skip_serializing_if` when false, so an unmarked policy
-serializes byte-identically to the pre-ADR shape.
+A host with the feature off accepts the `inherit` member, stores it and gives it no effect: governance
+stays per-object. Any other member it does not know is a `400` on write. The host stores `$policy` in one
+canonical form, in which `inherit` is left out when it is false.
 
 ## Cost model
 
