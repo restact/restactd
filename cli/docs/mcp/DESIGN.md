@@ -1986,8 +1986,8 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   `POST /act/modules` as the host names them, and refused with a message naming `verb-http-handler`, with
   nothing sent, when the host does not advertise it. They count as options (D23). An options redeploy
   carries all five over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
-  list clears one, and `http: false` is the only way to drop the declaration and sends none of the
-  five. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
+  list clears one, and `http: false` is the only way to drop the declaration (a verb with a `verify` gate keeps it) and sends none of
+  the five. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
   merged (strings only, one line each, bounded), as text blocks and in `structuredContent.warnings`.
   A redeploy sends only the part of `httpVerb.produces` after the verb's own `produces` type, which
   discovery lists first.
