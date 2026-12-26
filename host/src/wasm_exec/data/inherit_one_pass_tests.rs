@@ -1821,6 +1821,59 @@ fn a_references_lists_over_the_filesystem_store() {
     reference_list_cells(&move || fs.clone());
 }
 
+// ---- what a read's walk costs with folder rules off ----
+
+/// How often each folder above `leaf` (at `depth`) was read since `from`, the nearest first.
+fn folder_reads(r: &Rig, from: usize, depth: usize) -> Vec<usize> {
+    (1..depth).rev().map(|i| r.reads_of(from, &r.at(i))).collect()
+}
+
+/// The owner's read reads no folder. Another reader's reads one record per folder, up to the nearest `$policy`
+/// and not past it, and a listing page reads each once.
+#[test]
+fn a_read_with_folder_rules_off_reads_no_more_folders_than_it_needs() {
+    let mut r = rig_with(mem(), Vec::new(), false);
+    Arc::get_mut(&mut r.exec).expect("sole owner").set_policy_inheritance(false);
+    let hands_down = json!({ "read": ["public"], "inherit": ["read"] }).to_string();
+    let alice = [("$owner", "alice"), ("note", "n")];
+    for depth in [1, 4] {
+        r.put(&r.at(depth), &[("$owner", "alice"), ("$policy", &hands_down)]);
+    }
+    let leaf = r.at(10);
+    r.put(&leaf, &alice);
+    // The deepest path, under a top folder of its own with no `$policy` above it.
+    let other = format!("{}far", r.root);
+    let above_far = |segments: usize| format!("{other}{}", "/s".repeat(segments - 1));
+    let far = above_far(32);
+    r.put(&far, &alice);
+
+    for path in [&leaf, &far] {
+        let from = r.fs.get_attrs_log().len();
+        assert!(r.read(path, &who("alice")).expect("no fault").is_some());
+        let others = r.fs.get_attrs_log()[from..].iter().filter(|p| *p != path).count();
+        assert_eq!(others, 0, "the owner's read of {path}");
+    }
+
+    let from = r.fs.get_attrs_log().len();
+    assert!(r.read(&leaf, &bob()).expect("no fault").is_some());
+    assert_eq!(folder_reads(&r, from, 10), [1, 1, 1, 1, 1, 1, 0, 0, 0], "up to the folder at depth 4");
+
+    let from = r.fs.get_attrs_log().len();
+    assert!(r.read(&far, &bob()).expect("no fault").is_none());
+    let reads: Vec<usize> = (1..32).map(|i| r.reads_of(from, &above_far(i))).collect();
+    assert_eq!(reads, [1; 31], "one record for each folder above the deepest path");
+
+    let prefix = format!("{}/", r.at(9));
+    let listed: Vec<String> = (0..3).map(|i| format!("{prefix}x{i}")).collect();
+    for path in &listed {
+        r.put(path, &alice);
+    }
+    let from = r.fs.get_attrs_log().len();
+    let page = r.exec.ctx.list_page(&prefix, None, &BTreeSet::new(), 10, None, &bob(), None).expect("listing");
+    assert_eq!(page.0.len(), 4, "the leaf and the three beside it");
+    assert_eq!(folder_reads(&r, from, 10), [1, 1, 1, 1, 1, 1, 0, 0, 0], "a page reads each folder once");
+}
+
 // ---- differential against the per-property walk ----
 
 struct Rng(u64);
@@ -1853,11 +1906,15 @@ fn diff_props() -> Vec<PropertyDef> {
 fn random_record(rng: &mut Rng, level: usize, leaf: bool) -> crate::store::Attrs {
     let mut attrs = BTreeMap::new();
     let owner = match rng.below(12) {
-        0 => Value::from(7),
-        1 | 2 => Value::from("bob"),
-        _ => Value::from("alice"),
+        0 => Some(Value::from(7)),
+        1 | 2 => Some(Value::from("bob")),
+        3 => Some(Value::from("anonymous")),
+        4 => None,
+        _ => Some(Value::from("alice")),
     };
-    attrs.insert("$owner".to_string(), owner);
+    if let Some(owner) = owner {
+        attrs.insert("$owner".to_string(), owner);
+    }
     let hands_down = |read: &str| json!({ "read": [read], "inherit": ["read"] }).to_string();
     let policy = match rng.below(10) {
         0 => Some(Value::from("{not json")),
@@ -1964,12 +2021,13 @@ fn class(e: InvokeError) -> (u16, String) {
 }
 
 /// One seeded chain: the pass (whole GET, bound snapshot, `get-at` over frame buffers) against the walk.
-fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two: bool) {
+fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two: bool, folders: bool) {
     let rng = &mut Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut r = rig_with(store, diff_props(), true);
     if two {
         r.declare_wider(wider_props());
     }
+    Arc::get_mut(&mut r.exec).expect("sole owner").set_policy_inheritance(folders);
     let depth = if layered { 6 } else { 2 + rng.below(5) as usize };
     let generate = if layered { layered_record } else { random_record };
     let random_record = |rng: &mut Rng, level: usize, leaf: bool| {
@@ -1995,12 +2053,21 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
     let principal = who(rng.pick(&["bob", "bob", "alice"]));
 
     let buffer_at = r.at(1 + rng.below(depth as u64 - 1) as usize);
+    // A creation: nothing is stored there, and its buffer has no `$owner` or `$policy` yet.
+    let creating = rng.below(4) == 0;
+    if creating {
+        r.exec.ctx.store.put_attrs(&buffer_at, &BTreeMap::new()).expect("unseed");
+        above.retain(|(path, _)| *path != buffer_at);
+    }
     let stored = r.attrs(&buffer_at);
-    let deleted = rng.below(3) == 0;
-    let attrs = if deleted { BTreeMap::new() } else { random_record(rng, 90, false) };
-    let buffered = if rng.below(2) == 0 {
+    let deleted = !creating && rng.below(3) == 0;
+    let mut attrs = if deleted { BTreeMap::new() } else { random_record(rng, 90, false) };
+    if creating {
+        attrs.retain(|name, _| !name.starts_with('$'));
+    }
+    let buffered = if creating || rng.below(2) == 0 {
         let wrote = attrs.keys().cloned().collect();
-        let buf = ForeignBuf { attrs, stored, wrote, pending_create: false, ancestry_checked: None, deleted };
+        let buf = ForeignBuf { attrs, stored, wrote, pending_create: creating, ancestry_checked: None, deleted };
         ForeignBufs::from([(buffer_at, buf)])
     } else {
         ForeignBufs::new()
@@ -2014,7 +2081,7 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
     }
     let ctx = &r.exec.ctx;
     let own = r.attrs(&leaf);
-    let gate = ctx.object_read_allowed_checked(&leaf, &own, &principal);
+    let gate = ctx.reference_reads(&leaf, &own, &principal);
 
     // The whole GET: values, holders and error class.
     let want = match &gate {
@@ -2085,7 +2152,7 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
         // A mount slot's own secret member is never read through `get-at`.
         let slot = crate::secrets::is_mount_value_member(Some(&format!("{}/{{id}}", r.root)), &leaf, name);
         let want = reference(&r, &leaf, &bob(), held).map(|m| m.get(*name).filter(|_| !slot).map(|w| w.1.clone()));
-        let bob_reads = ctx.object_read_allowed_checked(&leaf, &own, &bob());
+        let bob_reads = ctx.reference_reads(&leaf, &own, &bob());
         let got = r.get_at(&leaf, name, held);
         match (bob_reads, want, got) {
             (Ok(true), Ok(want), Ok(got)) => assert_eq!(got, want, "seed {seed}: get-at {name}"),
@@ -2100,9 +2167,11 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
 
 fn differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>, two: bool) {
     let mut seen = Seen::default();
-    let n = (seeds.end - seeds.start) as usize;
+    let n = 2 * (seeds.end - seeds.start) as usize;
     for seed in seeds {
-        compare(store(), seed, &mut seen, false, two);
+        for folders in [true, false] {
+            compare(store(), seed, &mut seen, false, two, folders);
+        }
     }
     // The generator must keep reaching every outcome, or the comparison is vacuous.
     assert!(seen.hidden > n / 4 && seen.hidden_defaults > n / 40, "{seen:?} over {n} chains");
@@ -2124,9 +2193,11 @@ fn the_pass_answers_as_the_walk_does_with_two_declarations_of_each_name() {
 
 fn layered_differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>, two: bool) {
     let mut seen = Seen::default();
-    let n = (seeds.end - seeds.start) as usize;
+    let n = 2 * (seeds.end - seeds.start) as usize;
     for seed in seeds {
-        compare(store(), seed, &mut seen, true, two);
+        for folders in [true, false] {
+            compare(store(), seed, &mut seen, true, two, folders);
+        }
     }
     assert!(seen.inherited > n / 2 && seen.hidden > n / 4, "{seen:?} over {n} chains");
 }

@@ -2750,10 +2750,16 @@ impl ExecCtx {
                 continue;
             }
             let Some(v) = attrs.get(name) else { continue };
-            if !self.reference_reads(ancestor, attrs, principal)? {
+            // A buffered creation is its creator's, to the read gate too.
+            let creator = buf.is_some_and(|b| b.pending_create).then(|| principal.label());
+            let mut gated = attrs.clone();
+            if let Some(creator) = creator {
+                gated.entry("$owner".to_string()).or_insert_with(|| creator.into());
+            }
+            if !self.reference_reads(ancestor, &gated, principal)? {
                 continue;
             }
-            let h_owner = acl_owner_of(attrs, buf.is_some_and(|b| b.pending_create).then(|| principal.label()));
+            let h_owner = acl_owner_of(attrs, creator);
             let declared = |n: &str| table.iter().filter(|d| d.name == n).collect::<Vec<_>>();
             // An undeclared member is public.
             let member = |n: &str| declared(n).iter().all(|d| d.acl.allows_read_ctx(principal, &h_owner, Some(attrs)));

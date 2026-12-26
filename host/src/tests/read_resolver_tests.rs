@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::store::{Attrs, Store};
+use crate::store::{Attrs, BlobPin, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::require_artifact::{missing, Artifact};
@@ -35,6 +35,7 @@ type Want = [bool; 5];
 
 const EVERYONE: Want = [Y, Y, Y, Y, Y];
 const OWNER_ONLY: Want = [Y, N, N, N, N];
+const NOBODY: Want = [N, N, N, N, N];
 
 const DOWN_PUBLIC: &str = r#"{"read":["public"],"inherit":["read"]}"#;
 const UNPARSEABLE: &str = "{not json";
@@ -42,6 +43,7 @@ const PROBE: &str = r#"function invoke(i){
   var a = JSON.parse(i);
   if (a.op === "get")   { return "got:" + obj.getAt(a.p, "k"); }
   if (a.op === "query") { return JSON.stringify(obj.query({prefix: a.p, limit: 50})); }
+  if (a.op === "shape") { return "shape:," + obj.shapeAt(a.p).properties.join(",") + ","; }
   if (a.op === "set")   { obj.setAt(a.p, "k", "taken"); return "wrote"; }
   if (a.op === "del")   { obj.deleteAt(a.p); return "deleted"; }
   return "noop";
@@ -50,8 +52,8 @@ const PROBE: &str = r#"function invoke(i){
 #[derive(Clone, Copy, PartialEq)]
 enum Broken {
     Nothing,
-    /// `f/g` stores a `$policy` that does not parse.
-    Unparseable,
+    /// A record above holds no rule that can be read.
+    Malformed,
     /// The store fails to read `f/g`.
     StoreFault,
 }
@@ -67,6 +69,9 @@ struct Row {
     /// Members of `f` and of `x` named `reader`.
     f_reader: Option<&'static str>,
     x_reader: Option<&'static str>,
+    /// The stored `$owner` of `f` or of `x` is a number.
+    f_owner_number: bool,
+    x_owner_number: bool,
     broken: Broken,
     want: Want,
 }
@@ -81,6 +86,8 @@ fn row(name: &'static str, f: Option<&'static str>, g: Option<&'static str>, wan
         x_owner: Some("carol"),
         f_reader: None,
         x_reader: None,
+        f_owner_number: false,
+        x_owner_number: false,
         broken: Broken::Nothing,
         want,
     }
@@ -103,14 +110,26 @@ impl Row {
         self.inheritance_on = true;
         self
     }
+    fn f_owner_number(mut self) -> Row {
+        self.f_owner_number = true;
+        self
+    }
+    fn x_owner_number(mut self) -> Row {
+        self.x_owner_number = true;
+        self
+    }
     fn broken(mut self, b: Broken) -> Row {
         self.broken = b;
         self
     }
     /// Who may write `x` in this situation; `None` when no signed-in caller may.
     fn writer(&self) -> Option<&'static str> {
+        // With folder rules on a write needs the folders, so none is made where one cannot be read.
+        if self.x_owner_number || (self.inheritance_on && self.broken != Broken::Nothing) {
+            return None;
+        }
         // Under a folder rule its owner writes, not the owner of `x`.
-        if self.f.is_some_and(|f| f.contains(r#""inherit":true"#)) {
+        if self.inheritance_on && self.f.is_some_and(|f| f.contains(r#""inherit":true"#)) {
             return Some("alice");
         }
         self.x_owner.filter(|o| *o != "anonymous")
@@ -162,10 +181,22 @@ fn rows() -> Vec<Row> {
             .inheritance_on(),
         // The owner of x reads it whatever a folder says, so no folder has to be read for that.
         row("unparseable deciding rule", Some(DOWN_PUBLIC), Some(UNPARSEABLE), OWNER_ONLY)
-            .broken(Broken::Unparseable),
+            .broken(Broken::Malformed),
         row("store fault on the deciding folder",
             Some(DOWN_PUBLIC), Some(DOWN_PUBLIC), OWNER_ONLY)
             .broken(Broken::StoreFault),
+        row("folder rules on, unparseable folder above", Some(DOWN_PUBLIC), Some(UNPARSEABLE), NOBODY)
+            .inheritance_on()
+            .broken(Broken::Malformed),
+        row("folder rules on, store fault above", Some(DOWN_PUBLIC), Some(DOWN_PUBLIC), NOBODY)
+            .inheritance_on()
+            .broken(Broken::StoreFault),
+        row("x has a non-string owner", Some(DOWN_PUBLIC), None, NOBODY).x_owner_number(),
+        row("the handing folder has a non-string owner", Some(DOWN_PUBLIC), None, OWNER_ONLY)
+            .f_owner_number()
+            .broken(Broken::Malformed),
+        row("f stores inherit true, folder rules off",
+            Some(r#"{"inherit":true,"read":["public"]}"#), None, OWNER_ONLY),
     ]
 }
 
@@ -213,6 +244,7 @@ impl World {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store.clone();
         st.policy_inheritance = inheritance_on;
+        st.mcp_enabled = true;
         let st = Arc::new(st);
         let tag = format!("{tag}{}", if inheritance_on { "i" } else { "p" });
         let w = World { st, store, tag, next: AtomicUsize::new(0), verbs: runner.is_some() };
@@ -255,8 +287,12 @@ impl World {
     }
 
     async fn deploy(&self, who: &str, route: &str, src: &str) {
+        self.deploy_for(who, route, src, "public").await;
+    }
+
+    async fn deploy_for(&self, who: &str, route: &str, src: &str, exec: &str) {
         let uri = format!(
-            "/act/modules?verb={route}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"
+            "/act/modules?verb={route}&kind=action&exec={exec}&object=allow&lang=text/javascript&wall_ms=30000"
         );
         let (s, b) = self.send("POST", &uri, who, &[("content-type", "text/javascript")], src).await;
         assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
@@ -280,7 +316,14 @@ impl World {
         self.store.put_attrs(path, &m).expect("plant");
     }
 
-    /// Plants `f`, `f/g` and `f/g/x` of `r` under `root`; returns the path of `x`.
+    fn number_owner(&self, path: &str) {
+        let mut stored = self.store.get_attrs(path).expect("read");
+        stored.insert("$owner".to_string(), Value::from(7));
+        self.store.put_attrs(path, &stored).expect("plant");
+    }
+
+    /// Plants `f`, `f/g` and `f/g/x` of `r` under `root`, and beside `x` an object `b` like it that also holds
+    /// a binary value; returns the path of `x`.
     fn arrange(&self, root: &str, r: &Row) -> String {
         let f_members: Vec<(&str, &str)> = r.f_reader.map(|v| ("reader", v)).into_iter().collect();
         self.plant(&format!("{root}/f"), Some("alice"), r.f, &f_members);
@@ -290,6 +333,22 @@ impl World {
         let mut members = vec![("k", marker.as_str())];
         members.extend(r.x_reader.map(|v| ("reader", v)));
         self.plant(&x, r.x_owner, r.x_policy, &members);
+
+        let b = format!("{root}/f/g/b");
+        let sha = crate::store::sha256_hex(marker.as_bytes());
+        let pin = BlobPin { scope: "rr".into(), tree: "t".into() };
+        self.store.put_data_blob(&sha, marker.as_bytes(), &pin).expect("blob");
+        let size = marker.len().to_string();
+        members.extend([("$blob", sha.as_str()), ("$blob-type", "text/plain"), ("$blob-size", size.as_str())]);
+        self.plant(&b, r.x_owner, r.x_policy, &members);
+
+        if r.x_owner_number {
+            self.number_owner(&x);
+            self.number_owner(&b);
+        }
+        if r.f_owner_number {
+            self.number_owner(&format!("{root}/f"));
+        }
         x
     }
 
@@ -298,6 +357,9 @@ impl World {
         let stored = self.store.get_attrs(x).expect("read x");
         let mut open = stored.clone();
         open.insert("$policy".to_string(), Value::from(r#"{"read":["public"]}"#));
+        if open.get("$owner").is_some_and(|o| !o.is_string()) {
+            open.insert("$owner".to_string(), Value::from("carol"));
+        }
         self.store.put_attrs(x, &open).expect("open x");
         stored
     }
@@ -311,11 +373,42 @@ impl World {
         self.send("POST", &format!("/act/{}:go", self.tag), who, &[], &body).await
     }
 
-    /// Every interface's yes or no for `who` reading `x`, hooks apart.
-    async fn ask(&self, who: &str, root: &str, x: &str) -> Vec<(&'static str, bool)> {
+    /// The `ETag` `carol` is answered for `x`.
+    async fn tag_of(&self, x: &str) -> String {
+        let request = Request::builder()
+            .uri(format!("/act/{x}"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token("carol")));
+        let response = crate::grants::test_router(&self.st)
+            .oneshot(request.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).expect("an ETag").to_string()
+    }
+
+    /// Every interface's yes or no for `who` reading `x`, hooks apart. `tag` is the `ETag` of `x`; `look` is a
+    /// verb that whoever reads `x` may run.
+    async fn ask(&self, who: &str, root: &str, x: &str, tag: &str, look: Option<&str>) -> Vec<(&'static str, bool)> {
         let marker = format!("mark-{root}");
         let (s, b) = self.get(who, x).await;
         let mut out = vec![("GET", s == StatusCode::OK && b.contains(&marker))];
+        let uri = format!("/act/{x}");
+        let (s, _) = self.send("HEAD", &uri, who, &[], "").await;
+        out.push(("HEAD", s == StatusCode::OK));
+        let (s, _) = self.send("GET", &uri, who, &[("if-none-match", tag)], "").await;
+        out.push(("If-None-Match", s == StatusCode::NOT_MODIFIED));
+        let (s, b) = self.get(who, &format!("{root}/f/g/b")).await;
+        out.push(("binary value", s == StatusCode::OK && b == marker));
+        let (s, b) = self.send("GET", &format!("{uri}?meta=access"), who, &[], "").await;
+        out.push(("meta=access", s == StatusCode::OK && b.contains(r#""read":true"#)));
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_object", "arguments": {"path": x}}});
+        let extra = [
+            ("host", "localhost"),
+            ("accept", "application/json, text/event-stream"),
+            ("mcp-protocol-version", "2025-11-25"),
+        ];
+        let (s, b) = self.send("POST", "/mcp", who, &extra, &call.to_string()).await;
+        out.push(("mcp get_object", s == StatusCode::OK && b.contains(&marker)));
 
         // Asked just below the folder, so a page never loads the folder's own row.
         let below = format!("{root}/f/g/");
@@ -338,6 +431,12 @@ impl World {
             out.push(("get-at", s == StatusCode::OK && b.contains(&marker)));
             let (s, b) = self.verb(who, "query", &below).await;
             out.push(("object.query", s == StatusCode::OK && b.contains(x)));
+            let (s, b) = self.verb(who, "shape", x).await;
+            out.push(("shape-at", s == StatusCode::OK && b.contains(",k,")));
+        }
+        if let Some(look) = look {
+            let (s, _) = self.send("POST", &format!("/act/{look}"), who, &[], "{}").await;
+            out.push(("readers:", s == StatusCode::OK));
         }
         out
     }
@@ -347,18 +446,26 @@ impl World {
 async fn ask_direct(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec<String>) {
     let who = CALLERS[caller];
     let root = w.root();
+    let look = w.verbs.then(|| format!("{root}rd:look"));
+    if let Some(look) = &look {
+        let src = r#"function invoke(i){ return "looked"; }"#;
+        w.deploy_for("alice", look, src, &format!("readers:{root}/f/g/x")).await;
+    }
     let x = w.arrange(&root, r);
-    let stored = w.open_up(&x);
-    for (face, yes) in w.ask(who, &root, &x).await {
+    let b = format!("{root}/f/g/b");
+    let (stored, stored_b) = (w.open_up(&x), w.open_up(&b));
+    let tag = w.tag_of(&x).await;
+    for (face, yes) in w.ask(who, &root, &x, &tag, look.as_deref()).await {
         assert!(yes, "{at} / {who} / {face}: control failed, a public x was not read");
     }
     w.store.put_attrs(&x, &stored).expect("restore x");
+    w.store.put_attrs(&b, &stored_b).expect("restore b");
 
     let injected = w.store.injected();
     if r.broken == Broken::StoreFault {
         w.store.fail_get_attrs(&format!("{root}/f/g"));
     }
-    let answers = w.ask(who, &root, &x).await;
+    let answers = w.ask(who, &root, &x, &tag, look.as_deref()).await;
     let want = r.want[caller];
     for (face, got) in answers {
         if got != want {
