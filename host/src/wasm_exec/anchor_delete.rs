@@ -1,14 +1,19 @@
-//! Deleting a governing anchor (ADR-0199, restactd#2241).
+//! Deleting an object that decides about the objects below it.
 //!
-//! An object whose stored `$policy` carries `inherit: true` supplies the whole effective policy
-//! of every descendant that stores none and has no nearer anchor. Deleting it would move those
-//! descendants to the next anchor above or to the omitted-policy defaults (`read: [public]`), which
-//! is what a `$policy` write does and only the policy's owner may do. So the delete needs that
-//! authority too (`ExecCtx::may_set_policy`), and is refused, removing nothing, while the anchor
-//! governs any stored object.
+//! A governing anchor (`"inherit": true`, ADR-0199) supplies the whole effective policy of every
+//! descendant that stores none and has no nearer anchor. Deleting it would move those descendants
+//! out of its owner's control, which is what a `$policy` write does and only the policy's owner
+//! may do. So the delete needs that authority too (`ExecCtx::may_set_policy`), and is refused,
+//! removing nothing, while the anchor governs any stored object.
+//!
+//! A delete also gives no object new readers (ADR-0226 D5): one that stores a `$policy`, handing
+//! reading down or shielding what is below it from a folder that does, is refused while a stored
+//! object below would be read by someone new once it is gone.
 
+use super::data::FolderAbove;
 use super::*;
-use crate::store::Query;
+use crate::policy::Subject;
+use crate::store::{Inherit, Query};
 use crate::telemetry::facade::TARGET_ANCESTRY;
 use std::collections::BTreeSet;
 
@@ -25,9 +30,20 @@ const PAGE: usize = 500;
 /// Parsed bytes after which one load of the walk ends, so a page of large records is never held whole.
 const LOAD_BYTES: usize = 4 << 20;
 
-/// What the walk below an anchor found.
+/// What a delete must find none of below the object it removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteGuard {
+    /// An object the marked anchor governs (ADR-0199).
+    Anchor,
+    /// An object that a folder farther up would hand its `read` list to (ADR-0226 D5).
+    FartherFolder,
+    /// An object that everyone would read, because `anonymous` owns it or nobody does (ADR-0226 D5).
+    Everyone,
+}
+
+/// What the walk below the object found.
 enum Governed {
-    /// No stored descendant takes its policy from the anchor.
+    /// No stored descendant that the delete must not leave behind.
     None,
     /// The first one in path order that does.
     Descendant(String),
@@ -40,6 +56,30 @@ enum Governed {
 /// resolves it to deny-all, restact#205).
 pub(crate) fn stores_governing_anchor(attrs: &crate::store::Attrs) -> bool {
     attrs.str_of("$policy").is_some_and(crate::store::object_policy_marked_inherit)
+}
+
+/// Whether `anonymous` owns the object, or nobody does.
+pub(super) fn open_to_all(attrs: &crate::store::Attrs) -> bool {
+    attrs.get("$owner").is_none_or(|o| o.as_str() == Some("anonymous"))
+}
+
+/// Whether the folder with these stored attributes handed reading down, and whether it did so to `public`. A
+/// `$policy` that cannot be read may have handed down.
+pub(super) fn hands_reading(attrs: &crate::store::Attrs) -> (bool, bool) {
+    match attrs.str_of("$policy").and_then(crate::store::parse_object_policy) {
+        None => (true, false),
+        Some(r) if r.inherit == Inherit::Read => (true, r.to_policy().read.contains(&Subject::Public)),
+        Some(_) => (false, false),
+    }
+}
+
+/// Whether an object between the deleted one and a descendant keeps the descendant out of the rule: any marked
+/// anchor for the anchor rule, else any object with a `$policy`, which is then the nearest one above it.
+fn stands_between(guard: DeleteGuard, attrs: &crate::store::Attrs) -> bool {
+    match guard {
+        DeleteGuard::Anchor => stores_governing_anchor(attrs),
+        DeleteGuard::FartherFolder | DeleteGuard::Everyone => attrs.contains_key("$policy"),
+    }
 }
 
 /// The one detail text of every refusal; `x` is escaped for a single line. It names no descendant.
@@ -62,7 +102,7 @@ impl WasmtimeExecutor {
         principal: &Principal,
         bound: usize,
     ) -> std::result::Result<(), InvokeError> {
-        self.ctx.refuse_delete_of_governing_anchor_within(anchor, principal, bound, &Default::default())
+        self.ctx.refuse_delete_over_stored_within(DeleteGuard::Anchor, anchor, principal, bound, &Default::default())
     }
 }
 
@@ -88,31 +128,59 @@ impl ExecCtx {
         self.may_set_policy(object_path, attrs, principal)
     }
 
-    /// Refuse the delete of governing anchor `anchor` while it governs a stored object, or the walk
-    /// reaches its bound. The commit calls it under the anchor's write lock, after every other refusal
-    /// a caller can cause and before anything is published or removed; a verb's call-time check calls
-    /// it with no lock.
-    ///
-    /// `departing` holds the paths the same commit deletes with the anchor (an atomic invocation's write set, or
-    /// the frame's earlier deletes judged at a call): they are gone when the anchor goes, so they govern nothing.
-    pub(crate) fn refuse_delete_of_governing_anchor(
+    /// What a delete of the object with these stored attributes must find none of below it, if anything can be
+    /// there. What is above it is decided here, once, so a delete that can give no new readers walks nothing below.
+    /// `departing` is as for [`Self::refuse_delete_over_stored`].
+    pub(crate) fn delete_guard(
         &self,
-        anchor: &str,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        departing: &BTreeSet<String>,
+    ) -> std::result::Result<Option<DeleteGuard>, InvokeError> {
+        if self.deletes_governing_anchor(attrs) {
+            return Ok(Some(DeleteGuard::Anchor));
+        }
+        if !attrs.contains_key("$policy") {
+            return Ok(None);
+        }
+        let (hands, public) = hands_reading(attrs);
+        if public {
+            return Ok(None);
+        }
+        let refused = |e| self.anchor_walk_refusal(object_path, &e);
+        Ok(match self.folder_above(object_path, Some(departing)).map_err(refused)? {
+            FolderAbove::Anchor => None,
+            FolderAbove::Folder { hands: Ok(true), .. } => Some(DeleteGuard::FartherFolder),
+            FolderAbove::Folder { hands: Err(e), .. } => return Err(refused(e)),
+            FolderAbove::Folder { .. } | FolderAbove::Nothing => hands.then_some(DeleteGuard::Everyone),
+        })
+    }
+
+    /// Refuse the delete of `object` while a stored object below it is one `guard` names, or the walk reaches its
+    /// bound. The commit calls it under the object's write lock, after every other refusal a caller can cause and
+    /// before anything is published or removed; a verb's call-time check calls it with no lock.
+    ///
+    /// `departing` holds the paths the same commit deletes with the object (an atomic invocation's write set, or
+    /// the frame's earlier deletes judged at a call): they are gone when it goes, so they govern nothing.
+    pub(crate) fn refuse_delete_over_stored(
+        &self,
+        guard: DeleteGuard,
+        object: &str,
         principal: &Principal,
         departing: &BTreeSet<String>,
     ) -> std::result::Result<(), InvokeError> {
-        self.refuse_delete_of_governing_anchor_within(anchor, principal, GOVERNED_DESCENDANT_BOUND, departing)
+        self.refuse_delete_over_stored_within(guard, object, principal, GOVERNED_DESCENDANT_BOUND, departing)
     }
 
-    /// [`Self::refuse_delete_of_governing_anchor`] with the bound given, so a test can reach it.
-    pub(crate) fn refuse_delete_of_governing_anchor_within(
+    fn refuse_delete_over_stored_within(
         &self,
+        guard: DeleteGuard,
         anchor: &str,
         principal: &Principal,
         bound: usize,
         departing: &BTreeSet<String>,
     ) -> std::result::Result<(), InvokeError> {
-        let found = self.first_governed_below(anchor, bound, departing)?;
+        let found = self.first_governed_below(guard, anchor, bound, departing)?;
         let x = crate::egress::escape_field(anchor);
         let who = crate::egress::escape_field(principal.label());
         match found {
@@ -134,17 +202,20 @@ impl ExecCtx {
         Err(InvokeError::Refused { code: ANCHOR_CODE.into(), detail: anchor_detail(anchor) })
     }
 
-    /// [`Self::refuse_delete_of_governing_anchor`] for the objects an atomic frame has buffered but not stored:
-    /// a create under `anchor` with no surviving marked anchor between would take its policy from `anchor`
-    /// once the commit removes it, so the delete is refused as it is for a stored one (ADR-0199 D2).
-    pub(crate) fn refuse_delete_of_anchor_over_creates(
+    /// [`Self::refuse_delete_over_stored`] for the objects an atomic frame has buffered but not stored, which will
+    /// store no `$policy` and be owned by `principal`: the delete is refused as it is for a stored one (ADR-0199 D2).
+    pub(crate) fn refuse_delete_over_creates(
         &self,
-        anchor: &str,
+        guard: DeleteGuard,
+        object: &str,
         principal: &Principal,
         created: &BTreeSet<String>,
         departing: &BTreeSet<String>,
     ) -> std::result::Result<(), InvokeError> {
-        let anchor = anchor.trim_matches('/');
+        if guard == DeleteGuard::Everyone && principal.label() != "anonymous" {
+            return Ok(());
+        }
+        let anchor = object.trim_matches('/');
         for c in created {
             let c = c.trim_matches('/');
             if departing.contains(c) || !c.strip_prefix(anchor).is_some_and(|r| r.starts_with('/')) {
@@ -157,7 +228,7 @@ impl ExecCtx {
                 }
                 // An unreadable row is no proof the child is governed elsewhere: fail closed.
                 let attrs = self.store.get_attrs(a).map_err(|e| super::data::store_fault(a, "read", &e))?;
-                if stores_governing_anchor(&attrs) {
+                if stands_between(guard, &attrs) {
                     nearer = true;
                     break;
                 }
@@ -175,13 +246,13 @@ impl ExecCtx {
         Ok(())
     }
 
-    /// Walk the stored objects strictly below `anchor` in path order. A row is governed by `anchor`
-    /// when it stores no `$policy` and no marked anchor lies between the two. A parent sorts before
-    /// its children, so every nearer anchor of a row has been seen when the row is reached. A
-    /// descendant whose `$policy` does not parse stores one and is not counted; it is no anchor
-    /// either, so what lies below it still is.
+    /// Walk the stored objects strictly below `anchor` in path order for the first that stores no `$policy`, has no
+    /// object between the two that [`stands_between`], and, for [`DeleteGuard::Everyone`], is open to all. A parent
+    /// sorts before its children, so every nearer one of a row has been seen when the row is reached. A descendant
+    /// whose `$policy` does not parse stores one and is not counted.
     fn first_governed_below(
         &self,
+        guard: DeleteGuard,
         anchor: &str,
         bound: usize,
         departing: &BTreeSet<String>,
@@ -239,11 +310,16 @@ impl ExecCtx {
                     visited += 1;
                     // A listed path with no record is judged as one that stores no `$policy`: a filesystem batch
                     // takes a deleted record away before it commits, and may yet put it back.
-                    if let Some(row) = row.filter(|r| r.attrs.contains_key("$policy")) {
-                        if stores_governing_anchor(&row.attrs) {
-                            nearer.insert(path.trim_matches('/').to_string());
+                    if let Some(row) = &row {
+                        if row.attrs.contains_key("$policy") {
+                            if stands_between(guard, &row.attrs) {
+                                nearer.insert(path.trim_matches('/').to_string());
+                            }
+                            continue;
                         }
-                        continue;
+                        if guard == DeleteGuard::Everyone && !open_to_all(&row.attrs) {
+                            continue;
+                        }
                     }
                     let under_nearer = !nearer.is_empty()
                         && super::data::ancestor_paths(path)

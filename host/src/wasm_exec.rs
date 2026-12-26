@@ -2639,8 +2639,12 @@ fn commit_instance(
             );
             return Ok(true);
         }
-        // A verb writes no `$policy`, so every create is newly governed (ADR-0209).
-        if ctx.newly_governed(true, None, None) && !hold.admit(&d.object_path, anchor, missing, false, principal)? {
+        // A verb writes no `$policy`, so every create falls under what is above it (ADR-0209).
+        let governor = match anchor {
+            Some(anchor) => Some(anchor.to_string()),
+            None => ctx.exposing_folder(&d.object_path, principal.label() == "anonymous")?,
+        };
+        if !hold.admit(&d.object_path, governor.as_deref(), missing, false, principal)? {
             return Ok(false);
         }
         // The ancestor-creation guard, the race backstop for the call-time check.
@@ -3301,20 +3305,22 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             .filter(|(_, s)| s.created && s.effective)
             .filter_map(|(p, _)| p.object_path.map(str::to_string))
             .collect();
-        for (path, _) in checked.iter().filter(|(_, c)| c.is_anchor()) {
-            if let Err(e) = ctx.refuse_delete_of_anchor_over_creates(path, principal, &created, &departing) {
+        for (path, guard) in checked.iter().filter_map(|(p, c)| c.guard().map(|g| (p, g))) {
+            if let Err(e) = ctx.refuse_delete_over_creates(guard, path, principal, &created, &departing) {
                 delete_failed.set(true);
                 return Err(e);
             }
         }
         // Every key is asked for at once, so one second pass holds them all (ADR-0209). A verb writes no
-        // `$policy`, so every create is newly governed and none is a marked birth. A pass that stops here has
-        // recorded no boundary or tombstone, removed no verb and stored nothing.
+        // `$policy`, so every create falls under what is above it and none is a marked birth. A pass that stops
+        // here has recorded no boundary or tombstone, removed no verb and stored nothing.
         let mut held = true;
         for (op, anchor, missing) in &born {
-            if ctx.newly_governed(true, None, None) {
-                held &= hold.admit(op, anchor.as_deref(), missing, false, principal)?;
-            }
+            let governor = match anchor {
+                Some(anchor) => Some(anchor.clone()),
+                None => ctx.exposing_folder(op, principal.label() == "anonymous")?,
+            };
+            held &= hold.admit(op, governor.as_deref(), missing, false, principal)?;
         }
         if !held {
             return Ok(());

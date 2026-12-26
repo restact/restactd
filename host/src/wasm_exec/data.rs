@@ -5,6 +5,7 @@
 //! ownership (`$owner`), and the per-object size caps. The shared scope/ACL
 //! decision logic lives in `super::props`; the I/O lifecycle is owned here.
 
+use super::anchor_delete::{open_to_all, DeleteGuard};
 use super::creation::{Admitted, BlobCharge, Creation, SizedRow, ADMISSION, AUTHORITY};
 use super::governor_hold::MetHidden;
 use super::*;
@@ -995,6 +996,27 @@ fn unanchored_read(owner: &str, handed: Option<&HandDown>, p: &Principal) -> boo
     }
 }
 
+/// How a climb up an object's ancestors ends.
+enum Climbed {
+    /// A marked anchor, which ends it.
+    Anchor(AnchorRecord),
+    /// No anchor: the nearest ancestor that stores a `$policy`, where the climb was asked for one.
+    Nearest(Option<(String, Ancestor)>),
+}
+
+/// What stands above an object, for the rules that ask who its readers would be once a folder changed (ADR-0226).
+pub(super) enum FolderAbove {
+    /// A marked anchor, which decides whatever a nearer folder holds.
+    Anchor,
+    /// The nearest ancestor that stores a `$policy`, and whether it hands reading down.
+    Folder {
+        path: String,
+        record: std::rc::Rc<crate::store::Attrs>,
+        hands: std::result::Result<bool, AnchorWalkError>,
+    },
+    Nothing,
+}
+
 /// What the ancestors of an object that stores no `$policy` give it.
 enum Above {
     /// A marked anchor, which decides everything (ADR-0062).
@@ -1309,7 +1331,6 @@ impl ExecCtx {
         // as a `$policy` write does, so it needs that authority beside the `delete` list, whether
         // or not anything lies below (the answer must not say). Decided with the delete authority,
         // before any stored state is compared.
-        let anchor = self.deletes_governing_anchor(attrs);
         if !self.anchor_delete_authority(object_path, attrs, principal)? {
             if !can_read {
                 return Err(InvokeError::NotFound);
@@ -1318,7 +1339,7 @@ impl ExecCtx {
                 "deleting governing anchor '{object_path}' requires the authority to write its '$policy'"
             )));
         }
-        Ok(DeleteAuthority { read_set, can_read, anchor })
+        Ok(DeleteAuthority { read_set, can_read })
     }
 
     /// Every stored definition anchored at `object_path`: read from the store, not this node's registry, so one
@@ -1425,13 +1446,13 @@ impl ExecCtx {
         departing: &std::collections::BTreeSet<String>,
         created: &std::collections::BTreeSet<String>,
     ) -> std::result::Result<(), InvokeError> {
-        let auth = self.delete_authority(object_path, attrs, principal)?;
+        self.delete_authority(object_path, attrs, principal)?;
         if mode == CascadeMode::RefuseIfAnchored {
             Self::refuse_anchored_definitions(&self.anchored_definitions(object_path)?)?;
         }
-        if auth.anchor {
-            self.refuse_delete_of_governing_anchor(object_path, principal, departing)?;
-            self.refuse_delete_of_anchor_over_creates(object_path, principal, created, departing)?;
+        if let Some(guard) = self.delete_guard(object_path, attrs, departing)? {
+            self.refuse_delete_over_stored(guard, object_path, principal, departing)?;
+            self.refuse_delete_over_creates(guard, object_path, principal, created, departing)?;
         }
         Ok(())
     }
@@ -1567,7 +1588,7 @@ impl ExecCtx {
         if attrs.is_empty() {
             return self.absent_delete_checks(object_path, principal, mode, pre, pre_check);
         }
-        let DeleteAuthority { read_set, can_read, anchor } = self.delete_authority(object_path, &attrs, principal)?;
+        let DeleteAuthority { read_set, can_read } = self.delete_authority(object_path, &attrs, principal)?;
         let mut recs = Vec::new();
         let mut routes: Vec<String> = Vec::new();
         let mut span = None;
@@ -1602,11 +1623,12 @@ impl ExecCtx {
         if !kept.is_empty() || !closed.routes.is_empty() {
             return Err(blocked_cascade_refusal(object_path, principal, mode, true, kept, closed));
         }
-        // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
-        if anchor {
-            self.refuse_delete_of_governing_anchor(object_path, principal, departing)?;
+        // ADR-0199, ADR-0226 D5: the last refusal, so only a caller every other check admits learns of it.
+        let guard = self.delete_guard(object_path, &attrs, departing)?;
+        if let Some(guard) = guard {
+            self.refuse_delete_over_stored(guard, object_path, principal, departing)?;
         }
-        Ok(DeleteChecked { attrs, read_set, routes, span, anchor })
+        Ok(DeleteChecked { attrs, read_set, routes, span, guard })
     }
 
     /// The checks of a delete at a path that holds no object (ADR-0030): a coupled mode's DELETE removes the verbs
@@ -1649,7 +1671,7 @@ impl ExecCtx {
             read_set: Arc::new(crate::policy::PreDeleteRead::deny_all()),
             routes: recs.into_iter().map(|r| r.route).collect(),
             span: Some(crate::telemetry::facade::object_delete_span()),
-            anchor: false,
+            guard: None,
         })
     }
 
@@ -3161,10 +3183,13 @@ impl ExecCtx {
             fresh.entry("$owner".to_string()).or_insert_with(|| caller.to_string().into());
         }
         let newly = self.newly_governed(was_created, policy_before.as_ref(), fresh.get("$policy"));
+        // No `$policy` is left where there was one, or none was ever there.
+        let removed_policy = policy_before.is_some() && !fresh.contains_key("$policy");
+        let unruled = !fresh.contains_key("$policy") && (was_created || removed_policy);
         // ADR-0209: the hold comes before the count and the guard, so a pass that stops there leaves
         // nothing behind.
         let mut hold_rule = || {
-            if check_only || !(newly || was_created) {
+            if check_only || !(newly || was_created || unruled) {
                 return Ok(true);
             }
             // A creation with its own `$policy` is not under the anchor, but still holds its parents.
@@ -3173,8 +3198,12 @@ impl ExecCtx {
                 true if was_created => gate_anchor.clone(),
                 true => self.marked_anchor_path(object_path)?,
             };
+            let governor = match anchor {
+                None if unruled => self.exposing_folder(object_path, removed_policy || open_to_all(&fresh))?,
+                anchor => anchor,
+            };
             let marked_birth = self.marked_birth(was_created, fresh.get("$policy"));
-            hold.admit(object_path, anchor.as_deref(), &missing, marked_birth, principal)
+            hold.admit(object_path, governor.as_deref(), &missing, marked_birth, principal)
         };
         // After every authorization check, before the stamps and the store write.
         let mut write = Creation {
@@ -3762,12 +3791,16 @@ impl ExecCtx {
             if created {
                 after.entry("$owner".to_string()).or_insert(caller.clone().into());
             }
-            // A binary write carries no `$policy`, so every create is newly governed (ADR-0209).
+            // A binary write carries no `$policy`, so a create falls under what is above it (ADR-0209).
             let mut hold_rule = || {
-                if !self.newly_governed(created, None, None) {
+                if !created {
                     return Ok(true);
                 }
-                hold.admit(path, anchor.as_deref(), &missing, false, principal)
+                let governor = match anchor.clone() {
+                    None => self.exposing_folder(path, open_to_all(&after))?,
+                    anchor => anchor,
+                };
+                hold.admit(path, governor.as_deref(), &missing, false, principal)
             };
             // Before the bytes are stored, so a refused write leaves none behind.
             let sized = Some(SizedRow { base: &after, extra: None, stamps_owner: false });
@@ -5427,21 +5460,46 @@ impl ExecCtx {
         self.walk_governing_ancestors(object_path, None)
     }
 
-    /// The walk behind [`nearest_marked_anchor`](Self::nearest_marked_anchor), with `visit` called on each
-    /// ancestor record the walk reads, nearest first, the anchor included; records are asked of the memo only
-    /// when there is a visitor. One walk serves the read gate and the replay floor (ADR-0158 D5), so the two
-    /// always agree about who governs and fail closed alike.
+    /// The walk behind [`nearest_marked_anchor`](Self::nearest_marked_anchor) and the creation gate, with `visit`
+    /// called on each ancestor record it reads. `None` without walking where folder rules are off.
     fn walk_governing_ancestors(
         &self,
         object_path: &str,
-        mut visit: Option<&mut AncestorVisitor<'_>>,
+        visit: Option<&mut AncestorVisitor<'_>>,
     ) -> std::result::Result<Option<AnchorRecord>, AnchorWalkError> {
         if !self.policy_inheritance {
             return Ok(None);
         }
+        match self.climb(object_path, false, None, visit)? {
+            Climbed::Anchor(anchor) => Ok(Some(anchor)),
+            Climbed::Nearest(_) => Ok(None),
+        }
+    }
+
+    /// The one walk up `object_path`'s ancestors, nearest first, skipping those in `skip`. It ends at a marked anchor.
+    /// With `holder` it also answers the nearest ancestor that stores a `$policy`, and ends there where folder rules
+    /// are off, since no anchor exists. `visit` is called on each record read, the anchor included; records are asked
+    /// of the memo only when there is a visitor.
+    fn climb(
+        &self,
+        object_path: &str,
+        holder: bool,
+        skip: Option<&BTreeSet<String>>,
+        mut visit: Option<&mut AncestorVisitor<'_>>,
+    ) -> std::result::Result<Climbed, AnchorWalkError> {
         let mut floor = ancestor_memo_floor(object_path);
-        let need = if visit.is_some() { Need::Record } else { Need::Governance };
+        let mut nearest = None;
         for anc in ancestor_paths(object_path) {
+            if skip.is_some_and(|s| s.contains(&anc)) {
+                continue;
+            }
+            let need = if visit.is_some() {
+                Need::Record
+            } else if holder && nearest.is_none() {
+                Need::Holder(&["$policy"])
+            } else {
+                Need::Governance
+            };
             let found = self.ancestor(&anc, &mut floor, need).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
             if let Some(visit) = visit.as_mut() {
                 // Skipping a record would leave the replay floor too low.
@@ -5450,19 +5508,45 @@ impl ExecCtx {
                 };
                 visit(&anc, record);
             }
-            match found.governance {
+            match &found.governance {
                 // An unmarked ancestor policy governs only itself; keep walking.
                 Governance::GovernsNothing => {}
-                Governance::Anchor(record) => return Ok(Some((anc, record))),
+                Governance::Anchor(record) => return Ok(Climbed::Anchor((anc, record.clone()))),
                 Governance::Malformed(why) => return Err(AnchorWalkError::Malformed(why)),
             }
+            if holder && nearest.is_none() && found.record.as_deref().is_some_and(|r| r.contains_key("$policy")) {
+                nearest = Some((anc, found));
+                if !self.policy_inheritance {
+                    break;
+                }
+            }
         }
-        Ok(None)
+        Ok(Climbed::Nearest(nearest))
+    }
+
+    /// The marked anchor or nearest folder above `object_path`, ancestors in `skip` left out.
+    pub(super) fn folder_above(
+        &self,
+        object_path: &str,
+        skip: Option<&BTreeSet<String>>,
+    ) -> std::result::Result<FolderAbove, AnchorWalkError> {
+        Ok(match self.climb(object_path, true, skip, None)? {
+            Climbed::Anchor(_) => FolderAbove::Anchor,
+            Climbed::Nearest(None) => FolderAbove::Nothing,
+            Climbed::Nearest(Some((path, found))) => {
+                let record = found.record.clone();
+                let Some(record) = record else {
+                    return Err(AnchorWalkError::Store("an ancestor record is missing from the walk".to_string()));
+                };
+                let hands = hand_down(path.clone(), found).map(|h| h.is_some());
+                FolderAbove::Folder { path, record, hands }
+            }
+        })
     }
 
     /// The authorization floor of `topic`'s replay (ADR-0158 D5): the highest current-epoch mark on the
-    /// object itself and, when it has no `$policy` of its own and inheritance is on, on every ancestor the
-    /// governance walk reads. Events at or below it were published under authority that has since changed.
+    /// object itself and, when it has no `$policy` of its own, on every ancestor the read gate's walk reads.
+    /// Events at or below it were published under authority that has since changed.
     /// A host topic has no object and no floor. `Err` is a store fault or a walk that failed closed.
     pub(crate) fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
         Ok(self.replay_floor_marked(topic)?.unwrap_or(0))
@@ -5502,8 +5586,8 @@ impl ExecCtx {
         let mut marked = own.contains_key(crate::replay_floor::ATTR);
         let mut floor = crate::replay_floor::mark_seq(&own, &epoch, boot_seq);
         if !own.contains_key("$policy") {
-            // A deleted marked anchor leaves a tombstone at its path (ADR-0158 D4), read at every path the
-            // walk crosses, present or not, so a re-created anchor cannot lift it.
+            // A deleted anchor or folder leaves a tombstone at its path (ADR-0158 D4), read at every path the
+            // walk crosses, present or not, so a re-created one cannot lift it.
             let mut fault: Option<std::io::Error> = None;
             let mut visit = |anc: &str, a: &crate::store::Attrs| {
                 marked |= a.contains_key(crate::replay_floor::ATTR);
@@ -5518,7 +5602,7 @@ impl ExecCtx {
                     }
                 }
             };
-            self.walk_governing_ancestors(topic, Some(&mut visit)).map_err(|e| self.anchor_walk_refusal(topic, &e))?;
+            self.walk_above(topic, Some(&mut visit)).map_err(|e| self.anchor_walk_refusal(topic, &e))?;
             if let Some(e) = fault {
                 return Err(store_fault(topic, "read", &e));
             }
@@ -5605,14 +5689,32 @@ impl ExecCtx {
         true
     }
 
-    /// Leave the tombstone of a marked anchor about to be deleted (ADR-0158 D4): its descendants' events up to
-    /// now were published under authority that is going away, and the path may be re-created. Written before
+    /// Whether deleting the object with these attributes can change who reads what is, or will be, below it: its
+    /// `$policy` carries `inherit`, or it stands below a folder that hands reading down and has a `$policy`, or a
+    /// mark that its removed one left.
+    fn leaves_tombstone(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+    ) -> std::result::Result<bool, InvokeError> {
+        let stored = attrs.str_of("$policy").and_then(crate::store::parse_object_policy);
+        if stored.is_some_and(|r| r.inherit != crate::store::Inherit::Off) {
+            return Ok(true);
+        }
+        if !attrs.contains_key("$policy") && !attrs.contains_key(crate::replay_floor::ATTR) {
+            return Ok(false);
+        }
+        let above = self.folder_above(object_path, None).map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
+        // A folder that cannot be judged may hand down.
+        Ok(matches!(above, FolderAbove::Folder { hands: Ok(true) | Err(_), .. }))
+    }
+
+    /// Leave the tombstone of an anchor or folder about to be deleted (ADR-0158 D4): the events up to now below
+    /// its path were published under authority that is going away, and the path may be re-created. Written before
     /// anything is removed, so a fault refuses the delete; one left by a delete that then fails only withholds
     /// history.
     fn write_tombstone(&self, object_path: &str, attrs: &crate::store::Attrs) -> std::result::Result<(), InvokeError> {
-        let marked =
-            attrs.get("$policy").and_then(|v| v.as_str()).is_some_and(crate::store::object_policy_marked_inherit);
-        if !marked {
+        if !self.leaves_tombstone(object_path, attrs)? {
             return Ok(());
         }
         let mut t = crate::store::Attrs::new();
@@ -5676,7 +5778,7 @@ impl ExecCtx {
         if own_attrs.contains_key("$policy") {
             return Ok(self.effective_object_policy_from(own_attrs, Above::Nothing));
         }
-        match self.walk_above(object_path) {
+        match self.walk_above(object_path, None) {
             Ok(above) => Ok(self.effective_object_policy_from(own_attrs, above)),
             Err(e) => {
                 // A malformed ancestor record denies and a store fault errs; neither ever
@@ -5693,33 +5795,20 @@ impl ExecCtx {
         }
     }
 
-    /// What the ancestors of `object_path` give an object that stores no `$policy`, in one walk: a marked anchor
-    /// anywhere above, else what the nearest ancestor that stores a `$policy` hands down. With folder rules off
-    /// no anchor exists, so the walk stops at that ancestor.
-    fn walk_above(&self, object_path: &str) -> std::result::Result<Above, AnchorWalkError> {
-        let mut floor = ancestor_memo_floor(object_path);
-        let mut nearest = None;
-        for anc in ancestor_paths(object_path) {
-            let need = if nearest.is_none() { Need::Holder(&["$policy"]) } else { Need::Governance };
-            let found = self.ancestor(&anc, &mut floor, need).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
-            match &found.governance {
-                Governance::GovernsNothing => {}
-                Governance::Anchor(record) => return Ok(Above::Anchor((anc, record.clone()))),
-                Governance::Malformed(why) => return Err(AnchorWalkError::Malformed(why)),
-            }
-            if nearest.is_none() && found.record.as_deref().is_some_and(|r| r.contains_key("$policy")) {
-                nearest = Some((anc, found));
-                if !self.policy_inheritance {
-                    break;
-                }
-            }
-        }
-        // Judged only now: an anchor farther up decides whatever the nearer folder holds.
-        let handed = match nearest {
-            Some((path, found)) => hand_down(path, found)?,
-            None => None,
-        };
-        Ok(handed.map_or(Above::Nothing, Above::HandsDown))
+    /// What the ancestors of `object_path` give an object that stores no `$policy`: a marked anchor anywhere above,
+    /// else what the nearest ancestor that stores a `$policy` hands down. The read gate and the replay floor share it
+    /// (ADR-0158 D5), so the two always agree about who decides and fail closed alike.
+    fn walk_above(
+        &self,
+        object_path: &str,
+        visit: Option<&mut AncestorVisitor<'_>>,
+    ) -> std::result::Result<Above, AnchorWalkError> {
+        Ok(match self.climb(object_path, true, None, visit)? {
+            Climbed::Anchor(anchor) => Above::Anchor(anchor),
+            // Judged only now: an anchor farther up decides whatever the nearer folder holds.
+            Climbed::Nearest(Some((path, found))) => hand_down(path, found)?.map_or(Above::Nothing, Above::HandsDown),
+            Climbed::Nearest(None) => Above::Nothing,
+        })
     }
 
     /// Whether `principal` is answered for the object `own_attrs` without reading anything above it: with folder
@@ -6011,7 +6100,7 @@ impl ExecCtx {
                 } else if self.owner_needs_no_walk(&attrs, principal) {
                     self.effective_object_policy_from(&attrs, Above::Nothing)
                 } else {
-                    match self.walk_above(path) {
+                    match self.walk_above(path, None) {
                         Ok(above) => self.effective_object_policy_from(&attrs, above),
                         Err(e) => {
                             warn(&e.to_string());
@@ -7145,8 +7234,8 @@ pub(crate) struct DeleteChecked {
     read_set: Arc<crate::policy::PreDeleteRead>,
     routes: Vec<String>,
     span: Option<tracing::Span>,
-    /// The object is a governing anchor, so the commit also checks what the same invocation creates below it.
-    anchor: bool,
+    /// What must not be left below the object, so the commit also checks what the same invocation creates there.
+    guard: Option<DeleteGuard>,
 }
 
 impl DeleteChecked {
@@ -7155,8 +7244,8 @@ impl DeleteChecked {
         !self.attrs.is_empty()
     }
 
-    pub(crate) fn is_anchor(&self) -> bool {
-        self.anchor
+    pub(crate) fn guard(&self) -> Option<DeleteGuard> {
+        self.guard
     }
 
     /// The set the delete's `onDelete` carries (ADR-0159).
@@ -7226,8 +7315,6 @@ struct DeleteAuthority {
     read_set: Arc<crate::policy::PreDeleteRead>,
     /// The caller may read the object, so a later refusal is honest rather than `not-found`.
     can_read: bool,
-    /// The object is a governing anchor (ADR-0199).
-    anchor: bool,
 }
 
 /// The detail of a strict-mode refusal of a verb's delete: names no verb and no route.

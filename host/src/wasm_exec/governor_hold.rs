@@ -1,7 +1,10 @@
-//! The locks a write takes besides its own (ADR-0209): on its governing anchor, so that it and a
-//! `DELETE` of that anchor run one after the other, and for a creation on its missing parents, so
-//! that it and a parent's own creation do.
+//! The locks a write takes besides its own (ADR-0209): on its governing anchor, or on a folder whose
+//! delete would be refused for what the write leaves below it (ADR-0226), so that it and a `DELETE`
+//! of that object run one after the other; and for a creation on its missing parents, so that it and
+//! a parent's own creation do.
 
+use super::anchor_delete::hands_reading;
+use super::data::FolderAbove;
 use super::{ExecCtx, InvokeError};
 use crate::auth::Principal;
 use crate::telemetry::facade::TARGET_ANCESTRY;
@@ -187,6 +190,24 @@ impl ExecCtx {
     /// below it must wait for it (ADR-0209).
     pub(super) fn marked_birth(&self, created: bool, policy: Option<&Value>) -> bool {
         created && self.policy_inheritance && self.ancestry_guard.is_on() && marked(policy)
+    }
+
+    /// The folder above `object` whose delete would be refused (ADR-0226 D5) for what a write leaves there with no
+    /// `$policy`, so the write holds it too. `open`: everyone would read `object` with nothing above it, or the
+    /// write took its `$policy`, which passes what lies below it, whoever owns that, to the folder.
+    pub(super) fn exposing_folder(&self, object: &str, open: bool) -> Result<Option<String>, InvokeError> {
+        let above = |path: &str| self.folder_above(path, None).map_err(|e| self.anchor_walk_refusal(object, &e));
+        let FolderAbove::Folder { path, record, .. } = above(object)? else { return Ok(None) };
+        let (hands, public) = hands_reading(&record);
+        if public {
+            return Ok(None);
+        }
+        Ok(match above(&path)? {
+            FolderAbove::Anchor => None,
+            // A folder that cannot be judged may hand down.
+            FolderAbove::Folder { hands: Ok(true) | Err(_), .. } => Some(path),
+            FolderAbove::Folder { .. } | FolderAbove::Nothing => (hands && open).then_some(path),
+        })
     }
 
     /// The path of `object_path`'s nearest marked anchor, a failed walk refused as at the gate.
