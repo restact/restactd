@@ -302,12 +302,23 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `removeAt`, `deleteAt` and `removeBytesAt`, commits together when the verb returns, and is discarded if it fails.
 
-This transfer verb writes the source account first and then checks for enough funds:
+The level does not check that a value the verb read is still current when its writes commit. If two overlapping calls read the same property and each writes a new value based on what it read, both can answer `200` and one of the updates is lost. A verb that only reads two balances and writes two new ones would lose money this way.
+
+This transfer verb guards against that with a numbered marker object for each account. Each call deletes the current marker and creates the next one. Only one call can delete a given marker, so of two calls that overlap on an account, one commits and the other stores nothing. The verb writes the source account before it checks for enough funds, to show that a failed call keeps none of its writes:
 
 ```js
 // transfer.js
+function claim(account) {
+  const turn = Number(obj.getAt(account, "turn"));
+  obj.deleteAt(`${account}/turn/${turn}`);            // only one call can delete it
+  obj.setAt(`${account}/turn/${turn + 1}`, "open", true);
+  obj.setAt(account, "turn", turn + 1);
+}
+
 function invoke(input) {
   const t = JSON.parse(input);
+  claim(t.from);                                       // claim both before reading a balance
+  claim(t.to);
   const from = Number(obj.getAt(t.from, "balance"));
   const to = Number(obj.getAt(t.to, "balance"));
   obj.setAt(t.from, "balance", from - t.amount);
@@ -318,8 +329,10 @@ function invoke(input) {
 ```
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":100}' localhost:8080/act/acct/a
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50}'  localhost:8080/act/acct/b
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":100,"turn":0}' localhost:8080/act/acct/a
+curl -X PUT -H 'Content-Type: application/json' --data '{"open":true}' localhost:8080/act/acct/a/turn/0
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50,"turn":0}' localhost:8080/act/acct/b
+curl -X PUT -H 'Content-Type: application/json' --data '{"open":true}' localhost:8080/act/acct/b/turn/0
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @transfer.js \
   'localhost:8080/act/modules?verb=bank:transfer&kind=action&lang=text/javascript'
 curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":30}' localhost:8080/act/bank:transfer
@@ -331,11 +344,21 @@ With `atomic-invocation`:
 
 ```json
 {"from":70,"to":80}
-{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"message":"Error: insufficient funds","line":7,"column":38,…},…}
-{"balance":70}
+{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"message":"Error: insufficient funds","line":16,"column":38,…},…}
+{"balance":70,"turn":1}
 ```
 
 The failed transfer left account `a` at `70`. Under the default level, the same request leaves it at `-430`, because the first `setAt` had already committed.
+
+A transfer that loses to an overlapping one answers `409` `conflict`, or `404` `not-found` when the marker was already gone at the `deleteAt`. Neither stores anything, so the client can wait a moment and send the transfer again. Limit the number of attempts, because an account that does not exist answers `404` too.
+
+The markers protect a balance only if:
+
+- the verb claims an account before it reads the balance, as `claim` does here;
+- everything that writes the balance claims the account first, since a plain `PUT` of the balance skips the check;
+- the host runs `atomic-invocation`, or the verb is an HTTP verb.
+
+Each transfer also costs one delete and one create for each account, and calls that keep overlapping on one account have to be sent again many times. For a collection, such as the posts of a room, no marker is needed: store each item as its own object instead of keeping a list in one property, and overlapping calls do not touch each other's items.
 
 Two things change at this level. `setAtIf` is refused with `unsupported-consistency` (`501`), because a compare-and-swap commits immediately and cannot join a buffered set, and the host stops advertising `object-cas`. Check `consistency` in the [discovery document](../concepts/discovery.md) to see which level a host runs.
 
