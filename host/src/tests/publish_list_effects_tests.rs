@@ -721,23 +721,28 @@ async fn a_refused_publish_leaves_no_trace() {
             let mut tap = w.bus.tap_subscribe();
             let (_, mut live) = w.bus.subscribe(&room, 0);
 
+            // A run that commits its events late takes one number for itself (ADR-0158 D7), so the measure is an idle run.
             let start = w.tick();
             assert_eq!(w.run("mal", forge, vec![]).await, Vec::<String>::new(), "{at} control: {forge} runs");
-            assert_eq!(w.tick() - start, 1, "{at} control: a call that publishes nothing takes no sequence number");
+            let idle = w.tick() - start;
 
             let start = w.tick();
             let got = w.run("mal", forge, vec![publish(&room, "forged")]).await;
-            let taken = w.tick() - start - 1;
+            let taken = w.tick() - start;
             check(&mut bad, got == [CLOSED], || format!("{at} {forge}: the answer: {got:?}"));
-            check(&mut bad, taken == 0, || format!("{at} {forge}: the refused event took {taken} sequence numbers"));
+            check(&mut bad, taken == idle, || {
+                format!("{at} {forge}: a refused event took sequence numbers: {taken}, an idle run {idle}")
+            });
             check(&mut bad, w.events(&room).is_empty(), || format!("{at} {forge}: the ring: {:?}", w.events(&room)));
             let names = live_names(&mut live);
             check(&mut bad, names.is_empty(), || format!("{at} {forge}: a live stream was sent {names:?}"));
             w.deliver(&mut tap).await;
             check(&mut bad, seen().is_empty(), || format!("{at} {forge}: a subscription fired for {:?}", seen()));
 
+            let start = w.tick();
             let got = w.run("mal", say, vec![publish(&room, "real")]).await;
             assert_eq!(got, ["ok"], "{at} control: {say}: the room owner's code publishes");
+            assert_eq!(w.tick() - start, idle + 1, "{at} control: {say}: a kept event takes one sequence number");
             assert!(w.has(&room, "real"), "{at} control: {say}: the event is kept");
             assert!(live_names(&mut live).iter().any(|n| n == "real"), "{at} control: the stream is live");
             w.deliver(&mut tap).await;
