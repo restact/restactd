@@ -47,7 +47,7 @@ modes — so write the seed object-first even if you target `implicit` today, an
 portable. Everything the seed creates is owned by the seeding principal, so that principal can
 bind the shared prototype verbs; per-object verbs bind to their concrete nouns, which exist by
 then. `DELETE /act/<obj>` cascades to every verb anchored at the object + shared state under `strict`, and is
-`409` while one of them runs as its owner or has the invoker grant (delete that verb's code first). `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go.
+`409` while one of them runs as its owner or has the invoker grant (delete that verb's code first), or, with objects stored below, has a `shared` or not publicly readable data property (declare it open with `PUT …/props` first). `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go.
 
 ## Shared-library concatenation for script verbs
 

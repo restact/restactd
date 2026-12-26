@@ -286,7 +286,7 @@ subdirectory (except `docs/guides/rust.md`, which `make check-rust-snippets` com
 top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list. A ready pull request whose base
-is any other branch runs every job, because retargeting it to `main` starts no new run and a skipped job
+is any other branch runs every job but `postgres-lib`, because retargeting it to `main` starts no new run and a skipped job
 would carry over.
 
 The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites-lanes` job, and the
@@ -294,8 +294,14 @@ QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make qu
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"`,
-`feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
+`feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job but `postgres-lib`. The ASan cells run when a changed path is under
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
+
+The `postgres` job runs the PostgreSQL store's own tests, the other library tests its steps name, the `admin_durable` test
+target, and the black-box PostgreSQL suites. A
+library test that uses a database and lives outside `host/src/pg/` needs its name in one of those steps to run with a database on a pull request. The
+`postgres-lib` job runs every library test with a database and both runners required. It is slower than every other job, so it runs in the clean nightly
+and on a manual run only. A failure there makes the nightly red; it is not part of the required check.
 
 The otel job builds with the `otel` and `openbao` features and runs only what they add, not the whole suite a
 second time.

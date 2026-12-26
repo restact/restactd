@@ -149,7 +149,7 @@ pub(crate) fn open_backends(
                 // The counts are derived: a crash or a killed worker can leave one too high, and
                 // the file may be absent or stale (a restored checkpoint). Rebuild them from the
                 // rows now, while the data-directory lock is held and before anything is served
-                // or bootstrapped. Workers and the offline commands never recount.
+                // or bootstrapped. Workers never recount; an offline command only when it finishes an interrupted reset.
                 //
                 // The blob reference counts and code flags are derived the same way and are rebuilt in
                 // the same pass over the rows. The unreferenced blobs are deleted later, once the
@@ -1237,8 +1237,8 @@ pub(crate) fn host_is_loopback(host: &url::Host<&str>) -> bool {
 /// The executor `restactd audit ancestry` reads through (ADR-0124): the store opened as a worker
 /// opens it, but with the in-process coordinator whatever isolation the environment names (so no
 /// `locks/` directory is created), an in-memory page-token key (the audit mints and checks no page
-/// token, so it never reads `page-token.key` or the `host_keys` row), and no store directory
-/// created. The caller has already checked a filesystem root.
+/// token, so it never reads `page-token.key` or the `host_keys` row), no store directory
+/// created and an interrupted wipe left as it is. The caller has already checked a filesystem root.
 pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     let key = page_token::ephemeral_key()?;
     // The audit invokes no verb, so it needs no identity key.
@@ -1262,7 +1262,8 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     }
     let dir = std::env::var("RESTACT_DATA_DIR")
         .map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?);
+    let root = crate::store::fs_store_root(std::path::Path::new(&dir));
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_inspection(root)?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
     WasmtimeExecutor::with_backends_and_cache(
         store,

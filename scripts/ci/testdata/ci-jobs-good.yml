@@ -145,6 +145,26 @@ jobs:
           RESTACT_TEST_REQUIRE_PG: "1"
         run: |
           cargo test -p restactd --features postgres --lib -- pg:: grants
+      - env:
+          RESTACT_DATABASE_URL: postgres://localhost/x
+          RESTACT_TEST_REQUIRE_PG: "1"
+          RESTACT_REQUIRE_JS: "1"
+          RESTACT_REQUIRE_DEMO: "1"
+        run: cargo test -p restactd --features postgres --test admin_durable
+  postgres-lib:
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && github.event_name != 'pull_request' && github.event_name != 'push' }}
+    timeout-minutes: 90
+    steps:
+      - env:
+          RESTACT_DATABASE_URL: postgres://localhost/x
+          RESTACT_TEST_REQUIRE_PG: "1"
+          RESTACT_REQUIRE_JS: "1"
+          RESTACT_REQUIRE_PY: "1"
+          RESTACT_REQUIRE_DEMO: "1"
+          RESTACT_REQUIRE_SDK: "1"
+        run: cargo test -p restactd --features postgres --lib --no-fail-fast
   otel:
     runs-on: ubuntu-26.04
     needs: [classify, gate]

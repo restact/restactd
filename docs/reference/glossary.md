@@ -10,7 +10,7 @@
 
 **Capability.** A host interface a verb may import, such as `object`, `compose`, `event` or `llm`. A verb can call only the capabilities it imports and the host grants. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md).
 
-**Coupled mode.** The binding mode `strict`. In it an object and its verbs belong together: you must own an existing object, and be allowed to write it, to deploy a verb onto it, and deleting the object deletes its bound verbs, except that the delete is refused while one of them runs as its owner or has the invoker grant.
+**Coupled mode.** The binding mode `strict`. In it an object and its verbs belong together: you must own an existing object, and be allowed to write it, to deploy a verb onto it, and deleting the object deletes its bound verbs, except that the delete is refused while one of them runs as its owner or has the invoker grant, or, with objects stored below it, has a data property that is `shared` or not readable by `public`.
 
 **Epoch.** The Wasmtime mechanism restactd uses for the wall-clock limit. The host advances a counter on a timer, and a verb that is still running when it passes the deadline stops with `504`.
 
