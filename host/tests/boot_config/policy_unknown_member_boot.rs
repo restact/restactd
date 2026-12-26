@@ -44,6 +44,8 @@ fn spawn(data: &std::path::Path, isolation: Option<&str>) -> (KillOnDrop, shared
         c.env_remove(v);
     }
     c.env("RESTACT_BIND", "127.0.0.1:0").env("RESTACT_DATA_DIR", data);
+    // Folder rules on, so a stored `inherit` is accepted.
+    c.env("RESTACT_POLICY_INHERITANCE", "1");
     if let Some(i) = isolation {
         c.env("RESTACT_ISOLATION", i);
     }
