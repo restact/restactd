@@ -10048,8 +10048,7 @@ mod tests {
                     let got = exec.ctx.read_object_checked(&row, &bob()).expect("no fault").expect("readable");
                     assert_eq!(got.len(), 31, "{bound:?} {row}: {:?}", got.keys());
                     with_memo(|m| {
-                        let used = bound == Some(1) || !m.naming.is_empty();
-                        assert!(used, "{bound:?} {row}: control, the memo is used");
+                        assert!(!m.naming.is_empty(), "{bound:?} {row}: control, the memo is used");
                         let live = m.naming.values().filter(|(record, _)| record.strong_count() > 0).count();
                         assert_eq!(live, m.naming.len(), "{bound:?} {row}: a map outlived its record");
                     });
@@ -10157,6 +10156,19 @@ mod tests {
                 }
                 assert_eq!(reads() - start, 3, "{who:?} {own:?}: the holder's three lists, once for both rows");
                 drop(scope);
+            }
+            // The holder's own policy refuses whom a property's public rule admits.
+            let mut open = acl_pdef("open", PropScope::Instance, Subject::Public, Subject::Public);
+            open.inherit = true;
+            exec.ctx.registry.insert("ws/", "decl-open", verb_owned_by("alice", open));
+            let mut stored = holder.clone();
+            stored.insert("$policy".into(), serde_json::json!(own));
+            stored.insert("open".into(), serde_json::json!("v"));
+            exec.ctx.store.put_attrs("ws/h", &stored).expect("seed");
+            for (who, shown) in [(bob(), true), (carol(), false)] {
+                let _scope = AncestorMemoScope::open();
+                let got = exec.ctx.read_object_checked("ws/h/a", &who).expect("no fault").expect("readable");
+                assert_eq!(got.contains_key("open"), shown, "{who:?}: {:?}", got.keys());
             }
             exec.ctx.store.put_attrs("ws/h", &holder).expect("seed");
             // A buffered holder is judged by its buffer, not by what the memo kept of the stored record.
