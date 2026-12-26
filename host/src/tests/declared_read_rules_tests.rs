@@ -413,11 +413,12 @@ async fn a_caller_who_may_not_remove_the_verb_learns_nothing_of_its_rule() {
             assert_ok(n, &r);
             fx.put(&fx.id.bob, &format!("{o}/1"), json!({})).await;
         }
+        store_acl(&fx, &format!("{a}:theirs"), json!({"read": ["owner"], "write": ["owner", "rol:admin"]}));
         let with = fx.delete_obj(&fx.id.alice, &a).await;
         let without = fx.delete_obj(&fx.id.alice, &z).await;
         assert_eq!(without.status, StatusCode::FORBIDDEN, "[{n}] control: {}", without.text);
         assert_eq!(answer(&with, &[(&a, "O")]), answer(&without, &[(&z, "O")]), "[{n}]");
-        assert!(!with.text.contains(PROP), "[{n}] {}", with.text);
+        assert!(!with.text.contains(PROP) && !with.text.contains("rol:admin"), "[{n}] {}", with.text);
 
         // Bob on the delete list of an object he cannot read.
         let (c, d) = (fx.obj("ccc"), fx.obj("ddd"));
@@ -1984,7 +1985,7 @@ async fn a_refusal_names_a_stored_matcher_that_has_to_be_corrected_before_the_ru
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_props_write_names_no_stored_matcher() {
     let want = "First, whoever may write the declarations has to correct each matcher this server does not accept, \
-                because a PUT that repeats it is refused: the stored declarations hold one, which GET \
+                because a PUT that repeats it is refused: the stored declarations hold at least one, which GET \
                 /act/<verb>/props shows to whoever may read them. Then GET /act/<verb>/props";
     for b in backends() {
         let n = b.name;
@@ -2006,7 +2007,7 @@ async fn a_refused_props_write_names_no_stored_matcher() {
         assert!(detail(&r).contains(want), "[{n}] {}", r.text);
         assert_eq!(fx.declared(&route), before, "[{n}] unchanged");
 
-        // Who may remove the verb may read its declarations, so that refusal names the matcher.
+        // A delete needs `manage`, which also sets who may read the declarations, so its refusal names the matcher.
         let r = fx.delete_code(Some(&fx.id.alice), &route).await;
         assert!(detail(&r).contains("'rol:admin' in the write list of 'colour'"), "[{n}] control: {}", r.text);
     }
