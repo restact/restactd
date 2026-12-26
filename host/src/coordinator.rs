@@ -474,7 +474,7 @@ impl Drop for StripeLock {
 /// process-local mutex stripe, so a worker's `obj.set-at`/`set-at-if` write is
 /// serialized against nothing: concurrent writers lose updates, `write_atomic` publishes
 /// torn state, and a torn `$policy` degrades OPEN (`get_attrs` Err →
-/// `unwrap_or_default()` → `ObjectPolicy::default()`, i.e. public read). The advertised
+/// `unwrap_or_default()` → no `$owner` and no `$policy`, i.e. public read). The advertised
 /// `atomic-conditional` / `object-cas` guarantees are then claims the server does not
 /// provide, which the draft forbids.
 ///

@@ -765,9 +765,8 @@ impl PropertyDef {
 /// data plane (`GET`/`PUT`/`DELETE /act/<obj>`) at the OBJECT level, layered under
 /// the per-property ACLs (ADR-0020) and, when a CRUD request dispatches to an
 /// accessor verb, under that verb's `execute` policy. Stored as the reserved
-/// `$policy` attribute; absent → [`ObjectPolicy::default`], which reproduces the
-/// pre-ADR-0031 behavior exactly (public read; owner write/delete, with
-/// first-writer-owns). The `owner` matcher resolves against the object's `$owner`.
+/// `$policy` attribute; an object that stores none and takes none from above has
+/// [`ObjectPolicy::unwritten`]. The `owner` matcher resolves against the object's `$owner`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectPolicy {
     pub read: Vec<Subject>,
@@ -776,15 +775,22 @@ pub struct ObjectPolicy {
 }
 
 impl Default for ObjectPolicy {
-    /// Today's behavior: world-readable, owner-writable, owner-deletable. With the
-    /// default, the object-level gate is transparent (public read passes everyone;
-    /// owner write/delete reproduces the first-writer-owns rule against `$owner`).
+    /// The owner alone for each action.
     fn default() -> Self {
-        Self { read: vec![Subject::Public], write: vec![Subject::Owner], delete: vec![Subject::Owner] }
+        Self { read: vec![Subject::Owner], write: vec![Subject::Owner], delete: vec![Subject::Owner] }
     }
 }
 
 impl ObjectPolicy {
+    /// The policy of an object that stores none and takes none from above (ADR-0226): an object nobody owns,
+    /// or one `anonymous` owns, is public to read.
+    pub(crate) fn unwritten(owner: &str) -> Self {
+        let mut policy = Self::default();
+        if owner == "anonymous" {
+            policy.read = vec![Subject::Public];
+        }
+        policy
+    }
     /// The gates take the object's own attrs (ADR-0042) so a `$policy` dimension
     /// may use a per-instance `prop:` matcher; pass `None` where no instance
     /// exists (`prop:` then denies). The attrs MUST be the same map

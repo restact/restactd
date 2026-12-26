@@ -869,9 +869,9 @@ pub fn object_policy_parseable(raw: &str) -> bool {
     parse_object_policy(raw).is_some()
 }
 
-/// The object's effective policy from its attribute map: parse the reserved
-/// `$policy` attribute, or [`ObjectPolicy::default`] when absent. An UNPARSEABLE
-/// value also yields the default here, so object-plane callers MUST screen it with
+/// The object's own policy from its attribute map: parse the reserved `$policy`
+/// attribute, or [`ObjectPolicy::unwritten`] for its `$owner` when absent. An
+/// UNPARSEABLE value yields the owner-only default here, so object-plane callers MUST screen it with
 /// [`object_policy_parseable`] first (`effective_object_policy_from` does, and denies).
 /// Defined here so both the data plane and the
 /// executor read `$policy` identically.
@@ -880,7 +880,11 @@ pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
         Some(serde_json::Value::String(raw)) => parse_object_policy(raw).map(|r| r.to_policy()).unwrap_or_default(),
         // ADR-0136 D6: a stored non-string `$policy` is unparseable, so it denies (never public).
         Some(_) => ObjectPolicy { read: Vec::new(), write: Vec::new(), delete: Vec::new() },
-        None => ObjectPolicy::default(),
+        None => match attrs.get("$owner") {
+            None => ObjectPolicy::unwritten("anonymous"),
+            Some(serde_json::Value::String(owner)) => ObjectPolicy::unwritten(owner),
+            Some(_) => ObjectPolicy::default(),
+        },
     }
 }
 
@@ -7836,7 +7840,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     //
     // — the measured `trap` / "No such file or directory (os error 2)" 500s, and a torn
     // state file, which for a `$policy`-bearing object degrades OPEN (`get_attrs` Err →
-    // `unwrap_or_default()` → `ObjectPolicy::default()`, i.e. public read). A unique
+    // `unwrap_or_default()` → no `$owner` and no `$policy`, i.e. public read). A unique
     // name removes the whole class independently of any locking, so it also covers the
     // two-hosts case no in-host lock can reach.
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");

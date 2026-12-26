@@ -2571,7 +2571,7 @@ fn instance_gates(
     // member's own lists and `final` are `judge_at_commit`'s.
     // An unresolvable policy is a store fault, not a narrowing: failing
     // visibly commits nothing, where a silent drop would hide the corruption.
-    let stored = (!fresh.is_empty()).then(|| ctx.effective_object_policy(&d.object_path, fresh));
+    let stored = (!fresh.is_empty()).then(|| ctx.write_policy(&d.object_path, fresh, principal));
     if let Some(s) = &stored {
         s.require_resolved()?;
     }
@@ -3150,7 +3150,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // at this point is still the pre-fold reload (`incoming` is not
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
-                let effective = ctx.effective_object_policy(op, &merged);
+                let effective = ctx.write_policy(op, &merged, principal);
                 let (mut anchor, mut missing) = (None, Vec::new());
                 if let Err(e) = ctx
                     .write_path_refusal(op, &authz)
@@ -4698,7 +4698,7 @@ impl HostState {
             };
             ctx.admit(AUTHORITY, &mut creation).map(drop)
         } else {
-            let effective = ctx.effective_object_policy(&path, &buf.stored);
+            let effective = ctx.write_policy(&path, &buf.stored, &self.principal);
             ctx.check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
                 .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
@@ -4840,7 +4840,7 @@ impl HostState {
         // D1 step 5: the authority a `set-at` of the name needs. A non-reader is answered as at
         // a free path, which for a removal is `not-found`.
         {
-            let effective = ctx.effective_object_policy(&path, &buf.stored);
+            let effective = ctx.write_policy(&path, &buf.stored, &self.principal);
             // The creation gate `buffer_foreign_set` runs at the call (ADR-0062 rule 5/ADR-0085): an
             // ownerless legacy object under a non-admitting anchor is refused here, as `set-at`
             // answers, rather than discarding the whole write set at the commit gate.
@@ -5388,7 +5388,10 @@ impl rest_act::plugin::object::Host for HostState {
             let hidden_existing = !own_shared
                 && !d.pending_create
                 && !d.stored_instance.is_empty()
-                && !this.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&this.principal);
+                && !this
+                    .ctx
+                    .write_policy(&d.object_path, &d.stored_instance, &this.principal)
+                    .allows_read(&this.principal);
             Ok(if hidden_existing {
                 this.ctx
                     .buffered_prop_write_decide(
