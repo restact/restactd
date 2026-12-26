@@ -9,8 +9,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::compile_cache::lazy::{LazyCompiler, Negative};
-use crate::compile_cache::sched::{LazyNegativeCache, Scheduler};
+use sha2::{Digest, Sha256};
+
+use crate::compile_cache::lazy::{LazyCompiler, Negative, Prepared, Reloaded};
+use crate::compile_cache::sched::{LazyNegativeCache, Run, Scheduler};
 use crate::compile_cache::CompileCache;
 use crate::compile_child::ChildConfig;
 use crate::store::MemStore;
@@ -188,14 +190,22 @@ fn a_cold_lazy_compile_on_a_current_thread_runtime_neither_panics_nor_hangs() {
     );
 }
 
+/// A reload of `wasm`, whose entry is not on disk.
+fn reload(lazy: &LazyCompiler, wasm: &[u8]) -> (Reloaded, Option<Run>) {
+    let Ok(Prepared::Compile(probe)) = lazy.open_reload(&Sha256::digest(wasm).into(), None) else {
+        panic!("the cold reload found an entry or a refusal");
+    };
+    lazy.compile_reload(probe, None, "key-under-test", &|| false, &|| Ok(Some(wasm.to_vec())))
+}
+
 /// The reload path waits on the scheduler the same way.
 #[test]
 fn a_cold_lazy_reload_on_a_multi_thread_runtime_worker_does_not_panic() {
     let r = rig();
     let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
     let got = on_runtime(true, move || {
-        let (out, run) = lazy.compile_reload(&wasm, None, "sha-under-test", "key-under-test", &|| false);
-        let built = matches!(out, crate::compile_cache::lazy::Reloaded::Built(_));
+        let (out, run) = reload(&lazy, &wasm);
+        let built = matches!(out, Reloaded::Built(_));
         if let Some(run) = run {
             run.finish(None);
         }
@@ -210,8 +220,8 @@ fn a_cold_lazy_reload_on_a_current_thread_runtime_neither_panics_nor_hangs() {
     let r = rig();
     let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
     let got = on_runtime(false, move || {
-        let (out, run) = lazy.compile_reload(&wasm, None, "sha-under-test", "key-under-test", &|| false);
-        let built = matches!(out, crate::compile_cache::lazy::Reloaded::Built(_));
+        let (out, run) = reload(&lazy, &wasm);
+        let built = matches!(out, Reloaded::Built(_));
         if let Some(run) = run {
             run.finish(None);
         }

@@ -881,15 +881,11 @@ jobs:
         # `nul_863_` is the U+0000 refusal tests (restactd#863): every write surface on Mem, Fs and PostgreSQL.
         # `nul_937_` is the read-side U+0000 tests (restactd#937): `filter=`, native/verb `query` and the exchange `subject_token` answer as on Mem and Fs.
         # `pg_sf_` is the store-read-fault tests (restactd#1082): a FaultStore over PgStore, so the deploy gate and the bound snapshot answer 503, not absent.
-        # `pg::shared::tests::pg_` is the shared operations and idempotency tables, e.g. a cancelled op's error shape (restactd#1025).
         # `pg_vcr_` is the two-node create-only / policy-write cells (restactd#204): each node re-reads the route under the cluster verb lock.
         # `the_store_lists_routes` is `Store::deployment_routes` (prefix + verb route listing) on each store (restactd#1167); `ancestry_guard_tests` in the provenance step below selects it too.
         # The name tokens (`grants`, `pg_a_`, ...) select by test name: a test this step runs keeps its token in its own name,
         # and an aggregator never mixes a selected member with an unselected one (an isolation-world member would inherit the database URL).
         # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
-        # `pg::webhook_replay_tests` is the webhook replay guard on PostgreSQL; each test makes its own scratch database.
-        # `pg::blob_gc_tests` is the orphaned-blob reclaim on PostgreSQL (restactd#722); without the URL it SKIPs.
-        # `pg::test_support::tests` is the PG test connection budget itself; a filter ending in `::` would end the YAML scalar.
         # `process_exec::tests::pg_` is the isolation republish's database check (stub worker, so the URL is not inherited by a real one).
         # `store_children_` and `shape_cost_` run the parent-scoped children listing and shape's cost cells on PostgreSQL too.
         # `claim_race_tests` is the subscription claim's deletion check under the cursor row lock (SKIPs without the URL).
@@ -898,9 +894,8 @@ jobs:
         # `pg_fr_` is the fenced-record cells and the isolation worker's restore read bound on PostgreSQL (restactd#1769, #1816; each makes its own scratch database).
         # `pg_rt_` is a keyed idempotency claim waiting on a row lock and a `respond-async` operation create waiting on its owner's advisory lock, while one runtime worker serves unrelated requests.
         # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
-        # `anchor_create_race` races a creation against an anchor's delete and `creation_parent_lock` against the creation of a missing parent, across two nodes too; `pg::coordinator::tests` is the shared advisory lock.
+        # `anchor_create_race` races a creation against an anchor's delete and `creation_parent_lock` against the creation of a missing parent, across two nodes too.
         # `wasm_exec::data::tests` runs the order-by placement cells on PostgreSQL too (each makes its own scratch database), static-column guard included.
-        # `pg::reset_lock_tests` is the operator reset's table order against the store's writers; each test makes its own scratch database.
         # `pg::identity_key_tests` is the identity key and mode records, each test on its own scratch database. Run beside the `pg_fr_` cells it also covers the tests' connection budget (restactd#1644).
         # `path_depth_tests` runs the new-object depth limit's native-verb and data-plane cells on PostgreSQL too.
         # `page_store_tests`, `page_key_tests`, `page_limit_tests`, `page_end_tests` and `long_key_tests` run the paging cells (ADR-0071) on PostgreSQL too.
@@ -908,7 +903,12 @@ jobs:
         # `a_failed_reset_cannot_succeeds` and `d7_embedder_custom_reset` run a reset that succeeds, each on a database of its own.
         # `below_slot` runs the refusal of writes below a secrets mount path on PostgreSQL too (restactd#2531).
         # `d7_admin_checkpoint_delegated_value_cases` checks that `POST /admin/checkpoint` says PostgreSQL has no host checkpoint.
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::reset_lock_tests pg::identity_key_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests pg::coordinator::tests page_store_tests page_key_tests page_limit_tests page_end_tests long_key_tests hidden_size_cap_tests below_slot a_failed_reset_cannot_succeeds d7_embedder_custom_reset d7_admin_checkpoint_delegated_value_cases
+        # `pg::` takes every test of the PostgreSQL store, so a new module there cannot be left out: without the URL its
+        # tests skip and count as passed. Its webhook deliveries run one real isolation worker on this database on purpose.
+        # A new database test outside `pg::` must be named here by hand, or in the JS step below when it needs the JS runner.
+        # The block scalar is for the colons.
+        run: |
+          cargo test -p restactd --features postgres --lib -- pg:: pg_reset_ready_ accessor_advisory_ identity_key::pg_tests store_query_deadline_postgres a_postgres_reown_ w6_a_peer_delete grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests gap_669 nul_863_ nul_937_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests page_store_tests page_key_tests page_limit_tests page_end_tests long_key_tests hidden_size_cap_tests below_slot a_failed_reset_cannot_succeeds d7_embedder_custom_reset d7_admin_checkpoint_delegated_value_cases
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:
@@ -951,7 +951,8 @@ jobs:
         # leftover_state_: the shared state a delete clears, on each store (ADR-0030).
         # pg_worker_start_: a worker that cannot reach its database answers a store fault, a refused URL nothing.
         # property_addup_tests, property_overlap_tests: how property declarations of one name apply together, on PostgreSQL too (JS verbs).
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests delete_order_tests leftover_state_ pg_worker_start_ property_addup_tests property_overlap_tests
+        # failure_operation_tests::pg, on_postgres_a_valid_delivery: a failed operation read on another node; a signed webhook delivery.
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- failure_operation_tests::pg on_postgres_a_valid_delivery prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests delete_order_tests leftover_state_ pg_worker_start_ property_addup_tests property_overlap_tests
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove
