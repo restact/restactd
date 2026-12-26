@@ -2032,6 +2032,110 @@ async fn an_unknown_writer_is_corrected_once_the_missing_object_is_back() {
     }
 }
 
+/// Two verbs on one pattern: the one that stays is opened later, so its matcher is named too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matcher_of_an_overlapped_rule_that_is_opened_later_is_named() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Strict);
+        let o = fx.obj("overlapped");
+        let route = fx.guarded(&o, FORMS[0], closed()).await;
+        let stays = format!("{o}/{{id}}:y");
+        fx.also_declares(&fx.id.alice, &stays, closed()).await;
+        store_acl(&fx, &stays, json!({"read": ["owner"], "write": ["owner", "rol:admin"]}));
+
+        let r = fx.delete_obj(&fx.id.alice, &o).await;
+        assert_cascade_refused(n, &r, &[&route, &stays]);
+        let want = format!("'rol:admin' in the write list of 'phone' on '{stays}'. {SAME_LEVEL}");
+        assert!(detail(&r).contains(&want), "[{n}] {}", r.text);
+
+        fx.declare_ok(&stays, &[closed()]).await;
+        assert_no_content(n, &fx.delete_code(Some(&fx.id.alice), &route).await);
+        fx.declare_ok(&stays, &[opened()]).await;
+        assert_no_content(n, &fx.delete_obj(&fx.id.alice, &o).await);
+    }
+}
+
+/// Where only some names of a verb can be opened, that write repeats the `read` lists of the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_of_a_name_that_stays_closed_is_named() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Strict);
+        let o = fx.obj("partly");
+        let route = fx.guarded(&o, FORMS[0], closed()).await;
+        fx.also_declares(&fx.id.alice, &format!("{o}/{{id}}:y"), closed()).await;
+        fx.rewrite_record(&route, |v| {
+            let phone = json!({"name": PROP, "acl": {"read": ["owner", "rol:a"]}});
+            let email = json!({"name": "email", "acl": {"read": ["owner", "rol:b"]}});
+            v["data_properties"] = json!([phone, email]);
+        });
+        let r = fx.delete_obj(&fx.id.alice, &o).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "[{n}] {}", r.text);
+        let want = format!("is refused: 'rol:a' in the read list of 'phone' on '{route}'. Where opening a rule");
+        assert!(detail(&r).contains(&want), "[{n}] {}", r.text);
+    }
+}
+
+const NO_OTHER_WRITE: &str = "Where this server takes no such write, because the verb's name is reserved or its route \
+                              is at root scope under strict object binding, the operator has to change that setting \
+                              first, or the stored objects have to be deleted. Then GET";
+
+/// A verb at root scope takes no other write of its declarations under strict binding, nor does one of a reserved name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matcher_that_no_write_can_correct_gets_a_step_that_works() {
+    // Its own database: one verb is at root scope and its rule covers the whole store.
+    for b in backends_own_db().await {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Strict);
+        let acl = json!({"read": ["owner"], "write": ["owner", "rol:admin"]});
+
+        let o = fx.obj("o");
+        let route = fx.guarded(&o, FORMS[0], closed()).await;
+        store_acl(&fx, &route, acl.clone());
+        let r = fx.delete_code(Some(&fx.id.alice), &route).await;
+        assert!(!detail(&r).contains("takes no such write"), "[{n}] control: {}", r.text);
+
+        let sealed = format!("{o}/{{id}}:seal");
+        fx.verb(&sealed, json!({"name": "email", "acl": {"read": ["owner"]}})).await;
+        store_acl(&fx, &sealed, acl.clone());
+        let st = fx.mounted(&format!("{}/{{id}}", fx.obj("vault")));
+        let r = send(&st, "DELETE", &format!("/act/{}/code", enc(&sealed)), Some(&fx.id.alice), None).await;
+        assert!(detail(&r).contains(NO_OTHER_WRITE), "[{n}] reserved: {}", r.text);
+
+        let root = "{id}:x";
+        fx.deploy(&fx.imp, &fx.id.alice, root).await;
+        assert_ok(n, &Fx::declare_on(&fx.imp, Some(&fx.id.alice), root, &[closed()]).await);
+        fx.put(&fx.id.bob, &fx.obj("p"), json!({PROP: "555"})).await;
+        store_acl(&fx, root, acl);
+        let r = fx.delete_code(Some(&fx.id.alice), root).await;
+        assert!(detail(&r).contains(NO_OTHER_WRITE), "[{n}] root scope: {}", r.text);
+        let r = fx.declare(root, &[closed()]).await;
+        assert_eq!(r.json["restact_code"], json!("object-binding"), "[{n}] {}", r.text);
+    }
+}
+
+/// The step for two overlapping verbs begins with a code delete, which needs the bound object.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_overlapping_verbs_of_a_missing_object_need_it_again_first() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Strict);
+        let o = fx.obj("both");
+        let route = fx.guarded(&o, FORMS[0], closed()).await;
+        let stays = format!("{o}/{{id}}:y");
+        fx.also_declares(&fx.id.alice, &stays, closed()).await;
+        assert_no_content(n, &send(&fx.imp, "DELETE", &format!("/act/{o}"), Some(&fx.id.alice), None).await);
+
+        let gone = fx.delete_code(Some(&fx.id.alice), &route).await;
+        assert_eq!(gone.json["restact_code"], json!("object-binding"), "[{n}] {}", gone.text);
+        let r = fx.delete_obj(&fx.id.alice, &o).await;
+        assert_cascade_refused(n, &r, &[&route, &stays]);
+        let want = format!("Create the object again first. {SAME_LEVEL}");
+        assert!(detail(&r).contains(&want), "[{n}] {}", r.text);
+    }
+}
+
 // ---- the texts ----------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
