@@ -408,7 +408,7 @@ const TRUSTED_BOOT_ROUTES: usize = 20;
 
 /// What a server logs about `RESTACT_TRUSTED_AUTHORS` once its verbs are loaded (ADR-0227 D7): the line, then routes
 /// the rule refuses to others. `None` when there is nothing to say.
-pub(crate) fn trusted_boot_line(
+pub(crate) fn author_boot_line(
     trusted: Option<&policy::TrustedAuthors>,
     auth_configured: bool,
     verbs: &[crate::registry::VerbInfo],
@@ -1374,8 +1374,8 @@ mod bind_address_tests {
 
 #[cfg(test)]
 mod trusted_boot_line_tests {
-    use super::trusted_boot_line;
-    use crate::policy::{parse_trusted_authors, TrustedAuthors};
+    use super::author_boot_line;
+    use crate::policy::{parse_author_list, TrustedAuthors};
     use crate::registry::{Binding, CodeWriter, VerbInfo};
 
     /// A verb of `owner`'s, written by them, that holds `object`.
@@ -1413,7 +1413,7 @@ mod trusted_boot_line_tests {
     }
 
     fn list(value: &str) -> TrustedAuthors {
-        parse_trusted_authors(Some(value.as_ref()), true).expect("a list a server accepts").expect("set")
+        parse_author_list(Some(value.as_ref()), true).expect("a list a server accepts").expect("set")
     }
 
     #[test]
@@ -1421,7 +1421,7 @@ mod trusted_boot_line_tests {
         let mut computes = verb("b:sum", "sum", "bob");
         computes.granted_data = false;
         let verbs = [verb("a:run", "run", "alice"), verb("b:run", "run", "bob"), computes];
-        let (line, routes) = trusted_boot_line(Some(&list("sub:alice,seeded")), true, &verbs).expect("a line");
+        let (line, routes) = author_boot_line(Some(&list("sub:alice,seeded")), true, &verbs).expect("a line");
         assert_eq!(line, "trusted authors: sub:alice, seeded; 1 stored verbs run only for their own authors");
         assert_eq!(routes, ["b:run"]);
     }
@@ -1429,7 +1429,7 @@ mod trusted_boot_line_tests {
     #[test]
     fn trusted_boot_line_names_at_most_twenty_routes() {
         let verbs: Vec<VerbInfo> = (0..25).map(|i| verb(&format!("v{i}:run"), "run", "bob")).collect();
-        let (line, routes) = trusted_boot_line(Some(&list("none")), true, &verbs).expect("a line");
+        let (line, routes) = author_boot_line(Some(&list("none")), true, &verbs).expect("a line");
         assert_eq!(line, "trusted authors: none; 25 stored verbs run only for their own authors");
         assert_eq!(routes.len(), 20);
     }
@@ -1437,16 +1437,16 @@ mod trusted_boot_line_tests {
     #[test]
     fn trusted_boot_line_leaves_out_a_hook_name() {
         let verbs = [verb("b:onCreate", "onCreate", "bob")];
-        let (line, routes) = trusted_boot_line(Some(&list("none")), true, &verbs).expect("a line");
+        let (line, routes) = author_boot_line(Some(&list("none")), true, &verbs).expect("a line");
         assert_eq!(line, "trusted authors: none; 0 stored verbs run only for their own authors");
         assert!(routes.is_empty(), "{routes:?}");
     }
 
     #[test]
     fn trusted_boot_line_says_that_unset_trusts_everyone() {
-        let (line, routes) = trusted_boot_line(None, true, &[]).expect("a line");
+        let (line, routes) = author_boot_line(None, true, &[]).expect("a line");
         assert_eq!(line, "trusted authors: everyone (RESTACT_TRUSTED_AUTHORS unset)");
         assert!(routes.is_empty());
-        assert_eq!(trusted_boot_line(None, false, &[]), None, "without authentication there is nothing to say");
+        assert_eq!(author_boot_line(None, false, &[]), None, "without authentication there is nothing to say");
     }
 }
