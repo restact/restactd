@@ -863,18 +863,21 @@ ws_matrix() {
   dep wasm "$BH" "$P-row:act" action "$PROBE"
   put_obj "$AH" "$P/a-own" '{"k":"orig"}'
   put_obj "$BH" "$P/b-default" '{"k":"orig"}'
+  put_obj "$BH" "$P/b-read" '{"k":"orig","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
   put_obj "$BH" "$P/b-private" '{"k":"orig","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
   put_obj "$BH" "$P/b-open" '{"k":"orig","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}'
   # Control (no scope): the baseline each row differs from, so a refusal is the scope's and not the host's own.
   act "$AH" "$P-row:act" "setat $P/a-own ctl 1";        want_2xx "[$p] baseline: the caller's own object"
-  act "$AH" "$P-row:act" "setat $P/b-default k x";      want_status "[$p] baseline: another's default-policy object" 403
+  act "$AH" "$P-row:act" "setat $P/b-default k x";      want_status "[$p] baseline: another's object with no \$policy is private" 404
+  act "$AH" "$P-row:act" "setat $P/b-read k x";         want_status "[$p] baseline: another's public-read object" 403
   act "$AH" "$P-row:act" "setat $P/b-private k x";      want_status "[$p] baseline: another's private object" 404
   act "$AH" "$P-row:act" "setat $P/b-open ctl 1";       want_2xx "[$p] baseline: another's public-write object"
   act "$AH" "$P-row:act" "setat $P/a-own \$policy x";   want_status "[$p] baseline: a \$policy member" 403
   act "$AH" "$P-row:act" "setat $P/baseline-new k 1";   want_2xx "[$p] baseline: a path nobody wrote"
   local S='"elsewhere/x"'
   act "$AH" "$P-row:act" "setat $P/a-own k changed" "$S";      want_forbidden "[$p] scoped: the caller's own object"
-  act "$AH" "$P-row:act" "setat $P/b-default k changed" "$S";  want_forbidden "[$p] scoped: another's default-policy object"
+  act "$AH" "$P-row:act" "setat $P/b-default k changed" "$S";  want_forbidden "[$p] scoped: another's object with no \$policy"
+  act "$AH" "$P-row:act" "setat $P/b-read k changed" "$S";     want_forbidden "[$p] scoped: another's public-read object"
   act "$AH" "$P-row:act" "setat $P/b-private k changed" "$S";  want_forbidden "[$p] scoped: another's private object"
   act "$AH" "$P-row:act" "setat $P/b-open k changed" "$S";     want_forbidden "[$p] scoped: another's public-write object"
   act "$AH" "$P-row:act" "setat $P/a-own \$policy x" "$S";     want_forbidden "[$p] scoped: a \$policy member"
