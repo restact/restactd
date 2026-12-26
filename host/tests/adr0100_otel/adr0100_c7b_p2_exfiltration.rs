@@ -59,7 +59,7 @@ const EXPORT_WAIT: Duration = Duration::from_secs(20);
 /// Stderr barrier bound.
 const STDERR_WAIT: Duration = Duration::from_secs(10);
 
-/// D6 amendment (2026-09-24): the ONLY keys a log record may carry.
+/// ADR-0100 D6: the ONLY keys a log record may carry.
 const LOG_ATTR_KEYS: &[&str] = &["http.route", "restact.verb.route", "enduser.id"];
 
 /// `restact.lifecycle`'s one site at 3b78013 (`lib.rs:2164-2167`).

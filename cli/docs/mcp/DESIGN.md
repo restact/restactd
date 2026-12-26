@@ -1257,7 +1257,7 @@ note and the "body that is not JSON" errors of D31 both do this.
 bridge-side over the page the host returned: a pure narrowing of an already-ACL-filtered result, with
 no client-side ACL logic, but a small `pageSize` could return an empty page while matches remained.
 The host now takes `prefix` (feature `object-listing-prefix`; the prefix must be empty or end in `/`;
-ADR-0028 amendment, L10). When the host advertises the token, the bridge splits the prefix at its last
+ADR-0028 L10). When the host advertises the token, the bridge splits the prefix at its last
 `/` (`tools::split_prefix`), sends the head as `prefix`, and matches only the tail bridge-side
 (`tools::filter_objects_by_prefix`). With no token, or no `/` in the prefix, the whole prefix is
 matched bridge-side as before; the rows are the same either way. The bridge fetches discovery for a

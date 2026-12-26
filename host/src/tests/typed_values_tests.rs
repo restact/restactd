@@ -1,10 +1,5 @@
-//! restact#815 / ADR-0136 D8 step 1: typed property values in the host, no WIT change and no
-//! observable HTTP change. These are written first: they do not compile until the
-//! `canonical_json` module exists and the store's attribute map is a
-//! `BTreeMap<String, serde_json::Value>`.
-//!
-//! The data plane still refuses a non-string member in #815 (pinned in `http_tests.rs`), so the
-//! typed cases here seed the store directly.
+//! restact#815 / ADR-0136 D2, D4 and D6: typed property values in the host, below the data plane. The
+//! typed cases here seed the store directly; the data plane's own cells are in `http_tests.rs`.
 //!
 //! Not testable: "`normalize_value` refuses NaN/inf". A `serde_json::Value` cannot hold a
 //! non-finite number (`Number::from_f64` returns `None` and `from_str("1e999")` errors), so there

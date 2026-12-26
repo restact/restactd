@@ -1,4 +1,4 @@
-//! ADR-0100 amendment (2026-09-22) — `tracing-subscriber`'s default features
+//! ADR-0100 D1 — `tracing-subscriber`'s default features
 //! pull in `tracing-log`, whose `LogTracer` (installed by `try_init()`,
 //! `tracing-subscriber-0.3.23` `src/util.rs:68-74`) bridges every `log::`
 //! record into the stderr formatter D3 built. `ureq` 2.12.1 logs the full
@@ -21,8 +21,8 @@
 //! ADR-0094), and asserts against the captured stderr and a real loopback
 //! stub "upstream" the outbound call actually reaches. It is RED on current
 //! main: the resolved secret appears verbatim on stderr under
-//! `RESTACT_LOG=debug`. The fix (dropping `tracing-log` — see the same-change
-//! ADR-0100 amendment) makes it GREEN by removing the `log` bridge entirely,
+//! `RESTACT_LOG=debug`. The fix (dropping `tracing-log` — see
+//! ADR-0100 D1) makes it GREEN by removing the `log` bridge entirely,
 //! so `ureq`'s `log::debug!` record is never turned into a `tracing` event in
 //! the first place, and the (positive control) requirement — the header still
 //! reaches the real upstream unmodified — proves the fix did not also break

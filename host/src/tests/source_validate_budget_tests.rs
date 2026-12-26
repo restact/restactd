@@ -428,7 +428,7 @@ async fn trusted_seed_beats_the_window(
         windowed.err().map(|e| e.to_string())
     );
     assert!(exec.verb_registration_at(&direct).is_none(), "{label}/{}: preparing registers nothing", t.name);
-    // The seed prepares through the executor's trusted path (ADR-0123 as amended by ADR-0193), so the upload window does not bound it.
+    // The seed prepares through the executor's trusted path (ADR-0123, ADR-0193), so the upload window does not bound it.
     let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), &[bundle.path().to_path_buf()])
         .expect("the bundle plans");
     let seeded = tokio::task::spawn_blocking({

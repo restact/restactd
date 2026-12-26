@@ -679,7 +679,7 @@ async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() 
 /// M5 / carry (c), pinned choice: the exchange works on the stock host with NO
 /// connect info on the request (the in-process router case); mounting does not
 /// REFUSE for it. Such a caller is keyed to the one shared `unknown` source
-/// (documented in ADR-0109's rate-limit amendment). `serve()` always starts the
+/// (ADR-0109, Honest limits 22). `serve()` always starts the
 /// server with connect info, which is what makes the per-source limit real on
 /// the stock host. Red today only through the mounting; the same request through
 /// the test router is the green control.

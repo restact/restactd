@@ -62,7 +62,8 @@ On a host with `RESTACT_POLICY_INHERITANCE` on, for an object whose stored `$pol
   mount delete, in-process and through the isolation parent. A verb's
   `delete`/`delete-at` (ADR-0208) call the same body. In an atomic frame the governing-anchor check counts creates
   pending in the same frame, so a verb that creates a descendant and then deletes its marked anchor is refused as if the
-  descendant were stored. A discarded atomic write set that held a delete answers `409 conflict`. Operator clean-reset
+  descendant were stored. An atomic write set that would be discarded silently answers `409 conflict` when it held a
+  delete (ADR-0208 D5). Operator clean-reset
   and offline restore replace the whole store and are not deletes of an object.
 - **D7. With inheritance off** nothing is an anchor, and the rule does not apply. The tombstone of ADR-0158 D4 is
   still written for a marked policy.
