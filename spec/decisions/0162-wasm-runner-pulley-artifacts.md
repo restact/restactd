@@ -464,7 +464,7 @@ says so.
   and `memory.grow` one fuel per 64 KiB page while it zeroes its new region, and it charges instantiating a
   memory nothing, so a frame runs beyond its fuel by zeroing the inner memory cap (512 MiB) once and then one
   bulk operation. That host sizes its platform CPU limit for it (H6). On the release pair zeroing 512 MiB takes
-  66 ms natively, 76 ms on Node and 69 ms on workerd, and zeroing it then copying it takes 104, 119 and 111 ms;
+  264 ms natively, 278 ms on Node and 242 ms on workerd, and zeroing it then copying it takes 308, 326 and 288 ms;
   a fill or copy of the cap is charged about 5.4e8 fuel (`calibration/results.json` `bulk_ops`).
 
 ## Channel reach
