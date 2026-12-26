@@ -1020,6 +1020,26 @@ jobs:
       # must be built first (cargo-component, installed above).
       - name: Build JS runner (TCB)
         run: bash scripts/build-js-runner.sh
+      # The reown cells call psql and pg_dump from PATH. pg_dump refuses a server newer than itself, and the service is version 16.
+      - name: psql and pg_dump are version 16 or newer
+        run: |
+          for tool in psql pg_dump; do
+            v="$("$tool" --version)"
+            major="$(sed -E 's/^[^0-9]*([0-9]+).*/\1/' <<<"$v")"
+            echo "$v"
+            [ "$major" -ge 16 ] || { echo "::error::$tool must be version 16 or newer, got: $v"; exit 1; }
+          done
+      # The whole target: its PostgreSQL cells skip without a URL, so the database is required. The demo and word-count verbs are
+      # built above; the audit cells that need the Python runner or the render examples skip here and run in the black-box suites job.
+      - name: durable admin tests with PostgreSQL (JS required)
+        timeout-minutes: 15
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+          RESTACT_REQUIRE_JS: "1"
+          RESTACT_REQUIRE_DEMO: "1"
+        run: cargo test -p restactd --features postgres --test admin_durable
       - name: binary reaction tests against PostgreSQL (JS and obj-probe required)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
