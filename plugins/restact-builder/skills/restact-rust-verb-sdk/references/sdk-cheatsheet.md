@@ -67,7 +67,7 @@ let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Paylo
 `event` feature (a side effect → a `function` verb is refused with `forbidden-side-effect`):
 ```rust
 use restact_sdk::publish;
-publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is a UTF-8 string; name is 1-128 bytes, no ASCII control chars, not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data is empty or a JSON object with no top-level `$` member (else `invalid-input`); the host adds `$publisher`; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`
+publish("rooms/lobby", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; the topic is an object path: the object is stored and its `publish` list, else the owner and the owner's code, admits this publish (`forbidden`) ; data is a UTF-8 string; name is 1-128 bytes, no ASCII control chars, not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data is empty or a JSON object with no top-level `$` member (else `invalid-input`); the host adds `$publisher`; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`
 ```
 
 `http` feature (feature `verb-http-handler`; the verb must be deployed with `http=true`, which a host without the token refuses):

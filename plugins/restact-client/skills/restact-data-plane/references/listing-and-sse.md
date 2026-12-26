@@ -70,7 +70,8 @@ SSE same-origin. curl/server-side clients are unaffected.
 
 ## Events from verbs
 
-Verbs publish to their object's stream via the gated `event` capability; the
-host also auto-publishes data-plane changes. If you need a *verb invoked* on an
+Verbs publish to their object's stream via the gated `event` capability, where the object's `publish` list admits
+them (feature `event-publish-policy`; without a list, the owner and the owner's code; `403 forbidden`, or `404 not-found`
+where the caller may not read the topic). The host also auto-publishes data-plane changes. If you need a *verb invoked* on an
 event instead of a client stream, that's a subscription — see the
 `restact-schedules-events` skill.

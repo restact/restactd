@@ -107,7 +107,7 @@ Gated.
 
 | Function | Meaning |
 |---|---|
-| `publish(topic, name, data)` | Publish an event on a topic, which is an object path. Subscribers receive it over Server-Sent Events. The name is 1-128 bytes with no ASCII control characters; anything else is refused with `invalid-input`. A `function` verb cannot publish. |
+| `publish(topic, name, data)` | Publish an event on a topic, which is an object path. Subscribers receive it over Server-Sent Events. The name is 1-128 bytes with no ASCII control characters; anything else is refused with `invalid-input`. A `function` verb cannot publish. A publish that the topic's [publish list](../http-api.md#who-may-publish-to-a-topic) does not admit fails `forbidden`, or `not-found` where the frame's principal may not learn that the object exists. |
 
 Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedules.md).
 

@@ -34,6 +34,11 @@ the owner of the nearest governing ancestor sets it, even when the object is
 itself a policy anchor. Other callers get `403` if they can read the object
 and `404` if they cannot.
 
+`$policy.publish` (feature `event-publish-policy`) decides who publishes to the object's topic. Without it only the
+owner and verbs the owner wrote may, unless the operator sets another default. Create the object before a verb
+publishes to it. `{"$policy":{"read":["public"],"publish":["code:owner"]}}` admits the owner's verbs, whoever runs
+them; the entry forms are in `restact-auth-tokens`.
+
 ```sh
 # widen writes to a group; note a dimension write REPLACES its list — keep owner:
 curl -gsS -X PUT -H 'Content-Type: application/json' \

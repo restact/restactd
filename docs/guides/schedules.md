@@ -127,6 +127,71 @@ A firing lends the registrant's authority to the target and to everything it com
 
 To find the verb, look at the target and what it composes. `ownedByCaller` `false` in discovery on a verb you own is one sign that you did not write all of it (discovery has no owner filter, and it shows `false` on other principals' verbs too), and `GET <route>/history` shows `deployedBy` and `deployedVia` for each save. Neither is complete: a verb reowned to its writer and an agent that saves unchanged bytes again show neither. So when in doubt, save again, with your own credential, each verb you own that the firing reaches, and the next firing runs them. Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it your authority. A refusal for a verb that belongs to another principal is different: first find who owns the verb the route reaches. If another principal deployed it at a more specific route (a shadow), creating the registration again would record that principal as the target's owner and lend them your authority, so the fix is the route (a different target, or the shadow removed), not a new registration; delete the registration and create it again only once you have checked that the route reaches a verb you chose. See [Lent authority](../http-api.md#lent-authority).
 
+## Who can publish to a topic
+
+A topic is an object path, and the object's owner decides who publishes to it through the `publish` list of its
+`$policy` ([the rules](../http-api.md#who-may-publish-to-a-topic)). This chat room lets members speak only through the
+application's own verb. It needs authentication ([Add authentication](authentication.md)), with a token in `$OPS` for
+the subject `ops`, which owns the application, and one in `$BOB` for a member.
+
+1. `ops` creates the room. `code:owner` admits verbs that `ops` wrote, whoever runs them.
+
+   ```sh
+   curl -X PUT -H "Authorization: Bearer $OPS" -H 'Content-Type: application/json' -d '{}' \
+     http://localhost:8080/act/rooms
+   curl -X PUT -H "Authorization: Bearer $OPS" -H 'Content-Type: application/json' \
+     -d '{"title":"Lobby","$policy":{"read":["public"],"publish":["code:owner"]}}' \
+     http://localhost:8080/act/rooms/lobby
+   ```
+
+2. `ops` deploys the verb members speak through. Save it as `say.js`. It publishes to its own room only, under an
+   event name it chooses, and checks the text first.
+
+   ```js
+   function invoke(input) {
+     const text = input.trim();
+     if (text.length === 0 || text.length > 500) throw new Error("a message has 1 to 500 characters");
+     publish(obj.path(), "said", JSON.stringify({ from: caller.subject(), text }));
+     return "sent";
+   }
+   ```
+
+   ```sh
+   curl -gX POST -H "Authorization: Bearer $OPS" -H 'Content-Type: text/javascript' --data-binary @say.js \
+     'http://localhost:8080/act/modules?verb=rooms/{id}:say&kind=action&lang=text/javascript&event=allow&exec=public'
+   ```
+
+3. Bob speaks. The call answers `200`, and subscribers of `rooms/lobby` receive a `said` event.
+
+   ```sh
+   curl -X POST -H "Authorization: Bearer $BOB" -d 'hello' http://localhost:8080/act/rooms/lobby:say
+   ```
+
+4. Bob tries a verb of his own that skips the check. Save it as `shout.js`:
+
+   ```js
+   function invoke(input) {
+     publish("rooms/lobby", "said", JSON.stringify({ text: input }));
+     return "sent";
+   }
+   ```
+
+   ```sh
+   curl -X PUT -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' -d '{}' \
+     http://localhost:8080/act/bob/tools
+   curl -gX POST -H "Authorization: Bearer $BOB" -H 'Content-Type: text/javascript' --data-binary @shout.js \
+     'http://localhost:8080/act/modules?verb=bob/tools:shout&kind=action&lang=text/javascript&event=allow'
+   curl -X POST -H "Authorization: Bearer $BOB" -d 'HELLO' http://localhost:8080/act/bob/tools:shout
+   ```
+
+   The last call answers `403` with `restact_code` `forbidden` and the detail "may not publish to this topic". Bob may
+   read the room and subscribe to it, but the code is his, not the owner's.
+
+> [!WARNING]
+> `code:owner` admits every verb that the owner wrote. A verb that forwards a topic and a payload from its input is an
+> open door for whoever may run it. Fix the topic in the code, check the payload, or name the one route in the list:
+> `[{"code": "owner", "verb": "rooms/{id}:say"}]`.
+
 ## Restarts
 
 Registrations are stored with your data, so they survive a restart. A restarted host resumes each schedule from its last recorded firing. If one or more intervals were missed while the host was down, it fires once to catch up and then returns to the normal rhythm; it does not replay every missed interval.

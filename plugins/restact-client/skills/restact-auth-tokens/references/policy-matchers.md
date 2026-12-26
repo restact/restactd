@@ -57,13 +57,20 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 ```
 
-- Dimensions: `read`, `write`, `delete`. Default = public-read / owner-write /
+- Dimensions: `read`, `write`, `delete`, `publish` (below). Default = public-read / owner-write /
   owner-delete. Writing a dimension **replaces** its list — include `owner`
   again if you still want it.
 - Set only by the object's owner (the anchor's owner when governed; a nested anchor's policy is managed by the anchor above it), who needs no `write` grant; read back, by the same principal only, with
   `GET /act/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - `$owner` is separate and **fixed**: it can only restate the current owner
   (a no-op); any other value or caller is `403`. Lend access with `$policy`. An operator can recover ownership via `POST /admin/reown` (`RESTACT_ADMIN_REOWN`).
+- `publish` (feature `event-publish-policy`): who publishes to the object's topic, 1 to 64 entries, any one
+  admits. Entries are `public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:`, `prop:` (the principal the
+  frame runs as); `code:owner`, `code:sub:<id>` (that subject owns the running verb and wrote its code with a full
+  credential, whoever runs it); or `{"code":"owner"|"sub:<id>"}` with `verb` (one route), `principal` or both.
+  Without a list: `["owner","code:owner"]`, or the operator's `RESTACT_EVENT_PUBLISH_DEFAULT`. A path with nothing
+  stored and no anchor has no owner. `code:` is `400` in every other list.
+  Example: `{"$policy":{"read":["public"],"publish":["code:owner"]}}`.
 
 ## Per-property ACLs (feature `data-properties`)
 
