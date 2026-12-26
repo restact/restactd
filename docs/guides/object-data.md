@@ -316,7 +316,7 @@ function claim(account) {
 }
 
 function path(id) {
-  if (!/^[a-z0-9-]+$/.test(id)) throw new Error("not an account id");
+  if (typeof id !== "string" || !/^[a-z0-9-]+$/.test(id)) throw new Error("not an account id");
   return `acct/${id}`;
 }
 
@@ -324,7 +324,7 @@ function invoke(input) {
   const t = JSON.parse(input);
   const source = path(t.from), target = path(t.to);
   if (source === target) throw new Error("from and to are the same account");
-  if (!Number.isFinite(t.amount) || t.amount <= 0) throw new Error("amount must be a positive number");
+  if (!Number.isSafeInteger(t.amount) || t.amount <= 0) throw new Error("amount must be a positive whole number");
   claim(source);                                       // claim both before reading a balance
   claim(target);
   const from = Number(obj.getAt(source, "balance"));
@@ -358,22 +358,24 @@ With `atomic-invocation`:
 
 The failed transfer left account `a` at `70`. Under the default level, the same request leaves it at `-430`, because the first `setAt` had already committed.
 
+Keep balances in whole units, such as cents: with fractions, rounding can change one account and not the other.
+
 A transfer that loses to an overlapping one answers `409` `conflict`, or `404` `not-found` when the marker was already gone at the `deleteAt`. Neither stores anything, so the client can wait a moment and send the transfer again. Limit the number of attempts, because an account that does not exist answers `404` too.
 
 The markers protect a balance only if:
 
 - the verb claims an account before it reads the balance, in the same call that writes it and not through a composed verb;
 - everything that writes the balance claims the account first, since a plain `PUT` of the balance skips the check;
-- every caller may delete the markers, and nobody else can create them;
+- the verb may delete the markers, as its caller or as its owner, and nobody creates or deletes them except through it;
 - the host runs `atomic-invocation`, or the verb is an HTTP verb.
 
 The example is written for one trusted caller. If several signed-in users call the verb:
 
-- Deploy it with `runs_as=owner`, and create the accounts and the first markers as that owner. The caller who creates a marker owns it, and by default only the owner may delete it.
-- Deploy it with `invoker=1` too, and have it check `caller.invoker()` against the account it debits (see [Who started the call](../authoring-verbs.md#who-started-the-call)). `caller.subject()` is the owner in such a verb. Refuse a call that has no invoker.
+- Deploy it with `runs_as=owner` and `exec=public` (or a narrower `execute` policy), and create the accounts and the first markers as that owner. The caller who creates a marker owns it, and by default only the owner may delete it.
+- Deploy it with `invoker=1` too, and have it compare `caller.invoker()` with the identifier you stored on the account it debits. By default this is not the user's sign-in name (see [Who started the call](../authoring-verbs.md#who-started-the-call)). `caller.subject()` is the owner in such a verb. Refuse a call that has no invoker.
 - Reserve the paths, because any signed-in user may create an object where none exists, the next marker included. Turn on `RESTACT_POLICY_INHERITANCE` and create `acct` as the owner with `"inherit": true` and `"write": ["owner"]` in its `$policy` (see [Who owns a new object](../concepts/identity-and-authority.md#who-owns-a-new-object)).
 
-A `503` can mean that the outcome is unknown, so read the accounts before you send that transfer again. On the filesystem store, a host that crashes in the middle of a commit can leave some of the writes in place (see [Multi-key commits](../operate/storage.md#multi-key-commits)), so check the accounts after a crash. If the marker that an account's `turn` names is missing, every transfer on that account answers `404` until you create it.
+A `503`, a `504` or a lost connection can mean that the outcome is unknown, so read the accounts before you send that transfer again. A signed-in client can send an `Idempotency-Key` with each transfer and use the same key when it repeats the call: the host then returns the stored result, or refuses the repeat while it does not know the outcome, instead of paying twice (see [Idempotency](../http-api.md#idempotency)). On the filesystem store, a host that crashes in the middle of a commit can leave some of the writes in place (see [Multi-key commits](../operate/storage.md#multi-key-commits)), so check the accounts after a crash. If the marker that an account's `turn` names is missing, every transfer on that account answers `404` until you create it.
 
 Each transfer also costs one delete and one create for each account, and calls that keep overlapping on one account have to be sent again many times. For a collection, such as the posts of a room, no marker is needed: store each item as its own object, under a name no other call uses, instead of keeping a list in one property.
 
