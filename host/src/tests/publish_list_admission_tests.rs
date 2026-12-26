@@ -1147,6 +1147,32 @@ async fn a_stored_object_follows_its_anchors_record_or_its_own_and_never_a_mix()
     report(fails);
 }
 
+/// Below an anchor, `prop:` in its list reads the anchor's own property, one name or a list, and never the child's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prop_entry_of_an_anchor_reads_the_anchors_record() {
+    let Some((_stores, rigs)) = rigs(&Cfg { inherit: true, default: None }).await else { return };
+    let mut fails = Vec::new();
+    for r in &rigs {
+        let (_, mallory, _) = three_verbs(r).await;
+        for (rest, speaker) in [("name-box", json!(r.kim.sub)), ("list-box", json!(["nobody", r.kim.sub]))] {
+            let policy = json!({"inherit": true, "read": ["public"], "write": ["public"], "delete": ["owner"],
+                "publish": ["prop:speaker"]});
+            r.object(&r.ops, &r.at(rest), json!({"speaker": speaker, "$policy": policy})).await;
+            let child = r.at(&format!("{rest}/child"));
+            r.object(&r.mallory, &child, json!({"speaker": [r.mallory.sub]})).await;
+            let child = Topic { what: format!("{rest}/child, which names someone else"), path: Some(child) };
+            let empty =
+                Topic { what: format!("an empty path below {rest}"), path: Some(r.at(&format!("{rest}/none"))) };
+            for (what, who, admitted) in
+                [("whom the anchor names", &r.kim, true), ("whom only the child names", &r.mallory, false)]
+            {
+                r.judge(&mut fails, what, who, &mallory, &[(&child, admitted), (&empty, admitted)]).await;
+            }
+        }
+    }
+    report(fails);
+}
+
 /// With inheritance off no anchor governs: an object without a `$policy` has the host's default and its own owner, and
 /// an empty path has none.
 #[tokio::test(flavor = "multi_thread")]

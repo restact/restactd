@@ -935,7 +935,10 @@ pub(crate) struct Publishing {
 impl PublishList {
     /// Does an entry admit `who`, where `owner` and `attrs` are the governing record's (ADR-0223 D2 to D6)?
     pub(crate) fn admits(&self, who: &Publishing, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
-        let principal = |m: &Subject| m.matches_ctx(&who.principal, owner, attrs);
+        // Each list a `prop:` name asks for is read once, however many entries name it.
+        let asked: std::collections::BTreeSet<&str> = self.named_properties().collect();
+        let named = attrs.map(|a| naming(&who.principal, asked.into_iter().filter_map(|name| a.get_key_value(name))));
+        let principal = |m: &Subject| m.matches_ctx(&who.principal, owner, named.as_ref());
         self.publishers.iter().any(|entry| match entry {
             Publisher::Principal(m) => principal(m),
             Publisher::Code { author, verb, principal: runs_as } => {
@@ -1444,6 +1447,26 @@ mod tests {
         // (mirrors the `Owner` matcher's anonymous-owner special case).
         let anon_owned = Policy::default_for("anonymous");
         assert!(anon_owned.allows(Action::Manage, &anon(), &NoReadersResolver).admits());
+    }
+
+    #[test]
+    fn a_publish_list_reads_a_member_list_once_however_many_entries_name_it() {
+        use serde_json::json;
+        let mut entries = vec![json!("prop:members"); MAX_PUBLISH_ENTRIES - 1];
+        entries.push(json!({ "code": "owner", "principal": "prop:members" }));
+        let list = PublishList::from_value(&json!(entries)).unwrap();
+        let attrs = [("members".to_string(), json!(["bob", "erin"]))].into_iter().collect();
+        for (name, admitted) in [("erin", true), ("carol", false)] {
+            let who = Publishing {
+                principal: principal(Some(name), &[], &[], &[]),
+                verb_owner: "alice".into(),
+                owner_written: true,
+                route: "rooms/{id}:say".into(),
+            };
+            let start = LIST_READS.with(std::cell::Cell::get);
+            assert_eq!(list.admits(&who, "alice", Some(&attrs)), admitted, "{name}");
+            assert_eq!(LIST_READS.with(std::cell::Cell::get) - start, 1, "{name}");
+        }
     }
 
     #[test]
