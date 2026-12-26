@@ -2013,6 +2013,41 @@ mod tests {
         );
     }
 
+    /// A stored `state` policy that names no reader admits its owner alone, and its rows say so.
+    #[test]
+    fn a_ledger_row_of_a_state_without_readers_is_born_owner_only() {
+        use crate::store::Store;
+        let owner_only = vec!["owner".to_string()];
+        let listed = vec!["sub:a".to_string(), "owner".to_string()];
+        let cases = [
+            ("read left out", json!({"write": ["owner"], "delete": ["owner"]}), &owner_only),
+            ("read empty", json!({"read": [], "write": ["owner"], "delete": ["owner"]}), &owner_only),
+            ("read listed", json!({"read": ["sub:a", "owner"], "write": ["owner"], "delete": ["owner"]}), &listed),
+        ];
+        let mut failed = Vec::new();
+        for (case, state_policy, row_read) in cases {
+            let store = Arc::new(MemStore::new());
+            let e = WasmtimeExecutor::new(store.clone()).expect("executor");
+            let attrs = BTreeMap::from([
+                ("$owner".to_string(), Value::from("alice")),
+                ("$policy".to_string(), Value::from(state_policy.to_string())),
+                ("totals".to_string(), Value::from(totals_str(&base_totals(0)))),
+            ]);
+            store.put_attrs("ws/b/state", &attrs).expect("plant state");
+            let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+            if let Err(err) = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER) {
+                failed.push(format!("{case}: not reserved: {err:?}"));
+                continue;
+            }
+            let raw = e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("readable").expect("the row has a $policy");
+            let row: ObjectPolicyRecord = serde_json::from_str(&raw).expect("the row's $policy parses");
+            if row.read != *row_read || row.write != owner_only || row.delete != owner_only {
+                failed.push(format!("{case}: the row holds {raw}"));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
     #[test]
     fn reserve_admits_the_root_cases() {
         /// An estimate exactly AT the root ceiling must be admitted, not refused. The N+1 case
