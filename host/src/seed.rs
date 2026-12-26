@@ -17,7 +17,7 @@ use crate::write_rules::{
 };
 use crate::AppState;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::Read;
@@ -337,7 +337,55 @@ pub(crate) fn plan_from_env(state: &AppState) -> Result<Option<SeedPlan>, SeedEr
     if dirs.is_empty() {
         return Ok(None);
     }
-    plan(&WriteRules::from_state(state), &dirs).map(Some)
+    let plan = plan(&WriteRules::from_state(state), &dirs)?;
+    warn_order(&plan, state.policy_inheritance);
+    Ok(Some(plan))
+}
+
+/// The planned objects listed before the container whose `$policy` will cover them, as `(object, container)`: the
+/// nearest planned ancestor the store's walk would stop at (ADR-0062).
+fn listed_before_container(plan: &SeedPlan) -> Vec<(&str, &str)> {
+    let objects: Vec<&ObjectSeed> = plan
+        .dirs
+        .iter()
+        .flat_map(|d| &d.entries)
+        .filter_map(|e| match &e.body {
+            Body::Object(o) => Some(o),
+            _ => None,
+        })
+        .collect();
+    let containers: HashMap<&str, usize> = objects
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| crate::wasm_exec::governs_descendants(&o.members))
+        .map(|(at, o)| (o.path.as_str(), at))
+        .collect();
+    objects
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !o.members.contains_key("$policy"))
+        .filter_map(|(at, o)| {
+            let above = crate::wasm_exec::ancestor_paths(&o.path);
+            let (container, listed) = above.iter().find_map(|a| containers.get_key_value(a.as_str()))?;
+            (*listed > at).then_some((o.path.as_str(), *container))
+        })
+        .collect()
+}
+
+/// Warn for each [`listed_before_container`] pair. With inheritance off no `$policy` covers another object.
+pub(crate) fn warn_order(plan: &SeedPlan, inherits: bool) {
+    if !inherits {
+        return;
+    }
+    for (object, container) in listed_before_container(plan) {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: seed: '{}' is listed before '{}', whose $policy covers it; during a reset the object can be \
+             visible without that policy until the container is written; list the container first",
+            field(object),
+            field(container),
+        );
+    }
 }
 
 /// Plan every directory in order. Nothing is written; the first problem refuses the whole list.

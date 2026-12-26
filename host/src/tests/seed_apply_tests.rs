@@ -1177,3 +1177,173 @@ fn seed_apply_logging_targets_and_plan_limits() {
         the_plans_member_count_check_counts_the_owner_stamp,
     );
 }
+
+// ------------------------------------------------------------------------------------------ list order
+
+const ORDER_CHILD: &str = "RESTACT_TEST_SEED_ORDER_CHILD";
+const ORDER_DONE: &str = "seed-order-child-done";
+
+/// An object entry; `policy` is its `$policy`, if any.
+fn object_entry(path: &str, policy: Option<Value>) -> Value {
+    let mut members = json!({ "v": 1 });
+    if let Some(p) = policy {
+        members["$policy"] = p;
+    }
+    json!({ "object": path, "members": members })
+}
+
+/// A `$policy` that covers the objects below it.
+fn covering() -> Option<Value> {
+    Some(json!({ "read": ["sub:alice"], "inherit": true }))
+}
+
+fn order_warning(object: &str, container: &str) -> String {
+    format!(
+        "warning: seed: '{object}' is listed before '{container}', whose $policy covers it; during a reset the object can \
+         be visible without that policy until the container is written; list the container first"
+    )
+}
+
+fn order_lines(layer: &CaptureLayer) -> Vec<String> {
+    lines(layer, TARGET_BOOT).into_iter().filter(|l| l.contains("is listed before")).collect()
+}
+
+fn warned(r: &Rig, dirs: &[&tempfile::TempDir], inherits: bool) -> Vec<String> {
+    let roots: Vec<_> = dirs.iter().map(|d| d.path().to_path_buf()).collect();
+    let plan = seed::plan(&WriteRules::from_state(&r.st), &roots).expect("the bundles plan");
+    let (layer, _guard) = capture();
+    seed::warn_order(&plan, inherits);
+    order_lines(&layer)
+}
+
+#[test]
+fn an_object_listed_before_its_container_is_warned_about_with_both_paths() {
+    let r = rig(ObjectBinding::Implicit);
+    let wrong =
+        bundle(vec![object_entry("box/a", None), object_entry("box/in/b", None), object_entry("box", covering())], &[]);
+    assert_eq!(warned(&r, &[&wrong], true), [order_warning("box/a", "box"), order_warning("box/in/b", "box")]);
+
+    // The list order runs through all directories.
+    let child = bundle(vec![object_entry("box/a", None)], &[]);
+    let container = bundle(vec![object_entry("box", covering())], &[]);
+    assert_eq!(warned(&r, &[&child, &container], true), [order_warning("box/a", "box")]);
+
+    // A nearer `$policy` that covers nothing is passed, as the walk passes it.
+    let past = bundle(
+        vec![
+            object_entry("box/in", Some(json!({ "read": ["public"] }))),
+            object_entry("box/in/a", None),
+            object_entry("box", covering()),
+        ],
+        &[],
+    );
+    assert_eq!(warned(&r, &[&past], true), [order_warning("box/in/a", "box")]);
+}
+
+#[test]
+fn an_order_that_leaves_no_object_uncovered_is_not_warned_about() {
+    let r = rig(ObjectBinding::Implicit);
+    let skipped = |path: &str, policy: Option<Value>| {
+        let mut e = object_entry(path, policy);
+        e["text"] = json!({ "b": "absent.txt" });
+        e["optional"] = json!(true);
+        e
+    };
+    let own = Some(json!({ "read": ["public"] }));
+    for (what, entries, inherits) in [
+        ("the container first", vec![object_entry("box", covering()), object_entry("box/a", None)], true),
+        ("its own $policy", vec![object_entry("box/a", own.clone()), object_entry("box", covering())], true),
+        ("a $policy that covers nothing", vec![object_entry("box/a", None), object_entry("box", own)], true),
+        ("inheritance off", vec![object_entry("box/a", None), object_entry("box", covering())], false),
+        ("a skipped container", vec![object_entry("box/a", None), skipped("box", covering())], true),
+        ("a skipped object", vec![skipped("box/a", None), object_entry("box", covering())], true),
+        (
+            "a nearer container first",
+            vec![object_entry("box/in", covering()), object_entry("box/in/a", None), object_entry("box", covering())],
+            true,
+        ),
+    ] {
+        assert_eq!(warned(&r, &[&bundle(entries, &[])], inherits), [""; 0], "{what}");
+    }
+}
+
+#[test]
+fn a_warned_order_is_applied_as_listed() {
+    let r = rig(ObjectBinding::Implicit);
+    let wrong = bundle(vec![object_entry("box/a", None), object_entry("box", covering())], &[]);
+    let plan = plan_for(&r, &wrong);
+    seed::warn_order(&plan, true);
+    apply(&r, &plan).expect("the bundle applies");
+    let child = r.store.get_attrs("box/a").expect("the object");
+    assert_eq!(child.get("v"), Some(&json!(1)));
+    assert!(!child.contains_key("$policy"), "nothing is added to the object");
+    assert!(r.store.get_attrs("box").expect("the container").contains_key("$policy"));
+}
+
+/// `RESTACT_SEED_DIRS` is read from the process environment, so this runs in a child of the test binary.
+#[test]
+fn planning_from_the_environment_warns_only_with_inheritance_on() {
+    let d = bundle(vec![object_entry("box/a", None), object_entry("box", covering())], &[]);
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "tests::seed_apply_tests::seed_order_child", "--nocapture", "--test-threads=1"])
+        .env(ORDER_CHILD, "1")
+        .env("RESTACT_SEED_DIRS", d.path())
+        .output()
+        .expect("run the child");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child: {:?}\n{text}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains(ORDER_DONE), "the child ran its body: {text}");
+}
+
+#[test]
+fn seed_order_child() {
+    if std::env::var_os(ORDER_CHILD).is_none() {
+        return;
+    }
+    for inherits in [false, true] {
+        let mut r = rig(ObjectBinding::Implicit);
+        Arc::get_mut(&mut r.st).expect("sole owner").policy_inheritance = inherits;
+        let (layer, _guard) = capture();
+        seed::plan_from_env(&r.st).expect("the bundle plans").expect("a directory is named");
+        let wanted = if inherits { vec![order_warning("box/a", "box")] } else { Vec::new() };
+        assert_eq!(order_lines(&layer), wanted, "inheritance {inherits}");
+    }
+    println!("{ORDER_DONE}");
+}
+
+// ------------------------------------------------------------------------------------------ the advised order
+
+/// A rig as a host with `RESTACT_POLICY_INHERITANCE=1`, and with `governed` also `RESTACT_GOVERNED_CREATION=1`.
+fn inheriting_rig(governed: bool) -> Rig {
+    let mut r = rig_with(ObjectBinding::Implicit, |e| {
+        e.set_policy_inheritance(true);
+        e.set_governed_creation(governed);
+    });
+    Arc::get_mut(&mut r.st).expect("sole owner").policy_inheritance = true;
+    r
+}
+
+/// A container whose inherited `write` list is `write`, then an object below it.
+fn container_first(write: &str) -> tempfile::TempDir {
+    let policy = json!({ "read": ["public"], "write": [write], "inherit": true });
+    bundle(vec![object_entry("box", Some(policy)), object_entry("box/a", None)], &[])
+}
+
+#[test]
+fn a_container_listed_first_admits_the_objects_below_it_only_where_the_seed_may_write() {
+    for governed in [false, true] {
+        let r = inheriting_rig(governed);
+        apply(&r, &plan_for(&r, &container_first("owner"))).expect("both are written");
+        let child = r.store.get_attrs("box/a").expect("the object");
+        assert_eq!(child.get("v"), Some(&json!(1)), "governed {governed}");
+
+        let r = inheriting_rig(governed);
+        let refused = apply(&r, &plan_for(&r, &container_first("role:x"))).expect_err("the object is refused");
+        assert!(refused.contains("may not create objects under governed prefix"), "governed {governed}: {refused}");
+        assert!(r.store.get_attrs("box/a").expect("read").is_empty(), "governed {governed}");
+        assert!(!r.store.get_attrs("box").expect("read").is_empty(), "the container was written");
+    }
+    // With inheritance off a container's `$policy` covers itself only.
+    let r = rig(ObjectBinding::Implicit);
+    apply(&r, &plan_for(&r, &container_first("role:x"))).expect("both are written");
+}
