@@ -2435,7 +2435,8 @@ fn redeclared() -> InvokeError {
 }
 
 /// One buffered set or removal of `name` on `path`, judged by `rule`, as read for it at this commit. `row`
-/// is the object's fresh row and what names the caller in it, found once for all names, `held_in` the record the write was buffered for, `records` the other locked records.
+/// is the object's fresh row and what names the caller in it, found once for all names, `held_in` the record the
+/// write was buffered for, `records` the other locked records.
 /// `Ok(true)`: the rule admits it but keeps the value in a record other than `held_in`.
 #[allow(clippy::too_many_arguments)]
 fn judge_at_commit(
