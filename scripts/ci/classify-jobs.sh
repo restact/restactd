@@ -22,7 +22,7 @@
 #            adr0100_c9_table.rs parses).
 #   postgres HEAD content `feature = "postgres"` (events.rs, quota.rs, registrations.rs, lib.rs,
 #            executors.rs, ...), host/src/pg/** (incl. migrations), store.rs,
-#            host/src/grants*, host/src/delegation*, provenance.rs, the scripts the job runs (postgres-test.sh,
+#            host/src/grants*, host/src/delegation*, provenance.rs, the test scripts the job runs (postgres-test.sh,
 #            replay-floor-test.sh, query-test.sh, lent-authority-test.sh, compile-ceiling-test.sh) and the verbs it builds
 #            and deploys (examples/{js-runner,obj-probe,demo}/**).
 #   plugins_e2e  plugins/**, .claude-plugin/**, cli/** (the client and its `restact mcp` bridge), scripts/plugins-e2e.sh,
