@@ -5,6 +5,7 @@ use super::InvokeError;
 use crate::policy::Subject;
 use crate::store::{Attrs, AttrsExt};
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet};
 
 /// The properties a row's own `$policy` names with `prop:`.
@@ -46,8 +47,22 @@ fn is_list(row: &Attrs, name: &str, written: Option<&Value>) -> bool {
 
 /// Refuses a verb's write or removal of a member list, `row` being the stored object.
 pub(super) fn check(row: &Attrs, name: &str, written: Option<&Value>) -> Result<(), InvokeError> {
+    judge(row, &OnceCell::new(), name, written)
+}
+
+/// [`check`] for every one of `names`; one that `values` does not hold is removed.
+pub(super) fn check_all<'a>(
+    row: &Attrs,
+    names: impl IntoIterator<Item = &'a String>,
+    values: &Attrs,
+) -> Result<(), InvokeError> {
+    let named = OnceCell::new();
+    names.into_iter().try_for_each(|name| judge(row, &named, name, values.get(name)))
+}
+
+fn judge(row: &Attrs, named: &OnceCell<Named>, name: &str, written: Option<&Value>) -> Result<(), InvokeError> {
     // The list first, so a write with none on either side parses no policy.
-    if !is_list(row, name, written) || !Named::of(row).holds(name) {
+    if !is_list(row, name, written) || !named.get_or_init(|| Named::of(row)).holds(name) {
         return Ok(());
     }
     Err(InvokeError::Forbidden(format!(

@@ -471,7 +471,7 @@ impl Subject {
             Subject::Scope(s) => p.scopes.iter().any(|x| x == s),
             Subject::Claim(k, v) => p.claims.get(k).map(|x| x == v).unwrap_or(false),
             Subject::Prop(n) => match (&p.subject, attrs.and_then(|a| a.get(n))) {
-                (Some(s), Some(v)) => named_subjects(v).any(|x| x == s),
+                (Some(s), Some(v)) => names_subject(v, s),
                 _ => false,
             },
             // `readers:` is evaluated only by `matches_verb` (verb policy,
@@ -486,6 +486,42 @@ impl Subject {
 fn named_subjects(value: &serde_json::Value) -> impl Iterator<Item = &str> {
     let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
     items.iter().filter_map(serde_json::Value::as_str).filter(|s| *s != "anonymous")
+}
+
+fn names_subject(value: &serde_json::Value, subject: &str) -> bool {
+    #[cfg(test)]
+    if value.is_array() {
+        LIST_READS.with(|c| c.set(c.get() + 1));
+    }
+    named_subjects(value).any(|x| x == subject)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lists compared with a subject on this thread.
+    pub(crate) static LIST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The `members` that name `p`, each as that one name. A `prop:` matcher answers from it as from the record, so
+/// one long list is read once however many rules name it.
+pub(crate) fn naming<'a>(
+    p: &Principal,
+    members: impl Iterator<Item = (&'a String, &'a serde_json::Value)>,
+) -> crate::store::Attrs {
+    naming_by(p, members, |_, _, compare| compare())
+}
+
+/// [`naming`] for a caller that remembers verdicts, as [`ObjectPolicy::allows_read_by`].
+pub(crate) fn naming_by<'a>(
+    p: &Principal,
+    members: impl Iterator<Item = (&'a String, &'a serde_json::Value)>,
+    named: impl Fn(&str, &str, &dyn Fn() -> bool) -> bool,
+) -> crate::store::Attrs {
+    let Some(subject) = p.subject.as_deref() else { return Default::default() };
+    members
+        .filter(|(name, value)| named(name, subject, &|| names_subject(value, subject)))
+        .map(|(name, _)| (name.clone(), serde_json::Value::from(subject)))
+        .collect()
 }
 
 /// A `prop:` matcher argument must be a plain property name (the dataProperty

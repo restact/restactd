@@ -590,6 +590,56 @@ async fn a_property_that_becomes_a_member_list_before_the_commit_drops_the_write
     none_failed(failed);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_final_list_set_before_the_commit_answers_property_final() {
+    for b in backends() {
+        for atomic in [false, true] {
+            let n = native(b.store.clone(), atomic);
+            let _scratch = b.scratch(&n.fx.root);
+            let at = format!("[{} atomic={atomic}]", b.name);
+            let target = n.fx.p("final");
+            let rule = json!({ "read": ["public", "prop:once"], "write": ["owner"], "delete": ["owner"] });
+            n.seed(&target, &rule, json!({ "note": "0" })).await;
+            let (store, path) = (n.fx.st.store.clone(), target.clone());
+            *n.mid.lock().unwrap() = Some(Box::new(move || {
+                let mut m = store.get_attrs(&path).unwrap();
+                m.insert("once".into(), json!(["z"]));
+                store.put_attrs(&path, &m).unwrap();
+            }));
+            let (status, text) = n.run_text(&n.alice, &target, "set note new\nset once y\npause").await;
+            assert!(n.mid.lock().unwrap().is_none(), "{at}: the change ran: {text}");
+            assert!(!status.is_success() && text.contains("property-final"), "{at}: {status} {text}");
+            assert_eq!(n.prop(&target, "once"), Some(json!(["z"])), "{at}");
+            assert_eq!(n.prop(&target, "note"), Some(json!("0")), "{at}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_an_object_without_an_owner_is_not_changed_by_a_verb() {
+    let mut failed = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let n = native(b.store.clone(), atomic);
+            let _scratch = b.scratch(&n.fx.root);
+            for (i, op) in ["set members y", "setj members [\"y\"]", "rm members"].into_iter().enumerate() {
+                for (caller, who) in [("bob", &n.bob), ("alice", &n.alice)] {
+                    let target = n.fx.p(&format!("o{i}{caller}"));
+                    let rule = json!({ "read": ["public", "prop:members"], "write": ["sub:bob"], "delete": [] });
+                    let row = json!({ "$policy": rule.to_string(), "members": ["v0"] });
+                    n.fx.st.store.put_attrs(&target, &serde_json::from_value(row).unwrap()).unwrap();
+                    let o = n.run(who, &target, op).await;
+                    let now = n.prop(&target, "members");
+                    if o.0 == "ok" || now != Some(json!(["v0"])) {
+                        failed.push(format!("[{} atomic={atomic}] {caller}, {op}: {o:?}, now {now:?}", b.name));
+                    }
+                }
+            }
+        }
+    }
+    none_failed(failed);
+}
+
 // ---- replay ---------------------------------------------------------------------------------------
 
 /// The owner and the members read; only the owner writes.
@@ -745,10 +795,14 @@ async fn guest_cells(process: bool) {
                 let hidden = json!({ "read": ["owner", "prop:members"], "write": writers }).to_string();
                 fx.seed(&target, &hidden, json!({ "members": ["v0"] })).await;
                 let op = format!("cas {target} members \"y\" j:[\"other\"]");
-                let r = fx.run_raw(Some(&fx.bob), "run", &target, &op).await;
-                let o = outcome_of(r.status, &r.text);
-                if o.0 != "precondition-failed" {
-                    failed.push(format!("[{name}] set-at-if by a non-reader: {o:?}"));
+                // The right value is answered as a wrong one.
+                for op in [op.clone(), op.replace("other", "v0")] {
+                    let r = fx.run_raw(Some(&fx.bob), "run", &target, &op).await;
+                    let o = outcome_of(r.status, &r.text);
+                    let now = fx.attrs(&target).get("members").cloned();
+                    if o.0 != "precondition-failed" || now != Some(json!(["v0"])) {
+                        failed.push(format!("[{name}] set-at-if by a non-reader, {op}: {o:?}, now {now:?}"));
+                    }
                 }
                 let r = fx.run_raw(Some(&fx.alice), "run", &target, &op.replace("other", "v0")).await;
                 let o = outcome_of(r.status, &r.text);

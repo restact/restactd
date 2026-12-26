@@ -2332,9 +2332,7 @@ fn persist_object_data_checked(
             return Err(redeclared());
         }
         // ADR-0042: judged again on the fresh row, and dropped as the object's `$policy` drops a write.
-        // A delete stores none of them.
-        let open = open
-            .filter(|_| deleting || !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
+        let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
         if let Some(checked) = delete {
             // Every name is judged and no shared value is stored yet, so a refusal above commits none of them.
             // `deleted` is set once the row is gone; it is marked and `onDelete` fires once the locks are released.
@@ -3177,9 +3175,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             data::WriteFlags::default(),
                         );
                         // ADR-0042: judged again on the fresh row. A `final` refusal is the caller's answer and stays.
-                        judged.and_then(|()| {
-                            written.iter().try_for_each(|n| member_list::check(&merged, n, p.src.get(*n)))
-                        })
+                        judged.and_then(|()| member_list::check_all(&merged, written.iter().copied(), p.src))
                     })
                     // ADR-0094 D1 rule 1 / restact#327: the connector birth
                     // rule, AFTER the authorization gates (an unauthorized writer
