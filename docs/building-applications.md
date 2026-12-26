@@ -147,6 +147,7 @@ cd restactd
 git checkout <commit>
 make build-js-runner    # examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 make build-py-runner    # examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+cd ..
 ```
 
 **Install them beside your binary.** The host looks for `share/restactd/` next to the directory that holds the running
@@ -159,31 +160,45 @@ my-platform/
   share/restactd/runners/py_runner.wasm
 ```
 
-From the archive, copy the whole `share/` directory. From your own build, copy the two files:
+From the archive, copy the whole `share/` directory:
 
 ```sh
-cp -R restactd-runners-v$VERSION/share my-platform/       # from a release
+cp -R restactd-runners-v$VERSION/share my-platform/
+```
 
-mkdir -p my-platform/share/restactd/runners               # from a commit
+From your own build, copy the two files:
+
+```sh
+mkdir -p my-platform/share/restactd/runners
 cp restactd/examples/{js,py}-runner/target/wasm32-wasip2/release/*_runner.wasm my-platform/share/restactd/runners/
 ```
 
-With `cargo run` the executable is in `target/debug/`, so the same rule finds `target/share/restactd/runners/`. To keep a
-runner anywhere else, set `RESTACT_JS_RUNNER_WASM` or `RESTACT_PY_RUNNER_WASM` to its full path. The value `off` turns
-that language off.
+With `cargo run` the executable is in `target/debug/`, so the same rule finds `target/share/restactd/runners/`. If there
+is no `share/restactd/` directory, the host looks under `examples/` in the working directory instead. To keep a runner
+anywhere else, set `RESTACT_JS_RUNNER_WASM` or `RESTACT_PY_RUNNER_WASM` to its full path. The value `off` turns that
+language off.
 
 **Pin the hashes.** The runners are trusted code: every script verb runs inside one. A build of your own has
 no runner hash built in, so it loads whatever file it finds. Take the hash of the file you verified or built with
-`sha256sum`, and set `RESTACT_JS_RUNNER_SHA` and `RESTACT_PY_RUNNER_SHA` where the host runs. A file with another hash is
-not loaded, and its language stays off.
+`sha256sum` (`shasum -a 256` on macOS), and set `RESTACT_JS_RUNNER_SHA` and `RESTACT_PY_RUNNER_SHA` where the host
+runs. A file with another hash is not loaded, and its language stays off.
 
-The pins also matter for a data directory that already holds a script verb. Without a pin, a missing runner file does not
-turn the language off there: the host keeps the stored runner and prints `stored runner kept`.
+The pins also matter for a data directory that already holds a script verb. Without a pin, a file missing from
+the default place does not turn the language off there: the host keeps the stored runner and prints `stored runner kept`.
 
 At startup the host prints one line for each language, with the runner's path and the start of its hash, or the reason
 it loaded no file. Clients see the languages that are ready in `service.acceptedSourceLanguages` of the
 [discovery document](concepts/discovery.md). All the runner variables are in
 [Configuration](configuration.md#seeding-and-runners).
+
+To check the setup, start your binary without authentication on your own machine, then upload a verb and call it:
+
+```sh
+echo 'function invoke(input) { return "hello " + input; }' > hello.js
+curl -X POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
+  'localhost:8080/act/modules?verb=demo:hello&kind=action&lang=text/javascript&event=deny'
+curl -X POST --data 'Ada' localhost:8080/act/demo:hello      # -> hello Ada
+```
 
 ### Debug builds and the scripting tiers
 
