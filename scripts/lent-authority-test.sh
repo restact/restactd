@@ -555,7 +555,7 @@ t1_trusted_authors() { # LABEL [KEY=VAL...]
   say "[$p] T1 RESTACT_TRUSTED_AUTHORS decides whose code runs with a caller's authority"
   mkdir -p "$sd"
   printf '%s' "$(fn_src seeded-code)" >"$sd/f.js"
-  printf '%s' '{"restact_seed":1,"entries":[{"verb":"trustseed/x:run","module":"f.js","kind":"action","exec":"public"}]}' >"$sd/restact-seed.json"
+  printf '%s' '{"restact_seed":1,"entries":[{"verb":"trustseed/x:run","module":"f.js","kind":"action","exec":"public","object":"allow","compose":"deny"}]}' >"$sd/restact-seed.json"
 
   start_host "$@" RESTACT_SEED_DIRS="$sd" || return
   trusted_verbs "$p"
