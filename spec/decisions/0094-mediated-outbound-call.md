@@ -99,7 +99,7 @@ accident. Two rules, both host-enforced:
    after the write-authorization gates, so it costs no extra store read and an unauthorized writer
    never learns whether the object existed. Updates of existing objects are untouched. A
    buffered verb-tier create is refused at the call: the guest's `set`/`set-at` gets
-   `connector-birth-ungoverned`, after the authorization gates and only for a create (no stored object, or one with neither `$owner` nor `$policy`).
+   `connector-birth-ungoverned`, after the authorization gates and only for a create (no stored object).
    The same check repeats at commit as the race backstop (a bound create is dropped, an
    `atomic-invocation` commit discards the whole write set), so no verb-tier path creates an object
    under the prefix (restact#327). The
