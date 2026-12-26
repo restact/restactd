@@ -52,6 +52,8 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"
   object now. A resume the edit cut starts with a `gap`; refetch, then continue. A `gap`
   can also arrive mid-stream, when the stream reaches an event only after an edit that
   followed it (you paused reading, the server was busy, or it came through a multi-node log).
+- An application that embeds the host can leave an event out of your stream with a site check. No `gap` marks it, so do not
+  treat an unbroken stream as proof that nothing else happened.
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
   `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it, or whose `kind` you do not recognize, is unattested.
 - Streams are capped in number (`503` past the server's cap, or when the server cannot read its event log; retry. `429` `quota`
