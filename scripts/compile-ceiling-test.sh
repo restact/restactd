@@ -10,6 +10,8 @@
 #   host A      lowered limits (384 MiB, 10 s): every shape from scripts/fixtures/compile_ceiling_shapes.py answers
 #               201 or a 400 naming the limit, leaves no child and no cache entry when refused, and the host's own
 #               peak memory shows it held no compile's memory
+#   cpu         2 s of CPU and 4096 MiB, more memory than the shape's whole compile needs: the slow shape answers 400 naming
+#               the CPU limit and its value, and leaves no child and no cache entry
 #   host B      the defaults: both runners register, the demo and a JS verb deploy, the boot line names the limits
 #   ceiling     a deploy charged over the loaded-component ceiling is 400 invalid-component with D8's detail and no
 #               cache entry and one host-log line naming the reason, digest prefix, charge and ceiling (never the
@@ -187,7 +189,7 @@ host_a() {
   say "host A${ISO:+ (isolation)}: lowered limits"
   AUTH=0
   start_host a RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 || { bad "host A did not boot"; tail -5 "$LOG"; return; }
-  local mem=0 cpu=0 hwm0 entry_max=0 s r f t
+  local mem=0 hwm0 entry_max=0 s r f t
   hwm0=$(vmhwm_kib)
   for s in img_100x1 tbl_100x1 live_16k_64k plive_12; do
     f=$(shape "$s" 1)
@@ -201,7 +203,7 @@ host_a() {
       case "$bd" in
         *RESTACT_COMPILE_MAX_MEMORY_MB*) mem=$((mem+1)); ok "$s refused 400 for memory (${t}s)"
           [ -z "$(entry_of "$f")" ] && ok "$s refused for memory: no cache entry" || bad "$s refused for memory but a cache entry exists";;
-        *RESTACT_COMPILE_CPU_SECONDS*) cpu=$((cpu+1)); ok "$s refused 400 for CPU (${t}s)"
+        *RESTACT_COMPILE_CPU_SECONDS*) ok "$s refused 400 for CPU (${t}s)"
           [ -z "$(entry_of "$f")" ] && ok "$s refused for CPU: no cache entry" || bad "$s refused for CPU but a cache entry exists";;
         *"pooling allocator"*) ok "$s was refused on its shape (${t}s)"
           [ -z "$(entry_of "$f")" ] && ok "$s refused on its shape: no cache entry" || bad "$s refused on its shape but its artifact is in the cache";;
@@ -216,12 +218,28 @@ host_a() {
     no_child_within 2 && ok "$s: no compile child left" || bad "$s: a compile child is still running"
   done
   [ "$mem" -ge 1 ] && ok "at least one memory refusal ($mem)" || bad "no shape was refused for memory"
-  [ "$cpu" -ge 1 ] && ok "at least one CPU refusal ($cpu)" || bad "no shape was refused for CPU"
   local hwm1 grew; hwm1=$(vmhwm_kib); grew=$(( hwm1 - hwm0 ))
   [ "$grew" -lt $(( 150*1024 + 2*entry_max/1024 )) ] && ok "host VmHWM grew ${grew} KiB: the parent held no compile's memory (P4)" || bad "host VmHWM grew ${grew} KiB, past 150 MiB + 2 x $((entry_max/1024)) KiB"
   line_has 'compile ceiling: memory=384 MiB \(enforced\)' && ok "boot line names the lowered ceiling" || bad "no boot line 'compile ceiling: memory=384 MiB (enforced)'"
   no_core "host A"
   HITFILE=$DEMO
+}
+
+# -------------------------------------------------------------------------------------------- cpu
+# Only the CPU limit is in reach: live_16k_64k peaks near 1.2 GiB of the 4096 and needs about 50 s of CPU.
+cpu_row() {
+  say "cpu${ISO:+ (isolation)}: a compile past the CPU limit is refused for CPU"
+  AUTH=0
+  start_host cpu RESTACT_COMPILE_MAX_MEMORY_MB=4096 RESTACT_COMPILE_CPU_SECONDS=2 || { bad "cpu host did not boot"; tail -5 "$LOG"; return; }
+  line_has 'compile ceiling: memory=4096 MiB \(enforced\) cpu=2 s' && ok "boot line names both limits" || bad "no boot line 'compile ceiling: memory=4096 MiB (enforced) cpu=2 s'"
+  local f r i; f=$(shape live_16k_64k 6)
+  # 503 is a busy box, usually the wall-clock stop at 5 s with less than 2 s of CPU used, so ask again.
+  for i in 1 2 3 4 5; do r=$(dep "$f" cpu:run); [ "$(st "$r")" = 503 ] || break; sleep 2; done
+  [ "$(st "$r")" = 400 ] && body cpu:run | grep -qF 'more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = 2)' \
+    && ok "live_16k_64k refused 400 for CPU, naming the limit (${r#* }s, attempt $i)" || bad "live_16k_64k was not refused for CPU: $r $(body cpu:run)"
+  [ -z "$(entry_of "$f")" ] && ok "live_16k_64k refused for CPU: no cache entry" || bad "live_16k_64k refused for CPU but a cache entry exists"
+  no_child_within 2 && ok "live_16k_64k: no compile child left" || bad "live_16k_64k: a compile child is still running"
+  no_core "cpu"
 }
 
 # ----------------------------------------------------------------------------------------- host B
@@ -1045,6 +1063,7 @@ if [ -z "$PG_ONLY" ]; then
   for ISO in "" process; do
     backend "${ISO:-inproc}" || continue
     want host_a && { host_a; hit_row; }
+    want cpu && cpu_row
     want host_b && host_b
     want ceiling && ceiling_row
     want loaded && loaded_row
