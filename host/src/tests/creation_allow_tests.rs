@@ -27,7 +27,7 @@ const TEXT: &str = "text/plain";
 /// Gives the executor the creation list read from `value`, as a server or worker holding that value would.
 /// Every case sets the list here; it leaves it unset while the host has no such setting.
 fn allow(exec: &mut WasmtimeExecutor, value: &str) {
-    let _ = (exec, value);
+    exec.set_creation_allow(crate::policy::allow_list_or_nobody("RESTACT_CREATION_ALLOW", Some(value.as_ref())));
 }
 
 fn listed(b: &Backend, value: &str, atomic: bool) -> Rig {

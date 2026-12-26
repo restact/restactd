@@ -74,10 +74,13 @@ pub enum CreateOrigin {
     Request { operator_exempt: bool, signal_absent: bool },
     /// Any write made by a verb or hook, wasm, script or native.
     VerbFrame,
+    /// Startup seeding alone: a seeded object, or the one made for a seeded verb. The creation list is not asked
+    /// (ADR-0085 D8); everything else judges it as [`CreateOrigin::REQUEST`].
+    Seed,
 }
 
 impl CreateOrigin {
-    /// A request write with no exemption: embedders, seeding, bootstrap.
+    /// A request write with no exemption: embedders and bootstrap.
     pub const REQUEST: CreateOrigin = CreateOrigin::Request { operator_exempt: false, signal_absent: false };
 }
 

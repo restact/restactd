@@ -558,6 +558,54 @@ pub(crate) fn parse_reown_matchers(raw: Option<&str>, auth_configured: bool) -> 
     Ok(parse_subjects(&ids))
 }
 
+/// One value of `RESTACT_CREATION_ALLOW` or `RESTACT_REGISTRATION_ALLOW` (ADR-0085 D8, ADR-0045): the matchers of the
+/// admin lists, each with a value. Unset is `None`. A bad value is an error and never "unset", which would open
+/// what the list closes. The reason names the variable and never the value.
+pub(crate) fn parse_allow_list(
+    var: &str,
+    raw: Option<&std::ffi::OsStr>,
+    auth_configured: bool,
+) -> Result<Option<Vec<Subject>>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let Some(raw) = raw.to_str() else { return Err(format!("{var} is not valid Unicode")) };
+    let mut subs = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let sub = Subject::parse(token);
+        let usable = match &sub {
+            Subject::Public => true,
+            Subject::Sub(id) => !id.is_empty() && id != "anonymous",
+            Subject::Role(v) | Subject::Group(v) | Subject::Scope(v) => !v.is_empty(),
+            Subject::Claim(k, v) => !k.is_empty() && !v.is_empty(),
+            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never => false,
+        };
+        if !usable {
+            return Err(format!(
+                "{var} has an entry that is not one of sub:, role:, group:, scope:, claim:<name>=<value> or public \
+                 (each with a value; owner, prop:, readers: and sub:anonymous are refused)"
+            ));
+        }
+        subs.push(sub);
+    }
+    if subs.is_empty() {
+        return Err(format!("{var} is empty"));
+    }
+    if !auth_configured {
+        return Err(format!("{var} needs authentication configured: without it every caller is anonymous"));
+    }
+    Ok(Some(subs))
+}
+
+/// The list of a process boot has not judged (an isolation worker, a bare executor): a value it cannot use admits
+/// nobody.
+pub(crate) fn allow_list_or_nobody(var: &str, raw: Option<&std::ffi::OsStr>) -> Option<Vec<Subject>> {
+    parse_allow_list(var, raw, true).unwrap_or_else(|_| Some(Vec::new()))
+}
+
+/// Does an operator allow list admit `p`? No list admits everybody.
+pub(crate) fn allow_list_admits(list: Option<&[Subject]>, p: &Principal) -> bool {
+    list.is_none_or(|l| l.iter().any(|s| s.matches(p, "")))
+}
+
 /// Storage scope of a declared data property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropScope {

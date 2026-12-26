@@ -648,6 +648,8 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_DISABLE_EVENTS",
     "RESTACT_POLICY_INHERITANCE",
     "RESTACT_GOVERNED_CREATION",
+    // The worker runs the creation gate itself (ADR-0085 D8).
+    "RESTACT_CREATION_ALLOW",
     "RESTACT_MAX_VERB_MEMORY_MB",
     "RESTACT_MAX_BLOB_BYTES",
     // The native verbs `configure_host` registers when a worker re-runs it; a non-secret switch.
@@ -9467,6 +9469,7 @@ mod tests {
         "RESTACT_QUOTA_EGRESS_WALL_MS",
         "RESTACT_QUOTA_VERBS",
         "RESTACT_QUOTA_WINDOW_SECS",
+        "RESTACT_REGISTRATION_ALLOW",
         "RESTACT_REQUEST_TIMEOUT_MS",
         "RESTACT_RESERVED_SUBJECT_PREFIXES",
         "RESTACT_SCHEDULE_MIN_INTERVAL_SECS",

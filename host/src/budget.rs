@@ -2943,7 +2943,7 @@ mod tests {
 
     /// Gives the executor the creation list read from `value`; unset while the host has no such setting.
     fn allow(exec: &mut WasmtimeExecutor, value: &str) {
-        let _ = (exec, value);
+        exec.set_creation_allow(crate::policy::allow_list_or_nobody("RESTACT_CREATION_ALLOW", Some(value.as_ref())));
     }
 
     /// The host's usage row is not a creation `RESTACT_CREATION_ALLOW` is asked about.

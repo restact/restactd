@@ -23,8 +23,10 @@ const KINDS: [&str; 2] = ["schedules", "subscriptions"];
 
 /// Gives the state the registration list read from `value`. Every case sets the list here; it leaves it unset
 /// while the host has no such setting.
-fn with_registration_allow(st: Arc<AppState>, value: &str) -> Arc<AppState> {
-    let _ = value;
+fn with_registration_allow(mut st: Arc<AppState>, value: &str) -> Arc<AppState> {
+    let app = Arc::get_mut(&mut st).expect("state not yet shared");
+    let regs = Arc::get_mut(&mut app.regs).expect("registrations not yet shared");
+    regs.allow = crate::policy::allow_list_or_nobody("RESTACT_REGISTRATION_ALLOW", Some(value.as_ref()));
     st
 }
 

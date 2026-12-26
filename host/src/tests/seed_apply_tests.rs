@@ -1134,7 +1134,7 @@ fn seed_apply_coupled_anchors_and_locking_cases() {
 
 /// Gives the executor the creation list read from `value`; unset while the host has no such setting.
 fn allow(exec: &mut WasmtimeExecutor, value: &str) {
-    let _ = (exec, value);
+    exec.set_creation_allow(crate::policy::allow_list_or_nobody("RESTACT_CREATION_ALLOW", Some(value.as_ref())));
 }
 
 /// Seeds are the operator's own writes: `RESTACT_CREATION_ALLOW` is not asked about them, nor about the objects
