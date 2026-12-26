@@ -845,8 +845,9 @@ where
     tracing_subscriber::fmt::layer().event_format(StderrFormat { json }).with_writer(std::io::stderr)
 }
 
-/// The MCP SDK prints every message it carries, a tool answer included, at `trace`, and an answer may hold a
-/// failed verb's text. Those lines are dropped whatever `RESTACT_LOG` says (ADR-0214).
+/// The MCP SDK prints every message it carries, a tool answer included, at `trace` since `rmcp` 3.13
+/// (`host/Cargo.toml` requires 3.16), and an answer may hold a failed verb's text. Those lines are dropped
+/// whatever `RESTACT_LOG` says (ADR-0214).
 pub(crate) fn no_mcp_payloads() -> FilterFn {
     FilterFn::new(|meta: &tracing::Metadata<'_>| {
         !(*meta.level() == tracing::Level::TRACE && meta.target().split("::").next() == Some("rmcp"))
