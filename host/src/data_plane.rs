@@ -530,6 +530,10 @@ pub(crate) fn meta_op(
                 if raw && rec.inherit {
                     body["inherit"] = serde_json::Value::Bool(true);
                 }
+                // The executor decides whether a list is shown (ADR-0223 D10).
+                if let Some(publish) = rec.publish {
+                    body["publish"] = serde_json::json!(publish);
+                }
                 json_response(StatusCode::OK, body)
             }
             Ok(None) if state.exec.object_governance_fault(object_path) => store_fault_problem(object_path),

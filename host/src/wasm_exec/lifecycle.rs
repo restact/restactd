@@ -495,6 +495,7 @@ impl WasmtimeExecutor {
                 .unwrap_or(true),
             // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
             events_enabled: crate::events_enabled(),
+            publish_default: std::sync::Arc::new(crate::policy::PublishList::builtin()),
             // Atomic-invocation consistency (ADR-0046): opt-in via
             // RESTACT_CONSISTENCY. The variable is on the worker allowlist, so both
             // backends commit identically.

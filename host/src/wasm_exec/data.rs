@@ -523,7 +523,7 @@ impl WasmtimeExecutor {
             if !manage_allowed {
                 return Ok(None);
             }
-            let record = if raw {
+            let mut record = if raw {
                 // `raw=1` (ADR-0034): the STORED `$policy` verbatim — only the
                 // dimensions an owner explicitly set (plus the `inherit` marker if
                 // present); unset ones stay empty. Lets a manager distinguish a
@@ -540,6 +540,10 @@ impl WasmtimeExecutor {
                 // never surfaces as the non-round-trippable literal `"never"`.
                 crate::store::ObjectPolicyRecord::from_policy(&eff.policy)
             };
+            // The effective view names who may publish only where there is a topic (ADR-0223 D10).
+            if !raw && self.ctx.events_enabled {
+                record.publish = Some(eff.publish_list().unwrap_or_else(|| self.ctx.publish_default.as_ref().clone()));
+            }
             // The additive `source` field (ADR-0062) reports governance: `"self"`,
             // `"default"`, or the governing anchor's path. Emitted ONLY when the
             // feature is enabled, so `?meta=policy` output is byte-identical when off.
@@ -6134,6 +6138,17 @@ pub(crate) struct EffectivePolicy<'a> {
 }
 
 impl<'a> EffectivePolicy<'a> {
+    /// The governing record's `publish` list (ADR-0223 D6): the own `$policy` or the anchor's, taken whole.
+    /// `None` leaves the host default in force.
+    fn publish_list(&self) -> Option<crate::policy::PublishList> {
+        match self.source {
+            PolicySource::SelfPolicy | PolicySource::Inherited(_) => {
+                self.ctx_attrs.str_of("$policy").and_then(crate::store::parse_object_policy)?.publish
+            }
+            PolicySource::Default | PolicySource::Unresolvable => None,
+        }
+    }
+
     /// The deny-all outcome (restact#205): empty `read`/`write`/`delete` lists admit
     /// no one, so a store fault or corrupt record fails closed.
     fn unresolvable(own_attrs: &'a crate::store::Attrs) -> Self {

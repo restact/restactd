@@ -876,6 +876,7 @@ pub(crate) fn birth_policy_json() -> String {
         write: vec!["owner".to_string()],
         delete: vec!["owner".to_string()],
         inherit: false,
+        publish: None,
     };
     serde_json::to_string(&rec).unwrap_or_default()
 }
