@@ -15,12 +15,9 @@ const MAX_REGISTRATIONS: usize = 256;
 const MAX_REVISION_BYTES: usize = 128;
 const MAX_CHECK_TIME_MS: u32 = 30_000;
 
-/// What this server serves, which decides the kinds a check has to name in `skip`.
+/// How this server runs, which decides whether it can start with registrations.
 #[derive(Clone, Copy)]
 pub(crate) struct Served {
-    /// No kind depends on it: events are judged, so a host that sends none asks the same of a check.
-    #[allow(dead_code)]
-    pub(crate) events: bool,
     pub(crate) process_isolation: bool,
 }
 

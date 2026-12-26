@@ -996,7 +996,7 @@ fn a_plain_action_is_still_a_skipped_kind() {
         REV,
         Hook::new(|_: &SiteResult<'_>| true).skip(skips),
     );
-    let served = Served { events: true, process_isolation: false };
+    let served = Served { process_isolation: false };
     let Err(e) = SiteRegistry::build(&b.site_checks, served) else { panic!("a check must name actions in skip") };
     assert!(e.contains("actions"), "{e}");
 }

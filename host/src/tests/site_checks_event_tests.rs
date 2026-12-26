@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -20,15 +20,16 @@ use tower::ServiceExt;
 use crate::events::Event;
 use crate::policy::{PreDeleteRead, ReadAtom};
 use crate::site_checks::{Hook, Scope, SiteKind, SiteResult};
+use crate::store::Store;
 use crate::tests::grants_tests::token;
 use crate::tests::site_checks_support::*;
 use crate::wasm_exec::{NativeCtx, NativeHandler, VerbKind};
 use crate::HostBuilder;
 
-const TOPIC: &str = "club/room";
+pub(super) const TOPIC: &str = "club/room";
 const MARKER: &str = "kumquat";
-const MARKED: &str = r#"{"say":"kumquat"}"#;
-const PLAIN: &str = r#"{"say":"hello"}"#;
+pub(super) const MARKED: &str = r#"{"say":"kumquat"}"#;
+pub(super) const PLAIN: &str = r#"{"say":"hello"}"#;
 const ARRIVES: Duration = Duration::from_secs(15);
 
 fn accept(_: &Seen) -> bool {
@@ -43,15 +44,49 @@ fn refuse_marker(s: &Seen) -> bool {
     !s.holds(MARKER)
 }
 
-/// Stores an object of alice's at `path`, read by whom `read` names. It goes straight to the store: a write through
-/// the engine stamps a replay floor from the engine's own bus, which this state does not share.
-fn seed(site: &Site, path: &str, read: &str) {
+/// Stores an object of `owner`'s at `path`, read by whom `read` names. It goes straight to the store: a write
+/// through the engine stamps a replay floor from the engine's own bus, which this state does not share.
+fn put(store: &dyn Store, path: &str, owner: &str, read: &str) {
     let policy = json!({"read": [read], "write": ["owner"]}).to_string();
     let attrs: crate::store::Attrs =
-        [("$owner".to_string(), Value::from("alice")), ("$policy".to_string(), Value::from(policy))]
+        [("$owner".to_string(), Value::from(owner)), ("$policy".to_string(), Value::from(policy))]
             .into_iter()
             .collect();
-    site.st.store.put_attrs(path, &attrs).expect("put");
+    store.put_attrs(path, &attrs).expect("put");
+}
+
+pub(super) fn seed(site: &Site, path: &str, read: &str) {
+    put(&*site.st.store, path, "alice", read);
+}
+
+/// Marks an authorization change on [`TOPIC`] that withholds its events up to `seq`.
+fn floor_marker(site: &Site) -> impl Fn(u64) + Send + Sync + 'static {
+    let store = site.st.store.clone();
+    let (epoch, _) = site.exec.event_bus().floor_basis().expect("an in-process bus");
+    move |seq| {
+        let mut attrs = store.get_attrs(TOPIC).expect("get");
+        crate::replay_floor::stamp(&mut attrs, &(epoch.clone(), seq));
+        store.put_attrs(TOPIC, &attrs).expect("put");
+    }
+}
+
+/// What a test does to the host while a hook judges an event, set once the host exists.
+type Meanwhile = Arc<OnceLock<Box<dyn Fn(&Seen) + Send + Sync>>>;
+
+fn meanwhile(log: &Log, accept: fn(&Seen) -> bool) -> (Site, Meanwhile) {
+    let change = Meanwhile::default();
+    let then = change.clone();
+    let hook = move |s: &Seen| {
+        if let Some(change) = then.get() {
+            change(s);
+        }
+        accept(s)
+    };
+    (world(check_events(HostBuilder::new(), Scope::under("club"), log, hook)), change)
+}
+
+fn names(log: &Log) -> Vec<String> {
+    log.all().into_iter().filter_map(|s| s.name).collect()
 }
 
 fn world(b: HostBuilder) -> Site {
@@ -65,25 +100,25 @@ fn checked(log: &Log, accept: fn(&Seen) -> bool) -> Site {
     world(check_events(HostBuilder::new(), Scope::under("club"), log, accept))
 }
 
-fn publish(site: &Site, topic: &str, name: &str, data: &str) -> Event {
+pub(super) fn publish(site: &Site, topic: &str, name: &str, data: &str) -> Event {
     site.st.event_bus.publish(topic, name, data)
 }
 
 /// The `gap` the bus signals itself: no part of the topic's history.
-fn publish_gap(site: &Site, topic: &str) {
+pub(super) fn publish_gap(site: &Site, topic: &str) {
     let gap = Event { topic: topic.into(), name: "gap".into(), data: "{}".into(), ..Default::default() };
     site.st.event_bus.publish_local(gap);
 }
 
 /// An open event stream.
-struct Frames {
+pub(super) struct Frames {
     body: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
     unread: String,
 }
 
 impl Frames {
     /// The next frame that names an event; keep-alive comments are passed over.
-    async fn frame(&mut self) -> String {
+    pub(super) async fn frame(&mut self) -> String {
         let deadline = tokio::time::Instant::now() + ARRIVES;
         loop {
             if let Some(end) = self.unread.find("\n\n") {
@@ -101,7 +136,7 @@ impl Frames {
     }
 
     /// Every frame up to and including the first of the event `name`.
-    async fn through(&mut self, name: &str) -> Vec<String> {
+    pub(super) async fn through(&mut self, name: &str) -> Vec<String> {
         let line = format!("event: {name}\n");
         let mut frames = Vec::new();
         loop {
@@ -113,13 +148,20 @@ impl Frames {
     }
 }
 
-async fn open(site: &Site, uri: &str, who: &str, last_event_id: Option<u64>) -> Frames {
+pub(super) async fn open(site: &Site, uri: &str, who: &str, last_event_id: Option<u64>) -> Frames {
+    open_as(site, uri, Some(who), last_event_id).await
+}
+
+/// [`open`] that may carry no credential.
+pub(super) async fn open_as(site: &Site, uri: &str, who: Option<&str>, last_event_id: Option<u64>) -> Frames {
     let mut b = Request::builder()
         .method("GET")
         .uri(uri)
         .header(header::HOST, "localhost")
-        .header(header::ACCEPT, "text/event-stream")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+        .header(header::ACCEPT, "text/event-stream");
+    if let Some(who) = who {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+    }
     if let Some(id) = last_event_id {
         b = b.header("last-event-id", id.to_string());
     }
@@ -329,8 +371,9 @@ async fn a_failed_or_late_hook_drops_one_event() {
     assert_sent(&f.through("fine").await, &[&fine]);
     let seen = log.all();
     assert_eq!(seen.len(), 4, "{seen:?}");
-    // Each event has its own deadline, so the late one takes nothing from the next.
-    assert!(seen[3].time_left > Duration::from_millis(500), "{:?}", seen[3].time_left);
+    // Each event has its own deadline, set when it is judged: the next one's is a whole 2 s after the late one's,
+    // however slowly this runs.
+    assert!(seen[3].deadline >= seen[2].deadline + Duration::from_secs(2), "{seen:?}");
     assert!(seen.iter().all(|s| s.time_left <= Duration::from_secs(2)), "{seen:?}");
 }
 
@@ -444,4 +487,127 @@ async fn an_accepted_event_is_sent_as_on_an_unchecked_host() {
     let seen = log.all();
     assert_eq!(seen.len(), 2, "the live frame and the replayed one were judged: {seen:?}");
     assert!(seen.iter().all(|s| s.bytes == data.as_bytes()), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_replayed_event_is_gated_again_when_it_is_polled() {
+    let log = Log::default();
+    let (site, change) = meanwhile(&log, accept);
+    let events: Vec<Event> = ["a", "b", "c"].into_iter().map(|n| publish(&site, TOPIC, n, PLAIN)).collect();
+    let store = site.st.store.clone();
+    // bob may read when the stream opens and no longer once the first event is being judged.
+    change.set(Box::new(move |_| put(&*store, TOPIC, "alice", "owner"))).ok();
+    let mut f = open(&site, "/act/club/room", "bob", None).await;
+    assert_sent(&[f.frame().await], &[&events[0]]);
+    publish_gap(&site, TOPIC);
+    let frames = f.through("gap").await;
+    assert_eq!(frames.len(), 1, "no later event reaches a reader who lost access: {frames:?}");
+    assert_eq!(names(&log), ["a"]);
+}
+
+#[tokio::test]
+async fn a_replayed_run_below_the_floor_is_one_gap() {
+    let log = Log::default();
+    let (site, change) = meanwhile(&log, accept);
+    let events: Vec<Event> = ["a", "b", "c"].into_iter().map(|n| publish(&site, TOPIC, n, PLAIN)).collect();
+    let (mark, last) = (floor_marker(&site), events[2].seq);
+    change
+        .set(Box::new(move |s| {
+            if s.name.as_deref() == Some("a") {
+                mark(last)
+            }
+        }))
+        .ok();
+    let mut f = open(&site, "/act/club/room", "alice", None).await;
+    assert_sent(&[f.frame().await], &[&events[0]]);
+    let d = publish(&site, TOPIC, "d", PLAIN);
+    let frames = f.through("d").await;
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert!(frames[0].contains("event: gap\n"), "{frames:?}");
+    assert_sent(&frames[1..], &[&d]);
+    assert_eq!(names(&log), ["a", "d"]);
+}
+
+#[tokio::test]
+async fn a_replay_stops_at_a_deletion_made_while_it_is_judged() {
+    let log = Log::default();
+    let (site, change) = meanwhile(&log, accept);
+    let _old: Vec<Event> = ["a", "b", "c"].into_iter().map(|n| publish(&site, TOPIC, n, PLAIN)).collect();
+    let (store, bus) = (site.st.store.clone(), site.st.event_bus.clone());
+    // The object is deleted and another owner creates it again, readable by all.
+    change
+        .set(Box::new(move |s| {
+            if s.name.as_deref() == Some("a") {
+                let readers = Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Everyone]));
+                bus.publish_delete(TOPIC, "onDelete", PLAIN, readers);
+                put(&*store, TOPIC, "bob", "public");
+            }
+        }))
+        .ok();
+    let mut f = open(&site, "/act/club/room", "alice", None).await;
+    let deleted = f.through("onDelete").await;
+    assert_eq!(deleted.len(), 1, "nothing of the deleted object is sent: {deleted:?}");
+    let after = publish(&site, TOPIC, "ping", PLAIN);
+    assert_sent(&f.through("ping").await, &[&after]);
+    assert_eq!(names(&log), ["a", "onDelete", "ping"]);
+}
+
+#[tokio::test]
+async fn a_refused_event_ends_a_below_floor_run() {
+    for refused in [true, false] {
+        let log = Log::default();
+        let (site, change) = meanwhile(&log, refuse_marker);
+        let mut f = open(&site, "/act/club/room", "alice", None).await;
+        let a = publish(&site, TOPIC, "a", PLAIN);
+        if refused {
+            publish(&site, TOPIC, "b", MARKED);
+        }
+        let c = publish(&site, TOPIC, "c", PLAIN);
+        if refused {
+            // `a` is below the floor, and `c` only once `b` has been judged.
+            floor_marker(&site)(a.seq);
+            let (mark, last) = (floor_marker(&site), c.seq);
+            change
+                .set(Box::new(move |s| {
+                    if s.name.as_deref() == Some("b") {
+                        mark(last)
+                    }
+                }))
+                .ok();
+        } else {
+            floor_marker(&site)(c.seq);
+        }
+        let d = publish(&site, TOPIC, "d", PLAIN);
+        let frames = f.through("d").await;
+        let gaps = if refused { 2 } else { 1 };
+        assert_eq!(frames.len(), gaps + 1, "refused={refused}: {frames:?}");
+        assert!(frames[..gaps].iter().all(|f| f.contains("event: gap\n")), "refused={refused}: {frames:?}");
+        assert_sent(&frames[gaps..], &[&d]);
+    }
+}
+
+#[tokio::test]
+async fn a_below_floor_event_calls_no_hook() {
+    let log = Log::default();
+    let site = checked(&log, accept);
+    let mut f = open(&site, "/act/club/room", "alice", None).await;
+    let a = publish(&site, TOPIC, "a", PLAIN);
+    floor_marker(&site)(a.seq);
+    publish(&site, TOPIC, "b", PLAIN);
+    let frames = f.through("b").await;
+    assert_eq!(frames.len(), 2, "the gap and the event above the floor: {frames:?}");
+    assert_eq!(names(&log), ["b"]);
+}
+
+#[tokio::test]
+async fn an_event_an_exact_subscriber_may_no_longer_read_calls_no_hook() {
+    let log = Log::default();
+    let site = checked(&log, accept);
+    let mut f = open(&site, "/act/club/room", "bob", None).await;
+    seed(&site, TOPIC, "owner");
+    publish(&site, TOPIC, "ping", PLAIN);
+    publish_gap(&site, TOPIC);
+    let frames = f.through("gap").await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(log.count(), 0, "{:?}", log.all());
 }
