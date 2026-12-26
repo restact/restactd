@@ -167,7 +167,9 @@ fn invoke_at(fx: &Fx, subject: &str, route: &str, ops: &str) -> Out {
 }
 
 fn alice_takes(fx: &Fx, path: &str) -> Out {
-    fx.put(path, PRIVATE)
+    // A host without folder rules refuses the marker.
+    let body = if fx.st.policy_inheritance { PRIVATE.to_string() } else { PRIVATE.replace(r#""inherit":true,"#, "") };
+    fx.put(path, &body)
 }
 
 struct Raced {

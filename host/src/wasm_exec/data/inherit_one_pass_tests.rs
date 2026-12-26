@@ -122,8 +122,10 @@ fn policy_json(marked: bool, read: &str) -> String {
     rec.to_string()
 }
 
+/// A record with no `$policy` is `anonymous`'s, so anyone reads it: these cells are about the walk for values.
 fn record(extra: &[(&str, &str)]) -> crate::store::Attrs {
-    let mut attrs = BTreeMap::from([("$owner".to_string(), Value::from("alice"))]);
+    let owner = if extra.iter().any(|(k, _)| *k == "$policy") { "alice" } else { "anonymous" };
+    let mut attrs = BTreeMap::from([("$owner".to_string(), Value::from(owner))]);
     attrs.extend(extra.iter().map(|(k, v)| (k.to_string(), Value::from(*v))));
     attrs
 }
@@ -147,6 +149,12 @@ impl Rig {
 
     fn put(&self, path: &str, extra: &[(&str, &str)]) {
         self.exec.ctx.store.put_attrs(path, &record(extra)).expect("seed");
+    }
+
+    /// A record alice owns, so she may write it, that anyone reads.
+    fn put_owned(&self, path: &str, extra: &[(&str, &str)]) {
+        let public = policy_json(false, "public");
+        self.put(path, &[extra, &[("$policy", public.as_str())]].concat());
     }
 
     fn attrs(&self, path: &str) -> crate::store::Attrs {
@@ -351,10 +359,10 @@ fn three_holders(store: Arc<dyn Store>, bytes: usize) -> (Rig, String) {
     let r = rig(store, Subject::Public);
     let v = part(bytes);
     for (i, name) in NAMES.iter().enumerate() {
-        r.put(&r.at(i + 1), &[(name, &v)]);
+        r.put_owned(&r.at(i + 1), &[(name, &v)]);
     }
     let leaf = r.at(4);
-    r.put(&leaf, &[("note", "n")]);
+    r.put_owned(&leaf, &[("note", "n")]);
     (r, leaf)
 }
 
@@ -1054,10 +1062,10 @@ fn shape_and_listings_are_never_too_large(store: &dyn Fn() -> Arc<dyn Store>) {
         let r = rig(store(), read);
         let v = part(PART);
         for (i, name) in NAMES.iter().enumerate() {
-            r.put(&r.at(i + 1), &[(name, &v)]);
+            r.put_owned(&r.at(i + 1), &[(name, &v)]);
         }
         let leaf = r.at(4);
-        r.put(&leaf, &[("note", "n")]);
+        r.put_owned(&leaf, &[("note", "n")]);
         assert_too_large("control: the object itself", r.read(&leaf, &caller));
 
         let shape = r.exec.ctx.object_shape_checked(&leaf, &caller).expect("shape");
@@ -1138,7 +1146,7 @@ fn named_holders(store: Arc<dyn Store>) -> (Rig, String) {
         r.put(&r.at(i + 1), &[(name, &named(name))]);
     }
     let leaf = r.at(4);
-    r.put(&leaf, &[("note", "n")]);
+    r.put_owned(&leaf, &[("note", "n")]);
     (r, leaf)
 }
 
@@ -1192,7 +1200,7 @@ fn an_owner_switched_verb_answers_alike_at_any_size(store: &dyn Fn() -> Arc<dyn 
     let props = vec![prop("p", Subject::Owner, None), prop("q", Subject::Public, None)];
     let r = rig_with(store(), props, false);
     let leaf = r.at(3);
-    r.put(&leaf, &[("note", "n")]);
+    r.put_owned(&leaf, &[("note", "n")]);
     let read = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = read.clone();
     let route = format!("{leaf}:probe");
@@ -1206,8 +1214,8 @@ fn an_owner_switched_verb_answers_alike_at_any_size(store: &dyn Fn() -> Arc<dyn 
     });
     for size in SIZES {
         for (owned, written) in [(size, OTHER), (OTHER, size)] {
-            r.put(&r.at(1), &[("p", &part(owned))]);
-            r.put(&r.at(2), &[("$owner", "bob"), ("q", &part(written))]);
+            r.put_owned(&r.at(1), &[("p", &part(owned))]);
+            r.put_owned(&r.at(2), &[("$owner", "bob"), ("q", &part(written))]);
             let hidden = r.get_at(&r.at(1), "p", Held::NOTHING).expect("no fault");
             assert!(hidden.is_none(), "control: the caller may not read the owner's value");
             let got = answer(&r, &route, "bob");
@@ -1234,9 +1242,9 @@ fn a_value_past_the_bound_alone_is_returned_to_a_bound_verb(store: &dyn Fn() -> 
     let big = part(SMALL_BOUND + 1);
     for (runs_as_owner, read) in [(false, Subject::Public), (true, Subject::Owner)] {
         let r = rig(store(), read);
-        r.put(&r.at(1), &[("p", &big)]);
+        r.put_owned(&r.at(1), &[("p", &big)]);
         let leaf = r.at(3);
-        r.put(&leaf, &[("note", "n")]);
+        r.put_owned(&leaf, &[("note", "n")]);
         let route = format!("{leaf}:probe");
         register(&r, &route, VerbKind::Function, runs_as_owner, |c| match c.get_value("p") {
             Ok(v) => summary(v),
@@ -1777,12 +1785,15 @@ fn random_record(rng: &mut Rng, level: usize, leaf: bool) -> crate::store::Attrs
         _ => Value::from("alice"),
     };
     attrs.insert("$owner".to_string(), owner);
+    let hands_down = |read: &str| json!({ "read": [read], "inherit": ["read"] }).to_string();
     let policy = match rng.below(10) {
         0 => Some(Value::from("{not json")),
         1 => Some(Value::from(policy_json(true, "public"))),
         2 => Some(Value::from(policy_json(true, "owner"))),
         3 => Some(Value::from(policy_json(false, "public"))),
         4 => Some(Value::from(policy_json(false, "owner"))),
+        5 | 6 => Some(Value::from(hands_down("public"))),
+        7 => Some(Value::from(hands_down("owner"))),
         _ => None,
     };
     if let Some(p) = policy {
@@ -2274,9 +2285,9 @@ mod lent_frames {
     ) -> String {
         let r = lent_rig(store, atomic, Subject::Public);
         let (holder, leaf) = (r.at(1), r.at(3));
-        r.put(&holder, &[("q", "old")]);
+        r.put_owned(&holder, &[("q", "old")]);
         r.put(&r.at(2), &[("p", &part(beside))]);
-        r.put(&leaf, &[("note", "n")]);
+        r.put_owned(&leaf, &[("note", "n")]);
         let child = format!("{leaf}:change");
         let at = holder.clone();
         native(&r, &child, false, false, &[], move |c| {
@@ -2389,8 +2400,8 @@ mod lent_frames {
         for atomic in [false, true] {
             let r = lent_rig(store(), atomic, Subject::Public);
             let (holder, leaf) = (r.at(1), r.at(3));
-            r.put(&holder, &[("q", "old")]);
-            r.put(&leaf, &[("note", "n")]);
+            r.put_owned(&holder, &[("q", "old")]);
+            r.put_owned(&leaf, &[("note", "n")]);
             let route = format!("{leaf}:write");
             let (other, at) = (r.exec.ctx.store.clone(), holder.clone());
             native(&r, &route, true, true, &[], move |c| {
@@ -2411,13 +2422,13 @@ mod lent_frames {
             let r = lent_rig(store(), atomic, Subject::Public);
             let (holder, leaf) = (r.at(2), r.at(3));
             r.put(&r.at(1), &[("note", "n")]);
-            r.put(&holder, &[("q", "old")]);
-            r.put(&leaf, &[("note", "n")]);
+            r.put_owned(&holder, &[("q", "old")]);
+            r.put_owned(&leaf, &[("note", "n")]);
             // Bound beside the holder: an object with verbs under it cannot be deleted by a verb.
             let bound = format!("{}/beside", r.at(1));
             let target = format!("{}/s", holder);
-            r.put(&target, &[("note", "n")]);
-            r.put(&bound, &[("note", "n")]);
+            r.put_owned(&target, &[("note", "n")]);
+            r.put_owned(&bound, &[("note", "n")]);
             let route = format!("{target}:drop");
             let at = holder.clone();
             native(&r, &route, true, true, &[], move |c| {
@@ -2434,8 +2445,8 @@ mod lent_frames {
             for declared in [true, false] {
                 let r = lent_rig(store(), atomic, Subject::Owner);
                 let leaf = r.at(3);
-                r.put(&r.at(1), &[("q", "old")]);
-                r.put(&leaf, &[("note", "n")]);
+                r.put_owned(&r.at(1), &[("q", "old")]);
+                r.put_owned(&leaf, &[("note", "n")]);
                 let route = format!("{leaf}:one");
                 native(&r, &route, true, declared, &[], |c| Ok(q(c)));
                 assert_eq!(answer(&r, &route, "bob"), Ok("old".into()), "atomic={atomic} declared={declared}");
@@ -2469,7 +2480,7 @@ mod lent_frames {
             let r = lent_rig(store(), atomic, Subject::Public);
             let leaf = r.at(4);
             r.put(&r.at(1), &[("p", "held"), ("q", "held"), ("r", "held")]);
-            r.put(&leaf, &[("note", "n")]);
+            r.put_owned(&leaf, &[("note", "n")]);
             let [declaring, plain] = [true, false].map(|declared| {
                 let route = format!("{leaf}:idle{declared}");
                 native(&r, &route, true, declared, &[], |_| Ok("ran".into()));

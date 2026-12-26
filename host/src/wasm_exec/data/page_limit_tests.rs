@@ -33,7 +33,11 @@ fn executor(store: Arc<dyn Store>) -> WasmtimeExecutor {
     exec
 }
 
+/// A record of alice's with no `$policy` is stored as `anonymous`'s, so anyone reads it: these cells are about
+/// page ends.
 fn put(exec: &WasmtimeExecutor, path: &str, owner: &str, members: &[(&str, &str)]) {
+    let public = owner == "alice" && !members.iter().any(|(k, _)| *k == "$policy");
+    let owner = if public { "anonymous" } else { owner };
     let mut a = Attrs::new();
     a.insert("$owner".into(), json!(owner));
     for (k, v) in members {
@@ -570,7 +574,7 @@ fn a_row_that_moved_or_left_after_its_key_was_read() {
             store.delete_attrs(&format!("{paths}/r1")).expect("delete");
             for (leaf, k, other) in [("r2", "9", "x"), ("r3", "0", "x"), ("r4", "5", "new")] {
                 let mut a = Attrs::new();
-                a.insert("$owner".into(), json!("alice"));
+                a.insert("$owner".into(), json!("anonymous"));
                 a.insert("k".into(), json!(k));
                 a.insert("v".into(), json!(other));
                 store.put_attrs(&format!("{paths}/{leaf}"), &a).expect("change");

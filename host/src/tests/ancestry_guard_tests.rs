@@ -89,11 +89,7 @@ impl crate::secrets::SecretsBackend for Sink {
 
 /// Arm the executor's copy of the switch, as `serve()` does.
 fn arm_exec(exec: &mut WasmtimeExecutor, cfg: &Cfg) {
-    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(
-        cfg.auth,
-        cfg.binding.is_coupled(),
-        cfg.inheritance,
-    ));
+    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled()));
 }
 
 /// Arm the state's copy of the switch, as `serve()` does.

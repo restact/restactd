@@ -1041,7 +1041,7 @@ async fn an_object_created_again_is_deleted_by_the_rules_for_an_existing_object(
         let (fx, path, verbs) = absent_with_anchored(&b, "").await;
         // The ancestor-creation guard, as a server with authentication and strict binding sets it.
         let (guarded, _, _) = node_with(&fx.fault, |e| {
-            e.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(true, true, true));
+            e.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(true, true));
         });
         let uri = format!("/act/{}", enc(&path));
         let r = send(&guarded, "PUT", &uri, &fx.who.bob, body_json(&json!({"k": "w"}))).await;

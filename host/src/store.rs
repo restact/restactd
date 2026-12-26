@@ -9831,7 +9831,7 @@ mod tests {
             assert!(!object_policy_parseable(r#"{"rules":[{"effect":"allow","subject":"owner","action":"read"}]}"#));
             assert!(object_policy_parseable(r#"{"inherit":true,"read":["owner"],"write":[],"delete":["owner"]}"#));
             let rec: ObjectPolicyRecord = serde_json::from_str(r#"{"inherit":true,"read":["owner"]}"#).unwrap();
-            assert!(rec.inherit);
+            assert_eq!(rec.inherit, Inherit::Folder);
             assert_eq!(rec.read, vec!["owner".to_string()]);
 
             // An UNMARKED record serializes byte-identically to the pre-ADR-0062 shape
@@ -9841,7 +9841,7 @@ mod tests {
             let json = serde_json::to_string(&unmarked).unwrap();
             assert!(!json.contains("inherit"), "unmarked policy omits the marker: {json}");
             // A marked record DOES serialize the marker (raw read-back auditability).
-            let marked = ObjectPolicyRecord { inherit: true, ..Default::default() };
+            let marked = ObjectPolicyRecord { inherit: Inherit::Folder, ..Default::default() };
             assert!(serde_json::to_string(&marked).unwrap().contains("\"inherit\":true"));
         }
         crate::tests::test_support::run_cases!(

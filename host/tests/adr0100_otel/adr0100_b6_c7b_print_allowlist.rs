@@ -236,21 +236,13 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/server/serve.rs",
         r#"println!(
-            "ancestor-creation guard: on ({} binding, policy inheritance {}); operator exemption: {exemption}",
+            "ancestor-creation guard: on ({} binding{}); operator exemption: {exemption}",
             object_binding.as_str(),
-            if wasm_exec::policy_inheritance_from_env() { "on" } else { "off" },
+            if object_binding.is_coupled() { "" } else { ", objects only" },
         )"#,
         "D3 residual: ancestor-creation guard posture (on)",
     ),
     ("src/server/serve.rs", r#"println!("ancestor-creation guard: off (no authentication configured)")"#, "D3 residual: ancestor-creation guard posture (no auth)"),
-    (
-        "src/server/serve.rs",
-        r#"println!(
-            "ancestor-creation guard: off ({} binding, policy inheritance off)",
-            object_binding.as_str()
-        )"#,
-        "D3 residual: ancestor-creation guard posture (inheritance off)",
-    ),
     (
         "src/server/serve.rs",
         r#"println!(
@@ -967,7 +959,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 52, "the D3 residual is 35 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 51, "the D3 residual is 34 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

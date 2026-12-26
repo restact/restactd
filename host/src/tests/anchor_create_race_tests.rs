@@ -553,7 +553,15 @@ impl Fx {
         assert_eq!(r, Out::Stored, "setup PUT {path}");
     }
     fn anchor(&self, path: &str) {
-        self.must_put(path, &format!(r#"{{"k":"v","$policy":{ANCHOR}}}"#));
+        let body = format!(r#"{{"k":"v","$policy":{ANCHOR}}}"#);
+        if self.st.policy_inheritance {
+            return self.must_put(path, &body);
+        }
+        // A host without folder rules refuses the marker on a write, so it is stored as one that had them left it.
+        let mut attrs: crate::store::Attrs = serde_json::from_str(&body).expect("attrs");
+        attrs.insert("$owner".to_string(), self.owner().into());
+        attrs.insert("$policy".to_string(), ANCHOR.into());
+        self.st.store.put_attrs(path, &attrs).expect("seed the marker");
     }
     pub(crate) fn answer(&self, (status, body): (StatusCode, String)) -> Out {
         if status.is_success() {

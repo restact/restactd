@@ -189,11 +189,7 @@ fn state_with(
     exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
     exec.set_secrets_backend(sink);
     let guard_on = cfg.auth && (cfg.binding.is_coupled() || cfg.inheritance);
-    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(
-        cfg.auth,
-        cfg.binding.is_coupled(),
-        cfg.inheritance,
-    ));
+    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled()));
     let jwt = cfg.auth.then(|| SECRET.to_vec());
     let st = mk_state_bound(Arc::new(exec), jwt, Default::default(), cfg.binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));

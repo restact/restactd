@@ -39,7 +39,11 @@ fn executor(store: Arc<dyn Store>) -> WasmtimeExecutor {
     exec
 }
 
+/// A record of alice's with no `$policy` is stored as `anonymous`'s, so anyone reads it: these cells are about
+/// page ends.
 fn row(owner: &str, members: &[(&str, &str)]) -> Attrs {
+    let public = owner == "alice" && !members.iter().any(|(k, _)| *k == "$policy");
+    let owner = if public { "anonymous" } else { owner };
     let mut a = Attrs::new();
     a.insert("$owner".into(), json!(owner));
     for (k, v) in members {
@@ -322,7 +326,8 @@ fn seed_defaults(exec: &WasmtimeExecutor, root: &str, read: Subject, column: Sub
     declare(exec, root, "d", read, Some(json!("d".repeat(MIB))));
     declare(exec, root, "k", column, None);
     for i in 0..80 {
-        put(exec, &format!("{root}/r{i:02}"), &row("bob", &[("k", &format!("{i:02}"))]));
+        let public = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+        put(exec, &format!("{root}/r{i:02}"), &row("bob", &[("k", &format!("{i:02}")), ("$policy", public)]));
     }
 }
 

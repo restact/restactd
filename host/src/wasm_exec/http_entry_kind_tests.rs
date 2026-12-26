@@ -385,7 +385,7 @@ impl Executor for RecordExec {
         p: &str,
         who: &crate::auth::Principal,
         raw: bool,
-    ) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+    ) -> Result<Option<crate::executors::PolicyReadback>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
     fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {

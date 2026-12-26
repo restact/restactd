@@ -347,7 +347,11 @@ impl Fx {
     /// and nothing at `absent`.
     async fn refusing_tree(&self) -> String {
         let anchor = acl_name();
-        let policy = json!({"inherit": true, "read": ["owner"], "write": ["owner"], "delete": ["owner"]});
+        let mut policy = json!({"read": ["owner"], "write": ["owner"], "delete": ["owner"]});
+        // A host without folder rules refuses the marker.
+        if self.st.policy_inheritance {
+            policy["inherit"] = json!(true);
+        }
         self.object(&anchor, Some(policy)).await;
         self.object(&format!("{anchor}/inheriting"), None).await;
         self.acl(&format!("{anchor}/own"), &["owner"]).await;
@@ -408,15 +412,15 @@ async fn a_malformed_ancestor_policy_stays_a_refusal() {
     }
 }
 
-/// A `readers:` rule costs one read of the object it names, and one of the anchor only
-/// when the object takes its policy from there. In process only: a worker's reads are not visible to the
+/// A `readers:` rule costs one read of the object it names, and one of the folder only
+/// when the object stores no `$policy`, so the folder may decide for it. In process only: a worker's reads are not visible to the
 /// recording store.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_readers_rule_adds_no_store_read() {
     // Inheritance, the object named, whether it admits bob, reads of the anchor.
     for (inherit, named, admitted, anchor_reads) in [
         (false, "absent", false, 0),
-        (false, "inheriting", true, 0),
+        (false, "inheriting", false, 1),
         (false, "own", false, 0),
         (true, "open", true, 0),
         (true, "absent", false, 0),
@@ -487,7 +491,7 @@ async fn a_readers_object_outside_a_sub_tokens_scope_stays_forbidden() {
             .await;
         let acl = format!("{anchor}/acl");
         fx.object(&acl, None).await;
-        fx.object(&v, None).await;
+        fx.object(&v, Some(json!({"read": ["public"]}))).await;
         let route = format!("{v}:f");
         fx.fault.record_reads();
         fx.deploy(&route, "function", only(&[format!("readers:{acl}")])).await;

@@ -88,9 +88,11 @@ fn policy_json(marked: bool, read: &str) -> String {
     rec.to_string()
 }
 
+/// A record with no `$policy` is `anonymous`'s, so anyone reads it: these cells are about the walk for values.
 fn record(extra: &[(&str, &str)]) -> crate::store::Attrs {
     let mut attrs = BTreeMap::new();
-    attrs.insert("$owner".to_string(), serde_json::Value::from("alice"));
+    let owner = if extra.iter().any(|(k, _)| *k == "$policy") { "alice" } else { "anonymous" };
+    attrs.insert("$owner".to_string(), serde_json::Value::from(owner));
     for (k, v) in extra {
         attrs.insert((*k).to_string(), serde_json::Value::from(*v));
     }
@@ -848,16 +850,13 @@ fn inheritance_off_reads_once_and_answers_alike(store: &dyn Fn() -> Arc<dyn Stor
                 r.exec.set_policy_inheritance(inherits);
                 for i in 1..DEPTH {
                     let (v, reader) = (format!("v{i}"), if admits.contains(&i) { "bob" } else { "nobody" });
-                    let mut fields = vec![("p", v.as_str()), ("reader", reader)];
                     // Unmarked, so each governs its own holder alone: `at(2)` refuses bob.
                     let policy = policy_json(false, if i == 2 { "owner" } else { "public" });
-                    if i == 2 || i == 3 {
-                        fields.push(("$policy", &policy));
-                    }
-                    r.put(&r.at(i), &fields);
+                    r.put(&r.at(i), &[("p", v.as_str()), ("reader", reader), ("$policy", &policy)]);
                 }
                 let leaf = r.at(DEPTH);
-                r.put(&leaf, &[("note", "n")]);
+                // Each record states who reads it, so no read gate looks above for a list handed down.
+                r.put(&leaf, &[("note", "n"), ("$policy", &policy_json(false, "public"))]);
                 let before = r.fs.get_attrs_log().len();
                 let got = lookup(&r, &leaf, &ForeignBufs::new()).expect("call");
                 if !inherits {

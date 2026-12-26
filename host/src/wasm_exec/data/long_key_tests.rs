@@ -17,7 +17,8 @@ fn bob() -> Principal {
 
 fn row(k: &str) -> Attrs {
     let mut a = Attrs::new();
-    a.insert("$owner".into(), json!("alice"));
+    // Anyone reads an `anonymous` record that has no `$policy`.
+    a.insert("$owner".into(), json!("anonymous"));
     a.insert("k".into(), json!(k));
     a
 }
