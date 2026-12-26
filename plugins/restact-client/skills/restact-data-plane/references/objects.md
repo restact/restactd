@@ -27,6 +27,11 @@ the object and only its owner can write or delete it. Undeclared properties
 follow the effective object policy. A declared ACL can narrow access further.
 Create private objects with a restrictive `$policy.read` from the first write.
 
+An operator may limit who creates (`RESTACT_CREATION_ALLOW`): where no governing anchor reaches the path, an
+unlisted caller's create gets `403` `forbidden` (from a verb, an object error `forbidden`),
+`creating '<path>' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)`.
+A path holding an object the caller may neither read nor write answers the same.
+
 ## `$policy` and `$owner` (the only client-writable `$` fields)
 
 By default, only the object's owner can set `$policy`. Under policy inheritance,

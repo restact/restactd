@@ -341,6 +341,15 @@ object does not admit it. Read the list with `GET /act/<object>?meta=policy`, as
 - **The verb was redeployed with a delegated token.** Code saved that way matches no `code:` entry. Its owner saves
   the code again with their own credential.
 
+### `403` limited to the accounts the operator allows
+
+| `detail` | Cause and fix |
+|---|---|
+| `creating '<path>' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)` | The caller is not on the list and no governing anchor reaches the path. Add an entry that admits the caller, or create below an anchor whose `write` policy admits them. A `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing are admitted only by a `sub:` entry or `public`. |
+| `registering schedules and subscriptions is limited to the accounts the operator allows (RESTACT_REGISTRATION_ALLOW)` | The caller is not on the list. Add an entry that admits them. |
+
+Both lists are read at startup, and each node reads its own environment, so set the same value on every node. See [Configuration](../configuration.md).
+
 ### `409 object-binding` when deleting an object
 
 Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. With no object at the path, create it again first. If that create is refused, clear the reason: for `ancestor-claim` the owners of what lies below remove it, under governed creation send a `$policy`, and for `quota` delete another object of yours. The list may be incomplete when it holds 16, so repeat until the object goes.

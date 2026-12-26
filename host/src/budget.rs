@@ -2980,6 +2980,29 @@ mod tests {
 
     // ---- release/reconcile ordering and idempotency --
 
+    /// Gives the executor the creation list read from `value`.
+    fn allow(exec: &mut WasmtimeExecutor, value: &str) {
+        exec.set_creation_allow(crate::policy::allow_list_or_nobody("RESTACT_CREATION_ALLOW", Some(value.as_ref())));
+    }
+
+    /// The host's usage row is not a creation `RESTACT_CREATION_ALLOW` is asked about.
+    #[test]
+    fn a_usage_row_is_written_under_a_creation_list_naming_nobody_on_it() {
+        let mut e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
+        );
+        allow(&mut e, "sub:somebody");
+        let attrs = BTreeMap::from([("k".to_string(), serde_json::Value::from("v"))]);
+        e.object_put("free/x", &owner_p("alice"), attrs, None).expect_err("control: the list is in force");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        assert!(e.ctx().object_owner("ws/b/ledger/1").unwrap().is_some(), "the row was written");
+    }
+
     #[test]
     fn release_row_first_cases() {
         /// [`release`]'s row-FIRST order, pinned by making `release_row`'s
