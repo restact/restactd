@@ -325,7 +325,8 @@ fn only_a_read_list_takes_inherited() {
             if out != Out::Stored
                 || status != StatusCode::OK
                 || read != Some(serde_json::json!(["inherited", "owner"]))
-                || !text.contains(r#""source":"self""#)
+                // Folder rules are what make a policy's source worth showing.
+                || text.contains(r#""source":"self""#) != inherit
             {
                 failures.push(format!("{at} read: {out:?}; {status} {text}"));
             }
