@@ -128,12 +128,8 @@ pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4096;
 pub(crate) const MAX_CALLS_PER_TREE: u32 = 4;
 
 /// The fold horizon (ADR-0095 D6 step 4), as a multiplier of the call's own
-/// wall budget — the ONE place this NUMBER lives; the ONE place its
-/// rationale is written out is `spec/decisions/0095-typed-connectors-llm.md`
-/// D6 step 1 (fix round 1, 2026-09-02, C1) — read there, not
-/// restated here (m-4, fix round 2: it used to be, verbatim, in both
-/// places, so changing the multiplier meant editing two prose sites that
-/// could drift against each other).
+/// wall budget. The rationale is in `spec/decisions/0095-typed-connectors-llm.md`
+/// D6 step 1, and only there, so the two cannot drift apart.
 const FOLD_HORIZON_WALL_MULTIPLIER: u128 = 3;
 
 /// the LLM Providers registry — the one row this host implements.

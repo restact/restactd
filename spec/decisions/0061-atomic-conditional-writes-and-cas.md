@@ -45,9 +45,9 @@ The `If-Match` evaluation moves from the HTTP handler into the executor's write 
 against the freshly reloaded committed state under the object's per-key lock:
 
 - `Executor::object_put` and `object_delete` take an `if_match: Option<&str>`.
-  `write_object_props_pre` evaluates the precondition inside `with_locks` before
-  `check_object_write`; `object_delete` evaluates it inside its own `with_locks` before the
-  existence/policy gate (an `If-Match` on an absent object is still `412`, preserving 412-over-404).
+  `write_object_props_held` evaluates the precondition under that lock, after the write-authority
+  gates; `object_delete` evaluates it under its own lock, after existence and delete authority, so an
+  absent object is `404` and a caller who may not delete gets `403`, never `412`.
 - The precondition is a `WritePrecondition` enum: `IfMatch(String)` (ETag over the caller-readable
   representation, byte-identical to the old handler check) and `Cas { name, expected }` (below).
   Its ancestor reads (ETag inheritance) are lock-free `get_attrs` snapshots, so the no-nested-lock
@@ -77,7 +77,7 @@ set-at-if: func(path: string, name: string, value: string,
 It writes property `name` on the object at `path` to `value` iff its current committed value
 (exactly what `get-at` returns for this runs-as-caller) equals `expected`; `none` means "iff the
 property is absent". Compare and write are one atomic step under the target's write lock
-(`ExecCtx::object_set_at_if` into `write_object_props_pre` with a `Cas` precondition), so two
+(`ExecCtx::object_set_at_if` into `write_object_props_held` with a `Cas` precondition), so two
 racing writers never both succeed; the loser gets `precondition-failed`.
 
 - **Value-compare, not version tokens.** No version concept crosses the WIT boundary, and the

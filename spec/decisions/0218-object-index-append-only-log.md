@@ -15,8 +15,8 @@ summary: >-
 (item 2), ADR-0125 (D2 and D3: the live copy, the artifact list), ADR-0184 (D3 and D5) · **Feature token:** none ·
 **Driven by:** restactd#2357. No `wit/`, x-restact schema, draft or registry change, and no HTTP status change.
 
-Where an earlier record says `objects.json`, the index it means is now `objects.log`. Where one names the store
-format `restact-fsstore/2`, the format is now `restact-fsstore/3`.
+Where another ADR says `objects.json`, read `objects.log`; where one names the store format `restact-fsstore/2`, read
+`restact-fsstore/3`.
 
 ## Context
 

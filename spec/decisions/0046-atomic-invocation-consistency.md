@@ -46,8 +46,10 @@ pattern the snapshot loader already uses), every key is reloaded fresh, and the 
 the whole set** (logged): all-or-nothing where the conditional path drops per key. What the caller sees depends on the
 refusal: a declared property's `final` or `acl` answers `409` `property-final` or `403` `forbidden`; a property whose
 declaration moved between `instance` and `shared` during the call answers `503` `unavailable` with `Retry-After: 1`; a
-store failure answers `503` (see *Consequences*); any other policy drop (`$policy`, a size cap, the creation gate) is
-silent when the set holds only puts. Then each
+store failure answers `503` (see *Consequences*); an ancestor claim answers `409` `ancestor-claim` (ADR-0118), the
+object-count or storage cap `429` `quota`, and a lost anchor or a missing parent `409` `conflict` (ADR-0209); a timeout
+ends the call as a timeout; any other policy drop (`$policy`, a value size cap, the creation gate) is silent when the
+set holds only puts. Then each
 per-key write is applied; per-path semantics are preserved (a foreign commit stamps `$owner`
 first-writer-owns like the data-plane PUT it replaces; the bound buffered `set` does not stamp). Lifecycle reactions fire per changed object after all locks are released (a hook may
 re-enter `lock_for`). A trap still discards everything — `persist_object_data` only runs on

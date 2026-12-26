@@ -92,7 +92,7 @@ process, delete the durable state, start the process"** — without restarting:
 
 ## A reset that cannot quiesce refuses
 
-A reset that went on after its quiesce timed out, or with `RESTACT_MAX_WASM_INFLIGHT` at `0` (no permits to hold), would run with invocations still able to run. A deploy of an already compiled component could then claim a built-in's route before the reseed registered it.
+A reset that went on after its quiesce timed out, or with `RESTACT_MAX_WASM_INFLIGHT` at `0` (no permits to hold), would proceed while invocations can still run. A deploy of an already compiled component could then claim a built-in's route before the reseed registered it.
 
 - **Refuse, change nothing.** A reset whose quiesce timed out, or was skipped because the wasm in-flight cap is unbounded (`RESTACT_MAX_WASM_INFLIGHT=0`), answers `503 unavailable` with `Retry-After: 1` before it wipes anything. The detail says the reset changed nothing; a timeout says to run it again, and the unbounded cap says that the reset cannot quiesce.
 - **Same shape as the compile-lease refusal** (ADR-0164 D4): the admin lock and every permit held are released, and nothing is wiped.

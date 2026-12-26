@@ -1097,8 +1097,8 @@ impl WasmtimeExecutor {
         // `granted_llm = true`, full stop, regardless of what the runner
         // declares. The genuine D4.1 producer for a source `function`/`view`
         // is `llm::Host::complete`'s runtime `forbidden-side-effect` check
-        // (`llm_refusal`'s purity arm, ordered ahead of the grant check as of
-        // fix round 1/I-1, ADR-0095 D4) — load-bearing for that
+        // (`llm_refusal`'s purity arm, ordered ahead of the grant check,
+        // ADR-0095 D4) — load-bearing for that
         // verb class, and belt-and-braces for a wasm-component verb (already
         // refused at deploy by `validate_function_llm_purity`).
         let runtime = match bound {

@@ -468,7 +468,7 @@ Nothing in this repo enforces it.
 - **A frame-kind check** (admit only in a switched frame). Rejected (D2): adds a concept for no
   authority gain; the principal-based gate is already exactly as strict as the data plane.
 - **Buffer the plant under `atomic-invocation`.** Implementable via the commit-time
-  re-validation ADR-0085 site 4 already does. Deferred (D6): more surface than the first use
+  re-validation the atomic commit already does. Deferred (D6): more surface than the first use
   needs; the `object-cas` precedent is the honest v1.
 - **A new `restact_code`** (`create-private-refused`, or a per-reason family). Rejected: every
   refusal here is an existing condition — `forbidden` (authorization and existence, with a message

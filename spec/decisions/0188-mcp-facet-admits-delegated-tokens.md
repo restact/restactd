@@ -36,7 +36,8 @@ Paths with no directory are under `host/src/`.
 1. **Edge.** `edge_auth.rs` treats a bearer as delegated only while the router recognises delegation. It reads the
    grant from the store on every request, checks that it is live and exchanged and that its subject and actor match
    the token, and builds the principal from the grant's snapshot with no sub-scope. The delegation record
-   `{actor, grant, read_only}` rides beside the principal, never on it.
+   `{actor, grant, read_only}` rides beside the principal, never on it. A trusted identity header with a delegated
+   bearer is `401` (ADR-0109), and so is an OIDC token naming the audience.
 2. **The read-only refusal.** `delegation::deny_change` refuses every method but `GET`/`HEAD` under a read-only
    grant. The HTTP handlers call it before policy and existence, on the object arm and the verb arm. It is a handler
    check, not a frame check: nothing below the handler repeats it.
@@ -194,7 +195,8 @@ The cells are gated on their tokens and run on both executor backends. With a Ja
 required, `scripts/conformance-test.sh` requires `mcp-delegated-tokens` too, so they cannot pass by skipping.
 
 1. **`AUTHZ/DELEG-MCP-READONLY`**: with a read-only delegated token, `get_object`, `list_objects`, `list_verbs` and
-   `call_function` answer what the equivalent HTTP request answers. `call_action` is a tool error whose structured content is the problem the same
+   `call_function` answer what the equivalent HTTP request answers. An undeployed route answers the same `404` tool
+   error the subject's own token gets there. `call_action` is a tool error whose structured content is the problem the same
    token's `POST` receives, and the object the action would write is unchanged. An action the subject may not execute
    also answers `delegation-bound`.
 2. **`AUTHZ/DELEG-MCP-WRITE`**: with a write grant, `call_action` succeeds, and the provenance actor, `caller.actor()`

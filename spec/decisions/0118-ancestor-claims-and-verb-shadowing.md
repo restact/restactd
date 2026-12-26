@@ -5,7 +5,7 @@ summary: >-
   Under a coupled binding mode or policy inheritance, a create above another principal's stored
   objects is refused 409 ancestor-claim: once an object exists, only its owner, or the operator on
   a direct request, can create above it (restact#292). An owner may shadow inherited verbs on its
-  own object (restact#213); a class owner may opt in to seal a verb.
+  own object (restact#213).
 ---
 # ADR-0118 — Ancestor claims and verb shadowing (restact#292, restact#213)
 
@@ -105,8 +105,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     operator-log line says the REOWN subject was refused because the signal was absent. The signal
     is a reference-host mechanism: not a draft requirement (the draft's exemption is a MAY, and a
     host that exempts in fewer cases stays conformant) and not registered. It is named so that no
-    bridge or SDK sends it by default, is kept out of restact-mcp's forwarded header set
-    (`mcp/src/host.rs:555-568`), and is documented beside `RESTACT_ADMIN_REOWN`.
+    bridge or SDK sends it by default. `restact mcp` never sends it (`cli/src/host.rs`), and it is
+    documented beside `RESTACT_ADMIN_REOWN`.
   - **How the result travels.** It reaches the one creation-admission function (D2) as the origin
     enum `Request { operator_exempt }` versus `VerbFrame`, and `VerbFrame` carries no exempt field.
     Every verb frame passes `VerbFrame`. The result is never a `Principal` field and never
@@ -434,6 +434,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     ineligible, and the highest eligible one wins, so the class owner can still specialize its own
     definitions. The check at resolution is authoritative, because a seal may be added after a
     shadow exists; a refusal at deploy only tells the deployer why.
+  - **Scope.** It applies to verbs, accessors and hooks.
   - **Who sets it.** Only the definition's owner, through the deployment declaration, as
     `runs_as=owner` is. A replacement by anyone else, a replacement of the code alone and a rollback
     preserve it.
@@ -443,6 +444,16 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     impossible to override, and on D8's order.
   - **Older servers.** A server without the feature would deploy a sealed verb unsealed and say
     nothing, so a client must not request a seal from a server that does not advertise it.
+  - **Cost.** A count of sealed entries per verb name keeps the early-return walk when none exist.
+  - **Operator switch.** `RESTACT_VERB_SEALING=off` would withdraw the token, refuse new `sealed`
+    declarations (`501` `unsupported-feature`), ignore stored seals and warn at boot with their number.
+  - **Wire names.** Token `verb-sealing`, at most `reserved` in the registry until implemented and tested;
+    `409` `verb-sealed` ("a sealed definition makes the deployed definition ineligible"); `501` where
+    sealing is implemented but not advertised; `sealed` in the deployment declaration (profile
+    `sealed=1`) and the verb's `meta`; `sealed: boolean` in the x-restact descriptor. No
+    verb-property-name row, because a seal is a declaration.
+  - **Review inputs.** The accessor-preference and guard-only conditions, the security preconditions, the
+    delegated-stamping rule, and whether the operator switch earns its place.
 
 ### Migration
 
@@ -638,6 +649,9 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
 - **`restact mcp` bridge:** route kinds resolve in D8 order (`restact::route::resolve_route_kind`), and the
   bridge does not forward the operator signal (D1). `cli/scripts/mcp/m7-data-blobs.sh` checks that
   `put_object` above a foreign object returns a tool result with `isError: true`, never a JSON-RPC error.
+- **Verb authors:** a verb that writes a path its caller supplies validates the path against the
+  caller's own namespace first. When more than one principal will write inside a subtree, create the
+  container object first, as the principal who should own it.
 
 ## Residual risk
 
@@ -679,7 +693,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
 - **H5, the confused deputy through shadows (D9).** This ADR leaves it open. A shadow action can
   spend a visitor's model budget; a read-only delegated grant prevents it, and is the visitor's
   mitigation (D9). A host that does not advertise `delegated-tokens` gives the visitor no such credential. The client definition pin (S5) is a follow-up issue (#390); it names the
-  restact-mcp dynamic tools and the facet's `call_function` and `call_action` as first consumers, and the draft's
+  dynamic tools of `restact mcp` and the facet's `call_function` and `call_action` as first consumers, and the draft's
   defining-object header on `:verb/code` as the read-side precedent. Sealing, if its own ADR is accepted, would let
   class owners close it per verb.
 - **H5b, service-root verbs.** Any authenticated principal may deploy an unbound root verb
@@ -737,8 +751,8 @@ This ADR has no authority over an embedder. To adopt a host with the guard, an e
 
 ### Independent implementations and tools
 
-- Independent implementations now need an ordered descendant probe on the object store.
-- restact-mcp: an optional hint only.
+- Independent implementations need an ordered descendant probe on the object store.
+- `restact mcp`: an optional hint only.
 - This repo: `scripts/object-binding-test.sh` encodes a write under an absent anchor as the
   canonical refusal cell.
 

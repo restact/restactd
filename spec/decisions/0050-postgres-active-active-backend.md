@@ -176,7 +176,7 @@ connection is held separately from the query pool.
   `pg_try_advisory_lock` per tick) so exactly one node scans/deletes per interval, not N×. The
   predicate columns are indexed. These are part of the backend, not optional.
 - **Quota overshoot widens to cluster scale.** The cap stays a *cumulative circuit breaker*
-  (`quota.rs`'s soft-cap stance), now bounded by cluster-wide in-flight rather than per-node — a
+  (`quota.rs`'s soft-cap stance), bounded by cluster-wide in-flight rather than per-node — a
   larger but still-bounded overshoot, not a hard rate limit. The cross-node usage read fails **open**
   on a DB error (a blip opens the breaker rather than blocking everyone), logged with a greppable
   `restact.pg.quota read_failed fail_open=true` marker. Under `RESTACT_ISOLATION=process` the parent
@@ -261,9 +261,9 @@ Rules that make a reconcile safe:
   worker subprocess inherits `RESTACT_DATABASE_URL` and re-opens the SAME database (a small,
   migration-skipping pool — the parent migrated; no prune loop or event transport, which the parent
   owns), so a worker's `object.set`/`set-at` commits serialize cluster-wide through the same advisory
-  locks instead of per-process ones, and isolation no longer needs a data dir. Worker quota stays
+  locks instead of per-process ones, and isolation needs no data dir. Worker quota stays
   ephemeral (`RESTACT_QUOTA_*` is stripped; the parent debits the reported fuel), and worker-published
-  events are captured and republished by the parent as before.
+  events are captured and republished by the parent.
 - The `Coordinator`/`SharedState` seams are reusable injection points: a future Redis/etcd or other
   coordinator could implement them without touching the protocol layer (the `Executor`-seam precedent).
 - `scripts/postgres-test.sh` runs two nodes against one Postgres and asserts the six fixes.

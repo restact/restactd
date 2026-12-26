@@ -358,7 +358,7 @@ it carries no `actor`.
   It is a row in `spec/registries/feature-tokens.md`.
 - The removal takes **no** token. Transfer was a `MAY` on the object plane and a base-profile rule
   on the verb plane. It never had a token whose contract this change could alter. Every conformant
-  server must now refuse a reassignment, so a token would announce the absence of a hole that no
+  server must refuse a reassignment, so a token would announce the absence of a hole that no
   conformant server may have. The registry rule that "a feature whose contract changes incompatibly
   takes a new token" does not apply. The cost: a client cannot learn from a pre-change server that
   transfer still works there. That is Alternative 5.
@@ -373,7 +373,7 @@ The draft (`spec/draft-byrd-restact-protocol-00.md`) changes in these sections:
 - §Object data (the `$owner` row, and the inheritance and governed-creation paragraphs);
 - §Verb properties (`meta` may carry `paused`);
 - §Deployment (Replacement: the paused hook is resumed by a code act);
-- §Authorization policy (`manage` no longer covers ownership);
+- §Authorization policy (`manage` does not cover ownership);
 - §The simple profile (the `owner` field is not a write);
 - new §Ownership is fixed;
 - new §Operator ownership recovery;
@@ -407,9 +407,9 @@ The item numbers are cited by code and tests; they are stable labels.
 7. **Provenance.** An object reown records the operator as `updated.subject`, with no `actor`.
 8. **`client:`.** The host refuses `to: "client:…"` (D3), and D1 refuses assigning a `client:` subject
    through either plane with no prefix-specific code. Because the owner at write time is the owner at any
-   time, ADR-0109's "pre-write-owner" limit no longer exists.
-9. **ADR-0109 text.** ADR-0109 says an agent can share but never give away: its D7 no longer lets a
-   delegated principal transfer ownership, and its limits and alternatives drop the ownership-transfer
+   time, ADR-0109 needs no "pre-write-owner" limit.
+9. **ADR-0109 text.** ADR-0109 says an agent can share but never give away: its D7 lets no
+   delegated principal transfer ownership, and its limits and alternatives hold no ownership-transfer
    items. The draft's §Security "Delegation" bullet says the same (D7).
 
 ### D9 — Conformance
@@ -494,7 +494,7 @@ The item numbers are cited by code and tests; they are stable labels.
    D11). If
    `from` wins, the reown sees the new record and moves it. If the reown wins, `from` is no longer
    the owner, and its redeploy of a hook or of an elevated verb is refused.
-8. **A pre-change client that relied on transfer now gets `403`.** No discovery signal tells it in
+8. **A client that tries to transfer ownership gets `403`.** No discovery signal tells it in
    advance (D6).
 9. **Propagation windows.** A reown is one deployment-record write per verb, read from the
    store (never the node-local registry) inside the per-verb critical section. A worker process

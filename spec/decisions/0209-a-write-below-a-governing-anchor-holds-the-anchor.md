@@ -36,11 +36,11 @@ loses to the delete gets.
 These apply on a host with `RESTACT_POLICY_INHERITANCE` on. With it off, nothing changes.
 
 **D1. Which writes hold the anchor.** A write is newly governed when, comparing the stored attributes before and after
-it, either the object ends without a `$policy` and was absent or had one before, or the object was a marked anchor and
-no longer is. Such a write holds a lock on the nearest marked anchor above the object from before it re-checks that anchor
-until it is stored. Apart from a bound creation that ends up storing nothing (D2), no other write takes the anchor's lock: an
+it, either the object ends without a `$policy` and was absent or had one before, or the object was a marked anchor before
+and is not one after. Such a write holds a lock on the nearest marked anchor above the object from before it re-checks that anchor
+until it is stored. Apart from a bound creation that ends up storing nothing (D2), no other write takes the anchor's lock: not an
 ordinary update, a creation that carries its own `$policy`, a
-reown, and a creation with no marked anchor above it are as before. The rule covers the data plane, binary values, the
+reown, or a creation with no marked anchor above it. The rule covers the data plane, binary values, the
 `object` capability at both consistency levels, native verbs and seeding, in-process and in a worker.
 
 *Missing parents.* On a host where the ancestor-creation guard (ADR-0118) is also on, a write that

@@ -213,8 +213,8 @@ try {
   refused, which is loud and safe.
 - **Who checks.** A verb cannot read discovery, so the deploying application checks
   `service.features` at bootstrap, or runs conformance with
-  `RESTACT_CONFORMANCE_REQUIRE_FEATURES=verb-not-deployed`. x-restact `requiresFeatures` is
-  informational; the reference host does not enforce it at deploy.
+  `RESTACT_CONFORMANCE_REQUIRE_FEATURES=verb-not-deployed`. A verb that names the
+  token in `requires` is refused `501` at the deploy and at the run on a server that does not advertise it.
 
 ### D7. Every plane, both backends, every store
 

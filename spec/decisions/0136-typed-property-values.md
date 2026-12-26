@@ -23,11 +23,11 @@ This ADR amends the following:
 It also fits [ADR-0127](0127-object-property-removal.md). There a `null` member removes,
 so `null` is never a stored value.
 
-**Standard changes, each needing the maintainer's approval:**
+**Standard changes, in this decision:**
 
 - The `wit/object.wit` diff in D1. It is a breaking change before adoption
   ([ADR-0116](0116-wit-freeze-scope.md) D2/D3) and includes a re-bless of `wit/.contract-baseline`.
-- A `typed-values` row in the restact-specs token registry, and the token in the x-restact schema's
+- A `typed-values` row in the restact/restact token registry, and the token in the x-restact schema's
   `featureToken` enum.
 - The draft text (restact#37).
 
@@ -124,7 +124,7 @@ How each guest maps values:
   still links, so an embedder's stored verbs would silently misbehave. They would read `"\"abc\""`
   for `abc`, a legacy `obj.set(k,"123")` would store a number, and `obj.set(k,"abc")` would fail.
   The variant makes that runner fail loudly (`500` trap). This option also escapes every string
-  crossing, and strings are nearly all of today's values.
+  crossing, and nearly all property values are strings.
 - *A string raw and anything else as JSON text, in `string`* (#815's shim). `"123"` and `123` cross
   identically, so the value is lossy on a read-modify-write.
 - *Typed methods added after the freeze.* That leaves two parallel APIs forever.
@@ -143,7 +143,7 @@ serialization. The canonicalizer is an in-tree function. `Cargo.lock` has no JCS
 `ryu-js`, only `ryu` 1.0.23 (pulled in by `serde_json`).
 
 - **Keys** are sorted by UTF-16 code units (§3.2.3). The canonicalizer sorts them itself and never
-  relies on `serde_json::Map` order. That order is code-point order today, and it would become
+  relies on `serde_json::Map` order. That order is code-point order, and it would become
   insertion order if feature unification enabled `preserve_order`.
 - **Strings** are escaped exactly as `serde_json` does. Its escape table already equals JCS.
 - **Numbers** follow §3.2.2.3 (ECMAScript Number-to-String). The canonicalizer takes `ryu`'s
@@ -194,8 +194,7 @@ A location inside a value is a JSON Pointer (RFC 6901). This ADR names only that
 they share `query_objects`. The literal stays a string. A caller-readable value matches in two
 cases:
 
-- It is a string equal to the literal byte for byte. This is today's rule, unchanged.
-- It is a non-string, the literal parses as JSON under D2, and the canonical forms are equal.
+- It is a string equal to the literal byte for byte.- It is a non-string, the literal parses as JSON under D2, and the canonical forms are equal.
 
 So `filter=n=3` matches both `"3"` and `3`. The PostgreSQL pushdown is
 `(jsonb_typeof(attrs->k)='string' AND attrs->>k=$raw) OR (jsonb_typeof(attrs->k)<>'string' AND attrs->k=$parsed::jsonb)`.
@@ -205,7 +204,7 @@ jsonb equality agrees with canonical equality on normalized values.
 
 | Rank | Values | Within the rank |
 |---|---|---|
-| 1 | strings, and absent (sorts as `""`, as today) | bytewise UTF-8 |
+| 1 | strings, and absent (sorts as `""`) | bytewise UTF-8 |
 | 2 | numbers | numeric |
 | 3 | booleans | `false` < `true` |
 | 4 / 5 | arrays / objects | none; the path breaks ties |
@@ -224,8 +223,8 @@ text("")`.
 
 - *Parse the literal first* (#814's recommendation). It breaks clients: an embedder filters on
   stored `"true"` and `"1"`.
-- *jsonb's native order.* It compares strings by collation, not bytewise as Fs/Mem do and as today's
-  order does.
+- *jsonb's native order.* It compares strings by collation, not bytewise as Fs/Mem do and as the
+  order above does.
 - *Bytewise canonical text for every type.* It sorts `10` before `9`.
 
 **Consequences.**
@@ -299,7 +298,7 @@ No deployed verb's source has to change. The observable changes:
 | 1 | Data-plane non-string member: `400` → stored | Acceptable: the feature |
 | 2 | JS `obj.set(k, 5)`: throws (rquickjs `String` does not coerce) → stores `5` | Acceptable |
 | 3 | Python `obj.set(k, 5)`: silently stores `""` (`as_str` default) → stores `5`. `obj.set(k, None)`: `""` → `invalid-input` | Acceptable: fixes silent data loss |
-| 4 | A reader that `JSON.parse`s a property another writer typed now gets an object and throws | Acceptable only under the rule that a property goes typed when all its readers are typed-aware |
+| 4 | A reader that `JSON.parse`s a property another writer typed gets an object and throws | Acceptable only under the rule that a property goes typed when all its readers are typed-aware |
 | 5 | An edge-case object's ETag changes once (D2) | Acceptable |
 | 6 | Stored script verbs: `500` trap until rebound | Acceptable only with D8's mitigation |
 | 7 | Compiled object components and the SDK API break | Acceptable: pre-adoption (ADR-0116 D3) |
@@ -343,11 +342,11 @@ D2's normalization also refuses a string or member name holding U+0000 (`400 inv
 
 ## Refused content: the raw-value member name (restactd#1982)
 
-D2's normalization, and `strict_json`, also refuse the member name `$serde_json::private::RawValue` at any depth, and a property of that name (`400 invalid-input` / verb-tier `invalid-input`). When serde_json deserializes into a `Value`, it parses the string under that member as JSON and the result replaces the enclosing object, so a stored one would read back changed or unreadable, and a repeat or U+0000 inside the string would skip every check here. The validator that refuses repeated member names refuses the name too, so every body that rule covers (`POST /mcp` included) refuses it before authorization. The same refusal covers a verb's declared schema (now strictly parsed) and a property default, the other stored `Value`s, and a restore or checkpoint verification refuses a store holding one wherever it sits in a file.
+D2's normalization, and `strict_json`, also refuse the member name `$serde_json::private::RawValue` at any depth, and a property of that name (`400 invalid-input` / verb-tier `invalid-input`). When serde_json deserializes into a `Value`, it parses the string under that member as JSON and the result replaces the enclosing object, so a stored one would read back changed or unreadable, and a repeat or U+0000 inside the string would skip every check here. The validator that refuses repeated member names refuses the name too, so every body that rule covers (`POST /mcp` included) refuses it before authorization. The same refusal covers a verb's declared schema (strictly parsed) and a property default, the other stored `Value`s, and a restore or checkpoint verification refuses a store holding one wherever it sits in a file.
 
 ## A ceiling on the values and objects in one JSON document
 
-D6's size bounds (the 1 MiB object cap, 1024 properties, a nesting depth of 128) do not bound the number of values. Every JSON document the host parses (a request body, a verb's `json` property value, a stored object) now holds at most 1,048,576 values (every scalar, array and object counts one) and at most 65,536 non-empty objects. A document over either is refused `400 invalid-input` on the data plane and the management routes, and a verb's `set`, `set-at` and `set-at-if` get `invalid-input`; the refusal names the limit. `strict_json` counts both while it parses and while it validates, so the check costs no second pass.
+D6's size bounds (the 1 MiB object cap, 1024 properties, a nesting depth of 64) do not bound the number of values. Every JSON document the host parses (a request body, a verb's `json` property value, a stored object) holds at most 1,048,576 values (every scalar, array and object counts one) and at most 65,536 non-empty objects. A document over either is refused `400 invalid-input` on the data plane and the management routes, and a verb's `set`, `set-at` and `set-at-if` get `invalid-input`; the refusal names the limit. `strict_json` counts both while it parses and while it validates, so the check costs no second pass.
 
 The numbers: the value ceiling is twice the 524,288 values a 1 MiB array of single-digit numbers holds, the most a flat array can reach under the byte cap, with a 2x margin. The object ceiling allows 16 bytes of a 1 MiB document per non-empty object, which a realistic array of records stays well under. They are constants, not configuration.
 
@@ -357,7 +356,7 @@ The `/mcp` facet's parse charge is in [ADR-0165](0165-request-body-byte-budget.m
 
 ## A limit on the parsed size of an object and of a verb's declarations (restactd#2360)
 
-The byte cap and the count ceilings do not bound what a document takes in memory once parsed, which depends on how its values are shaped. One object now also has a limit of 24 MiB parsed, over its merged properties. The host computes an estimate of the parsed size in the same walk that counts values, and every write path that runs the object-size check refuses a write whose result is over it: `413` `object-too-large`. The count ceilings are reported first and stay. A stored object already over the limit stays readable, refuses a write that leaves it over and accepts one that brings it under. A seed over it refuses boot.
+The byte cap and the count ceilings do not bound what a document takes in memory once parsed, which depends on how its values are shaped. One object also has a limit of 24 MiB parsed, over its merged properties. The host computes an estimate of the parsed size in the same walk that counts values, and every write path that runs the object-size check refuses a write whose result is over it: `413` `object-too-large`. The count ceilings are reported first and stay. A stored object already over the limit stays readable, refuses a write that leaves it over and accepts one that brings it under. A seed over it refuses boot.
 
 The estimate is not a measurement. The allocator can keep the buffers an array outgrows while it is parsed, so a process can hold more than the estimate.
 

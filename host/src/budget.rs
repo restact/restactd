@@ -1053,8 +1053,7 @@ fn birth_row(
 /// entry. `nextLedgerSeq` is NOT rolled back — the sequence is consumed,
 /// never reused.
 ///
-/// n-1/n-3, corrected by r-1/r-5 (fix round 4): the
-/// SAME three arms as [`reconcile_totals`], decided from one read of
+/// The SAME three arms as [`reconcile_totals`], decided from one read of
 /// `totals`, never from the row, and pruning `foldedReservations` first
 /// (r-4 — every totals-CAS writer prunes):
 /// 1. `openReservations[seq]` present (the `still_open` guard survives

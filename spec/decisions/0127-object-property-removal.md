@@ -418,7 +418,7 @@ The tests are `object_remove_tests.rs` (the verb tier) and `put_null_tests.rs` (
 
 ## References
 
-- restactd #197, #612 (fixed by PR #615), #625; the restact-specs non-reader rule (§Refusing a
+- restactd #197, #612 (fixed by PR #615), #625; the restact/restact non-reader rule (§Refusing a
   caller who may not read), §WIT contract and Objects draft §Declared Data Properties
 - ADR-0023, 0031, 0033, 0037, 0039, 0046, 0061, 0062, 0064, 0072, 0085, 0087, 0094, 0095, 0099,
   0111, 0112, 0116 and 0120, linked where the text cites them
