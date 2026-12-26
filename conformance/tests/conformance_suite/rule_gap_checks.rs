@@ -1,0 +1,401 @@
+//! Checks for stated rules, each run against a stub that keeps the rule and against stubs that differ from it in one
+//! fault.
+
+use crate::stub::{self, dummy_fixture, run_conformance, serve, Reply, Req};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+const METH: &str = "CORE/METH-09";
+const LIST: &str = "OPT/OBJLIST-PREFIX-02";
+const QUERY: &str = "OPT/OBJQUERY-PREFIX-02";
+const CONNECTORS: &str = "OPT/SECRETS-LISTS-CONNECTORS";
+const VERIFIERS: &str = "OPT/SECRETS-LISTS-VERIFIERS";
+const MCP: &str = "OPT/MCP-RESULT-UNDECLARED";
+const MOUNT: &str = "ws/1/secrets/conf";
+
+/// The runner over `only`, with no setup and two signed-in subjects. `extra` sets further variables.
+fn run(srv: &stub::Stub, only: &str, extra: &[(&str, &str)]) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let wc = dummy_fixture(dir.path(), "wc.wasm");
+    let mut env = vec![
+        ("RESTACT_CONFORMANCE_NO_SETUP", "1"),
+        ("RESTACT_CONFORMANCE_ONLY", only),
+        ("RESTACT_CONFORMANCE_TOKEN", "alice-tok"),
+        ("RESTACT_TOKEN_ALICE", "alice-tok"),
+        ("RESTACT_TOKEN_BOB", "bob-tok"),
+        ("RESTACT_FIX_WC", wc.as_str()),
+    ];
+    env.extend_from_slice(extra);
+    run_conformance(&srv.base, &env)
+}
+
+#[track_caller]
+fn assert_pass(rep: &stub::Report, id: &str, mode: &str) {
+    assert_eq!(rep.tag(id), "PASS", "{mode}: {}", rep.dump());
+}
+
+#[track_caller]
+fn assert_fail(rep: &stub::Report, id: &str, words: &str, mode: &str) {
+    assert_eq!(rep.tag(id), "FAIL", "{mode}: {}", rep.dump());
+    assert!(rep.detail(id).contains(words), "{mode}: the detail must say '{words}': {}", rep.dump());
+}
+
+#[track_caller]
+fn assert_skip(rep: &stub::Report, id: &str, words: &str) {
+    assert_eq!(rep.tag(id), "SKIP", "{}", rep.dump());
+    assert!(rep.detail(id).contains(words), "the skip must say '{words}': {}", rep.dump());
+}
+
+fn doc(features: &[&str], verbs: Vec<Value>) -> Value {
+    let mut service = json!({"version": "0.1", "consistency": "conditional", "defaultCapabilities": {},
+        "features": features});
+    if features.contains(&"source-languages") {
+        service["acceptedSourceLanguages"] = json!(["text/javascript"]);
+    }
+    json!({"service": service, "verbs": verbs})
+}
+
+fn problem(status: u16, code: &str) -> Reply {
+    Reply {
+        content_type: "application/problem+json",
+        ..Reply::json(status, json!({"title": "refused", "status": status, "restact_code": code}))
+    }
+}
+
+// ---- other methods on a verb address -----------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Method {
+    Compliant,
+    /// Advertises `verb-not-deployed` and answers that code where no verb is.
+    AbsentCode,
+    RunsPut,
+    WrongCode,
+    NoAllow,
+    AbsentIs405,
+    UnadvertisedAbsentCode,
+    /// Refuses a `PUT` and stores its content as the verb anyway.
+    Replaces,
+}
+
+fn method_stub(mode: Method) -> stub::Stub {
+    let replaced = Mutex::new(false);
+    serve(move |req: &Req| {
+        if req.path() == "/.well-known/restact" {
+            let features: &[&str] = if mode == Method::AbsentCode { &["verb-not-deployed"] } else { &[] };
+            return Reply::json(200, doc(features, vec![]));
+        }
+        let allow = |r: Reply| if mode == Method::NoAllow { r } else { r.with_header("allow", "GET, OPTIONS") };
+        match (req.method.as_str(), req.path()) {
+            ("GET", "/act/conf:wc") => {
+                Reply::json(200, json!(if *replaced.lock().unwrap() { "replaced" } else { "3" }))
+            }
+            (_, "/act/no:such") => match mode {
+                Method::AbsentIs405 => allow(problem(405, "method-not-allowed")),
+                Method::AbsentCode | Method::UnadvertisedAbsentCode => problem(404, "verb-not-deployed"),
+                _ => problem(404, "not-found"),
+            },
+            ("PUT", "/act/conf:wc") if mode == Method::RunsPut => Reply::json(200, json!("ran")),
+            (method, "/act/conf:wc" | "/act/conf:run") => {
+                if method == "PUT" && mode == Method::Replaces {
+                    *replaced.lock().unwrap() = true;
+                }
+                let code = if mode == Method::WrongCode { "invalid-input" } else { "method-not-allowed" };
+                allow(problem(405, code))
+            }
+            _ => problem(404, "not-found"),
+        }
+    })
+}
+
+#[test]
+fn other_methods_on_a_verb_address() {
+    for mode in [Method::Compliant, Method::AbsentCode] {
+        assert_pass(&run(&method_stub(mode), METH, &[]), METH, &format!("{mode:?}"));
+    }
+    for (mode, words) in [
+        (Method::RunsPut, "PUT /act/conf:wc"),
+        (Method::WrongCode, "wanted restact_code 'method-not-allowed'"),
+        (Method::NoAllow, "without an Allow header"),
+        (Method::AbsentIs405, "where no verb is"),
+        (Method::UnadvertisedAbsentCode, "wanted restact_code 'not-found'"),
+        (Method::Replaces, "conf:wc after the refusals"),
+    ] {
+        assert_fail(&run(&method_stub(mode), METH, &[]), METH, words, &format!("{mode:?}"));
+    }
+}
+
+// ---- a long prefix -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Prefix {
+    Compliant,
+    /// Refuses a prefix longer than its path limit.
+    Refuses,
+    /// Drops a prefix longer than its path limit and answers everything.
+    Ignores,
+    /// The long prefix answers no rows under a token or cursor that never ends.
+    Cursor,
+    /// The short prefix lists nothing either.
+    ListsNothing,
+}
+
+fn prefix_stub(mode: Prefix) -> stub::Stub {
+    serve(move |req: &Req| {
+        if req.path() == "/.well-known/restact" {
+            let features = ["object-listing", "object-listing-prefix", "verb-object-query", "source-languages"];
+            return Reply::json(200, doc(&features, vec![]));
+        }
+        let (stored, prefix) = match (req.method.as_str(), req.path()) {
+            ("GET", "/act") => ("confpfxl/1", req.query("prefix").unwrap_or_default()),
+            ("GET", "/act/confqpfxltool:q") => {
+                let input: Value = serde_json::from_str(&req.query("input").unwrap()).unwrap();
+                ("confqpfxl/1", input["prefix"].as_str().unwrap().to_string())
+            }
+            ("PUT", _) => return Reply::empty(204),
+            ("POST", "/act/modules") => return Reply::json(201, json!({})),
+            _ => return problem(404, "not-found"),
+        };
+        let long = prefix.len() > 1024;
+        if long && mode == Prefix::Refuses {
+            return problem(400, "invalid-input");
+        }
+        let shown = match mode {
+            Prefix::ListsNothing => false,
+            Prefix::Ignores if long => true,
+            _ => stored.starts_with(&prefix),
+        };
+        let rows: Vec<Value> = shown.then(|| json!({"path": stored})).into_iter().collect();
+        if req.path() == "/act" {
+            Reply::json(200, json!({"objects": rows}))
+        } else {
+            let cursor = (long && mode == Prefix::Cursor).then_some("more");
+            Reply::json(200, json!({"objects": rows, "cursor": cursor}))
+        }
+    })
+}
+
+#[test]
+fn a_long_prefix() {
+    for id in [LIST, QUERY] {
+        assert_pass(&run(&prefix_stub(Prefix::Compliant), id, &[]), id, "compliant");
+        assert_fail(&run(&prefix_stub(Prefix::ListsNothing), id, &[]), id, "control", "lists nothing");
+        assert_fail(&run(&prefix_stub(Prefix::Ignores), id, &[]), id, "-byte prefix", "ignores");
+        let rep = run(&prefix_stub(Prefix::Refuses), id, &[]);
+        assert_fail(&rep, id, "-byte prefix", "refuses");
+        assert!(!rep.detail(id).contains(&"abcdefghijklmnopqrstuvwxyz012/".repeat(2)), "{}", rep.dump());
+    }
+    assert_fail(&run(&prefix_stub(Prefix::Cursor), QUERY, &[]), QUERY, "no rows and no cursor", "cursor");
+}
+
+// ---- the lists of a secret reference -----------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lists {
+    Compliant,
+    ShowsDefault,
+    ShowsInherited,
+    HidesStored,
+    /// No default shows for any property.
+    NoDefaults,
+    /// Nothing is inherited.
+    NoInheritance,
+    PropsUnexposed,
+}
+
+/// Objects and declarations over the secrets mount; `member` is the list the fault is about.
+fn lists_stub(
+    mode: Lists,
+    member: &'static str,
+    features: &'static [&'static str],
+    log: Arc<Mutex<Vec<String>>>,
+) -> stub::Stub {
+    let objects: Mutex<BTreeMap<String, Map<String, Value>>> = Mutex::default();
+    let declared: Mutex<Vec<Value>> = Mutex::default();
+    serve(move |req: &Req| {
+        log.lock().unwrap().push(format!("{} {}", req.method, req.path()));
+        if req.path() == "/.well-known/restact" {
+            return Reply::json(200, doc(features, vec![]));
+        }
+        let path = stub::percent_decode(req.path().strip_prefix("/act/").unwrap_or_default());
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let mut objects = objects.lock().unwrap();
+        let mut declared = declared.lock().unwrap();
+        if path.ends_with("/props") {
+            return match req.method.as_str() {
+                "OPTIONS" if mode == Lists::PropsUnexposed => problem(404, "not-found"),
+                "OPTIONS" => Reply::empty(204).with_header("allow", "GET, PUT, OPTIONS"),
+                _ => {
+                    *declared = body["dataProperties"].as_array().cloned().unwrap_or_default();
+                    Reply::empty(204)
+                }
+            };
+        }
+        match req.method.as_str() {
+            "POST" => Reply::json(201, json!({})),
+            "DELETE" => {
+                objects.remove(&path);
+                Reply::empty(204)
+            }
+            "PUT" => {
+                let stored = objects.entry(path).or_default();
+                for (k, v) in body.as_object().unwrap() {
+                    match v {
+                        Value::Null => stored.remove(k),
+                        v => stored.insert(k.clone(), v.clone()),
+                    };
+                }
+                Reply::empty(204)
+            }
+            _ => {
+                let Some(own) = objects.get(&path) else { return problem(404, "not-found") };
+                let mut shown = own.clone();
+                if mode == Lists::HidesStored {
+                    shown.remove(member);
+                }
+                let above = path.rsplit_once('/').and_then(|(folder, _)| objects.get(folder));
+                for d in declared.iter() {
+                    let name = d["name"].as_str().unwrap().to_string();
+                    let listed = name == "connectors" || name == "verifiers";
+                    if own.contains_key(&name) {
+                        continue;
+                    }
+                    let inherited = above.and_then(|a| a.get(&name)).filter(|_| mode != Lists::NoInheritance);
+                    let value = match inherited {
+                        Some(v) => (!listed || mode == Lists::ShowsInherited).then(|| v.clone()),
+                        None => (mode != Lists::NoDefaults && (!listed || mode == Lists::ShowsDefault))
+                            .then(|| d["default"].clone()),
+                    };
+                    if let Some(v) = value {
+                        shown.insert(name, v);
+                    }
+                }
+                Reply::json(200, Value::Object(shown))
+            }
+        }
+    })
+}
+
+const MOUNTED: &[&str] = &["secrets-management", "webhook-verification", "data-properties", "source-languages"];
+
+#[test]
+fn the_lists_of_a_secret_reference() {
+    let mount = [("RESTACT_CONFORMANCE_SECRETS_PATH", MOUNT)];
+    for (id, member) in [(CONNECTORS, "connectors"), (VERIFIERS, "verifiers")] {
+        let go = |mode| {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let rep = run(&lists_stub(mode, member, MOUNTED, log.clone()), id, &mount);
+            let sent = log.lock().unwrap().clone();
+            (rep, sent)
+        };
+        let (rep, sent) = go(Lists::Compliant);
+        assert_pass(&rep, id, "compliant");
+        for start in ["DELETE /act/ws/1/secrets/conf-lists-", "DELETE /act/ws/1/secrets/%7Bid%7D:lists"] {
+            assert!(sent.iter().any(|l| l.starts_with(start)), "{start} was not sent: {sent:?}");
+        }
+        assert!(sent.contains(&"DELETE /act/ws/1/secrets".to_string()), "the folder was not removed: {sent:?}");
+        for (mode, words) in [
+            (Lists::ShowsDefault, format!("shows a declared default as `{member}`")),
+            (Lists::ShowsInherited, format!("shows an inherited value as `{member}`")),
+            (Lists::HidesStored, format!("does not show the `{member}` it stores")),
+            (Lists::NoDefaults, "control: a declared default".into()),
+            (Lists::NoInheritance, "control: an inherited value".into()),
+        ] {
+            let (rep, sent) = go(mode);
+            assert_fail(&rep, id, &words, &format!("{mode:?}"));
+            // A failed case leaves nothing on the shared mount.
+            assert!(sent.iter().any(|l| l.starts_with("DELETE /act/ws/1/secrets/conf-lists-")), "{mode:?}: {sent:?}");
+        }
+        assert_skip(&go(Lists::PropsUnexposed).0, id, "props");
+    }
+}
+
+/// Advertised features, extra variables, and what the skip says.
+type SkipCase<'a> = (&'static [&'static str], &'a [(&'a str, &'a str)], &'static str);
+
+#[test]
+fn the_lists_checks_say_what_they_miss() {
+    let mount = [("RESTACT_CONFORMANCE_SECRETS_PATH", MOUNT)];
+    let cases: [SkipCase; 4] = [
+        (&["webhook-verification", "data-properties", "source-languages"], &mount, "secrets-management"),
+        (&["secrets-management", "webhook-verification", "source-languages"], &mount, "data-properties"),
+        (&["secrets-management", "webhook-verification", "data-properties"], &mount, "JavaScript"),
+        (MOUNTED, &[], "RESTACT_CONFORMANCE_SECRETS_PATH"),
+    ];
+    for (features, env, words) in cases {
+        for id in [CONNECTORS, VERIFIERS] {
+            let srv = lists_stub(Lists::Compliant, "connectors", features, Arc::default());
+            assert_skip(&run(&srv, id, env), id, words);
+        }
+    }
+    let unverified: &[&str] = &["secrets-management", "data-properties", "source-languages"];
+    let srv = lists_stub(Lists::Compliant, "verifiers", unverified, Arc::default());
+    assert_skip(&run(&srv, VERIFIERS, &mount), VERIFIERS, "webhook-verification");
+}
+
+// ---- an MCP result with no declared type -------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Facet {
+    Compliant,
+    /// Parses the bytes of a verb that declares nothing.
+    Sniffs,
+    Reformats,
+    /// Structures nothing, a declared `application/json` result included.
+    NeverStructures,
+    OldRevisionsOnly,
+    DescriptorDefault,
+}
+
+fn mcp_stub(mode: Facet, features: &'static [&'static str]) -> stub::Stub {
+    serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+        (_, "/.well-known/restact") => {
+            let mut verb = json!({"name": "wc", "kind": "function"});
+            if mode == Facet::DescriptorDefault {
+                verb["produces"] = json!("application/json");
+            }
+            Reply::json(200, doc(features, vec![json!({"route": "conf:wc", "verb": verb})]))
+        }
+        ("POST", "/act/modules") => Reply::json(201, json!({})),
+        ("GET", _) => Reply::json(200, json!(3)),
+        ("POST", "/mcp") => {
+            if mode == Facet::OldRevisionsOnly {
+                return Reply {
+                    content_type: "text/plain",
+                    ..Reply::json(400, json!("Unsupported MCP-Protocol-Version"))
+                };
+            }
+            let call: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(req.header("mcp-protocol-version"), Some("2026-07-28"));
+            let route = call["params"]["arguments"]["route"].as_str().unwrap();
+            let declared = route != "conf:wc";
+            let text = if !declared && mode == Facet::Reformats { "3.0" } else { "3" };
+            let mut result = json!({"isError": false, "content": [{"type": "text", "text": text}]});
+            let structures = if declared { mode != Facet::NeverStructures } else { mode == Facet::Sniffs };
+            if structures {
+                result["structuredContent"] = json!(3);
+            }
+            Reply::json(200, json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+        }
+        _ => Reply::empty(204),
+    })
+}
+
+#[test]
+fn an_mcp_result_with_no_declared_type() {
+    const FACET: &[&str] = &["mcp-facet"];
+    assert_pass(&run(&mcp_stub(Facet::Compliant, FACET), MCP, &[]), MCP, "compliant");
+    for (mode, words) in [
+        (Facet::Sniffs, "declares no media type"),
+        (Facet::Reformats, "exactly the response's bytes"),
+        (Facet::NeverStructures, "control"),
+    ] {
+        assert_fail(&run(&mcp_stub(mode, FACET), MCP, &[]), MCP, words, &format!("{mode:?}"));
+    }
+    assert_skip(&run(&mcp_stub(Facet::OldRevisionsOnly, FACET), MCP, &[]), MCP, "2026-07-28");
+    assert_skip(&run(&mcp_stub(Facet::DescriptorDefault, FACET), MCP, &[]), MCP, "default media type");
+    assert_skip(&run(&mcp_stub(Facet::Compliant, &[]), MCP, &[]), MCP, "mcp-facet");
+    let missing = [("RESTACT_FIX_WC", "/nonexistent/wc.wasm")];
+    assert_skip(&run(&mcp_stub(Facet::Compliant, FACET), MCP, &missing), MCP, "RESTACT_FIX_WC");
+}
