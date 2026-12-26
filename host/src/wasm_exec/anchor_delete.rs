@@ -86,10 +86,10 @@ fn stands_between(guard: DeleteGuard, attrs: &crate::store::Attrs) -> bool {
 pub(crate) fn anchor_detail(x: &str) -> String {
     let x = crate::egress::escape_for_audit(x);
     format!(
-        "cannot delete '{x}': it is a governing anchor, and objects below it might take their policy from \
-         it. This is not retryable: resubmitting the request unchanged will not succeed. Delete those \
-         objects, give each a '$policy' of its own, or remove the 'inherit' marker from this object's \
-         '$policy' first."
+        "cannot delete '{x}': its '$policy' might decide who reaches objects below it, and deleting it could \
+         change that. This is not retryable: resubmitting the request unchanged will not succeed. Delete those \
+         objects or give each a '$policy' of its own first; if this object's '$policy' has '\"inherit\": true', \
+         removing that marker also lifts the governing-anchor rule."
     )
 }
 
