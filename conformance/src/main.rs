@@ -547,10 +547,10 @@ fn query_long_prefix(c: &Client) -> Result<(), String> {
         &[("content-type", "text/javascript")],
         Some(br#"function invoke(i){ return JSON.stringify(obj.query(JSON.parse(i))); }"#),
     )?)?;
-    let page = |prefix: &str, cursor: Option<&str>| -> Result<serde_json::Value, String> {
+    let page = |prefix: &str, cursor: Option<&serde_json::Value>| -> Result<serde_json::Value, String> {
         let mut input = serde_json::json!({"prefix": prefix, "limit": 50});
         if let Some(cursor) = cursor {
-            input["cursor"] = cursor.into();
+            input["cursor"] = cursor.clone();
         }
         let got = c.send("GET", &qin("/act/confqpfxltool:q", &input.to_string()), &[], None)?;
         if got.status == 501 && problem_code(&got) == "unsupported-feature" {
@@ -567,26 +567,35 @@ fn query_long_prefix(c: &Client) -> Result<(), String> {
     let long = long_prefix("confqpfxl/");
     let n = long.len();
     // A server that bounds the objects one call examines may answer an empty page with a cursor.
-    let mut cursor: Option<String> = None;
+    let mut cursor: Option<serde_json::Value> = None;
     for _ in 0..LISTING_PAGE_CAP {
-        let got = page(&long, cursor.as_deref()).map_err(|e| {
+        let got = page(&long, cursor.as_ref()).map_err(|e| {
+            // The bound counts objects, so a short prefix that holds none meets it too.
             if e.starts_with(UNAVAILABLE) {
-                return e;
+                return match page("confqpfxl/none/", None) {
+                    Ok(_) => format!("a {n}-byte prefix is refused where a short one that holds nothing is not"),
+                    Err(_) => e,
+                };
             }
             format!("a {n}-byte prefix must answer an empty page: {e}")
         })?;
         if !got["objects"].as_array().is_some_and(Vec::is_empty) {
             return Err(format!("a {n}-byte prefix must answer no rows: {}", truncate(&got.to_string())));
         }
-        let next = match &got["cursor"] {
-            serde_json::Value::Null => return Ok(()),
-            serde_json::Value::String(next) => next.clone(),
-            other => return Err(format!("`cursor` must be a string or null: {}", truncate(&other.to_string()))),
-        };
-        if cursor.as_ref() == Some(&next) {
-            return Err(format!("a {n}-byte prefix answers a cursor that does not advance: {}", truncate(&next)));
+        let next = &got["cursor"];
+        if next.is_null() {
+            return Ok(());
         }
-        cursor = Some(next);
+        if !next.is_object() {
+            return Err(format!("`cursor` must be an object or null: {}", truncate(&next.to_string())));
+        }
+        if cursor.as_ref() == Some(next) {
+            return Err(format!(
+                "a {n}-byte prefix answers a cursor that does not advance: {}",
+                truncate(&next.to_string())
+            ));
+        }
+        cursor = Some(next.clone());
     }
     Err(format!("{UNAVAILABLE}the query of a {n}-byte prefix did not end within {LISTING_PAGE_CAP} pages"))
 }
@@ -1812,9 +1821,12 @@ fn mcp_call_any_value(c: &Client, route: &str) -> Result<Option<serde_json::Valu
         ("mcp-name", "call_function"),
     ];
     let got = c.send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))?;
-    // Only an answer about the revision means it is not negotiated; -32020 is a header that disagrees with the body.
+    // A revision that is not negotiated gets an answer about it, or a 400 with no JSON-RPC error; -32020 is a header that
+    // disagrees with the body.
     let text = got.body.to_ascii_lowercase().replace("protocol-version", "protocol version");
-    let refused = text.contains("-32022") || (text.contains("protocol version") && !text.contains("-32020"));
+    let refused = text.contains("-32022")
+        || (text.contains("protocol version") && !text.contains("-32020"))
+        || (got.status == 400 && json_of(&got)["error"]["code"].is_null());
     match mcp_tool_result(&got) {
         Ok(v) => Ok(Some(v)),
         Err(_) if refused => Ok(None),
@@ -16176,9 +16188,11 @@ fn secrets_list_unstored(c: &Client, ah: &str, base: &str, member: &str) -> Resu
     let auth = [("authorization", ah)];
     let folder_uri = format!("/act/{folder}");
     // Read before the deploy, which may create the folder's object. A stored one is the operator's: left alone.
-    if c.send("GET", &folder_uri, &auth, None)?.status != 404 {
+    let above = c.send("GET", &folder_uri, &auth, None)?;
+    if above.status == 200 {
         return Err(format!("{UNAVAILABLE}{folder} already holds an object, which this check would change"));
     }
+    status(&above, 404).map_err(|e| format!("control: GET {folder_uri}: {e}"))?;
     deploy_js_as(c, ah, &carrier, br#"function invoke(i){ return "{}"; }"#)?;
     let res = (|| {
         props_exposed_as(c, ah, &carrier, &["PUT"])?;

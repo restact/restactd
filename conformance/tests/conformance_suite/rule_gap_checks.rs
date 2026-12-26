@@ -150,8 +150,12 @@ enum Prefix {
     Bounded,
     /// As `Bounded`, with a row on the last page.
     BoundedThenRow,
-    /// Examines no more objects than its bound in one query.
+    /// Examines no more objects than its bound in one query, whatever the prefix.
     TooMany,
+    /// Refuses only a long prefix, with the code of an examination bound.
+    LongUnsupported,
+    /// Throttles the listing of a long prefix.
+    Throttles,
     /// The short prefix lists nothing either.
     ListsNothing,
 }
@@ -167,7 +171,7 @@ fn prefix_stub(mode: Prefix) -> stub::Stub {
             ("GET", "/act") => ("confpfxl/1", req.query("prefix").unwrap_or_default()),
             ("GET", "/act/confqpfxltool:q") => {
                 let input: Value = serde_json::from_str(&req.query("input").unwrap()).unwrap();
-                resumed = input["cursor"] == "more";
+                resumed = input["cursor"] == json!({"orderValue": "t", "path": ""});
                 ("confqpfxl/1", input["prefix"].as_str().unwrap().to_string())
             }
             ("PUT", _) => return Reply::empty(204),
@@ -178,6 +182,10 @@ fn prefix_stub(mode: Prefix) -> stub::Stub {
         if long && mode == Prefix::Refuses {
             return problem(400, "invalid-input");
         }
+        if long && mode == Prefix::Throttles {
+            return problem(429, "quota").with_header("retry-after", "0");
+        }
+        let none = !stored.starts_with(&prefix);
         let shown = match mode {
             Prefix::ListsNothing => false,
             Prefix::Ignores if long => true,
@@ -187,7 +195,7 @@ fn prefix_stub(mode: Prefix) -> stub::Stub {
         let rows: Vec<Value> = shown.then(|| json!({"path": stored})).into_iter().collect();
         if req.path() == "/act" {
             Reply::json(200, json!({"objects": rows}))
-        } else if long && mode == Prefix::TooMany {
+        } else if (none && mode == Prefix::TooMany) || (long && mode == Prefix::LongUnsupported) {
             problem(501, "unsupported-feature")
         } else {
             let more = match mode {
@@ -195,7 +203,7 @@ fn prefix_stub(mode: Prefix) -> stub::Stub {
                 Prefix::Bounded | Prefix::BoundedThenRow => long && !resumed,
                 _ => false,
             };
-            let cursor = more.then_some("more");
+            let cursor = more.then(|| json!({"orderValue": "t", "path": ""}));
             Reply::json(200, json!({"objects": rows, "cursor": cursor}))
         }
     })
@@ -215,6 +223,11 @@ fn a_long_prefix() {
     assert_pass(&run(&prefix_stub(Prefix::Bounded), QUERY, &[]), QUERY, "bounded");
     assert_fail(&run(&prefix_stub(Prefix::BoundedThenRow), QUERY, &[]), QUERY, "no rows", "bounded, then a row");
     assert_skip(&run(&prefix_stub(Prefix::TooMany), QUERY, &[]), QUERY, "does not examine");
+    let rep = run(&prefix_stub(Prefix::LongUnsupported), QUERY, &[]);
+    assert_fail(&rep, QUERY, "where a short one", "long refused as unsupported");
+    let rep = run(&prefix_stub(Prefix::Throttles), LIST, &[]);
+    assert_skip(&rep, LIST, "throttled");
+    assert!(!rep.detail(LIST).contains("abcdefghijklmnopqrstuvwxyz012/"), "{}", rep.dump());
 }
 
 // ---- the lists of a secret reference -----------------------------------------------------------
@@ -232,6 +245,15 @@ enum Lists {
     PropsUnexposed,
     /// The folder of the reference already holds an object.
     FolderStored,
+}
+
+/// `verifiers` holds the JSON text of an array of objects with `route` and `owner`.
+fn assert_verifiers(v: &Value) {
+    let list: Vec<BTreeMap<String, String>> = serde_json::from_str(v.as_str().unwrap()).unwrap();
+    assert!(!list.is_empty());
+    for entry in list {
+        assert_eq!(entry.keys().collect::<Vec<_>>(), ["owner", "route"]);
+    }
 }
 
 /// Objects and declarations over the secrets mount; `member` is the list the fault is about.
@@ -262,6 +284,9 @@ fn lists_stub(
                 "OPTIONS" => Reply::empty(204).with_header("allow", "GET, PUT, OPTIONS"),
                 _ => {
                     *declared = body["dataProperties"].as_array().cloned().unwrap_or_default();
+                    for d in declared.iter().filter(|d| d["name"] == "verifiers") {
+                        assert_verifiers(&d["default"]);
+                    }
                     Reply::empty(204)
                 }
             };
@@ -275,6 +300,9 @@ fn lists_stub(
             "PUT" => {
                 let stored = objects.entry(path).or_default();
                 for (k, v) in body.as_object().unwrap() {
+                    if k == "verifiers" {
+                        assert_verifiers(v);
+                    }
                     match v {
                         Value::Null => stored.remove(k),
                         v => stored.insert(k.clone(), v.clone()),
@@ -390,11 +418,12 @@ fn the_lists_checks_say_what_they_miss() {
         let srv = lists_stub(Lists::ShowsDefault, "connectors", unlisted, Arc::default());
         assert_skip(&run(&srv, id, &mount), id, "webhook-verification");
     }
-    // One of the features that read the list is enough, whichever it is.
-    let egress: &[&str] =
-        &["secrets-management", "mediated-egress", "data-properties", "property-inheritance", "source-languages"];
-    let srv = lists_stub(Lists::Compliant, "connectors", egress, Arc::default());
-    assert_pass(&run(&srv, CONNECTORS, &mount), CONNECTORS, "mediated-egress");
+    // Each feature that reads the list is enough by itself.
+    for feature in ["mediated-egress", "llm-connector", "webhook-connector", "webhook-verification"] {
+        let features = [unlisted, &[feature]].concat().leak();
+        let srv = lists_stub(Lists::Compliant, "connectors", features, Arc::default());
+        assert_pass(&run(&srv, CONNECTORS, &mount), CONNECTORS, feature);
+    }
 }
 
 // ---- an MCP result with no declared type -------------------------------------------------------
@@ -408,6 +437,10 @@ enum Facet {
     /// Structures nothing, a declared `application/json` result included.
     NeverStructures,
     OldRevisionsOnly,
+    /// A `400` with no content.
+    EmptyRefusal,
+    /// The error code for a revision that is not offered, without naming it in words.
+    RevisionCode,
     /// A `400` that is not about the revision.
     BadRequest,
     /// A `400` for a revision header that disagrees with the body.
@@ -433,7 +466,11 @@ fn mcp_stub(mode: Facet, features: &'static [&'static str]) -> stub::Stub {
                     ..Reply::json(400, json!("Unsupported MCP-Protocol-Version"))
                 };
             }
+            if mode == Facet::EmptyRefusal {
+                return Reply::empty(400);
+            }
             let refusal = match mode {
+                Facet::RevisionCode => Some((-32022, "Unsupported")),
                 Facet::BadRequest => Some((-32600, "Invalid Request")),
                 Facet::HeaderMismatch => Some((-32020, "MCP-Protocol-Version does not match the body")),
                 _ => None,
@@ -471,7 +508,9 @@ fn an_mcp_result_with_no_declared_type() {
     ] {
         assert_fail(&run(&mcp_stub(mode, FACET), MCP, &[]), MCP, words, &format!("{mode:?}"));
     }
-    assert_skip(&run(&mcp_stub(Facet::OldRevisionsOnly, FACET), MCP, &[]), MCP, "2026-07-28");
+    for mode in [Facet::OldRevisionsOnly, Facet::EmptyRefusal, Facet::RevisionCode] {
+        assert_skip(&run(&mcp_stub(mode, FACET), MCP, &[]), MCP, "2026-07-28");
+    }
     assert_skip(&run(&mcp_stub(Facet::DescriptorDefault, FACET), MCP, &[]), MCP, "default media type");
     assert_skip(&run(&mcp_stub(Facet::Compliant, &[]), MCP, &[]), MCP, "mcp-facet");
     let missing = [("RESTACT_FIX_WC", "/nonexistent/wc.wasm")];
