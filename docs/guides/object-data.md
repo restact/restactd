@@ -156,14 +156,14 @@ To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). 
 
 ### Accessor verbs and privacy
 
-A `get` or `list` accessor changes what `GET /act/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /act` listing, event subscriptions and `?meta=` still read under the object's own `$policy` and property ACLs, and an object with no `$policy` is readable by everyone. To keep every note private, start the host with [`RESTACT_POLICY_INHERITANCE=1`](../configuration.md) and mark the parent as an anchor with `"inherit": true`, then deploy the accessor:
+A `get` or `list` accessor changes what `GET /act/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /act` listing, event subscriptions and `?meta=` still read under the object's effective `$policy` and property ACLs, and an object with no `$policy` of its own and no anchor above it is readable by everyone. To keep every note private, start the host with [`RESTACT_POLICY_INHERITANCE=1`](../configuration.md) and mark the parent as an anchor with `"inherit": true`, then deploy the accessor:
 
 ```sh
 echo '{"$policy":{"read":["owner"],"write":["owner"],"inherit":true}}' | restact put notes --content-type application/json
 restact deploy get.js --verb 'notes/{id}:get' --kind function
 ```
 
-Here `owner` is the owner of `notes`, for every note below it that has no `$policy` of its own. Without the variable or the marker, the policy covers only `notes` itself and `notes/1` stays readable by everyone, unless each note carries its own `$policy`.
+Here `owner` is the owner of `notes`, for every note below it that has no `$policy` of its own. Without the variable or the marker, the policy covers only `notes` itself and `notes/1` stays readable by everyone, unless each note carries a `$policy` of its own that restricts `read`.
 
 If the accessor's `execute` is narrower than the read it fronts, the deploy prints a `warning:` line. See [HTTP API](../http-api.md#deploy-a-verb).
 

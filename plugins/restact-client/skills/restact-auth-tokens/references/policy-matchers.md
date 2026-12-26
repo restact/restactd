@@ -2,7 +2,8 @@
 
 Verb policies, per-property ACLs, and object `$policy` all use the same
 **canonical subject matchers**. Each policy action is an OR-list (any match
-grants); a single matcher may be written as a bare string.
+grants). In a verb policy a single matcher may be a bare string; an object
+`$policy` and a property ACL take arrays only (`"read": ["owner"]`), else `400`.
 
 | Matcher | Grants when… | Token claim it reads |
 |---|---|---|
