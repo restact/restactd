@@ -57,8 +57,8 @@ state the delete was decided on.
 - **Form.** The set is the `ReadAtom` normalization ADR-0149 already uses (`policy::read_atoms` over
   the effective policy's owner and context attributes): `Everyone`, `Anon`, `Sub`, `Role`, `Group`,
   `Scope`, `Claim`. The `owner` matcher becomes `Sub(owner)`, or `Anon` for the anonymous owner.
-  `prop:<name>` becomes `Sub(value)` when the governing record's stored value is a string, and
-  nothing otherwise. `readers:` and unparseable matchers become nothing. The set is sorted and
+  `prop:<name>` becomes `Sub(value)` when the governing record's stored value is a string, one `Sub`
+  for each text element when it is a list, and nothing otherwise. `readers:` and unparseable matchers become nothing. The set is sorted and
   deduplicated, and any `Everyone` collapses it to `[Everyone]`.
 - **Admission.** A principal is admitted when some atom admits it: `Everyone` admits all; `Anon`
   admits a principal with no subject; `Sub(s)` admits subject `s`; the others test the principal's

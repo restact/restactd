@@ -32,6 +32,8 @@ internally inconsistent: §Object data said a declared member "additionally" fol
   passes today: if `O` has a recorded `$owner`, `O`'s EFFECTIVE `$policy.write` (own, else the
   governing anchor's, else default) must admit `P`; an existing object with no `$owner` and a write
   that creates `O` pass here (first-writer-owns and the creation gate decide).
+  A verb is refused besides when `n` is a member list that `O`'s own `$policy` names
+  ([ADR-0042](0042-per-instance-prop-matcher.md)).
 - **D2 — Read.** `P` may read `n` iff `O`'s effective `$policy.read` and `acl.read` both admit `P`; a
   denial reads as absent. `get-at`'s `shared` arm gains the addressed object's read gate.
 - **D3 — Order and errors.** Object grant, then ACL, then `final`. Each denial is `403 forbidden`, and

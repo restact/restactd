@@ -14,7 +14,7 @@ grants). In a verb policy a single matcher may be a bare string; an object
 | `group:<g>` | caller is in the group (feature `caller-groups`) | `groups` (array) |
 | `scope:<s>` | caller's token carries the scope | `scope` (space-separated) |
 | `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
-| `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. Use `obj.setSubject(name)` to store the real subject. On a pairwise host, outside the verb owner's own chain this requires `identity:disclose` on a non-delegated credential. The default `caller.subject()` is pairwise. |
+| `prop:<name>` | caller's subject equals THIS object's `<name>` property value, or one text element of it when it is a list (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. Use `obj.setSubject(name)` to store the real subject. On a pairwise host, outside the verb owner's own chain this requires `identity:disclose` on a non-delegated credential. The default `caller.subject()` is pairwise. |
 | `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /act/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
 
 ## Verb policy (`GET`/`PUT /act/<obj>:<verb>/policy`)
@@ -68,6 +68,24 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   out is `400`. `owner` there is the object's owner, not the anchor's.
 - `$owner` is separate and **fixed**: it can only restate the current owner
   (a no-op); any other value or caller is `403`. Lend access with `$policy`. An operator can recover ownership via `POST /admin/reown` (`RESTACT_ADMIN_REOWN`).
+
+## A member list (`prop:<name>` over a list)
+
+```sh
+curl -gsS -X PUT -H 'Content-Type: application/json' \
+  --data-binary '{"$policy":{"inherit":true,"read":["owner","prop:members"],"write":["owner"]},"members":["ana","ben"]}' "$BASE/act/teams/red"
+```
+
+- An entry is a real subject, compared exactly. `group:team` in the list is a
+  person spelled that way, not a group, and `anonymous` admits no one.
+- With `"inherit": true` the list covers everything below that has no `$policy`
+  of its own. Removing a name counts at the next request.
+- **Whoever may write the list decides who gets in.** If `write` admits more
+  people than should manage members, declare the property in a verb's `props`
+  with a narrower rule: `"acl": {"write": ["owner", "prop:keeper"]}`.
+- A verb cannot change the list (`403` `forbidden`), the owner's own verbs
+  included. Use `PUT` with `If-Match`; after a `412`, read again and retry.
+- Changing a list that `read` names ends the replay of earlier events.
 
 ## Per-property ACLs (feature `data-properties`)
 

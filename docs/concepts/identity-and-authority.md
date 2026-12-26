@@ -113,7 +113,7 @@ Verbs, individual object properties and whole objects each carry an access polic
 | `group:<g>` | principals in a group |
 | `scope:<s>` | principals whose token carries an OAuth scope |
 | `claim:<k>=<v>` | principals whose token has that claim value |
-| `prop:<name>` | the subject stored in the named property of the object (object policies and property ACLs; admits no one on an object with no data) |
+| `prop:<name>` | each subject the named property of the object names: one name, or a list of names (object policies and property ACLs; admits no one on an object with no data) |
 | `readers:<path>` | whoever may read the object at `<path>`, checked live (verb policies only) |
 
 A new verb defaults to `owner` for `execute`, `read` and `write`. The deployer can share

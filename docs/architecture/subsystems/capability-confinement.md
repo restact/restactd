@@ -79,6 +79,10 @@ admits, refuses or could not tell (`policy::Decision`): the last is a store read
 admission, and is answered `503` when no other matcher admits. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
 
+**A verb changes no member list (ADR-0042).** A `prop:` property may hold a list of names. Where the object's own
+`$policy` names it, `host/src/wasm_exec/member_list.rs` refuses every verb-tier write or removal, at the call and again
+under the object's lock at commit; the data plane, seeds and the host's own rows do not meet the check.
+
 **Identity is per frame and pairwise by default (ADR-0173).** The ambient `identity` interface answers from the
 frame's runs-as subject and the verb OWNER: `identity::Host` (in `host/src/wasm_exec.rs`; `host/src/identity.rs` holds the derivation, key id and settings) returns an HMAC-SHA-256 name, the
 same for every verb of one owner, unless the operator discloses (`RESTACT_IDENTITY_DISCLOSE_REAL`, feature

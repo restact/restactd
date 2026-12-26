@@ -376,6 +376,10 @@ To record the real subject for a `prop:` matcher, use `object::set_subject(name)
 the subject of the principal the verb runs as. It returns no subject, but anyone with read
 access to the property can then read the real value.
 
+The property may also hold a list of names, and `prop:` then admits everyone on it. No verb changes such a list where the
+object's own `$policy` names the property: every write or removal of it, or a write that would put a list there, is
+`forbidden`, whoever calls the verb. A client changes the list with a `PUT` of the object.
+
 - An anonymous principal has no subject to store: the call is refused, and for an object the caller may not read it
   answers as for an absent one.
 - On a pairwise host, the caller needs the `identity:disclose` scope on a non-delegated

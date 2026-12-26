@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  A prop:<name> subject matcher admits the principal whose subject equals the value of THIS object's stored <name> attribute (fail closed: missing attribute, anonymous or no instance context never match). Valid in property ACLs and object $policy; rejected 400 in verb policy. Feature prop-matchers.
+  A prop:<name> matcher admits the principal whose subject equals THIS object's stored <name> value, or one text element of it when it is a list (missing attribute, anonymous or no instance never match). Valid in property ACLs and object $policy; 400 in verb policy. A verb may not change a list that the object's own $policy names. Feature prop-matchers.
 ---
 # ADR-0042 — Per-instance `prop:<name>` subject matcher
 
@@ -25,7 +25,7 @@ authenticated users.
 ## Decision
 
 Add one matcher: **`prop:<name>`** — admits a principal whose **subject equals the exact value** of
-THIS concrete object's stored `<name>` attribute.
+THIS concrete object's stored `<name>` attribute, or one element of it when the value is a list.
 
 ```json
 [{"name":"body","acl":{"read":["prop:for","owner"],"write":["owner"]}}]
@@ -34,13 +34,20 @@ THIS concrete object's stored `<name>` attribute.
 declared once on `mail/{id}` makes each letter's `body` host-hidden from everyone but that letter's
 own `for` addressee (plus the owner, by the OR-list).
 
+A list lets somebody other than the owner look after the members. With
+`{"$policy":{"read":["prop:members","owner"],"write":["owner","prop:keeper"]}}` on a folder that carries
+`inherit`, the subject in `keeper` adds and removes people in `members` without any right over the
+`$policy` itself.
+
 ### Semantics (fail closed)
 
-- **Exact, single-value subject match.** The stored value is one subject string; no list splitting,
-  no globbing, no nested matcher evaluation. Multi-recipient is future work (a `props:` list-valued
-  variant could be added additively).
+- **Exact subject match.** A text value names one subject. A list names the subject of each of its text
+  elements; any other element names nobody, a list inside the list included, and so does a value that is
+  neither text nor a list. No globbing, and no matcher is read out of the value: `group:team` in a list is
+  a subject spelled that way and not a group. A list has no length limit of its own; the object's size
+  limit bounds it.
 - **Missing attribute → no match. Anonymous principal → no match.** (An anonymous caller has no
-  subject to compare; a value of `"anonymous"` therefore admits no one.)
+  subject to compare; the name `anonymous`, alone or in a list, therefore admits no one.)
 - **No instance context → no match.** Evaluation requires the concrete object's instance attribute
   map. The context-free `Subject::matches` (kept for call sites without an instance) treats `prop:`
   exactly like `Never`.
@@ -56,6 +63,25 @@ own `for` addressee (plus the owner, by the OR-list).
   (`parse_action`) — a verb may be unbound or pattern-bound, so there is no instance to resolve
   against. Defense in depth: if a `prop:` token ever reaches a verb-policy evaluation through the
   lenient persisted path, it evaluates as no-match.
+
+### A verb changes no member list
+
+A verb runs with its caller's authority. Code that somebody else wrote could add a name to a member list
+whenever a person who may write that list calls it, and the name would keep its access after the call. So
+where the object's own `$policy` names a property with `prop:<name>`, no verb changes that property while
+the stored value or the value written is a list: `set`, `set-at`, `set-at-if`, `set-subject`,
+`set-subject-at`, `remove` and `remove-at` fail with `forbidden`, and the detail says to change the list
+with a `PUT`. The rule holds for every caller, the object's owner included, and for a native verb.
+
+- The check follows the authority the write needs, and comes before `final`. It is judged at the call and
+  again under the object's lock when the write is committed, in both executor modes.
+- A single name stays writable: a property that holds one name or none may be given one name, which is what
+  `set-subject` is for. A verb that its caller lets write such a property can therefore name another person
+  in the place of the first. Declare the property `final`, or owner-writable, where that matters.
+- A list that only a per-property ACL names is not covered: such an ACL narrows and never admits anybody
+  whom the `$policy` does not ([ADR-0112](0112-property-acl-only-narrows.md)).
+- An object whose `PUT` an accessor verb serves has no way left to change such a list. Keep the list on a
+  folder above it, which governs the object through `inherit` ([ADR-0062](0062-prefix-inherited-object-policy.md)).
 
 ### Which attribute map
 
@@ -82,8 +108,8 @@ Advertised as feature **`prop-matchers`**; the x-restact `subjectMatcher` patter
 - The capability path (C1) keeps parity: `buffered_prop_read`/`write_check` apply the same
   per-instance decision, so a verb cannot be used to bypass the addressee gate.
 - A `prop:`-gated property's *ACL input* (`for`) is itself an ordinary property: whoever its own
-  write ACL admits (and the object grant allows, ADR-0112) can re-address the letter. Declarations
+  write ACL admits (and the object grant allows, ADR-0112) decides whom it names, one person or a list. Declarations
   should make the naming property `final` or owner-writable when re-addressing matters.
-- Evaluation stays O(list length): the attrs map is already loaded at every site; no extra I/O —
+- Evaluation stays linear in the matcher list and the member lists it names: the attrs map is already loaded at every site; no extra I/O —
   except the one `get-at` shared-branch read noted above.
 - Coverage: `policy.rs` unit tests, the capability-path and HTTP end-to-end tests, conformance `ACL/PROP-MATCHER` gated on `prop-matchers`.
