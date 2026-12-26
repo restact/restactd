@@ -257,6 +257,8 @@ pub(crate) mod payload_too_large_tests;
 #[cfg(test)]
 pub(crate) mod publish_integrity_tests;
 #[cfg(test)]
+mod read_set_filter_tests;
+#[cfg(test)]
 pub(crate) mod registration_blocking_tests;
 pub(crate) mod registration_churn_tests;
 #[cfg(test)]
