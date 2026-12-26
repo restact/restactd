@@ -76,7 +76,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   checks, and ADR-0046's atomic commit (`persist_atomic` in `wasm_exec.rs`: under
   `RESTACT_CONSISTENCY=atomic-invocation`, foreign `set-at` writes buffer into `ObjData.foreign`
   and the whole write set commits together under sorted per-key locks — all-or-nothing). **The capability never exceeds caller authority (C1):** the bound `get`/`set`
-  resolve through `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` and `get-at` through
+  resolve through `ExecCtx::bound_read_allowed` + `buffered_prop_read_checked`/`buffered_prop_write_check` and `get-at` through
   `object_get_at`, all of which apply the SAME whole-object `$policy` gate (`object_read_allowed` /
   `object_policy_from_attrs`) and resolve each property's ACL **registry-wide** against the OBJECT's
   `$owner` — identical to `read_object_checked`/`write_object_props_as` — so a verb bound to a foreign object can

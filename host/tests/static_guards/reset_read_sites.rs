@@ -103,8 +103,14 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec/data.rs", function: "inherit_candidate", calls: &["resolve_property"], why: VERB },
     Reviewed {
         file: "wasm_exec/data.rs",
+        function: "bound_read_allowed",
+        calls: &["object_read_allowed_checked"],
+        why: VERB,
+    },
+    Reviewed {
+        file: "wasm_exec/data.rs",
         function: "buffered_prop_read_checked",
-        calls: &["object_read_allowed_checked", "resolve_property"],
+        calls: &["resolve_property"],
         why: VERB,
     },
     Reviewed {
