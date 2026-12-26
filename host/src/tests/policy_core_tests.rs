@@ -127,10 +127,10 @@ fn a_valid_policy_is_stored_canonical() {
         let path = format!("{}/canon", r.tag);
         let loose = r#"{ "inherit": false, "write": ["owner"], "read": ["sub:alice"] }"#;
         r.route.object_put(&path, &who("alice"), policy(loose)).expect("create");
-        let want = r#"{"read":["sub:alice"],"write":["owner"],"delete":[]}"#;
+        let want = r#"{"read":["sub:alice"],"write":["owner"]}"#;
         assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(want), "[{}]", r.name);
         r.route.object_put(&path, &who("alice"), policy(r#"{"read":["public"],"inherit":true}"#)).expect("update");
-        let want = r#"{"read":["public"],"write":[],"delete":[],"inherit":true}"#;
+        let want = r#"{"read":["public"],"inherit":true}"#;
         assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(want), "[{}]", r.name);
     });
 }
@@ -214,22 +214,55 @@ fn an_array_policy_is_refused_on_the_data_plane() {
 }
 
 #[test]
-fn an_empty_object_is_a_policy_and_null_is_not_one() {
+fn an_empty_policy_is_refused_and_null_removes_one() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     each_rig(|r| {
         let put =
             |path: &str, body: Value| rt.block_on(call(&r.state, "PUT", &format!("/act/{path}"), None, Some(body)));
-        let empty = r#"{"read":[],"write":[],"delete":[]}"#;
         let path = format!("{}/plane", r.tag);
-        assert!(put(&path, json!({ "$policy": {}, "note": "n" })).status.is_success(), "[{}]", r.name);
-        assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(empty), "[{}]", r.name);
+        let refused = put(&path, json!({ "$policy": {}, "note": "n" }));
+        assert_eq!((refused.status.as_u16(), code(&refused)), (400, "invalid-input"), "[{}]", r.name);
+        assert!(r.stored(&path).is_empty(), "[{}] nothing is stored", r.name);
+        let public = json!({ "$policy": { "read": ["public"] }, "note": "n" });
+        assert!(put(&path, public).status.is_success(), "[{}]", r.name);
+        let stored = r#"{"read":["public"]}"#;
+        assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(stored), "[{}]", r.name);
         assert!(put(&path, json!({ "$policy": null })).status.is_success(), "[{}] null removes", r.name);
         assert_eq!(r.stored(&path).get("$policy"), None, "[{}]", r.name);
         let path = format!("{}/route", r.tag);
-        r.route.object_put(&path, &who("alice"), policy("{}")).expect("an empty object");
-        assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(empty), "[{}]", r.name);
+        let err = r.route.object_put(&path, &who("alice"), policy("{}")).expect_err("an empty object");
+        assert_eq!(err.code, "invalid-input", "[{}] {err:?}", r.name);
+        assert!(err.message.contains("read"), "[{}] {err:?}", r.name);
+        assert!(r.stored(&path).is_empty(), "[{}] nothing is stored", r.name);
         let null = Attrs::from([("$policy".to_string(), Value::Null)]);
         let err = r.route.object_put(&path, &who("alice"), null).expect_err("a null value");
         assert_eq!(err.message, "'$policy' must be a string", "[{}]", r.name);
+    });
+}
+
+#[test]
+fn a_faulty_list_is_refused_by_the_write_core_and_stores_nothing() {
+    each_rig(|r| {
+        let existing = r.private_object();
+        let before = r.stored(&existing);
+        let mut failed = Vec::new();
+        for (i, (case, rule, member)) in crate::tests::policy_list_tests::faults().into_iter().enumerate() {
+            let fresh = format!("{}/new{i}", r.tag);
+            for path in [&fresh, &existing] {
+                match r.route.object_put(path, &who("alice"), policy(&rule.to_string())) {
+                    Err(e) if e.code == "invalid-input" && e.message.contains(member) => {}
+                    Err(e) => failed.push(format!("{case}: {e:?}")),
+                    Ok(_) => failed.push(format!("{case} at {path}: stored")),
+                }
+            }
+            if !r.stored(&fresh).is_empty() {
+                failed.push(format!("{case}: created"));
+            }
+            if r.stored(&existing) != before {
+                failed.push(format!("{case}: changed"));
+                r.store.put_attrs(&existing, &before).expect("restore");
+            }
+        }
+        assert!(failed.is_empty(), "[{}] {}", r.name, failed.join("\n"));
     });
 }

@@ -21,6 +21,9 @@ use crate::InvocationError;
 
 /// Public read; bob (and the owner) may write.
 const OPEN: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"]}"#;
+/// `OPEN` for a topic anyone may publish to.
+const OPEN_TOPIC: &str =
+    r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"],"publish":["public"]}"#;
 /// `OPEN` without bob's delete.
 const SHUT: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
 const OWNER_WRITES: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
@@ -433,6 +436,10 @@ async fn rp_nothing_takes_effect_after_the_refusal() {
             for p in [&early, &late, &gone, &child, &grandchild] {
                 fx.seed(p, json!({"k":"0"}), OPEN);
             }
+            // Bob runs the verb and owns the topic, so only the earlier refusal can stop the publish.
+            let bobs: crate::store::Attrs =
+                [("k".to_string(), json!("0")), ("$owner".to_string(), json!("bob"))].into_iter().collect();
+            fx.st.store.put_attrs(&topic, &bobs).expect("store the topic object");
             let after = [
                 "set open 1".to_string(),
                 "rm k".to_string(),
@@ -787,6 +794,7 @@ async fn rp_an_http_verbs_buffered_events_are_not_sent() {
         fx.seed(&home, json!({"locked":"x"}), OPEN);
         for (verb, name, refused) in [("pubok", "open", false), ("pubno", "locked", true)] {
             let topic = fx.p(&format!("topic-{verb}"));
+            fx.seed(&topic, json!({"k":"0"}), OPEN_TOPIC);
             let src = format!(
                 r#"function invoke(i){{ publish("{topic}","before","{{}}"); var saw="ok"; try{{ obj.set("{name}","z"); }}catch(e){{ saw="caught"; }} try{{ publish("{topic}","after","{{}}"); }}catch(e){{}} return saw; }}"#
             );

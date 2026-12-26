@@ -398,9 +398,8 @@ committed write that changes such a property is an authorization change under D1
    but it costs two writes per change, which are not atomic on Fs, and one more read per walked path.
    The attribute rides the write and the walk that already happen. The side key is used only where a
    mark must outlive its object.
-3. **A policy version stamped on each event.** It costs a governance walk at every publish, because a
-   custom event's publisher does not hold the governing record. It also grows every retained event and
-   still needs the walk at replay.
+3. **A policy version stamped on each event.** It grows every retained event and still needs the governance
+   walk at replay.
 4. **Re-gating each retained event against the authority at its publish time.** The host keeps no
    history of policy states to do this with.
 5. **One host-wide floor.** It needs a single read, but any user's policy edit would cut every

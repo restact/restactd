@@ -27,6 +27,9 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   list can lag (60 s by default), so wait that long before you trust an absence. A delete `503` +
   `Retry-After: 1` is safe to repeat.
 - The body is strict: an unknown or mistyped member is `400`. `PUT`/`PATCH` on an item is `405`.
+- An operator may limit who creates a schedule or subscription (`RESTACT_REGISTRATION_ALLOW`): any other
+  caller gets `403` `forbidden`, `registering schedules and subscriptions is limited to the accounts the operator allows (RESTACT_REGISTRATION_ALLOW)`.
+  Existing registrations keep firing, and their owners can still list, read and delete them.
 - A firing's input is `{event:"schedule", schedule, target, firedAt, dueAt}`; `lastFiredAt` is absent
   until the first firing.
 - Firing survives restarts (no burst catch-up). Fires once cluster-wide on

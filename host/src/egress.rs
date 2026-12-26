@@ -2070,8 +2070,8 @@ fn validate(
     let own_policy = state.exec.object_own_policy_raw(&req.connector).map_err(|_| connector_unreadable())?;
     let policy = connector_policy(own_policy, &req.connector)?;
     // D3 again: the use-grant is the connector's own EXPLICIT `read` list. An
-    // omitted dimension resolves to the host default (public read) — not a list
-    // anyone wrote — and a capability is never granted by a default.
+    // omitted one admits the owner by default, which is not a list anyone wrote,
+    // and a capability is never granted by a default.
     if policy.read.is_empty() {
         return Err(denied(
             "read-not-explicit",
@@ -3874,8 +3874,8 @@ mod tests {
     fn a_connector_policy_cases() {
         fn a_connector_policy_with_no_explicit_read_list_is_denied() {
             // D3: the use-grant is the connector's own EXPLICIT `read` list. An
-            // omitted dimension resolves to the host default (public) — which is
-            // not a list anyone wrote, so it grants nobody this capability.
+            // omitted one admits the owner by default, which is not a list anyone
+            // wrote, so it grants nobody this capability.
             let st = state_with_connector(&[("$policy", r#"{"read":[],"write":["owner"],"delete":["owner"]}"#)]);
             refused(&st, &alice(), &req(), EGRESS_DENIED);
         }

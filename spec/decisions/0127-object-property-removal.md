@@ -206,7 +206,7 @@ rewriting `$policy` needs:
   ([ADR-0064](0064-manage-gated-anchor-policy-rewrite.md)). Removing it also ungoverns the anchor's
   descendants that have no policy of their own. On a host with governed creation, a marked anchor
   that no ancestor anchor reaches gets the governed-creation refusal below, because the removal
-  would leave it without a policy; its owner can rewrite the policy to `{}` instead.
+  would leave it without a policy; its owner can rewrite the policy without the `inherit` marker instead.
 
 The host refuses the removal where it requires an object to carry a policy of its own, because
 removal would make an object the host would not have let anyone create:

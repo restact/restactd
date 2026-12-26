@@ -144,6 +144,10 @@ On PostgreSQL, an instance-path management write whose exact key is absent scans
 
 On a fresh authenticated host, the first user to create an ungoverned collection root owns that root and can define wildcard verbs there. Other users can own individual objects below it and still invoke those verbs. Seed the roots as the operator before users arrive. See [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) and [Audit a store for ancestor claims](../operate/storage.md#audit-a-store-for-ancestor-claims) for finding claims already made.
 
+An operator can limit who creates. `RESTACT_CREATION_ALLOW` lists the accounts that may create an object where no governing anchor reaches the path, and `RESTACT_REGISTRATION_ALLOW` those that may create a schedule or a subscription. Both only refuse. A verb that runs as its caller is judged as the caller, so an unlisted account cannot create through another owner's public verb; a `runs_as=owner` verb of a listed owner can create for others. A role, group, scope or claim entry does not admit a `runs_as=owner` verb, a lifecycle hook or a firing. The startup seeds and the usage rows of an llm budget are exempt. Removing an account from the registration list does not stop its existing schedules and subscriptions.
+
+One limit stays: an unlisted account that owns a stored object no anchor governs can mark it `inherit: true` and create below it. It needs an object made before the list was set, or one made for it.
+
 ## Operator responsibilities
 
 The server cannot enforce these for you:

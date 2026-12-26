@@ -46,24 +46,34 @@ pub(crate) enum Ev {
 pub(crate) struct Chan {
     tx: Mutex<Sender<Ev>>,
     rx: Mutex<Receiver<Ev>>,
+    /// Every lock asked for since the last `drain`, a verb's snapshot locks included, for the message of a hung case.
+    asked: Mutex<Vec<String>>,
 }
 
 impl Chan {
     pub(crate) fn new() -> Arc<Chan> {
         let (tx, rx) = std::sync::mpsc::channel();
-        Arc::new(Chan { tx: Mutex::new(tx), rx: Mutex::new(rx) })
+        Arc::new(Chan { tx: Mutex::new(tx), rx: Mutex::new(rx), asked: Mutex::new(Vec::new()) })
     }
     fn send(&self, e: Ev) {
         let _ = self.tx.lock().unwrap().send(e);
     }
+    fn note(&self, asked: String) {
+        self.asked.lock().unwrap().push(asked);
+    }
     pub(crate) fn drain(&self) {
+        self.asked.lock().unwrap().clear();
         while self.rx.lock().unwrap().try_recv().is_ok() {}
     }
     /// Read events until one satisfies `want`.
     pub(crate) fn until(&self, what: &str, want: impl Fn(&Ev) -> bool) -> Ev {
         let rx = self.rx.lock().unwrap();
         loop {
-            let e = rx.recv_timeout(STEP).unwrap_or_else(|_| panic!("nothing reported while waiting for {what}"));
+            let e = rx.recv_timeout(STEP).unwrap_or_else(|_| {
+                // Copied first: a panic that holds the guard poisons it for the sides still running.
+                let asked = self.asked.lock().unwrap().clone();
+                panic!("nothing reported while waiting for {what}; locks asked for: {asked:?}")
+            });
             if want(&e) {
                 return e;
             }
@@ -133,10 +143,14 @@ impl Tap {
 
 impl Coordinator for Tap {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.chan.note(format!("snapshot {key}"));
         self.inner.lock_for(key)
     }
     fn stripe_of(&self, key: &str) -> usize {
         self.inner.stripe_of(key)
+    }
+    fn snapshot_locks_exclude_writers(&self) -> bool {
+        self.inner.snapshot_locks_exclude_writers()
     }
     fn spans_nodes(&self) -> bool {
         self.inner.spans_nodes()
@@ -155,6 +169,7 @@ impl Coordinator for Tap {
         let owned: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
         self.log.lock().unwrap().push(owned.clone());
         self.shared_log.lock().unwrap().push(shared.iter().map(|k| k.to_string()).collect());
+        self.chan.note(format!("write {owned:?}"));
         self.chan.send(Ev::Asked(owned.clone()));
         let hook = {
             let mut g = self.between.lock().unwrap();
@@ -269,16 +284,44 @@ const LOCKED: [&str; 28] = [
     "plain/kid",
 ];
 
-/// `base`, suffixed until no two of [`LOCKED`] share a stripe: a parked side would otherwise block a
-/// write on a key it never asked for, and the case would hang.
+/// Whether `root`, each of `rels` below it and the shared-state lock of each are all on separate stripes: a parked
+/// side would otherwise block a write on a key it never asked for, and the case would hang. A verb bound four levels
+/// below the root takes the root's shared-state lock when it loads its object, because the `:wide` verb declares a
+/// shared property there; a delete takes that of its object.
+pub(crate) fn on_separate_stripes<'a>(
+    coord: &dyn Coordinator,
+    root: &str,
+    rels: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let mut seen = HashSet::new();
+    std::iter::once(root.to_string()).chain(rels.into_iter().map(|rel| format!("{root}/{rel}"))).all(|path| {
+        let shared = crate::registry::shared_lock_key(&path);
+        seen.insert(coord.stripe_of(&path)) && seen.insert(coord.stripe_of(&shared))
+    })
+}
+
+/// `base`, suffixed until it and [`LOCKED`] are [`on_separate_stripes`].
 pub(crate) fn distinct_root(coord: &dyn Coordinator, base: &str) -> String {
     std::iter::once(base.to_string())
-        .chain((1..100).map(|i| format!("{base}r{i}")))
-        .find(|root| {
-            let mut seen = HashSet::from([coord.stripe_of(root)]);
-            LOCKED.iter().all(|p| seen.insert(coord.stripe_of(&format!("{root}/{p}"))))
-        })
+        .chain((1..2_000).map(|i| format!("{base}r{i}")))
+        .find(|root| on_separate_stripes(coord, root, LOCKED))
         .unwrap_or_else(|| panic!("no root near {base:?} keeps the locked paths on separate stripes"))
+}
+
+/// A verb bound four levels below the root locks the root's shared state when it loads its object, so that key counts.
+#[test]
+fn a_fixture_root_keeps_the_shared_state_lock_off_the_locked_paths() {
+    let coord = InProcessCoordinator::new(Arc::new(crate::store::MemStore::default())).expect("coordinator");
+    let shared = |root: &str| coord.stripe_of(&crate::registry::shared_lock_key(root));
+    let stripes = |root: &str| -> HashSet<usize> {
+        LOCKED.iter().map(|p| coord.stripe_of(&format!("{root}/{p}"))).chain([coord.stripe_of(root)]).collect()
+    };
+    let base = (0..50_000)
+        .map(|i| format!("base{i}"))
+        .find(|b| stripes(b).len() == LOCKED.len() + 1 && stripes(b).contains(&shared(b)))
+        .expect("a base whose shared state shares a stripe with a locked path");
+    let root = distinct_root(&coord, &base);
+    assert!(!stripes(&root).contains(&shared(&root)), "{root}: the shared state's lock is on a locked path's stripe");
 }
 
 pub(crate) fn tag() -> String {

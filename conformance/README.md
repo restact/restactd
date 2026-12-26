@@ -134,6 +134,11 @@ applies only to the table.
   property inheritance, object policy, object binding); the JavaScript and Python tiers; lifecycle
   hooks, event publish, and schedules and subscriptions; the atomic consistency level; the
   discovery-advertised OpenAPI document (`service.openapi` + `GET /openapi.json`, `openapi-document`).
+  Four rules of their own: `PUT`, `PATCH` and `DELETE` at a verb's address are refused and run nothing
+  (`CORE/METH-09`); a prefix longer than a server's path limit lists and queries nothing without a refusal
+  (`OPT/OBJLIST-PREFIX-02`, `OPT/OBJQUERY-PREFIX-02`); a secret reference's `connectors` and `verifiers` come
+  only from what it stores (`OPT/SECRETS-LISTS-*`, with `RESTACT_CONFORMANCE_SECRETS_PATH`); and an MCP result of
+  a verb that declares no media type is text, not structured content (`OPT/MCP-RESULT-UNDECLARED`).
   Also covered: delegated tokens and client actors (`AUTHZ/DELEG-*`); verb subscriptions
   (`AUTHZ/SUBREG-*`, `AUTHZ/SUBDELIVER-*`); the admin plane (`OPT/ADMIN-*`: re-own, reset, checkpoint);
   caller identity (groups, invoker, actor); object query, provenance, `readers:`/`prop:` matchers,

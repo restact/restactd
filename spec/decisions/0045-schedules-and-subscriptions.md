@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  Schedules (interval-only) and topic subscriptions are owner-scoped registered resources (/act/schedules, /act/subscriptions) that fire a deployed action through the Executor under the registrant's subject-only authority and quota. Subscription topics are read-gated against the registrant (ADR-0110). Features schedules and verb-subscriptions.
+  Schedules (interval-only) and topic subscriptions are owner-scoped registered resources (/act/schedules, /act/subscriptions) that fire a deployed action through the Executor under the registrant's subject-only authority and quota. Subscription topics are read-gated against the registrant (ADR-0110). RESTACT_REGISTRATION_ALLOW limits who may create them. Features schedules, verb-subscriptions.
 ---
 # ADR-0045 — Schedules and topic subscriptions as registered resources
 
@@ -56,6 +56,14 @@ precedent). One persisted record type (`RegistrationRecord`, `registrations.json
 - M3: registration is a mutation — anonymous is refused `401` once any auth is configured.
   On an auth-configured host an anonymous caller also owns no registrations (the
   list is empty and an item `GET` is `404`, neither reading the registry).
+- **Who may register:** `RESTACT_REGISTRATION_ALLOW` is one list for schedules and subscriptions, with the
+  matchers and the boot refusals of `RESTACT_CREATION_ALLOW`
+  ([ADR-0085](0085-governed-creation-gate.md) D8). When it is set, a create by a principal it does not
+  admit is `403` `forbidden`, `registering schedules and subscriptions is limited to the accounts the
+  operator allows (RESTACT_REGISTRATION_ALLOW)`, before the members of the body are checked and before a
+  write slot is taken. It is matched against the full principal of the request, so a role or group entry works. Unset,
+  every authenticated principal may register. An owner may always list, read and delete their own. There
+  is no feature token: the list changes who is admitted and not how a request is made.
 - **Topic read gate** ([ADR-0110](0110-verb-subscriptions-read-gate.md), feature
   `verb-subscriptions-read-gate`): registration refuses a topic the requester cannot read with
   `404 not-found` (`403 forbidden` when only the subject-only registrant is refused).
@@ -72,6 +80,10 @@ topic/name/data/seq) — informational, granting nothing. Under
 [ADR-0120](0120-event-and-hook-integrity.md) the delivered `data` carries the host's
 `$publisher` member, which can be trusted only when the target's execute policy keeps other callers
 from invoking it directly.
+
+`RESTACT_REGISTRATION_ALLOW` is not asked at a firing. A stored registration whose owner the list does
+not admit keeps firing until it is deleted. A firing carries a subject and no roles, groups, scopes or
+claims, so asking there would stop the registrations of everybody whom such an entry admits.
 
 - **Schedules:** a ~1s sweep loop (`fire_due_schedules`, spawned once at startup). Due rule:
   `last_fired + interval <= now` → fire once and set `last_fired = now` — persisted per firing, so

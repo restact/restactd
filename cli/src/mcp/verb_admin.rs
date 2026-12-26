@@ -263,17 +263,16 @@ pub(crate) async fn call(
                     None,
                 ));
             };
-            // The host reads exactly `read`, `execute`, `write` (and `owner`) and silently
-            // ignores every other key, so a forwarded typo would report success while the
-            // verb stayed as it was. The key set is closed, and an empty policy is refused.
+            // The key set is the host's, less `owner`, so a typo is answered here with a hint. An empty policy
+            // would report success and change nothing.
             if policy.is_empty() {
                 return Err(McpError::invalid_params(
-                    "'policy' is empty: name at least one of 'read', 'execute' or 'write'".to_string(),
+                    "'policy' is empty: name at least one of 'read', 'execute', 'write' or 'invokerVia'".to_string(),
                     None,
                 ));
             }
             for key in policy.keys() {
-                if matches!(key.as_str(), "read" | "execute" | "write") {
+                if matches!(key.as_str(), "read" | "execute" | "write" | "invokerVia") {
                     continue;
                 }
                 let hint = match key.trim().to_ascii_lowercase().as_str() {
@@ -284,13 +283,15 @@ pub(crate) async fn call(
                     "exec" | "execute" | "executes" | "run" | "invoke" => {
                         format!("'{key}' is not a policy key; did you mean 'execute'?")
                     }
+                    "invokervia" | "invoker_via" | "invoker" | "via" => {
+                        format!("'{key}' is not a policy key; did you mean 'invokerVia'?")
+                    }
                     _ => format!("'{key}' is not a policy key"),
                 };
                 return Err(McpError::invalid_params(
                     format!(
-                        "{hint}. The host ignores any key but 'read', 'execute' and 'write' \
-                         (exact, lower case), so it would report success and change nothing; \
-                         nothing was sent"
+                        "{hint}. The keys are 'read', 'execute', 'write' and 'invokerVia', spelled \
+                         exactly so; nothing was sent"
                     ),
                     None,
                 ));
@@ -308,7 +309,7 @@ pub(crate) async fn call(
                     let mut set: Vec<&str> = policy.keys().map(String::as_str).collect();
                     set.sort_unstable();
                     let text = format!(
-                        "Updated the policy of '{route}' (set: {}; any action not named \
+                        "Updated the policy of '{route}' (set: {}; any key not named \
                          keeps its current value).",
                         set.join(", ")
                     );

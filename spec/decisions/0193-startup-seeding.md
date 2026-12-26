@@ -56,7 +56,7 @@ and writes nothing. The apply runs entries in list order after the runners regis
 hash. A verb's owner is checked and its code compiled outside every lock; then, inside the verb section with the anchor held, the
 owner is checked again, the object-binding gate runs as the anonymous principal, and the deploy commits. The deploy proceeds only
 when the route is absent or owned by `anonymous` and the gate admits the anchor. An object write goes through `object_put` as the
-anonymous principal: the ACL, the creation gate, the ancestor guard, hooks and events, as any write. No deployer is recorded
+anonymous principal: the ACL, the creation gate (except the list of ADR-0085 D8), the ancestor guard, hooks and events, as any write. No deployer is recorded
 (ADR-0089). A verb entry at a native verb's route, or under a native that denies shadowing, fails as the HTTP deploy is
 refused (ADR-0052).
 

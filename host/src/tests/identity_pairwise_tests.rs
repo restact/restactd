@@ -303,7 +303,7 @@ async fn core_accessor(w: &W, n: &str) {
     let (alice, carol) = (uniq("alice"), uniq("carol"));
     let (at, ct) = (tok(&alice), tok(&carol));
     let c = uniq("idac");
-    w.must_deploy(&at, &format!("{c}/%7Bid%7D:get"), "kind=function&exec=public", PROBE).await;
+    w.must_deploy(&at, &format!("{c}/%7Bid%7D:get"), "kind=function&exec=public&invoker=1", PROBE).await;
     w.obj(&ct, &format!("{c}/1")).await;
     let r = w.req("GET", &format!("/act/{c}/1"), Some(&ct), None).await;
     is_ok(&r, "accessor get");
@@ -1361,20 +1361,14 @@ async fn idpw_native_runs_as_owner_and_invoker() {
     }
 }
 
-/// N5: without `invoker_grant` the invoker is none, and the subject is still the pairwise name.
-async fn idpw_native_ungranted_invoker_is_none() {
+/// N5: without `invoker_grant` reading the invoker is refused.
+async fn idpw_native_ungranted_invoker_is_refused() {
     for b in bk() {
         let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
-        let alice = uniq("alice");
-        let at = tok(&alice);
-        let v = nprobe(&w, &at, "natcarolng:who").await;
-        assert_eq!(
-            v["s"].as_str(),
-            Some(pw(w.store.as_ref(), "carol", &alice).as_str()),
-            "[{}] control: the subject is pairwise: {v}",
-            b.name
-        );
-        assert!(v["i"].is_null(), "[{}] no invoker grant, no invoker: {v}", b.name);
+        let at = tok(&uniq("alice"));
+        let r = nget(&w, Some(&at), "natcarolng:who").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", b.name, r.text);
+        assert!(r.text.contains(crate::tests::invoker_chain_tests::NO_GRANT), "[{}] {}", b.name, r.text);
     }
 }
 
@@ -1402,7 +1396,7 @@ async fn idpw_native_claims_follow_the_allow_list() {
 async fn idpw_native_runs_ungranted_claims_cases() {
     crate::tests::test_support::run_async_cases!(
         idpw_native_runs_as_owner_and_invoker,
-        idpw_native_ungranted_invoker_is_none,
+        idpw_native_ungranted_invoker_is_refused,
         idpw_native_claims_follow_the_allow_list,
     );
 }
@@ -1545,6 +1539,10 @@ async fn idpw_native_keyless_refuses_later_effects() {
             let (bound, foreign, topic) = (uniq("idpwfx"), uniq("idpwfxforeign"), uniq("idpwfxtopic"));
             w.obj(&ct, &format!("natfx/{bound}")).await;
             w.obj(&ct, &foreign).await;
+            // The verb runs as its owner, carol, who owns the topic. A store write puts no onCreate in the ring.
+            let topic_attrs: crate::store::Attrs =
+                [("k".to_string(), json!("v")), ("$owner".to_string(), json!("carol"))].into_iter().collect();
+            b.store.put_attrs(&topic, &topic_attrs).expect("store the topic object");
             let r = w
                 .req(
                     "POST",

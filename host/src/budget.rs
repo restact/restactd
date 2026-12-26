@@ -323,7 +323,7 @@ pub(crate) struct BudgetRef {
     /// `<b>/state`'s own stored `$owner` — every host write on this plane runs
     /// AS this principal (the [ADR-0044] setuid idiom).
     pub(crate) owner: String,
-    /// `<b>/state`'s own `$policy.read` matchers, captured at resolve time —
+    /// `<b>/state`'s own `$policy.read` matchers (`["owner"]` when it names none), captured at resolve time —
     /// stamped verbatim onto a row's birth `$policy` (the [ADR-0087] birth
     /// idiom: a row inherits the aggregate's read matchers as of when it is
     /// born, not a live re-resolution).
@@ -419,7 +419,10 @@ pub(crate) fn resolve_budget(
         )));
     }
 
-    Ok(BudgetRef { state_path, ledger_prefix, owner, row_read_matchers: policy.read })
+    // A stored list that is absent or empty admits the owner alone, and the row's birth `$policy` must name `read`.
+    let row_read_matchers = if policy.read.is_empty() { vec!["owner".to_string()] } else { policy.read };
+
+    Ok(BudgetRef { state_path, ledger_prefix, owner, row_read_matchers })
 }
 
 /// What a reserve bills, before the call is performed.
@@ -1029,6 +1032,7 @@ fn birth_row(
         write: vec!["owner".to_string()],
         delete: vec!["owner".to_string()],
         inherit: false,
+        publish: None,
     };
     let policy_json = serde_json::to_string(&policy)
         .map_err(|e| InvokeError::Trap(format!("the row's birth `$policy` failed to serialize: {e}")))?;
@@ -2013,6 +2017,41 @@ mod tests {
         );
     }
 
+    /// A stored `state` policy that names no reader admits its owner alone, and its rows say so.
+    #[test]
+    fn a_ledger_row_of_a_state_without_readers_is_born_owner_only() {
+        use crate::store::Store;
+        let owner_only = vec!["owner".to_string()];
+        let listed = vec!["sub:a".to_string(), "owner".to_string()];
+        let cases = [
+            ("read left out", json!({"write": ["owner"], "delete": ["owner"]}), &owner_only),
+            ("read empty", json!({"read": [], "write": ["owner"], "delete": ["owner"]}), &owner_only),
+            ("read listed", json!({"read": ["sub:a", "owner"], "write": ["owner"], "delete": ["owner"]}), &listed),
+        ];
+        let mut failed = Vec::new();
+        for (case, state_policy, row_read) in cases {
+            let store = Arc::new(MemStore::new());
+            let e = WasmtimeExecutor::new(store.clone()).expect("executor");
+            let attrs = BTreeMap::from([
+                ("$owner".to_string(), Value::from("alice")),
+                ("$policy".to_string(), Value::from(state_policy.to_string())),
+                ("totals".to_string(), Value::from(totals_str(&base_totals(0)))),
+            ]);
+            store.put_attrs("ws/b/state", &attrs).expect("plant state");
+            let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+            if let Err(err) = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER) {
+                failed.push(format!("{case}: not reserved: {err:?}"));
+                continue;
+            }
+            let raw = e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("readable").expect("the row has a $policy");
+            let row: ObjectPolicyRecord = serde_json::from_str(&raw).expect("the row's $policy parses");
+            if row.read != *row_read || row.write != owner_only || row.delete != owner_only {
+                failed.push(format!("{case}: the row holds {raw}"));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
     #[test]
     fn reserve_admits_the_root_cases() {
         /// An estimate exactly AT the root ceiling must be admitted, not refused. The N+1 case
@@ -2940,6 +2979,29 @@ mod tests {
     }
 
     // ---- release/reconcile ordering and idempotency --
+
+    /// Gives the executor the creation list read from `value`.
+    fn allow(exec: &mut WasmtimeExecutor, value: &str) {
+        exec.set_creation_allow(crate::policy::allow_list_or_nobody("RESTACT_CREATION_ALLOW", Some(value.as_ref())));
+    }
+
+    /// The host's usage row is not a creation `RESTACT_CREATION_ALLOW` is asked about.
+    #[test]
+    fn a_usage_row_is_written_under_a_creation_list_naming_nobody_on_it() {
+        let mut e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
+        );
+        allow(&mut e, "sub:somebody");
+        let attrs = BTreeMap::from([("k".to_string(), serde_json::Value::from("v"))]);
+        e.object_put("free/x", &owner_p("alice"), attrs, None).expect_err("control: the list is in force");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        assert!(e.ctx().object_owner("ws/b/ledger/1").unwrap().is_some(), "the row was written");
+    }
 
     #[test]
     fn release_row_first_cases() {

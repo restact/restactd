@@ -137,7 +137,7 @@ jobs:
     runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - run: make postgres-test
       - env:

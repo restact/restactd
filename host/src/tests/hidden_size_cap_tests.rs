@@ -243,7 +243,13 @@ async fn send(r: &Rig, who: &str, home: &str, channel: Channel, path: &str, memb
 }
 
 /// Sends (method, uri, content type, body) as `who`, writing `path` as `{p}` in the answer.
-async fn answer(r: &Rig, who: &str, path: &str, request: (&str, &str, &str, String), if_match: bool) -> Answer {
+pub(crate) async fn answer(
+    r: &Rig,
+    who: &str,
+    path: &str,
+    request: (&str, &str, &str, String),
+    if_match: bool,
+) -> Answer {
     let (method, uri, ctype, body) = request;
     let mut req = Request::builder()
         .method(method)

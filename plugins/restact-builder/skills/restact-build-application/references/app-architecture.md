@@ -98,6 +98,14 @@ Design the token vocabulary alongside the ACLs — they must agree:
 
 Keep the set small and mint tokens whose claims exactly match the matchers your ACLs use.
 
+## Who publishes to a topic
+
+A verb with the `event` grant publishes only where the topic object's `$policy.publish` list admits it (feature
+`event-publish-policy`). Without a list only the owner and verbs the owner wrote may. Choose per object: `code:owner`
+for the application's own verbs whoever runs them, a `{"code","verb"}` entry for one route, or
+`RESTACT_EVENT_PUBLISH_DEFAULT=owner,code:owner,code:sub:<app>` when members own the objects and `<app>` owns the
+verbs. A verb that forwards a topic and payload from its input is open to anyone who may run it.
+
 ## Browser SSE — the same-origin / reverse-proxy caveat
 
 An object supports Server-Sent Events: a bare-object `GET` with `Accept: text/event-stream`

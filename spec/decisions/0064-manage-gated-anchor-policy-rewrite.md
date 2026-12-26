@@ -40,7 +40,7 @@ escalates to functional ownership of the tree's rule set.
 Extend ADR-0062's principle ("a governing record is management state; write authority is not
 governance authority") from governed *descendants* to the anchor record **itself**. When an
 object's own CURRENTLY STORED `$policy` carries `inherit:true` (`object_policy_marked_inherit`),
-any `PUT` that writes `$policy` on that SAME object (rewrite, re-mark, un-mark, or `{}` clear) is a
+any `PUT` that writes `$policy` on that SAME object (rewrite, re-mark, un-mark or removal) is a
 **manage** act (the `Action::Manage`/`Subject::Owner` spirit of ADR-0060/ADR-0062) requiring the
 caller to match the object's own `$owner`. When a marked anchor sits above it, the caller must match that
 anchor's owner instead, and the object's own owner is not asked

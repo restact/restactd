@@ -15,7 +15,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > (descriptor, policy, and with `source: true` the source text),
 > `verb_history`, `rollback_verb` (`sha256`, plus `sourceSha256` and
 > `sourceMediaType` from the history entry for a source verb),
-> `set_verb_policy` (`read`/`execute`/`write` only; an absent action keeps its
+> `set_verb_policy` (`read`/`execute`/`write`/`invokerVia` only; an absent key keeps its
 > value) and `set_verb_props` (an array); the last two need the operator's
 > `RESTACT_MCP_ALLOW_VERB_ADMIN`. On a host advertising
 > `verb-conditional-requests`, `delete_verb`, `rollback_verb`, `set_verb_policy`

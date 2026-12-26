@@ -701,6 +701,7 @@ async fn nul_863_native_publish_refuses_a_nul_topic_but_allows_nul_in_event_data
             let n = format!("{}/{}", b.name, if atomic { "atomic" } else { "default" });
             let f = Fx::new(b.store.clone(), atomic);
             f.seed("o1").await;
+            f.seed("ev").await;
             let topic = f.path("ev");
             let bad_topic = format!("{topic}\0");
 

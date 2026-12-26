@@ -736,5 +736,42 @@ say "restactd#1099: a verb subscription is delivered for a binary write (process
 start_host RESTACT_ISOLATION=process || exit 1
 binsub_check "binsub-isolation"
 
+# RESTACT_REGISTRATION_ALLOW is asked when a registration is created, never of one that already exists.
+if command -v openssl >/dev/null 2>&1; then
+  say "RESTACT_REGISTRATION_ALLOW: a restart under a narrower list keeps the old registrations"
+  RSAID='registering schedules and subscriptions is limited to the accounts the operator allows (RESTACT_REGISTRATION_ALLOW)'
+  AH="Authorization: Bearer $(mint alice)"
+  rcount() { local c; c="$(curl -gs -H "$AH" "$B/act/npc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p')"; echo "${c:-0}"; }
+  climbed() { local from="$1" i; for i in $(seq 1 200); do [ "$(rcount)" -gt "$from" ] && return 0; sleep 0.1; done; return 1; }
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_REGISTRATION_ALLOW=sub:alice || exit 1
+  code "[reg-allow] deploy npc:tick (alice)" 201 -X POST -H 'Content-Type: text/javascript' -H "$AH" \
+    --data-binary "$TICK" "$B/act/modules?verb=npc:tick&kind=action&lang=text/javascript&$WALL"
+  body "[reg-allow] an unlisted account is refused" "$RSAID" -X POST -H "$JA" -H "Authorization: Bearer $(mint bob)" \
+    -d '{"target":"npc:tick","intervalSeconds":3600}' "$B/act/schedules"
+  code "[reg-allow] alice creates the topic object" 201 -X PUT -H "$JA" -H "$AH" -d '{"color":"red"}' "$B/act/widget/9"
+  SID="$(curl -gs -X POST -H "$JA" -H "$AH" -d '{"target":"npc:tick","intervalSeconds":1}' "$B/act/schedules" | jget id)"
+  SUBID="$(curl -gs -X POST -H "$JA" -H "$AH" -d '{"topic":"widget/9","target":"npc:tick"}' "$B/act/subscriptions" | jget id)"
+  [ -n "$SID" ] && [ -n "$SUBID" ] && ok "[reg-allow] alice registered both" || bad "[reg-allow] registration failed ($SID / $SUBID)"
+
+  start_host_same RESTACT_JWT_SECRET="$SECRET" RESTACT_REGISTRATION_ALLOW=sub:carol || exit 1
+  body "[reg-allow] alice may register no new schedule" "$RSAID" -X POST -H "$JA" -H "$AH" \
+    -d '{"target":"npc:tick","intervalSeconds":3600}' "$B/act/schedules"
+  body "[reg-allow] alice may register no new subscription" "$RSAID" -X POST -H "$JA" -H "$AH" \
+    -d '{"topic":"widget/9","target":"npc:tick"}' "$B/act/subscriptions"
+  climbed "$(rcount)" && ok "[reg-allow] the old schedule still fires" || bad "[reg-allow] the old schedule stopped firing"
+  body "[reg-allow] alice lists the schedule" "$SID" -H "$AH" "$B/act/schedules"
+  body "[reg-allow] alice reads the schedule" "$SID" -H "$AH" "$B/act/schedules/$SID"
+  code "[reg-allow] alice deletes the schedule" 204 -X DELETE -H "$AH" "$B/act/schedules/$SID"
+  sleep 1.5
+  C0="$(rcount)"
+  code "[reg-allow] write the topic" 204 -X PUT -H "$JA" -H "$AH" -d '{"color":"teal"}' "$B/act/widget/9"
+  climbed "$C0" && ok "[reg-allow] the old subscription still fires" || bad "[reg-allow] the old subscription did not fire"
+  body "[reg-allow] alice lists the subscription" "$SUBID" -H "$AH" "$B/act/subscriptions"
+  body "[reg-allow] alice reads the subscription" "$SUBID" -H "$AH" "$B/act/subscriptions/$SUBID"
+  code "[reg-allow] alice deletes the subscription" 204 -X DELETE -H "$AH" "$B/act/subscriptions/$SUBID"
+else
+  echo "  (skip) registration-allow cell: openssl unavailable"
+fi
+
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

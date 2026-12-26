@@ -71,8 +71,11 @@ choice.
 A declared property's ACL lives on its **carrier verb**: `PUT /act/<obj>:<verb>/props` with a JSON
 object `{"dataProperties": [{name, acl:{read:[...], write:[...]}, ...}]}` (a bare array is `400`). Matchers are the canonical vocabulary
 (`public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:k=v`, and per-instance `prop:<name>`).
-An object baseline `$policy` (`{read,write,delete}`) is written on the data plane; **a `$policy`
-write replaces the whole rule**, so name every list and every matcher you still want.
+An object baseline `$policy` (`{read,write,delete,publish}`) is written on the data plane; **a `$policy`
+write replaces the whole rule**, so name every list and every matcher you still want. A verb publishes
+to an object only if its `publish` list, else the host default (the owner and the owner's code), admits it, and
+with nothing stored and no anchor above it a path has no owner, so create topic objects first, with their lists,
+using the credential that should own them.
 
 ### 5. Register schedules/subscriptions + role config last
 

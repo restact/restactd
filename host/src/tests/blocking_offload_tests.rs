@@ -160,7 +160,7 @@ async fn openapi_reads_the_store_off_the_runtime_thread() {
 }
 
 /// A secrets backend that holds nothing: the pipeline refuses before it needs a key.
-struct NoSecrets;
+pub(super) struct NoSecrets;
 
 impl crate::secrets::SecretsBackend for NoSecrets {
     fn put(&self, _: &str, _: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
@@ -233,7 +233,7 @@ async fn webhook_execute_policy_reads_the_store_off_the_runtime_thread() {
     st.webhook_keys =
         Some(crate::http_verb::webhook::keys::KeyCache::new(Arc::new(NoSecrets), Arc::new(crate::quota::InstantClock)));
     let st = Arc::new(st);
-    assert!(crate::invoke::verify_gate(&st, "hook:recv").is_some(), "setup: the verb is verify-gated");
+    assert!(matches!(crate::invoke::verify_gate(&st, "hook:recv"), Ok(Some(_))), "setup: the verb is verify-gated");
 
     store.record_reads();
     let req = Request::builder()
