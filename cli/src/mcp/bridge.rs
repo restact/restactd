@@ -6274,9 +6274,8 @@ mod m9_verb_admin_tests {
     // Fix round 1 (review B1, M1, M2, M4)
     // =====================================================================================
 
-    /// B1: the host reads exactly `read`, `execute`, `write` (and `owner`) and silently ignores
-    /// every other key, so a forwarded typo would report success while nothing changed. Every
-    /// key outside the closed set is refused, nothing is sent, and `exec` gets a hint.
+    /// Every key outside the closed set (`read`, `execute`, `write`, `invokerVia`) is refused, nothing is
+    /// sent, and a near miss gets a hint.
     async fn set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy() {
         let cases = [
             json!({"exec": "owner"}),
@@ -6286,6 +6285,7 @@ mod m9_verb_admin_tests {
             json!({" owner": "sub:mallory"}),
             json!({"delete": ["owner"]}),
             json!({"manage": ["owner"]}),
+            json!({"invoker_via": ["sub:site"]}),
             json!({"execute": ["owner"], "exec": "owner"}),
             json!({}),
         ];
@@ -6305,8 +6305,11 @@ mod m9_verb_admin_tests {
                 Err(e) => e.message.to_string(),
             };
             assert!(
-                message.contains("read") && message.contains("execute") && message.contains("write"),
-                "{bad}: name the three keys: {message}"
+                message.contains("read")
+                    && message.contains("execute")
+                    && message.contains("write")
+                    && message.contains("invokerVia"),
+                "{bad}: name the four keys: {message}"
             );
             assert!(non_discovery(&host).is_empty(), "{bad}: {:?}", sent(&host));
             assert_eq!(world.lock().unwrap().verbs[ROUTE].policy, before, "{bad}");
@@ -6324,6 +6327,21 @@ mod m9_verb_admin_tests {
             Err(e) => e.message.to_string(),
         };
         assert!(message.contains("did you mean 'execute'"), "exec hint: {message}");
+        // `invokerVia` reaches the host as sent, alone and as an empty array.
+        for via in [json!(["sub:site"]), json!([])] {
+            let (host, _) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, true);
+            let ok = bounded(srv.call_admin_tool_impl(
+                admin_tools::SET_VERB_POLICY,
+                args(json!({"object": "demo", "verb": "shout", "policy": {"invokerVia": via}})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
+            let put = non_discovery(&host).into_iter().find(|r| r.method == "PUT").expect("the policy write");
+            assert_eq!(serde_json::from_slice::<Value>(&put.body).unwrap(), json!({"invokerVia": via}));
+        }
         // all three real keys together are fine
         let ok = bounded(srv.call_admin_tool_impl(
             admin_tools::SET_VERB_POLICY,

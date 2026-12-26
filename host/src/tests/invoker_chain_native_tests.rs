@@ -1,5 +1,5 @@
 //! ADR-0084 rules 2, 3 and 7 for native verbs: `NativeCtx::invoker()` and `real_invoker()` follow the guest rule,
-//! and `NativeVerbSpec::invoker_via` is a native's list. Declare beside `invoker_chain_tests` once both exist.
+//! and `NativeVerbSpec::invoker_via` is a native's list.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -75,6 +75,22 @@ async fn a_native_without_the_grant_is_refused() {
     let Some(w) = world(&[("i", false, &[], ignoring(false)), ("ri", false, &[], ignoring(true))]) else { return };
     for name in ["i", "ri"] {
         refused(&w.call(Some("bob"), &w.r(name), "").await, NO_GRANT, name);
+    }
+}
+
+/// `serve()` refuses to start on the `Err`.
+#[test]
+fn invoker_chain_native_list_is_checked_at_boot() {
+    let builder = |via: Vec<String>| {
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));
+        spec.invoker_via = via;
+        crate::HostBuilder::new().register_native_verb("nat:who", spec, ignoring(false))
+    };
+    builder(vec!["sub:site".into()]).check_native_verbs().expect("a list the policy endpoint takes");
+    let many = (0..65).map(|i| format!("sub:{i}")).collect();
+    for bad in [vec!["public".to_string()], vec!["sub:".into()], vec!["sub:ok".into(), "role:x".into()], many] {
+        let e = builder(bad.clone()).check_native_verbs().expect_err("a refused list");
+        assert!(e.contains("nat:who") && e.contains("invokerVia"), "{bad:?}: {e}");
     }
 }
 
