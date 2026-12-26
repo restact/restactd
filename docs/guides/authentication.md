@@ -372,6 +372,8 @@ How you cut off a signed-in user depends on the token:
 | Path-scoped sub-token | There is no revoke call. It lasts at most 15 minutes, and rotating `RESTACT_JWT_SECRET` also ends it. |
 | Trusted header | The proxy's session ends the access; restactd keeps nothing. |
 
+Ending a token does not end work that runs without it. Schedules, subscriptions, lifecycle hooks and `runs_as=owner` verbs keep running as their owner. The exception is one set up with a delegated token: it stops running when its grant ends. An event stream that is already open stays open for up to `RESTACT_SSE_MAX_SECS` (one hour by default).
+
 ## Keep a subject namespace for your own services
 
 If you mint HS256 tokens for your own services under a naming scheme such as `agent:<workspace>:<name>`, reserve the prefix so an identity provider or proxy can never produce it:
