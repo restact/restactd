@@ -36,13 +36,13 @@ fn opaque_of(etag: &str) -> &str {
 
 impl EntityTags {
     /// Strong comparison (`If-Match`): `*` admits any current representation; a
-    /// tag list admits it when a non-weak member equals `etag`.
+    /// tag list admits it when `etag` is not weak and a non-weak member equals it.
     pub fn admits_strong(&self, etag: &str) -> bool {
         match self {
             EntityTags::Star => true,
             EntityTags::Tags(tags) => {
                 let o = opaque_of(etag);
-                tags.iter().any(|t| !t.weak && t.opaque == o)
+                !etag.starts_with("W/") && tags.iter().any(|t| !t.weak && t.opaque == o)
             }
         }
     }
@@ -220,7 +220,7 @@ impl Preconditions {
     }
 
     /// Evaluate both headers against the representation a read just produced.
-    /// `etag` is its strong tag, or `None` when the representation has none (a
+    /// `etag` is its tag, weak or strong, or `None` when the representation has none (a
     /// tag list then never matches; `*` still sees the representation exist).
     /// `If-Match` is checked first (RFC 9110 13.2.2), so a failed one is `412`
     /// even when `If-None-Match` would have answered `304`.
@@ -278,6 +278,14 @@ mod tests {
         let t = p(&[b"\"a\", W/\"b,c\"", b"\"d\""]).unwrap().unwrap();
         assert!(t.matches_weak("\"b,c\"") && t.matches_weak("\"a\"") && t.matches_weak("\"d\""));
         assert!(t.admits_strong("\"a\"") && !t.admits_strong("\"b,c\""));
+    }
+
+    #[test]
+    fn a_weak_current_tag_passes_only_star_in_if_match() {
+        let t = p(&[b"\"a\", W/\"a\""]).unwrap().unwrap();
+        assert!(t.admits_strong("\"a\"") && !t.admits_strong("W/\"a\""));
+        assert!(t.matches_weak("W/\"a\""));
+        assert!(EntityTags::Star.admits_strong("W/\"a\""));
     }
 
     #[test]

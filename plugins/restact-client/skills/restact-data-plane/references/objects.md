@@ -86,8 +86,9 @@ reference exists; `If-Match` is `400`).
 Where a verb makes the write, there is no stored tag to compare, so a precondition is refused: a
 `PUT`/`PATCH`/`POST`/`DELETE` that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`)
 carrying `If-Match` or `If-None-Match` is `400 invalid-input` and the verb does not run. Guard it with
-a version field in the body instead. An accessor-served `GET` (`:get`, `:list`) compares the headers
-with the `ETag` of the verb's output (`412` / `304` / `400` when malformed).
+a version field in the body instead. An accessor-served `GET` (`:get`, `:list`) has a weak
+`ETag` over the verb's output: `If-None-Match` with it is `304`, `If-Match` with any tag is `412` (only `*`
+passes), and a malformed value is `400`.
 
 ## Binary values (features `binary-values` / `object-binary` / `object-binary-write`)
 

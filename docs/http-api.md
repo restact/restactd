@@ -187,7 +187,7 @@ shows how to write one. What a client sees:
   accessor or facet frame) and held to the same rules. The host sends the resolved path, query and fragment it
   checked, never the verb's text. The verb reads the API root's path with `request-api-root`, always `/act` here.
 - **Caching.** A function answers `Cache-Control: private, no-cache` (plus the verb's `no-store` or
-  `must-revalidate`) and `Vary: Authorization` with the declared request header names. An `ETag`, `If-None-Match`
+  `must-revalidate`) and `Vary: Authorization` with the declared request header names. A weak `ETag`, `If-None-Match`
   and `If-Match` apply to a function's `200` only. An action answers `no-store`. `Prefer: respond-async` is ignored.
 - **Failure.** A status of `400` or more discards the verb's writes, hooks and events; its body is still served.
   A composed HTTP verb that answers `400` or more fails the caller with the `invalid-input`, `forbidden`,
@@ -1553,10 +1553,11 @@ that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`), and a ve
 carries any `If-Match` or `If-None-Match`, well-formed or not. The verb does not run and no idempotency record
 is written. The authentication, delegation and anonymous-mutation checks answer first, so a caller they
 refuse gets their `401` or `403`. To guard such a write, put a version field in the body, or use `set-at-if`
-from a verb. A read that a verb serves evaluates both headers against the sha256 `ETag` of its output: `GET`
-on an accessor-served object (`:get`, `:list`) and `GET /act/<obj>:<function>` answer `412` for an `If-Match`
-that does not match, `304` for an `If-None-Match` that does (a `W/` form, a list or `*`), and `400` for a
-malformed value, after the verb's own policy has allowed the call. A native function may pick its
+from a verb. A read that a verb serves, `GET` on an accessor-served object (`:get`, `:list`) or
+`GET /act/<obj>:<function>`, carries a weak `ETag` over its output (`W/"…"`) and evaluates both headers against
+it, after the verb's own policy has allowed the call. An `If-None-Match` that names the tag, with or without
+`W/`, alone or in a list, or `*`, answers `304`. `If-Match` compares strongly, so any list of tags is `412`,
+the current tag included, and only `*` passes. A malformed value is `400`. A native function may pick its
 representation from `Accept`. When the run read that field, sent or not, the `200` and the `304` carry
 `Vary: Authorization, Accept` and the `ETag` covers the content type as well as the bytes, so the tag of
 one representation does not match another. `GET /act/<obj>?meta=<facet>` evaluates them

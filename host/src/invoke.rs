@@ -325,7 +325,7 @@ pub(crate) async fn invoke_op(
         });
         let res = res.map(|bytes| {
             let chosen = response_media_type(&reqctx3);
-            // A function (GET) is safe + cacheable: a strong `ETag` over the output, with `If-Match` /
+            // A function (GET) is safe + cacheable: a weak `ETag` over the output, with `If-Match` /
             // `If-None-Match` evaluated against it (restact#659).
             let validated = (required == VerbKind::Function).then(|| {
                 // A verb that read `Accept` chose its representation by it (RFC 9110 §12.5.5): the media type
@@ -334,7 +334,7 @@ pub(crate) async fn invoke_op(
                 let etag = if negotiated {
                     http_etag(served_media_type(chosen.as_deref()), "", "", &bytes)
                 } else {
-                    format!("\"{}\"", store::sha256_hex(&bytes))
+                    format!("W/\"{}\"", store::sha256_hex(&bytes))
                 };
                 let verdict = pre.evaluate_read(Some(&etag));
                 (etag, negotiated, verdict)
@@ -1028,14 +1028,14 @@ pub(crate) fn route_entry(
     }
 }
 
-/// The ETag of an HTTP verb's `200`: the SHA-256 of the length-prefixed media type, content language,
+/// The weak ETag of an HTTP verb's `200`: the SHA-256 of the length-prefixed media type, content language,
 /// built disposition and body, so a changed header field is a changed representation (D14).
 fn http_etag(ct: &str, language: &str, disposition: &str, body: &[u8]) -> String {
     let mut framed = Vec::with_capacity(16 + ct.len() + language.len() + disposition.len() + body.len());
     for part in [ct.as_bytes(), language.as_bytes(), disposition.as_bytes(), body] {
         put_len_prefixed(&mut framed, part);
     }
-    format!("\"{}\"", store::sha256_hex(&framed))
+    format!("W/\"{}\"", store::sha256_hex(&framed))
 }
 
 /// Build the response of an HTTP verb from what its root frame answered (ADR-0161 D14): the verb's

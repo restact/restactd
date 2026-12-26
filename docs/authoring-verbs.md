@@ -997,7 +997,7 @@ must be `none`). A status of `400` or more discards the commit, so the object st
   `Vary: Authorization` followed by the header names you declared. A verb's own directive is never proof that its
   response does not depend on the caller.
 - A function's `ETag` is sent only for a `200`, and `If-None-Match` and `If-Match` are evaluated only then: the tag covers
-  the content type, language, disposition and body.
+  the content type, language, disposition and body. It is weak, so `If-Match` passes only with `*`.
 - An action answers `Cache-Control: no-store`. With an `Idempotency-Key` the stored response is replayed whole
   (status, header fields, content type and body), but only a response below `400` is stored; an error releases the
   key, except an unknown outcome (a worker lost without a reply under process isolation, a store fault at the commit, when the host can't tell what was written, or on PostgreSQL a claim left with no outcome), whose retry answers `409` `conflict`. A retry while the first call still runs answers `409` `request-in-flight`. See [Idempotency](http-api.md#idempotency).

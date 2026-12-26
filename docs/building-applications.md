@@ -630,7 +630,7 @@ representation's *document shape* is yours. A type the host cannot send as writt
 parameter, say) is served as `application/octet-stream` and as an attachment, since nothing vouches
 for what the verb meant.
 
-When a function reads `Accept`, its `200` and `304` carry `Vary: Authorization, Accept` and its `ETag`
+When a function reads `Accept`, its `200` and `304` carry `Vary: Authorization, Accept` and its weak `ETag`
 covers the content type as well as the bytes, so a cache keeps the representations apart. Under
 `RESTACT_ISOLATION=process` a native verb is not given `Accept`.
 
