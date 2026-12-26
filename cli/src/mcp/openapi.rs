@@ -227,7 +227,62 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
         );
         return None;
     }
-    object_rooted(resolved)
+    object_rooted(definition_at_root(resolved))
+}
+
+/// Replace a root `$ref` with the members of the definition it leads to. The bridge adds its own
+/// arguments (`__path`, `__query`) at the root, and a definition with `additionalProperties: false`
+/// behind a reference would forbid them. The reference stays where a copy would change the meaning:
+/// a constraint beside it, or a definition with an identifier of its own.
+fn definition_at_root(resolved: Value) -> Value {
+    const TEXT: [&str; 7] = ["$ref", "$defs", "$comment", "title", "description", "type", "deprecated"];
+    let mut root = Map::new();
+    let mut components = Vec::new();
+    let mut target = &resolved;
+    while let Some(reference) = target.get("$ref").and_then(Value::as_str) {
+        let (Some(members), Some(pointer)) = (target.as_object(), reference.strip_prefix('#')) else { return resolved };
+        let Some(definition) = resolved.pointer(pointer) else { return resolved };
+        if members.keys().any(|key| !TEXT.contains(&key.as_str()))
+            || ["$id", "$anchor", "$dynamicAnchor"].iter().any(|key| definition.get(key).is_some())
+        {
+            return resolved;
+        }
+        for (key, value) in members.iter().filter(|(key, _)| !matches!(key.as_str(), "$ref" | "$defs")) {
+            root.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        components.extend(pointer.strip_prefix("/$defs/").and_then(|rest| rest.split('/').next()).map(str::to_string));
+        target = definition;
+    }
+    if components.is_empty() {
+        return resolved;
+    }
+    for (key, value) in target.as_object().into_iter().flatten().filter(|(key, _)| *key != "$defs") {
+        root.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    let mut defs = resolved.get("$defs").and_then(Value::as_object).cloned().unwrap_or_default();
+    for component in components {
+        let Some(definition) = defs.remove(&component) else { continue };
+        if root.values().chain(defs.values()).any(|node| refers_to(node, &component)) {
+            defs.insert(component, definition);
+        }
+    }
+    if !defs.is_empty() {
+        root.insert("$defs".to_string(), Value::Object(defs));
+    }
+    Value::Object(root)
+}
+
+/// Whether a `$ref` anywhere in `node` points at the bundled `component` or inside it.
+fn refers_to(node: &Value, component: &str) -> bool {
+    match node {
+        Value::Object(map) => {
+            let here = map.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/"));
+            here.is_some_and(|name| name.split('/').next() == Some(component))
+                || map.values().any(|value| refers_to(value, component))
+        }
+        Value::Array(items) => items.iter().any(|item| refers_to(item, component)),
+        _ => false,
+    }
 }
 
 /// Whether a `resolve_refs`-resolved schema describes a JSON object at the top level —
