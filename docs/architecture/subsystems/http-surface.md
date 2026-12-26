@@ -83,9 +83,9 @@ per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of 
   `prop:` (`ReadProps` compares the values around the write). An isolation worker stores `pending:<parent epoch>` and
   reports the paths, in its reply and ahead of the write in a `mark` frame; `mark_seq` reads that mark as above every event, or as the boot's history when it is of another
   epoch. The parent swaps it for a real mark after the run, by compare-and-set under the object's lock; a subscribe
-  replays only events after the cursor and after the highest floor on the object and the ancestors its governance walk
-  reads (`Executor::replay_floor`, which shares `nearest_marked_anchor`'s walk and its fail-closed rules). Deleting a
-  marked anchor writes a tombstone key (`@replay-floor/<path>`) in the delete's critical section; the floor also reads
+  replays only events after the cursor and after the highest floor on the object and, when the object has no `$policy`, the ancestors the read gate's walk
+  reads (`Executor::replay_floor`, which shares that walk and its fail-closed rules). Deleting a
+  marked anchor or a folder that hands `read` down, or an object with a `$policy` below such a folder, writes a tombstone key (`@replay-floor/<path>`) in the delete's critical section; the floor also reads
   the tombstone at every path the walk crosses, and `replay_floor::spawn_sweeper` removes a tombstone once no retained
   event at or under its path is one it withholds, in the rings, the durable `@events/log` record whatever its epoch, or
   the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one

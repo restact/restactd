@@ -6,6 +6,7 @@ sources:
   - path: host/src/wasm_exec/data/inherit_pass.rs
   - path: host/src/wasm_exec.rs
   - path: host/src/wasm_exec/types.rs
+  - path: host/src/wasm_exec/anchor_delete.rs
   - path: host/src/wasm_exec/creation.rs
   - path: host/src/wasm_exec/governor_hold.rs
   - path: host/src/wasm_exec/props.rs
@@ -42,7 +43,12 @@ capabilities and the object/verb policy. The one deliberate exception is `?runs_
 `host/src/wasm_exec/data.rs`. They apply the SAME whole-object `$policy` gate
 (`object_read_allowed_checked` in `host/src/wasm_exec/data.rs`, `object_policy_from_attrs` in `host/src/store.rs`) and resolve each
 property's ACL registry-wide against the object's `$owner` — identical to the data plane's
-`read_object_checked` / `write_object_props_as`. The write-authorization core is factored once:
+`read_object_checked` / `write_object_props_as`.
+An object with no `$policy` is its owner's alone, and public-read when `anonymous` owns it or nobody does (ADR-0226).
+`walk_above` in `data.rs` is the one walk for what the ancestors give such an object: a marked anchor anywhere
+above, else the `read` list that the nearest ancestor with a `$policy` hands down with `inherit: ["read"]`. The read
+gate and the replay floor share it, and `wasm_exec/anchor_delete.rs` refuses a delete that would give a stored object
+below new readers. The write-authorization core is factored once:
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
 The rules of a write that creates an object are one ordered list (`wasm_exec/creation.rs`): where nothing is
