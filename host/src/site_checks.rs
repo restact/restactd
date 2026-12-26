@@ -148,6 +148,8 @@ pub enum SiteKind {
     Response,
     /// An event, as a stream is about to send it to one subscriber. Its route is the topic's path.
     Event,
+    /// The answer of an action that is not an HTTP verb.
+    Action,
 }
 
 /// One result, as the server is about to pass it on.
