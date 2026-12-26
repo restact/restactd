@@ -2502,7 +2502,7 @@ fn instance_gates(
     }
     // ADR-0087: a bound `set` never creates a secrets-mount object. It carries no birth `$policy`, so the slot would
     // inherit the workspace grant: a secret is born only through 'seal' or a manage-gated data-plane write.
-    if ctx.is_secret_mount_path(&d.object_path) && !fresh.contains_key("$owner") {
+    if ctx.is_secret_mount_path(&d.object_path) && data::decided_as_creation(fresh) {
         let object_path_esc = crate::egress::escape_field(&d.object_path);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
@@ -2520,12 +2520,11 @@ fn instance_gates(
     // write already (`creation_gate_at_call`); this recheck under
     // the object lock is the race backstop (the anchor or the
     // object changed since), and drops the whole write if denied.
-    // No-op when governed-tree-admitted / gate off / already owned.
-    // an EXISTING ownerless object (legacy data, no
-    // `$owner`) is held to the same anchor admission, as on the data
-    // plane; a no-op without a governing anchor.
+    // No-op when governed-tree-admitted or the gate is off. A stored object
+    // with neither `$owner` nor `$policy` is held to the same anchor
+    // admission, as on the data plane.
     let (mut anchor, mut missing) = (None, Vec::new());
-    if !fresh.contains_key("$owner") {
+    if data::decided_as_creation(fresh) {
         let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false);
         if let Err(e) = gate.map(|g| (anchor, missing) = g) {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
@@ -2555,7 +2554,7 @@ fn instance_gates(
                     object_path_esc
                 );
             } else {
-                // an existing ownerless object, not a creation.
+                // a stored object, not a first write.
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
                     "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e}) principal='{who}'",
@@ -2569,7 +2568,7 @@ fn instance_gates(
     // UNDER THE LOCK, what the buffered gate decided against the
     // (possibly stale) snapshot — for UNDECLARED and DECLARED
     // instance members alike, the object's CURRENT effective
-    // `$policy.write` (once owned). A concurrent create or a narrowed
+    // `$policy.write` (unless decided as a creation). A concurrent create or a narrowed
     // `$policy` makes the racing write drop rather than land; a declared
     // member's own lists and `final` are `judge_at_commit`'s.
     // An unresolvable policy is a store fault, not a narrowing: failing
@@ -2578,7 +2577,7 @@ fn instance_gates(
     if let Some(s) = &stored {
         s.require_resolved()?;
     }
-    let object_vetoed = fresh.contains_key("$owner")
+    let object_vetoed = !data::decided_as_creation(fresh)
         && stored.as_ref().is_some_and(|s| {
             !s.allows_write(principal) || ctx.mount_own_grant_gate(&d.object_path, fresh, s, principal).is_err()
         });
@@ -3133,7 +3132,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // secrets-mount object (bound `set` or foreign `set-at`): it can
                 // neither stamp the birth policy nor clear the manage gate, so the
                 // whole write set is discarded. Re-checked under the lock.
-                if ctx.is_secret_mount_path(op) && !merged.contains_key("$owner") {
+                if ctx.is_secret_mount_path(op) && data::decided_as_creation(&merged) {
                     let key_esc = crate::egress::escape_field(&p.key);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
@@ -4747,11 +4746,11 @@ impl HostState {
                             })
                         })
                 })
-                // ADR-0087: a buffered foreign `set-at` never CREATES a secrets-mount object, an
-                // ownerless one included. After the authorization gates, so a caller refused those
-                // is answered by them.
+                // ADR-0087: a buffered foreign `set-at` never CREATES a secrets-mount object, a stored one
+                // with neither `$owner` nor `$policy` included. After the authorization gates, so a caller
+                // refused those is answered by them.
                 .and_then(|()| {
-                    if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+                    if ctx.is_secret_mount_path(&path) && data::decided_as_creation(&buf.attrs) {
                         Err(InvokeError::Forbidden(format!(
                             "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
                         )))
@@ -4865,8 +4864,8 @@ impl HostState {
         {
             let effective = ctx.effective_object_policy(&path, &buf.stored);
             // The creation gate `buffer_foreign_set` runs at the call (ADR-0062 rule 5/ADR-0085): an
-            // ownerless legacy object under a non-admitting anchor is refused here, as `set-at`
-            // answers, rather than discarding the whole write set at the commit gate.
+            // object with neither `$owner` nor `$policy` under a non-admitting anchor is refused here, as
+            // `set-at` answers, rather than discarding the whole write set at the commit gate.
             let checked = ctx
                 .check_creation_gate(&path, &buf.stored, &self.principal, false)
                 .and_then(|()| effective.require_resolved())
