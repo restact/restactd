@@ -68,6 +68,7 @@ impl Guest for Probe {
                 host::log(level(a), &bc);
                 "ok".into()
             }
+            "api-root" => host::api_root(),
             "compose" => return compose::invoke(a, bc.as_bytes()),
             "publish" => return unit(event::publish(a, b, c)),
             "obj-path" => opt(object::path(), |s| s.clone()),

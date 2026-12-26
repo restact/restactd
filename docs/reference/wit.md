@@ -10,7 +10,7 @@ A world imports interfaces and exports one function, `invoke`. A host links only
 
 | World | Imports | Use |
 |---|---|---|
-| `plugin` | `host` | The minimal verb: structured logging only. |
+| `plugin` | `host` | The minimal verb: structured logging and the API root's path. |
 | `plugin-compose` | `host`, `compose` | Calls other verbs. |
 | `plugin-identity` | `host`, `identity` | Reads who is calling. |
 | `plugin-object` | `host`, `object`, `identity` | Reads and writes the data of its object. |
@@ -46,6 +46,7 @@ Ambient: every verb gets it.
 | Function | Meaning |
 |---|---|
 | `log(level, message)` | Emit a log record. Levels are `trace`, `debug`, `info`, `warn`, `error`. Rate-limited per tenant. |
+| `api-root()` | The path of the API root as a client reaches it: the base URL's path prefix, then `/act`. `/act` on restactd, the same in every call. Feature `host-api-root`, always advertised here. |
 
 ### compose
 
@@ -113,7 +114,7 @@ Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedul
 
 ### request and response
 
-Gated by `verb-http-handler`. `request` has `method()`, `header(name)`, `api-root()` (feature `request-api-root`: the API root's path, `/act` here), `query(name)` (first value or none) and `query-all(name)` (every value in order); the two query reads are the feature `verb-http-query` and fail `invalid-input` for a name the verb did not declare in `request_query`; `response` has `set-status`, `set-header` and `set-content-type`. A script verb that does not declare itself an HTTP verb (`http=true`) ends the call `500` `trap` on any call of either interface, `method()` included; the same holds for every script verb while the host does not advertise the token. A component that imports either interface without `http=true` is refused at upload (`400` `invalid-input`, naming `http`); while the host does not advertise the token, the import is refused as `disallowed-import`.
+Gated by `verb-http-handler`. `request` has `method()`, `header(name)`, `query(name)` (first value or none) and `query-all(name)` (every value in order); the two query reads are the feature `verb-http-query` and fail `invalid-input` for a name the verb did not declare in `request_query`; `response` has `set-status`, `set-header` and `set-content-type`. A script verb that does not declare itself an HTTP verb (`http=true`) ends the call `500` `trap` on any call of either interface, `method()` included; the same holds for every script verb while the host does not advertise the token. A component that imports either interface without `http=true` is refused at upload (`400` `invalid-input`, naming `http`); while the host does not advertise the token, the import is refused as `disallowed-import`.
 
 ### llm
 

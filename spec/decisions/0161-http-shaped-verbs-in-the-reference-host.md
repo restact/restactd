@@ -10,8 +10,8 @@ summary: >-
 # ADR-0161 — HTTP-shaped verbs and webhook verification in the reference host (restactd#975)
 
 **Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as D17, D20, D21, D24 and Channel
-reach state them. **Feature tokens:** `verb-http-handler`, `webhook-verification`, `verb-relative-location` and
-`request-api-root` (the last two: [Relative `Location`](#relative-location-and-the-api-root-restactd2237)). **Driven
+reach state them. **Feature tokens:** `verb-http-handler`, `webhook-verification` and `verb-relative-location`
+(the last: [Relative `Location`](#relative-location-restactd2237)). **Driven
 by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`; the security review of that draft; the requirement that
 the feature ships before the public release; the expert board's review.
 
@@ -969,10 +969,11 @@ Several of the draft's rules meet the engine as it stands:
   the release is a dedicated webhook principal that ACLs can name, so an owner never has to grant
   `anonymous` what a receiver writes.
 
-## Relative `Location` and the API root (restactd#2237)
+## Relative `Location` (restactd#2237)
 
-The HTTP Verbs draft has a relative `Location` and `request.api-root`; they refine D11 and D13 and ride on
-`verb-http-handler`'s switch as tokens `verb-relative-location` and `request-api-root`.
+The HTTP Verbs draft has a relative `Location`. It refines D11 and D13 and rides on `verb-http-handler`'s switch as
+token `verb-relative-location`. The path of the API root, for the links in a body, is `host.api-root`, which every verb
+may call ([ADR-0204](0204-api-root-is-act.md) D4).
 
 - **The host sends the resolved value.** A reference (non-empty, no leading `/`, backslash, space, control character or `%2F`/`%5C`) is resolved
   with the `url` crate against the placeholder origin plus the request's path and query, accepted only on that origin with a path not beginning
@@ -982,7 +983,6 @@ The HTTP Verbs draft has a relative `Location` and `request.api-root`; they refi
   and the entry carries the target (`WireHttpEntry.target`) with its query masked (ADR-0207); the parent resolves it and serves its own result.
 - **Synthetic frames resolve against their route.** A route entry's root uses the request target; a composed
   call, hook, accessor root or facet call uses `/act/` plus the percent-encoded route, with no query.
-- **`api-root` is the server's value in every frame** (`/act` here, ADR-0163); a script verb without `http=true` traps on it (D6).
 
 ## References
 
