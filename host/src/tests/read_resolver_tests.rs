@@ -306,7 +306,9 @@ impl World {
         let (s, b) = self.get(who, x).await;
         let mut out = vec![("GET", s == StatusCode::OK && b.contains(&marker))];
 
-        let (s, b) = self.send("GET", &format!("/act?prefix={root}/&pageSize=100"), who, &[], "").await;
+        // Asked just below the folder, so a page never loads the folder's own row.
+        let below = format!("{root}/f/g/");
+        let (s, b) = self.send("GET", &format!("/act?prefix={below}&pageSize=100"), who, &[], "").await;
         let listed = serde_json::from_str::<Value>(&b)
             .ok()
             .and_then(|v| v["objects"].as_array().map(|a| a.iter().any(|o| o["path"] == x)));
@@ -323,7 +325,7 @@ impl World {
         if self.verbs {
             let (s, b) = self.verb(who, "get", x).await;
             out.push(("get-at", s == StatusCode::OK && b.contains(&marker)));
-            let (s, b) = self.verb(who, "query", &format!("{root}/")).await;
+            let (s, b) = self.verb(who, "query", &below).await;
             out.push(("object.query", s == StatusCode::OK && b.contains(x)));
         }
         out
