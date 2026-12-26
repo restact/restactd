@@ -10,7 +10,7 @@ use super::governor_hold::MetHidden;
 use super::*;
 mod inherit_pass;
 use crate::ancestry_guard::CreateOrigin;
-use crate::policy::{Decision, Subject};
+use crate::policy::{allow_list_admits, Decision, Subject};
 use crate::site_checks::judge::{PageChecks, RowVerdict};
 use crate::store::AttrsExt;
 use crate::telemetry::facade::TARGET_MGMT;
@@ -69,7 +69,7 @@ fn observe_read(path: &str) {
 /// The log label of a write's origin (the `at` field of the operator log line).
 fn origin_site(origin: CreateOrigin) -> &'static str {
     match origin {
-        CreateOrigin::Request { .. } => "request write",
+        CreateOrigin::Request { .. } | CreateOrigin::Seed => "request write",
         CreateOrigin::VerbFrame => "verb write",
     }
 }
@@ -691,7 +691,7 @@ impl WasmtimeExecutor {
                 let gated = |e: InvokeError| self.ctx.hidden_gate_refusal(object_path, &fresh, principal, false, e);
                 let governors = self
                     .ctx
-                    .creation_gate_anchor(object_path, &fresh, principal, !fresh.contains_key("$owner"))
+                    .creation_gate_anchor(object_path, &fresh, principal, !fresh.contains_key("$owner"), false)
                     .map_err(gated)?;
                 // After the stateless refusals and the creation gate, in the JSON core's order: an
                 // unresolvable policy is a store fault, not a rule the caller can be told about earlier.
@@ -2903,7 +2903,7 @@ impl ExecCtx {
             // governed anchor still passes the admission gate.
             let gated = |e: InvokeError| self.hidden_gate_refusal(object_path, &fresh, principal, verb_remove, e);
             let governors = self
-                .creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"))
+                .creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"), false)
                 .map_err(gated)?;
             // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
             // ADR-0062 Q3, ADR-0200), decided by `may_set_policy`.
@@ -3447,7 +3447,7 @@ impl ExecCtx {
         // ADR-0085), for an ownerless stored object: the anchor's `write` policy admits
         // the writer. No-op once it is owned.
         let gated = |e: InvokeError| self.hidden_gate_refusal(path, current, principal, removal, e);
-        let governors = self.creation_gate_anchor(path, current, principal, false).map_err(gated)?;
+        let governors = self.creation_gate_anchor(path, current, principal, false, false).map_err(gated)?;
         // Object-level write gate on the EFFECTIVE policy (own, inherited, or
         // default) for an already-owned object; an unowned object's first
         // writer owns it (the creation gate above governs the tree case).
@@ -5878,7 +5878,8 @@ impl ExecCtx {
     /// verb write never creates one at all: it is refused at commit).
     ///
     /// A no-op — `Ok(())` — when the object already exists (owned). When NO
-    /// marked anchor governs the path: with `RESTACT_GOVERNED_CREATION` off (the
+    /// marked anchor governs the path, a path with nothing stored is first asked
+    /// of `RESTACT_CREATION_ALLOW` (ADR-0085 D8). Then: with `RESTACT_GOVERNED_CREATION` off (the
     /// default), today's ungated first-writer-owns, byte-identical to before
     /// ADR-0085; when on, admitted only if `incoming_has_policy` (self-anchoring),
     /// else refused `403` (branch 3, ADR-0085 D1/D5 — no anchor exists to mirror
@@ -5896,18 +5897,22 @@ impl ExecCtx {
         principal: &Principal,
         incoming_has_policy: bool,
     ) -> std::result::Result<(), InvokeError> {
-        self.creation_gate_anchor(object_path, current, principal, incoming_has_policy).map(drop)
+        self.creation_gate_anchor(object_path, current, principal, incoming_has_policy, false).map(drop)
     }
 
     /// [`check_creation_gate`](Self::check_creation_gate), answering the marked anchor it decided
     /// against (`None` for an owned object, which it does not walk, and where no anchor governs) and,
     /// for a creation the ancestor-creation guard covers, the parents below it with nothing stored.
+    ///
+    /// `server_write` is the server's own write (a startup seed, a host-managed row), which the creation list is not
+    /// asked about (ADR-0085 D8). A request or a verb frame never passes it.
     pub(crate) fn creation_gate_anchor(
         &self,
         object_path: &str,
         current: &crate::store::Attrs,
         principal: &Principal,
         incoming_has_policy: bool,
+        server_write: bool,
     ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
         // Only a genuine first write (no owner yet) is creation; an owned object's
         // writes are gated by the ordinary write path. `$owner` present ⇒ exists.
@@ -5926,6 +5931,12 @@ impl ExecCtx {
             .walk_governing_ancestors(object_path, Some(&mut visit))
             .map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
         let Some((anchor, a_attrs)) = anchor else {
+            // ADR-0085 D8: asked only where nothing is stored, so an ownerless stored object is no creation.
+            if current.is_empty() && !server_write && !allow_list_admits(self.creation_allow.as_deref(), principal) {
+                return Err(InvokeError::Forbidden(format!(
+                    "creating '{object_path}' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)"
+                )));
+            }
             // Ungoverned: today's first-writer-owns, UNLESS the governed-creation
             // gate (ADR-0085) is on and the creating write doesn't self-anchor.
             if self.governed_creation && !incoming_has_policy {

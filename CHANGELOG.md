@@ -103,6 +103,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Added
 
+- `RESTACT_CREATION_ALLOW` lists who may create an object where no governing anchor reaches the path, and `RESTACT_REGISTRATION_ALLOW` who may create a schedule or a subscription. Both take `sub:`, `role:`, `group:`, `scope:`, `claim:` or `public`; any other caller gets `403` `forbidden`. Unset, nothing changes. A role, group, scope or claim entry does not admit a `runs_as=owner` verb, a hook or a firing. Startup seeds and llm budget usage rows are exempt, existing registrations keep firing, and every node needs the same values.
 - Site checks: an application that embeds restactd can register rules on `HostBuilder` (`register_site_check`,
   `register_site_prepare`) that judge function results, answers of HTTP verbs, raised errors, plainly read stored
   objects, listed values and the events of a stream at an address, whoever wrote the code there. A refusal is

@@ -166,7 +166,9 @@ impl ExecCtx {
                 // ADR-0062 rule 5 and ADR-0085: decided before first-writer-owns assigns `$owner`.
                 CreationRule::Gate => {
                     let has_policy = c.incoming.is_some_and(|m| m.contains_key("$policy"));
-                    c.governors = self.creation_gate_anchor(c.path, NO_ATTRS, c.principal, has_policy)?;
+                    // A host-managed row and a startup seed are the server's own writes (ADR-0085 D8).
+                    let server_write = c.host_row || c.origin == CreateOrigin::Seed;
+                    c.governors = self.creation_gate_anchor(c.path, NO_ATTRS, c.principal, has_policy, server_write)?;
                 }
                 CreationRule::Resolved => {
                     if c.incoming.is_some() {

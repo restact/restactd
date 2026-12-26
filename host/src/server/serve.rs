@@ -192,6 +192,41 @@ pub(crate) async fn serve(
             return Err(BootError::refused(e));
         }
     };
+    // The signing secret is read ONCE, here, because delegation's liveness needs it:
+    // `delegation_enabled` below is "the switch is not off AND the node can sign".
+    // restact#415: a set-but-unusable secret or trusted-header setting refuses boot.
+    let jwt_secret = match check_auth_env() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
+    let trusted_headers = auth::TrustedHeaders {
+        subject_header: env_opt("RESTACT_TRUSTED_IDENTITY_HEADER"),
+        roles_header: env_opt("RESTACT_TRUSTED_ROLES_HEADER"),
+        scopes_header: env_opt("RESTACT_TRUSTED_SCOPES_HEADER"),
+        groups_header: env_opt("RESTACT_TRUSTED_GROUPS_HEADER"),
+    };
+    let oidc_cfg = match build_oidc_config() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: OIDC configuration: {e}");
+            return Err(BootError::refused(format!("OIDC configuration: {e}")));
+        }
+    };
+    // ADR-0113: ONE auth predicate (shared with `AppState::auth_configured` and the reown parse).
+    let auth_configured =
+        policy::auth_configured(jwt_secret.is_some(), oidc_cfg.is_some(), trusted_headers.subject_header.is_some());
+    // The operator allow lists (ADR-0085 D8, ADR-0045), judged before the store opens. The executor reads the
+    // creation list itself, as a worker does.
+    let creation_allow =
+        allow_list_at_boot("RESTACT_CREATION_ALLOW", std::env::var_os("RESTACT_CREATION_ALLOW"), auth_configured)?;
+    let registration_allow = allow_list_at_boot(
+        "RESTACT_REGISTRATION_ALLOW",
+        std::env::var_os("RESTACT_REGISTRATION_ALLOW"),
+        auth_configured,
+    )?;
     let data_dir = std::env::var("RESTACT_DATA_DIR").ok().filter(|s| !s.is_empty());
     let pg_url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
     let Backends { store, coordinator, shared, quotas, event_transport, listeners, data_dir_lock } =
@@ -204,16 +239,6 @@ pub(crate) async fn serve(
     // backend) BEFORE the first request, and a revocation that cannot be
     // committed refuses boot. Parent-only, like the other boot interlocks: a
     // `RESTACT_WORKER` re-exec returns before `serve`.
-    // The signing secret is read ONCE, here, because delegation's liveness needs it:
-    // `delegation_enabled` below is "the switch is not off AND the node can sign".
-    // restact#415: a set-but-unusable secret or trusted-header setting refuses boot.
-    let jwt_secret = match check_auth_env() {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            return Err(BootError::refused(e));
-        }
-    };
     let jwt_max_ttl = match check_jwt_max_ttl_env() {
         Ok(cap) => cap,
         Err(e) => {
@@ -318,29 +343,12 @@ pub(crate) async fn serve(
             return Err(BootError::refused(e));
         }
     };
-    let trusted_headers = auth::TrustedHeaders {
-        subject_header: env_opt("RESTACT_TRUSTED_IDENTITY_HEADER"),
-        roles_header: env_opt("RESTACT_TRUSTED_ROLES_HEADER"),
-        scopes_header: env_opt("RESTACT_TRUSTED_SCOPES_HEADER"),
-        groups_header: env_opt("RESTACT_TRUSTED_GROUPS_HEADER"),
-    };
-    let oidc_cfg = match build_oidc_config() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: OIDC configuration: {e}");
-            return Err(BootError::refused(format!("OIDC configuration: {e}")));
-        }
-    };
     let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
     if let Some(msg) = policy::removed_binding_value(raw_binding.as_deref()) {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
         return Err(BootError::refused(msg));
     }
-    // ADR-0113: ONE auth predicate (shared with `AppState::auth_configured` and the
-    // reown parse) decides the posture default; the resolver returns the mode AND
-    // why, so the boot lines below key on the reason, never on the raw string.
-    let auth_configured =
-        policy::auth_configured(jwt_secret.is_some(), oidc_cfg.is_some(), trusted_headers.subject_header.is_some());
+    // The resolver returns the mode AND why, so the boot lines below key on the reason, never on the raw string.
     let (object_binding, binding_reason) = policy::resolve_object_binding(raw_binding.as_deref(), auth_configured);
     // The ancestor-creation guard (restact#292): computed once, here, and handed to the
     // executor (and, through it, to every isolation worker).
@@ -734,6 +742,12 @@ pub(crate) async fn serve(
             }
         }
     };
+    if creation_allow.is_some() && !wasm_exec::policy_inheritance_from_env() {
+        tracing::info!(
+            target: telemetry::facade::TARGET_BOOT,
+            "creation list: policy inheritance is off, so RESTACT_CREATION_ALLOW decides every creation"
+        );
+    }
     // The ancestor-creation guard's posture (restact#292), one line beside the binding and reown ones.
     if ancestry_guard.is_on() {
         let exemption = match &reown_policy {
@@ -914,7 +928,8 @@ pub(crate) async fn serve(
         // `deployments.json`), bounds from env.
         regs: Arc::new(
             registrations::RegState::from_env(store.clone(), wasm_permits as u64)
-                .with_write_cap(registration_write_cap),
+                .with_write_cap(registration_write_cap)
+                .with_allow(registration_allow),
         ),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         grant_write_rate: sub_tokens::MintRateLimiter::new(),

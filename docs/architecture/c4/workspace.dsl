@@ -428,6 +428,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_policy = restactd.host.secrets -> restactd.host.policy "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
+        r_seed_ancestry_guard = restactd.host.seed -> restactd.host.ancestry_guard "uses" "" "Minor"
         r_seed_app_state = restactd.host.seed -> restactd.host.app_state "uses" "" "Minor"
         r_seed_auth = restactd.host.seed -> restactd.host.auth "uses" "" "Minor"
         r_seed_management = restactd.host.seed -> restactd.host.management "uses" "" "Minor"

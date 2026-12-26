@@ -390,6 +390,19 @@ pub(crate) fn governed_creation_refused() -> bool {
     true
 }
 
+/// An operator allow list as a server reads it at start (ADR-0085 D8, ADR-0045): a bad value logs a fatal line
+/// naming the variable and refuses to start.
+pub(crate) fn allow_list_at_boot(
+    var: &str,
+    raw: Option<std::ffi::OsString>,
+    auth_configured: bool,
+) -> Result<Option<Vec<policy::Subject>>, BootError> {
+    policy::parse_allow_list(var, raw.as_deref(), auth_configured).map_err(|e| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
+    })
+}
+
 /// The one address `RESTACT_BIND` resolves to, or the refusal text: none, or several (restact#555).
 pub(crate) fn single_bind_address(
     setting: &str,
