@@ -2207,7 +2207,7 @@ struct Needs {
     deploy: [&'static str; 2],
 }
 
-const NEEDS: [Needs; 11] = [
+const NEEDS: [Needs; 12] = [
     Needs {
         id: "COMPOSE/PATTERN-RAO",
         tokens: &["runs-as-owner", "composition"],
@@ -2216,6 +2216,7 @@ const NEEDS: [Needs; 11] = [
     Needs { id: "OPT/ADMIN-REOWN-02", tokens: &["runs-as-owner"], deploy: ["verb=confrw2", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER", tokens: &["runs-as-owner"], deploy: ["verb=inv:who", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER-PY", tokens: &["runs-as-owner"], deploy: ["verb=invpy:who", "runs_as=owner"] },
+    Needs { id: "IDENT/INVOKER-CHAIN", tokens: &["runs-as-owner"], deploy: ["verb=invca:hook", "runs_as=owner"] },
     Needs { id: "IDENT/INVOKER-PAIRWISE", tokens: &["runs-as-owner"], deploy: ["verb=ipw", "lang=text/javascript"] },
     Needs { id: "IDENT/INVOKER-PAIRWISE-PY", tokens: &["runs-as-owner"], deploy: ["verb=ipw", "lang=text/x-python"] },
     Needs { id: "OPT/VND-04", tokens: &["composition"], deploy: ["verb=vnd4hall:go", "calls="] },
@@ -2259,7 +2260,11 @@ fn checks_skip_without_each_token_they_need_and_run_without_the_others() {
         for n in &NEEDS {
             let seen: Seen = Arc::default();
             let srv = needs_server(missing, seen.clone());
-            let r = compose_run_with(&srv, n.id, &[("RESTACT_TOKEN_OPERATOR", "op-tok")]);
+            let r = compose_run_with(
+                &srv,
+                n.id,
+                &[("RESTACT_TOKEN_OPERATOR", "op-tok"), ("RESTACT_TOKEN_GROUPS", "gina-tok")],
+            );
             let gated = missing.filter(|m| n.tokens.contains(m));
             let sent = seen.lock().unwrap().iter().any(|l| n.deploy.iter().all(|d| l.contains(d)));
             let mut bad = Vec::new();

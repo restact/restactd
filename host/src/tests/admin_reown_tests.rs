@@ -104,9 +104,10 @@ fn marker(tag: &str, label: &str, version: u32) -> String {
     )
 }
 
-/// ADR-0084's probe: reports the acting subject and the frame originator.
-const INVOKER_JS: &str =
-    r#"function invoke(i){ return JSON.stringify({subj: caller.subject()||null, inv: caller.invoker()||null}); }"#;
+/// ADR-0084's probe: reports the acting subject and the frame originator. The input `subject-only` asks for the
+/// subject alone, for a call made once the grant is cleared (the read would end it `403`).
+const INVOKER_JS: &str = r#"function invoke(i){ var a = String(i) !== "subject-only"; return JSON.stringify({subj: caller.subject()||null, inv: a ? caller.invoker()||null : null}); }"#;
+const SUBJECT_ONLY: &str = "subject-only";
 
 fn sanitize(s: &str) -> String {
     s.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
@@ -301,6 +302,11 @@ impl Fx {
 
     async fn invoke(&self, who: &str, route: &str) -> Resp {
         raw(&self.st, "POST", &format!("/act/{}", enc(route)), Some(self.tok(who)), None, "").await
+    }
+
+    /// [`Self::invoke`] with the probe told not to read the originator.
+    async fn invoke_subject(&self, who: &str, route: &str) -> Resp {
+        raw(&self.st, "POST", &format!("/act/{}", enc(route)), Some(self.tok(who)), None, SUBJECT_ONLY).await
     }
 }
 
@@ -859,7 +865,10 @@ async fn reown_clears_runs_as_and_invoker_grant() {
         let m = fx.meta("alice", &fx.elev()).await;
         assert!(m["verb"].get("runsAs").is_none(), "no runsAs after the move: {m}");
         assert!(m["verb"].get("invoker").is_none(), "no invoker grant after the move: {m}");
-        let r = fx.invoke("carol", &fx.elev()).await;
+        let asked = fx.invoke("carol", &fx.elev()).await;
+        assert_eq!(asked.status, StatusCode::FORBIDDEN, "without the grant the read is refused: {}", asked.text);
+        assert!(asked.text.contains(crate::tests::invoker_chain_tests::NO_GRANT), "{}", asked.text);
+        let r = fx.invoke_subject("carol", &fx.elev()).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert!(
             r.text.contains(&format!("\"subj\":\"{}\"", fx.pw("alice", "carol"))),
@@ -1009,7 +1018,7 @@ async fn reown_code_put_keeps_runs_as_off_until_reregistration() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let m = fx.meta("alice", &fx.elev()).await;
         assert_eq!(m["verb"]["runsAs"], json!("owner"), "{m}");
-        let r = fx.invoke("carol", &fx.elev()).await;
+        let r = fx.invoke_subject("carol", &fx.elev()).await;
         assert!(
             r.text.contains(&format!("\"subj\":\"{}\"", fx.pw("alice", "alice"))),
             "now it acts as its new owner: {}",
@@ -2384,7 +2393,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         assert_eq!(reg.runs_as_owner, rec.runs_as_owner, "[{n}] ... on runs_as");
         assert_eq!(reg.invoker_grant, rec.invoker_grant, "[{n}] ... on the invoker grant");
         if rec.owner == "alice" {
-            let inv = fx.invoke("carol", &elev).await;
+            let inv = fx.invoke_subject("carol", &elev).await;
             assert_eq!(inv.status, StatusCode::OK, "[{n}] {}", inv.text);
             fx.assert_not_run_as_bob(&inv.text, &format!("[{n}] after the reown"));
             let put = raw(
@@ -2418,7 +2427,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         )
         .await;
         assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] bob is refused after the retry: {}", put.text);
-        let inv = fx.invoke("carol", &elev).await;
+        let inv = fx.invoke_subject("carol", &elev).await;
         fx.assert_not_run_as_bob(&inv.text, &format!("[{n}]"));
     }
 }
@@ -2754,7 +2763,7 @@ async fn assert_failed_write_recovers(fx: &Fx, store: &Arc<dyn Store>, coord: &R
     )
     .await;
     assert_eq!(put.status, StatusCode::FORBIDDEN, "[{label}] bob is refused manage: {}", put.text);
-    let inv = fx.invoke("carol", &elev).await;
+    let inv = fx.invoke_subject("carol", &elev).await;
     fx.assert_not_run_as_bob(&inv.text, &format!("[{label}]"));
 }
 

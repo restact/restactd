@@ -832,6 +832,11 @@ fn probe(version: &str) -> String {
 
 const OWNER_ONLY: &str = "owner-only-note";
 
+/// [`probe`] for the verb without the grant, which may not ask.
+fn probe_without_grant(version: &str) -> String {
+    probe(version).replace("caller.invoker()||null", "null")
+}
+
 /// Bob's call of `route`: the version that ran, whether it read the owner's note, and whether it saw the invoker.
 async fn bob_sees(fx: &Fx, bob: &str, route: &str) -> (String, bool, bool) {
     let text = [("content-type", "text/plain")];
@@ -864,7 +869,8 @@ async fn code_put_and_rollback_keep_runs_as_owner_and_invoker() {
             ("codeput/plain:run", "&exec=public", false),
         ];
         for (route, options, elevated) in cases {
-            let v1 = Upload { media: JS, bytes: probe("v1").into_bytes(), answers: "" };
+            let src = if elevated { probe } else { probe_without_grant };
+            let v1 = Upload { media: JS, bytes: src("v1").into_bytes(), answers: "" };
             let r = fx.post_module(route, &v1, options).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] {route}: setup deploy: {}", r.text());
             let want = |version: &str| (version.to_string(), elevated, elevated);
@@ -872,7 +878,7 @@ async fn code_put_and_rollback_keep_runs_as_owner_and_invoker() {
 
             let js = [("content-type", JS)];
             let code = format!("/act/{route}/code");
-            let r = fx.call("PUT", &code, Some(&fx.who), &js, probe("v2").as_bytes()).await;
+            let r = fx.call("PUT", &code, Some(&fx.who), &js, src("v2").as_bytes()).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {route}: PUT code: {}", r.text());
 
             for (step, version) in [("a code PUT", "v2"), ("a rollback", "v1")] {

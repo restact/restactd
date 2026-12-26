@@ -315,6 +315,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "IDENT/GROUPS" Core "Caller Identity";
     "IDENT/INVOKER" Core "Caller Identity";
     "IDENT/INVOKER-PY" Core "Caller Identity";
+    "IDENT/INVOKER-CHAIN" Core "Caller Identity";
     "IDENT/CLAIM-SUB" Core "Caller Identity";
     "IDENT/CLAIM-SUB-PY" Core "Caller Identity";
     "IDENT/INVOKER-PAIRWISE" Core "Caller Identity";
