@@ -1103,7 +1103,15 @@ async fn anchor(r: &Rig, rest: &str, publish: Option<Value>) {
     if let Some(list) = publish {
         policy["publish"] = list;
     }
-    r.object(&r.ops, &r.at(rest), json!({"k": "v", "$policy": policy})).await;
+    let path = r.at(rest);
+    if r.st.policy_inheritance {
+        r.object(&r.ops, &path, json!({"k": "v", "$policy": policy})).await;
+        return;
+    }
+    // With folder rules off the mark is refused on a write; a stored one stays, so it is planted.
+    let record = json!({"k": "v", "$policy": policy.to_string(), "$owner": r.ops.sub});
+    let record: crate::store::Attrs = serde_json::from_value(record).expect("a record");
+    r.st.store.put_attrs(&path, &record).expect("plant");
 }
 
 /// An object without a `$policy`.

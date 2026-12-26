@@ -384,7 +384,8 @@ named_entries() {
     mark ref "$t" "[$p] the author's $id on the team's topic"; args=("$t" "$MK")
     mark adm "$k" "[$p] the author's $id on their own"; args+=("$k" "$MK")
     if [ "$id" = hook ]; then
-      dep "$OPS" "$p-oh/{id}:onCreate" "" "$(tries "$p-ores" "$id" "${args[@]}")"; plain "$MIA" "$p-oh/1"
+      dep "$OPS" "$p-oh/{id}:onCreate" "" "$(tries "$p-ores" "$id" "${args[@]}")"
+      topic "$MIA" "$p-oh/1" - # a hook runs only for an object its registrant may read
     else
       dep "$OPS" "$p-tick:go" "" "$(tries "$p-ores" "$id" "${args[@]}")"
       sid="$(curl -gs -X POST -H "$(auth "$OPS")" -H "$JA" -d "{\"target\":\"$p-tick:go\",\"intervalSeconds\":1}" "$B/act/schedules" | jq -r .id)"
