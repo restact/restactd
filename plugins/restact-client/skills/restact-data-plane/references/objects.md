@@ -37,7 +37,9 @@ A path holding an object the caller may neither read nor write answers the same.
 By default, only the object's owner can set `$policy`. Under policy inheritance,
 the owner of the nearest governing ancestor sets it, even when the object is
 itself a policy anchor. Other callers get `403` if they can read the object
-and `404` if they cannot.
+and `404` if they cannot. On an object somebody else owns, that anchor owner
+names `read`, `write` and `delete` (a list left out is `400`): `owner` there is
+the object's owner, so add your own `sub:` to the lists you want to stay in.
 
 `$policy.publish` (feature `event-publish-policy`) decides who publishes to the object's topic. Without it only the
 owner and verbs the owner wrote may, unless the operator sets another default. Create the object before a verb
