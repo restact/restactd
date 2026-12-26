@@ -722,6 +722,8 @@ async fn each_name_of_a_list_reads_the_events_of_the_deleted_object() {
         let object = fx.p("deleted");
         let body = json!({ "members": ["bob", "carol"], "$policy": members_read() });
         fx.must_put(&fx.alice, &object, &body.to_string()).await;
+        // Keeps one row under the scratch tag, which its cleanup requires.
+        fx.must_put(&fx.alice, &fx.p("kept"), "{}").await;
         let mut tap = fx.st.event_bus.tap_subscribe();
         let d = fx.call("DELETE", &format!("/act/{object}"), &fx.alice, None, b"").await;
         assert!(d.status.is_success(), "[{}] DELETE: {} {}", b.name, d.status, d.text());
