@@ -2310,7 +2310,7 @@ fn resolve_verify(
             &route,
             &opts.policy.owner,
             |r| {
-                exec.object_get_checked(r, who).unwrap_or_else(|e| {
+                exec.object_get_for_use(r, who).unwrap_or_else(|e| {
                     fault = Some(e);
                     None
                 })

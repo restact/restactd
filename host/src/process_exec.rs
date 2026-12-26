@@ -2572,6 +2572,13 @@ impl Executor for ProcessExecutor {
     fn quota_debit_egress(&self, tenant: &str, bytes: u64, wall_ms: u64) {
         self.inner.quota_debit_egress(tenant, bytes, wall_ms)
     }
+    fn object_read_grants_use(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.inner.object_read_grants_use(object_path, principal)
+    }
     fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         // A stored-attribute read over already-committed shared-store state, not
         // verb execution — safe to answer in-process, exactly like

@@ -271,6 +271,9 @@ pub enum Subject {
     Readers(String),
     /// A malformed/unknown matcher — admits no one (fail closed). Holds the word it was parsed from.
     Never(String),
+    /// The readers an object would have from above without a `$policy` (ADR-0062). Only the `read` list of an object's
+    /// own `$policy` holds it ([`parse_read_list`]); it matches nobody itself, and the resolver adds those readers.
+    Inherited,
 }
 
 /// What a matcher or a verb-policy check answered (ADR-0108 D7). Only `Admits` grants.
@@ -431,6 +434,7 @@ impl Subject {
             Subject::Prop(n) => format!("prop:{n}"),
             Subject::Readers(path) => format!("readers:{path}"),
             Subject::Never(_) => "never".to_string(),
+            Subject::Inherited => "inherited".to_string(),
         }
     }
 
@@ -476,7 +480,7 @@ impl Subject {
             },
             // `readers:` is evaluated only by `matches_verb` (verb policy,
             // ADR-0108 D7); object `$policy`/ACL evaluation never resolves it.
-            Subject::Readers(_) | Subject::Never(_) => false,
+            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => false,
         }
     }
 }
@@ -501,6 +505,12 @@ fn is_valid_prop_matcher_name(name: &str) -> bool {
 /// that rule themselves — this preserves an explicit empty list verbatim.
 pub fn parse_subjects(tokens: &[String]) -> Vec<Subject> {
     tokens.iter().map(|s| Subject::parse(s)).collect()
+}
+
+/// [`parse_subjects`] for the `read` list of an object `$policy`, which alone takes `inherited` (ADR-0062).
+pub(crate) fn parse_read_list(tokens: &[String]) -> Vec<Subject> {
+    let read = |t: &String| if t.trim() == "inherited" { Subject::Inherited } else { Subject::parse(t) };
+    tokens.iter().map(read).collect()
 }
 
 /// [`parse_subjects`] for a persisted VERB policy: additionally recognizes the
@@ -635,7 +645,7 @@ pub(crate) fn parse_allow_list(
             Subject::Sub(id) => named(id) && id != "anonymous",
             Subject::Role(v) | Subject::Group(v) | Subject::Scope(v) => named(v),
             Subject::Claim(k, v) => named(k) && named(v),
-            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) => false,
+            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => false,
         };
         if !usable {
             return Err(format!(
@@ -711,7 +721,7 @@ impl PropAcl {
     /// never counts, so a `true` here holds for every object the property could sit on.
     pub fn statically_admits_read(&self, principal: &Principal) -> bool {
         self.read.iter().any(|s| match s {
-            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) => false,
+            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => false,
             other => other.matches_ctx(principal, "", None),
         })
     }
@@ -1087,7 +1097,7 @@ pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate
                 Some(v) if v != "anonymous" => Some(ReadAtom::Sub(v.to_string())),
                 _ => None,
             },
-            Subject::Readers(_) | Subject::Never(_) => None,
+            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => None,
         })
         .collect()
 }

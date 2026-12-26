@@ -520,6 +520,12 @@ fn dispatch(
     }
     // D3: the use-grant is `read` on the connector, evaluated under THIS
     // principal through the host's ordinary object read path (D1 rule 3).
+    let unread = || {
+        EgressError::new(
+            egress::EGRESS_DENIED,
+            format!("no connector readable at {:?} for this principal; rule connector-read", req.connector),
+        )
+    };
     let (record, withheld) = ctx
         .read_object_withheld(&req.connector, principal)
         .map_err(|_| {
@@ -528,14 +534,14 @@ fn dispatch(
                 "the connector's record could not be read from the object store".to_string(),
             )
         })?
-        .ok_or_else(|| {
-            EgressError::new(
-                egress::EGRESS_DENIED,
-                format!("no connector readable at {:?} for this principal; rule connector-read", req.connector),
-            )
-        })?;
+        .ok_or_else(unread)?;
     // D1 rules 1 + 3 (reused verbatim by D2).
     let own_policy = ctx.object_own_policy_raw(&req.connector).map_err(|_| egress::connector_unreadable())?;
+    if own_policy.as_deref().is_some_and(egress::holds_inherited)
+        && !ctx.read_grants_use(&req.connector, principal).map_err(|_| egress::connector_unreadable())?
+    {
+        return Err(unread());
+    }
     let policy = egress::connector_policy(own_policy, &req.connector)?;
     if policy.read.is_empty() {
         return Err(EgressError::new(
@@ -698,7 +704,10 @@ fn dispatch(
         let values = match egress::resolve_secret_refs(
             ctx.secrets_mount_pattern(),
             ctx.secrets_backend(),
-            |path, princ| ctx.read_object_checked(path, princ),
+            |path, princ| match ctx.read_object_checked(path, princ)? {
+                Some(record) if ctx.read_grants_use(path, princ)? => Ok(Some(record)),
+                _ => Ok(None),
+            },
             &req.connector,
             std::slice::from_ref(&parsed.secret_ref),
             principal,
@@ -2671,6 +2680,35 @@ mod tests {
             an_unscoped_call_through_another_owners_connector_is_not_refused_by_the_gate,
             a_scoped_non_reader_gets_the_connector_read_refusal_not_an_owner_answer,
         );
+    }
+
+    /// `inherited` in a `read` list hands on readers, never the use of a connector or of a secret reference (ADR-0062).
+    #[test]
+    fn a_reader_through_inherited_alone_calls_no_model() {
+        const SEES: &str = r#"{"read":["owner","inherited"],"write":["owner"],"delete":["owner"]}"#;
+        const USES: &str = r#"{"read":["owner","inherited","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+        for (what, conn, reference, refusal) in [
+            ("the connector", SEES, USES, Some(egress::EGRESS_DENIED)),
+            ("the reference", USES, SEES, Some(egress::SECRET_DENIED)),
+            ("named in both", USES, USES, None),
+        ] {
+            let listener = Listener::start(ok_reply(OK_BODY));
+            let store: Arc<dyn Store> = Arc::new(MemStore::new());
+            let exec = executor_on(store.clone(), llm_connector(listener.port(), &[("$policy", conn)]), &[]);
+            let bobs = r#"{"read":["sub:bob"],"inherit":["read"]}"#;
+            let folder = BTreeMap::from([("$owner".to_string(), "alice".into()), ("$policy".to_string(), bobs.into())]);
+            store.put_attrs("ws/1", &folder).expect("seed folder");
+            let mut secret = secret_obj();
+            secret.insert("$policy".to_string(), reference.into());
+            store.put_attrs(SECRET, &secret).expect("seed secret");
+            for path in [CONN, SECRET] {
+                let read = exec.ctx().read_object_checked(path, &bob()).expect("read");
+                assert!(read.is_some(), "{what}: control: bob reads {path}");
+            }
+            let r = complete(exec.ctx(), &bob(), &bob(), TEST_VERB, req(one_message()));
+            assert_eq!(r.as_ref().err().map(|e| e.code), refusal, "{what}: {r:?}");
+            assert_eq!(listener.requests().len(), usize::from(refusal.is_none()), "{what}");
+        }
     }
 
     #[test]

@@ -1879,7 +1879,7 @@ fn splice_request_inner(
     let values = resolve_secret_refs(
         state.secrets_mount.as_deref(),
         state.secrets_backend.as_ref(),
-        |path, princ| state.exec.object_get_checked(path, princ),
+        |path, princ| state.exec.object_get_for_use(path, princ),
         &prepared.connector,
         &prepared.secret_refs,
         principal,
@@ -2062,12 +2062,22 @@ fn validate(
     // policy engine through its ordinary object read path under THIS principal.
     // A principal that cannot read the connector gets exactly the refusal an
     // absent connector gets — absent-indistinguishable, no existence oracle.
-    let (record, withheld) =
-        state.exec.object_get_withheld(&req.connector, principal).map_err(|_| connector_unreadable())?.ok_or_else(
-            || denied("connector-read", &format!("no connector readable at {:?} for this principal", req.connector)),
-        )?;
+    let unread =
+        || denied("connector-read", &format!("no connector readable at {:?} for this principal", req.connector));
+    let (record, withheld) = state
+        .exec
+        .object_get_withheld(&req.connector, principal)
+        .map_err(|_| connector_unreadable())?
+        .ok_or_else(unread)?;
     // D1 rules 1 + 3.
     let own_policy = state.exec.object_own_policy_raw(&req.connector).map_err(|_| connector_unreadable())?;
+    // A reader whom only `inherited` admits is refused the use like one who may not read it (D3), before anything else
+    // about the record is said.
+    if own_policy.as_deref().is_some_and(holds_inherited)
+        && !state.exec.object_read_grants_use(&req.connector, principal).map_err(|_| connector_unreadable())?
+    {
+        return Err(unread());
+    }
     let policy = connector_policy(own_policy, &req.connector)?;
     // D3 again: the use-grant is the connector's own EXPLICIT `read` list. An
     // omitted one admits the owner by default, which is not a list anyone wrote,
@@ -2092,6 +2102,12 @@ fn validate(
         splice: parsed.splice,
         principal: principal.clone(),
     })
+}
+
+/// Whether a stored `$policy` has a `read` list that holds `inherited`.
+pub(crate) fn holds_inherited(raw: &str) -> bool {
+    let own = crate::store::parse_object_policy(raw);
+    own.is_some_and(|r| r.to_policy().read.contains(&crate::policy::Subject::Inherited))
 }
 
 /// A store fault on the connector's record. The store's own text is only logged.
@@ -4590,6 +4606,41 @@ mod tests {
             a_declared_reference_no_template_references_is_refused,
             an_off_mount_reference_is_refused,
         );
+    }
+
+    /// `inherited` in a `read` list hands on readers, never the use of a connector or of a secret reference (ADR-0062).
+    #[test]
+    fn a_reader_through_inherited_alone_uses_nothing() {
+        const SEES: &str = r#"{"read":["owner","inherited"],"write":["owner"],"delete":["owner"]}"#;
+        const USES: &str = r#"{"read":["owner","inherited","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+        let bobs = r#"{"read":["sub:bob"],"inherit":["read"]}"#;
+        let folder = BTreeMap::from([("$owner".to_string(), "alice".into()), ("$policy".to_string(), bobs.into())]);
+        for (what, conn, reference, who, code) in [
+            ("the connector", SEES, USES, bob(), EGRESS_DENIED),
+            ("the reference", USES, SEES, bob(), SECRET_DENIED),
+            ("named in both", USES, USES, bob(), EGRESS_BLOCKED_ADDRESS),
+            ("the owner", SEES, SEES, alice(), EGRESS_BLOCKED_ADDRESS),
+        ] {
+            let c = connector(&[
+                ("$policy", conn),
+                ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                ("splice", r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#),
+            ]);
+            let objects = [("ws/1", folder.clone()), (CONN, c), (SECRET, secret_obj(&[("$policy", reference)]))];
+            let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
+            let st = crate::tests::http_tests::with_secrets(state_with(&objects), MOUNT, backend.clone());
+            for path in [CONN, SECRET] {
+                let read = st.exec.object_get_checked(path, &who).expect("read");
+                assert!(read.is_some(), "{what}: control: {path} is readable");
+            }
+            let e = dispatch(&st, &cfg(), &who, &req()).expect_err("refused, or blocked at the send");
+            assert_eq!(e.code, code, "{what}: {e}");
+            assert_eq!(backend.resolves(), usize::from(code == EGRESS_BLOCKED_ADDRESS), "{what}");
+            if code == EGRESS_DENIED {
+                let carol = Principal { subject: Some("carol".into()), ..Default::default() };
+                assert_eq!(e.detail, refused(&st, &carol, &req(), code).detail, "answered like a stranger");
+            }
+        }
     }
 
     #[test]

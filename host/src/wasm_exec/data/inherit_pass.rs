@@ -282,28 +282,6 @@ fn parse_policy(record: &crate::store::Attrs) -> Option<Rc<ObjectPolicy>> {
     crate::store::parse_object_policy(raw).map(|r| Rc::new(r.to_policy()))
 }
 
-/// Condition 1 for a holder its own record judges; `None` for one with no `$policy`, which what is above it
-/// judges, unless `owned` says its owner is reading. `parsed` is the record's `$policy` when the read already
-/// parsed it.
-fn holder_verdict(
-    attrs: &crate::store::Attrs,
-    parsed: Option<Rc<ObjectPolicy>>,
-    principal: &Principal,
-    owned: bool,
-) -> Option<bool> {
-    let allowed = if attrs.get("$owner").is_some_and(|v| !v.is_string()) {
-        false
-    } else if attrs.contains_key("$policy") {
-        parsed.or_else(|| parse_policy(attrs)).is_some_and(|p| judge(&p, attrs, principal))
-    } else if owned {
-        true
-    } else {
-        return None;
-    };
-    verdict_span(allowed);
-    Some(allowed)
-}
-
 /// One `restact.policy` span per verdict (ADR-0100 D4).
 fn verdict_span(allowed: bool) {
     let span = crate::telemetry::facade::policy_span();
@@ -391,7 +369,13 @@ impl ExecCtx {
                     Governance::GovernsNothing => None,
                     Governance::Anchor(anchor) => {
                         let policy = found.policy.clone().or_else(|| parse_policy(anchor));
-                        Some((policy.is_some_and(|p| judge(&p, anchor, principal)), false))
+                        Some(match policy {
+                            None => (false, false),
+                            Some(p) => match self.taken_in_or_malformed(path, &ancestor, &p.read, principal)? {
+                                Some(more) => (judge(&p, anchor, principal) || more, false),
+                                None => (false, true),
+                            },
+                        })
                     }
                     Governance::Malformed(why) => {
                         emit_fault_record(format!(
@@ -414,20 +398,28 @@ impl ExecCtx {
             if ((gate.is_some() && gate_unanchored.is_none()) || slots.iter().any(Slot::awaits_policy))
                 && found.record.as_deref().is_some_and(|r| r.contains_key("$policy"))
             {
-                let handed = hand_down(ancestor.clone(), found.clone());
+                let mut handed = hand_down(ancestor.clone(), found.clone());
                 if let Err(why) = &handed {
                     emit_fault_record(format!(
                         "policy anchor walk failed closed for '{}': {why}",
                         crate::egress::escape_field(path)
                     ));
                 }
+                // Whether the list the folder's own `inherited` stands for has the reader.
+                let mut more = false;
+                if let Ok(Some(h)) = &handed {
+                    match self.taken_in_or_malformed(path, &h.path, &h.read, principal)? {
+                        Some(found) => more = found,
+                        None => handed = Err(AnchorWalkError::Malformed("a record above the folder is malformed")),
+                    }
+                }
                 if let Some(attrs) = gate.filter(|_| gate_unanchored.is_none()) {
                     let owner = attrs.str_of("$owner").unwrap_or("anonymous");
-                    let readable = handed.as_ref().is_ok_and(|h| unanchored_read(owner, h.as_ref(), principal));
+                    let readable = more || handed.as_ref().is_ok_and(|h| unanchored_read(owner, h.as_ref(), principal));
                     gate_unanchored = Some((readable, handed.is_err()));
                 }
                 let way = match &handed {
-                    Ok(Some(h)) if crate::policy::list_admits(&h.read, principal, &h.owner, Some(&h.attrs)) => LISTED,
+                    Ok(Some(h)) if more || h.lists(principal) => LISTED,
                     Ok(Some(_)) => UNLISTED,
                     Ok(None) => NOTHING_HANDED,
                     Err(_) => UNREADABLE,
@@ -470,10 +462,13 @@ impl ExecCtx {
                     continue;
                 }
                 // Condition 1, once per record.
-                let verdict = *own.get_or_insert_with(|| {
-                    let parsed = found.policy.clone().filter(|_| buffered.is_none());
-                    holder_verdict(attrs, parsed, principal, self.owner_needs_no_walk(attrs, principal))
-                });
+                let verdict = match own {
+                    Some(verdict) => verdict,
+                    None => {
+                        let parsed = found.policy.clone().filter(|_| buffered.is_none());
+                        *own.insert(self.holder_verdict(path, &ancestor, attrs, parsed, principal)?)
+                    }
+                };
                 let admits = match verdict {
                     Some(true) => possible,
                     Some(false) => 0,
@@ -544,6 +539,60 @@ impl ExecCtx {
             return Err(PassError::TooLarge);
         }
         Ok(Pass::Admitted { members, hidden })
+    }
+
+    /// Condition 1 for the holder at `holder` its own record judges; `None` for one with no `$policy`, which what is
+    /// above it judges, unless its owner is reading and needs no walk. `parsed` is the record's `$policy` when the
+    /// read already parsed it.
+    fn holder_verdict(
+        &self,
+        path: &str,
+        holder: &str,
+        attrs: &crate::store::Attrs,
+        parsed: Option<Rc<ObjectPolicy>>,
+        principal: &Principal,
+    ) -> std::result::Result<Option<bool>, InvokeError> {
+        let allowed = if attrs.get("$owner").is_some_and(|v| !v.is_string()) {
+            false
+        } else if attrs.contains_key("$policy") {
+            match parsed.or_else(|| parse_policy(attrs)) {
+                None => false,
+                Some(p) => self
+                    .taken_in_or_malformed(path, holder, &p.read, principal)?
+                    .is_some_and(|more| more || judge(&p, attrs, principal)),
+            }
+        } else if self.owner_needs_no_walk(attrs, principal) {
+            true
+        } else {
+            return Ok(None);
+        };
+        verdict_span(allowed);
+        Ok(Some(allowed))
+    }
+
+    /// [`taken_in`](ExecCtx::taken_in) for a list the read of `path` met at `holder`; `None` where a record above
+    /// is malformed. A store fault fails the read.
+    fn taken_in_or_malformed(
+        &self,
+        path: &str,
+        holder: &str,
+        list: &[Subject],
+        principal: &Principal,
+    ) -> std::result::Result<Option<bool>, InvokeError> {
+        match self.taken_in(holder, list, principal) {
+            Ok(more) => Ok(Some(more)),
+            Err(AnchorWalkError::Malformed(why)) => {
+                emit_fault_record(format!(
+                    "policy anchor walk failed closed for '{}': {why}",
+                    crate::egress::escape_field(path)
+                ));
+                Ok(None)
+            }
+            Err(e) => {
+                verdict_span(false);
+                Err(self.anchor_walk_refusal(path, &e))
+            }
+        }
     }
 
     /// Conditions 2 and 3 of ADR-0112 A1: the rule in effect at the object admits `principal` on the
