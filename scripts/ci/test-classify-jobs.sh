@@ -57,10 +57,10 @@ t "false true false false" host/src/quota.rs
 t "false true false false" host/src/pg/x.rs
 t "false true false false" host/src/pg/migrations/0007_x.sql
 t "false true false false" host/src/store.rs
-t "false true false false" host/src/grants.rs
-t "false true false false" host/src/delegation.rs
-# The postgres-lib job runs the library tests in every heavy run, so these files do not need the postgres job.
-for p in grants_exchange delegation_edge delegation_provenance delegation_actor; do t "$F" "host/src/tests/${p}_tests.rs"; done
+t "false true false false" host/src/grants.rs host/src/tests/grants_exchange_tests.rs
+t "false true false false" host/src/delegation.rs host/src/tests/delegation_edge_tests.rs
+t "false true false false" host/src/tests/delegation_provenance_tests.rs   # prov_ filter
+t "false true false false" host/src/tests/delegation_actor_tests.rs        # idactor_ filter
 # boot.rs, server/serve.rs and worker.rs carry `feature = "postgres"` text; the other host modules are on a path rule.
 for p in boot server/serve worker; do t "false true false false" "host/src/$p.rs"; done
 for p in custom_routes demo edge_auth sse server/dispatch server/middleware server/router server/access_log; do t "false true false false" "host/src/$p.rs"; done
@@ -91,7 +91,8 @@ t "false false true true"  cli/build.rs
 # Added triggers (review I2).
 for p in host/tests/support/otlp_stub.rs host/tests/support/c7a_host.rs host/tests/support/c8_support.rs host/tests/support/c9_d5.rs host/tests/support/c9_host.rs; do t "true false false false" "$p"; done
 t "false true false false" host/src/shared_state.rs
-for p in http-probe-gated/src/lib.rs http-probe/src/ops.rs; do t "$F" "examples/$p"; done   # only library tests install them
+t "false true false false" examples/http-probe-gated/src/lib.rs   # the pg HTTP-frame cells install it
+t "false true false false" examples/http-probe/src/ops.rs         # the gated probe includes it
 for p in host/src/openapi_doc.rs host/src/discovery.rs; do t "false false true true" "$p"; done
 t "false true true true" host/src/provenance.rs host/src/registrations.rs
 # wasm_runner: only its own paths, not the rest of the common set.

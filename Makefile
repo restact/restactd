@@ -503,7 +503,7 @@ check-runner-routing: ## Self-test of the runner-routing guard, then the guard: 
 .PHONY: ci-result-test check-ci-jobs
 ci-result-test: ## Self-test of scripts/ci/ci-result.sh, the final suites job's verdict over the needs context
 	bash scripts/ci/test-ci-result.sh
-check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host, suites-lanes and postgres-lib; nothing waits on lint-test; every workflow and composite action keeps its network retries
+check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test; every workflow and composite action keeps its network retries
 	python3 -I scripts/ci/check-ci-jobs.py --selftest
 	python3 -I scripts/ci/check-ci-jobs.py
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml

@@ -15,9 +15,9 @@
 //! `FsStore`, and — under `--features postgres` — the PostgreSQL store named by
 //! `RESTACT_DATABASE_URL` (plus `RESTACT_PG_ALLOW_PLAINTEXT=1` for a throwaway
 //! server). This repo's PostgreSQL legs are live-server legs (`make
-//! postgres-test`, CI's `postgres-lib` job); with the feature on and no URL the PG
+//! postgres-test`, CI's `postgres` job); with the feature on and no URL the PG
 //! leg prints a loud SKIP, and `RESTACT_TEST_REQUIRE_PG=1` turns that into a
-//! failure (that CI job sets both).
+//! failure (the CI postgres job sets both).
 //! Tests use unique subjects/ids, so a shared database needs no truncation.
 //!
 //! **Wire pins this file makes** (the ADR leaves them open; the implementer
