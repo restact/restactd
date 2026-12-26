@@ -803,7 +803,7 @@ async fn a_cascade_is_admitted_exactly_where_the_direct_verb_delete_is() {
             ("owner written by name", false, json!({"read": ["public"], "delete": both, "write": [alice]})),
             ("another, reader", true, json!({"delete": both, "read": both})),
             ("another, may write", true, json!({"delete": both, "read": both, "write": both})),
-            ("another, blind", true, json!({"read": ["public"], "delete": both})),
+            ("another, delete only", true, json!({"read": ["public"], "delete": both})),
         ];
         let mut wrong = Vec::new();
         for (i, (label, as_bob, policy)) in rows.iter().enumerate() {
