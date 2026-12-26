@@ -120,12 +120,15 @@ async fn a_native_function_that_never_read_accept_is_tagged_by_its_bytes_alone()
     for (fields, status) in [
         (vec![(header::ACCEPT, ACTIVITY)], StatusCode::OK),
         (vec![(header::IF_NONE_MATCH, tag.as_str())], StatusCode::NOT_MODIFIED),
+        (vec![(header::IF_MATCH, "*")], StatusCode::OK),
     ] {
         let (s, h, _) = send(&state, "GET", "/act/va/p:get", &fields).await;
         assert_eq!(s, status);
         assert_eq!(etag(&h), tag);
         assert_eq!(vary(&h), ["authorization"]);
     }
+    let (s, _, _) = send(&state, "GET", "/act/va/p:get", &[(header::IF_MATCH, &tag)]).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "a weak tag never passes If-Match");
 }
 
 #[tokio::test]
