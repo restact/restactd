@@ -6,7 +6,7 @@
 
 use crate::client::{CliError, Opts};
 use crate::commands::{
-    ask, header_ok, need_terminal, print_json, read_discovery, unsupported, unsupported_on_absent, Ctx,
+    ask, header_ok, is_lost_code, need_terminal, print_json, read_discovery, unsupported, unsupported_on_absent, Ctx,
 };
 use crate::out;
 use clap::{Args, Subcommand};
@@ -186,15 +186,23 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
     }
     check_to_form(&a.to)?;
     gate(cx, "verb-history").await?;
-    // The code tag is read first, so any change after it makes the rollback a 412.
-    let code = cx
-        .client
-        .get(&format!("{base}/code"))
-        .await
-        .map_err(|e| unsupported_on_absent(e, "the verb is not there, or the server names its code differently"))?;
-    let etag = code.etag.filter(|t| !t.is_empty()).ok_or_else(|| {
-        unsupported("the server sent no ETag for the verb's code (it should advertise verb-conditional-requests), and rollback needs the code ETag for its race check")
-    })?;
+    // The code tag is read first, so any change after it makes the rollback a 412. Lost code has no tag, and a
+    // rollback is one of its repairs. A read that meets a replacement can miss the code once, so it is read again.
+    let code_url = format!("{base}/code");
+    let mut code = cx.client.get(&code_url).await;
+    if code.as_ref().is_err_and(is_lost_code) {
+        code = cx.client.get(&code_url).await;
+    }
+    let lost = code.as_ref().is_err_and(is_lost_code);
+    let etag = match code {
+        Ok(code) => code.etag.filter(|t| !t.is_empty()).ok_or_else(|| {
+            unsupported("the server sent no ETag for the verb's code (it should advertise verb-conditional-requests), and rollback needs the code ETag for its race check")
+        })?,
+        Err(_) if lost => "*".to_string(),
+        Err(e) => {
+            return Err(unsupported_on_absent(e, "the verb is not there, or the server names its code differently"))
+        }
+    };
     header_ok("ETag", &etag).map_err(|_| CliError::transport("the server sent an ETag restact cannot send back"))?;
     let (h, _) = read_history(cx, &base).await?;
     let entry = h.resolve(&a.to).map_err(|e| {
@@ -208,6 +216,12 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
         };
         CliError::usage(format!("--to {}: {why}", sanitize_line(&a.to)))
     })?;
+    // A native verb answers the code read the same way, but has no history to get here with.
+    if lost {
+        eprintln!(
+            "warning: the stored code is lost on the server, so there is no version to compare: restact cannot detect a change made by someone else during this rollback"
+        );
+    }
     if !a.yes {
         ask(
             &format!("Roll {} back to {}?", sanitize_line(&a.route), short(entry.display_hash())),
