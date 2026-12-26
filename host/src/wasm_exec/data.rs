@@ -56,7 +56,7 @@ pub(crate) fn blob_row_owner(current: &crate::store::Attrs, principal: &Principa
 /// `query_objects_capped` with the verb-tier `object.query` (ADR-0071) but never
 /// runs inside [`crate::request::with_request`]. Called only from the `object`
 /// CAPABILITY's read surfaces (`bound_read_allowed`, `buffered_prop_read_checked`, `object_get_at_in`,
-/// `object_get_blob_checked`, `object_shape`, and per-row from the query core) — never from
+/// `object_get_blob_checked`, `object_shape` and its listed children, and per-row from the query core) — never from
 /// the lower-level cores those share with the data plane (`read_object`,
 /// `object_get_repr`), so a plain data-plane GET is never recorded even on the rare
 /// path where it WOULD run inside a request context.
