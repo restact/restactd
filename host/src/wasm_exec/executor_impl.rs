@@ -311,6 +311,9 @@ impl Executor for WasmtimeExecutor {
     fn refresh_held(&self, route: &str) -> std::io::Result<()> {
         WasmtimeExecutor::refresh_held(self, route)
     }
+    fn refresh_held_repairing(&self, route: &str, may_repair: crate::executors::MayRepair<'_>) -> std::io::Result<()> {
+        WasmtimeExecutor::refresh_held_repairing(self, route, may_repair)
+    }
     fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
         WasmtimeExecutor::refresh_definitions(self, route)
     }
