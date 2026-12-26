@@ -305,7 +305,7 @@ elevated_delete_gate() {
   # An owner the object's write list leaves out may not remove a verb directly, so not by cascade either.
   code "[$L] alice creates ed/closed" 201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/ed/closed"
   dep "[$L] deploy ed/closed:v" "$AH" 'ed/closed:v'
-  code "[$L] alice narrows write to role:editor" 204 -H "$AH" -X PUT -H "$JA" -d '{"$policy":{"write":["role:editor"],"delete":["owner"]}}' "$B/act/ed/closed"
+  code "[$L] alice narrows write to role:editor" 204 -H "$AH" -X PUT -H "$JA" -d '{"$policy":{"read":["public"],"write":["role:editor"],"delete":["owner"]}}' "$B/act/ed/closed"
   code "[$L] premise: the direct verb delete is 403" 403 -H "$AH" -X DELETE "$B/act/ed/closed:v/code"
   code "[$L] the cascade is 403 too" 403 -H "$AH" -X DELETE "$B/act/ed/closed"
   code "[$L] the verb survives" 200 -H "$AH" -X GET "$B/act/ed/closed:v/code"
@@ -429,8 +429,8 @@ write_authority_gate() {
   start_host "$m" RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   local AH SUB SH before after
   AH="Authorization: Bearer $(mint alice)"
-  local CLOSED='{"t":"a","$policy":{"write":["role:editor"]}}'
-  local ADMIT='{"t":"a","$policy":{"write":["owner","role:editor"]}}'
+  local CLOSED='{"t":"a","$policy":{"read":["public"],"write":["role:editor"]}}'
+  local ADMIT='{"t":"a","$policy":{"read":["public"],"write":["owner","role:editor"]}}'
   local U="$B/act/modules?verb=wa/obj:v&kind=action&$WALL"
   # alice deploys first (default policy), then closes the object to herself.
   code "[$L] alice creates wa/obj"                       201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/wa/obj"

@@ -292,17 +292,14 @@ pub(crate) async fn invoke_op(
     let route2 = route.to_string();
     // Request context (ADR-0052/0053): the verb (native) may read the method/headers
     // (Accept, federation Signature, …) and set a per-invocation `Content-Type`. It
-    // also collects the ADR-0083 read-set (§"half 1"), which `produced_response`
-    // reads back after the invocation to emit `Restact-Read-Set`(`-Coarse`).
+    // also collects the ADR-0083 read-set, which `run_read_set` turns into the
+    // `Restact-Read-Set`(`-Coarse`) header once the verb has run.
     let method = if required == VerbKind::Function { "GET" } else { "POST" };
     let mut reqctx = crate::request::RequestContext::new(method, headers);
     reqctx.bare_read = bare_read;
     let reqctx = std::sync::Arc::new(reqctx);
     let reqctx2 = reqctx.clone();
-    // ADR-0083's disclosure filter runs against the REQUESTING principal — clone
-    // before `principal` moves into the blocking closure below (a `runs_as=owner`
-    // invocation runs the verb tree as a DIFFERENT principal internally, so this
-    // clone is the only place the original caller's identity survives).
+    let reqctx3 = reqctx.clone();
     let requesting_principal = principal.clone();
     let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
         Ok(s) => s,
@@ -326,11 +323,34 @@ pub(crate) async fn invoke_op(
                 })
             })
         });
+        let res = res.map(|bytes| {
+            let chosen = response_media_type(&reqctx3);
+            // A function (GET) is safe + cacheable: a strong `ETag` over the output, with `If-Match` /
+            // `If-None-Match` evaluated against it (restact#659).
+            let validated = (required == VerbKind::Function).then(|| {
+                // A verb that read `Accept` chose its representation by it (RFC 9110 §12.5.5): the media type
+                // is then part of the validator and `Vary` names the field.
+                let negotiated = reqctx3.accept_read();
+                let etag = if negotiated {
+                    http_etag(served_media_type(chosen.as_deref()), "", "", &bytes)
+                } else {
+                    format!("\"{}\"", store::sha256_hex(&bytes))
+                };
+                let verdict = pre.evaluate_read(Some(&etag));
+                (etag, negotiated, verdict)
+            });
+            // A `304` or a refusal sends no read set, so it costs no reads.
+            let read_set = match &validated {
+                Some((_, _, Err(_))) => ReadSetHeader::None,
+                _ => run_read_set(&st, &reqctx3, chosen, &principal, deadline),
+            };
+            (bytes, validated, read_set)
+        });
         (res, slot)
     })
     .await;
     let result = match result {
-        Ok((Ok(bytes), _)) => Ok(Ok(bytes)),
+        Ok((Ok(answer), _)) => Ok(Ok(answer)),
         Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await)),
         Err(join) => Err(join),
     };
@@ -338,21 +358,10 @@ pub(crate) async fn invoke_op(
     crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
-        Ok(Ok(bytes)) => {
-            // A function (GET) is safe + cacheable: emit a strong `ETag` over the
-            // output and evaluate `If-Match` / `If-None-Match` against it: `412`,
-            // `304` or `400` (review M-perf3, restact#659).
-            if required == VerbKind::Function {
-                // A verb that read `Accept` chose its representation by it (RFC 9110 §12.5.5): the media type
-                // is then part of the validator and `Vary` names the field.
-                let negotiated = reqctx.accept_read();
-                let etag = if negotiated {
-                    http_etag(served_media_type(chosen.as_deref()), "", "", &bytes)
-                } else {
-                    format!("\"{}\"", store::sha256_hex(&bytes))
-                };
+        Ok(Ok((bytes, validated, read_set))) => {
+            if let Some((etag, negotiated, verdict)) = validated {
                 let vary = HeaderValue::from_static(if negotiated { "Authorization, Accept" } else { "Authorization" });
-                match pre.evaluate_read(Some(&etag)) {
+                match verdict {
                     Ok(()) => {}
                     Err(crate::preconditions::ReadPrecondition::Invalid(m)) => {
                         return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route);
@@ -377,12 +386,7 @@ pub(crate) async fn invoke_op(
                         return r;
                     }
                 }
-                let mut resp = produced_response_with_read_set(
-                    state,
-                    bytes,
-                    chosen.clone(),
-                    Some((&reqctx, &requesting_principal)),
-                );
+                let mut resp = produced_response_with_read_set(bytes, chosen.clone(), read_set);
                 if let Ok(hv) = HeaderValue::from_str(&etag) {
                     resp.headers_mut().insert(ETAG, hv);
                 }
@@ -397,7 +401,7 @@ pub(crate) async fn invoke_op(
                 resp.headers_mut().insert(axum::http::header::VARY, vary);
                 return resp;
             }
-            produced_response_with_read_set(state, bytes, chosen, Some((&reqctx, &requesting_principal)))
+            produced_response_with_read_set(bytes, chosen, read_set)
         }
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
@@ -705,10 +709,10 @@ fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: b
     }
     let replayed = if http {
         decode_http_replay(&stored).map(|(status, fields, ct, body)| {
-            http_verb_response(state, VerbKind::Action, status, &fields, ct, body, None, None, route)
+            http_verb_response(state, VerbKind::Action, status, &fields, ct, body, ReadSetHeader::None, None, route)
         })
     } else {
-        decode_replay(stored).map(|(ct, bytes)| produced_response_with_read_set(state, bytes, ct, None))
+        decode_replay(stored).map(|(ct, bytes)| produced_response_with_read_set(bytes, ct, ReadSetHeader::None))
     };
     replayed.unwrap_or_else(|| unreadable_replay(route))
 }
@@ -840,8 +844,6 @@ pub(crate) async fn invoke_action(
     let route2 = route.to_string();
     let reqctx = std::sync::Arc::new(crate::request::RequestContext::new("POST", headers));
     let reqctx2 = reqctx.clone();
-    // ADR-0083's disclosure filter runs against the REQUESTING principal — see the
-    // matching comment in `invoke_op`.
     let requesting_principal = principal.clone();
     let stored_scope = write_scope.clone();
     let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
@@ -891,19 +893,25 @@ pub(crate) async fn invoke_action(
                 None => claim.release_inline(),
             },
         }
-        (res, slot)
+        let read_set = match &res {
+            Ok(_) => run_read_set(&claim.state, &reqctx2, response_media_type(&reqctx2), &principal, deadline),
+            Err(_) => ReadSetHeader::None,
+        };
+        (res, read_set, slot)
     })
     .await;
     let result = match result {
-        Ok((Ok(bytes), _)) => Ok(Ok(bytes)),
-        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await)),
+        Ok((Ok(bytes), read_set, _)) => Ok(Ok((bytes, read_set))),
+        Ok((Err(error), _, slot)) => {
+            Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await))
+        }
         Err(join) => Err(join),
     };
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
-        Ok(Ok(bytes)) => produced_response_with_read_set(state, bytes, chosen, Some((&reqctx, &requesting_principal))),
+        Ok(Ok((bytes, read_set))) => produced_response_with_read_set(bytes, chosen, read_set),
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
@@ -1005,13 +1013,13 @@ fn http_verb_response(
     fields: &[(String, String)],
     chosen: Option<String>,
     body: Vec<u8>,
-    read_set: Option<(&crate::request::RequestContext, &Principal)>,
+    read_set: ReadSetHeader,
     pre: Option<&Preconditions>,
     route: &str,
 ) -> Response {
     let body = Bytes::from(body);
     let sent_as = chosen.clone().unwrap_or_else(|| "application/octet-stream".to_string());
-    let mut resp = produced_response_with_read_set(state, Vec::new(), chosen, read_set);
+    let mut resp = produced_response_with_read_set(Vec::new(), chosen, read_set);
     *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     resp.extensions_mut().insert(HttpVerbResponse);
     let (mut verb_disposition, mut verb_cache) = (None, None);
@@ -1128,7 +1136,7 @@ async fn run_http_verb(
     mut webhook: Option<WebhookRun>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
-) -> Result<(HttpRun, Arc<crate::request::RequestContext>, Principal), Box<Response>> {
+) -> Result<(HttpRun, Arc<crate::request::RequestContext>, ReadSetHeader), Box<Response>> {
     let origins = state.http_verbs.as_ref().map(|c| c.redirect_origins.clone()).unwrap_or_default();
     let reqctx = Arc::new(entry.request_context(headers).with_redirect_origins(origins));
     let reqctx2 = reqctx.clone();
@@ -1165,7 +1173,7 @@ async fn run_http_verb(
                     }
                     *lost2.lock_safe() = Some(other);
                     let error = InvokeError::Unavailable("the delivery is no longer ours to run".to_string());
-                    return (Err(error), slot);
+                    return (Err(error), ReadSetHeader::None, slot);
                 }
             }
         }
@@ -1230,13 +1238,23 @@ async fn run_http_verb(
                 _ => claim.release_inline(),
             }
         }
-        (res, slot)
+        let read_set = match &res {
+            Ok(o) => {
+                let chosen = o.content_type.clone().or_else(|| reqctx2.ran_produces());
+                run_read_set(&st, &reqctx2, chosen, &principal, deadline)
+            }
+            Err(_) => ReadSetHeader::None,
+        };
+        (res, read_set, slot)
     })
     .await;
-    let result = match result {
-        Ok((Ok(outcome), _)) => Ok(Ok(outcome)),
-        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await)),
-        Err(join) => Err(join),
+    let (result, read_set) = match result {
+        Ok((Ok(outcome), read_set, _)) => (Ok(Ok(outcome)), read_set),
+        Ok((Err(error), _, slot)) => {
+            let failed = Failed::tested(state, &requesting_principal, delegation, slot, error).await;
+            (Ok(Err(failed)), ReadSetHeader::None)
+        }
+        Err(join) => (Err(join), ReadSetHeader::None),
     };
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
@@ -1262,7 +1280,7 @@ async fn run_http_verb(
         }
         Some(crate::webhook_replay::WebhookStart::Run) | None => {}
     }
-    Ok((result, reqctx, requesting_principal))
+    Ok((result, reqctx, read_set))
 }
 
 /// Answer a finished HTTP verb run: its own response, or the problem its error maps to.
@@ -1272,13 +1290,13 @@ fn http_run_response(
     kind: VerbKind,
     run: HttpRun,
     reqctx: &crate::request::RequestContext,
-    principal: &Principal,
+    read_set: ReadSetHeader,
     pre: Option<&Preconditions>,
 ) -> Response {
     match run {
         Ok(Ok(o)) => {
             let chosen = o.content_type.clone().or_else(|| reqctx.ran_produces());
-            http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, Some((reqctx, principal)), pre, route)
+            http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, read_set, pre, route)
         }
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
@@ -1320,7 +1338,9 @@ pub(crate) async fn invoke_http_function(
     )
     .await
     {
-        Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Function, run, &reqctx, &who, Some(&pre)),
+        Ok((run, reqctx, read_set)) => {
+            http_run_response(state, route, VerbKind::Function, run, &reqctx, read_set, Some(&pre))
+        }
         Err(resp) => *resp,
     }
 }
@@ -1393,7 +1413,7 @@ pub(crate) async fn invoke_http_action(
     )
     .await
     {
-        Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Action, run, &reqctx, &who, None),
+        Ok((run, reqctx, read_set)) => http_run_response(state, route, VerbKind::Action, run, &reqctx, read_set, None),
         Err(resp) => *resp,
     }
 }
@@ -2167,27 +2187,15 @@ pub(crate) struct HttpVerbResponse;
 /// (the verb's negotiated type, else the `produces` of the definition that ran; ADR-0023), falling back to `application/octet-stream`
 /// when none is declared or the declared value is not a valid header (which is also served as an attachment).
 ///
-/// `read_set` is `Some((request context, REQUESTING principal))` for a fresh
-/// invocation (the two call sites in this file that just ran a verb), `None` for a
-/// path with no live invocation to report on (the idempotent-replay branch above,
-/// which resends a PRIOR action's stored bytes with no fresh read observation). When
-/// `Some` and the resolved Content-Type is `application/vnd.restact.ui+json` by type and subtype
-/// (ADR-0056), this also computes and inserts the ADR-0083 half-1 read-set header
-/// (`Restact-Read-Set` or, on overflow, `Restact-Read-Set-Coarse`) — see
-/// `read_set_headers` below for the bounds/disclosure/coarsening logic.
-fn produced_response_with_read_set(
-    state: &Arc<AppState>,
-    bytes: Vec<u8>,
-    chosen: Option<String>,
-    read_set: Option<(&crate::request::RequestContext, &Principal)>,
-) -> Response {
+/// `read_set` is what [`run_read_set`] answered for a fresh run, and `None` for an idempotent replay, which
+/// observed no reads.
+fn produced_response_with_read_set(bytes: Vec<u8>, chosen: Option<String>, read_set: ReadSetHeader) -> Response {
     // Classify the CHOSEN string itself, never a re-parse of the header, so no value can read as
     // "no type". An invalid header value is sent as octet-stream and hardened as an attachment.
     let undeclared = chosen.is_none();
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
     let ct = HeaderValue::from_str(served_media_type(Some(&chosen)))
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    let is_presentation = crate::discovery::is_presentation_type(&chosen);
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     if undeclared {
@@ -2198,27 +2206,41 @@ fn produced_response_with_read_set(
     // A verb's output is attacker-controlled (it may render uploaded object data)
     // and is served on the host's own origin; every type is hardened in one place.
     crate::http_util::harden_verb_output_headers(h, &chosen);
-    // #1092: the headers ride the `targeted-invalidation` advertisement, never beyond it.
-    if is_presentation && crate::discovery::targeted_invalidation_advertised(state) {
-        // Neither field nor the "capped" warning after a prepared input (ADR-0221 D9).
-        if let Some((reqctx, principal)) = read_set.filter(|(r, _)| !r.took_prepared_input()) {
-            let (raw_paths, capped) = reqctx.read_paths();
-            match read_set_headers(state.exec.as_ref(), &raw_paths, capped, principal) {
-                ReadSetHeader::Exact(v) => {
-                    if let Ok(hv) = HeaderValue::from_str(&v) {
-                        h.insert(READ_SET_HEADER, hv);
-                    }
-                }
-                ReadSetHeader::Coarse(v) => {
-                    if let Ok(hv) = HeaderValue::from_str(&v) {
-                        h.insert(READ_SET_COARSE_HEADER, hv);
-                    }
-                }
-                ReadSetHeader::None => {}
-            }
-        }
+    let (name, value) = match read_set {
+        ReadSetHeader::Exact(v) => (READ_SET_HEADER, v),
+        ReadSetHeader::Coarse(v) => (READ_SET_COARSE_HEADER, v),
+        ReadSetHeader::None => return resp,
+    };
+    if let Ok(hv) = HeaderValue::from_str(&value) {
+        h.insert(name, hv);
     }
     resp
+}
+
+/// How long before the request's deadline the read-set filter gives up, so the answer still leaves in time.
+const READ_SET_MARGIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The read-set header of a run that ended well. It reads the store once per recorded path, so call it on the
+/// blocking pool, inside the run's own hop: the run's permit then bounds it, and a call that already ran is never
+/// refused for want of another one. `principal` is the caller, not the owner a `runs_as=owner` verb ran as.
+fn run_read_set(
+    state: &AppState,
+    reqctx: &crate::request::RequestContext,
+    chosen: Option<String>,
+    principal: &Principal,
+    deadline: Option<std::time::Instant>,
+) -> ReadSetHeader {
+    // #1092: the headers ride the `targeted-invalidation` advertisement, never beyond it. Neither field nor the
+    // "capped" warning after a prepared input (ADR-0221 D9).
+    if !chosen.is_some_and(|c| crate::discovery::is_presentation_type(&c))
+        || !crate::discovery::targeted_invalidation_advertised(state)
+        || reqctx.took_prepared_input()
+    {
+        return ReadSetHeader::None;
+    }
+    let (raw_paths, capped) = reqctx.read_paths();
+    let stop = deadline.and_then(|d| d.checked_sub(READ_SET_MARGIN));
+    read_set_headers(state.exec.as_ref(), &raw_paths, capped, principal, stop)
 }
 
 /// `Restact-Read-Set` (ADR-0083 half 1).
@@ -2234,9 +2256,8 @@ const MAX_READ_SET_PATHS: usize = 32;
 const MAX_READ_SET_BYTES: usize = 2048;
 
 /// The outcome of building an invocation's ADR-0083 read-set header: emit the exact
-/// list, emit the coarse ancestor instead, or emit nothing (see each variant + the
-/// call sites for when `None` applies — an empty filtered set, the internal
-/// safety-valve cap, or a filtered set with no common path segment at all).
+/// list, emit the coarse ancestor instead, or emit nothing. [`run_read_set`] and
+/// [`read_set_headers`] say when `None` applies; a client reads it as "scope unknown".
 enum ReadSetHeader {
     Exact(String),
     Coarse(String),
@@ -2249,7 +2270,14 @@ enum ReadSetHeader {
 /// marks that the collector's internal safety valve was hit, so `raw_paths` is known
 /// INCOMPLETE. `principal` is the REQUESTING principal (never a `runs_as=owner`
 /// invocation's internal runtime principal).
-fn read_set_headers(exec: &dyn Executor, raw_paths: &[String], capped: bool, principal: &Principal) -> ReadSetHeader {
+/// Past `stop` it answers none: a finished run is reported without the header rather than as timed out.
+fn read_set_headers(
+    exec: &dyn Executor,
+    raw_paths: &[String],
+    capped: bool,
+    principal: &Principal,
+    stop: Option<std::time::Instant>,
+) -> ReadSetHeader {
     if capped {
         // The true read set is larger than what was tracked. Neither an exact list
         // nor a coarse ancestor can be trusted from a PARTIAL set — a coarse
@@ -2269,8 +2297,18 @@ fn read_set_headers(exec: &dyn Executor, raw_paths: &[String], capped: bool, pri
     // Disclosure filter FIRST (ADR-0083): keep only paths the REQUESTING principal
     // could read directly right now — never the runs-as principal that may have
     // actually performed the read inside the invocation.
-    let mut filtered: Vec<String> =
-        raw_paths.iter().filter(|p| exec.object_directly_readable(p, principal)).cloned().collect();
+    let mut filtered: Vec<String> = Vec::new();
+    for p in raw_paths {
+        if stop.is_some_and(|s| std::time::Instant::now() >= s) {
+            return ReadSetHeader::None;
+        }
+        match exec.object_directly_readable_checked(p, principal) {
+            Ok(true) => filtered.push(p.clone()),
+            Ok(false) => {}
+            // A list without this path would claim to be complete.
+            Err(_) => return ReadSetHeader::None,
+        }
+    }
     filtered.sort();
     filtered.dedup();
     if filtered.is_empty() {
@@ -2420,8 +2458,31 @@ mod tests {
     #[test]
     fn read_set_headers_capped_omits_both_headers() {
         let exec = mem_exec();
-        let out = read_set_headers(&exec, &["a/1".to_string()], true, &anon());
+        let out = read_set_headers(&exec, &["a/1".to_string()], true, &anon(), None);
         assert!(matches!(out, ReadSetHeader::None));
+    }
+
+    #[test]
+    fn read_set_headers_with_a_failed_read_answers_none() {
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let exec = WasmtimeExecutor::new(store.clone()).expect("build executor");
+        seed_public(&exec, "pub/1");
+        seed_public(&exec, "pub/2");
+        let raw = vec!["pub/1".to_string(), "pub/2".to_string()];
+        assert!(matches!(read_set_headers(&exec, &raw, false, &anon(), None), ReadSetHeader::Exact(_)));
+        store.fail_get_attrs("pub/2");
+        assert!(matches!(read_set_headers(&exec, &raw, false, &anon(), None), ReadSetHeader::None));
+    }
+
+    #[test]
+    fn read_set_headers_past_the_stop_answers_none() {
+        let exec = mem_exec();
+        seed_public(&exec, "pub/1");
+        let raw = vec!["pub/1".to_string()];
+        let past = Some(std::time::Instant::now());
+        assert!(matches!(read_set_headers(&exec, &raw, false, &anon(), past), ReadSetHeader::None));
+        let later = Some(std::time::Instant::now() + std::time::Duration::from_secs(600));
+        assert!(matches!(read_set_headers(&exec, &raw, false, &anon(), later), ReadSetHeader::Exact(_)));
     }
 
     #[test]
@@ -2430,7 +2491,7 @@ mod tests {
         seed_public(&exec, "pub/1");
         // A never-created path: not readable by anyone (absent, not just denied).
         let raw = vec!["pub/1".to_string(), "nope/never-created".to_string()];
-        match read_set_headers(&exec, &raw, false, &anon()) {
+        match read_set_headers(&exec, &raw, false, &anon(), None) {
             ReadSetHeader::Exact(v) => assert_eq!(v, "pub/1"),
             _ => panic!("expected an exact single-path header, got a different outcome"),
         }
@@ -2444,7 +2505,7 @@ mod tests {
         sec.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
         sec.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         exec.object_put("sec/1", &alice(), sec, None).expect("put");
-        let out = read_set_headers(&exec, &["sec/1".to_string()], false, &anon());
+        let out = read_set_headers(&exec, &["sec/1".to_string()], false, &anon(), None);
         assert!(matches!(out, ReadSetHeader::None));
     }
 
@@ -2462,7 +2523,7 @@ mod tests {
         }
         let joined_len: usize = raw.iter().map(|p| p.len() + 2).sum();
         assert!(joined_len > MAX_READ_SET_BYTES, "fixture must actually exceed the byte bound: {joined_len}");
-        match read_set_headers(&exec, &raw, false, &anon()) {
+        match read_set_headers(&exec, &raw, false, &anon(), None) {
             ReadSetHeader::Coarse(anc) => {
                 assert_eq!(anc, format!("workspace/{padding}"));
             }
@@ -2486,7 +2547,7 @@ mod tests {
             seed_public(&exec, &p);
             raw.push(p);
         }
-        let out = read_set_headers(&exec, &raw, false, &anon());
+        let out = read_set_headers(&exec, &raw, false, &anon(), None);
         assert!(matches!(out, ReadSetHeader::None));
     }
 

@@ -624,7 +624,7 @@ async fn pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused
         let rm = fx.put(&fx.alice, &top, r#"{"$policy":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert!(fx.stored(&top).expect("stored").contains_key("$policy"), "[{n}] the anchor policy stands");
-        let rw = fx.put(&fx.alice, &top, r#"{"$policy":{}}"#).await;
+        let rw = fx.put(&fx.alice, &top, r#"{"$policy":{"read":["public"]}}"#).await;
         assert_eq!(rw.status, StatusCode::NO_CONTENT, "[{n}] control: the owner may rewrite it: {}", rw.body);
     }
 }

@@ -39,7 +39,7 @@ enum Read<'a> {
 }
 
 /// Holds the armed reads. `hold == false` only counts them. After `release` every read passes.
-struct ReadGate {
+pub(super) struct ReadGate {
     attrs_path: Mutex<Option<String>>,
     grants: AtomicBool,
     usage: AtomicBool,
@@ -48,6 +48,8 @@ struct ReadGate {
     timed_out: AtomicBool,
     released: Mutex<bool>,
     cv: Condvar,
+    /// Called on the reading thread at each armed read.
+    observer: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl ReadGate {
@@ -61,13 +63,18 @@ impl ReadGate {
             timed_out: AtomicBool::new(false),
             released: Mutex::new(false),
             cv: Condvar::new(),
+            observer: Mutex::new(None),
         })
     }
 
     /// Arm the attribute reads of one object path (the topic's readability and replay-floor reads).
-    fn arm_attrs(&self, path: &str, hold: bool) {
+    pub(super) fn arm_attrs(&self, path: &str, hold: bool) {
         *self.attrs_path.lock().unwrap() = Some(path.to_string());
         self.hold.store(hold, Ordering::SeqCst);
+    }
+
+    pub(super) fn observe(&self, f: impl Fn() + Send + 'static) {
+        *self.observer.lock().unwrap() = Some(Box::new(f));
     }
 
     fn arm_grants(&self) {
@@ -88,6 +95,9 @@ impl ReadGate {
             return;
         }
         self.entered.fetch_add(1, Ordering::SeqCst);
+        if let Some(f) = self.observer.lock().unwrap().as_ref() {
+            f();
+        }
         if !self.hold.load(Ordering::SeqCst) {
             return;
         }
@@ -331,17 +341,18 @@ impl Store for ReadStore {
     }
 }
 
-struct RFx {
-    st: Arc<AppState>,
+pub(super) struct RFx {
+    pub(super) st: Arc<AppState>,
+    pub(super) exec: Arc<WasmtimeExecutor>,
     inner: Arc<dyn Store>,
-    gate: Arc<ReadGate>,
-    tok: String,
+    pub(super) gate: Arc<ReadGate>,
+    pub(super) tok: String,
     _dir: Option<tempfile::TempDir>,
 }
 
 /// A host state whose store (and, when `gate_quota`, quota ledger) reads go through the gate.
 /// `limiter` replaces the blocking-read limiter when given.
-fn rfx(leg: &str, runner: &str, limiter: Option<ReadLimiter>, gate_quota: bool) -> RFx {
+pub(super) fn rfx(leg: &str, runner: &str, limiter: Option<ReadLimiter>, gate_quota: bool) -> RFx {
     let (inner, dir): (Arc<dyn Store>, Option<tempfile::TempDir>) = match leg {
         "mem" => (Arc::new(MemStore::new()), None),
         _ => {
@@ -357,10 +368,11 @@ fn rfx(leg: &str, runner: &str, limiter: Option<ReadLimiter>, gate_quota: bool) 
     } else {
         Arc::new(Quotas::from_env())
     };
-    let exec =
+    let exec = Arc::new(
         WasmtimeExecutor::with_backends(store.clone(), coord.clone(), quotas, crate::wasm_exec::StoreRole::Server)
-            .expect("executor");
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+            .expect("executor"),
+    );
+    let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
     st.coordinator = coord;
@@ -369,10 +381,10 @@ fn rfx(leg: &str, runner: &str, limiter: Option<ReadLimiter>, gate_quota: bool) 
         st.read_limiter = Arc::new(l);
     }
     crate::bootstrap::bootstrap_js_runner(&st, runner);
-    RFx { st: Arc::new(st), inner, gate, tok: token("alice"), _dir: dir }
+    RFx { st: Arc::new(st), exec, inner, gate, tok: token("alice"), _dir: dir }
 }
 
-async fn raw_h(
+pub(super) async fn raw_h(
     st: &Arc<AppState>,
     method: &str,
     uri: &str,

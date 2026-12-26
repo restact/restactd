@@ -422,9 +422,6 @@ impl Executor for WasmtimeExecutor {
         self.refuse_unknown_registry()?;
         WasmtimeExecutor::object_get_blob_checked(self, object_path, principal)
     }
-    fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
-        WasmtimeExecutor::object_directly_readable(self, object_path, principal)
-    }
     fn object_directly_readable_checked(
         &self,
         object_path: &str,

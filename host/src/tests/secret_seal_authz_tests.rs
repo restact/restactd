@@ -41,7 +41,7 @@ async fn if_version_on_a_hidden_slot_answers_as_an_absent_one() {
     for governed in [false, true] {
         let r = rig_with(Opts { governed, ..Default::default() }, |_| {});
         if governed {
-            set_policy(&r, "ws", json!({"inherit": true, "write": ["owner"]})).await;
+            set_policy(&r, "ws", json!({"inherit": true, "read": ["public"], "write": ["owner"]})).await;
         }
         sealed(&r, seal_value(SLOT), "1", "seed").await;
         for if_version in ["1", "7", "0"] {
@@ -119,13 +119,13 @@ async fn set_up(setup: Setup) -> Rig {
         }
     });
     if governed {
-        set_policy(&r, "ws", json!({"inherit": true, "write": ["owner"]})).await;
+        set_policy(&r, "ws", json!({"inherit": true, "read": ["public"], "write": ["owner"]})).await;
     }
     if !matches!(setup, Setup::Absent | Setup::GovernedAbsent) {
         seal_core(&*r.exec, &who("alice"), SLOT, b"v0").expect("seed");
     }
     match setup {
-        Setup::BobWrites => set_policy(&r, SLOT, json!({"write": ["owner", "sub:bob"]})).await,
+        Setup::BobWrites => set_policy(&r, SLOT, json!({"read": ["public"], "write": ["owner", "sub:bob"]})).await,
         Setup::BobReads => set_policy(&r, SLOT, json!({"read": ["owner", "sub:bob"], "write": ["owner"]})).await,
         _ => {}
     }
