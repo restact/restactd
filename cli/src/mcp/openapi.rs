@@ -856,6 +856,7 @@ mod tests {
         assert!(index.lookup("docs/{id}:bulkTag", VerbKind::Action).unwrap().input.is_none());
         let ref_obj = index.lookup("docs/{id}:refObject", VerbKind::Action).unwrap().input.as_ref().unwrap();
         assert_eq!(ref_obj["$ref"], "#/$defs/RefObjectBody");
+        assert_eq!(ref_obj["type"], "object", "MCP requires the type at the root of an inputSchema");
         assert!(ref_obj["$defs"]["RefObjectBody"]["properties"]["tag"].is_object());
         assert!(index.lookup("docs/{id}:refNonObject", VerbKind::Action).unwrap().input.is_none());
 
@@ -879,6 +880,7 @@ mod tests {
                     "Obj": {"type": "object", "properties": {"a": {"type": "string"}}},
                     "List": {"type": "array", "items": {"type": "string"}},
                     "Alias": {"$ref": "#/components/schemas/Obj"},
+                    "ListAlias": {"$ref": "#/components/schemas/List"},
                     "Loop": {"$ref": "#/components/schemas/Loop"}
                 }}
             });
@@ -893,6 +895,8 @@ mod tests {
             serde_json::json!({"allOf": [{"$ref": "#/components/schemas/Obj"}]}),
             serde_json::json!({"$ref": "#/components/schemas/List"}),
             serde_json::json!({"$ref": "#/components/schemas/Loop"}),
+            serde_json::json!({"$ref": "#/components/schemas/ListAlias"}),
+            serde_json::json!({"$ref": "#/components/schemas/Missing"}),
         ] {
             assert_eq!(output(none.clone()), None, "{none}");
         }
@@ -902,7 +906,10 @@ mod tests {
             serde_json::json!({"$ref": "#/components/schemas/Obj"}),
             serde_json::json!({"$ref": "#/components/schemas/Alias"}),
         ] {
-            assert!(output(some.clone()).is_some(), "{some}");
+            let schema = output(some.clone()).unwrap_or_else(|| panic!("no output schema for {some}"));
+            // MCP revisions before 2026-07-28 require the type at the root, where a client does not follow a `$ref`.
+            assert_eq!(schema.get("type"), Some(&serde_json::json!("object")), "{some}");
+            assert_eq!(schema.get("$ref").is_some(), some.get("$ref").is_some(), "the reference stays: {some}");
         }
     }
 
