@@ -121,6 +121,13 @@ The values one read inherits, together with the declared defaults it uses, may t
 
 A verb bound to the object is not refused for what the object inherits. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription firing read an inherited value each time they ask, so repeated `get` calls may see a concurrent write. In a verb that runs as its caller, the host loads the inherited values the verb declares before it runs. When they are over 32 MiB together it loads none, and each `get` resolves its own value when the verb asks, whatever that value's size. Such a verb keeps at most 32 MiB of inherited values for repeated `get` calls: a value that does not fit is returned and resolved again by the next `get`, so repeated `get` calls may then see a concurrent write.
 
+The object and its ancestors are separate records, and a read takes them one after the other. If another request moves a value from an ancestor to the object in that moment, the read can miss the move:
+
+- It finds the value in neither place, and answers with a value from higher up, the declared `default`, or nothing.
+- If the ancestor also gets a new value right after the move, it can answer with that one instead of the object's own.
+
+What is stored is correct, and a later request reads it. A `GET`, a listing, a query, `get-at`, and a `get` that looks the value up when the verb asks can meet this on any host. The values loaded before a verb runs can meet it only on PostgreSQL or under `RESTACT_ISOLATION=process`, and the verb then keeps what was loaded for the whole call. To avoid the first case, set the value on the object and leave the ancestor's in place: the object's own value comes first.
+
 ## List objects and page through them
 
 `GET /act` lists the objects with stored data that the caller may read, ordered by path in byte order. Seed five notes, then list the first two that are notes:
