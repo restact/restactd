@@ -195,8 +195,10 @@ pub fn compose(verb: &str, input: &[u8]) -> Result<Payload, Error> {
 /// `plugin-object-event`/`plugin-object-compose-event` world; `event` implies
 /// `object`). GATED — the host grants it only when the verb is deployed with the
 /// event capability, and it is a side effect, so a `function` (GET) verb is refused
-/// (`forbidden-side-effect`). Errors: `forbidden` (not granted) / `invalid-input`
-/// (topic is not an addressable object path).
+/// (`forbidden-side-effect`). The topic object's publish list, or the server's default
+/// without one, must admit it too. Errors: `forbidden` (not granted, or not admitted) /
+/// `not-found` (not admitted, where the principal may not learn that the object exists) /
+/// `invalid-input` (topic is not an addressable object path).
 #[cfg(feature = "event")]
 pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
     bindings::rest_act::plugin::event::publish(topic, name, data)

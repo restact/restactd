@@ -355,6 +355,8 @@ fn a_publish_outside_the_scope_leaves_no_trace() {
     for enabled in [true, false] {
         for http in [false, true] {
             let f = events_fx(enabled);
+            // Stored ahead of the invocation scope and the mark, so its onCreate counts in neither.
+            f.seed("ws/in/topic", "alice", &[("k", "v")]);
             let _tree = crate::events::InvocationEventScope::enter();
             let mut st = f.alice(Some("\"ws/in\""));
             st.effective.event = true;
@@ -546,6 +548,7 @@ fn code_of(r: std::result::Result<(), InvocationError>) -> String {
 fn a_native_verbs_writes_are_scoped_like_a_guests() {
     let f = fx(false);
     f.seed_all();
+    f.seed("ws/out/topic", "alice", &[("k", "v")]);
     let out: Outcomes = Default::default();
     let o = out.clone();
     let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {

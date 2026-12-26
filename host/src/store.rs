@@ -22,7 +22,9 @@ use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::policy::{parse_subjects, render_subjects, ObjectPolicy, PropAcl, PropScope, PropertyDef, Subject};
+use crate::policy::{
+    parse_subjects, render_subjects, ObjectPolicy, PropAcl, PropScope, PropertyDef, PublishList, Subject,
+};
 use crate::sync::LockExt;
 use crate::wasm_exec::{VerbKind, UNKNOWN_KIND};
 
@@ -593,6 +595,12 @@ impl DeploymentRecord {
         }
     }
 
+    /// Does anonymous own the verb with no named principal having replaced its code (ADR-0223 D3)? An
+    /// anonymous write records no writer.
+    pub fn anonymous_code(&self) -> bool {
+        self.owner == "anonymous" && self.code_written_by.is_none()
+    }
+
     /// Did the record's owner write its code, its declarations and its data-property declarations
     /// (ADR-0191 D7)? A missing writer is another principal's.
     pub fn owner_authored(&self) -> bool {
@@ -747,10 +755,19 @@ pub struct ObjectPolicyRecord {
     /// false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub inherit: bool,
+    /// Who may publish to the object's topic (ADR-0223), `None` where the policy sets no list. A stored list
+    /// that does not validate, `null` included, leaves the whole record unparseable, so it denies.
+    #[serde(default, deserialize_with = "present_publish_list", skip_serializing_if = "Option::is_none")]
+    pub publish: Option<PublishList>,
+}
+
+/// An absent member is no list; a written one must be a list, so `null` is refused.
+fn present_publish_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PublishList>, D::Error> {
+    PublishList::deserialize(d).map(Some)
 }
 
 /// The top-level members an [`ObjectPolicyRecord`] accepts.
-const POLICY_MEMBERS: [&str; 4] = ["read", "write", "delete", "inherit"];
+const POLICY_MEMBERS: [&str; 5] = ["read", "write", "delete", "inherit", "publish"];
 
 /// The first top-level member of a `$policy` value that [`ObjectPolicyRecord`]
 /// does not know, rendered safe for an error detail (ASCII-escaped, so no control
@@ -796,6 +813,8 @@ impl ObjectPolicyRecord {
             // field (ADR-0062). The `raw=1` view reads the STORED record verbatim,
             // so it still shows `inherit:true` on a marked anchor.
             inherit: false,
+            // Not part of [`ObjectPolicy`]: the read-back adds the governing list itself.
+            publish: None,
         }
     }
 }
@@ -7101,10 +7120,30 @@ fn both(first: io::Result<()>, then: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// A reset that failed after it had removed the objects, carried inside an `io::Error` so the caller tells it
+/// apart by type, never by message text.
+#[derive(Debug)]
+struct ObjectsGone(String);
+
+impl std::fmt::Display for ObjectsGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ObjectsGone {}
+
+/// Whether `e` is a failed `wipe_all` that had already removed the objects.
+pub(crate) fn objects_are_gone(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<ObjectsGone>())
+}
+
 /// A reset's error says whether the objects are still there.
 fn reset_error(gone: bool, e: io::Error) -> io::Error {
-    let said = if gone { "the objects are removed, but " } else { "not reset: " };
-    io::Error::new(e.kind(), format!("{said}{e}"))
+    match gone {
+        true => io::Error::new(e.kind(), ObjectsGone(format!("the objects are removed, but {e}"))),
+        false => io::Error::new(e.kind(), format!("not reset: {e}")),
+    }
 }
 
 /// `e`, saying what could not be done to `path`.

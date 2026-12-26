@@ -110,6 +110,7 @@ use data::BoundDecision;
 pub(crate) use data::CascadeMode;
 pub(crate) use data::Sealed;
 pub(crate) use data::MALFORMED_PRECONDITION;
+pub(crate) use data::{ancestor_paths, governs_descendants};
 pub(crate) use data::{check_object_size_stamped, WritePrecondition};
 pub(crate) use data::{withheld_for_log, Withheld};
 
@@ -470,6 +471,8 @@ pub(crate) struct ExecCtx {
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
     /// gated guest `event.publish` capability is unaffected. Default on.
     events_enabled: bool,
+    /// What governs publishing where the governing `$policy` has no `publish` list (ADR-0223 D5).
+    publish_default: std::sync::Arc<crate::policy::PublishList>,
     /// `RESTACT_CONSISTENCY=atomic-invocation` (ADR-0013/ADR-0046): when true, a
     /// verb invocation's ENTIRE write set — bound instance + bound shared + every
     /// foreign `set-at` target (buffered instead of committing mid-invocation) —
@@ -1987,6 +1990,16 @@ struct HostState {
     http: Option<crate::http_verb::frame::HttpFrame>,
     /// The first such refusal; every later write, compose and publish of the frame answers with it.
     property_refusal: Option<PropertyRefusal>,
+    /// What a publish list judges of the running definition.
+    publisher: PublisherFacts,
+}
+
+/// The publisher a frame presents to a publish list (ADR-0223 D3), built at its first publish.
+#[derive(Default)]
+struct PublisherFacts {
+    /// The definition's owner wrote its current code. False for a native verb.
+    owner_written: bool,
+    built: Option<Arc<crate::policy::Publishing>>,
 }
 
 /// Whether a frame commits its whole write set together (ADR-0046) rather than per key: the
@@ -1999,6 +2012,19 @@ fn frame_atomic(ctx: &ExecCtx, http: Option<&crate::http_verb::frame::HttpFrame>
 impl HostState {
     fn atomic(&self) -> bool {
         frame_atomic(&self.ctx, self.http.as_ref())
+    }
+
+    /// This frame as a publish list sees it.
+    fn publishing(&mut self) -> Arc<crate::policy::Publishing> {
+        let built = self.publisher.built.get_or_insert_with(|| {
+            Arc::new(crate::policy::Publishing {
+                principal: self.principal.clone(),
+                verb_owner: self.owner.clone(),
+                owner_written: self.publisher.owner_written,
+                route: crate::registry::canonical_route(&self.route_pattern),
+            })
+        });
+        Arc::clone(built)
     }
 
     /// Refuse a call that would have an effect once a declared property has refused one.
@@ -5768,6 +5794,16 @@ impl rest_act::plugin::event::Host for HostState {
                 return Err(ie("forbidden", "this event name is reserved for the server".to_string()));
             }
             self.refuse_past_wall()?;
+            // The publish list, before the data is looked at (ADR-0120 D3, ADR-0223 D7).
+            let second_look = if self.ctx.events_enabled {
+                let who = self.publishing();
+                let creating = self.data.as_ref().is_some_and(|d| d.pending_created().contains(&topic));
+                let nothing_stored =
+                    self.ctx.check_publish(&topic, &who, creating).map_err(object_write_error_to_ie)?;
+                nothing_stored.then_some(who)
+            } else {
+                None
+            };
             let publisher = crate::events::verb_publisher(&self.route_pattern);
             // The payload plus the stamp it will carry is already a floor on the stored size, so an
             // oversized payload is refused before it is parsed or copied.
@@ -5788,10 +5824,15 @@ impl rest_act::plugin::event::Host for HostState {
             }
             // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
             if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
-                h.buffer_event(topic, name, data);
+                h.buffer_event(topic, name, data, second_look);
                 return Ok(());
             }
-            self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
+            match second_look {
+                Some(who) => self.ctx.event_bus.publish_held(&topic, &name, &data, who),
+                None => {
+                    self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
+                }
+            }
             Ok(())
         })())
     }
@@ -7712,6 +7753,10 @@ fn invoke_core_resolved(
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
                 http: Some(http_frame),
                 property_refusal: None,
+                publisher: PublisherFacts {
+                    owner_written: dv.code_writer == crate::registry::CodeWriter::OwnerFull || dv.anonymous_code,
+                    built: None,
+                },
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -8338,6 +8383,7 @@ fn invoke_native(
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
         http: None,
         property_refusal: None,
+        publisher: Default::default(),
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
@@ -8534,6 +8580,11 @@ impl ExecCtx {
         marks: Option<crate::http_verb::frame::FrameMarks>,
     ) {
         use crate::replay_floor::LateVerdict;
+        // An event held for an object that was not stored is judged again on what is stored now (ADR-0223 D9).
+        let events: Vec<_> = events
+            .into_iter()
+            .filter(|e| e.second_look.as_ref().is_none_or(|who| self.check_publish(&e.topic, who, false).is_ok()))
+            .collect();
         let bus = &self.event_bus;
         let Some(marks) = marks else {
             for e in &events {
@@ -8575,6 +8626,12 @@ impl WasmtimeExecutor {
     /// same bus this executor's verbs publish to (and the host auto-publishes to).
     pub fn event_bus(&self) -> Arc<crate::events::EventBus> {
         self.ctx.event_bus.clone()
+    }
+
+    /// Test seam: run on `bus`; a durable one is otherwise chosen from the environment at construction.
+    #[cfg(test)]
+    pub(crate) fn set_event_bus(&mut self, bus: Arc<crate::events::EventBus>) {
+        self.ctx.event_bus = bus;
     }
 
     /// Both late-delivery terms for topics whose events were produced no earlier than `dated` (a run's reserved
@@ -8689,6 +8746,19 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_events_enabled(&mut self, enabled: bool) {
         self.ctx.events_enabled = enabled;
+    }
+
+    /// Override the default publish list, parsed as `RESTACT_EVENT_PUBLISH_DEFAULT` is, without touching
+    /// process-global env.
+    #[cfg(test)]
+    pub fn set_publish_default(&mut self, text: &str) -> Result<(), String> {
+        self.install_publish_default(crate::policy::PublishList::parse_default(text)?);
+        Ok(())
+    }
+
+    /// The list the server and each worker read at boot (ADR-0223 D5).
+    pub(crate) fn install_publish_default(&mut self, list: crate::policy::PublishList) {
+        self.ctx.publish_default = std::sync::Arc::new(list);
     }
 
     /// Override the consistency level (ADR-0046). Production derives it from
@@ -8980,9 +9050,9 @@ impl WasmtimeExecutor {
     }
 
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset
-    /// (ADR-0047). Order: registry, execution caches, store, then event rings. From the registry clear
-    /// until the rings are cleared every request but the exempt ones gets `503 unavailable` with
-    /// `Retry-After: 1`. The loaded-component cache drops every unpinned entry and ghost
+    /// (ADR-0047). Order: registry, execution caches, store, then event rings, which a failed wipe clears only when it
+    /// removed the objects. From the registry clear until the rings are cleared every request but the exempt ones
+    /// gets `503 unavailable` with `Retry-After: 1`. The loaded-component cache drops every unpinned entry and ghost
     /// but keeps the pinned runners; two caches deliberately SURVIVE: `runner_imports` (keyed by
     /// content hash of immutable bytes, so it can never serve wrong code, and it keeps the runners warm)
     /// and `locks` (an in-flight
@@ -9006,6 +9076,10 @@ impl WasmtimeExecutor {
             // The store may still hold records, and an empty registry applies none of their declarations
             // (ADR-0016): rebuild what is left while the reconcile guard is held.
             self.reindex_after_failed_wipe(floor);
+            // Events of removed objects go with them, before the refusal lifts.
+            if crate::store::objects_are_gone(&e) {
+                self.ctx.event_bus.reset();
+            }
             rebuild.settle();
             return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
         }
@@ -10166,6 +10240,7 @@ mod llm_call_site_tests {
             script_heap: None,
             http: None,
             property_refusal: None,
+            publisher: Default::default(),
         }
     }
 
@@ -10457,6 +10532,7 @@ mod script_blob_read_tests {
             script_heap,
             http: None,
             property_refusal: None,
+            publisher: Default::default(),
         }
     }
 

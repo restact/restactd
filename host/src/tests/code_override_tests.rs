@@ -1237,6 +1237,7 @@ async fn an_override_of_a_fully_flagged_definition_stores_no_authority() {
             paused: true,
             owner_authored: true,
             code_writer: CodeWriter::OwnerFull,
+            anonymous_code: false,
             code_fault: None,
             native: None,
         };

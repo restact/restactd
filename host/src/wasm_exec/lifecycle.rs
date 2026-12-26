@@ -495,6 +495,7 @@ impl WasmtimeExecutor {
                 .unwrap_or(true),
             // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
             events_enabled: crate::events_enabled(),
+            publish_default: std::sync::Arc::new(crate::policy::PublishList::builtin()),
             // Atomic-invocation consistency (ADR-0046): opt-in via
             // RESTACT_CONSISTENCY. The variable is on the worker allowlist, so both
             // backends commit identically.
@@ -557,6 +558,22 @@ impl WasmtimeExecutor {
     /// or on a node whose failed reset could not list what was left (its next reconcile lifts it).
     pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
         self.ctx.registry.unready().map(InvokeError::from)
+    }
+
+    /// See [`Executor::lookup_note`](crate::executors::Executor::lookup_note).
+    pub(crate) fn lookup_note(&self) -> u64 {
+        self.ctx.registry.note()
+    }
+
+    /// See [`Executor::miss_refusal`](crate::executors::Executor::miss_refusal).
+    pub(crate) fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        let why = self.ctx.registry.since(note)?;
+        // Ready then and now, so no rebuild is running: a reload dropped a verb, or a rebuild has come and gone.
+        Some(if self.ctx.registry.ready_since(note) {
+            InvokeError::Busy { detail: CHANGED_DETAIL.to_string(), retry_after_secs: 1 }
+        } else {
+            why.into()
+        })
     }
 
     /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.
@@ -1178,6 +1195,7 @@ impl WasmtimeExecutor {
                 paused: rec.paused,
                 owner_authored: rec.owner_authored(),
                 code_writer: rec.code_writer(),
+                anonymous_code: rec.anonymous_code(),
                 code_fault,
                 native: None,
             },

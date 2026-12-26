@@ -43,8 +43,9 @@ A reserved object attribute **`$policy`** holds a baseline authorization policy
 `{ read, write, delete }`, each a list of the canonical subject matchers
 ([ADR-0007](0007-authorization-policy-with-moo-profile.md)):
 `public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:` (ADR-0032) and the per-instance `prop:`
-(ADR-0042). It is stored next to `$owner`, never appears in the representation, and is set only by the
-object owner through the data plane — `$policy` is the **one** `$`-prefixed field a client may write
+(ADR-0042). An optional fourth list, `publish`, takes the same matchers and entries that name the code
+([ADR-0223](0223-who-may-publish-to-a-topic.md)). The policy is stored next to `$owner`, never appears in
+the representation, and is set only by the object owner through the data plane — `$policy` is the **one** `$`-prefixed field a client may write
 (a documented exception to the reserved-field rule), with no `write` grant involved. An ownerless object
 is owned by `anonymous` (ADR-0111); under `RESTACT_POLICY_INHERITANCE=1` a governed object's `$policy`
 belongs to the owner of its nearest marked anchor
@@ -73,9 +74,9 @@ making an object private hides every property. Reads default-expose (so you need
 writes default-restrict.
 
 **Reading it back — feature `object-policy-read`.** `GET /act/<obj>?meta=policy` returns the
-**effective** policy as `{ owner, read, write, delete }` wire tokens (defaults filled for any
-dimension `$policy` left unset); `&raw=1` returns the stored policy instead (ADR-0034). The read answers
-only the principal that may set `$policy`: the owner, or under inheritance the nearest marked anchor's
+**effective** policy as `{ owner, read, write, delete }` wire tokens, and `publish` while eventing is on
+(ADR-0223), with defaults filled for any dimension `$policy` left unset; `&raw=1` returns the stored policy
+instead (ADR-0034). The read answers only the principal that may set `$policy`: the owner, or under inheritance the nearest marked anchor's
 owner. Anyone else (and a non-existent object), and an anonymous caller once authentication is
 configured, gets `404`, with no existence or authorization oracle; a `role:`/`scope:`/`sub:` `write`
 grantee does not qualify. **Do not "harmonize" this with the verb `:policy` GET**: that is a **read** gate

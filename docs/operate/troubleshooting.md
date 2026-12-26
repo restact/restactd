@@ -330,6 +330,17 @@ If you do send a token and still get `401`, the body says why:
 
 Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. Custom routes give a token that fails verification the same `401` as `/act`; it is never served as anonymous.
 
+### `403 forbidden`, "may not publish to this topic"
+
+The verb holds the `event` grant, and the [publish list](../http-api.md#who-may-publish-to-a-topic) of the topic's
+object does not admit it. Read the list with `GET /act/<object>?meta=policy`, as whoever may set the object's
+`$policy`. Two causes are easy to miss:
+
+- **Nothing is stored at the topic.** A path with no object and no anchor above it has no owner, so `owner` and
+  `code:owner` match nobody there. Create the object before the verb publishes to it.
+- **The verb was redeployed with a delegated token.** Code saved that way matches no `code:` entry. Its owner saves
+  the code again with their own credential.
+
 ### `403` limited to the accounts the operator allows
 
 | `detail` | Cause and fix |
@@ -445,14 +456,14 @@ A call, a schedule or subscription create, or a `:verb` request answers `503` `u
 
 `POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with this `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does. A clear or a wipe that stopped unexpectedly leaves the same refusal.
 
-From the moment a reset clears the host until the store is wiped, the same requests answer `503` with `Retry-After: 1` and the detail "the host is being reset; retry", and so does a listing, a `?meta` read or an event subscription still running then. An ownership move other than a dry run, or a property write or a verb removal that would store something, answers the same from the time the reset has drained the running invocations until it returns. Send the request again.
+From the moment a reset clears the host until the store is wiped, the same requests answer `503` with `Retry-After: 1` and the detail "the host is being reset; retry", and so does a listing, a `?meta` read or an event subscription still running then. From there until the reset returns, a request that finds no verb where it looks for one, an object's accessor included, answers the same. An ownership move other than a dry run, or a property write or a verb removal that would store something, answers the same from the time the reset has drained the running invocations until it returns. Send the request again.
 
 ### A reset answers `500`, or a checkpoint refuses because of `store/state.wiped`
 
 `POST /admin/reset` answers `500` `internal` with the detail "the reset could not be completed". The reason is in the server log, on the `reset failed:` line. On the filesystem store it says one of two things:
 
 - `not reset:` this reset removed no object. Correct what the message names (permissions; a directory or a mount point in or at `store/state/` or `store/state.wiped/`; or one of the two on another filesystem than the store, which a btrfs subvolume counts as), keep the `store/state.wiped/` directory itself, then run the reset again.
-- `the objects are removed, but` the objects are gone and a later step failed; the message names the path. Verbs, schedules, grants and binary values can be partly removed, and object data can stay on disk in `store/state.wiped/`. Correct the cause, keep that directory itself, then restart the server, which removes the remaining object data. `POST /admin/reset` also clears the rest, and it deletes everything written since.
+- `the objects are removed, but` the objects are gone and a later step failed; the message names the path. Verbs, schedules, grants and binary values can be partly removed, and object data can stay on disk in `store/state.wiped/`. Event history is cleared and open event streams end. Correct the cause, keep that directory itself, then restart the server, which removes the remaining object data. `POST /admin/reset` also clears the rest, and it deletes everything written since.
 
 While `store/state/` cannot be made, as on a full disk, object writes fail.
 

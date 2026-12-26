@@ -79,6 +79,8 @@ pub(crate) mod live_window_tests;
 /// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
 #[cfg(test)]
 pub(crate) mod loaded_reload_tests;
+#[cfg(test)]
+pub(crate) mod lookup_during_reset_tests;
 /// A caller's own access to an object: `GET /act/<obj>?meta=access` (feature `object-access-read`).
 #[cfg(test)]
 pub(crate) mod object_access_read_tests;
@@ -106,6 +108,9 @@ pub(crate) mod property_overlap_tests;
 /// The work and time declaration resolution takes beside many other verbs.
 #[cfg(test)]
 pub(crate) mod property_resolution_cost_tests;
+/// What a failed reset leaves of the registrations and the event history.
+#[cfg(test)]
+mod reset_leftover_tests;
 /// Requests are refused while a reset clears and wipes.
 #[cfg(test)]
 mod reset_readiness_tests;
@@ -261,6 +266,15 @@ pub(crate) mod payload_too_large_tests;
 /// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
 #[cfg(test)]
 pub(crate) mod publish_integrity_tests;
+/// ADR-0223: which publishes the `publish` list admits.
+#[cfg(test)]
+mod publish_list_admission_tests;
+/// ADR-0223: what a refused publish answers and leaves behind.
+#[cfg(test)]
+mod publish_list_effects_tests;
+/// ADR-0223: the `publish` list of an object's `$policy`, as stored and read back.
+#[cfg(test)]
+mod publish_list_record_tests;
 #[cfg(test)]
 mod read_set_filter_tests;
 #[cfg(test)]

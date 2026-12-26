@@ -283,14 +283,23 @@ pub(crate) fn parse_exec(exec: Option<&str>, verb: &str) -> Result<Option<Subjec
 }
 
 fn policy_shape_refusal(e: impl std::fmt::Display) -> String {
-    format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}")
+    format!(
+        "'$policy' must be an object with read/write/delete arrays of subject tokens and an optional publish \
+         list: {e}"
+    )
 }
 
 /// The `$policy` rule every writer meets (ADR-0031): known members, `read` named, and in each list sent 1 to 64 known
 /// matchers. `Ok` is the canonical text to store, `Err` the refusal detail, which names the list or member.
 fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
     if let Some(m) = store::policy_unknown_member(v) {
-        return Err(format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"));
+        return Err(format!(
+            "'$policy' has an unknown member '{m}'; the members are read, write, delete, publish and inherit"
+        ));
+    }
+    // Ahead of the record parse, so the refusal names the list and the entry rather than the policy's shape.
+    if let Some(list) = v.get("publish") {
+        crate::policy::PublishList::from_value(list).map_err(|e| format!("'$policy' {e}"))?;
     }
     let rec: store::ObjectPolicyRecord = serde_json::from_value(v.clone()).map_err(|e| match mistyped_member(v) {
         Some(m) => policy_shape_refusal(format!("'{m}': {e}")),

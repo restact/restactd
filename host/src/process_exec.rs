@@ -646,6 +646,7 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_CONSISTENCY",
     "RESTACT_LIFECYCLE_HOOKS",
     "RESTACT_DISABLE_EVENTS",
+    "RESTACT_EVENT_PUBLISH_DEFAULT",
     "RESTACT_POLICY_INHERITANCE",
     "RESTACT_GOVERNED_CREATION",
     // The worker runs the creation gate itself (ADR-0085 D8).
@@ -2141,6 +2142,13 @@ impl Executor for ProcessExecutor {
     // The parent's own registry and data plane are the inner executor's, so its refusal is the parent's.
     fn restore_refusal(&self) -> Option<InvokeError> {
         self.inner.restore_refusal()
+    }
+    // Every look-up reads that registry too.
+    fn lookup_note(&self) -> u64 {
+        self.inner.lookup_note()
+    }
+    fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        self.inner.miss_refusal(note)
     }
     // State + management plane stay in the parent process.
     #[cfg(test)]
@@ -9200,6 +9208,23 @@ mod tests {
             a_postgres_parents_worker_is_cleared_too_but_keeps_the_connection_settings,
             the_worker_keeps_what_it_needs_and_nothing_else_is_added,
         );
+    }
+
+    /// A worker decides a publish itself, so it needs the operator's default for topics without a list (ADR-0223 D5).
+    #[test]
+    fn the_worker_gets_the_publish_default_from_its_parent() {
+        let value = r#"["owner",{"code":"sub:ops","verb":"rooms/{id}:say"}]"#;
+        for postgres_parent in [false, true] {
+            let vars = [("RESTACT_DISABLE_EVENTS", "0"), ("RESTACT_EVENT_PUBLISH_DEFAULT", value)];
+            let Some((seen, _)) = env_seen_by_worker(postgres_parent, &vars) else { return };
+            assert_eq!(seen.get("RESTACT_DISABLE_EVENTS").map(String::as_str), Some("0"), "control: a listed variable");
+            assert_eq!(
+                seen.get("RESTACT_EVENT_PUBLISH_DEFAULT").map(String::as_str),
+                Some(value),
+                "postgres parent {postgres_parent}: {:?}",
+                seen.keys().collect::<Vec<_>>()
+            );
+        }
     }
 
     // ---- the allowlist's selection, and the classification guard --------------------

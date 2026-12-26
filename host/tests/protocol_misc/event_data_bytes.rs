@@ -263,6 +263,7 @@ fn long_topic(isolation: bool) {
     setup(&host);
     setup_loop(&host);
     let ok = format!("evt645/{}", "t".repeat(1024 - "evt645/".len()));
+    assert_eq!(host.put(&format!("/act/{ok}"), r#"{"k":"v"}"#), 201);
     assert_eq!(
         run_loop(&host, &ok, 1, 8),
         (200, String::new()),
@@ -324,7 +325,7 @@ fn hook_shares_the_total(isolation: bool) {
 }
 both_backends!(a_hook_shares_its_invocations_published_total, hook_shares_the_total);
 
-const FILL_THEN_WRITE: &str = r#"function invoke(i){ var sizes = [4096, 1024, 256, 64, 8, 0]; for (var s = 0; s < sizes.length; s++) { var d = sizes[s] ? "{\"p\":\"" + "x".repeat(sizes[s]) + "\"}" : "{}"; for (;;) { try { publish("evt645/p", "e", d); } catch (e) { break; } } } obj.set("n", "1"); return "ok"; }"#;
+const FILL_THEN_WRITE: &str = r#"function invoke(i){ var sent = 0; var sizes = [4096, 1024, 256, 64, 8, 0]; for (var s = 0; s < sizes.length; s++) { var d = sizes[s] ? "{\"p\":\"" + "x".repeat(sizes[s]) + "\"}" : "{}"; for (;;) { try { publish("evt645/p", "e", d); sent++; } catch (e) { break; } } } obj.set("n", "1"); return String(sent); }"#;
 
 /// The host's own lifecycle events are not the verb's to spend: a verb that has used its whole publish
 /// total still has its object write announced, on both backends.
@@ -335,9 +336,13 @@ fn lifecycle_event_survives_a_full_total(isolation: bool) {
         return;
     };
     setup(&host);
+    assert_eq!(host.put("/act/evt645/p", r#"{"k":"v"}"#), 201);
     deploy(&host, "evt645/t:fill", FILL_THEN_WRITE);
-    let r = http().post(&format!("{}/act/evt645/t:fill", host.base)).send("{}");
-    assert_eq!(c7a_host::status_of(r), 200, "isolation={isolation}");
+    let mut r = http().post(&format!("{}/act/evt645/t:fill", host.base)).send("{}").expect("response");
+    assert_eq!(r.status().as_u16(), 200, "isolation={isolation}");
+    // The verb stops at any refusal, so the count shows it was the full total that stopped it.
+    let sent: usize = r.body_mut().read_to_string().unwrap_or_default().trim().parse().expect("a count");
+    assert!(sent > 6, "the verb filled its total: {sent} events (isolation={isolation})");
     let names = replay_names(&host);
     assert!(
         names.iter().any(|n| n == "onChange"),

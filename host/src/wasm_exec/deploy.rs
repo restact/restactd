@@ -956,6 +956,7 @@ impl WasmtimeExecutor {
                 invoker_via,
                 owner_authored: rec.owner_authored(),
                 code_writer: rec.code_writer(),
+                anonymous_code: rec.anonymous_code(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,
@@ -989,6 +990,7 @@ impl WasmtimeExecutor {
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
             property_refusal: None,
+            publisher: Default::default(),
             call_owners: Default::default(),
             wall: WallGuard::default(),
             wasi: super::clocks::verb_wasi_ctx(&self.ctx.wasi_limits),
@@ -1369,6 +1371,7 @@ impl WasmtimeExecutor {
                 invoker_via,
                 owner_authored: rec.owner_authored(),
                 code_writer: rec.code_writer(),
+                anonymous_code: rec.anonymous_code(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,

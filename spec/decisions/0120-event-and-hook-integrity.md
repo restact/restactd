@@ -32,7 +32,8 @@ refresh one node, acts on a forgery exactly as on the real event. ADR-0110 D3 al
 forged `onDelete` for verb subscriptions (it carries no pre-delete snapshot), so the read gate is
 not widened, but ADR-0110 residual 3 records that an exact-topic SSE subscriber still receives it.
 Option (a), write authority over the topic, is rejected because applications where readers
-publish (a chat room, a shared board) depend on publishing without owning the topic.
+publish (a chat room, a shared board) depend on publishing without owning the topic. Who may publish
+is a list of its own on the object ([ADR-0223](0223-who-may-publish-to-a-topic.md)).
 
 **Framing.** The name goes straight into axum's `Event::event`, which panics on a carriage return
 or line feed. A verb can kill every SSE stream on a topic, and on each of its ancestors' subtree
@@ -128,17 +129,20 @@ already escapes `route_pattern`, with `egress::escape_field` (host/src/egress.rs
 
 Order of checks in `publish`, each refusal ending it:
 
-1. no `event` grant: `forbidden`;
-2. the frame is a function: `forbidden-side-effect`;
-3. the topic is not an addressable object path: `invalid-input`;
-4. the name breaks D2: `invalid-input`;
-5. the name is reserved (D1): `forbidden`;
-6. the data breaks D3: `invalid-input`;
-7. eventing is disabled: success, nothing published;
-8. stamp and publish.
+1. the frame is a function: `forbidden-side-effect`;
+2. no `event` grant: `forbidden`;
+3. the topic lies outside the request's write scope (ADR-0187): `forbidden`;
+4. the topic is too long or is not an addressable object path: `invalid-input`;
+5. the name breaks D2: `invalid-input`;
+6. the name is reserved (D1): `forbidden`;
+7. the topic's publish list does not admit the call: the answer of ADR-0223 D8. Skipped while eventing is
+   disabled;
+8. the data breaks D3: `invalid-input`; it is over a size limit: `payload-too-large`;
+9. eventing is disabled: success, nothing published;
+10. stamp and publish.
 
-Steps 4 to 6 run before the kill switch, as step 3 already does, so a verb tested with eventing
-off does not start failing when it is turned on.
+Steps 4 to 6 and 8 run before the kill switch, so a verb tested with eventing off meets the same rules on
+the topic, the name and the data when it is turned on. Only the publish list is new to it then.
 
 The host's own publishers (`on_object_write`, `on_object_delete`, the checkpoint events) build JSON
 objects already; they add `$publisher` when they build them.
@@ -333,7 +337,7 @@ updated to describe the new contract, and this ADR records the departure.
 ## Alternatives considered
 
 - **A. Require write on the topic to publish** (#311 option (a)). Rejected: it breaks
-  applications where readers publish.
+  applications where readers publish. The publish list of ADR-0223 is separate from `write`.
 - **B. An envelope, `data: {"publisher": …, "data": …}`.** It nests every payload one level down,
   breaking the payload `object` member that `targeted-invalidation` makes normative and every
   consumer that reads the payload directly, and it double-encodes non-object payloads. D3's member
@@ -420,8 +424,8 @@ the `plugins/` skills. Edits:
    could have read. Both outcomes match what an SSE subscriber racing the same write sees.
 3. **Unstamped retained events.** Events stored before the upgrade frame without `$publisher` until
    the ring, the durable log or `RESTACT_PG_EVENT_LOG_CAP` drops them.
-4. **A verb can still flood a readable topic with `invalidate`** or any other name. That is the
-   accepted trade (option (a) not taken); the per-invocation limits and quota bound it, as today.
+4. **A verb the topic's publish list admits (ADR-0223) can still flood it with `invalidate`** or any other
+   name. The per-invocation limits and quota bound it.
 5. **D9 is text only** until the reference host accepts `deny` rules (restact#221).
 
 ## Draft and registry text
