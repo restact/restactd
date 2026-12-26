@@ -408,13 +408,16 @@ fn validate_target_shape(state: &AppState, target: &str, noun: &str) -> Result<(
             noun,
         )));
     }
+    let note = crate::invoke::lookup_note(state);
     match state.exec.resolve_kind(target) {
-        None => Err(Box::new(problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            format!("target '{target}' does not resolve to a deployed verb"),
-            noun,
-        ))),
+        None => Err(Box::new(crate::invoke::miss_response(state, note, noun).unwrap_or_else(|| {
+            problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!("target '{target}' does not resolve to a deployed verb"),
+                noun,
+            )
+        }))),
         Some(VerbKind::Function) => Err(Box::new(problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
@@ -435,7 +438,12 @@ fn execute_refusal(state: &AppState, target: &str, registrant: &Principal, noun:
     // attenuated principal (ADR-0110): a read only a role/group/scope/
     // claim grants does not carry, and the registration is refused.
     let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
+    let note = crate::invoke::lookup_note(state);
     let policy = state.exec.verb_policy(target);
+    // No policy refuses below, so a look-up that does not count is answered before that.
+    if let Some(resp) = policy.is_none().then(|| crate::invoke::miss_response(state, note, noun)).flatten() {
+        return Err(resp);
+    }
     let decision = policy.as_ref().map_or(crate::policy::Decision::Refuses, |p| {
         p.allows(crate::policy::Action::Execute, registrant, &readers_resolver)
     });
@@ -740,12 +748,15 @@ async fn create_registration(
     // representation.
     let grant = match &deleg {
         Some(d) => Some(d.grant.clone()),
-        None => state
-            .exec
-            .verb_info(&target)
-            .and_then(|i| i.elevated)
-            .filter(|st| st.actor == principal.label())
-            .map(|st| st.grant),
+        None => {
+            let note = crate::invoke::lookup_note(&state);
+            let info = state.exec.verb_info(&target);
+            // Without the definition the grant it carries is unknown.
+            if let Some(resp) = info.is_none().then(|| crate::invoke::miss_response(&state, note, noun)).flatten() {
+                return resp;
+            }
+            info.and_then(|i| i.elevated).filter(|st| st.actor == principal.label()).map(|st| st.grant)
+        }
     };
     let now = now_unix();
     let rec = RegistrationRecord {

@@ -79,6 +79,8 @@ pub(crate) mod live_window_tests;
 /// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
 #[cfg(test)]
 pub(crate) mod loaded_reload_tests;
+#[cfg(test)]
+pub(crate) mod lookup_during_reset_tests;
 /// A caller's own access to an object: `GET /act/<obj>?meta=access` (feature `object-access-read`).
 #[cfg(test)]
 pub(crate) mod object_access_read_tests;

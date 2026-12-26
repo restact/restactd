@@ -554,6 +554,22 @@ impl WasmtimeExecutor {
         self.ctx.registry.unready().map(InvokeError::from)
     }
 
+    /// See [`Executor::lookup_note`](crate::executors::Executor::lookup_note).
+    pub(crate) fn lookup_note(&self) -> u64 {
+        self.ctx.registry.note()
+    }
+
+    /// See [`Executor::miss_refusal`](crate::executors::Executor::miss_refusal).
+    pub(crate) fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        let why = self.ctx.registry.since(note)?;
+        // Ready then and now, so no rebuild is running: a reload dropped a verb, or a rebuild has come and gone.
+        Some(if self.ctx.registry.ready_since(note) {
+            InvokeError::Busy { detail: CHANGED_DETAIL.to_string(), retry_after_secs: 1 }
+        } else {
+            why.into()
+        })
+    }
+
     /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.
     pub(crate) fn refuse_unknown_registry(&self) -> std::result::Result<(), InvokeError> {
         self.restore_refusal().map_or(Ok(()), Err)

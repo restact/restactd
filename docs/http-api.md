@@ -1745,6 +1745,13 @@ From the moment a reset clears the host until the store is wiped, every request 
 `/openapi.json` and this route answers `503` `unavailable` with `Retry-After: 1` and the detail "the host is being
 reset; retry". So does a listing, a `?meta` read or an event subscription that is still running then.
 
+While the reset then applies the seeds, and until it returns, a request that looks for a verb and finds none gets the same
+`503`, not the answer for a verb that is not deployed. That covers a `:verb` management request and, unless
+`RESTACT_ACCESSOR_DISPATCH` is off, a request for an object that has no accessor verb for its method.
+
+On PostgreSQL, a request that finds no verb while the host reloads its verbs from the store and drops one answers `503`
+`unavailable` with `Retry-After: 1` and the detail "the deployed verbs changed while this request was answered; retry".
+
 When the wipe fails, this route answers `500` `internal`, with the reason in the server log only. The host
 rebuilds its registry from what the store still holds, so property declarations keep applying. If it cannot list the store either, or the clear or the wipe stops unexpectedly, it answers every request
 except the probes, discovery, `/openapi.json` and this route with `503` `unavailable` and `Retry-After: 1` until a reset

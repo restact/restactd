@@ -845,6 +845,9 @@ pub(crate) fn list_fault_error() -> InvokeError {
 /// The detail of the 503 a reset causes.
 pub(crate) const RESET_DETAIL: &str = "the host is being reset; retry";
 
+/// The detail of the 503 a look-up answers when the verbs changed around it and no reset is running.
+pub(crate) const CHANGED_DETAIL: &str = "the deployed verbs changed while this request was answered; retry";
+
 impl From<crate::registry::Unready> for InvokeError {
     fn from(why: crate::registry::Unready) -> Self {
         match why {

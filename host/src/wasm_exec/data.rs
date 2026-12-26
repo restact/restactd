@@ -6474,6 +6474,13 @@ fn wall_check(deadline: Option<std::time::Instant>) -> std::result::Result<(), I
     Ok(())
 }
 
+/// Whether the governance walk stops at a record with these attributes, its `$policy` covering what is below
+/// (ADR-0062).
+pub(crate) fn governs_descendants(record: &crate::store::Attrs) -> bool {
+    record.contains_key("$policy")
+        && matches!(Governance::of(&std::rc::Rc::new(record.clone()), true).0, Governance::Anchor(_))
+}
+
 /// How the governance walk reads one ancestor record. It is judged once, when the record is read.
 #[derive(Clone)]
 enum Governance {

@@ -2140,6 +2140,13 @@ impl Executor for ProcessExecutor {
     fn restore_refusal(&self) -> Option<InvokeError> {
         self.inner.restore_refusal()
     }
+    // Every look-up reads that registry too.
+    fn lookup_note(&self) -> u64 {
+        self.inner.lookup_note()
+    }
+    fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        self.inner.miss_refusal(note)
+    }
     // State + management plane stay in the parent process.
     #[cfg(test)]
     fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> {

@@ -963,9 +963,45 @@ fn decode_http_replay(stored: &[u8]) -> Option<HttpReplay> {
 }
 
 /// Whether `route` is a deployed HTTP verb on a host that serves them: it answers with its own status,
-/// header fields and body (ADR-0161 D14). Everything else keeps the plain verb response.
-pub(crate) fn is_http_route(state: &AppState, route: &str) -> bool {
-    state.http_verbs.is_some() && state.exec.verb_info(route).is_some_and(|i| i.http.is_some())
+/// header fields and body (ADR-0161 D14). Everything else keeps the plain verb response. `Err` where the look-up
+/// found no verb and does not count.
+pub(crate) fn is_http_route(state: &AppState, route: &str) -> Result<bool, InvokeError> {
+    if state.http_verbs.is_none() {
+        return Ok(false);
+    }
+    let note = lookup_note(state);
+    match state.exec.verb_info(route) {
+        Some(i) => Ok(i.http.is_some()),
+        None => miss_refusal(state, note).map_or(Ok(false), Err),
+    }
+}
+
+/// What a look-up that may find no verb is judged against. Take it before the look-up.
+#[derive(Clone, Copy)]
+pub(crate) struct LookupNote {
+    registry: u64,
+    /// Whether a reset was wiping or reseeding then.
+    reset: bool,
+}
+
+pub(crate) fn lookup_note(state: &AppState) -> LookupNote {
+    // The registry is read first: a reset that starts between the two reads then changes it.
+    LookupNote { registry: state.exec.lookup_note(), reset: state.reset_gate.reset_marked() }
+}
+
+/// Why a look-up that found no verb does not count: a reset was wiping or reseeding at `note` or is now, since it
+/// reseeds with a ready registry, or the registry was not ready at `note` or has changed since. `None`: no verb
+/// was there.
+pub(crate) fn miss_refusal(state: &AppState, note: LookupNote) -> Option<InvokeError> {
+    if note.reset || state.reset_gate.reset_marked() {
+        return Some(InvokeError::from(crate::registry::Unready::Rebuilding));
+    }
+    state.exec.miss_refusal(note.registry)
+}
+
+/// [`miss_refusal`] as the response.
+pub(crate) fn miss_response(state: &AppState, note: LookupNote, instance: &str) -> Option<Response> {
+    miss_refusal(state, note).map(|e| invoke_error_to_problem(instance, e))
 }
 
 /// The entry for a `:verb` route request: it carries the raw header map when the host serves HTTP
@@ -1684,8 +1720,13 @@ impl AsyncStart {
         }
         // A refusal here is synchronous: no operation exists and no 202 is sent.
         let account = CostAccount::principal(principal.label());
+        let note = (!query.is_trivial_for(VerbKind::Action)).then(|| lookup_note(&state));
         if let Some(e) = state.exec.query_refusal(&route, VerbKind::Action, &principal, &account, &query) {
             return refuse(&mut claim, invoke_error_to_problem(&route, e));
+        }
+        // The check does nothing where it finds no verb, so the start goes on only if such a miss counts.
+        if let Some(resp) = note.and_then(|n| miss_response(&state, n, &route)) {
+            return refuse(&mut claim, resp);
         }
         let slot = match state.principal_inflight.try_acquire(&state, &principal, &route) {
             Ok(s) => s,

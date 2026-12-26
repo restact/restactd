@@ -33,9 +33,22 @@ use crate::write_rules::WriteRules;
 
 // ------------------------------------------------------------------------------------------ rig
 
+pub(super) type Stop = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+fn run_stop(stop: &Stop) {
+    let hook = stop.lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 /// What the spy executor and the recording coordinator saw, in one place.
 #[derive(Default)]
-struct Probe {
+pub(super) struct Probe {
+    /// Runs before the next look-up of a verb's properties.
+    pub(super) before_props: Stop,
+    /// Runs after the next verb policy or property look-up that found nothing, before it returns.
+    pub(super) after_miss: Stop,
     /// Verb sections open right now, each with its lock keys.
     open: Mutex<Vec<Vec<String>>>,
     /// (route, sections open) at each prepare.
@@ -111,9 +124,9 @@ impl Coordinator for DepthCoord {
 }
 
 /// A real executor that reports each prepare, commit and object write to the probe.
-struct SpyExec {
-    inner: WasmtimeExecutor,
-    probe: Arc<Probe>,
+pub(super) struct SpyExec {
+    pub(super) inner: Arc<dyn Executor>,
+    pub(super) probe: Arc<Probe>,
 }
 
 impl Executor for SpyExec {
@@ -215,8 +228,21 @@ impl Executor for SpyExec {
     ) -> Option<crate::wasm_exec::InvokeError> {
         self.inner.query_refusal(route, required, principal, account, q)
     }
+    fn restore_refusal(&self) -> Option<InvokeError> {
+        self.inner.restore_refusal()
+    }
+    fn lookup_note(&self) -> u64 {
+        self.inner.lookup_note()
+    }
+    fn miss_refusal(&self, note: u64) -> Option<InvokeError> {
+        self.inner.miss_refusal(note)
+    }
     fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> {
-        self.inner.verb_policy(route)
+        let found = self.inner.verb_policy(route);
+        if found.is_none() {
+            run_stop(&self.probe.after_miss);
+        }
+        found
     }
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> {
         self.inner.verb_registration_at(route)
@@ -314,7 +340,12 @@ impl Executor for SpyExec {
         self.inner.set_policy(route, policy, by, via)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> {
-        self.inner.verb_props(route)
+        run_stop(&self.probe.before_props);
+        let found = self.inner.verb_props(route);
+        if found.is_none() {
+            run_stop(&self.probe.after_miss);
+        }
+        found
     }
     fn set_properties(
         &self,
@@ -497,7 +528,7 @@ impl Executor for SpyExec {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(p, who, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
+        self.inner.object_delete(p, who, cascade, pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)
@@ -536,13 +567,13 @@ fn rig(binding: ObjectBinding) -> Rig {
     rig_with(binding, |_| {})
 }
 
-/// A rig whose executor is set up by `setup` (native verbs) before the spy wraps it.
-fn rig_with(binding: ObjectBinding, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig {
+/// A rig whose executor is set up by `setup` (native verbs, engine switches) before the spy wraps it.
+fn rig_with(binding: ObjectBinding, setup: impl FnOnce(&mut WasmtimeExecutor)) -> Rig {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let probe = Arc::new(Probe::default());
-    let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
-    setup(&inner);
-    let exec = Arc::new(SpyExec { inner, probe: probe.clone() });
+    let mut inner = WasmtimeExecutor::new(store.clone()).expect("executor");
+    setup(&mut inner);
+    let exec = Arc::new(SpyExec { inner: Arc::new(inner), probe: probe.clone() });
     let st = crate::tests::http_tests::mk_state_bound(exec, None, Default::default(), binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();

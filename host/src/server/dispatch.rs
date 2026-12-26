@@ -584,11 +584,21 @@ async fn handle_act_inner(
                     // (collection enumeration); PATCH prefers `:set` (partial/property
                     // write) then `:update` (full replace — back-compat). All candidates
                     // for a method share `kind`, so the response handling is uniform.
-                    let resolved = candidates.iter().find_map(|name| {
+                    let note = invoke::lookup_note(&state);
+                    let resolved = candidates.iter().enumerate().find_map(|(i, name)| {
                         let route = format!("{path}:{name}");
-                        state.exec.resolve_kind(&route).map(|_| route)
+                        state.exec.resolve_kind(&route).map(|_| (i, route))
                     });
-                    if let Some(route) = resolved {
+                    #[cfg(test)]
+                    crate::tests::lookup_during_reset_tests::looked_up(&path);
+                    // A candidate passed over is a miss too.
+                    if resolved.as_ref().is_none_or(|(i, _)| *i > 0) {
+                        if let Some(resp) = invoke::miss_response(&state, note, &path) {
+                            access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
+                            return resp;
+                        }
+                    }
+                    if let Some((_, route)) = resolved {
                         // A write an accessor serves can't honour a precondition (the
                         // accessor, not the host, decides what is stored), and a request
                         // that carries one must not be run as if it were unconditional:
@@ -613,37 +623,41 @@ async fn handle_act_inner(
                                 };
                                 let pre = Preconditions::from_headers_deferred(&headers);
                                 // An HTTP accessor sees the request's own method and answers with its own response (ADR-0161 D15).
-                                if invoke::is_http_route(&state, &route) {
-                                    invoke::invoke_http_function(
-                                        &state,
-                                        &route,
-                                        crate::http_verb::frame::HttpEntry::accessor(method.as_str())
-                                            .with_query(query.clone()),
-                                        principal,
-                                        input,
-                                        pre,
-                                        collect_request_headers(&headers, &deleg),
-                                        deleg.clone(),
-                                        write_scope.clone(),
-                                        deadline.map(|d| d.0),
-                                    )
-                                    .await
-                                } else {
-                                    invoke_op(
-                                        &state,
-                                        &route,
-                                        VerbKind::Function,
-                                        principal,
-                                        input,
-                                        pre,
-                                        collect_request_headers(&headers, &deleg),
-                                        deleg.clone(),
-                                        write_scope.clone(),
-                                        deadline.map(|d| d.0),
-                                        query.clone(),
-                                        true,
-                                    )
-                                    .await
+                                match invoke::is_http_route(&state, &route) {
+                                    Err(e) => http_util::invoke_error_to_problem(&route, e),
+                                    Ok(true) => {
+                                        invoke::invoke_http_function(
+                                            &state,
+                                            &route,
+                                            crate::http_verb::frame::HttpEntry::accessor(method.as_str())
+                                                .with_query(query.clone()),
+                                            principal,
+                                            input,
+                                            pre,
+                                            collect_request_headers(&headers, &deleg),
+                                            deleg.clone(),
+                                            write_scope.clone(),
+                                            deadline.map(|d| d.0),
+                                        )
+                                        .await
+                                    }
+                                    Ok(false) => {
+                                        invoke_op(
+                                            &state,
+                                            &route,
+                                            VerbKind::Function,
+                                            principal,
+                                            input,
+                                            pre,
+                                            collect_request_headers(&headers, &deleg),
+                                            deleg.clone(),
+                                            write_scope.clone(),
+                                            deadline.map(|d| d.0),
+                                            query.clone(),
+                                            true,
+                                        )
+                                        .await
+                                    }
                                 }
                             }
                             VerbKind::Action => {
@@ -654,35 +668,39 @@ async fn handle_act_inner(
                                         return *resp;
                                     }
                                 };
-                                if invoke::is_http_route(&state, &route) {
-                                    invoke::invoke_http_action(
-                                        &state,
-                                        &route,
-                                        crate::http_verb::frame::HttpEntry::accessor(method.as_str())
-                                            .with_query(query.clone()),
-                                        principal,
-                                        idem,
-                                        body,
-                                        collect_request_headers(&headers, &deleg),
-                                        deleg.clone(),
-                                        write_scope.clone(),
-                                        deadline.map(|d| d.0),
-                                    )
-                                    .await
-                                } else {
-                                    invoke_action(
-                                        &state,
-                                        &route,
-                                        principal,
-                                        idem,
-                                        body,
-                                        collect_request_headers(&headers, &deleg),
-                                        deleg.clone(),
-                                        write_scope.clone(),
-                                        deadline.map(|d| d.0),
-                                        query.clone(),
-                                    )
-                                    .await
+                                match invoke::is_http_route(&state, &route) {
+                                    Err(e) => http_util::invoke_error_to_problem(&route, e),
+                                    Ok(true) => {
+                                        invoke::invoke_http_action(
+                                            &state,
+                                            &route,
+                                            crate::http_verb::frame::HttpEntry::accessor(method.as_str())
+                                                .with_query(query.clone()),
+                                            principal,
+                                            idem,
+                                            body,
+                                            collect_request_headers(&headers, &deleg),
+                                            deleg.clone(),
+                                            write_scope.clone(),
+                                            deadline.map(|d| d.0),
+                                        )
+                                        .await
+                                    }
+                                    Ok(false) => {
+                                        invoke_action(
+                                            &state,
+                                            &route,
+                                            principal,
+                                            idem,
+                                            body,
+                                            collect_request_headers(&headers, &deleg),
+                                            deleg.clone(),
+                                            write_scope.clone(),
+                                            deadline.map(|d| d.0),
+                                            query.clone(),
+                                        )
+                                        .await
+                                    }
                                 }
                             }
                         };
@@ -1023,7 +1041,17 @@ async fn handle_act_inner(
                 // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
-                let resp = if invoke::is_http_route(&state, &route) {
+                let http = match invoke::is_http_route(&state, &route) {
+                    Ok(http) => http,
+                    Err(e) => {
+                        let resp = http_util::invoke_error_to_problem(&route, e);
+                        log_invocation_access("GET", &route, &who, resp.status());
+                        return resp;
+                    }
+                };
+                #[cfg(test)]
+                crate::tests::lookup_during_reset_tests::looked_up(&route);
+                let resp = if http {
                     invoke::invoke_http_function(
                         &state,
                         &route,
@@ -1066,8 +1094,18 @@ async fn handle_act_inner(
                 // An action's writes are buffered and committed by the verb, not
                 // checked against a stored tag, so a precondition on it can't be
                 // honoured: refuse it rather than run the action unconditionally.
-                if Preconditions::any_header(&headers) && state.exec.resolve_kind(&route) == Some(VerbKind::Action) {
-                    return precondition_refused(&format!("/act/{route}"), &route);
+                if Preconditions::any_header(&headers) {
+                    let note = invoke::lookup_note(&state);
+                    match state.exec.resolve_kind(&route) {
+                        Some(VerbKind::Action) => return precondition_refused(&format!("/act/{route}"), &route),
+                        Some(VerbKind::Function) => {}
+                        None => {
+                            if let Some(resp) = invoke::miss_response(&state, note, &route) {
+                                log_invocation_access("POST", &route, principal.label(), resp.status());
+                                return resp;
+                            }
+                        }
+                    }
                 }
                 // The cap is a validity check on the header, so it holds in async mode too.
                 // A verify-gated route ignores the header (draft, "Idempotency-Key"), so a malformed one is no refusal.
@@ -1081,7 +1119,17 @@ async fn handle_act_inner(
                     }
                 };
                 // An HTTP verb answers with its own response, so `Prefer: respond-async` is ignored (ADR-0161 D14).
-                if invoke::is_http_route(&state, &route) {
+                let http = match invoke::is_http_route(&state, &route) {
+                    Ok(http) => http,
+                    Err(e) => {
+                        let resp = http_util::invoke_error_to_problem(&route, e);
+                        log_invocation_access("POST", &route, principal.label(), resp.status());
+                        return resp;
+                    }
+                };
+                #[cfg(test)]
+                crate::tests::lookup_during_reset_tests::looked_up(&route);
+                if http {
                     let who = principal.label().to_string();
                     let resp = invoke::invoke_http_action(
                         &state,
@@ -1150,9 +1198,13 @@ async fn handle_act_inner(
             }
             // The status is the one every method gets here; the detail says nothing of the verb.
             Method::PUT => {
+                let note = invoke::lookup_note(&state);
                 let (status, code) = match state.exec.resolve_kind(&route) {
                     Some(_) => (StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed"),
-                    None => (StatusCode::NOT_FOUND, "not-found"),
+                    None => match invoke::miss_response(&state, note, &route) {
+                        Some(resp) => return resp,
+                        None => (StatusCode::NOT_FOUND, "not-found"),
+                    },
                 };
                 let detail =
                     "PUT on a verb's address does nothing: create a verb with POST /act/modules, and edit the \

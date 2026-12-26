@@ -227,6 +227,14 @@ pub(crate) trait Executor: Send + Sync {
         None
     }
 
+    /// Taken before a look-up that may find no verb; [`miss_refusal`](Self::miss_refusal) reads it. No default:
+    /// a wrapper that kept one would count every miss.
+    fn lookup_note(&self) -> u64;
+
+    /// What a look-up that found nothing is answered with when it does not count: the registry was not ready at
+    /// `note`, or changed since. `None` means no verb was there.
+    fn miss_refusal(&self, note: u64) -> Option<InvokeError>;
+
     /// Does this executor offer `object.delete` and `object.delete-at` (feature `object-delete`)? The one
     /// switch discovery's token and the upload refusal both read.
     fn object_delete_supported(&self) -> bool {
