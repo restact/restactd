@@ -477,9 +477,9 @@ When a `0x03` token holds a cut key, the next page reads that row again to conti
 has changed or is gone, the page starts at the first row that shares the key's first 1,024 bytes. No row is
 skipped; rows sharing those bytes may be returned a second time.
 
-**B4. Placed ordering.** A query ordered by a property whose read access depends on the row keeps at most the page's
-size limit (B6) of readable rows while it examines the prefix. If more qualify, the page is shorter and carries a
-token at its last row, which is where a page of the same rows under an ordinary property ends. The `unsupported-feature`
+**B4. Placed ordering.** A query ordered by a property whose read access depends on the row keeps at most 64 MiB
+of readable rows while it examines the prefix. If more qualify, the page is shorter and carries a token at its
+last row, which is where a page of the same rows under an ordinary property ends. The `unsupported-feature`
 failure (`501`) is unchanged: it answers the two counts, never the bytes.
 
 **B5. The listing stops with its request.** `GET /act` and the `/mcp` listing pass the request's deadline

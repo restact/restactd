@@ -193,12 +193,12 @@ verb_page_leg() {
   say "[$p] A verb's cursor loop over rows that need several pages"
   { printf '{"body":"'; head -c 921600 /dev/zero | tr '\0' x; printf '"}'; } >"$doc"
   for i in $(seq -w 1 "$rows"); do
-    code "[$p] store big/r$i" 201 "$@" -X PUT -H 'Content-Type: application/json' --data-binary "@$doc" "$B/act/big/r$i"
-    want="$want${want:+,}big/r$i"
+    code "[$p] store heap/r$i" 201 "$@" -X PUT -H 'Content-Type: application/json' --data-binary "@$doc" "$B/act/heap/r$i"
+    want="$want${want:+,}heap/r$i"
   done
   code "[$p] deploy q:paged" 201 "$@" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_PAGED" "$B/act/modules?verb=q:paged&exec=public&kind=function&lang=text/javascript&$WALL"
   while :; do
-    out="$(q q:paged "{\"prefix\":\"big/\",\"c\":\"$tok\"}" "$@")"
+    out="$(q q:paged "{\"prefix\":\"heap/\",\"c\":\"$tok\"}" "$@")"
     case "$out" in *'"paths"'*) ;; *) bad "[$p] page $((pages + 1)) of the verb's walk: ${out:0:200}"; break;; esac
     pages=$((pages + 1))
     seen="$seen $(printf '%s' "$out" | sed -n 's/.*"paths":"\([^"]*\)".*/\1/p')"

@@ -5700,7 +5700,7 @@ impl rest_act::plugin::object::Host for HostState {
                 token,
                 &self.principal,
                 self.wall.deadline,
-                data::verb_page_bytes(self.script_heap.unwrap_or(self.max_memory)),
+                data::verb_page_bytes(self.script_heap.map_or(self.max_memory, |heap| heap.min(self.max_memory))),
             )
             .map_err(wasmtime::Error::new)?;
         Ok(rest_act::plugin::object::QueryPage {
