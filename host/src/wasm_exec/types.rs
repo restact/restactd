@@ -959,8 +959,8 @@ pub enum InvokeError {
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
-    /// The host cannot serve the call right now (a compile it needs is waiting on load) → `503` with
-    /// `Retry-After: retry_after_secs`.
+    /// The host cannot serve the call right now (a compile it needs is waiting on load, or a property's declaration
+    /// changed under it) → `503` with `Retry-After: retry_after_secs`.
     Busy { detail: String, retry_after_secs: u64 },
     /// An isolated worker found the verb's deployment changed between the parent's resolution and its
     /// own, so it ran nothing and committed nothing (ADR-0161 D13) → `503 unavailable` with

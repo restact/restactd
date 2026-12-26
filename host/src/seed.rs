@@ -1050,7 +1050,7 @@ fn apply_verb(state: &AppState, root: &Root, e: &EntryPlan, v: &VerbSeed) -> Res
     // The same section and gate an HTTP deploy takes (management.rs): the commit decides on the latest stored state.
     crate::management::verb_section(
         &*state.coordinator,
-        Some(&*state.exec),
+        Some((&*state.exec, &crate::executors::no_repair)),
         anchor.as_deref().as_slice(),
         &v.route,
         || {
