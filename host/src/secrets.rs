@@ -1286,7 +1286,7 @@ mod tests {
         ok(&birth_policy_json());
         ok(r#"{"read":["owner"]}"#);
         ok(r#"{"read":["owner"],"write":["owner"]}"#);
-        no(r#"{"write":["owner"]}"#); // an omitted read is the public default
+        no(r#"{"write":["owner"]}"#); // no write may omit read
         no(r#"{"read":[],"write":["owner"],"delete":["owner"]}"#);
         no(r#"{"read":["owner","sub:bob"]}"#);
         no(r#"{"read":["owner"],"delete":["public"]}"#);

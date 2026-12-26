@@ -9751,9 +9751,10 @@ mod tests {
                 serde_json::from_str(r#"{"read":["owner"],"write":["role:editor"],"delete":["public"]}"#).unwrap();
             let pol = rec.to_policy();
             assert_eq!(pol.read, vec![Subject::Owner]);
+            assert_eq!(pol.write, vec![Subject::Role("editor".to_string())]);
             assert_eq!(pol.delete, vec![Subject::Public]);
 
-            // A partial policy leaves omitted dimensions at the default.
+            // A partial policy leaves an omitted write or delete owner-only.
             let partial: ObjectPolicyRecord = serde_json::from_str(r#"{"read":["owner"]}"#).unwrap();
             let pp = partial.to_policy();
             assert_eq!(pp.read, vec![Subject::Owner]);
