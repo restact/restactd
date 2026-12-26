@@ -10,7 +10,7 @@ use crate::executors::{DeclarationOverlap, OverlapKind, PropsWrite, RefusedName}
 use crate::http_verb::webhook::account::CostAccount;
 use crate::policy::Decision;
 use crate::registry::Declaration;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The entries of `props` under each name, in their order.
 fn by_name(props: &[PropertyDefRecord]) -> HashMap<&str, Vec<&PropertyDefRecord>> {
@@ -42,6 +42,33 @@ fn overlap_of(other: Declaration, own_shared: &HashSet<&str>) -> DeclarationOver
         OverlapKind::SameLevel
     };
     DeclarationOverlap { name: other.name, kind, route: other.route, policy: other.policy }
+}
+
+/// Whether `written` declares exactly the names of `stored`, each as stored except that a closed one may become
+/// `instance` with `read: ["public"]`, and at least one does. A stored reserved name declares nothing.
+pub(crate) fn only_opens(stored: &[PropertyDefRecord], written: &[PropertyDefRecord]) -> bool {
+    let sorted = |props: &[PropertyDefRecord]| {
+        let mut defs: Vec<PropertyDef> = props.iter().map(PropertyDefRecord::to_def).collect();
+        defs.sort_by(|a, b| a.name.cmp(&b.name));
+        defs
+    };
+    let (mut stored, written) = (sorted(stored), sorted(written));
+    stored.retain(|d| !is_reserved_property(&d.name));
+    if stored.len() != written.len() {
+        return false;
+    }
+    let rendered = |d: &PropertyDef| serde_json::json!(PropertyDefRecord::from_def(d));
+    let mut opened = false;
+    for (was, now) in stored.into_iter().zip(written) {
+        if rendered(&was) == rendered(&now) {
+            continue;
+        }
+        if !was.closed() || rendered(&open_form(was)) != rendered(&now) {
+            return false;
+        }
+        opened = true;
+    }
+    opened
 }
 
 /// The bytes and options a rollback deploys.
@@ -238,6 +265,312 @@ fn code_read_fault(e: &std::io::Error) -> DeployError {
 enum PlanRefusal {
     NotInHistory,
     Other(DeployError),
+}
+
+/// The most property names a refusal over closed declarations lists before counting the rest.
+const LISTED_CLOSED_NAMES: usize = 16;
+
+fn sorted_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut names: Vec<String> = names.map(str::to_string).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// The write that would remove a closed rule.
+#[derive(Clone, Copy)]
+enum DroppingWrite {
+    CodeDelete,
+    PropsWrite,
+}
+
+fn quoted_names(names: &[String]) -> String {
+    let mut list = names.iter().take(LISTED_CLOSED_NAMES).map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+    if names.len() > LISTED_CLOSED_NAMES {
+        list.push_str(&format!(" and {} more", names.len() - LISTED_CLOSED_NAMES));
+    }
+    list
+}
+
+/// Why closed declarations may not go (ADR-0222). It names the properties, and no verb, object, owner or value.
+fn closed_rules_detail(write: DroppingWrite, names: &[String], overlapped: Option<&Overlapped>) -> String {
+    let list = quoted_names(names);
+    let one = names.len() == 1;
+    let is = if one { "is" } else { "are" };
+    let (dropped, then) = match write {
+        DroppingWrite::CodeDelete => {
+            let noun = if one { "property" } else { "properties" };
+            (format!("the verb was not removed: its data {noun} {list} {is}"), "delete the verb's code")
+        }
+        DroppingWrite::PropsWrite => {
+            (format!("nothing was stored: the write leaves out {list}, which {is}"), "repeat the write")
+        }
+    };
+    let (rules, these, named) =
+        if one { ("its rule", "this rule", "that name") } else { ("their rules", "these rules", "those names") };
+    let way_on = match overlapped {
+        None => format!(
+            "First GET /act/<verb>/props and PUT that list back with its ETag as If-Match, changing only {these} to \
+             scope instance and read [\"public\"] and leaving every other name and field as it is, because a PUT \
+             replaces the whole list; everyone who may read an object can then read a value it holds under {named}. \
+             Then {then}."
+        ),
+        Some(o) => {
+            let (whose, overlap, them) = if o.names.len() == 1 {
+                ("Another verb's rule for", "overlaps this one", "it")
+            } else {
+                ("Other verbs' rules for", "overlap these", "them")
+            };
+            let list = quoted_names(&o.names);
+            if o.higher {
+                let (belongs, theirs) =
+                    if o.names.len() == 1 { ("belongs", "that rule") } else { ("belong", "those rules") };
+                let or_same = if o.remove_only { String::new() } else { format!(" or give {them} the same read list") };
+                format!(
+                    "{whose} {list} {overlap} and {belongs} to a higher owner, so opening {them} here is refused. That \
+                     owner has to remove {theirs}{or_same} first; opening theirs is not enough."
+                )
+            } else {
+                format!("{whose} {list} {overlap}, so opening {them} here is refused.")
+            }
+        }
+    };
+    format!(
+        "{dropped} shared or not readable by public, and objects {rules} may cover are stored. {way_on} This is not \
+         retryable: resubmitting the request unchanged will not succeed."
+    )
+}
+
+/// `def` as the write that opens it declares it.
+fn open_form(mut def: PropertyDef) -> PropertyDef {
+    def.scope = PropScope::Instance;
+    def.acl.read = vec![crate::policy::Subject::Public];
+    def
+}
+
+/// Whether two declarations of an `instance` property let the same people read an object, `owner` being its owner.
+fn same_readers(a: &PropertyDef, b: &PropertyDef) -> bool {
+    let within = |x: &PropertyDef, y: &PropertyDef| x.acl.read.iter().all(|s| y.acl.read.contains(s));
+    a.scope == b.scope && within(a, b) && within(b, a)
+}
+
+/// The closed declarations whose opening write the overlap rule refuses (ADR-0220).
+pub(super) struct Overlapped {
+    pub(super) names: Vec<String>,
+    /// One of the rules in the way is a higher owner's.
+    pub(super) higher: bool,
+    /// A higher owner's rule stays in the way even with the same read list.
+    pub(super) remove_only: bool,
+}
+
+impl ExecCtx {
+    /// Other verbs' declarations of `names` on patterns that overlap `route`'s (ADR-0220). A multi-node
+    /// host reads uploads from the shared store, natives being identical on every node.
+    fn overlapping_declarations(
+        &self,
+        route: &str,
+        names: &[String],
+        deeper: bool,
+    ) -> std::io::Result<Vec<Declaration>> {
+        let store = self.coordinator.spans_nodes().then_some(&*self.store);
+        crate::registry::overlapping_declarations(&self.registry, store, route, names, deeper)
+    }
+
+    /// The declaration of `name` the verb at `route` serves, read where [`Self::overlapping_declarations`] reads it.
+    /// `rec` keeps the stored record for the verb's other names, so it is read at most once.
+    fn declared_at(
+        &self,
+        route: &str,
+        name: &str,
+        rec: &mut Option<Option<DeploymentRecord>>,
+    ) -> std::io::Result<Option<Arc<PropertyDef>>> {
+        let spans_nodes = self.coordinator.spans_nodes();
+        if let Some(def) = self.registry.declared_at(route, name, spans_nodes) {
+            return Ok(Some(def));
+        }
+        if !spans_nodes {
+            return Ok(None);
+        }
+        let rec = match rec {
+            Some(rec) => rec,
+            None => rec.insert(self.store.deployment(route)?),
+        };
+        Ok(rec.as_ref().and_then(|r| r.data_properties.iter().find(|p| p.name == name).map(|p| Arc::new(p.to_def()))))
+    }
+
+    /// For each `(route, closed declarations)` of `going`, the names that must be kept: every `shared` one, and each
+    /// that no verb that stays declares, with the same readers, for every object the going one may cover. Rules of one
+    /// level add up (ADR-0220), so one such verb is enough whatever the other rules say. `gone` lists every verb that
+    /// goes in the same write. A doubt keeps the name.
+    pub(super) fn names_held(
+        &self,
+        going: &[(&str, Vec<PropertyDef>)],
+        gone: &[String],
+    ) -> std::io::Result<Vec<Vec<String>>> {
+        let mut kept: Vec<Vec<bool>> = going.iter().map(|(_, defs)| vec![false; defs.len()]).collect();
+        // By staying verb, the places in `going` it may keep: each verb is read once, and one at a time.
+        let mut keepers: BTreeMap<Arc<str>, Vec<(usize, usize)>> = BTreeMap::new();
+        for (verb, (route, defs)) in going.iter().enumerate() {
+            let route = crate::registry::canonical_route(route);
+            // A shared value is stored under its declaring pattern (`@shared/<def-path>`), so it is always kept.
+            let instance = || defs.iter().enumerate().filter(|(_, d)| d.scope != PropScope::Shared);
+            let names = sorted_names(instance().map(|(_, d)| d.name.as_str()));
+            if names.is_empty() {
+                continue;
+            }
+            for other in self.overlapping_declarations(&route, &names, false)? {
+                if gone.iter().any(|g| g.as_str() == &*other.route) || !crate::registry::takes_in(&other.route, &route)
+                {
+                    continue;
+                }
+                let places = instance().filter(|(_, d)| d.name == other.name).map(|(i, _)| (verb, i));
+                keepers.entry(other.route).or_default().extend(places);
+            }
+        }
+        for (route, places) in keepers {
+            let mut rec = None;
+            for (verb, i) in places {
+                let (Some((_, defs)), Some(done)) = (going.get(verb), kept.get_mut(verb).and_then(|k| k.get_mut(i)))
+                else {
+                    continue;
+                };
+                if !*done {
+                    let theirs = self.declared_at(&route, &defs[i].name, &mut rec)?;
+                    *done = theirs.is_some_and(|theirs| same_readers(&defs[i], &theirs));
+                }
+            }
+        }
+        let held = |(kept, (_, defs)): (Vec<bool>, &(&str, Vec<PropertyDef>))| {
+            sorted_names(defs.iter().zip(kept).filter(|(_, kept)| !kept).map(|(d, _)| d.name.as_str()))
+        };
+        Ok(kept.into_iter().zip(going).map(held).collect())
+    }
+
+    /// Whether the write that opens the declarations `held` of `rec` is itself refused (ADR-0220).
+    pub(super) fn opening_refused(
+        &self,
+        rec: &DeploymentRecord,
+        held: &[String],
+    ) -> std::result::Result<Option<Overlapped>, DeployError> {
+        let opened: Vec<PropertyDefRecord> = rec
+            .data_properties
+            .iter()
+            .map(|p| match p.to_def() {
+                def if def.closed() && held.contains(&p.name) => PropertyDefRecord::from_def(&open_form(def)),
+                _ => p.clone(),
+            })
+            .collect();
+        let others = self.overlapping_declarations(&rec.route, held, false).map_err(|e| {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the stored declarations could not be read: {e}");
+            DeployError::Unavailable(STORE_FAULT_DETAIL.into(), Retry::Invited)
+        })?;
+        let refused = self.refused_declarations(rec, &opened, &others)?;
+        if refused.is_empty() {
+            return Ok(None);
+        }
+        let mut owners = HashMap::new();
+        let own_shared = shared_names(&rec.data_properties);
+        let shared_rules: HashSet<(&str, &str)> =
+            others.iter().filter(|o| o.shared).map(|o| (o.name.as_str(), &*o.route)).collect();
+        let (mut higher, mut remove_only) = (false, false);
+        for rule in &refused {
+            let (mut above, mut same_list) = (false, false);
+            for other in &rule.covered_by {
+                if other.policy.owner == rec.owner
+                    || self.outranks(rec, &other.route, &other.policy.owner, &mut owners)? != Some(false)
+                {
+                    continue;
+                }
+                above = true;
+                // The same read list keeps the name in an `instance` rule that covers every object of this one, and
+                // on this very pattern no declaration of the name is accepted.
+                same_list |= !own_shared.contains(rule.name.as_str())
+                    && !shared_rules.contains(&(rule.name.as_str(), &*other.route))
+                    && split_route(&other.route).0 != split_route(&crate::registry::canonical_route(&rec.route)).0
+                    && crate::registry::takes_in(&other.route, &rec.route);
+            }
+            higher |= above;
+            remove_only |= above && !same_list;
+        }
+        Ok(Some(Overlapped { names: refused.into_iter().map(|r| r.name).collect(), higher, remove_only }))
+    }
+
+    /// The names whose new or changed declaration another verb's already covers (ADR-0220): the same
+    /// pattern, a `shared` declaration, or an owner above `rec`'s. An unchanged one is not judged again.
+    /// `others` is ordered by name.
+    fn refused_declarations(
+        &self,
+        rec: &DeploymentRecord,
+        props: &[PropertyDefRecord],
+        others: &[Declaration],
+    ) -> std::result::Result<Vec<RefusedName>, DeployError> {
+        let own = split_route(&rec.route).0;
+        // Each object's owner is read at most once in a save.
+        let mut owners = HashMap::new();
+        // The answer is the same for every name the other verb declares.
+        let mut higher: HashMap<(&str, &str), bool> = HashMap::new();
+        let own_shared = shared_names(props);
+        let (new, stored) = (by_name(props), by_name(&rec.data_properties));
+        let mut refused = Vec::new();
+        for group in others.chunk_by(|a, b| a.name == b.name) {
+            let Some(name) = group.first().map(|d| d.name.as_str()) else { continue };
+            if declared_as(new.get(name)) == declared_as(stored.get(name)) {
+                continue;
+            }
+            let shared = own_shared.contains(name);
+            let mut covered_by = Vec::new();
+            for other in group {
+                let mut covered = shared || split_route(&other.route).0 == own;
+                if !covered && other.policy.owner != rec.owner {
+                    let key = (&*other.route, other.policy.owner.as_str());
+                    covered = !match higher.get(&key) {
+                        Some(known) => *known,
+                        None => {
+                            let first = self.outranks(rec, &other.route, &other.policy.owner, &mut owners)?;
+                            let outranks = first == Some(true);
+                            higher.insert(key, outranks);
+                            outranks
+                        }
+                    };
+                }
+                if covered {
+                    covered_by.push(overlap_of(other.clone(), &own_shared));
+                }
+            }
+            if !covered_by.is_empty() {
+                refused.push(RefusedName { name: name.to_string(), shared, covered_by });
+            }
+        }
+        Ok(refused)
+    }
+
+    /// Whose the first object is, from the top of the literal path the two patterns share, that either owner owns:
+    /// `true` for `rec`'s owner, `false` for `other_owner`. No such object is a tie.
+    fn outranks(
+        &self,
+        rec: &DeploymentRecord,
+        other_route: &str,
+        other_owner: &str,
+        owners: &mut HashMap<String, Option<String>>,
+    ) -> std::result::Result<Option<bool>, DeployError> {
+        for path in crate::registry::shared_object_paths(&rec.route, other_route) {
+            if !owners.contains_key(&path) {
+                let owner = self.object_owner(&path).map_err(|_| {
+                    DeployError::Unavailable(
+                        "an object's owner could not be read from the store; retry".into(),
+                        Retry::Invited,
+                    )
+                })?;
+                owners.insert(path.clone(), owner);
+            }
+            match owners.get(&path).and_then(Option::as_ref) {
+                Some(owner) if *owner == rec.owner => return Ok(Some(true)),
+                Some(owner) if *owner == other_owner => return Ok(Some(false)),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl WasmtimeExecutor {
@@ -900,6 +1233,20 @@ impl WasmtimeExecutor {
         // The store keys deployments by the canonical route (the server refuses to boot
         // on any other layout), so that is the one row to delete.
         let canon = crate::registry::canonical_route(route);
+        // Judged on the stored record: a fenced entry can hold older declarations than the store.
+        let stored = match self.stored_for_write(&canon) {
+            Ok(rec) => rec,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Some(rec) = stored {
+            let closed =
+                sorted_names(rec.data_properties.iter().filter(|p| p.to_def().closed()).map(|p| p.name.as_str()));
+            match self.closed_rules_refusal(DroppingWrite::CodeDelete, &rec, &closed) {
+                Ok(None) => {}
+                Ok(Some(detail)) => return Some(Err(DeployError::Conflict(detail))),
+                Err(e) => return Some(Err(e)),
+            }
+        }
         if let Err(e) = self.store.delete_deployment(&canon) {
             return Some(Err(DeployError::store(&e)));
         }
@@ -908,6 +1255,42 @@ impl WasmtimeExecutor {
         // Tell peer nodes to drop this route too (ADR-0050); no-op single-node.
         self.ctx.coordinator.notify_registry_change(&canon);
         Some(Ok(()))
+    }
+
+    /// The stored record of `canon`, for a write that decides on it. A failed read is `503` with nothing changed.
+    fn stored_for_write(&self, canon: &str) -> std::result::Result<Option<DeploymentRecord>, DeployError> {
+        self.store.deployment(canon).map_err(|e| {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the verb could not be read: {e}");
+            DeployError::Unavailable("the verb could not be read from the store; retry".into(), Retry::Invited)
+        })
+    }
+
+    /// The `409` detail where `write` would drop closed declarations of `rec`, among `dropped`, that must be kept while
+    /// an object they may cover is stored; `None` where the write goes on. A failed lookup is `503`, nothing changed.
+    fn closed_rules_refusal(
+        &self,
+        write: DroppingWrite,
+        rec: &DeploymentRecord,
+        dropped: &[String],
+    ) -> std::result::Result<Option<String>, DeployError> {
+        if dropped.is_empty() {
+            return Ok(None);
+        }
+        let fault = |e: std::io::Error| {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the stored objects or declarations could not be read: {e}");
+            DeployError::Unavailable(STORE_FAULT_DETAIL.into(), Retry::Invited)
+        };
+        if !self.ctx.rule_may_cover_stored(&rec.route).map_err(fault)? {
+            return Ok(None);
+        }
+        let defs = rec.data_properties.iter().map(PropertyDefRecord::to_def);
+        let going: Vec<PropertyDef> = defs.filter(|d| d.closed() && dropped.contains(&d.name)).collect();
+        let held = self.ctx.names_held(&[(rec.route.as_str(), going)], &[]).map_err(fault)?.concat();
+        if held.is_empty() {
+            return Ok(None);
+        }
+        let overlapped = self.ctx.opening_refused(rec, &held)?;
+        Ok(Some(closed_rules_detail(write, &held, overlapped.as_ref())))
     }
 
     /// Read a verb's declared data properties (the `props` property).
@@ -940,21 +1323,15 @@ impl WasmtimeExecutor {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<PropsWrite, DeployError>> {
         let canon = crate::registry::canonical_route(route);
-        let mut rec = match self.store.deployment(&canon) {
+        let mut rec = match self.stored_for_write(&canon) {
             Ok(r) => r?,
-            Err(e) => {
-                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the verb could not be read: {e}");
-                return Some(Err(DeployError::Unavailable(
-                    "the verb could not be read from the store; retry".into(),
-                    Retry::Invited,
-                )));
-            }
+            Err(e) => return Some(Err(e)),
         };
         let mut names: Vec<String> = props.iter().map(|p| p.name.clone()).collect();
         names.sort_unstable();
         names.dedup();
         // Decided before anything is changed, so one refused name stores nothing (ADR-0220).
-        let others = match self.overlapping_declarations(&canon, &names, false) {
+        let others = match self.ctx.overlapping_declarations(&canon, &names, false) {
             Ok(others) => others,
             Err(e) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the stored declarations could not be read: {e}");
@@ -964,9 +1341,18 @@ impl WasmtimeExecutor {
                 )));
             }
         };
-        match self.refused_declarations(&rec, &props, &others) {
+        match self.ctx.refused_declarations(&rec, &props, &others) {
             Ok(refused) if refused.is_empty() => {}
             Ok(refused) => return Some(Ok(PropsWrite::Refused(refused))),
+            Err(e) => return Some(Err(e)),
+        }
+        // A closed declaration is not left out while an object it may cover is stored.
+        let written: HashSet<&str> = props.iter().map(|p| p.name.as_str()).collect();
+        let left_out = rec.data_properties.iter().filter(|p| p.to_def().closed() && !written.contains(p.name.as_str()));
+        let dropped = sorted_names(left_out.map(|p| p.name.as_str()));
+        match self.closed_rules_refusal(DroppingWrite::PropsWrite, &rec, &dropped) {
+            Ok(None) => {}
+            Ok(Some(detail)) => return Some(Ok(PropsWrite::Closed(detail))),
             Err(e) => return Some(Err(e)),
         }
         let own_shared = shared_names(&props);
@@ -1007,93 +1393,6 @@ impl WasmtimeExecutor {
             self.ctx.coordinator.notify_registry_change(&canon);
         }
         Some(indexed.map(|()| PropsWrite::Saved(overlaps)))
-    }
-
-    /// Other verbs' declarations of `names` on patterns that overlap `route`'s (ADR-0220). A multi-node
-    /// host reads uploads from the shared store, natives being identical on every node.
-    fn overlapping_declarations(
-        &self,
-        route: &str,
-        names: &[String],
-        deeper: bool,
-    ) -> std::io::Result<Vec<Declaration>> {
-        let store = self.ctx.coordinator.spans_nodes().then_some(&*self.store);
-        crate::registry::overlapping_declarations(&self.ctx.registry, store, route, names, deeper)
-    }
-
-    /// The names whose new or changed declaration another verb's already covers (ADR-0220): the same
-    /// pattern, a `shared` declaration, or an owner above `rec`'s. An unchanged one is not judged again.
-    /// `others` is ordered by name.
-    fn refused_declarations(
-        &self,
-        rec: &DeploymentRecord,
-        props: &[PropertyDefRecord],
-        others: &[Declaration],
-    ) -> std::result::Result<Vec<RefusedName>, DeployError> {
-        let own = split_route(&rec.route).0;
-        // Each object's owner is read at most once in a save.
-        let mut owners = HashMap::new();
-        // The answer is the same for every name the other verb declares.
-        let mut higher: HashMap<(&str, &str), bool> = HashMap::new();
-        let own_shared = shared_names(props);
-        let (new, stored) = (by_name(props), by_name(&rec.data_properties));
-        let mut refused = Vec::new();
-        for group in others.chunk_by(|a, b| a.name == b.name) {
-            let Some(name) = group.first().map(|d| d.name.as_str()) else { continue };
-            if declared_as(new.get(name)) == declared_as(stored.get(name)) {
-                continue;
-            }
-            let shared = own_shared.contains(name);
-            let mut covered_by = Vec::new();
-            for other in group {
-                let mut covered = shared || split_route(&other.route).0 == own;
-                if !covered && other.policy.owner != rec.owner {
-                    let key = (&*other.route, other.policy.owner.as_str());
-                    covered = !match higher.get(&key) {
-                        Some(known) => *known,
-                        None => {
-                            let outranks = self.outranks(rec, other, &mut owners)?;
-                            higher.insert(key, outranks);
-                            outranks
-                        }
-                    };
-                }
-                if covered {
-                    covered_by.push(overlap_of(other.clone(), &own_shared));
-                }
-            }
-            if !covered_by.is_empty() {
-                refused.push(RefusedName { name: name.to_string(), shared, covered_by });
-            }
-        }
-        Ok(refused)
-    }
-
-    /// Whether `rec`'s owner is the higher of the two: the first object, from the top of the patterns'
-    /// shared literal path, that either owns is its own. No such object is a tie, and not higher.
-    fn outranks(
-        &self,
-        rec: &DeploymentRecord,
-        other: &Declaration,
-        owners: &mut HashMap<String, Option<String>>,
-    ) -> std::result::Result<bool, DeployError> {
-        for path in crate::registry::shared_object_paths(&rec.route, &other.route) {
-            if !owners.contains_key(&path) {
-                let owner = self.ctx.object_owner(&path).map_err(|_| {
-                    DeployError::Unavailable(
-                        "an object's owner could not be read from the store; retry".into(),
-                        Retry::Invited,
-                    )
-                })?;
-                owners.insert(path.clone(), owner);
-            }
-            match owners.get(&path).and_then(Option::as_ref) {
-                Some(owner) if *owner == rec.owner => return Ok(true),
-                Some(owner) if *owner == other.policy.owner => return Ok(false),
-                _ => {}
-            }
-        }
-        Ok(false)
     }
 
     /// Visits other verbs' declarations that overlap those of `rec`, the ones on longer patterns

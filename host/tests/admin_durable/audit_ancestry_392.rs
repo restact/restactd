@@ -1040,6 +1040,18 @@ fn the_audit_creates_neither_blobs_nor_state_on_a_stamped_root_missing_them() {
     }
 }
 
+fn the_audit_leaves_an_interrupted_reset_for_the_server() {
+    let d = private_tempdir::private_tempdir();
+    seed_clean(d.path());
+    let store = d.path().join("store");
+    std::fs::rename(store.join("state"), store.join("state.wiped")).unwrap();
+    std::fs::create_dir(store.join("state")).unwrap();
+    let before = tree(d.path());
+    let o = audit_with(d.path(), &guard_on(INPROC));
+    assert!(o.last().starts_with("ancestry-audit: done"), "the audit ran\n{}", o.dump());
+    assert_same_tree("an interrupted reset", &before, &tree(d.path()));
+}
+
 // R6: the precedence count is bounded and never blocks serving.
 
 /// Rewrite `deployments.json` of a store holding one JS verb into `n` verbs, cloning its record.
@@ -1566,6 +1578,7 @@ fn audit_ancestry_392_batch_07() {
         an_offline_checkpoint_snapshot_audits_and_carries_no_key,
         the_audit_takes_no_cross_process_lock_whatever_isolation_env_it_inherits,
         the_audit_creates_neither_blobs_nor_state_on_a_stamped_root_missing_them,
+        the_audit_leaves_an_interrupted_reset_for_the_server,
         thousands_of_crossed_patterns_do_not_hold_up_serving,
     );
 }
