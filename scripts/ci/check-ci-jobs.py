@@ -30,6 +30,7 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
     run block (workflows and composite actions) retries (--retry N>0, --retry-all-errors, --retry-delay) and writes
     with -o/-O; nothing overrides apt's Acquire::Retries (the hosted image sets it);
   * a postgres step with a required database runs every `pg::` lib test, because without the URL they skip and pass;
+  * a postgres step runs the whole admin_durable test target with a required database, for the same reason;
   * postgres-lib (nightly and manual runs) runs the whole restactd library suite, no filter, with a database URL and every
     REQUIRE_ variable set, so a library test no filter names still runs with a database every night;
   * every job has a timeout, and every needs entry names a job.
@@ -49,6 +50,8 @@ GATE_IF = "${{ !cancelled() && needs.classify.outputs.compile != 'false' }}"
 HEAVY_TEST = "needs.classify.outputs.heavy!='false'"
 VERDICT_RUN = 'scripts/ci/ci-result.sh "$NEEDS"'
 PG_LIB_RUN = "cargo test -p restactd --features postgres --lib --no-fail-fast"
+PG_ADMIN_RUN = "cargo test -p restactd --features postgres --test admin_durable"
+PG_ADMIN_REQUIRE = ("RESTACT_TEST_REQUIRE_PG", "RESTACT_REQUIRE_PG", "RESTACT_REQUIRE_JS", "RESTACT_REQUIRE_DEMO")
 PG_LIB_IF = ("${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && "
              "github.event_name != 'pull_request' && github.event_name != 'push' }}")
 PG_LIB_REQUIRE = ("RESTACT_TEST_REQUIRE_PG", "RESTACT_REQUIRE_JS", "RESTACT_REQUIRE_PY", "RESTACT_REQUIRE_DEMO", "RESTACT_REQUIRE_SDK")
@@ -414,6 +417,18 @@ def check(wf):
     for st in pg_steps:
         key_step("postgres: the pg:: step", st)
 
+    pg_admin = [st for st in steps_of(job("postgres")) if str(st.get("run", "")).strip() == PG_ADMIN_RUN]
+    if not pg_admin:
+        errs.append(f"postgres: a step's run must be exactly '{PG_ADMIN_RUN}' (no name filter, no --skip)")
+    for st in pg_admin:
+        key_step("postgres: the admin_durable step", st)
+        env = st.get("env") or {}
+        if not env.get("RESTACT_DATABASE_URL"):
+            errs.append("postgres: the admin_durable step must set RESTACT_DATABASE_URL")
+        for var in PG_ADMIN_REQUIRE:
+            if str(env.get(var)) != "1":
+                errs.append(f"postgres: the admin_durable step must set {var}=1 (without it a test that lacks its database or guest skips and passes)")
+
     if str(job("postgres-lib").get("if", "")).strip() != PG_LIB_IF:
         errs.append(f"postgres-lib: if must be exactly {PG_LIB_IF} (it runs in the nightly and on a manual run)")
     pg_lib = [st for st in steps_of(job("postgres-lib")) if str(st.get("run", "")).strip() == PG_LIB_RUN]
@@ -473,6 +488,7 @@ def strip_var(w, jobname, var):
 def lanes_step(w): return step_by(w, "suites-lanes", "scripts/ci/lanes.sh")
 def host_step(w): return step_by(w, "suites-host", "scripts/ci/host-tests.sh")
 def db_step(w): return next(s for s in steps_of(w["jobs"]["postgres"]) if " pg:: " in str(s.get("run", "")) and s.get("env"))
+def admin_step(w): return step_by(w, "postgres", "--test admin_durable")
 def lib_step(w): return step_by(w, "postgres-lib", "cargo test")
 def cache_of(w, n): return cache_steps(w["jobs"][n])[0]
 def inc_step(w, n): return next(s for s in steps_of(w["jobs"][n]) if "CARGO_INCREMENTAL" in str(s.get("run", "")))
@@ -519,6 +535,14 @@ def mutations():
     def m_pg_step_if(w): db_step(w)["if"] = "${{ false }}"
     def m_pg_no_url(w): db_step(w)["env"].pop("RESTACT_DATABASE_URL")
     def m_pg_no_require(w): db_step(w)["env"].pop("RESTACT_TEST_REQUIRE_PG")
+    def m_admin_filter(w): admin_step(w)["run"] += " -- seed_dirs::"
+    def m_admin_no_feature(w): admin_step(w)["run"] = "cargo test -p restactd --test admin_durable"
+    def m_admin_dropped(w): drop_step(w, "postgres", "--test admin_durable")
+    def m_admin_step_if(w): admin_step(w)["if"] = "${{ false }}"
+    def m_admin_coe(w): admin_step(w)["continue-on-error"] = True
+    def m_admin_no_url(w): admin_step(w)["env"].pop("RESTACT_DATABASE_URL")
+    def m_admin_no_require(w): admin_step(w)["env"].pop("RESTACT_TEST_REQUIRE_PG")
+    def m_admin_no_seed_require(w): admin_step(w)["env"].pop("RESTACT_REQUIRE_PG")
     def lib_run(change):
         def m(w): lib_step(w)["run"] = change(str(lib_step(w)["run"]).strip())
         return m
