@@ -148,6 +148,18 @@ fn default_ttl_is_one_hour() {
     minted_exp(&["--sub", "alice", "--ttl", "90s"], None, 90);
 }
 
+/// `iat` is the moment of minting, and `exp` counts from it.
+fn the_token_carries_its_issue_time() {
+    for (args, life) in [(&["--sub", "alice"][..], 3600), (&["--sub", "alice", "--ttl", "90s"][..], 90)] {
+        let before = now();
+        let p = payload(&token_of(&mint(args)));
+        let after = now();
+        let iat = p["iat"].as_u64().expect("iat is set and numeric");
+        assert!(iat >= before && iat <= after, "{args:?}: iat {iat} not in [{before}, {after}]");
+        assert_eq!(p["exp"].as_u64(), Some(iat + life), "{args:?}: exp is iat plus the lifetime");
+    }
+}
+
 /// The server's default lifetime cap is 7 days, so `token mint` refuses what the server would
 /// refuse: a longer token would verify nowhere. The refusal names the variable that raises it.
 fn the_default_environment_caps_the_ttl_at_seven_days() {
@@ -519,6 +531,7 @@ fn hand_token(claims: &Value) -> String {
 fn cli_token_mint_batch_01() {
     batch!(
         prints_only_the_token_and_it_is_a_valid_hs256_jwt_for_the_subject,
+        the_token_carries_its_issue_time,
         default_ttl_is_one_hour,
         the_default_environment_caps_the_ttl_at_seven_days,
         with_the_cap_off_the_ceiling_is_thirty_days,

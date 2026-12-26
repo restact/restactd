@@ -969,6 +969,7 @@ mod tests {
             3600,
         );
         assert_eq!(claims["exp"], serde_json::json!(4600), "exp = now + ttl_secs");
+        assert_eq!(claims["iat"], serde_json::json!(1000), "iat = now");
         let token = mint_hs256(&claims, SECRET);
         let p = authenticate(Some(&token), Some(SECRET), 1001, None).unwrap();
         assert_eq!(p.subject.as_deref(), Some("bob"));
@@ -979,17 +980,23 @@ mod tests {
         assert_eq!(p.claims.get("level").map(String::as_str), Some("7"));
         assert!(p.sub_scope.is_none(), "an ordinary bearer, never a sub-token");
         assert!(authenticate(Some(&token), Some(SECRET), 4600, None).is_err(), "expires at now + ttl");
-        // An extra claim never displaces sub, exp, aud, prefix, act or grant.
+        // An extra claim never displaces sub, exp, iat, aud, prefix, act or grant.
         let c = mint_cli_claims(
             "bob",
             &[],
             &[],
             &[],
-            &[("sub".into(), "root".into()), ("exp".into(), "9999999999".into()), ("aud".into(), SUBTOKEN_AUD.into())],
+            &[
+                ("sub".into(), "root".into()),
+                ("exp".into(), "9999999999".into()),
+                ("iat".into(), "1".into()),
+                ("aud".into(), SUBTOKEN_AUD.into()),
+            ],
             1000,
             60,
         );
         assert_eq!(c["sub"], "bob");
+        assert_eq!(c["iat"], serde_json::json!(1000));
         assert_eq!(c["exp"], serde_json::json!(1060));
         assert!(c.get("aud").is_none());
     }
