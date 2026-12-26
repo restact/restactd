@@ -300,6 +300,8 @@ A [data property](http-api.md#verb-properties) may be `instance`-scoped (one val
 object, the default) or `shared` (one value on the definition ancestor). A declaration can also
 set `final` to make a property write-once and restrict reads and writes with an ACL. When another verb declares the
 same name for the same objects, the save can be refused ([Overlapping declarations](http-api.md#overlapping-declarations)).
+A declaration that is `shared` or not readable by `public` cannot be left out, or removed with its verb, while objects it
+may cover are stored ([Keeping a closed data property](http-api.md#keeping-a-closed-data-property)).
 
 ### A refused write of a declared property ends the call
 

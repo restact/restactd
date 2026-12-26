@@ -815,6 +815,34 @@ ancestry_audit() {
   rmdir "$empty" 2>/dev/null
 }
 
+# kept_rule_gate <label> [extra KEY=VAL env...] — a data property that `public` cannot read is kept while objects it
+# may cover are stored: dropping it, deleting its verb's code or the object the verb is bound to is 409. Once the
+# rule is opened the object DELETE goes through and takes the verb with it.
+kept_rule_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] kept-rule gate needs openssl to mint JWTs"; return 0; }
+  start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH CLOSED OPENED NONE='{"dataProperties":[]}'
+  AH="Authorization: Bearer $(mint alice)"
+  CLOSED='{"dataProperties":[{"name":"note","acl":{"read":["owner"]}}]}'
+  OPENED='{"dataProperties":[{"name":"note","scope":"instance","acl":{"read":["public"]}}]}'
+  code "[$L] alice creates kr" 201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/kr"
+  code "[$L] alice deploys kr/{id}:v" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=kr/{id}:v&kind=action&$WALL"
+  code "[$L] ... declaring a property only the owner reads" 204 -H "$AH" -X PUT -H "$JA" -d "$CLOSED" "$B/act/kr/{id}:v/props"
+  code "[$L] alice stores kr/1" 201 -H "$AH" -X PUT -H "$JA" -d '{"note":"n1"}' "$B/act/kr/1"
+  code "[$L] a props write that drops the name -> 409" 409 -H "$AH" -X PUT -H "$JA" -d "$NONE" "$B/act/kr/{id}:v/props"
+  code "[$L] a code delete -> 409" 409 -H "$AH" -X DELETE "$B/act/kr/{id}:v/code"
+  code "[$L] the object DELETE -> 409" 409 -H "$AH" -X DELETE "$B/act/kr"
+  body "[$L] ... with the object-binding code" '"restact_code":"object-binding"' -H "$AH" -X DELETE "$B/act/kr"
+  body "[$L] ... listing the verb" '"restact_blocking_verbs":["kr/{id}:v"]' -H "$AH" -X DELETE "$B/act/kr"
+  code "[$L] the object stays" 200 -H "$AH" "$B/act/kr"
+  code "[$L] alice opens the rule" 204 -H "$AH" -X PUT -H "$JA" -d "$OPENED" "$B/act/kr/{id}:v/props"
+  code "[$L] then the object DELETE goes through" 204 -H "$AH" -X DELETE "$B/act/kr"
+  code "[$L] ... and removes the verb" 404 -H "$AH" "$B/act/kr/{id}:v/code"
+  body "[$L] the stored value is still there" '"note":"n1"' -H "$AH" "$B/act/kr/1"
+  stop_host
+}
+
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
@@ -843,6 +871,9 @@ say "Definitions never outlive their anchor, three principals (restact#373)"
 anchored_definitions "strict/auth"
 say "An empty-body write needs write authority (restact#612)"
 empty_write_authority "strict/auth"
+say "A read rule that public does not pass is kept while objects are stored"
+kept_rule_gate "strict/kept-rule"
+kept_rule_gate "strict/kept-rule/isolation" RESTACT_ISOLATION=process
 
 say "The ancestor-creation guard: data plane, accessors, exemption (restact#292)"
 ancestry_guard "guard/strict"

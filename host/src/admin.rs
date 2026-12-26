@@ -184,7 +184,7 @@ pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: Hea
         })
         .await;
         match wiped {
-            // A partial wipe is possible here; the operator retries or restarts.
+            // The log says what is left; the client gets a fixed text.
             Ok(Err(e)) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "reset failed: {e:?}");
                 return Err(problem(

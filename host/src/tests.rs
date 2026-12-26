@@ -50,6 +50,8 @@ pub(crate) mod cors_registry_tests;
 #[cfg(test)]
 pub(crate) mod data_plane_query_tests;
 #[cfg(test)]
+pub(crate) mod fs_wipe_tests;
+#[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
 pub(crate) mod idem_lost_worker_tests;
@@ -185,6 +187,9 @@ pub(crate) mod blocking_offload_tests;
 pub(crate) mod blocking_task_detail_1820_tests;
 #[cfg(test)]
 pub(crate) mod bootstrap_allowlist_tests;
+/// A closed read rule is not dropped while objects it may cover are stored.
+#[cfg(test)]
+mod declared_read_rules_tests;
 #[cfg(test)]
 pub(crate) mod delegation_advert_tests;
 #[cfg(test)]

@@ -351,7 +351,7 @@ pub(crate) fn tools_for(
         ));
         out.push(write_tool(
             SET_VERB_PROPS,
-            "Replaces a verb's declared data properties (PUT <object>:<verb>/props) with the array you give; send the whole list.",
+            "Replaces a verb's declared data properties (PUT <object>:<verb>/props) with the array you give; send the whole list. Leaving out a property that is shared or not readable by public is refused while objects it may cover are stored.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),

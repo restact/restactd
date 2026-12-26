@@ -149,8 +149,11 @@ fn open_store(dry_run: bool) -> Result<Opened, Failure> {
         }
         Some(lock)
     };
+    let root = crate::store::fs_store_root(&dir);
+    // A dry run writes nothing, so it leaves an interrupted wipe as it is.
+    let opened = if dry_run { FsStore::open_for_inspection(root) } else { FsStore::open(root) };
     let store: Arc<dyn Store> = Arc::new(
-        FsStore::open(crate::store::fs_store_root(&dir))
+        opened
             .map_err(|e| fail(1, format!("cannot open the store at {}: {}", shown(&dir), one_line(&e.to_string()))))?,
     );
     let coordinator: Arc<dyn Coordinator> =
