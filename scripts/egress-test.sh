@@ -625,7 +625,8 @@ JSON
     has "$LABEL: a connector bob may use is created" "$(put ws/11/connectors/lim "$ALICE" "$lim")" "HTTP:201"
     via() { curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F11%2Fconnectors%2Flim&target=%2Fv1%2Fthings" -H "Authorization: Bearer $1"; }
     has "$LABEL: control: bob's call goes through" "$(via "$BOB")" '"status":200'
-    put ws/11/connectors "$ALICE" '{"k":"v"}' >/dev/null  # strict binding: the verb's parent must exist
+    # strict binding: the verb's parent must exist. Readable by all, so bob's refusals below come from the member alone.
+    put ws/11/connectors "$ALICE" '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' >/dev/null
     deploy "ws/11/connectors/{id}:mark" "1"
     code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/11/connectors/{id}:mark/props" -H "$JA" -H "Authorization: Bearer $ALICE" \
       -d '{"dataProperties":[{"name":"pathPrefixes","acl":{"read":["owner"],"write":["owner"]}}]}')
