@@ -63,9 +63,15 @@ for bin in "$RESTACTD" "$RESTACT"; do
   [ -x "$bin" ] || { echo "missing $bin (build it, or unset RESTACT_PLUGINS_E2E_NO_BUILD)" >&2; exit 1; }
 done
 DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/plugins-e2e.XXXXXX")"
+# A base document (ADR-0055) that describes e2e:hello's response: the generated document alone gives a
+# verb that declares no schema a placeholder, from which the bridge takes no outputSchema.
+jq -n '{openapi: "3.1.0", info: {title: "e2e", version: "1"}, paths: {"/act/e2e:hello": {get: {responses: {"200":
+  {description: "ok", content: {"application/json": {schema:
+    {type: "object", properties: {advertised: {type: "string"}}}}}}}}}}}' >"$DATA_DIR/openapi-base.json"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
     RESTACT_DATA_DIR="$DATA_DIR" \
+    RESTACT_OPENAPI_SPEC="$DATA_DIR/openapi-base.json" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER" \
     ./target/debug/restactd >"$DATA_DIR/host.log" 2>&1 &
 HOST_PID=$!
@@ -235,16 +241,12 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
   else
     bad "bootstrap: e2e__hello missing from tools/list: $tools_line"
   fi
-  # Enrichment sourced from the host's own discovery-advertised /openapi.json
-  # (ADR-0054, M6, no RESTACT_MCP_OPENAPI override here) rather than the bare
-  # unenriched fallback: build_catalog only ever sets outputSchema when SOME
-  # document described a response for the route at all (see
-  # cli/scripts/mcp/m0-core.sh's M6 section for the same reasoning against a live
-  # host).
-  if printf '%s' "$tools_line" | jq -e '(.result.tools[] | select(.name=="e2e__hello")) | .outputSchema != null' >/dev/null 2>&1; then
-    ok "bootstrap: e2e__hello tool schema is enriched from the host's advertised /openapi.json (outputSchema present)"
+  # Enrichment from the document the host advertises (ADR-0054; no RESTACT_MCP_OPENAPI here): only the
+  # base document above has the `advertised` property.
+  if printf '%s' "$tools_line" | jq -e '(.result.tools[] | select(.name=="e2e__hello")) | .outputSchema.properties.advertised.type == "string"' >/dev/null 2>&1; then
+    ok "bootstrap: e2e__hello tool schema is enriched from the host's advertised /openapi.json"
   else
-    bad "bootstrap: e2e__hello should be enriched from /openapi.json (permissive fallback has no outputSchema): $tools_line"
+    bad "bootstrap: e2e__hello should be enriched from /openapi.json (no outputSchema from the base document): $tools_line"
   fi
   # M7: the data-plane built-in tools (list_objects/get_object/put_object/
   # delete_object) are always in the catalog by default (RESTACT_MCP_ALLOW_DATA_WRITES

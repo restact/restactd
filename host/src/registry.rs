@@ -909,6 +909,16 @@ impl Registry {
         self.inner.write_safe().clear();
     }
 
+    /// The declaration of `name` at exactly `route`'s key, a native's before a dormant upload's. `natives_only`
+    /// leaves uploads to the store (a multi-node host).
+    pub(crate) fn declared_at(&self, route: &str, name: &str, natives_only: bool) -> Option<Arc<PropertyDef>> {
+        let (object_path, verb) = crate::wasm_exec::split_route(route);
+        let pattern = parse_pattern(object_path);
+        let inner = self.inner.read_safe();
+        let declares = |native| inner.get(&pattern, verb, native)?.dv.data_properties.iter().find(|p| p.name == name);
+        declares(true).or_else(|| if natives_only { None } else { declares(false) }).cloned()
+    }
+
     /// The verbs but `route`'s own that declare one of `names` on a pattern overlapping its own,
     /// ordered by route with a native first. `natives_only` leaves uploads to the store (a multi-node
     /// host).
@@ -1667,6 +1677,13 @@ fn overlap(own: &[Seg], other: &[Seg], deeper: bool) -> Option<bool> {
     }
     let meet = own.iter().zip(other).all(|(a, b)| matches!((a, b), (Seg::Wild, _) | (_, Seg::Wild)) || a == b);
     meet.then_some(longer)
+}
+
+/// Whether `other`'s pattern has as many segments as `route`'s and matches every path that one matches.
+pub(crate) fn takes_in(other: &str, route: &str) -> bool {
+    let pattern = |route| parse_pattern(crate::wasm_exec::split_route(route).0);
+    let (other, own) = (pattern(other), pattern(route));
+    other.len() == own.len() && other.iter().zip(&own).all(|(a, b)| matches!(a, Seg::Wild) || a == b)
 }
 
 /// The object paths made of the leading segments two routes' patterns spell as the same literal, top first.

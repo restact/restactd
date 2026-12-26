@@ -254,6 +254,14 @@ impl Fx {
         assert!(r.status.is_success(), "setup props {route}: {} {}", r.status, r.text);
     }
 
+    /// Declare `member` on `route` readable by every reader of the object, which leaves no closed rule.
+    async fn open(&self, route: &str, member: &str) {
+        let props = json!({"dataProperties": [{"name": member, "scope": "instance", "acl": {"read": ["public"]}}]});
+        let uri = format!("/act/{}/props", enc(route));
+        let r = send(&self.st, "PUT", &uri, &self.who.alice, body_json(&props)).await;
+        assert!(r.status.is_success(), "setup open {route}: {} {}", r.status, r.text);
+    }
+
     fn stored(&self, route: &str) -> bool {
         self.st.store.deployment(route).expect("deployment read").is_some()
     }
@@ -434,7 +442,7 @@ async fn delete_with_a_failed_verb_removal(n: &str, b: &Backend, nth: usize) -> 
 }
 
 /// The owner removes each verb left while the object is absent. Strict binding answers `409` `object-binding`
-/// (ADR-0030), so the removal goes through once the owner has created the object again.
+/// (ADR-0030), so the removal goes through once the owner has created the object again and opened the read rules.
 async fn assert_owner_removes(n: &str, fx: &Fx, o: &Object, left: &[String]) {
     for route in left {
         let r = fx.delete_verb(route).await;
@@ -444,6 +452,9 @@ async fn assert_owner_removes(n: &str, fx: &Fx, o: &Object, left: &[String]) {
         assert!(fx.stored(route), "[{n}] {route} is stored");
     }
     fx.put(&fx.who.alice, &o.path, json!({})).await;
+    for (route, member) in o.verbs.iter().filter(|(r, _)| left.contains(r)) {
+        fx.open(route, member).await;
+    }
     for route in left {
         let r = fx.delete_verb(route).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] DELETE {route}/code: {}", r.text);
@@ -764,6 +775,8 @@ async fn a_delete_of_an_absent_object_removes_its_anchored_verbs() {
         let verbs = literal_and_pattern(&path);
         for v in &verbs {
             fx.deploy(&fx.st, &fx.who.alice, v, "").await;
+            // A closed rule would keep the verb while `{path}/lit` is stored.
+            fx.open(&v.route, v.member).await;
         }
         // Neither is anchored at the object: one on a deeper literal object, one on the parent's pattern.
         let elsewhere = [
@@ -1235,6 +1248,9 @@ async fn a_refusal_for_an_absent_object_says_to_create_it_again_first() {
             assert!(!blocking.is_empty(), "[{n}] {}", r.text);
 
             fx.put(&fx.who.alice, &path, json!({})).await;
+            for v in verbs.iter().filter(|v| blocking.contains(&v.route)) {
+                fx.open(&v.route, v.member).await;
+            }
             for route in &blocking {
                 let r = fx.delete_verb(route).await;
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] DELETE {route}/code: {}", r.text);
