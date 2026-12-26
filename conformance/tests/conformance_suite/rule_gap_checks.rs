@@ -245,6 +245,8 @@ enum Lists {
     PropsUnexposed,
     /// The folder of the reference already holds an object.
     FolderStored,
+    /// A read of the folder fails.
+    FolderBroken,
 }
 
 /// `verifiers` holds the JSON text of an array of objects with `route` and `owner`.
@@ -310,6 +312,7 @@ fn lists_stub(
                 }
                 Reply::empty(204)
             }
+            _ if mode == Lists::FolderBroken && path == "ws/1/secrets" => problem(500, "internal"),
             _ => {
                 let Some(own) = objects.get(&path) else { return problem(404, "not-found") };
                 let mut shown = own.clone();
@@ -371,6 +374,7 @@ fn the_lists_of_a_secret_reference() {
             assert!(sent.iter().any(|l| l.starts_with("DELETE /act/ws/1/secrets/conf-lists-")), "{mode:?}: {sent:?}");
         }
         assert_skip(&go(Lists::PropsUnexposed).0, id, "props");
+        assert_fail(&go(Lists::FolderBroken).0, id, "control: GET", "the folder cannot be read");
         let (rep, sent) = go(Lists::FolderStored);
         assert_skip(&rep, id, "already holds an object");
         let wrote = |l: &&String| !l.starts_with("GET ") && l.contains(" /act/ws/1/secrets");
@@ -439,6 +443,10 @@ enum Facet {
     OldRevisionsOnly,
     /// A `400` with no content.
     EmptyRefusal,
+    /// Answers the control and refuses the verb that declares nothing, with no content.
+    RefusesUndeclared,
+    /// An ordinary error code whose message names the revision.
+    NamesRevision,
     /// The error code for a revision that is not offered, without naming it in words.
     RevisionCode,
     /// A `400` that is not about the revision.
@@ -471,6 +479,7 @@ fn mcp_stub(mode: Facet, features: &'static [&'static str]) -> stub::Stub {
             }
             let refusal = match mode {
                 Facet::RevisionCode => Some((-32022, "Unsupported")),
+                Facet::NamesRevision => Some((-32600, "Unsupported version: 2026-07-28")),
                 Facet::BadRequest => Some((-32600, "Invalid Request")),
                 Facet::HeaderMismatch => Some((-32020, "MCP-Protocol-Version does not match the body")),
                 _ => None,
@@ -483,6 +492,9 @@ fn mcp_stub(mode: Facet, features: &'static [&'static str]) -> stub::Stub {
             assert_eq!(req.header("mcp-protocol-version"), Some("2026-07-28"));
             let route = call["params"]["arguments"]["route"].as_str().unwrap();
             let declared = route != "conf:wc";
+            if !declared && mode == Facet::RefusesUndeclared {
+                return Reply::empty(400);
+            }
             let text = if !declared && mode == Facet::Reformats { "3.0" } else { "3" };
             let mut result = json!({"isError": false, "content": [{"type": "text", "text": text}]});
             let structures = if declared { mode != Facet::NeverStructures } else { mode == Facet::Sniffs };
@@ -504,11 +516,12 @@ fn an_mcp_result_with_no_declared_type() {
         (Facet::Reformats, "exactly the response's bytes"),
         (Facet::NeverStructures, "control"),
         (Facet::BadRequest, "-32600"),
+        (Facet::RefusesUndeclared, "where the control was answered"),
         (Facet::HeaderMismatch, "-32020"),
     ] {
         assert_fail(&run(&mcp_stub(mode, FACET), MCP, &[]), MCP, words, &format!("{mode:?}"));
     }
-    for mode in [Facet::OldRevisionsOnly, Facet::EmptyRefusal, Facet::RevisionCode] {
+    for mode in [Facet::OldRevisionsOnly, Facet::EmptyRefusal, Facet::RevisionCode, Facet::NamesRevision] {
         assert_skip(&run(&mcp_stub(mode, FACET), MCP, &[]), MCP, "2026-07-28");
     }
     assert_skip(&run(&mcp_stub(Facet::DescriptorDefault, FACET), MCP, &[]), MCP, "default media type");

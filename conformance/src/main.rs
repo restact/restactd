@@ -1825,7 +1825,7 @@ fn mcp_call_any_value(c: &Client, route: &str) -> Result<Option<serde_json::Valu
     // disagrees with the body.
     let text = got.body.to_ascii_lowercase().replace("protocol-version", "protocol version");
     let refused = text.contains("-32022")
-        || (text.contains("protocol version") && !text.contains("-32020"))
+        || ((text.contains("protocol version") || text.contains(MCP_ANY_VALUE_REVISION)) && !text.contains("-32020"))
         || (got.status == 400 && json_of(&got)["error"]["code"].is_null());
     match mcp_tool_result(&got) {
         Ok(v) => Ok(Some(v)),
@@ -1860,6 +1860,10 @@ fn mcp_result_undeclared(c: &Client) -> Result<(), String> {
         let value = serde_json::from_str(&http.body)
             .map_err(|_| format!("{UNAVAILABLE}the output of {route} is not JSON: {}", truncate(&http.body)))?;
         let result = mcp_call_any_value(c, route)?.ok_or_else(|| {
+            // The control goes first, so a refusal after it is not about the revision.
+            if route == "conf:wc" {
+                return "call_function on conf:wc is refused where the control was answered".to_string();
+            }
             format!("{UNAVAILABLE}the server does not negotiate MCP revision {MCP_ANY_VALUE_REVISION}")
         })?;
         if mcp_is_error(&result) {
