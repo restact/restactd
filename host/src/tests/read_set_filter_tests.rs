@@ -80,6 +80,17 @@ async fn deploy(f: &RFx, verb: Verb, path: &str) -> String {
 
 /// The status and `Restact-Read-Set` of one call as alice.
 async fn call(f: &RFx, method: &str, route: &str, keyed: bool) -> (StatusCode, Option<String>, String) {
+    call_until(f, method, route, keyed, None).await
+}
+
+/// [`call`] with the deadline the timeout layer would set.
+async fn call_until(
+    f: &RFx,
+    method: &str,
+    route: &str,
+    keyed: bool,
+    deadline: Option<std::time::Instant>,
+) -> (StatusCode, Option<String>, String) {
     use tower::ServiceExt;
     let mut b = axum::http::Request::builder()
         .method(method)
@@ -87,6 +98,9 @@ async fn call(f: &RFx, method: &str, route: &str, keyed: bool) -> (StatusCode, O
         .header("authorization", format!("Bearer {}", f.tok));
     if keyed {
         b = b.header("idempotency-key", format!("k{}", uniq()));
+    }
+    if let Some(d) = deadline {
+        b = b.extension(crate::compile_cache::sched::RequestDeadline(d));
     }
     let resp = crate::build_router(f.st.clone(), Vec::new())
         .oneshot(b.body(axum::body::Body::empty()).unwrap())
@@ -176,4 +190,19 @@ async fn a_revalidated_view_costs_no_filter_reads() {
     assert_eq!(get(Some(etag)).await.unwrap().status(), StatusCode::NOT_MODIFIED);
     let revalidated = *reads.lock().unwrap();
     assert_eq!(revalidated + 1, full, "the 304 makes the run's reads and not the filter's");
+}
+
+/// The filter gives up shortly before the request's deadline, and the finished run still answers. The router here has
+/// no timeout layer, so only the filter looks at the deadline of this native action.
+#[tokio::test]
+async fn a_run_that_ends_close_to_its_deadline_answers_without_the_header() {
+    let Some(runner) = have_runner() else { return };
+    let (f, path) = world("mem", &runner, None).await;
+    let route = deploy(&f, Verb::NativeAction, &path).await;
+    let now = std::time::Instant::now();
+    let (s, set, b) = call_until(&f, "POST", &route, false, Some(now + Duration::from_secs(600))).await;
+    assert_eq!((s, set.as_deref()), (StatusCode::OK, Some(path.as_str())), "far from the deadline: {b}");
+    let near = std::time::Instant::now() + Duration::from_millis(200);
+    let (s, set, b) = call_until(&f, "POST", &route, false, Some(near)).await;
+    assert_eq!((s, set), (StatusCode::OK, None), "inside the margin: {b}");
 }

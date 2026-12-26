@@ -2256,9 +2256,8 @@ const MAX_READ_SET_PATHS: usize = 32;
 const MAX_READ_SET_BYTES: usize = 2048;
 
 /// The outcome of building an invocation's ADR-0083 read-set header: emit the exact
-/// list, emit the coarse ancestor instead, or emit nothing (see each variant + the
-/// call sites for when `None` applies — an empty filtered set, the internal
-/// safety-valve cap, or a filtered set with no common path segment at all).
+/// list, emit the coarse ancestor instead, or emit nothing. [`run_read_set`] and
+/// [`read_set_headers`] say when `None` applies; a client reads it as "scope unknown".
 enum ReadSetHeader {
     Exact(String),
     Coarse(String),
@@ -2303,8 +2302,11 @@ fn read_set_headers(
         if stop.is_some_and(|s| std::time::Instant::now() >= s) {
             return ReadSetHeader::None;
         }
-        if exec.object_directly_readable(p, principal) {
-            filtered.push(p.clone());
+        match exec.object_directly_readable_checked(p, principal) {
+            Ok(true) => filtered.push(p.clone()),
+            Ok(false) => {}
+            // A list without this path would claim to be complete.
+            Err(_) => return ReadSetHeader::None,
         }
     }
     filtered.sort();
@@ -2458,6 +2460,18 @@ mod tests {
         let exec = mem_exec();
         let out = read_set_headers(&exec, &["a/1".to_string()], true, &anon(), None);
         assert!(matches!(out, ReadSetHeader::None));
+    }
+
+    #[test]
+    fn read_set_headers_with_a_failed_read_answers_none() {
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let exec = WasmtimeExecutor::new(store.clone()).expect("build executor");
+        seed_public(&exec, "pub/1");
+        seed_public(&exec, "pub/2");
+        let raw = vec!["pub/1".to_string(), "pub/2".to_string()];
+        assert!(matches!(read_set_headers(&exec, &raw, false, &anon(), None), ReadSetHeader::Exact(_)));
+        store.fail_get_attrs("pub/2");
+        assert!(matches!(read_set_headers(&exec, &raw, false, &anon(), None), ReadSetHeader::None));
     }
 
     #[test]
