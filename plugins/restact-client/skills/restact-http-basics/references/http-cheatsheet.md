@@ -68,7 +68,8 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   `conflict` code the status names.
 - **Over MCP** (`/mcp` facet, `restact mcp` bridge): the tool result is `{status, location?, body?}`; read
   `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN". The facet checks a presented
-  credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result. Send
+  credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result. A plain verb's
+  JSON result is `structuredContent` itself: any JSON value on MCP `2026-07-28`, an object only on an older revision (else read the text). Send
   `Mcp-Session-Id` and `MCP-Protocol-Version` at most once each: a repeat is a `400`. An argument a built-in tool's
   schema does not list is refused and nothing runs: a `400` `invalid-input` tool error at `/mcp`, JSON-RPC `-32602` from the
   bridge. `idempotency_key` is an argument of the bridge's `call_action`, `put_object` and `delete_object` only. A tool that takes no arguments ignores

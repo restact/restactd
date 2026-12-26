@@ -10680,6 +10680,9 @@ mod write_scope_site_tests;
 mod below_slot_site_tests;
 
 #[cfg(test)]
+mod blob_repair_site_tests;
+
+#[cfg(test)]
 mod component_charge_tests;
 
 #[cfg(test)]
