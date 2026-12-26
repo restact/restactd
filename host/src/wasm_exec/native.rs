@@ -37,7 +37,7 @@ pub struct NativeCtx {
     // Set when `subject()`/`invoker()` met a host with no identity key; the frame then fails whatever the handler
     // returns, and every later side effect is refused.
     keyless_fault: std::sync::atomic::AtomicBool,
-    // The root of a lifecycle hook tree holds the request that fired it, whose answer is already made.
+    // The root of a lifecycle hook tree holds the request that fired it, but its answer is not that request's.
     hook_root: bool,
 }
 
