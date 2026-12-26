@@ -2336,6 +2336,9 @@ fn persist_object_data_checked(
             // Every name is judged and no shared value is stored yet, so a refusal above commits none of them.
             // `deleted` is set once the row is gone; it is marked and `onDelete` fires once the locks are released.
             let (path, mode) = (&d.object_path, ctx.verb_delete_mode());
+            if !ctx.admit_delete(hold, path, &checked, principal)? {
+                return Ok(());
+            }
             ctx.object_delete_checked(path, principal, mode, checked, &mut |_| Ok(()), &mut deleted)?;
         } else if let Some((anchor, missing)) = &open {
             if !commit_instance(ctx, d, principal, hold, anchor.as_deref(), missing, fresh, &mut instance_change)? {
@@ -3311,9 +3314,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 return Err(e);
             }
         }
-        // Every key is asked for at once, so one second pass holds them all (ADR-0209). A verb writes no
-        // `$policy`, so every create falls under what is above it and none is a marked birth. A pass that stops
-        // here has recorded no boundary or tombstone, removed no verb and stored nothing.
+        // Every key, the deletes' too, is asked for at once, so one second pass holds them all (ADR-0209). A verb
+        // writes no `$policy`, so every create falls under what is above it and none is a marked birth. A pass that
+        // stops here has recorded no boundary or tombstone, removed no verb and stored nothing.
         let mut held = true;
         for (op, anchor, missing) in &born {
             let governor = match anchor {
@@ -3321,6 +3324,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 None => ctx.exposing_folder(op, principal.label() == "anonymous")?,
             };
             held &= hold.admit(op, governor.as_deref(), missing, false, principal)?;
+        }
+        for (path, c) in &checked {
+            held &= ctx.admit_delete(hold, path, c, principal)?;
         }
         if !held {
             return Ok(());

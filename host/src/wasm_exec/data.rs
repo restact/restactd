@@ -1511,9 +1511,12 @@ impl ExecCtx {
         // DELETE follows by the same order.
         let shared_lock = mode.shared_lock(object_path);
         let keys: Vec<&str> = std::iter::once(object_path).chain(shared_lock.as_deref()).collect();
-        self.coordinator.with_locks(&keys, &mut || {
+        self.with_governed_locks(&keys, &mut |hold| {
             let checked =
                 self.delete_checks_locked(object_path, principal, mode, pre, pre_check, &Default::default())?;
+            if !self.admit_delete(hold, object_path, &checked, principal)? {
+                return Ok(());
+            }
             self.object_delete_checked(object_path, principal, mode, checked, pre_step, removed)
         })
     }
@@ -7242,6 +7245,10 @@ impl DeleteChecked {
     /// An existing object's row is never empty.
     fn holds_object(&self) -> bool {
         !self.attrs.is_empty()
+    }
+
+    pub(super) fn stores_policy(&self) -> bool {
+        self.attrs.contains_key("$policy")
     }
 
     pub(crate) fn guard(&self) -> Option<DeleteGuard> {

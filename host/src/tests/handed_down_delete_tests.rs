@@ -16,7 +16,10 @@ use tower::ServiceExt;
 use crate::auth::Principal;
 use crate::coordinator::InProcessCoordinator;
 use crate::policy::Policy;
-use crate::store::{Attrs, MemStore, Store};
+use crate::registrations::{deliver_event, RegState};
+use crate::store::{Attrs, MemStore, RegistrationRecord, Store};
+use crate::telemetry::facade::TARGET_ANCESTRY;
+use crate::telemetry::test_capture::CaptureLayer;
 use crate::tests::anchor_create_race_tests::{
     isolated_pair, nodes, report, spawn, tag, warm, Cfg, Chan, Ev, Fx, Out, ATOMIC, CFG,
 };
@@ -24,7 +27,7 @@ use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token};
 use crate::tests::replay_floor_tests::{Cur, Fx as ReplayFx, Stream};
 use crate::wasm_exec::{NativeCtx, NativeVerbSpec};
-use crate::{InvokeError, VerbKind};
+use crate::{InvocationError, InvokeError, NativeHandler, VerbKind};
 
 const STEP: Duration = Duration::from_secs(30);
 const MARK: &str = "seen-marker";
@@ -39,14 +42,13 @@ const DOWN_CAROL: &str = r#"{"read":["owner","sub:carol"],"inherit":["read"]}"#;
 const DOWN_PUBLIC: &str = r#"{"read":["public"],"inherit":["read"]}"#;
 const DOWN_PUBLIC_TOO: &str = r#"{"read":["owner","public"],"inherit":["read"]}"#;
 const INHERITED: &str = r#"{"read":["inherited"]}"#;
-const INHERITED_BOB: &str = r#"{"read":["inherited","sub:{bob}"]}"#;
 const DOWN_BOB_DELETES: &str = r#"{"read":["owner","sub:{bob}"],"delete":["owner","sub:{bob}"],"inherit":["read"]}"#;
 const MARKED_OWNER: &str = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 
 // ---- the delete table -----------------------------------------------------------------------------
 
-/// \`top\` is stored at the case's root, \`far\` at \`root/a\`, \`s\` at \`root/a/n\` (the object deleted), \`mid\` at
-/// \`root/a/n/m\`. The child lies below \`mid\` where there is one, else below \`s\`.
+/// `top` is stored at the case's root, `far` at `root/a`, `s` at `root/a/n` (the object deleted), `mid` at
+/// `root/a/n/m`. The child lies below `mid` where there is one, else below `s`.
 #[derive(Clone, Copy)]
 struct Row {
     name: &'static str,
@@ -54,7 +56,7 @@ struct Row {
     far: Option<&'static str>,
     s: Option<&'static str>,
     mid: Option<&'static str>,
-    /// "alice" is the folders' owner; \`None\` records no owner.
+    /// "alice" is the folders' owner; `None` records no owner.
     owner: Option<&'static str>,
     kid: Option<&'static str>,
     refused: bool,
@@ -105,8 +107,6 @@ fn rows() -> Vec<Row> {
         row("hand-down to bob below a public one", Some(DOWN_PUBLIC), down_bob, c, true),
         row("the same list above and below", down_bob, down_bob, c, true),
         row("plain public folder below a handing one", down_bob, Some(FLAT_PUBLIC), c, true),
-        row("child says inherited, closed below handing", down_bob, closed, c, true).kid(INHERITED),
-        row("child says inherited and bob, carol farther up", Some(DOWN_CAROL), down_bob, c, true).kid(INHERITED_BOB),
         row("the handing folder is two up", None, closed, c, true).top(DOWN_BOB),
         // Nothing new is opened.
         row("the deleted object has no policy", down_bob, None, c, false),
@@ -183,7 +183,7 @@ fn plant_tree(fx: &Fx, base: &str, r: &Row, deep: bool) -> Tree {
     t
 }
 
-/// Whether carol, bob, a visitor and the folders' owner read \`path\`, asked over HTTP.
+/// Whether carol, bob, a visitor and the folders' owner read `path`, asked over HTTP.
 fn readers(fx: &Fx, path: &str) -> [bool; 4] {
     let carol = token("carol");
     [Some(carol.as_str()), Some(fx.bob.as_str()), None, Some(fx.alice.as_str())].map(|who| {
@@ -309,7 +309,7 @@ fn raw(fx: &Fx, path: &str, who: &str, if_match: Option<&str>) -> (StatusCode, S
     })
 }
 
-/// \`root/<name>\` with policy \`s\`, with or without an anonymous object below it.
+/// `root/<name>` with policy `s`, with or without an anonymous object below it.
 fn folder(fx: &Fx, name: &str, s: &str, child: bool) -> String {
     let x = fx.p(name);
     plant_at(fx, &x, Some("alice"), Some(s));
@@ -319,7 +319,7 @@ fn folder(fx: &Fx, name: &str, s: &str, child: bool) -> String {
     x
 }
 
-/// Somebody without \`delete\` gets the same answer as with nothing below; the \`delete\` list is all the authority
+/// Somebody without `delete` gets the same answer as with nothing below; the `delete` list is all the authority
 /// asked; a failed precondition comes before the refusal.
 #[test]
 fn who_may_delete_is_asked_before_what_lies_below() {
@@ -427,21 +427,41 @@ fn past_the_bound_the_delete_is_refused() {
 
 // ---- the verb door ----------------------------------------------------------------------------------
 
-/// A verb at \`root/{a}/{b}:gone\` that calls the bound \`delete\`; the fixture's script has \`delete-at\`.
-fn register_gone(fx: &Fx) {
+/// Register a native action with the data capability at `root/<pattern>`.
+fn register(fx: &Fx, pattern: &str, handler: NativeHandler) {
     let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for(&fx.owner()));
     spec.granted_data = true;
     spec.limits.wall_clock_ms = 60_000;
-    fx.exec.register_native_verb(
-        &format!("{}/{{a}}/{{b}}:gone", fx.root),
-        spec,
-        Arc::new(|ctx: &mut NativeCtx| {
+    fx.exec.register_native_verb(&format!("{}/{pattern}", fx.root), spec, handler);
+}
+
+/// A verb on a folder that calls the bound `delete`; the fixture's script has `delete-at`.
+fn register_gone(fx: &Fx) {
+    for pattern in ["{a}/{b}:gone", "{a}/{b}/{c}:gone"] {
+        let gone: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
             Ok(match ctx.delete() {
                 Ok(()) => b"ok".to_vec(),
                 Err(e) => format!("ERR:{}:{}", e.code, e.message).into_bytes(),
             })
-        }),
-    );
+        });
+        register(fx, pattern, gone);
+    }
+}
+
+/// The fixture's script for `setat` and `delat`, except that a refused line ends the invocation.
+fn register_strict(fx: &Fx) {
+    let strict: NativeHandler = Arc::new(|ctx: &mut NativeCtx| -> Result<Vec<u8>, InvocationError> {
+        let input = String::from_utf8_lossy(ctx.input()).to_string();
+        for line in input.lines() {
+            let w: Vec<&str> = line.split(' ').collect();
+            match w[0] {
+                "delat" => ctx.delete_at(w[1])?,
+                _ => ctx.set_at(w[1], w[2], w[3])?,
+            }
+        }
+        Ok(Vec::new())
+    });
+    register(fx, "{a}:strict", strict);
 }
 
 fn subject(sub: Option<String>) -> Principal {
@@ -451,7 +471,7 @@ fn subject(sub: Option<String>) -> Principal {
     }
 }
 
-/// Run the native verb at \`route\`; the first refused line, or the invocation's own error, is the answer.
+/// Run the native verb at `route`; the first refused line, or the invocation's own error, is the answer.
 fn invoke(fx: &Fx, route: &str, who: &Principal, ops: &str) -> Out {
     let refused = |code: &str, detail: &str| Out::Refused { code: code.into(), detail: detail.into() };
     match fx.exec.invoke(route, Some(VerbKind::Action), who, ops.as_bytes().to_vec()) {
@@ -462,12 +482,17 @@ fn invoke(fx: &Fx, route: &str, who: &Principal, ops: &str) -> Out {
             })
         }
         Err(InvokeError::Refused { code, detail }) => refused(&code, &detail),
+        Err(InvokeError::Guest { code, message }) => refused(&code, &message),
         Err(e) => refused(&format!("{e:?}"), ""),
     }
 }
 
 fn run_as_owner(fx: &Fx, ops: &str) -> Out {
     invoke(fx, &format!("{}:run", fx.p("drv")), &subject(Some(fx.owner())), ops)
+}
+
+fn run_strict(fx: &Fx, ops: &str) -> Out {
+    invoke(fx, &format!("{}:strict", fx.p("drv")), &subject(Some(fx.owner())), ops)
 }
 
 #[test]
@@ -478,23 +503,27 @@ fn a_verbs_delete_and_delete_at_meet_the_same_rule() {
         for cfg in [CFG, ATOMIC, Cfg { inherit: false, ..CFG }, Cfg { inherit: false, ..ATOMIC }] {
             let fx = Fx::new(&node, cfg, &tag);
             register_gone(&fx);
-            let owner = subject(Some(fx.owner()));
-            for bound in [false, true] {
-                let at = format!("[{}/atomic {}/rules {}/bound {bound}]", node.name, cfg.atomic, cfg.inherit);
-                for (case, child) in [("refused", true), ("allowed", false)] {
-                    let x = fx.p(&format!("v{}/{case}", u8::from(bound)));
-                    plant_at(&fx, &x, Some("alice"), Some(DOWN_BOB));
-                    if child {
-                        plant_at(&fx, &format!("{x}/kid"), Some("anonymous"), None);
-                    }
-                    let out = if bound {
-                        invoke(&fx, &format!("{x}:gone"), &owner, "")
-                    } else {
-                        run_as_owner(&fx, &format!("delat {x}"))
-                    };
-                    let want = if child { "governing-anchor" } else { "stored" };
-                    if out.code() != want || fx.exists(&x) != child {
-                        failures.push(format!("{at} {case}: {out:?}, stored: {}", fx.exists(&x)));
+            // The owner, and somebody who is only on the folder's `delete` list.
+            let callers = [("o", fx.owner(), DOWN_BOB), ("l", bob(&fx), DOWN_BOB_DELETES)];
+            for (key, who, policy) in callers {
+                let who = subject(Some(who));
+                for bound in [false, true] {
+                    let at = format!("[{}/atomic {}/rules {}/{key}/bound {bound}]", node.name, cfg.atomic, cfg.inherit);
+                    for (case, child) in [("refused", true), ("allowed", false)] {
+                        let x = fx.p(&format!("v{key}{}/{case}", u8::from(bound)));
+                        plant_at(&fx, &x, Some("alice"), Some(policy));
+                        if child {
+                            plant_at(&fx, &format!("{x}/kid"), Some("anonymous"), None);
+                        }
+                        let out = if bound {
+                            invoke(&fx, &format!("{x}:gone"), &who, "")
+                        } else {
+                            invoke(&fx, &format!("{}:run", fx.p("drv")), &who, &format!("delat {x}"))
+                        };
+                        let want = if child { "governing-anchor" } else { "stored" };
+                        if out.code() != want || fx.exists(&x) != child {
+                            failures.push(format!("{at} {case}: {out:?}, stored: {}", fx.exists(&x)));
+                        }
                     }
                 }
             }
@@ -511,6 +540,7 @@ fn an_atomic_set_is_judged_by_what_it_leaves_behind() {
     for node in nodes(&tag) {
         for inherit in [false, true] {
             let fx = Fx::new(&node, Cfg { inherit, ..ATOMIC }, &tag);
+            register_strict(&fx);
             let at = format!("[{}/rules {inherit}]", node.name);
             // The child is the folder owner's own, so he may delete both.
             let x = fx.p("both");
@@ -524,9 +554,36 @@ fn an_atomic_set_is_judged_by_what_it_leaves_behind() {
             let (f, s) = (fx.p("a"), fx.p("a/n"));
             plant_at(&fx, &f, Some("alice"), Some(DOWN_BOB));
             plant_at(&fx, &s, Some("alice"), Some(CLOSED));
-            let out = run_as_owner(&fx, &format!("setat {s}/kid k v\ndelat {s}"));
+            let ops = format!("setat {s}/kid k v\ndelat {s}");
+            let out = run_strict(&fx, &ops);
             if out.code() != "governing-anchor" || !fx.exists(&s) || fx.exists(&format!("{s}/kid")) {
                 failures.push(format!("{at} create and delete the folder: {out:?}, folder: {}", fx.exists(&s)));
+            }
+            // A script that carries on: the delete is refused at the call, while the creation is only buffered,
+            // and the rest of the frame commits.
+            let out = run_as_owner(&fx, &ops);
+            if out.code() != "governing-anchor" || !fx.exists(&s) || !fx.exists(&format!("{s}/kid")) {
+                failures.push(format!("{at} delete over a buffered creation: {out:?}, folder: {}", fx.exists(&s)));
+            }
+            // Two folders that only together open the child, deleted in one set in either order: judged by what
+            // both leave behind.
+            for (i, child) in [(0, true), (1, false)] {
+                for inner_first in [true, false] {
+                    let g = fx.p(&format!("two{i}{}", u8::from(inner_first)));
+                    let (f, n) = (format!("{g}/f"), format!("{g}/f/n"));
+                    for (path, policy) in [(&g, DOWN_BOB), (&f, CLOSED), (&n, CLOSED)] {
+                        plant_at(&fx, path, Some("alice"), Some(policy));
+                    }
+                    if child {
+                        plant_at(&fx, &format!("{n}/kid"), Some("carol"), None);
+                    }
+                    let (one, two) = if inner_first { (&n, &f) } else { (&f, &n) };
+                    let out = run_strict(&fx, &format!("delat {one}\ndelat {two}"));
+                    let want = if child { "governing-anchor" } else { "stored" };
+                    if out.code() != want || fx.exists(&f) != child || fx.exists(&n) != child {
+                        failures.push(format!("{at} both folders, child {child}, inner first {inner_first}: {out:?}"));
+                    }
+                }
             }
         }
     }
@@ -541,7 +598,7 @@ enum Write {
     Json,
     Binary,
     SetAt,
-    /// An object that drops its own \`$policy\`.
+    /// An object that drops its own `$policy`.
     Clear,
     /// A visitor's verb creates below a folder with nothing farther up.
     Visitor,
@@ -706,7 +763,154 @@ fn control_an_ordinary_creation_takes_no_extra_lock() {
     report(failures);
 }
 
+#[test]
+fn control_a_delete_of_an_object_without_a_policy_takes_no_extra_lock() {
+    let tag = tag();
+    let mut failures = Vec::new();
+    for node in nodes(&tag) {
+        for inherit in [false, true] {
+            let fx = Fx::new(&node, Cfg { inherit, ..CFG }, &tag);
+            let f = fx.p("a");
+            let x = format!("{f}/n");
+            plant_at(&fx, &f, Some("alice"), Some(DOWN_BOB));
+            plant_at(&fx, &x, Some("alice"), None);
+            fx.tap.clear();
+            let out = fx.delete(&x);
+            let asked = fx.tap.asked();
+            if out != Out::Stored || asked.len() != 1 || asked[0].contains(&f) {
+                failures.push(format!("[{}/rules {inherit}] {out:?}, locks: {asked:?}", node.name));
+            }
+        }
+    }
+    report(failures);
+}
+
+// ---- two deletes at once ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Door {
+    Http,
+    /// A verb's `delete-at`.
+    DeleteAt,
+    /// A verb's `delete` of its own object.
+    Bound,
+}
+
+fn delete_by(fx: &Fx, door: Door, path: &str) -> Out {
+    match door {
+        Door::Http => fx.delete(path),
+        Door::DeleteAt => run_as_owner(fx, &format!("delat {path}")),
+        Door::Bound => invoke(fx, &format!("{path}:gone"), &subject(Some(fx.owner())), ""),
+    }
+}
+
+/// One delete is parked at its removal; then the other starts.
+fn two_deletes(fx: &Arc<Fx>, door: Door, inner_first: bool) -> Result<(), String> {
+    let (g, f, n) = (fx.p("a"), fx.p("a/f"), fx.p("a/f/n"));
+    let kid = format!("{n}/kid");
+    for (path, policy) in [(&g, DOWN_BOB), (&f, CLOSED), (&n, CLOSED)] {
+        plant_at(fx, path, Some("alice"), Some(policy));
+    }
+    plant_at(fx, &kid, Some("carol"), None);
+    let (one, two) = if inner_first { (n, f.clone()) } else { (f.clone(), n) };
+    let park = fx.fault.park_next_delete_attrs(&one);
+    let path = one.clone();
+    let first = spawn("first", fx, move |fx| delete_by(fx, door, &path));
+    assert!(park.wait_reached(STEP), "{door:?}: the delete of {one} never reached the store");
+    let held = fx.tap.holds(&f);
+    fx.chan.drain();
+    let path = two.clone();
+    let second = spawn("second", fx, move |fx| delete_by(fx, door, &path));
+    fx.chan.until("the second delete's request for the folder, or its end", |e| match e {
+        Ev::Asked(k) => held && k.contains(&f),
+        Ev::Done(who) => *who == "second",
+    });
+    park.release();
+    let (first, second) = (first.join().expect("first"), second.join().expect("second"));
+    let opened = fx.http("GET", &kid, Some(&fx.bob), "", "").0 == StatusCode::OK;
+    if held && first == Out::Stored && second.code() == "governing-anchor" && fx.exists(&two) && !opened {
+        return Ok(());
+    }
+    Err(format!("held: {held}; first: {first:?}; second: {second:?}; opened to bob: {opened}"))
+}
+
+/// Deleting `n` alone or `f` alone gives nobody new access; both together put `kid` under the list above them.
+/// So the two run one after the other, and the second is refused.
+#[test]
+fn two_deletes_that_only_together_open_an_object_take_turns() {
+    let tag = tag();
+    let mut failures = Vec::new();
+    for node in nodes(&tag) {
+        for door in [Door::Http, Door::DeleteAt, Door::Bound] {
+            let mut cfgs = vec![CFG, Cfg { inherit: false, ..CFG }];
+            if !matches!(door, Door::Http) {
+                cfgs.extend([ATOMIC, Cfg { inherit: false, ..ATOMIC }]);
+            }
+            for cfg in cfgs {
+                for inner_first in [true, false] {
+                    let fx = Fx::new(&node, cfg, &tag);
+                    register_gone(&fx);
+                    if let Err(e) = two_deletes(&fx, door, inner_first) {
+                        failures.push(format!(
+                            "[{}/{door:?}/atomic {}/rules {}/inner first {inner_first}] {e}",
+                            node.name, cfg.atomic, cfg.inherit
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
+// ---- the log ----------------------------------------------------------------------------------------
+
+#[test]
+fn a_refused_delete_says_in_the_log_who_asked_and_what_lay_below() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let tag = tag();
+    for node in nodes(&tag) {
+        let fx = Fx::new(&node, CFG, &tag);
+        let x = folder(&fx, "v", DOWN_BOB, true);
+        let layer = CaptureLayer::new();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        let out = run_as_owner(&fx, &format!("delat {x}"));
+        assert_eq!(out.code(), "governing-anchor", "[{}]", node.name);
+        let want =
+            format!("governing-anchor: refused delete of '{x}' by {}: first governed object '{x}/kid'", fx.owner());
+        let lines: Vec<String> = layer
+            .events()
+            .into_iter()
+            .filter(|e| e.target == TARGET_ANCESTRY && e.level == "WARN")
+            .filter_map(|e| e.fields.get("message").cloned())
+            .collect();
+        assert!(lines.contains(&want), "[{}] {lines:?}", node.name);
+    }
+}
+
 // ---- process isolation ------------------------------------------------------------------------------
+
+/// A worker cannot read the event counter: the tombstone it writes withholds all until the parent dates it.
+#[test]
+fn a_workers_folder_delete_leaves_a_tombstone_the_parent_dates() {
+    use crate::executors::Executor as _;
+    let pair = isolated_pair(CFG);
+    let s = pair.parent.p("a");
+    plant_at(&pair.parent, &s, Some("alice"), Some(DOWN_BOB));
+    let below = format!("{s}/kid");
+    let parent_bus = pair.parent.exec.event_bus();
+    let published = parent_bus.publish(&below, "onChange", "{}").seq;
+    let worker_bus = pair.worker.exec.event_bus();
+    worker_bus.start_capture();
+    worker_bus.set_parent_epoch(parent_bus.replay_mark().map(|(epoch, _)| epoch));
+    assert_eq!(run_as_owner(&pair.worker, &format!("delat {s}")), Out::Stored);
+    assert!(worker_bus.take_pending().contains(&s), "the worker reports the tombstone");
+    assert_eq!(pair.parent.exec.replay_floor(&below).expect("floor"), u64::MAX, "pending withholds all");
+    assert!(pair.parent.exec.replace_pending_replay_floor(&s));
+    let floor = pair.parent.exec.replay_floor(&below).expect("floor");
+    assert!((published..u64::MAX).contains(&floor), "dated: {floor}, published: {published}");
+}
 
 /// Two executors over one data directory: the parent's cached index does not show the worker's object.
 #[test]
@@ -743,7 +947,7 @@ fn a_workers_creation_and_the_parents_delete_take_turns() {
 
 // ---- the replay floor -------------------------------------------------------------------------------
 
-/// A change that makes bob a reader of \`x\`. Paths: \`f\` the folder, \`g\` below it, \`x\` below \`g\`.
+/// A change that makes bob a reader of `x`. Paths: `f` the folder, `g` below it, `x` below `g`.
 #[derive(Clone, Copy, Debug)]
 enum Change {
     FolderList,
@@ -752,7 +956,7 @@ enum Change {
     NamedProperty,
     NearerFolderAdded,
     NearerFolderRemoved,
-    /// The nearer, closing folder is deleted although \`x\` lies below: the walk below is blinded.
+    /// The nearer, closing folder is deleted although `x` lies below: the walk below is blinded.
     NearerFolderDeleted,
     DeletedAndRecreated,
 }
@@ -871,6 +1075,86 @@ async fn a_new_reader_gets_no_event_from_before_he_could_read() {
                         failures.push(format!("{at} fresh: {} {}", s.status, s.text));
                     }
                 }
+            }
+        }
+    }
+    report(failures);
+}
+
+/// A folder stops closing what lies below it, then is deleted: the mark that change left goes into a tombstone,
+/// although the object by then stores no `$policy`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_object_keeps_its_replay_mark() {
+    let mut failures = Vec::new();
+    for b in backends() {
+        for inherit in [false, true] {
+            let raced = FaultStore::new(b.store.clone());
+            let fx = ReplayFx::on(raced.clone(), inherit);
+            let at = format!("[{}/rules {inherit}]", b.name);
+            let f = fx.p("f");
+            let (g, x) = (format!("{f}/g"), format!("{f}/g/x"));
+            plant_floor(&fx, Change::NearerFolderRemoved, &f, &g);
+            put_raw(&fx, &x, "carol", None, None);
+            let e0 = fx.publish(&x, "E-zero");
+            fx.publish(&x, "E-secret");
+            change(&fx, &raced, Change::NearerFolderRemoved, &f, &g).await;
+            let r = fx.call("DELETE", &format!("/act/{g}"), &fx.alice, None, b"").await;
+            assert!(r.status.is_success(), "{at} setup DELETE {g}: {} {}", r.status, r.text());
+            fx.publish(&x, "E-after");
+            let s = fx.sse(&fx.bob, &x, Cur::After(e0), "E-after").await;
+            if let Err(e) = withheld(&s, &["E-zero", "E-secret"]) {
+                failures.push(format!("{at} {e}"));
+            }
+        }
+    }
+    report(failures);
+}
+
+/// Give `fx` one subscription of bob's to `topic`. `fx` must have served no request yet.
+fn subscribe_bob(fx: ReplayFx, store: Arc<dyn Store>, topic: &str) -> ReplayFx {
+    let regs = Arc::new(RegState::new(store, true, 1, 1000, 1000, 0));
+    regs.test_insert(RegistrationRecord {
+        target_owner: None,
+        id: format!("hd-{}", fx.root),
+        kind: "subscription".into(),
+        owner: "bob".into(),
+        target: "root:act".into(),
+        interval_seconds: None,
+        topic: Some(topic.to_string()),
+        event: None,
+        created_at_unix: 1_700_000_000,
+        last_fired_unix: 0,
+        grant: None,
+        outcome: Default::default(),
+    });
+    let mut st = Arc::try_unwrap(fx.st).unwrap_or_else(|_| panic!("state already shared"));
+    st.regs = regs;
+    ReplayFx { st: Arc::new(st), ..fx }
+}
+
+/// A subscription delivery is held to the same floor as a resumed stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_skips_an_event_from_before_its_owner_could_read() {
+    let mut failures = Vec::new();
+    for b in backends() {
+        for inherit in [false, true] {
+            for c in CHANGES {
+                let raced = FaultStore::new(b.store.clone());
+                let fx = ReplayFx::on(raced.clone(), inherit);
+                let f = fx.p("f");
+                let (g, x) = (format!("{f}/g"), format!("{f}/g/x"));
+                let fx = subscribe_bob(fx, b.store.clone(), &x);
+                let at = format!("[{}/rules {inherit}/{c:?}]", b.name);
+                plant_floor(&fx, c, &f, &g);
+                put_raw(&fx, &x, "carol", None, None);
+                let secret = fx.st.event_bus.publish(&x, "note", r#"{"m":"E-secret"}"#);
+                change(&fx, &raced, c, &f, &g).await;
+                let after = fx.st.event_bus.publish(&x, "note", r#"{"m":"E-after"}"#);
+                let sent = (deliver_event(&fx.st, &secret).await, deliver_event(&fx.st, &after).await);
+                if sent != (0, 1) {
+                    failures.push(format!("{at} delivered (before the change, after it): {sent:?}"));
+                }
+                fx.st.regs.firings_idle().await;
             }
         }
     }

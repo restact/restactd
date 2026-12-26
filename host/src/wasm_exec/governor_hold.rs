@@ -1,10 +1,10 @@
-//! The locks a write takes besides its own (ADR-0209): on its governing anchor, or on a folder whose
-//! delete would be refused for what the write leaves below it (ADR-0226), so that it and a `DELETE`
-//! of that object run one after the other; and for a creation on its missing parents, so that it and
-//! a parent's own creation do.
+//! The locks a write or a delete takes besides its own (ADR-0209): on its governing anchor, or on a folder
+//! whose delete would be refused for what it leaves below (ADR-0226), so that it and a `DELETE` of that
+//! object run one after the other; and for a creation on its missing parents, so that it and a parent's
+//! own creation do.
 
 use super::anchor_delete::hands_reading;
-use super::data::FolderAbove;
+use super::data::{DeleteChecked, FolderAbove};
 use super::{ExecCtx, InvokeError};
 use crate::auth::Principal;
 use crate::telemetry::facade::TARGET_ANCESTRY;
@@ -27,7 +27,7 @@ fn marked(policy: Option<&Value>) -> bool {
     policy.and_then(Value::as_str).is_some_and(crate::store::object_policy_marked_inherit)
 }
 
-/// What one write holds and needs, across the passes of [`with_governor_hold`].
+/// What one write or delete holds and needs, across the passes of [`with_governor_hold`].
 pub(super) struct GovernorHold<'a> {
     exclusive: &'a [&'a str],
     /// `(object, anchor)` of each newly governed object the first pass found.
@@ -208,6 +208,23 @@ impl ExecCtx {
             FolderAbove::Folder { hands: Ok(true) | Err(_), .. } => Some(path),
             FolderAbove::Folder { .. } | FolderAbove::Nothing => (hands && open).then_some(path),
         })
+    }
+
+    /// Hold, for a delete that takes a stored `$policy` away, the folder a write that removes one holds: two
+    /// deletes that give new readers only together then run one after the other. `false` as for
+    /// [`GovernorHold::admit`].
+    pub(super) fn admit_delete(
+        &self,
+        hold: &mut GovernorHold<'_>,
+        object: &str,
+        checked: &DeleteChecked,
+        principal: &Principal,
+    ) -> Result<bool, InvokeError> {
+        if !checked.stores_policy() {
+            return Ok(true);
+        }
+        let governor = self.exposing_folder(object, true)?;
+        hold.admit(object, governor.as_deref(), &[], false, principal)
     }
 
     /// The path of `object_path`'s nearest marked anchor, a failed walk refused as at the gate.
