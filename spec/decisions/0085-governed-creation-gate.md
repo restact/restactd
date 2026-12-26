@@ -13,11 +13,10 @@ summary: >-
 
 [ADR-0062](0062-prefix-inherited-object-policy.md)'s creation gate (rule 5,
 `ExecCtx::check_creation_gate`) admits or refuses a first write **under a marked governing anchor**
-and deliberately returns `Ok(())` when **no** anchor governs the path ("ungoverned → first-writer-owns"). First-writer-owns then stamps `$owner`, and the omitted-`$policy`
-default is `read=[public]` ([ADR-0031](0031-object-policy-inheritance-accessors.md)).
+and deliberately returns `Ok(())` when **no** anchor governs the path ("ungoverned → first-writer-owns"). First-writer-owns then stamps `$owner`.
 
-So on an inheritance-enabled host, an object created where no anchor reaches is **born
-world-readable and owned by whoever got there first**: `PUT zzz/never/seen`, a prefix that has
+So on an inheritance-enabled host, an object created where no anchor reaches is **owned by whoever got
+there first**: `PUT zzz/never/seen`, a prefix that has
 never existed, returns `204` for any authenticated principal. ADR-0062 named this residual (prefix
 squatting; "operators/apps should seed and own their top-level prefixes") and priced it as
 acceptable for the inheritance feature. With multiple authenticated principals that advice stops
@@ -59,11 +58,10 @@ only a marked one, is deliberate. Requiring a marked record is internally incons
 engine parents (a `ws` parent, an index parent): they must satisfy the gate at seed time, but
 *marking* them makes them governing anchors, and an anchored `ws` parent blocks every legitimate
 child creation (the child's own root-policy write becomes a manage act requiring the anchor's
-owner). An **unmarked** explicit policy threads it: the parent self-governs (no longer born
-public), is skipped by the anchor walk (an unmarked ancestor governs only itself), and children
+owner). An **unmarked** explicit policy threads it: the parent self-governs, is skipped by the anchor walk (an unmarked ancestor governs only itself), and children
 satisfy the gate by self-anchoring with their own **marked** root policy in the creating write. The
 security delta against a determined squatter is nil (they would write `inherit:true` as easily as
-omit it); the gate exists to remove the *accidental* ungoverned-public birth, and any explicit
+omit it); the gate exists to remove the *accidental* ungoverned birth, and any explicit
 record removes it.
 
 ### D2 — Misconfiguration refuses to boot
@@ -217,7 +215,7 @@ decides every creation; the host says so in one line at boot.
   bootstrap.
 - Name-squatting is neither fixed nor worsened: a hostile principal can still pre-create `ws/notes`
   — now only as an explicit, attributable, self-anchored act — and the victim's creation still
-  fails closed (the ADR-0064 anchor-owner 403). The gate removes the *silent, default-public,
+  fails closed (the ADR-0064 anchor-owner 403). The gate removes the *silent,
   unowned-prefix* class.
 - With the list of D8 set, only a principal on it can pre-create a name no anchor governs.
 - An application whose verbs create objects for their callers then needs an anchor above those

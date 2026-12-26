@@ -40,8 +40,8 @@ The same holds for every input to the read decision the host controls:
 
 - a marked anchor's policy, which governs its descendants (ADR-0062);
 - a reown, which changes what the `owner` matcher means (ADR-0111, ADR-0131);
-- the deletion of a marked anchor, which hands its descendants to the default `read=[public]`, so
-  anyone can replay their history.
+- the deletion of an object whose `$policy` decides who reads below it, which leaves what is below to other
+  readers, who could replay its history.
 
 Three delivery paths would have the same flaw for live events:
 
@@ -165,9 +165,10 @@ A verb cannot write a `$` name; a worker's `prop:` commit stores `pending:<paren
 - **Filesystem with a durable log:** the epoch and highest `seq` in `@events/log`.
 - **Filesystem without one:** no mark. Nothing is retained across the restart that follows.
 
-### D4. A deleted marked anchor leaves a tombstone
+### D4. A deleted folder rule leaves a tombstone
 
-Deleting an object whose stored `$policy` carries `inherit: true` writes the store key
+Deleting an object whose stored `$policy` carries `inherit` (`true` or `["read"]`), or stands below an object whose
+`$policy` hands reading down ([ADR-0226](0226-new-objects-are-private.md)), writes the store key
 `@replay-floor/<path>`, holding the mark taken at the deletion. The `@` namespace is reserved: a key
 there is never addressable as an object, listed or counted, just like `@shared/`.
 
@@ -195,23 +196,24 @@ there is never addressable as an object, listed or counted, just like `@shared/`
   retained events after reading each page of tombstones, so a tombstone written while it runs is judged
   against a set that already holds the events it withholds.
 - **What it covers.** A marked anchor is not deleted while a stored descendant takes its policy from it
-  ([ADR-0199](0199-deleting-a-governing-anchor.md)), so a tombstone covers only an object created below the anchor's
+  ([ADR-0199](0199-deleting-a-governing-anchor.md)), and no object with a `$policy` is deleted while a stored descendant
+  would get new readers by it (ADR-0226). So a tombstone covers only an object created below the deleted object's
   path after the delete or in a race with it.
-- **Unmarked policies** never govern descendants, so deleting one changes no one's authority and
-  leaves nothing.
+- **A policy without `inherit`** decides nothing below its object, except that it keeps a folder farther up from
+  handing reading down. Where there is no such folder, deleting it changes nobody's authority and leaves nothing.
 
 ### D5. The floor of a topic
 
 `floor(topic)` is the highest current-epoch mark among:
 
 - the object's own `$replay-floor`;
-- when the object has no `$policy` of its own and inheritance is on, the `$replay-floor` of every
-  ancestor the walk reads, plus the tombstone at every ancestor path on that walk, whether something
+- when the object has no `$policy` of its own, the `$replay-floor` of every ancestor the read gate's walk reads, for a
+  marked anchor where inheritance is on and for a handed-down `read` list, plus the tombstone at every ancestor path on that walk, whether something
   is stored there now or not.
 
 It is one executor method, which `ProcessExecutor` delegates to its inner executor as it does
-`object_get`. It reuses `nearest_marked_anchor`'s walk, whose attribute reads already carry the marks,
-so the floor and the read gate always agree about who governs. The only new reads are the tombstones.
+`object_get`. It reuses the walk of the read gate, whose attribute reads already carry the marks,
+so the floor and the gate always agree about who decides. The only new reads are the tombstones.
 A host topic (`@host/…`) has no object and no floor.
 
 ### D6. SSE replay

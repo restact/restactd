@@ -36,7 +36,7 @@ attributes on the event and having every gate re-resolve the policy from them ha
    `onDelete` (restact#308) would give a reader revoked after open its topic's deletion.
 2. **The gate would walk the anchor live.** For an object that inherits its policy (ADR-0062), the gate
    would resolve the governing anchor from the store at delivery, not at deletion. If the anchor is
-   deleted or widened in between, the walk reaches a wider policy, up to the `read=[public]` default,
+   deleted or widened in between, the walk reaches a wider policy, up to one that names `public`,
    and the `onDelete` would reach a principal who could not read the object an instant before it went.
    Subscription and subtree deliveries run on other tasks after the lock is released, so the window is
    real on Mem and Fs too.
