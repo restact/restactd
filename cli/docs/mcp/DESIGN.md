@@ -828,8 +828,8 @@ preference: `application/json`, then `application/restact+json`, then whatever's
 function with no `requestBody` at all keeps the permissive schema (this is the legitimate
 `?input=`-style no-body case, not a doc gap). `outputSchema` comes from the `responses."200"`
 schema with the same media-type preference; a doc with no `200` entry (or only error responses)
-likewise leaves `outputSchema` absent rather than fabricating one, and so does a `200` schema that is not an
-object or that is the host's placeholder for a verb declaring none
+likewise leaves `outputSchema` absent rather than fabricating one, and so does a `200` schema whose root
+(after `$ref`s) is not `"type": "object"` or that is the host's placeholder for a verb declaring none
 (`{"type":"object","additionalProperties":true}`), since a client may refuse a result that does not match. Local
 `#/components/schemas/...` `$ref`s inside either schema are bundled into a top-level `$defs` map
 with their `$ref`s rewritten to point into it (cycle-guarded, so a self-referential schema doesn't
@@ -1107,7 +1107,7 @@ snapshot again, not from whatever a previous session's `refresh_catalog` may hav
 This is consistent with how the tool catalog itself already behaves under this transport (no
 cross-session caching of anything) rather than a new inconsistency M6 introduces.
 
-### Empirical note: the reference host's own advertised document is always permissive
+### Empirical note: what the reference host's own document adds
 
 The reference host's generated `GET /openapi.json` (ADR-0054, `host/src/openapi_doc.rs`)
 gives a verb that declares no schema a permissive placeholder for its request and response. The verb may

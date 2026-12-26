@@ -66,7 +66,7 @@ by every user and process on the machine, loopback included.
 verb only to a caller who may read or invoke it, so two callers can see different tools. A function is called
 with `GET /act/<object>:<verb>` and an action with `POST`. A tool's input and output schemas come
 from the schemas the verb declared at deploy, then from the server's OpenAPI document when it
-describes the route, and otherwise accept any object. Functions are marked read-only, since the
+describes the route. With neither, the tool accepts any object and has no output schema. Functions are marked read-only, since the
 server refuses any write a function attempts. A problem response from the server comes back as a
 tool error carrying the problem JSON. A request whose URL is over 65,534 bytes (the server address
 counts) is not sent: a tool answers a `request too long` tool error naming the largest query field, and a

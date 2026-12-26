@@ -1616,9 +1616,8 @@ m5_run_suite
 # (ADR-0054), instead of relying solely on an operator-supplied RESTACT_MCP_OPENAPI file/URL (M5).
 # `openapi::resolve`'s per-host chain — env override > discovery-advertised `service.openapi` >
 # conventional probe (`<base>/openapi.json` then `.yaml`) > none — means a plain
-# `RESTACT_MCP_HOST_URL="$BASE"` bridge with NO RESTACT_MCP_OPENAPI configured now gets real
-# per-verb schemas anyway, sourced from the reference host's own generated `GET /openapi.json`
-# (which it serves unconditionally; `host/src/openapi_doc.rs`). This suite asserts three things
+# `RESTACT_MCP_HOST_URL="$BASE"` bridge with NO RESTACT_MCP_OPENAPI configured takes
+# what the host's own `GET /openapi.json` describes (`host/src/openapi_doc.rs`). This suite asserts three things
 # the unit tests (`cli/src/mcp/openapi.rs`, synthetic discovery docs + a mock HTTP server) can't:
 # against a REAL reference host, (1) the no-RESTACT_MCP_OPENAPI case really does enrich from the
 # advertised doc, (2) an env override still wins when both are available, and (3) a bridge
