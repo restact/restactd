@@ -52,6 +52,11 @@ impl Store for CountingStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> {
         self.inner.put_blob(a, b)
     }
+    /// The inner store's check reads past this wrapper, so it is counted here.
+    fn repair_code_blob(&self, a: &str, b: &[u8]) -> io::Result<()> {
+        *self.reads.lock().unwrap().entry(a.to_string()).or_insert(0) += 1;
+        self.inner.repair_code_blob(a, b)
+    }
     fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> {
         self.inner.put_data_blob(a, b, pin)
     }

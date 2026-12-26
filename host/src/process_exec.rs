@@ -2414,6 +2414,9 @@ impl Executor for ProcessExecutor {
     fn refresh_held(&self, route: &str) -> std::io::Result<()> {
         self.inner.refresh_held(route)
     }
+    fn refresh_held_repairing(&self, route: &str, may_repair: crate::executors::MayRepair<'_>) -> std::io::Result<()> {
+        self.inner.refresh_held_repairing(route, may_repair)
+    }
     fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
         self.inner.refresh_definitions(route)
     }

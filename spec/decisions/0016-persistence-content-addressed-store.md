@@ -3,7 +3,7 @@ status: accepted
 amends: [19, 50]
 summary: >-
   Persistence sits behind a small Store trait with an ephemeral in-memory default and a durable
-  content-addressed filesystem store. Modules are written once by SHA-256, and the in-memory verb
+  content-addressed filesystem store. Modules are stored by SHA-256, and the in-memory verb
   index is rebuilt from the store at startup without compiling; a record whose code cannot be read
   is fenced, not dropped.
 ---
@@ -23,7 +23,7 @@ Define a small **`Store` trait** (put/get content-addressed blobs; put/list depl
 two implementations:
 
 - **`MemStore`** — in-memory, ephemeral. The **default**, used by tests; nothing survives a restart.
-- **`FsStore`** — a content-addressed directory (`blobs/<sha256>.wasm`, write-once) plus a
+- **`FsStore`** — a content-addressed directory (`blobs/<sha256>.wasm`; a stored blob is written again only to replace bytes that no longer match its hash) plus a
   `deployments.json` manifest, written atomically (temp + rename). **Durable** across restarts.
 
 The backend is selected at startup by the `RESTACT_DATA_DIR` environment variable: unset →
@@ -77,7 +77,7 @@ crates already present (`serde`, `serde_json`, `sha2`, `std::fs`).
 
 Restore indexes each record from its persisted metadata, but reads the code blob to classify it. A record whose blob is missing, or whose read fails, would otherwise be left out of the registry. Its property declarations would then go with it. An undeclared property reads as public and writes as owner-only, so one blob fault would turn a declared `read: owner` into a public read: on the data plane after a restart, and in every isolation worker. Leaving the record out would also unmask any less specific definition or ancestor hook it shadows.
 
-- **Fence, not skip.** When restore cannot read a record's code blob, it still indexes the record as a fenced entry. The entry keeps the record's property declarations, policy, place in resolution, `paused` flag and HTTP declaration, but carries no runnable code. This holds at server boot and in the PostgreSQL reconcile; an isolation worker fences at invoke (below). A record that ADR-0024 retires (readable bytes that are not a component, with no source binding) is still skipped.
+- **Fence, not skip.** When restore cannot read a record's code blob, it still indexes the record as a fenced entry. The entry keeps the record's property declarations, policy, place in resolution, `paused` flag and HTTP declaration, but carries no runnable code. This holds at server boot, in the PostgreSQL reconcile and in a repair's re-read (ADR-0155 D4); an isolation worker fences at invoke (below). A record that ADR-0024 retires (readable bytes that are not a component, with no source binding) is still skipped.
 - **A live entry is kept only while it runs the record's code.** When the node already holds a runnable entry for the same code (the record's SHA-256), a failed read keeps that entry. When the held entry runs older code, the fenced record replaces it, so the record's current declarations apply and the superseded code stops running. A fenced entry is never treated as current code, so each reconcile reads its blob again and lifts the fence once the read succeeds.
 - **Invoking a fenced verb.** The invocation is refused right after the execute check, so a caller who may not run the verb learns nothing of the store. A failed read answers `503 unavailable` with `Retry-After: 1` and the detail "the verb's stored code could not be read; retry". A blob that is missing, or whose bytes fail the integrity or size check, answers `503 unavailable` with no `Retry-After` and the detail "the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it". The refusal applies to every path into a verb: a root call, a composed call, a lifecycle hook, and a schedule or subscription firing. A fenced hook still stops resolution, as a paused one does (ADR-0111 D4).
 - **The deployment list cannot be read.** A server refuses to start, as the boot identity check already does on the same read. A worker indexes nothing and answers every request, before any guest code runs, with `503 unavailable`, `Retry-After: 1` and the detail "the list of deployed verbs could not be read; retry". It does not retry: the client's retry starts a fresh worker.
