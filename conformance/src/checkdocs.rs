@@ -396,6 +396,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-ABORT-JS" Objects "Declared Data Properties";
     "OPT/DATAPROP-ABORT-PY" Objects "Declared Data Properties";
     "OPT/DATAPROP-ADDUP-01" Objects "Declared Data Properties";
+    "OPT/DATAPROP-KEPT-01" Restactd "data-properties";
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";
@@ -596,6 +597,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJBIND-ELEVATED-DELETE" Objects "Object Binding";
     "OPT/OBJBIND-GATE" Objects "Object Binding";
     "OPT/OBJBIND-IMPLICIT-DELETE" Objects "Object Binding";
+    "OPT/OBJBIND-KEPT-RULE" Restactd "object-binding";
     "OPT/OBJBIND-LEADING-WILDCARD" Objects "Object Binding";
     "OPT/OBJBIND-TOKEN" Objects "Object Binding";
     "OPT/OBJDELETE-01" Objects "Object Data Access";

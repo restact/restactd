@@ -35,7 +35,8 @@ there. ADR-0060's D1 to D3 are unchanged.
 - **D1 — One cluster lock per verb key.** `verb_section` (`host/src/management.rs`) is the single entry
   point for every verb write. When the coordinator reports `spans_nodes()` (PostgreSQL only) it adds the key
   `verb:<canonical (pattern, verb)>` to any caller-held keys (the ADR-0030 object anchor under a coupled
-  binding, and `props:<object pattern>` for `PUT …:verb/props`) and takes them all in one
+  binding, and the `props` lock of ADR-0220 D4 for `PUT …:verb/props` and `DELETE …:verb/code`) and takes them
+  all in one
   `Coordinator::with_locks` call. The PostgreSQL coordinator hashes each key with `hashtextextended` and
   acquires them in sorted order on one lock-pool connection, so the anchor is not necessarily first; the
   total order is what prevents deadlock against the object paths and a strict-mode delete of the anchor.
