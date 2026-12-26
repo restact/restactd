@@ -50,6 +50,13 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   binary), so `main` must call `restactd::run` before it writes anything to stdout. A binary that cannot (a test
   harness) names one that can, such as the stock `restactd`. The path is resolved once at boot, an unresolvable path
   refuses boot, and a binary that gives no probe answer refuses boot.
+- **Script runners:** Cargo does not deliver `js_runner.wasm` / `py_runner.wasm`; without them a script upload is `415`. A
+  release dependency takes that release's `restactd-runners` archive (copy its `restactd-runners-v<V>/share/` beside `bin/`); any other commit takes runners built from the same
+  commit (`make build-js-runner`, `make build-py-runner`). Put them in `share/restactd/runners/` beside the directory of
+  the executable (`bin/app` or `target/debug/app` → sibling `share/`), or set `RESTACT_{JS,PY}_RUNNER_WASM` (`off` turns
+  one off). A source build has no baked hash: pin with `RESTACT_{JS,PY}_RUNNER_SHA`. Without a pin, a data directory that
+  holds a script verb keeps its stored runner when the file is missing. Check
+  `service.acceptedSourceLanguages`.
 - **Debug builds:** Cargo ignores a dependency's `[profile]`, so your crate does not get restactd's
   `[profile.dev.package.*]` overrides (the Cranelift compile path at `opt-level = 3`). Without them a cold debug boot can
   hit `RESTACT_COMPILE_CPU_SECONDS` (30 s) compiling the JS or Python runner: a boot warning, that tier off, `415` on

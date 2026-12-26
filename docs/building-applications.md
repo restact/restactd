@@ -106,6 +106,85 @@ cannot do that (a test harness, for example) names one that can with `HostBuilde
 stock `restactd`. The path is resolved once at boot, and a path that does not resolve refuses boot. The boot probe runs the named binary exactly as it runs the default, and a binary that gives no
 answer refuses boot.
 
+### Get the script runners
+
+JavaScript and Python verbs run in two WebAssembly components, `js_runner.wasm` and `py_runner.wasm`. Cargo does not
+deliver them with the `restactd` crate, so your binary builds and starts without them, and an upload in either language
+answers `415`. Add the runner for each language you want to accept.
+
+Use the runner that belongs to the restactd code you depend on:
+
+| Your `restactd` dependency | Runner to use |
+|---|---|
+| A release, by version or by its tag | The `restactd-runners` archive of that release |
+| Any other commit | A runner built from that same commit |
+
+A runner from the nearest release may not match a commit between two releases. When you move the dependency, replace
+the runners and their pins too. Script verbs that are already deployed keep the runner they were deployed with until you
+deploy them again.
+
+**From a release.** Download and verify the archive, then unpack it:
+
+```sh
+VERSION=0.1.0-rc.2
+base=https://github.com/restact/restactd/releases/download/v$VERSION
+curl -fLO $base/restactd-runners-v$VERSION.tar.gz
+curl -fLO $base/checksums.txt
+sha256sum -c checksums.txt --ignore-missing
+gh attestation verify restactd-runners-v$VERSION.tar.gz --repo restact/restactd --deny-self-hosted-runners
+tar -xzf restactd-runners-v$VERSION.tar.gz
+```
+
+The runners are in `restactd-runners-v$VERSION/share/restactd/runners/`. On macOS, check with
+`shasum -a 256 -c checksums.txt --ignore-missing`.
+
+**From a commit.** For a Git dependency, check out the commit that your `Cargo.lock` names and build there. For a path
+dependency, build in the checkout that the path names. The tools are listed in [Build from source](start/install.md#build-from-source).
+
+```sh
+git clone https://github.com/restact/restactd
+cd restactd
+git checkout <commit>
+make build-js-runner    # examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+make build-py-runner    # examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+```
+
+**Install them beside your binary.** The host looks for `share/restactd/` next to the directory that holds the running
+executable, whatever the executable is called:
+
+```text
+my-platform/
+  bin/my-platform
+  share/restactd/runners/js_runner.wasm
+  share/restactd/runners/py_runner.wasm
+```
+
+From the archive, copy the whole `share/` directory. From your own build, copy the two files:
+
+```sh
+cp -R restactd-runners-v$VERSION/share my-platform/       # from a release
+
+mkdir -p my-platform/share/restactd/runners               # from a commit
+cp restactd/examples/{js,py}-runner/target/wasm32-wasip2/release/*_runner.wasm my-platform/share/restactd/runners/
+```
+
+With `cargo run` the executable is in `target/debug/`, so the same rule finds `target/share/restactd/runners/`. To keep a
+runner anywhere else, set `RESTACT_JS_RUNNER_WASM` or `RESTACT_PY_RUNNER_WASM` to its full path. The value `off` turns
+that language off.
+
+**Pin the hashes.** The runners are trusted code: every script verb runs inside one. A build of your own has
+no runner hash built in, so it loads whatever file it finds. Take the hash of the file you verified or built with
+`sha256sum`, and set `RESTACT_JS_RUNNER_SHA` and `RESTACT_PY_RUNNER_SHA` where the host runs. A file with another hash is
+not loaded, and its language stays off.
+
+The pins also matter for a data directory that already holds a script verb. Without a pin, a missing runner file does not
+turn the language off there: the host keeps the stored runner and prints `stored runner kept`.
+
+At startup the host prints one line for each language, with the runner's path and the start of its hash, or the reason
+it loaded no file. Clients see the languages that are ready in `service.acceptedSourceLanguages` of the
+[discovery document](concepts/discovery.md). All the runner variables are in
+[Configuration](configuration.md#seeding-and-runners).
+
 ### Debug builds and the scripting tiers
 
 Cargo reads `[profile]` settings only from the root manifest of the workspace it is building, so your crate does not
