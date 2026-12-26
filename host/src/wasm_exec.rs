@@ -4004,14 +4004,6 @@ impl HostState {
         Ok(true)
     }
 
-    /// Whether `name`'s rule keeps its value in this verb's own shared record.
-    fn is_own_shared(&self, name: &str) -> bool {
-        self.data.as_ref().is_some_and(|d| {
-            let rule = self.ctx.registry.resolve_property(&d.object_path, name);
-            rule.is_some_and(|r| r.shared_path() == Some(d.def_path.as_str()))
-        })
-    }
-
     fn get_value(&mut self, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
@@ -4057,9 +4049,12 @@ impl HostState {
             )
         };
         let found = read(self)?;
-        // The rule is looked up after the read, so a declaration that turned shared before it is not missed.
-        let unloaded = found.is_none() && self.data.as_ref().is_some_and(|d| !d.shared_loaded);
-        if unloaded && self.is_own_shared(&name) && self.load_shared_late()? {
+        // Asked after the read, so a declaration that turned shared before it is not missed.
+        let turned_shared = found.is_none()
+            && self.data.as_ref().is_some_and(|d| {
+                !d.shared_loaded && self.ctx.registry.rules_if_shared_at(&d.object_path, &d.def_path).is_some()
+            });
+        if turned_shared && self.load_shared_late()? {
             return read(self);
         }
         Ok(found)
@@ -5368,7 +5363,11 @@ impl rest_act::plugin::object::Host for HostState {
             }
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
-            let own_shared = this.is_own_shared(&name);
+            let own_shared = this
+                .ctx
+                .registry
+                .resolve_property(&d.object_path, &name)
+                .is_some_and(|r| r.shared_path() == Some(d.def_path.as_str()));
             let in_view = !d.stored_instance.is_empty() || leaves_set(&d.wrote_instance, &d.instance_attrs);
             if !own_shared && !in_view {
                 return Err(ie("not-found", "object not found".into()));
