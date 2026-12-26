@@ -17,6 +17,7 @@ use crate::tests::webhook_verify_tests as hooked;
 
 const REFUSED: &str = "a verb in this request would run with the authority of someone who did not save its code, and this server allows that only for authors its operator trusts";
 const WARNED: &str = "this verb runs with its caller's authority, and this server refuses that for signed-in callers other than you; deploy it with runs_as=owner, or without object, compose, event and llm";
+const WARNED_NOT_OWNER: &str = "this verb runs with its caller's authority, and this server refuses that for every signed-in caller, the verb's owner included, because its owner did not save this code; its owner must save it again";
 const NEVER_FIRES: &str = "the target's code was saved neither by you nor by an author this server trusts, so this registration would never fire";
 const VAR: &str = "RESTACT_TRUSTED_AUTHORS";
 
@@ -853,6 +854,9 @@ async fn composition(site: &Site) {
     let bare = format!("{}:run", uniq("tabare"));
     let no_grant = "kind=action&exec=public&compose=deny&object=deny&event=deny&llm=deny";
     off.must_deploy(&stranger.tok, &bare, no_grant, &fn_src("ran-bare")).await;
+    // Granted object and never uses it, so it runs below a caller that holds none.
+    let idle = format!("{}:run", uniq("taidle"));
+    off.must_deploy(&stranger.tok, &idle, "kind=action&exec=public", &fn_src("ran-idle")).await;
     let peek = format!("{}:peek", uniq("tapeek"));
     off.must_deploy(&stranger.tok, &peek, "kind=function&exec=public", &fn_src("ran-peek")).await;
     let by_pattern = format!("{bad}:{}", uniq("say").replace('-', ""));
@@ -878,10 +882,10 @@ async fn composition(site: &Site) {
         ("an untrusted verb, caught", bad_route.as_str(), "", caught, "ran-bad", Want::Caught),
         (
             "one below a caller without object",
-            bad_route.as_str(),
+            idle.as_str(),
             "&object=deny",
-            pass_src(&bad_route),
-            "ran-bad",
+            pass_src(&idle),
+            "ran-idle",
             Want::Refused,
         ),
         ("one reached by a pattern", pattern.as_str(), "", pass_src(&by_pattern), "ran-pattern", Want::Refused),
@@ -1284,6 +1288,42 @@ async fn trusted_a_deploy_warns_an_author_whose_verb_others_are_refused() {
                 let want = want && setting.is_some();
                 found.check(&format!("{what}, list {setting:?}, want {want}: {}", r.text), warned(&r.json) == want);
             }
+        }
+        found.report(&site);
+    }
+}
+
+/// A grantee who saves another's verb is told that nobody signed in runs it; one who overrides an inherited verb owns it.
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_a_deploy_warns_a_grantee_and_an_override() {
+    for b in bk() {
+        let Some(site) = Site::over(b.name, b.store.clone()) else {
+            return;
+        };
+        let (publisher, stranger) = (person("publisher"), person("stranger"));
+        let off = site.host(None);
+        let shared = format!("{}:run", uniq("tawarn"));
+        let extra = "kind=action&exec=public";
+        off.must_deploy(&publisher.tok, &shared, extra, &fn_src("ran-warn")).await;
+        share_write(&off, Some(&publisher.tok), &shared, &stranger.sub).await;
+        let root = uniq("tawarn");
+        let inherited = format!("{root}/%7Bid%7D:run");
+        off.must_deploy(&publisher.tok, &inherited, extra, &fn_src("ran-warn")).await;
+        // Whoever may read an inherited verb's code may save over it.
+        let open = json!({"read": ["public"], "execute": ["public"], "write": ["owner"]});
+        let r = off.req("PUT", &format!("/act/{inherited}/policy"), Some(&publisher.tok), Some(open)).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "setup {inherited}: {}", r.text);
+        let mut found = Findings::default();
+        for (setting, id) in [(false, "1"), (true, "2")] {
+            let w = site.host(setting.then(|| format!("sub:{}", publisher.sub)).as_deref());
+            let r = w.deploy(&stranger.tok, &shared, "kind=action", &fn_src(&format!("ran-{id}"))).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{}] a grantee redeploys: {}", site.name, r.text);
+            let told = r.json["warnings"].as_array().is_some_and(|l| l.iter().any(|t| t == WARNED_NOT_OWNER));
+            found.check(&format!("a grantee, list set {setting}: {}", r.text), told == setting && !warned(&r.json));
+            let uri = format!("/act/{root}/{id}:run/code");
+            let r = w.src("PUT", &uri, &stranger.tok, &fn_src("ran-override")).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{}] an override: {}", site.name, r.text);
+            found.check(&format!("an override, list set {setting}: {}", r.text), warned(&r.json) == setting);
         }
         found.report(&site);
     }

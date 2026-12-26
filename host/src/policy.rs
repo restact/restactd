@@ -11,6 +11,7 @@
 //! roles/groups/scopes with these matchers).
 
 use crate::auth::Principal;
+use crate::registry::CodeWriter;
 
 /// An action governed by policy. `Execute` is enforced on invoke; `Read`/`Write`
 /// gate the verb-property management plane (read-code/write-code, Milestone F-1);
@@ -661,8 +662,8 @@ pub(crate) fn allow_list_or_nobody(var: &str, raw: Option<&std::ffi::OsStr>) -> 
 }
 
 /// The authors whose verbs may run with another caller's authority: `RESTACT_TRUSTED_AUTHORS` (ADR-0227).
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The default trusts nobody.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TrustedAuthors {
     /// The listed accounts, without the `sub:` prefix.
     subjects: Vec<String>,
@@ -670,13 +671,104 @@ pub(crate) struct TrustedAuthors {
     seeded: bool,
 }
 
-/// The value of `RESTACT_TRUSTED_AUTHORS` (ADR-0227 D1). Unset is `None`: every author is trusted.
-#[allow(dead_code)]
+/// What ADR-0227 reads of a verb: its owner, who wrote its code and what it was granted.
+pub(crate) struct AuthorFacts<'a> {
+    pub(crate) owner: &'a str,
+    pub(crate) code_writer: CodeWriter,
+    pub(crate) anonymous_code: bool,
+    pub(crate) compose: bool,
+    pub(crate) data: bool,
+    pub(crate) event: bool,
+    pub(crate) llm: bool,
+    pub(crate) runs_as_owner: bool,
+    pub(crate) native: bool,
+    /// It verifies webhook signatures. Only the lists read this.
+    pub(crate) verifies: bool,
+}
+
+impl TrustedAuthors {
+    /// Does `verb` run as a signed-in principal who does not own it?
+    pub(crate) fn runs_for_others(&self, verb: &AuthorFacts<'_>) -> bool {
+        verb.native
+            || verb.runs_as_owner
+            || !(verb.compose || verb.data || verb.event || verb.llm)
+            || (verb.code_writer == CodeWriter::OwnerFull && self.subjects.iter().any(|s| s == verb.owner))
+            || (self.seeded && verb.anonymous_code)
+    }
+
+    /// The configured list, as the boot line shows it.
+    pub(crate) fn describe(&self) -> String {
+        let mut entries: Vec<String> =
+            self.subjects.iter().map(|s| format!("sub:{}", crate::egress::escape_field(s))).collect();
+        if self.seeded {
+            entries.push("seeded".to_string());
+        }
+        if entries.is_empty() {
+            return "none".to_string();
+        }
+        entries.join(", ")
+    }
+}
+
+/// The ADR-0227 D2 rule, for the call and for every list of verbs: may `verb` run as `principal`? A hook's root is
+/// the call's own to exempt. No list trusts every author.
+pub(crate) fn trusted_author_admits(
+    list: Option<&TrustedAuthors>,
+    principal: &Principal,
+    verb: &AuthorFacts<'_>,
+) -> bool {
+    let Some(list) = list else { return true };
+    principal.subject.as_deref().is_none_or(|s| s == verb.owner && verb.code_writer != CodeWriter::NotOwner)
+        || list.runs_for_others(verb)
+}
+
+/// Is `verb` named to `principal`? Its owner keeps sight of it, and a verb that verifies deliveries never meets the
+/// rule (ADR-0227 D6).
+pub(crate) fn trusted_author_lists(
+    list: Option<&TrustedAuthors>,
+    principal: &Principal,
+    verb: &AuthorFacts<'_>,
+) -> bool {
+    verb.verifies || principal.subject.as_deref() == Some(verb.owner) || trusted_author_admits(list, principal, verb)
+}
+
+/// The value of `RESTACT_TRUSTED_AUTHORS` (ADR-0227 D1). Unset is `None`: every author is trusted. The reason names
+/// the variable and never the value.
 pub(crate) fn parse_trusted_authors(
-    _raw: Option<&std::ffi::OsStr>,
-    _auth_configured: bool,
+    raw: Option<&std::ffi::OsStr>,
+    auth_configured: bool,
 ) -> Result<Option<TrustedAuthors>, String> {
-    Ok(None)
+    const VAR: &str = "RESTACT_TRUSTED_AUTHORS";
+    let Some(raw) = raw else { return Ok(None) };
+    let Some(raw) = raw.to_str() else { return Err(format!("{VAR} is not valid Unicode")) };
+    let mut list = TrustedAuthors::default();
+    if raw.trim() != "none" {
+        for token in raw.split(',').map(str::trim) {
+            match token.strip_prefix("sub:") {
+                // A space after the colon would match nobody, so the slip is refused.
+                Some(id) if !id.is_empty() && id.trim() == id && id != "anonymous" => {
+                    list.subjects.push(id.to_string());
+                }
+                None if token == "seeded" => list.seeded = true,
+                _ => {
+                    return Err(format!(
+                        "{VAR} is a comma-separated list of sub:<id> and seeded, or none alone; it has another or an \
+                         empty entry (sub:anonymous is refused)"
+                    ));
+                }
+            }
+        }
+    }
+    if !auth_configured {
+        return Err(format!("{VAR} needs authentication configured: without it every caller is anonymous"));
+    }
+    Ok(Some(list))
+}
+
+/// The list of a process boot has not judged (an isolation worker, a bare executor): a value it cannot use trusts
+/// nobody.
+pub(crate) fn trusted_authors_or_nobody(raw: Option<&std::ffi::OsStr>) -> Option<TrustedAuthors> {
+    parse_trusted_authors(raw, true).unwrap_or_else(|_| Some(TrustedAuthors::default()))
 }
 
 /// Does an operator allow list admit `p`? No list admits everybody.

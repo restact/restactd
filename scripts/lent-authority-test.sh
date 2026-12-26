@@ -567,7 +567,7 @@ t1_trusted_authors() { # LABEL [KEY=VAL...]
   if grep -aq RESTACT_TRUSTED_AUTHORS "$LOG"; then ok "[$p] the boot log says the variable is unset"; else bad "[$p] the boot log does not name the unset variable"; fi
 
   start_host "$@" RESTACT_SEED_DIRS="$sd" RESTACT_TRUSTED_AUTHORS=sub:alice || return
-  if grep -aq RESTACT_TRUSTED_AUTHORS "$LOG"; then ok "[$p] the boot log names the list"; else bad "[$p] the boot log does not name the list"; fi
+  if grep -aq "trusted authors: sub:alice" "$LOG"; then ok "[$p] the boot log names the list"; else bad "[$p] the boot log does not name the list"; fi
   trusted_verbs "$p"
   callv "$CT" "$p-ta:run"; want "[$p] carol runs a listed author's action" 200 alice-code
   callv "$BT" "$p-tb:run"; want "[$p] bob runs his own action" 200 bob-code

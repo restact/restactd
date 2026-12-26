@@ -403,6 +403,31 @@ pub(crate) fn allow_list_at_boot(
     })
 }
 
+/// The routes the boot line of `RESTACT_TRUSTED_AUTHORS` names.
+const TRUSTED_BOOT_ROUTES: usize = 20;
+
+/// What a server logs about `RESTACT_TRUSTED_AUTHORS` once its verbs are loaded (ADR-0227 D7): the line, then routes
+/// the rule refuses to others. `None` when there is nothing to say.
+pub(crate) fn trusted_boot_line(
+    trusted: Option<&policy::TrustedAuthors>,
+    auth_configured: bool,
+    verbs: &[crate::registry::VerbInfo],
+) -> Option<(String, Vec<String>)> {
+    let Some(trusted) = trusted else {
+        let unset = "trusted authors: everyone (RESTACT_TRUSTED_AUTHORS unset)";
+        return auth_configured.then(|| (unset.to_string(), Vec::new()));
+    };
+    let refused: Vec<_> = verbs.iter().filter(|v| v.refused_to_others(trusted)).collect();
+    let line = format!(
+        "trusted authors: {}; {} stored verbs run only for their own authors",
+        trusted.describe(),
+        refused.len()
+    );
+    let routes =
+        refused.iter().take(TRUSTED_BOOT_ROUTES).map(|v| crate::egress::escape_field(&v.route).into_owned()).collect();
+    Some((line, routes))
+}
+
 /// The one address `RESTACT_BIND` resolves to, or the refusal text: none, or several (restact#555).
 pub(crate) fn single_bind_address(
     setting: &str,
@@ -1344,5 +1369,84 @@ mod bind_address_tests {
         assert!(e.contains("RESTACT_BIND=localhost:80") && e.contains("2 addresses"), "{e}");
         assert!(e.contains("127.0.0.1:80") && e.contains("[::1]:80"), "{e}");
         assert!(e.contains("IP literal"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod trusted_boot_line_tests {
+    use super::trusted_boot_line;
+    use crate::policy::{parse_trusted_authors, TrustedAuthors};
+    use crate::registry::{Binding, CodeWriter, VerbInfo};
+
+    /// A verb of `owner`'s, written by them, that holds `object`.
+    fn verb(route: &str, name: &str, owner: &str) -> VerbInfo {
+        VerbInfo {
+            route: route.to_string(),
+            name: name.to_string(),
+            kind: crate::wasm_exec::VerbKind::Action,
+            binding: Binding::Collection,
+            imports: vec![],
+            allowed_calls: vec![],
+            action_calls: vec![],
+            limits: crate::wasm_exec::Limits::default(),
+            source_media_type: "application/wasm".to_string(),
+            granted_compose: false,
+            granted_data: true,
+            granted_event: false,
+            granted_llm: false,
+            http: None,
+            produces: None,
+            description: None,
+            requires: Vec::new(),
+            schemas: Default::default(),
+            data_properties: vec![],
+            runs_as_owner: false,
+            invoker_grant: false,
+            elevated: None,
+            policy: crate::policy::Policy::owner_only(owner),
+            owner_authored: true,
+            paused: false,
+            code_writer: CodeWriter::OwnerFull,
+            anonymous_code: false,
+            native: false,
+        }
+    }
+
+    fn list(value: &str) -> TrustedAuthors {
+        parse_trusted_authors(Some(value.as_ref()), true).expect("a list a server accepts").expect("set")
+    }
+
+    #[test]
+    fn trusted_boot_line_counts_and_names_the_refused_verbs() {
+        let mut computes = verb("b:sum", "sum", "bob");
+        computes.granted_data = false;
+        let verbs = [verb("a:run", "run", "alice"), verb("b:run", "run", "bob"), computes];
+        let (line, routes) = trusted_boot_line(Some(&list("sub:alice,seeded")), true, &verbs).expect("a line");
+        assert_eq!(line, "trusted authors: sub:alice, seeded; 1 stored verbs run only for their own authors");
+        assert_eq!(routes, ["b:run"]);
+    }
+
+    #[test]
+    fn trusted_boot_line_names_at_most_twenty_routes() {
+        let verbs: Vec<VerbInfo> = (0..25).map(|i| verb(&format!("v{i}:run"), "run", "bob")).collect();
+        let (line, routes) = trusted_boot_line(Some(&list("none")), true, &verbs).expect("a line");
+        assert_eq!(line, "trusted authors: none; 25 stored verbs run only for their own authors");
+        assert_eq!(routes.len(), 20);
+    }
+
+    #[test]
+    fn trusted_boot_line_leaves_out_a_hook_name() {
+        let verbs = [verb("b:onCreate", "onCreate", "bob")];
+        let (line, routes) = trusted_boot_line(Some(&list("none")), true, &verbs).expect("a line");
+        assert_eq!(line, "trusted authors: none; 0 stored verbs run only for their own authors");
+        assert!(routes.is_empty(), "{routes:?}");
+    }
+
+    #[test]
+    fn trusted_boot_line_says_that_unset_trusts_everyone() {
+        let (line, routes) = trusted_boot_line(None, true, &[]).expect("a line");
+        assert_eq!(line, "trusted authors: everyone (RESTACT_TRUSTED_AUTHORS unset)");
+        assert!(routes.is_empty());
+        assert_eq!(trusted_boot_line(None, false, &[]), None, "without authentication there is nothing to say");
     }
 }

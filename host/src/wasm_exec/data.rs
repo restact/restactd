@@ -951,6 +951,23 @@ pub(crate) struct ObjShape {
     pub verbs: Vec<String>,
 }
 
+/// What the trusted-authors rule reads of a stored definition (ADR-0227).
+fn record_author_facts(r: &crate::store::DeploymentRecord) -> crate::policy::AuthorFacts<'_> {
+    let held = effective_grants(r);
+    crate::policy::AuthorFacts {
+        owner: &r.owner,
+        code_writer: r.code_writer(),
+        anonymous_code: r.anonymous_code(),
+        compose: held.compose,
+        data: held.object,
+        event: held.event,
+        llm: held.llm,
+        runs_as_owner: r.runs_as_owner,
+        native: false,
+        verifies: r.http.as_ref().is_some_and(|h| h.verify.is_some()),
+    }
+}
+
 /// The object read/write CORE, on `ExecCtx` so it is the single source of truth
 /// shared by the data plane (via `WasmtimeExecutor`'s thin delegators above) and
 /// the `object` capability (`HostState`, which holds only an `ExecCtx`). This is
@@ -1337,6 +1354,8 @@ impl ExecCtx {
                     advertised.as_deref(),
                     principal,
                     &readers_resolver,
+                    self.trusted_authors.as_ref(),
+                    &record_author_facts(r),
                 )
         });
         let verb = match named {
@@ -4188,7 +4207,8 @@ impl ExecCtx {
         wall_check(deadline)?;
         let ctx_readers: &dyn crate::policy::ReadersResolver = self;
         let readers = crate::discovery::RequestReaders::new(ctx_readers);
-        let verbs = self.registry.visible_resolvable_verbs(object_path, principal, &readers);
+        let verbs =
+            self.registry.visible_resolvable_verbs(object_path, principal, &readers, self.trusted_authors.as_ref());
         Ok(ObjShape { properties, children, verbs })
     }
 

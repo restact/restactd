@@ -227,6 +227,13 @@ pub(crate) async fn serve(
         std::env::var_os("RESTACT_REGISTRATION_ALLOW"),
         auth_configured,
     )?;
+    // ADR-0227 D1: judged with the allow lists. The executor reads the value itself, as a worker does.
+    if let Err(e) =
+        policy::parse_trusted_authors(std::env::var_os("RESTACT_TRUSTED_AUTHORS").as_deref(), auth_configured)
+    {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        return Err(BootError::refused(e));
+    }
     let data_dir = std::env::var("RESTACT_DATA_DIR").ok().filter(|s| !s.is_empty());
     let pg_url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
     let Backends { store, coordinator, shared, quotas, event_transport, listeners, data_dir_lock } =
@@ -984,6 +991,15 @@ pub(crate) async fn serve(
     }
     if let Some(cfg) = &state.http_verbs {
         crate::http_verb::request::warn_lowered_ceiling(&state.exec.descriptors(), &cfg.ceiling, &cfg.deny);
+    }
+    // ADR-0227 D7: after the seeds, so the count holds every stored verb.
+    if let Some((line, routes)) =
+        trusted_boot_line(state.exec.trusted_authors(), state.auth_configured(), &state.exec.descriptors())
+    {
+        tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
+        for route in routes {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "  {route}");
+        }
     }
     // The runners are registered and pinned: eviction turns on and the cache is brought under its cap
     // (ADR-0172 D5, D6).

@@ -651,6 +651,8 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_GOVERNED_CREATION",
     // The worker runs the creation gate itself (ADR-0085 D8).
     "RESTACT_CREATION_ALLOW",
+    // The worker judges every frame's author (ADR-0227 D8).
+    "RESTACT_TRUSTED_AUTHORS",
     "RESTACT_MAX_VERB_MEMORY_MB",
     "RESTACT_MAX_BLOB_BYTES",
     // The native verbs `configure_host` registers when a worker re-runs it; a non-secret switch.
@@ -2281,6 +2283,9 @@ impl Executor for ProcessExecutor {
     }
     fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> {
         self.inner.advertised_features()
+    }
+    fn trusted_authors(&self) -> Option<&crate::policy::TrustedAuthors> {
+        self.inner.trusted_authors()
     }
     fn replace_code(
         &self,
