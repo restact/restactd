@@ -2032,27 +2032,42 @@ async fn an_unknown_writer_is_corrected_once_the_missing_object_is_back() {
     }
 }
 
+const RULE_IN_THE_WAY: &str = "Where another verb's rule refuses that correction, that rule has to be out of the way \
+                               first, as described next. ";
+
 /// Two verbs on one pattern: the one that stays is opened later, so its matcher is named too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_matcher_of_an_overlapped_rule_that_is_opened_later_is_named() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), Strict);
-        let o = fx.obj("overlapped");
-        let route = fx.guarded(&o, FORMS[0], closed()).await;
-        let stays = format!("{o}/{{id}}:y");
-        fx.also_declares(&fx.id.alice, &stays, closed()).await;
-        store_acl(&fx, &stays, json!({"read": ["owner"], "write": ["owner", "rol:admin"]}));
+        // Beside a word the host knows the correction is taken at once; alone it is refused while the other rule stands.
+        for (i, (write, at_once)) in
+            [(json!(["owner", "rol:admin"]), true), (json!(["rol:admin"]), false)].into_iter().enumerate()
+        {
+            let n = format!("{n} {write}");
+            let o = fx.obj(&format!("overlapped{i}"));
+            let route = fx.guarded(&o, FORMS[0], closed()).await;
+            let stays = format!("{o}/{{id}}:y");
+            fx.also_declares(&fx.id.alice, &stays, closed()).await;
+            store_acl(&fx, &stays, json!({"read": ["owner"], "write": write}));
 
-        let r = fx.delete_obj(&fx.id.alice, &o).await;
-        assert_cascade_refused(n, &r, &[&route, &stays]);
-        let want = format!("'rol:admin' in the write list of 'phone' on '{stays}'. {SAME_LEVEL}");
-        assert!(detail(&r).contains(&want), "[{n}] {}", r.text);
+            let r = fx.delete_obj(&fx.id.alice, &o).await;
+            assert_cascade_refused(&n, &r, &[&route, &stays]);
+            let named = format!("'rol:admin' in the write list of 'phone' on '{stays}'. ");
+            assert!(detail(&r).contains(&format!("{named}{RULE_IN_THE_WAY}{SAME_LEVEL}")), "[{n}] {}", r.text);
 
-        fx.declare_ok(&stays, &[closed()]).await;
-        assert_no_content(n, &fx.delete_code(Some(&fx.id.alice), &route).await);
-        fx.declare_ok(&stays, &[opened()]).await;
-        assert_no_content(n, &fx.delete_obj(&fx.id.alice, &o).await);
+            let r = fx.declare(&stays, &[closed()]).await;
+            if at_once {
+                assert_ok(&n, &r);
+            } else {
+                assert_eq!(r.status, StatusCode::CONFLICT, "[{n}] {}", r.text);
+            }
+            assert_no_content(&n, &fx.delete_code(Some(&fx.id.alice), &route).await);
+            fx.declare_ok(&stays, &[closed()]).await;
+            fx.declare_ok(&stays, &[opened()]).await;
+            assert_no_content(&n, &fx.delete_obj(&fx.id.alice, &o).await);
+        }
     }
 }
 
@@ -2072,14 +2087,15 @@ async fn a_reader_of_a_name_that_stays_closed_is_named() {
         });
         let r = fx.delete_obj(&fx.id.alice, &o).await;
         assert_eq!(r.status, StatusCode::CONFLICT, "[{n}] {}", r.text);
-        let want = format!("is refused: 'rol:a' in the read list of 'phone' on '{route}'. Where opening a rule");
+        let named = format!("is refused: 'rol:a' in the read list of 'phone' on '{route}'. ");
+        let want = format!("{named}{RULE_IN_THE_WAY}Where opening a rule");
         assert!(detail(&r).contains(&want), "[{n}] {}", r.text);
     }
 }
 
-const NO_OTHER_WRITE: &str = "Where this server takes no such write, because the verb's name is reserved or its route \
-                              is at root scope under strict object binding, the operator has to change that setting \
-                              first, or the stored objects have to be deleted. Then GET";
+const NO_OTHER_WRITE: &str = "Where this server takes no such write, because the verb's name is reserved or its path \
+                              begins with {…} under strict object binding, the operator has to change that setting \
+                              first; once the stored objects are deleted, no rule has to be opened. Then GET";
 
 /// A verb at root scope takes no other write of its declarations under strict binding, nor does one of a reserved name.
 #[tokio::test(flavor = "multi_thread")]
@@ -2094,6 +2110,7 @@ async fn a_matcher_that_no_write_can_correct_gets_a_step_that_works() {
         let route = fx.guarded(&o, FORMS[0], closed()).await;
         store_acl(&fx, &route, acl.clone());
         let r = fx.delete_code(Some(&fx.id.alice), &route).await;
+        assert!(detail(&r).contains("has to correct"), "[{n}] control: {}", r.text);
         assert!(!detail(&r).contains("takes no such write"), "[{n}] control: {}", r.text);
 
         let sealed = format!("{o}/{{id}}:seal");

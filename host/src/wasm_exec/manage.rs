@@ -318,9 +318,9 @@ pub(super) fn correct_first(unaccepted: &[String], only_opening: bool) -> String
         n => format!(" and {n} more"),
     };
     let stuck = if only_opening {
-        "Where this server takes no such write, because the verb's name is reserved or its route is at root scope \
-         under strict object binding, the operator has to change that setting first, or the stored objects have to be \
-         deleted. "
+        "Where this server takes no such write, because the verb's name is reserved or its path begins with {…} under \
+         strict object binding, the operator has to change that setting first; once the stored objects are deleted, no \
+         rule has to be opened. "
     } else {
         ""
     };
@@ -492,9 +492,10 @@ impl ExecCtx {
     }
 
     /// Whether the verb `route` may take no write of its declarations but the one that opens them: its name is
-    /// reserved, or it is at root scope, where strict binding refuses the others.
+    /// reserved, or its path begins with `{…}`, where strict binding refuses the others.
     pub(super) fn may_take_only_opening(&self, route: &str) -> bool {
-        self.registry.is_reserved(split_route(route).1) || crate::registry::concrete_ancestor(route).is_none()
+        let (path, verb) = split_route(route);
+        self.registry.is_reserved(verb) || (!path.is_empty() && crate::registry::concrete_ancestor(route).is_none())
     }
 
     /// Whether the write that opens the declarations `held` of `rec` is itself refused (ADR-0220).

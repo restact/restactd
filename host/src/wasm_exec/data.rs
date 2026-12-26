@@ -7124,6 +7124,15 @@ fn blocked_cascade_refusal(
             step if create => format!("Then {step}"),
             step => format!("First, {step}"),
         };
+        // A correction changes what the overlap rule compares, so a rule in the way of the opening may refuse it too.
+        let correct = if correct.is_empty() || ruled_by.higher_owner.is_none() {
+            correct
+        } else {
+            format!(
+                "{correct}Where another verb's rule refuses that correction, that rule has to be out of the way first, \
+                 as described next. "
+            )
+        };
         let create = if create { "Create the object again first. " } else { "" };
         return InvokeError::BlockedByVerbs {
             detail: format!(
