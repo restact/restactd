@@ -233,7 +233,7 @@ code "GET code after rollback -> 200"       200 "${AH[@]}" -X GET "$B/act/hist:o
 # binary + curl, not just in-crate tests).
 say "Path-scoped sub-tokens (ADR-0092)"
 command -v jq >/dev/null 2>&1 || { echo "this section needs jq to parse the mint response"; exit 2; }
-code "alice creates tok/ws1 (default policy: public read)" 201 "${AH[@]}" -X PUT \
+code "alice creates tok/ws1 (no \$policy: its owner alone reads it)" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"name":"one"}' "$B/act/tok/ws1"
 code "alice creates tok/ws2, owner-only read" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"secret":"yes","$policy":{"read":["owner"]}}' "$B/act/tok/ws2"
@@ -410,7 +410,7 @@ rxs_block() { # rxs_block <label> <extra VAR=val ...>
     c="$(rxs_put rxs/refused -H "X-Forwarded-User: $v")"
     [ "$c" = 401 ] && ok "$lbl: header '$v' -> 401" || bad "$lbl: header '$v' wanted 401, got $c"
   done
-  code "$lbl: a refused header created nothing" 404 -H "Authorization: Bearer $(mint reader)" "$B/act/rxs/refused"
+  [ "$(rxs_put rxs/refused -H "Authorization: Bearer $(mint reader)")" = 201 ] && ok "$lbl: a refused header created nothing" || bad "$lbl: something is already stored at the refused path"
   c="$(rxs_put rxs/agent -H "Authorization: Bearer $(mint agent:ws:slug)")"
   [ "$c" = 201 ] && ok "$lbl: HS256 may mint the reserved namespace" || bad "$lbl: HS256 agent:ws:slug wanted 201, got $c"
   body "$lbl: provenance shows the HS256 agent subject" '"agent:ws:slug"' -H "Authorization: Bearer $(mint agent:ws:slug)" "$B/act/rxs/agent?meta=provenance"
@@ -674,7 +674,8 @@ disc_block() { # disc_block <label> [VAR=val ...]
 
   say "[$lbl] A verb's shape lists the verbs its frame principal may see (check 7)"
   local SHP="$B/act/shp/1"
-  code "[$lbl] alice creates shp/1"       201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$SHP"
+  # public read: bob's frame calls shape() on it
+  code "[$lbl] alice creates shp/1"       201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$SHP"
   code "[$lbl] deploy shp/{id}:probe (Wasm, execute public)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=shp/{id}:probe&kind=action&exec=public&$WALL"
   code "[$lbl] deploy shp/{id}:oprobe (Wasm, runs as owner)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=shp/{id}:oprobe&kind=action&exec=public&runs_as=owner&$WALL"
   code "[$lbl] deploy shp/{id}:pubv (execute public)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=shp/{id}:pubv&kind=action&exec=public&$WALL"
