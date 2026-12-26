@@ -44,7 +44,9 @@ PY='Content-Type: text/x-python'
 HANDLE='function handle(i){ return {status: 201, body: "ok"}; }'
 DETAIL="not in this server's request-header allowlist"
 SECRET="edge-test-secret-$$-padding-to-32-bytes"
-PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_PREFIX=ve
+# RESTACT_DATABASE_URL (an admin URL on a PostgreSQL server) moves the edge legs to PostgreSQL. It is taken out of the
+# environment so every other host start stays on its data directory.
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_PREFIX=ve; unset RESTACT_DATABASE_URL
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init http-verbs; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
