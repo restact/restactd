@@ -692,6 +692,15 @@ impl PropertyDefRecord {
         Self { default: d.default.clone(), ..Self::without_default(d) }
     }
 
+    /// `d` as `GET …/props` shows it: every stored word, a matcher this host does not know included.
+    pub(crate) fn as_stored(d: &PropertyDef) -> Self {
+        let acl = AclRecord {
+            read: crate::policy::render_stored_subjects(&d.acl.read),
+            write: crate::policy::render_stored_subjects(&d.acl.write),
+        };
+        Self { acl, ..Self::from_def(d) }
+    }
+
     /// [`PropertyDefRecord::from_def`] for a surface that shows no `default`, so none is copied.
     pub(crate) fn without_default(d: &PropertyDef) -> Self {
         Self {
@@ -776,7 +785,7 @@ impl ObjectPolicyRecord {
     /// `Subject::Never`). The management/data-plane path uses this to reject a
     /// malformed `$policy` with `400` rather than silently denying everyone.
     pub fn all_tokens_valid(&self) -> bool {
-        self.read.iter().chain(&self.write).chain(&self.delete).all(|t| Subject::parse(t) != Subject::Never)
+        self.read.iter().chain(&self.write).chain(&self.delete).all(|t| !matches!(Subject::parse(t), Subject::Never(_)))
     }
 
     /// Render an in-memory [`ObjectPolicy`] back to wire tokens (the inverse of
