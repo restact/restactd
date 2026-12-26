@@ -121,7 +121,7 @@ const UNKNOWN: &[(&str, &str)] = &[
     ("deny list", r#"{"read":["public"],"deny":["sub:mallory"]}"#),
     ("typo", r#"{"raed":["owner"]}"#),
     ("typo beside a valid member", r#"{"read":["owner"],"wirte":["owner"]}"#),
-    ("rules form", r#"{"rules":[{"effect":"allow","subject":"owner","action":"read"}]}"#),
+    ("rules form", r#"{"read":["public"],"rules":[{"effect":"allow","subject":"owner","action":"read"}]}"#),
     ("deny-only", r#"{"deny":["public"]}"#),
     ("hostile member name", "{\"read\":[\"owner\"],\"x\\n<script>\":1}"),
     // restactd#863: U+0000 is refused by the body parser (its own rule), not by the unknown-member rule.
@@ -143,6 +143,9 @@ fn an_unknown_policy_member_is_refused_and_nothing_is_stored() {
                     !detail.chars().any(char::is_control),
                     "[{b}] {what}: detail must carry no control characters: {detail:?}"
                 );
+                if *what != "U+0000 member name" {
+                    assert!(detail.contains("unknown member"), "[{b}] {what}: refused for the member: {detail:?}");
+                }
                 // The refused write must leave no object behind (the intercept: the
                 // control below proves GET reaches stored objects).
                 let (g, gb) = http(port, "GET", &obj, "");
@@ -184,12 +187,13 @@ fn a_rules_form_policy_is_not_silently_accepted_as_all_defaults() {
             port,
             "PUT",
             "/act/pol/rules",
-            r#"{"k":"v","$policy":{"rules":[{"effect":"deny","subject":"public","action":"read"}]}}"#,
+            r#"{"k":"v","$policy":{"read":["public"],"rules":[{"effect":"deny","subject":"public","action":"read"}]}}"#,
         );
         assert_eq!(
             s, 400,
             "a `rules` policy the host cannot honour must be refused, not stored as defaults: {s} {body}"
         );
+        assert!(body.contains("unknown member"), "refused for the member: {body}");
     });
 }
 

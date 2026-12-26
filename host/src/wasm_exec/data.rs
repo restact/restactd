@@ -7947,7 +7947,7 @@ mod tests {
         fn buffered_write_gates_undeclared_on_object_policy() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
-            put_protected(&exec, "vault/1", "alice", r#"{"write":["owner"]}"#, &[("body", "v")]);
+            put_protected(&exec, "vault/1", "alice", r#"{"read":["public"],"write":["owner"]}"#, &[("body", "v")]);
             let instance = exec.ctx.store.get_attrs("vault/1").expect("attrs");
             let shared = BTreeMap::new();
             // bob may NOT write an undeclared prop on alice's object (default-ACL bypass).
@@ -12974,7 +12974,7 @@ mod tests {
             let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
             exec.set_atomic_invocation(atomic);
             let (exec, probe) = order_probe(exec, plain_delete("m1/1"));
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.instance_attrs.insert("ip".into(), "i".into());
@@ -13784,7 +13784,7 @@ mod tests {
         fn buffered_undeclared_write_records_one_policy_span_per_decision() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
-            put_protected(&exec, "vault/1", "alice", r#"{"write":["owner"]}"#, &[("body", "v")]);
+            put_protected(&exec, "vault/1", "alice", r#"{"read":["public"],"write":["owner"]}"#, &[("body", "v")]);
             let instance = exec.ctx.store.get_attrs("vault/1").expect("attrs");
             let shared = BTreeMap::new();
             for (who, want) in [(bob(), "deny"), (alice(), "allow")] {
@@ -14265,8 +14265,8 @@ mod tests {
         /// I1: the same when the object existed and was NARROWED mid-invocation.
         fn i1_commit_rechecks_declared_member_after_policy_narrowing() {
             let after = i1_commit_declared(
-                Some(("alice", Some(r#"{"write":["public"]}"#))),
-                ("alice", Some(r#"{"write":["owner"]}"#)),
+                Some(("alice", Some(r#"{"read":["public"],"write":["public"]}"#))),
+                ("alice", Some(r#"{"read":["public"],"write":["owner"]}"#)),
                 Subject::Public,
                 &bob(),
             );
@@ -14371,8 +14371,13 @@ mod tests {
         /// plus an ACL `write:[owner]` (declaring owner alice) refuses bob. PASSES today
         /// (the ACL alone refuses him); it pins "the ACL still narrows" through the change.
         fn narrow_acl_still_narrows_inside_the_object_grant() {
-            let exec =
-                narrow_fixture("alice", Subject::Public, Subject::Owner, Some(r#"{"write":["owner","sub:bob"]}"#), &[]);
+            let exec = narrow_fixture(
+                "alice",
+                Subject::Public,
+                Subject::Owner,
+                Some(r#"{"read":["public"],"write":["owner","sub:bob"]}"#),
+                &[],
+            );
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
             let shared = BTreeMap::new();
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub", false);
@@ -14394,7 +14399,7 @@ mod tests {
                 "carol",
                 Subject::Public,
                 Subject::Public,
-                Some(r#"{"write":["owner","sub:bob"]}"#),
+                Some(r#"{"read":["public"],"write":["owner","sub:bob"]}"#),
                 &[],
             );
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
@@ -14412,7 +14417,13 @@ mod tests {
         /// alice with `$policy.write:["public"]` so only the ACL discriminates: alice is
         /// admitted and carol refused. RED today (the matcher resolves to carol).
         fn f1_owner_matcher_in_write_acl_is_the_objects_owner() {
-            let exec = narrow_fixture("carol", Subject::Public, Subject::Owner, Some(r#"{"write":["public"]}"#), &[]);
+            let exec = narrow_fixture(
+                "carol",
+                Subject::Public,
+                Subject::Owner,
+                Some(r#"{"read":["public"],"write":["public"]}"#),
+                &[],
+            );
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
             let shared = BTreeMap::new();
             let r = exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "pub", false);
@@ -15406,7 +15417,7 @@ mod tests {
             };
             exec.ctx.registry.insert("h2", "decl", verb_with("carol", props()));
             put_protected(&exec, "h2", "carol", r#"{"read":["public"]}"#, &[("editor", "bob")]);
-            put_protected(&exec, "h2/c", "alice", r#"{"write":["public"]}"#, &[("z", "1")]);
+            put_protected(&exec, "h2/c", "alice", r#"{"read":["public"],"write":["public"]}"#, &[("z", "1")]);
             let dv = verb_with("carol", props());
             let d = super::load_object_snapshot(&exec.ctx, "h2/c", "h2", &dv, &bob());
             let r = exec.ctx.buffered_prop_write_check(
@@ -15469,7 +15480,7 @@ mod tests {
                         )
                     };
                     exec.ctx.registry.insert("d7/1", "edit", mk());
-                    put_protected(&exec, "d7/1", "alice", r#"{"write":["public"]}"#, &[]);
+                    put_protected(&exec, "d7/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                     let mut d = super::load_object_snapshot(&exec.ctx, "d7/1", "d7/1", &mk(), &bob());
                     for (k, v) in [(src, "bob"), ("doc", "x")] {
                         d.instance_attrs.insert(k.into(), v.into());
@@ -15494,7 +15505,7 @@ mod tests {
         fn m295_m1c_conditional_commit_rechecks_the_size_cap() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.instance_attrs.insert("big".into(), serde_json::Value::from("b".repeat(600_000)));
@@ -15621,7 +15632,7 @@ mod tests {
         fn s450_conditional_commit_rechecks_the_size_cap_on_shared_state() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.shared_attrs.insert("big".into(), serde_json::Value::from("b".repeat(600_000)));
@@ -15643,7 +15654,7 @@ mod tests {
                     let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
                     let mut exec = WasmtimeExecutor::new(store).expect("executor");
                     exec.set_atomic_invocation(atomic);
-                    put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+                    put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                     let dv =
                         verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
                     let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
@@ -15672,8 +15683,8 @@ mod tests {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
             exec.set_atomic_invocation(true);
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
-            put_protected(&exec, "m1/2", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/2", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.instance_attrs.insert("ip".into(), "i".into());
@@ -15711,7 +15722,7 @@ mod tests {
                 let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
                 let mut exec = WasmtimeExecutor::new(store).expect("executor");
                 exec.set_atomic_invocation(true);
-                put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+                put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                 let name = prop.name.clone();
                 let bound_to_shared = key.starts_with('@');
                 let dv = verb_with("carol", vec![prop]);
@@ -15728,7 +15739,7 @@ mod tests {
                     cur.insert("other".into(), "o".repeat(600_000).into());
                     exec.ctx.store.put_attrs(key, &cur).expect("concurrent write");
                 } else {
-                    put_protected(&exec, key, "alice", r#"{"write":["owner"]}"#, &[]);
+                    put_protected(&exec, key, "alice", r#"{"read":["public"],"write":["owner"]}"#, &[]);
                 }
 
                 let stored = |k: &str| exec.ctx.store.get_attrs(k).expect("attrs");
@@ -15763,7 +15774,7 @@ mod tests {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
             exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::Objects);
-            put_protected(&exec, "m1/1/c", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1/c", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with(
                 "carol",
                 vec![
@@ -15792,7 +15803,7 @@ mod tests {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
             exec.set_atomic_invocation(true);
-            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+            put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.shared_attrs.insert("big".into(), serde_json::Value::from("b".repeat(600_000)));
@@ -15810,7 +15821,12 @@ mod tests {
         /// `$owner` (alice) can drop bob's buffered write. Mutation check: forcing
         /// `acl_vetoed` to `false` in `persist_object_data` turns this RED.
         fn m295_m8_commit_recheck_vetoes_on_the_declared_acl_alone() {
-            let after = i1_commit_declared(None, ("alice", Some(r#"{"write":["public"]}"#)), Subject::Owner, &bob());
+            let after = i1_commit_declared(
+                None,
+                ("alice", Some(r#"{"read":["public"],"write":["public"]}"#)),
+                Subject::Owner,
+                &bob(),
+            );
             assert!(!after.contains_key("pub"), "the declared owner-only ACL must veto: {after:?}");
         }
         crate::tests::test_support::run_cases!(
@@ -16257,7 +16273,7 @@ mod tests {
             let exec = plain_exec();
             for (path, owned) in [("m1/1", true), ("m2/1", false)] {
                 if owned {
-                    put_protected(&exec, path, "alice", r#"{"write":["public"]}"#, &[]);
+                    put_protected(&exec, path, "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                 } else {
                     let mut attrs = BTreeMap::new();
                     attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
@@ -16291,7 +16307,7 @@ mod tests {
                     attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
                     exec.ctx.store.put_attrs(&path, &attrs).expect("seed");
                 } else {
-                    put_protected(&exec, &path, "alice", r#"{"write":["public"]}"#, &[]);
+                    put_protected(&exec, &path, "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                 }
                 let dv =
                     verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);

@@ -1789,7 +1789,7 @@ fn parity_server(mode: Parity, features: &'static [&'static str], state: Arc<Mut
 #[test]
 fn cascade_stubs_differ_only_in_the_fault() {
     let steps: &[Step] = &[
-        ("PUT", "/act/o", &[ALICE], r#"{"$policy":{"delete":["public"]}}"#),
+        ("PUT", "/act/o", &[ALICE], r#"{"$policy":{"read":["public"],"delete":["public"]}}"#),
         ("POST", "/act/modules?verb=o:v&kind=action", &[ALICE], "src"),
         ("PUT", "/act/o:v/policy", &[ALICE], r#"{"write":["owner","bob"]}"#),
         ("DELETE", "/act/o:v/code", &[BOB], ""),
