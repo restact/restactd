@@ -197,7 +197,7 @@ impl Fx {
     }
 
     /// The operator's online reown (`POST /admin/reown`), asserted to have moved something.
-    async fn reown(&self, from: &str, to: &str, path: &str) {
+    pub(crate) async fn reown(&self, from: &str, to: &str, path: &str) {
         let body = json!({"from": from, "to": to, "path": path, "subtree": false, "dryRun": false}).to_string();
         let r = self.call("POST", "/admin/reown", &self.op, Some("application/json"), body.as_bytes()).await;
         assert_eq!(r.status, StatusCode::OK, "reown {path}: {}", r.text());

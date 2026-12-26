@@ -1368,7 +1368,7 @@ policy_inheritance_suite() {
   code "[$m] editor bob first-writes under tree (201)" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"legit"}' "$B/act/piws/pages/p2"
   code "[$m] carol still 404 on bob-authored child" 404 "${CH[@]}" "$B/act/piws/pages/p2"
   code "[$m] editor bob cannot rewrite child \$policy (403)" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/act/piws/pages/p2"
-  code "[$m] anchor owner alice may rewrite child \$policy (204)" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/act/piws/pages/p2"
+  code "[$m] anchor owner alice may rewrite child \$policy (204)" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/piws/pages/p2"
   code "[$m] anonymous reads the now-public child" 200 "$B/act/piws/pages/p2"
   code "[$m] alice revokes bob at the root" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_REVOKED" "$B/act/piws"
   code "[$m] bob loses access to governed child p1" 404 "${BH[@]}" "$B/act/piws/pages/p1"
@@ -1412,6 +1412,59 @@ nested_anchor_suite() {
   code "[$m] the agent rewrites c1's policy" 204 -X PUT "${BH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent/c1"
   code "[$m] c1's own owner alice does not manage it" 403 -X PUT "${AH[@]}" -H "$JA" -d "$ANC_OPEN" "$B/act/pinest/agent/c1"
   code "[$m] outer owner alice clears the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":null}' "$B/act/pinest/agent"
+}
+
+# A `$policy` on somebody else's object names all three lists (ADR-0031).
+JS_FP_DROP='function invoke(i){ obj.setAt("fpd/1","k","v"); return "made"; }'
+
+foreign_policy_suite() {
+  local m="$1" AH BH st tag0 all none
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  all='{"read":["sub:alice"],"write":["sub:alice"],"delete":["sub:alice"]}'
+  none='{"read":["sub:alice"]}'
+  say "[$m] a rule on somebody else's object names all three lists"
+  # fp_refused WHAT OBJECT RULE LIST...: alice's RULE is refused, naming each LIST, no list it holds, and not bob.
+  fp_refused() {
+    local d="$1" obj="$2" rule="$3" got det list; shift 3
+    got="$(curl -gs -w '\n%{http_code}' -X PUT "${AH[@]}" -H "$JA" -d "{\"note\":\"n\",\"\$policy\":$rule}" "$B/act/$obj")"
+    st="${got##*$'\n'}"; got="${got%$'\n'*}"
+    [ "$st" = 400 ] && ok "[$m] $d -> 400" || bad "[$m] $d wanted 400, got $st: $got"
+    want_sub "[$m] $d: invalid-input" '"restact_code":"invalid-input"' "$got"
+    det="$(jf detail <<<"$got" 2>/dev/null)"
+    for list in "$@" owner; do want_sub "[$m] $d: the detail names $list" "'$list'" "$det"; done
+    for list in read write delete; do
+      case " $* " in *" $list "*) continue;; esac
+      case "$det" in *"'$list'"*) bad "[$m] $d: the detail names $list, which was sent: $det";; *) ok "[$m] $d: $list is not named";; esac
+    done
+    case "$det" in *bob*) bad "[$m] $d: the detail names the object's owner: $det";; *) ok "[$m] $d: the owner is not named";; esac
+  }
+  code "[$m] alice creates the folder fpf" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/act/fpf"
+  code "[$m] bob creates fpf/7" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/fpf/7"
+  tag0="$(etag_of "${AH[@]}" "$B/act/fpf/7")"
+  fp_refused "without write" fpf/7 '{"read":["sub:alice"],"delete":["sub:alice"]}' write
+  fp_refused "without delete" fpf/7 '{"read":["sub:alice"],"write":["sub:alice"]}' delete
+  fp_refused "read alone" fpf/7 "$none" write delete
+  exact "[$m] no rule was stored" '{}' "${AH[@]}" "$B/act/fpf/7?meta=policy&raw=1"
+  nbody "[$m] no property was stored" '"note"' "${AH[@]}" "$B/act/fpf/7"
+  same_val "[$m] the ETag is unchanged" "$tag0" "$(etag_of "${AH[@]}" "$B/act/fpf/7")"
+  code "[$m] all three named -> 204" 204 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$all}" "$B/act/fpf/7"
+  code "[$m] bob creates fpf/8" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/fpf/8"
+  code "[$m] owner in write is accepted" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["sub:alice"],"write":["owner"],"delete":["sub:alice"]}}' "$B/act/fpf/8"
+  code "[$m] ... and admits bob" 204 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"bob"}' "$B/act/fpf/8"
+
+  code "[$m] alice creates her own item with read alone" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$none}" "$B/act/fpf/own"
+  code "[$m] ... and rewrites it with read alone" 204 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$none}" "$B/act/fpf/own"
+  code "[$m] an object outside every folder takes read alone" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$none}" "$B/act/fpsolo"
+
+  need_js "[$m] an object of anonymous" || return 0
+  code "[$m] alice creates the public folder fpd" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/act/fpd"
+  code "[$m] deploy fpmk:drop" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_FP_DROP" "$B/act/modules?verb=fpmk:drop&kind=action&lang=text/javascript&exec=public&$WALL"
+  code "[$m] a caller who is not signed in creates fpd/1" 200 -X POST --data go "$B/act/fpmk:drop"
+  body "[$m] its owner is anonymous" '"owner":"anonymous"' "${AH[@]}" "$B/act/fpd/1?meta=policy"
+  fp_refused "an object of anonymous, read alone" fpd/1 "$none" write delete
+  exact "[$m] no rule was stored on fpd/1" '{}' "${AH[@]}" "$B/act/fpd/1?meta=policy&raw=1"
+  code "[$m] ... all three named -> 204" 204 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$all}" "$B/act/fpd/1"
 }
 
 # A verb writes below an anchor and stays running until the gate opens (restactd#2262).
@@ -2056,6 +2109,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     policy_inheritance_suite "in-process"
     nested_anchor_suite "in-process"
+    foreign_policy_suite "in-process"
     access_facet_suite "inproc"
     object_query_suite "inproc"
     live_create_delete_suite "in-process"
@@ -2068,6 +2122,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     nested_anchor_suite "isolation"
+    foreign_policy_suite "isolation"
     live_create_delete_suite "isolation"
     create_race_suite "isolation"
     identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
