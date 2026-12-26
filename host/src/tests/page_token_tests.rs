@@ -1,4 +1,4 @@
-//! restact#291 / ADR-0071 amendment (A1-A8): the sealed pageToken / query cursor.
+//! restact#291 / ADR-0071 A1-A8: the sealed pageToken / query cursor.
 //!
 //! Pure crypto tests for `crate::page_token` (seal, open, binding, length bucketing,
 //! tamper refusal) plus the two key-acquisition paths (`server_key` creates,

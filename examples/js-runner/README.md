@@ -32,8 +32,8 @@ A tick is one call of the QuickJS interrupt handler, about every 10,000 poll poi
 
 ### Random bytes
 
-The runner imports `wasi:random/random`. QuickJS draws a per-runtime key for its hash tables (ADR-0182, Amendment
-2026-12-09) and a seed for `Math.random` from it, so the source must be unpredictable.
+The runner imports `wasi:random/random`. QuickJS draws a per-runtime key for its hash tables (ADR-0182, "A seeded
+engine") and a seed for `Math.random` from it, so the source must be unpredictable.
 
 - A runtime draws 56 bytes in one `get-random-bytes` call and each context 8 more; an instance serves one call, so every
   call gets fresh values. The draws are not shared, and a `Math.random` output reveals nothing of the key.

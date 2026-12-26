@@ -412,7 +412,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
-    "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Restactd "event-subscriptions";
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
     "OPT/JSG-ASYNC-HANDLE" HttpVerbs "The guest contract";
     "OPT/JSG-ASYNC-PENDING" Core "Errors";

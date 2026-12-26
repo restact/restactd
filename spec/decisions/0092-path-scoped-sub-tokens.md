@@ -52,8 +52,8 @@ pub struct SubScope {
 }
 ```
 
-An ordinary principal has `sub_scope: None` and behaves exactly as today — a purely additive
-field, invisible to every existing path.
+An ordinary principal has `sub_scope: None`, and no path treats it differently: the field is
+purely additive.
 
 **D2 — a mint endpoint, `POST /act/tokens/sub`.** Available only when the feature token
 `path-scoped-tokens` is advertised. Request body:
@@ -110,7 +110,7 @@ claims emptied. Policy evaluation therefore matches the sub-token on `public`, `
 read-only gates of D4 applied on top, which can only ever *deny*, never grant. A `role:`,
 `group:`, `scope:` or `claim:` matcher never matches a sub-token.
 
-**D4 — authorization-path enforcement: a sub-token's entire v1 authority is one operation (the "v1 amendment", "v1-amended").**
+**D4 — authorization-path enforcement: a sub-token's entire v1 authority is one operation.**
 
 > A direct `GET`/`HEAD` read of the stored representation of an object strictly within
 > `sub_scope.prefix`, matched by segment boundary (equal to the prefix, or the prefix followed by
@@ -191,7 +191,7 @@ registry's one-token-one-behavior policy.
   read-only, short-TTL sub-token is a small host-native primitive, not an IdP feature.
   Recorded as the "correct at scale, wrong for now" option.
 - **Encode the scope in a `scope:` claim on an ordinary bearer** — conflates two things:
-  `scopes` today are *additive* capability grants (they widen), and a path confinement
+  `scopes` are *additive* capability grants (they widen), and a path confinement
   *narrows*. Overloading the same field to sometimes-widen and sometimes-narrow is a footgun; a
   distinct `sub_scope` + distinct `aud` keeps "this credential is attenuated" structurally
   legible at every gate.

@@ -190,7 +190,7 @@ Differences from restact-js, all deliberate:
 | Passing on a host refusal | a frame may pass on what it was handed itself | the record is tree-wide, so it is cut back (D9) |
 | Read-set field | not sent | withheld after a prepared input (D9) |
 | Revision | none | required |
-| Extra time for hooks | `siteCheckTimeMs` | none yet |
+| Extra time for hooks | `siteCheckTimeMs` | `site_check_time_ms`, the same range |
 | Order of member names in `strings` | as written | name order |
 | Error text on a prepared route | a few fixed host texts are kept | every message is replaced |
 | Leading slash in the read's path | stripped | `422` |

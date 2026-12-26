@@ -1,4 +1,4 @@
-//! restact#307 (ADR-0120 D8, tests 13 to 20): a lifecycle hook whose REGISTRANT cannot read the
+//! restact#307 (ADR-0120 D8): a lifecycle hook whose REGISTRANT cannot read the
 //! object it fires for is skipped.
 //!
 //! Today `fire_hook` has no read gate, so a hook deployed on an ancestor pattern receives an

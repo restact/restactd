@@ -2296,7 +2296,7 @@ print($2)" 2>/dev/null; }
 fi
 
 # ============================================================================
-# Phase U: ADR-0148 cell 19 (restact#252) -- the object ETag is keyed by the shared host key, so
+# Phase U: ADR-0148 (restact#252) -- the object ETag is keyed by the shared host key, so
 # both nodes serve ONE tag for one object and caller; a `$policy` write on A changes the tag B
 # serves, and the tag taken before it is refused (412) on B.
 say "Phase U: the object ETag is one value across nodes and covers \$policy (ADR-0148)"

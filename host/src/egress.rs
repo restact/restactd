@@ -13,7 +13,7 @@
 //!
 //! - The surface + its types, the D9 `restact_code` taxonomy, and the D8 boot
 //!   interlock/config ([`decide_egress_boot`]).
-//! - A1 (the 2026-09-02 amendment): the call runs as the principal the host's
+//! - D2 (label A1): the call runs as the principal the host's
 //!   identity chain resolved for the inbound request, resolved in
 //!   `custom_route_handler` BEFORE the handler ran and carried on the context in
 //!   a `pub(crate)` field. There is no `Principal` parameter, no way to supply
@@ -25,7 +25,7 @@
 //!   D3's use-grant (the connector's own `read`, evaluated by the host's one
 //!   policy engine through its ordinary object read path), and A2's `${secret:`
 //!   scan of caller data.
-//! - OQ5 as amended: the declared connector prefix is a rule about where
+//! - D1 rule 1 (label OQ5): the declared connector prefix is a rule about where
 //!   connectors are BORN ([`connector_birth_refusal`], enforced on the
 //!   data-plane creating write), never a call-time allowlist — connectors
 //!   outside it stay callable under D1 rules 1 and 3.
@@ -142,7 +142,7 @@ pub(crate) const EGRESS_UPSTREAM_ERROR: &str = "egress-upstream-error";
 /// The literal `${secret:` appeared in caller-supplied headers or body — A2's
 /// scan-only examination, which can refuse but can never splice (D9, 403).
 pub(crate) const PLACEHOLDER_IN_CALLER_DATA: &str = "placeholder-in-caller-data";
-/// (+) OQ5's creating-write refusal (the 2026-09-02 amendment, item 6): a write
+/// OQ5's creating-write refusal (D1 rule 1): a write
 /// that CREATES an object under `RESTACT_EGRESS_CONNECTOR_PREFIX` carrying no
 /// `$policy` of its own, or one whose `write`/`delete` is not D1 rule 3's, is
 /// refused at that write (422).
@@ -468,8 +468,8 @@ impl Scrubber {
     /// [`Self::scrub_body`] instead, which trims only when the read really
     /// was cut; a caller scrubbing a plane this host never truncates (every
     /// response header value, `EgressError::detail`) MUST go through
-    /// [`Self::scrub_no_trim`]/[`Self::scrub_str`] — see the ADR-0094 egress
-    /// follow-up fix (2) amendment.
+    /// [`Self::scrub_no_trim`]/[`Self::scrub_str`] — see ADR-0094 D7,
+    /// "Truncation-tail trim".
     ///
     /// `cfg(test)`-only: no production call site remains after that fix (both
     /// real planes now go through [`Self::scrub_body`] or
@@ -484,8 +484,8 @@ impl Scrubber {
     /// truncation-tail trim. The trim exists only to catch a fragment a body
     /// cut at the response cap leaves dangling at its very end (R3); a plane
     /// this host never truncates cannot legitimately end in such a
-    /// fragment, so trimming it can only ever be a false positive — the
-    /// ADR-0094 egress follow-up fix (2) bug (ADR amendment, below).
+    /// fragment, so trimming it can only ever be a false positive — see
+    /// ADR-0094 D7, "Truncation-tail trim".
     pub(crate) fn scrub_no_trim(&self, haystack: &[u8]) -> Vec<u8> {
         self.scrub_inner(haystack, false)
     }
@@ -713,7 +713,7 @@ impl Default for EgressCeilings {
 pub(crate) struct EgressConfig {
     pub(crate) allow: Vec<AllowEntry>,
     pub(crate) allow_loopback: bool,
-    /// OQ5 (taken, as amended 2026-09-02): the operator-declared prefix under
+    /// OQ5 (D1 rule 1): the operator-declared prefix under
     /// which connectors are **born governed** — a creating write here must carry
     /// its own owner-only `$policy` ([`connector_birth_refusal`]). It is NOT a
     /// call-time allowlist: connectors outside it remain admissible and are
@@ -2023,12 +2023,11 @@ fn validate(
             format!("method {:?} is not one of {}; rule method", req.method, ALLOWED_METHODS.join("/")),
         ));
     }
-    // OQ5 (taken, amended): the declared prefix is a rule about where connectors
+    // OQ5 (D1 rule 1): the declared prefix is a rule about where connectors
     // are BORN — enforced on the creating write (`connector_birth_refusal`) —
     // NOT a call-time allowlist. "Connectors outside a declared prefix remain
     // admissible and are governed by D1 rules 1 and 3 at call time only"
-    // (ADR-0094 amendment item 6). An earlier draft of this
-    // module had that backwards and refused them here.
+    // (ADR-0094 D1 rule 1).
     if !valid_object_path(&req.connector) {
         return Err(EgressError::new(
             EGRESS_CONNECTOR_INVALID,
@@ -2067,7 +2066,7 @@ fn validate(
         state.exec.object_get_withheld(&req.connector, principal).map_err(|_| connector_unreadable())?.ok_or_else(
             || denied("connector-read", &format!("no connector readable at {:?} for this principal", req.connector)),
         )?;
-    // D1 rules 1 + 3, as amended by A3.
+    // D1 rules 1 + 3.
     let own_policy = state.exec.object_own_policy_raw(&req.connector).map_err(|_| connector_unreadable())?;
     let policy = connector_policy(own_policy, &req.connector)?;
     // D3 again: the use-grant is the connector's own EXPLICIT `read` list. An
@@ -2647,7 +2646,7 @@ fn url_path_under(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
-/// OQ5's creating-write rule (the 2026-09-02 amendment, item 6): an object
+/// OQ5's creating-write rule (ADR-0094 D1 rule 1): an object
 /// **created** under the declared connector prefix must be born governed — its
 /// creating write carries its own `$policy`, whose `write` and `delete` are each
 /// exactly `["owner"]` (D1 rule 3, read literally per A3).
@@ -2942,8 +2941,7 @@ pub(crate) fn send(
         .with_metering(spent(started)));
     }
     // D6: the response header allowlist — a fixed set, never `set-cookie`, never
-    // auth echoes. (ADR-0094's amendment item 4 withdrew the "provider-usage
-    // headers ADR-0095 names" clause: there are none.)
+    // auth echoes. No provider-usage header is in it.
     let headers: Vec<(String, String)> = response
         .headers()
         .keys()
@@ -3615,7 +3613,7 @@ mod tests {
             }
         }
         fn a_governed_connector_outside_the_declared_prefix_is_admitted() {
-            // Fix round 1 (I5) — the amendment as corrected in 39887ab: "Connectors
+            // D1 rule 1: "Connectors
             // outside a declared prefix remain admissible and are governed by D1
             // rules 1 and 3 at call time only." The prefix declares a PLACE whose
             // occupants must be born governed (the creating-write rule below); it
@@ -3639,7 +3637,7 @@ mod tests {
         );
     }
 
-    // ---- OQ5's creating-write rule (the amendment, item 6) -----------------
+    // ---- OQ5's creating-write rule (ADR-0094 D1 rule 1) ---------------
 
     fn birth(path: &str, policy: Option<&str>, creating: bool) -> Option<EgressError> {
         connector_birth_refusal(Some(PREFIX), path, creating, policy)
@@ -6351,8 +6349,8 @@ mod tests {
     #[test]
     fn d7_an_event_stream_cases() {
         fn d7_an_event_stream_answer_is_a_bounded_body_not_a_stream() {
-            // The amendment's scope statement (item 5): a `text/event-stream` answer
-            // is NOT a stream to this surface — D2.4 forbids streaming — it is one
+            // ADR-0094 D2.4: a `text/event-stream` answer
+            // is NOT a stream to this surface, it is one
             // bounded, truncation-flagged body like any other.
             let sse = "data: one\n\ndata: two\n\n".repeat(50);
             let reply = format!(
