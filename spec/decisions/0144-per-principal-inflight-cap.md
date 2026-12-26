@@ -5,7 +5,7 @@ summary: >-
   One principal holds at most RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL (default a quarter of the global
   wasm cap) concurrent wasm invocations per node; anonymous callers on an authenticated host share
   RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS (default half). Over the cap: 429 quota, Retry-After 1.
-  Compose, schedules and subscriptions are exempt. No feature token, WIT or standard change.
+  Compose, schedules and subscriptions are exempt. Event streams have their own caps under the same rules.
 ---
 # ADR-0144 - Per-principal in-flight wasm cap (restactd#1026)
 
@@ -84,3 +84,7 @@ error on the facet). The slot moves into the blocking closure, so a client that 
 until the read ends. Reads stay under the wasm permit rather than moving to a separate read limiter:
 one limiter, one cap, one rule for every data-plane method. The facet's read runs on the blocking pool,
 like the data plane's.
+
+## Event streams
+
+An open event stream holds one of the `RESTACT_MAX_SSE_STREAMS` places until it ends, so one account could hold them all. A second instance of the limiter bounds that, with the same keys, defaults and parsing: `RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL` and `RESTACT_MAX_SSE_STREAMS_ANONYMOUS`. The slot is taken after the read gate, so a caller who may not read the topic still gets `404`, and before the node's place. Object topics, `@host/` topics and subtree streams count one each. A client that vanishes without closing keeps its slot until the connection fails or `RESTACT_SSE_MAX_SECS` passes.

@@ -109,8 +109,9 @@ subscribes to its topic. For a **browser** client:
   one that needs a preflight (a JSON body or another non-simple `Content-Type`, or a non-POST method; the bearer header alone does not count); a form or `text/plain` POST is
   refused (ADR-0117).
 - **An open SSE stream is exempt from the request timeout** (its request body is still bounded by it), but the stream is capped by
-  `RESTACT_MAX_SSE_STREAMS` and `RESTACT_SSE_MAX_SECS` (after which the client reconnects with
-  `Last-Event-ID`). Each open stream also holds a connection counted by `RESTACT_MAX_CONNECTIONS`. Design the client to reconnect and resume from the cursor.
+  `RESTACT_MAX_SSE_STREAMS` (one account holds at most a quarter of it, then `429`) and `RESTACT_SSE_MAX_SECS` (after
+  which the client reconnects with `Last-Event-ID`). A browser `EventSource` does not retry after a refusal and cannot
+  see its status: watch for `readyState` `CLOSED`, or use `fetch`. Each open stream also holds a connection counted by `RESTACT_MAX_CONNECTIONS`. Design the client to reconnect and resume from the cursor.
 - Every verb response gets `nosniff` + a strict CSP from the host (SVG/XML downloads as an attachment), so a verb
   emitting attacker-controlled data cannot run script in the browser (the CSP blocks it) and cannot be sniffed into another type, but **don't serve such output same-origin with privileged cookies** — keep the API on its
   own origin, or rely on bearer auth (no ambient cookie authority). The CSP's bare `sandbox` gives the response an opaque origin and stops a meta refresh from navigating the reader, but remote images and CSS URLs still load. Its `frame-ancestors 'self'` means an app on
