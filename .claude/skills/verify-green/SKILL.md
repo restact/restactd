@@ -21,6 +21,7 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 | All black-box suites | `make suites` (`host-tests.sh`, then `scripts/ci/lanes.sh` over `scripts/ci/lanes.txt`: warmup builds + spike-smoke, then lanes A/B/C; serial by default, `RESTACT_LANES=3` runs the three lanes in parallel) | `suites-host` + `suites-lanes` | see the port caveat below |
 | One lane entry, or the plan | `RESTACT_LANES_ONLY=<label> scripts/ci/lanes.sh` runs just that entry (labels are in `scripts/ci/lanes.txt`); `RESTACT_LANES_DRY_RUN=1 scripts/ci/lanes.sh` prints the plan and runs nothing | one entry of the `suites-lanes` lanes step | see the port caveat below |
 | otel leg | `make ci-otel` | `otel` (path-gated on a ready PR) | yes |
+| Library tests with a database | `cargo test -p restactd --features postgres --lib [filter]` with the env of the `postgres-lib` job in `ci.yml` (needs a PostgreSQL server, both runners and the example verbs) | `postgres-lib` (nightly and manual runs only) | yes, filtered |
 | PostgreSQL leg | `make postgres-test` (needs docker; builds `--features postgres`) | `postgres` (path-gated on a ready PR) | yes |
 | wasm-runner leg | `make test-wasm-runner` (builds the pair and three example verbs; needs cargo-component) | `wasm-runner` (path-gated on a ready PR) | yes |
 

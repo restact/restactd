@@ -65,6 +65,8 @@ early after too many ancestor reads) does not limit how many reads run at once.
    - `GET /openapi.json`;
    - `GET` and `HEAD` on `/act/<obj>:<verb>/<property>` for `code`, `policy`, `meta`, `props` and `history`. These have
      the same shape as the others, and `code` returns a whole module, often to anyone with read access to the verb;
+   - the read that decides whether a `PUT …/props` may open a closed declaration of a verb with a reserved name
+     ([ADR-0222](0222-a-closed-data-property-is-kept.md) D6);
    - the facet's `list_objects` and `list_verbs`;
    - an SSE subscribe (`GET /act/<obj>` with `Accept: text/event-stream`). The gate's read, the live subscription,
      the replay-floor read and, with `?scope=subtree`, the subtree stream's head read are held under one permit, taken

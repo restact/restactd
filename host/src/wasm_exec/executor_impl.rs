@@ -133,6 +133,9 @@ impl Executor for WasmtimeExecutor {
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         WasmtimeExecutor::verb_registration_at(self, route)
     }
+    fn absent_delete_removes(&self, route: &str, principal: &Principal) -> bool {
+        self.ctx.absent_delete_removes(route, principal)
+    }
     fn native_write_conflict(
         &self,
         route: &str,

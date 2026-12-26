@@ -237,24 +237,24 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
 /// resolves to `{"$ref": "#/$defs/Foo", "$defs": {"Foo": {"type": "object", ...}}}` —
 /// the "type" lives on the DEREFERENCED node, not the wrapper, so a naive
 /// `resolved.get("type") == Some("object")` check discards every such schema even when
-/// `Foo` genuinely is an object. One hop into `$defs` is enough: after `resolve_refs`
+/// `Foo` genuinely is an object. A definition may itself be a bare `$ref`, so the chain is
+/// followed, at most once per definition (a cycle is not an object). After `resolve_refs`
 /// every `$ref` left in the tree is local `#/$defs/...` (a non-local or dangling ref
 /// already made the whole schema `None` upstream, in `collect_refs`) — but the dangling
 /// case is still guarded here defensively rather than assumed impossible.
 fn resolved_schema_is_object(resolved: &Value) -> bool {
-    let target = match resolved.get("$ref").and_then(Value::as_str) {
-        Some(ref_str) => {
-            let Some(name) = ref_str.strip_prefix("#/$defs/") else {
-                return false;
-            };
-            match resolved.get("$defs").and_then(|defs| defs.get(name)) {
-                Some(def) => def,
-                None => return false,
-            }
-        }
-        None => resolved,
-    };
-    target.get("type").and_then(Value::as_str) == Some("object")
+    let defs = resolved.get("$defs").and_then(Value::as_object);
+    let mut target = resolved;
+    for _ in 0..=defs.map_or(0, Map::len) {
+        let Some(ref_str) = target.get("$ref").and_then(Value::as_str) else {
+            return target.get("type").and_then(Value::as_str) == Some("object");
+        };
+        let Some(def) = ref_str.strip_prefix("#/$defs/").and_then(|name| defs?.get(name)) else {
+            return false;
+        };
+        target = def;
+    }
+    false
 }
 
 /// D4 output extraction: `responses."200".content`, preferring
@@ -265,6 +265,9 @@ fn resolved_schema_is_object(resolved: &Value) -> bool {
 /// always plain `application/json`. No "first entry" fallback for output (brief: "else
 /// None") — an unrecognized-media-type response is common (any `produces` value) and
 /// not worth guessing at.
+///
+/// A client may check a result against this schema, so a response that is not an object, and the
+/// host's own placeholder for a verb that declares no output, give none.
 fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>> {
     let content = op.get("responses")?.get("200")?.get("content")?.as_object()?;
     let schema = pick_content(content, &["application/restact+json", "application/json"], false)?;
@@ -276,7 +279,24 @@ fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>
         );
         None
     })?;
+    if is_undeclared_placeholder(&resolved) {
+        return None;
+    }
+    if !resolved_schema_is_object(&resolved) {
+        eprintln!(
+            "restact mcp: openapi path '{}': 200 response schema has no \"type\": \"object\" at its root — \
+             skipping derived output schema for this operation",
+            sanitize_line(path)
+        );
+        return None;
+    }
     resolved.as_object().map(|obj| Arc::new(obj.clone()))
+}
+
+/// The schema a host's generated document gives every verb that declares none (ADR-0054). The verb
+/// may return any value, so it is not a promise of an object.
+fn is_undeclared_placeholder(schema: &Value) -> bool {
+    *schema == serde_json::json!({"type": "object", "additionalProperties": true})
 }
 
 /// Pick a `{content}` map's schema by media-type preference, falling back to the first
@@ -843,6 +863,47 @@ mod tests {
         let wc = index.lookup("docs/{id}:wordCount", VerbKind::Function).unwrap().input.as_ref().unwrap();
         assert_eq!(wc["properties"]["options"]["$ref"], "#/$defs/CountOptions");
         assert!(wc["$defs"]["CountOptions"]["properties"]["caseSensitive"].is_object());
+    }
+
+    /// An `outputSchema` is a promise a client may check a result against, so only a response the
+    /// document really describes as an object gives one.
+    #[test]
+    fn only_a_described_object_response_gives_an_output_schema() {
+        let output = |schema: Value| {
+            let doc = serde_json::json!({
+                "paths": {"/act/x:y": {"get": {
+                    "x-restact-verb": {},
+                    "responses": {"200": {"content": {"application/json": {"schema": schema}}}}
+                }}},
+                "components": {"schemas": {
+                    "Obj": {"type": "object", "properties": {"a": {"type": "string"}}},
+                    "List": {"type": "array", "items": {"type": "string"}},
+                    "Alias": {"$ref": "#/components/schemas/Obj"},
+                    "Loop": {"$ref": "#/components/schemas/Loop"}
+                }}
+            });
+            SchemaIndex::build(&doc).lookup("x:y", VerbKind::Function).and_then(|s| s.output.clone())
+        };
+        for none in [
+            serde_json::json!({"type": "object", "additionalProperties": true}),
+            serde_json::json!({"type": "array", "items": {}}),
+            serde_json::json!({"type": "string"}),
+            serde_json::json!({"type": ["object", "null"]}),
+            serde_json::json!({}),
+            serde_json::json!({"allOf": [{"$ref": "#/components/schemas/Obj"}]}),
+            serde_json::json!({"$ref": "#/components/schemas/List"}),
+            serde_json::json!({"$ref": "#/components/schemas/Loop"}),
+        ] {
+            assert_eq!(output(none.clone()), None, "{none}");
+        }
+        for some in [
+            serde_json::json!({"type": "object"}),
+            serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}),
+            serde_json::json!({"$ref": "#/components/schemas/Obj"}),
+            serde_json::json!({"$ref": "#/components/schemas/Alias"}),
+        ] {
+            assert!(output(some.clone()).is_some(), "{some}");
+        }
     }
 
     #[test]

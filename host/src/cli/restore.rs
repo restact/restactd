@@ -451,3 +451,5 @@ fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Fa
 mod tests;
 #[cfg(test)]
 mod webhook_replay_tests;
+#[cfg(test)]
+mod wipe_leftover_tests;
