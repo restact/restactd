@@ -1,7 +1,7 @@
 """Types for the names the REST:ACT Python runner provides to a verb script.
 
 The runner is monty, a small Python interpreter, so these names need no import: the verb file uses
-`log`, `compose`, `publish`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
+`log`, `api_root`, `compose`, `publish`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
 `__builtins__.pyi` re-exports them as builtins for Pyright and Pylance.
 
 Property values are typed (`PropertyValue`): a `str` reads back as the same `str`, so the string "5" is not
@@ -36,6 +36,12 @@ a dict with a non-`str` key, nan, inf and an int of 2**53 or more in magnitude. 
 
 def log(message: str, /) -> None:
     """Write one line to the host log at info level."""
+    ...
+
+def api_root() -> str:
+    """The path of the API root as a client reaches it: the path prefix of the server's base URL, then
+    `/act`, for example `/restact/act`. The same in every call, whatever started it. Start a link with
+    it, as in `api_root() + "/orders/17"`. Needs the `host-api-root` feature."""
     ...
 
 def compose(verb: str, input: str = "") -> str:
@@ -270,13 +276,6 @@ class Request:
     def method(self) -> str:
         """The HTTP method. A call that did not come from an HTTP request reports a synthetic one.
         In a verb not deployed with `http=true`, the call ends the invocation as a 500 `trap`."""
-        ...
-
-    def api_root(self) -> str:
-        """The path of the API root as a client reaches it: the path prefix of the server's base URL, then
-        `/act`, for example `/restact/act`. The same in every call, whatever started it. Needs the
-        `request-api-root` feature. In a verb not deployed with `http=true`, the call ends the invocation
-        as a 500 `trap`."""
         ...
 
     def header(self, name: str) -> Optional[str]:

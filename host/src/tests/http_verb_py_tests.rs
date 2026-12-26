@@ -816,7 +816,7 @@ async fn a_lifecycle_hook_verb_callee_cases() {
     );
 }
 
-// ---- relative Location and request.api_root() (features `verb-relative-location`, `request-api-root`) ----
+// ---- relative Location (`verb-relative-location`) and the function api_root() (`host-api-root`) ----
 
 /// A relative Location is resolved against the route's URL and the resolved value is what the client gets.
 async fn a_python_relative_location_is_resolved_and_the_resolved_value_is_sent() {
@@ -849,20 +849,48 @@ async fn a_python_relative_location_the_rules_refuse_is_a_500_naming_the_dot_sla
     });
 }
 
-/// `request.api_root()` is `/act` in the root frame and in a composed frame.
-async fn request_api_root_is_act_in_the_root_and_a_composed_frame_in_python() {
-    let src = "def handle(i):\n    return {'body': request.api_root()}\n";
-    each_backend!("t13r4", HTTP_ACTION, src, |st, route, be| {
+/// `api_root()` is `/act` in a function, an action and a composed child of verbs deployed without `http=true`.
+async fn api_root_is_act_in_plain_python_verbs() {
+    let read = "def invoke(i):\n    return api_root()\n";
+    each_backend!("t13r4", "kind=function", read, |st, function, be| {
+        let call = |route: &str| {
+            let out = st.exec.invoke(route, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] {e:?}"));
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        assert_eq!(call(&function).trim_matches('"'), "/act", "[{be}] function");
+        let action = format!("{}:run", uniq("t13r5").replace('-', ""));
+        deploy(&st, &action, "kind=action", read).await;
+        assert_eq!(call(&action).trim_matches('"'), "/act", "[{be}] action");
+        let parent = format!("{}:run", uniq("t13r6").replace('-', ""));
+        let src = format!("def invoke(i):\n    return 'p=' + api_root() + ';c=' + compose('{function}', '')\n");
+        deploy(&st, &parent, &format!("kind=action&calls={function}"), &src).await;
+        assert_eq!(call(&parent).trim_matches('"'), "p=/act;c=/act", "[{be}] composed");
+    });
+}
+
+/// The same in an HTTP verb's root frame and in its composed child.
+async fn api_root_is_act_in_an_http_python_verb_and_its_composed_child() {
+    let src = "def handle(i):\n    return {'body': api_root()}\n";
+    each_backend!("t13r7", HTTP_ACTION, src, |st, route, be| {
         assert_eq!(body_of(&ok(run(&st, &route, "POST", ""), be)), "/act", "[{be}]");
     });
-    let kid = "def invoke(i):\n    return request.api_root()\n";
-    each_backend!("t13r5", HTTP_FUNCTION, kid, |st, kid_route, be| {
-        let parent = format!("{}:run", uniq("t13r6").replace('-', ""));
-        let src =
-            format!("def handle(i):\n    return {{'body': request.api_root() + ';' + compose('{kid_route}', '')}}\n");
+    let kid = "def invoke(i):\n    return api_root()\n";
+    each_backend!("t13r8", HTTP_FUNCTION, kid, |st, kid_route, be| {
+        let parent = format!("{}:run", uniq("t13r9").replace('-', ""));
+        let src = format!("def handle(i):\n    return {{'body': api_root() + ';' + compose('{kid_route}', '')}}\n");
         deploy(&st, &parent, &format!("{HTTP_ACTION}&calls={kid_route}"), &src).await;
         let body = body_of(&ok(run(&st, &parent, "POST", ""), be));
         assert!(body.starts_with("/act;") && body.matches("/act").count() == 2, "[{be}] {body}");
+    });
+}
+
+/// `request` has no api_root: calling it is an ordinary script error, not a trap.
+async fn request_api_root_is_a_python_script_error() {
+    let src = "def invoke(i):\n    request.api_root()\n    return 'RAN_OK'\n";
+    each_backend!("t13r10", "kind=action", src, |st, route, be| {
+        let err = st.exec.invoke(&route, None, &alice(), Vec::new()).expect_err("the old name is unknown");
+        let (status, code, detail) = crate::http_util::invoke_error_parts(err);
+        assert_eq!((status.as_u16(), code.as_str()), (422, "script-error"), "[{be}] {detail}");
     });
 }
 
@@ -871,6 +899,8 @@ async fn relative_location_and_api_root_cases() {
     crate::tests::test_support::run_async_cases!(
         a_python_relative_location_is_resolved_and_the_resolved_value_is_sent,
         a_python_relative_location_the_rules_refuse_is_a_500_naming_the_dot_slash_form,
-        request_api_root_is_act_in_the_root_and_a_composed_frame_in_python,
+        api_root_is_act_in_plain_python_verbs,
+        api_root_is_act_in_an_http_python_verb_and_its_composed_child,
+        request_api_root_is_a_python_script_error,
     );
 }

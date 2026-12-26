@@ -56,6 +56,13 @@
  */
 declare function log(...data: unknown[]): void;
 
+/**
+ * The path of the API root as a client reaches it: the path prefix of the server's base URL, then "/act", for
+ * example "/restact/act". The same in every call. Start a link with it, as in `apiRoot() + "/orders/17"`.
+ * Needs the host-api-root feature.
+ */
+declare function apiRoot(): string;
+
 /** Call another verb by path and name, such as "docs/a:summarize", and return its output text. */
 declare function compose(verb: string): string;
 declare function compose(verb: string, input: string): string;
@@ -261,8 +268,6 @@ declare var console: Console;
 declare const request: {
   /** The method of the request, such as "GET" or "POST". */
   method(): string;
-  /** The path of the API root as a client reaches it: the path prefix of the server's base URL, then "/act", for example "/restact/act". The same in every call. Needs the request-api-root feature. */
-  apiRoot(): string;
   /** The value of a request header the verb declared in request_headers, or null when the request lacks it. Throws for a name the verb did not declare. */
   header(name: string): string | null;
   /** The first value of a query parameter the verb declared in request_query, or null when the request lacks it. Throws for a name the verb did not declare. */

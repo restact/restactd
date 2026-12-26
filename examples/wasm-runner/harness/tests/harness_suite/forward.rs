@@ -57,10 +57,12 @@ const FALLIBLE: [(&str, &str); 16] = [
 #[test]
 fn forwarded_host_compose_event_llm_and_identity_functions() {
     // host.log, compose.invoke, event.publish, llm.complete
-    // The 34 functions the WIT declares, one test each: host 1, compose 1, event 1, llm 1, identity 9,
+    // One test for each function of these interfaces: host 2, compose 1, event 1, llm 1, identity 9,
     // object 21.
     same("log warn héllo wörld ✓", "host.log(", plain);
     same("log info ", "host.log(", plain);
+    let r = same("api-root", "host.api-root(", plain);
+    assert_eq!(r.ok(), b"/restact/act");
 
     let comp = || plain().with_compose(|v, i| Ok([v.as_bytes(), b"|", i].concat()));
     let r = same("compose other:verb some input", "compose.invoke(", comp);

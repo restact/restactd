@@ -225,12 +225,13 @@ run_against() {
     if [ -n "$FIX_COUNTER" ] && http_verbs_on && ! grep -qE '^ +PASS OPT/HTTPV-REQUEST-ACCESS .*refused 400 invalid-input' "$out"; then
       echo "FAIL ($label): OPT/HTTPV-REQUEST-ACCESS must PASS refused 400 (a SKIP means verb-http-handler is not advertised; a combined read means the host stopped refusing a repeated field)"; RC=1
     fi
-    # Both ride along with verb-http-handler. OPT/HTTPV-API-ROOT deploys a JS verb, so they are asserted only
-    # with the JS runner (FIX_COUNTER is empty without it).
-    if [ -n "$FIX_COUNTER" ] && http_verbs_on; then
-      for id in OPT/HTTPV-LOCATION-RELATIVE OPT/HTTPV-API-ROOT; do
-        grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label): $id must PASS (a SKIP means verb-relative-location / request-api-root is not advertised, or the JS tier is down)"; RC=1; }
-      done
+    # Rides along with verb-http-handler.
+    if [ -n "$FIX_COUNTER" ] && http_verbs_on && ! grep -qE '^ +PASS OPT/HTTPV-LOCATION-RELATIVE ' "$out"; then
+      echo "FAIL ($label): OPT/HTTPV-LOCATION-RELATIVE must PASS (a SKIP means verb-relative-location is not advertised)"; RC=1
+    fi
+    # Every verb reads the API root, HTTP verbs on or off. The check deploys a JS verb (FIX_COUNTER is empty without the runner).
+    if [ -n "$FIX_COUNTER" ] && ! grep -qE '^ +PASS OPT/HOST-API-ROOT ' "$out"; then
+      echo "FAIL ($label): OPT/HOST-API-ROOT must PASS (a SKIP means host-api-root is not advertised, or the JS tier is down)"; RC=1
     fi
     # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
     # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.

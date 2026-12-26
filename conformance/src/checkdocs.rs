@@ -519,8 +519,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-CHAIN-BOUND" Events "Events, Triggers, and Scheduling";
+    "OPT/HOST-API-ROOT" Core "The API root's path";
     "OPT/HTTPV-ABSENT" HttpVerbs "Feature tokens and absent servers";
-    "OPT/HTTPV-API-ROOT" HttpVerbs "Request access";
     "OPT/HTTPV-ASYNC" HttpVerbs "Other entries";
     "OPT/HTTPV-CACHING" HttpVerbs "Caching and validators";
     "OPT/HTTPV-COMMIT" HttpVerbs "The commit predicate";

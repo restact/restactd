@@ -175,7 +175,6 @@ wasmtime::component::bindgen!({
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
-        "rest-act:plugin/request.api-root": trappable,
         "rest-act:plugin/request.query": trappable,
         "rest-act:plugin/request.query-all": trappable,
         "rest-act:plugin/response.set-status": trappable,
@@ -3594,6 +3593,11 @@ impl rest_act::plugin::host::Host for HostState {
             crate::guest_log::GuestLogAdmit::Dropped => {}
         }
     }
+
+    /// The base URL has no prefix (ADR-0163), so `/act` in every frame, never read from the request (ADR-0204 D4).
+    fn api_root(&mut self) -> String {
+        "/act".to_string()
+    }
 }
 
 /// The guest log line `HostState::log` writes.
@@ -5875,10 +5879,6 @@ impl rest_act::plugin::request::Host for HostState {
     fn query_all(&mut self, name: String) -> wasmtime::Result<std::result::Result<Vec<String>, InvocationError>> {
         self.script_http_guard(crate::http_verb::frame::HttpCall::RequestQueryAll)?;
         Ok(self.http_frame().call_query_all(&name).map_err(|d| ie("invalid-input", d)))
-    }
-    fn api_root(&mut self) -> wasmtime::Result<String> {
-        self.script_http_guard(crate::http_verb::frame::HttpCall::ApiRoot)?;
-        Ok(self.http_frame().api_root().to_string())
     }
 }
 

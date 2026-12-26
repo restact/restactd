@@ -6,6 +6,10 @@
       "js": "log",
       "py": "log"
     },
+    "host.api-root": {
+      "js": "apiRoot",
+      "py": "api_root"
+    },
     "compose.invoke": {
       "js": "compose",
       "py": "compose"
@@ -158,10 +162,6 @@
     "request.header": {
       "js": "request.header",
       "py": "request.header"
-    },
-    "request.api-root": {
-      "js": "request.apiRoot",
-      "py": "request.api_root"
     },
     "request.query": {
       "js": "request.query",

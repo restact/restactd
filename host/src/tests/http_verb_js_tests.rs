@@ -15,6 +15,7 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::http_verb::HttpVerbsConfig;
+use crate::registrations::RegState;
 use crate::store::Store;
 use crate::tests::grants_tests::{backends, token, uniq};
 use crate::tests::sec_principal_tests::{build, Cfg};
@@ -747,7 +748,7 @@ cell!(a_source_nested_deeper_than_the_parser_can_follow_is_422_invalid_source, |
     assert!(r.text.contains("invalid-source"), "[{be}] {}", r.text);
 });
 
-// ---- relative Location and request.apiRoot() (features `verb-relative-location`, `request-api-root`) ----
+// ---- relative Location (`verb-relative-location`) and the global apiRoot() (`host-api-root`) ----
 
 cell!(a_relative_location_is_resolved_against_the_route_and_the_resolved_value_is_sent, |st, tok, be| {
     for (value, want) in [("orders/17", "/act/orders/17"), ("./orders:view", "/act/orders:view"), ("../../x", "/x")] {
@@ -815,25 +816,101 @@ cell!(a_composed_frame_resolves_a_relative_location_against_its_percent_encoded_
     assert_eq!(o.text, "c=ok", "[{be}]");
 });
 
-cell!(request_api_root_is_act_in_the_root_frame_and_in_a_composed_frame, |st, tok, be| {
-    let route = http_action(&st, &tok, "", "function handle(i){ return {body: 'root=' + request.apiRoot()}; }").await;
+cell!(api_root_is_act_in_a_function_an_action_and_a_composed_child_of_plain_verbs, |st, tok, be| {
+    let read = "function invoke(i){ return apiRoot(); }";
+    let function = deploy(&st, &tok, "function", "", read, "t12r").await;
+    let o = get(&st, &tok, &function, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] function: {}", o.text);
+    assert_eq!(o.text.trim_matches('"'), "/act", "[{be}] function");
+    let action = deploy(&st, &tok, "action", "", read, "t12r").await;
+    let o = post(&st, &tok, &action, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] action: {}", o.text);
+    assert_eq!(o.text.trim_matches('"'), "/act", "[{be}] action");
+    let src = format!("function invoke(i){{ return 'p=' + apiRoot() + ';c=' + compose('{function}', ''); }}");
+    let parent = deploy(&st, &tok, "action", &format!("&calls={function}"), &src, "t12r").await;
+    let o = post(&st, &tok, &parent, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] composed: {}", o.text);
+    assert_eq!(o.text.trim_matches('"'), "p=/act;c=/act", "[{be}] composed");
+});
+
+cell!(api_root_is_act_in_an_http_verbs_root_frame_and_in_its_composed_child, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ return {body: 'root=' + apiRoot()}; }").await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
     assert_eq!(o.text, "root=/act", "[{be}]");
-    let kid = http_function(&st, &tok, "", "function invoke(i){ return request.apiRoot(); }").await;
-    let src =
-        format!("function handle(i){{ return {{body: 'p=' + request.apiRoot() + ';c=' + compose('{kid}', '')}}; }}");
+    let kid = http_function(&st, &tok, "", "function invoke(i){ return apiRoot(); }").await;
+    let src = format!("function handle(i){{ return {{body: 'p=' + apiRoot() + ';c=' + compose('{kid}', '')}}; }}");
     let parent = http_action(&st, &tok, &format!("&calls={kid}"), &src).await;
     let o = post(&st, &tok, &parent, &[]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
     assert_eq!(o.text, "p=/act;c=/act", "[{be}] the composed frame answered /act");
 });
 
-// Negative: a verb that is not an HTTP verb has no request global to read the root from.
-cell!(request_api_root_in_a_non_http_verb_traps, |st, tok, be| {
-    let route =
+// The data-plane PUT that creates the object is what fires the hook; the log object shows that it ran.
+cell!(api_root_is_act_in_a_verb_run_by_a_lifecycle_hook, |st, tok, be| {
+    let ns = uniq("t12h").replace('-', "");
+    let log = format!("{ns}log");
+    let put = |uri: String, body: &'static str| {
+        let (st, tok) = (st.clone(), tok.clone());
+        async move { send(&st, "PUT", &uri, &tok, "application/json", body.as_bytes().to_vec(), &[]).await }
+    };
+    let o = put(format!("/act/{log}"), r#"{"seen":"none"}"#).await;
+    assert!(o.status.is_success(), "[{be}] setup: {}", o.text);
+    let src = format!("function invoke(i){{ obj.setAt('{log}', 'seen', apiRoot()); return 'ok'; }}");
+    let q = format!("verb={ns}/%7Bid%7D:onCreate&kind=action&lang=text/javascript&object=allow&wall_ms=30000");
+    let r = send(&st, "POST", &format!("/act/modules?{q}"), &tok, "text/javascript", src.into_bytes(), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the hook: {}", r.text);
+    let o = put(format!("/act/{ns}/w1"), r#"{"k":"v"}"#).await;
+    assert!(o.status.is_success(), "[{be}] {}", o.text);
+    let o = send(&st, "GET", &format!("/act/{log}"), &tok, "application/json", Vec::new(), &[]).await;
+    assert!(o.text.contains(r#""seen":"/act""#), "[{be}] the hook ran and read /act: {}", o.text);
+});
+
+/// `open` with a registry on the same store, so that a schedule can be registered and fired by hand.
+fn open_with_schedules(store: Arc<dyn Store>, js: &str) -> Arc<AppState> {
+    let st = open(store.clone(), js);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.regs = Arc::new(RegState::new(store, true, 10, 32, 32, 1000));
+    // A shared database may hold other tests' rows: fire only this one's.
+    st.regs.test_clear();
+    Arc::new(st)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_root_is_act_in_a_verb_run_by_a_schedule() {
+    let Some(js) = runner() else { return };
+    for b in backends() {
+        let be = b.name;
+        let st = open_with_schedules(b.store.clone(), &js);
+        let tok = token("alice");
+        let root = uniq("t12s").replace('-', "");
+        let src = "function invoke(i){ obj.set('seen', apiRoot()); return 'ok'; }";
+        let q = format!("verb={root}:tick&kind=action&lang=text/javascript&object=allow&wall_ms=30000");
+        let uri = format!("/act/modules?{q}");
+        let r = send(&st, "POST", &uri, &tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy: {}", r.text);
+        let body = format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#);
+        let r = send(&st, "POST", "/act/schedules", &tok, "application/json", body.into_bytes(), &[]).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{be}] schedule: {}", r.text);
+        let fired = crate::registrations::fire_due_schedules(&st, crate::store::now_unix() + 11).await;
+        assert_eq!(fired, 1, "[{be}] the schedule fired");
+        st.regs.firings_idle().await;
+        let o = send(&st, "GET", &format!("/act/{root}"), &tok, "application/json", Vec::new(), &[]).await;
+        assert!(o.text.contains(r#""seen":"/act""#), "[{be}] the firing read /act: {}", o.text);
+    }
+}
+
+// `request` has no apiRoot: calling it is an ordinary script error, not a trap, in either kind of verb.
+cell!(a_script_that_calls_request_api_root_is_a_script_error, |st, tok, be| {
+    let plain =
         deploy(&st, &tok, "action", "", "function invoke(i){ request.apiRoot(); return 'RAN_OK'; }", "t12r").await;
-    assert_trap(&post(&st, &tok, &route, &[]).await, &format!("[{be}] request.apiRoot() without http=true"));
+    let http = http_action(&st, &tok, "", "function handle(i){ request.apiRoot(); return {body: 'RAN_OK'}; }").await;
+    for route in [plain, http] {
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_eq!(o.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {route}: {}", o.text);
+        assert!(o.text.contains("script-error"), "[{be}] {route}: {}", o.text);
+        assert!(!o.text.contains("RAN_OK"), "[{be}] {route}: {}", o.text);
+    }
 });
 
 /// An HTTP verb's repeat under the key of a running call is refused like any other action's.

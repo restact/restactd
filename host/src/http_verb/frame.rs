@@ -344,7 +344,6 @@ pub(crate) enum HttpCall {
     RequestHeader,
     RequestQuery,
     RequestQueryAll,
-    ApiRoot,
 }
 
 impl Spelling {
@@ -368,9 +367,6 @@ impl Spelling {
             (Self::JavaScript, RequestQueryAll) => "request.queryAll",
             (Self::Python, RequestQuery) => "request.query",
             (Self::Python, RequestQueryAll) => "request.query_all",
-            (Self::Component, ApiRoot) => "request.api-root",
-            (Self::JavaScript, ApiRoot) => "request.apiRoot",
-            (Self::Python, ApiRoot) => "request.api_root",
         }
     }
 }
@@ -438,11 +434,6 @@ impl HttpFrame {
             self.target = route_path.to_string();
         }
         self
-    }
-
-    /// The path of the API root: this host's base URL has no prefix (ADR-0163), so `/act` in every frame.
-    pub(crate) fn api_root(&self) -> &'static str {
-        "/act"
     }
 
     /// Any other frame: the kind's method.

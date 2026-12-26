@@ -60,7 +60,7 @@ script** — never compiling user source on the host.
   Because the framing rides the existing `invoke(payload)` argument, the **frozen
   `rest-act:plugin@0.1.0` WIT package is untouched** — no new import is added.
 - **Capabilities mirror a wasm verb.** The runner targets the superset world
-  (`plugin-object-compose-event-llm`) and bridges every host capability to a JS global: `log()` / `console.log()` → `host.log`;
+  (`plugin-object-compose-event-llm`) and bridges every host capability to a JS global: `log()` / `console.log()` → `host.log`; `apiRoot()` → `host.api-root`;
   `compose(verb, input)` → `compose.invoke`; `obj.get(k)` / `obj.set(k, v)` /
   `obj.getAt(path, k)` (and the later `setAt`/`shape`/`query`/`path`, `publish`, `caller.*`, `llm`) → the
   matching gated interfaces ([ADR-0023]). A returned string passes

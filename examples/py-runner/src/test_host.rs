@@ -87,6 +87,11 @@ pub mod host {
     pub fn log(level: LogLevel, message: &str) {
         super::rec("host::log", vec![format!("{level:?}"), message.to_string()]);
     }
+    /// The API root the double reports; `/act` unless a test sets one.
+    pub fn api_root() -> String {
+        super::rec("host::api_root", vec![]);
+        super::text().unwrap_or_else(|| "/act".to_string())
+    }
 }
 
 pub mod compose {
@@ -162,11 +167,6 @@ pub mod request {
     pub fn method() -> String {
         rec("request::method", vec![]);
         text().unwrap_or_else(|| "GET".to_string())
-    }
-    /// The API root the double reports; `/act` unless a test sets one.
-    pub fn api_root() -> String {
-        rec("request::api_root", vec![]);
-        text().unwrap_or_else(|| "/act".to_string())
     }
     pub fn header(name: &str) -> Result<Option<String>, InvocationError> {
         rec("request::header", vec![name.to_string()]);
@@ -332,6 +332,7 @@ mod pins {
     }
 
     pin!(fn(real::host::LogLevel, &str); real::host::log, dbl::host::log);
+    pin!(fn() -> String; real::host::api_root, dbl::host::api_root);
     pin!(fn(&str, &[u8]) -> Result<Vec<u8>, E>; real::compose::invoke, dbl::compose::invoke);
     pin!(fn(&str, &str, &str) -> Result<(), E>; real::event::publish, dbl::event::publish);
     pin!(fn(&real::llm::CompletionRequest) -> Result<real::llm::Completion, E>; real::llm::complete, dbl::llm::complete);
@@ -345,7 +346,6 @@ mod pins {
     pin!(fn() -> Option<String>; real::identity::actor, dbl::identity::actor);
     pin!(fn() -> real::identity::SubjectForm; real::identity::subject_kind, dbl::identity::subject_kind);
     pin!(fn() -> String; real::request::method, dbl::request::method);
-    pin!(fn() -> String; real::request::api_root, dbl::request::api_root);
     pin!(fn(&str) -> Result<Option<String>, E>; real::request::header, dbl::request::header);
     pin!(fn(&str) -> Result<Option<String>, E>; real::request::query, dbl::request::query);
     pin!(fn(&str) -> Result<Vec<String>, E>; real::request::query_all, dbl::request::query_all);

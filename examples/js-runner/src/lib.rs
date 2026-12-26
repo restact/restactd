@@ -27,7 +27,7 @@
 //! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
-//! frame, `request.method()`/`request.apiRoot()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
+//! frame, `request.method()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
 //! `setContentType(v)` (ADR-0161 D6) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
@@ -96,13 +96,13 @@ mod web_text_tests;
 #[cfg(test)]
 mod web_url_tests;
 
-#[cfg(not(test))]
-use bindings::rest_act::plugin::host::log;
 use bindings::rest_act::plugin::host::LogLevel;
+#[cfg(not(test))]
+use bindings::rest_act::plugin::host::{api_root, log};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 use bindings::{Guest, InvocationError, Payload};
 #[cfg(test)]
-use console_tests::log;
+use console_tests::{api_root, log};
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
@@ -877,6 +877,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     console.set("error", log_fn(ctx, LogLevel::Error)?)?;
     g.set("console", console)?;
 
+    // apiRoot() → host.api-root, the path a link to an object or a verb starts with.
+    g.set("apiRoot", Function::new(ctx.clone(), api_root)?)?;
+
     // compose(verb, input?) → callee output string; throws on a compose error.
     let compose_fn =
         Function::new(ctx.clone(), |ctx: Ctx, verb: String, input: Opt<String>| -> rquickjs::Result<String> {
@@ -1190,7 +1193,6 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // in a verb deployed without `http=true` any call, `method()` and `header()` included, ends 500 `trap`.
     let request_obj = Object::new(ctx.clone())?;
     request_obj.set("method", Function::new(ctx.clone(), request::method)?)?;
-    request_obj.set("apiRoot", Function::new(ctx.clone(), request::api_root)?)?;
     request_obj.set(
         "header",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
@@ -2307,7 +2309,8 @@ mod tests {
     }
 
     /// The ECMAScript built-ins `Context::full` installs plus the runner's own `install_globals`
-    /// (`log`, `compose`, `obj`, `caller`, `publish`, `llm`, `request`, `response`) and the script's own `invoke`.
+    /// (`log`, `apiRoot`, `compose`, `obj`, `caller`, `publish`, `llm`, `request`, `response`) and the script's own
+    /// `invoke`.
     const PINNED_GLOBALS: &[&str] = &[
         "AggregateError",
         "Array",
@@ -2366,6 +2369,7 @@ mod tests {
         "WeakMap",
         "WeakRef",
         "WeakSet",
+        "apiRoot",
         "atob",
         "btoa",
         "caller",
@@ -2638,11 +2642,27 @@ mod http_mode_tests {
         );
 
         let probe =
-            "function invoke(i){ return [typeof request.method, typeof request.apiRoot, typeof request.header, typeof response.setStatus, \
+            "function invoke(i){ return [typeof request.method, typeof request.header, typeof response.setStatus, \
                      typeof response.setHeader, typeof response.setContentType].join(','); }";
-        let want = b"function,function,function,function,function,function";
+        let want = b"function,function,function,function,function";
         assert_eq!(call(super::FRAME_RUN, probe).unwrap(), want);
         assert_eq!(call(HTTP, probe).unwrap(), want);
+
+        // `apiRoot` is a bare function in both modes, not a member of `request`.
+        let root = "function invoke(i){ return [typeof apiRoot, typeof request.apiRoot].join(','); }";
+        assert_eq!(call(super::FRAME_RUN, root).unwrap(), b"function,undefined");
+        assert_eq!(call(HTTP, root).unwrap(), b"function,undefined");
+        let link = "function invoke(i){ return apiRoot() + '/orders/17'; }";
+        assert_eq!(
+            call(super::FRAME_RUN, link).unwrap(),
+            b"/restact/act/orders/17",
+            "the host's value, not a constant"
+        );
+        assert_eq!(call(HTTP, link).unwrap(), b"/restact/act/orders/17");
+        let own = "function apiRoot(){ return 'mine'; } function invoke(i){ return apiRoot(); } \
+                   function handle(i){ return { body: apiRoot() }; }";
+        assert_eq!(call(super::FRAME_RUN, own).unwrap(), b"mine");
+        assert_eq!(call(HTTP, own).unwrap(), b"mine");
 
         let shadow = "const response = { setStatus: 'mine' }; let request = 5; \
                       function invoke(i){ return typeof response.setStatus + ':' + request; } \

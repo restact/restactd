@@ -4,7 +4,7 @@
 // Every ACT verb is a WebAssembly component that targets a world. This file
 // holds the two base worlds (wit/README.md lists the rest of the package's worlds):
 //
-//   * `plugin`         — the minimal world: structured logging only.
+//   * `plugin`         — the minimal world: the `host` interface only.
 //   * `plugin-compose` — adds the (gated) `compose` capability.
 //
 // Targeting `plugin-compose` IS the composition declaration: a host links the
@@ -16,9 +16,10 @@
 // is intentionally NO wasi:filesystem and NO wasi:sockets in either world.
 package rest-act:plugin@0.1.0;
 
-/// The minimal contract every ACT verb implements. Only structured logging is
-/// reachable; there is no composition and no ambient authority. This is the
-/// whole host surface for a deny-by-default verb.
+/// The minimal contract every ACT verb implements. Only the `host` interface is
+/// reachable: structured logging and the path of the API root. There is no
+/// composition and no ambient authority. This is the whole host surface for a
+/// deny-by-default verb.
 ///
 /// Further capabilities are separate interfaces, each with its own feature
 /// token, so a verb's world stays an exact, auditable capability manifest.

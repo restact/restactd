@@ -30,6 +30,7 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | Global | What it does |
 |---|---|
 | `log(...)` / `console.log(...)`, `console.info`/`debug`/`warn`/`error` | structured logging at the method's level; any number of values of any type, joined with a space (an object as its JSON, an `Error` with its stack); a value that cannot be formatted (a cycle, a BigInt inside an object, a throwing `toJSON`) throws and writes nothing |
+| `apiRoot()` | the path every link to an object or a verb starts with (`/act`, after the prefix of the server's base URL if it has one), so write `apiRoot() + "/orders/17"`; any verb may call it; feature `host-api-root` |
 | `compose(verb, input?)` | call another verb by route; returns its output string; throws on a compose error (the callee must be in this verb's declared `calls`); only the code `verb-not-deployed` means nothing is deployed there, any other code is a refusal |
 | `publish(topic, name, data?)` | publish an event; `data` is empty or a JSON object with no top-level `$` member, the name is not `onCreate`/`onChange`/`onDelete`/`gap`, and the host adds `$publisher` (this verb's route); the topic is at most 1024 bytes (`invalid-input`), and event data over 64 KiB stamped, or an invocation's published total over 4 MiB, is `413 payload-too-large` |
 | `obj.get(name)` | read a property of `this` object; `undefined` if absent OR read-denied — the two cases are indistinguishable, by design (no oracle) |

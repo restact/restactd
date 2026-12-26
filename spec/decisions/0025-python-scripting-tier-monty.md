@@ -69,7 +69,7 @@ accepted, with the mitigations in that sub-decision.
    synchronous JS globals, the Python runner drives monty's iterative execution: `MontyRun::start(…)`
    runs until the VM hits an external function and yields `RunProgress::FunctionCall`, at which point
    the runner dispatches to the matching frozen WIT import and resumes in place —
-   `log()` → `host.log`; `compose(verb, input)` → `compose.invoke`; `publish(...)` →
+   `log()` → `host.log`; `api_root()` → `host.api-root`; `compose(verb, input)` → `compose.invoke`; `publish(...)` →
    `event.publish`; `obj.get/set/get_at` (and the later object methods) → the gated `object` interface
    ([ADR-0023](0023-object-data-capability.md)); `caller.*` → the ambient `identity` interface
    ([ADR-0027](0027-caller-identity-capability.md)) — looping until `RunProgress::Complete`. No snapshot is serialized (monty's `postcard` snapshots target
@@ -78,7 +78,7 @@ accepted, with the mitigations in that sub-decision.
    through; dict/list is JSON-serialized; `None` is an empty body). A host capability error surfaces as
    a catchable Python exception, an uncaught one as a structured invocation error — identical
    semantics to ADR-0024, gated by the **same** per-verb `allowed_calls` + declared-property ACLs +
-   capability grants + verb policy. There is **no injected Python preamble**: `log`/`compose`/`publish` are bare external functions (coercion done host-side), `obj` and `caller` are host-provided
+   capability grants + verb policy. There is **no injected Python preamble**: `log`/`api_root`/`compose`/`publish` are bare external functions (coercion done host-side), `obj` and `caller` are host-provided
    dataclasses whose method calls dispatch back to the WIT imports, and `def invoke(input)` is driven
    by appending a trailing `invoke(__restact_input)` expression so monty's implicit module return
    carries the result. Deep recursion surfaces as a catchable `RecursionError`.

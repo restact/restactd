@@ -71,6 +71,9 @@ impl host::Host for ForwardHost {
         o_host::log(level(l), &message);
         Ok(())
     }
+    fn api_root(&mut self) -> wasmtime::Result<String> {
+        Ok(o_host::api_root())
+    }
 }
 
 impl object::Host for ForwardHost {
@@ -231,9 +234,6 @@ impl llm::Host for ForwardHost {
 impl request::Host for ForwardHost {
     fn method(&mut self) -> wasmtime::Result<String> {
         Ok(o_request::method())
-    }
-    fn api_root(&mut self) -> wasmtime::Result<String> {
-        Ok(o_request::api_root())
     }
     fn header(&mut self, name: String) -> Reply<Option<String>> {
         self.reply(o_request::header(&name))
