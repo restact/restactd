@@ -3298,17 +3298,6 @@ fn property_op_locked(
                 Ok(p) => p,
                 Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
             };
-            // ADR-0108 D7: `readers:` is verb-policy only; a property ACL refuses it.
-            if let Some(p) =
-                props.iter().find(|p| p.acl.read.iter().chain(&p.acl.write).any(|t| t.trim().starts_with("readers:")))
-            {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    format!("property '{}': readers: matchers apply only to verb policy, not property ACLs", p.name),
-                    route,
-                );
-            }
             if reset_waits {
                 return crate::admin::reset_refusal(route);
             }
@@ -3773,7 +3762,7 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
     if props.len() > MAX_DECLARED_PROPS {
         return Err(format!("props exceed {MAX_DECLARED_PROPS} declarations (got {})", props.len()));
     }
-    for p in &props {
+    for (p, raw) in props.iter().zip(arr.as_array().into_iter().flatten()) {
         if p.name.len() > MAX_PROP_NAME_BYTES {
             return Err(format!("property name exceeds {MAX_PROP_NAME_BYTES} bytes (got {})", p.name.len()));
         }
@@ -3799,6 +3788,29 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
                     p.name,
                     m.len()
                 ));
+            }
+            // A list left out takes the default; one that is sent names at least one matcher.
+            if list.is_empty() && raw.get("acl").and_then(|acl| acl.get(key)).is_some() {
+                return Err(format!(
+                    "property '{}': acl.{key} must list at least one matcher (leave it out for the default)",
+                    p.name
+                ));
+            }
+            for m in list {
+                // ADR-0108 D7: `readers:` is verb-policy only.
+                if m.trim().starts_with("readers:") {
+                    return Err(format!(
+                        "property '{}': readers: matchers apply only to verb policy, not property ACLs",
+                        p.name
+                    ));
+                }
+                if Subject::try_parse(m).is_none_or(|s| s.has_blank_name()) {
+                    return Err(format!(
+                        "property '{}': invalid matcher '{}' for 'acl.{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v|prop:<name>)",
+                        p.name,
+                        esc(m)
+                    ));
+                }
             }
         }
     }
@@ -4225,6 +4237,7 @@ mod parse_props_tests {
             ("group:", "group:"),
             ("scope:", "scope:"),
             ("claim:=v", "claim:=v"),
+            ("claim:   =v", "claim:"),
             ("sub:   ", "sub:"),
             ("role:  ", "role:"),
             ("group: ", "group:"),

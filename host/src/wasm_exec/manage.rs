@@ -913,10 +913,19 @@ impl WasmtimeExecutor {
     /// Read a verb's declared data properties (the `props` property).
     pub fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         let (op, v) = split_route(route);
-        self.ctx
-            .registry
-            .resolve(op, v)
-            .map(|dv| dv.data_properties.iter().map(|p| PropertyDefRecord::from_def(p)).collect())
+        self.ctx.registry.resolve(op, v).map(|dv| {
+            dv.data_properties
+                .iter()
+                .map(|p| {
+                    // Every stored word reads back, a matcher this host does not know included.
+                    let acl = crate::store::AclRecord {
+                        read: crate::policy::render_stored_subjects(&p.acl.read),
+                        write: crate::policy::render_stored_subjects(&p.acl.write),
+                    };
+                    PropertyDefRecord { acl, ..PropertyDefRecord::from_def(p) }
+                })
+                .collect()
+        })
     }
 
     /// Replace a verb's declared data properties (the `props` property), keeping

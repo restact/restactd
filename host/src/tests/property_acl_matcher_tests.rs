@@ -113,7 +113,7 @@ impl Fx {
 
     /// The stored declarations, as JSON.
     fn stored(&self) -> Value {
-        serde_json::to_value(&self.record()).expect("record to json")["data_properties"].take()
+        serde_json::to_value(self.record()).expect("record to json")["data_properties"].take()
     }
 
     /// Put `decls` in the stored record past the management checks.

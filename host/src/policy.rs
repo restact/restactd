@@ -269,8 +269,8 @@ pub enum Subject {
     /// Evaluated live, only via `Subject::matches_verb` at the verb-policy
     /// enforcement sites; every other evaluation path treats it as a non-match.
     Readers(String),
-    /// A malformed/unknown matcher — admits no one (fail closed).
-    Never,
+    /// A malformed/unknown matcher — admits no one (fail closed). Holds the word it was parsed from.
+    Never(String),
 }
 
 /// What a matcher or a verb-policy check answered (ADR-0108 D7). Only `Admits` grants.
@@ -328,6 +328,7 @@ impl Subject {
     /// group:<g> | scope:<s> | claim:<k>=<v> | prop:<name>`. Anything else
     /// fails closed (`Never`).
     pub fn parse(s: &str) -> Subject {
+        let word = s;
         let s = s.trim();
         match s {
             "public" => Subject::Public,
@@ -344,7 +345,7 @@ impl Subject {
                 } else if let Some(v) = s.strip_prefix("claim:") {
                     match v.split_once('=') {
                         Some((k, val)) => Subject::Claim(k.to_string(), val.to_string()),
-                        None => Subject::Never,
+                        None => Subject::Never(word.to_string()),
                     }
                 } else if let Some(v) = s.strip_prefix("prop:") {
                     // The name must be a plain declared-property name (so the
@@ -352,10 +353,10 @@ impl Subject {
                     if is_valid_prop_matcher_name(v) {
                         Subject::Prop(v.to_string())
                     } else {
-                        Subject::Never
+                        Subject::Never(word.to_string())
                     }
                 } else {
-                    Subject::Never
+                    Subject::Never(word.to_string())
                 }
             }
         }
@@ -373,7 +374,7 @@ impl Subject {
                 if crate::egress::valid_object_path(path) && !path.contains(['*', '{', '}']) {
                     Subject::Readers(path.to_string())
                 } else {
-                    Subject::Never
+                    Subject::Never(s.to_string())
                 }
             }
             None => Subject::parse(s),
@@ -383,7 +384,7 @@ impl Subject {
     /// Strict verb-policy parse for the management path (`None` = 400).
     pub fn try_parse_verb(s: &str) -> Option<Subject> {
         match Subject::parse_verb(s) {
-            Subject::Never => None,
+            Subject::Never(_) => None,
             other => Some(other),
         }
     }
@@ -394,8 +395,20 @@ impl Subject {
     /// silently storing a deny-all matcher.
     pub fn try_parse(s: &str) -> Option<Subject> {
         match Subject::parse(s) {
-            Subject::Never => None,
+            Subject::Never(_) => None,
             other => Some(other),
+        }
+    }
+
+    /// Whether this is a `sub:`, `role:`, `group:`, `scope:` or `claim:` matcher with a blank name.
+    pub(crate) fn has_blank_name(&self) -> bool {
+        match self {
+            Subject::Sub(name)
+            | Subject::Role(name)
+            | Subject::Group(name)
+            | Subject::Scope(name)
+            | Subject::Claim(name, _) => name.trim().is_empty(),
+            _ => false,
         }
     }
 
@@ -411,7 +424,7 @@ impl Subject {
             Subject::Claim(k, v) => format!("claim:{k}={v}"),
             Subject::Prop(n) => format!("prop:{n}"),
             Subject::Readers(path) => format!("readers:{path}"),
-            Subject::Never => "never".to_string(),
+            Subject::Never(_) => "never".to_string(),
         }
     }
 
@@ -457,7 +470,7 @@ impl Subject {
             },
             // `readers:` is evaluated only by `matches_verb` (verb policy,
             // ADR-0108 D7); object `$policy`/ACL evaluation never resolves it.
-            Subject::Readers(_) | Subject::Never => false,
+            Subject::Readers(_) | Subject::Never(_) => false,
         }
     }
 }
@@ -493,7 +506,17 @@ pub fn parse_verb_subjects(tokens: &[String]) -> Vec<Subject> {
 /// Render matchers back to wire tokens, dropping [`Subject::Never`] (which has no
 /// round-trippable token and can only arise from a corrupt persisted record).
 pub fn render_subjects(subs: &[Subject]) -> Vec<String> {
-    subs.iter().filter(|s| **s != Subject::Never).map(|s| s.as_token()).collect()
+    subs.iter().filter(|s| !matches!(s, Subject::Never(_))).map(|s| s.as_token()).collect()
+}
+
+/// [`render_subjects`] that gives an unknown matcher's own word, to read a stored declaration back.
+pub(crate) fn render_stored_subjects(subs: &[Subject]) -> Vec<String> {
+    subs.iter()
+        .map(|s| match s {
+            Subject::Never(word) => word.clone(),
+            known => known.as_token(),
+        })
+        .collect()
 }
 
 /// Parse a `RESTACT_ADMIN_*` env value into admin-endpoint matchers (ADR-0047/
@@ -513,7 +536,7 @@ pub(crate) fn parse_admin_value(env_key: &str, raw: &str) -> Option<Vec<Subject>
     let tokens: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let subs = parse_subjects(&tokens);
     let unsupported = subs.iter().any(|s| {
-        matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_))
+        matches!(s, Subject::Never(_) | Subject::Owner | Subject::Prop(_))
             || matches!(s, Subject::Sub(id) if id.is_empty())
     });
     if subs.is_empty() || unsupported {
@@ -604,7 +627,7 @@ impl PropAcl {
     /// never counts, so a `true` here holds for every object the property could sit on.
     pub fn statically_admits_read(&self, principal: &Principal) -> bool {
         self.read.iter().any(|s| match s {
-            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never => false,
+            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) => false,
             other => other.matches_ctx(principal, "", None),
         })
     }
@@ -747,7 +770,7 @@ pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate
                 Some(v) if v != "anonymous" => Some(ReadAtom::Sub(v.to_string())),
                 _ => None,
             },
-            Subject::Readers(_) | Subject::Never => None,
+            Subject::Readers(_) | Subject::Never(_) => None,
         })
         .collect()
 }
@@ -911,11 +934,11 @@ mod tests {
         );
         assert!(!def(PropScope::Instance, Subject::Owner).statically_admits_member_read(&bob), "owner needs the row");
         assert!(!def(PropScope::Shared, Subject::Owner).statically_admits_member_read(&bob));
-        assert!(!def(PropScope::Instance, Subject::Never).statically_admits_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Never(String::new())).statically_admits_member_read(&bob));
         assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&anon()));
         // A refusal that never needs the row; a row-dependent ACL is neither admitted nor denied here.
         assert!(def(PropScope::Instance, Subject::Sub("alice".into())).statically_denies_member_read(&bob));
-        assert!(def(PropScope::Instance, Subject::Never).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Instance, Subject::Never(String::new())).statically_denies_member_read(&bob));
         assert!(def(PropScope::Shared, Subject::Public).statically_denies_member_read(&bob));
         assert!(def(PropScope::Shared, Subject::Owner).statically_denies_member_read(&bob));
         assert!(!def(PropScope::Instance, Subject::Owner).statically_denies_member_read(&bob));
@@ -942,14 +965,14 @@ mod tests {
         }
         // claim: without '=' fails closed
         for bad in ["claim:dept", "team:admins", "garbage"] {
-            assert_eq!(Subject::parse(bad), Subject::Never, "fail-closed {bad}");
+            assert_eq!(Subject::parse(bad), Subject::Never(bad.to_string()), "fail-closed {bad}");
         }
 
         let owner = "alice";
         let p = principal(Some("bob"), &["editor"], &["write"], &[("dept", "eng")]);
         // public admits anyone; never admits no one
         assert!(Subject::Public.matches(&p, owner));
-        assert!(!Subject::Never.matches(&p, owner));
+        assert!(!Subject::Never(String::new()).matches(&p, owner));
         // owner matcher compares against the resource owner
         assert!(!Subject::Owner.matches(&p, owner));
         assert!(Subject::Owner.matches(&principal(Some("alice"), &[], &[], &[]), owner));
@@ -1062,7 +1085,7 @@ mod tests {
         assert!(Subject::try_parse("prop:for").is_some());
         // Reserved/system names and malformed arguments are unrepresentable.
         for bad in ["prop:$owner", "prop:", "prop:1abc", "prop:a b"] {
-            assert_eq!(Subject::parse(bad), Subject::Never, "bad prop {bad}");
+            assert_eq!(Subject::parse(bad), Subject::Never(bad.to_string()), "bad prop {bad}");
         }
         assert_eq!(Subject::try_parse("prop:$owner"), None);
 
@@ -1171,10 +1194,10 @@ mod tests {
         let pol = Policy { owner: "alice".into(), read: vec![s.clone()], execute: vec![s.clone()], write: vec![s] };
         assert!(!pol.allows(Action::Execute, &alice, &NoReadersResolver).admits());
 
-        assert_eq!(Subject::parse("readers:ws/a"), Subject::Never);
+        assert_eq!(Subject::parse("readers:ws/a"), Subject::Never("readers:ws/a".to_string()));
         assert_eq!(Subject::try_parse("readers:ws/a"), None);
         let subs = parse_subjects(&["readers:ws/a".to_string(), "owner".to_string()]);
-        assert_eq!(subs[0], Subject::Never);
+        assert_eq!(subs[0], Subject::Never("readers:ws/a".to_string()));
         assert!(!subs[0].matches(&alice, "alice"));
         assert!(!subs[0].matches(&anon(), "alice"));
 
@@ -1295,7 +1318,7 @@ mod read_gap_tests {
         );
         assert_eq!(atoms(&[Subject::Owner], "anonymous"), vec![Anon]);
         assert_eq!(atoms(&[Subject::Owner], "alice"), vec![Sub(s("alice"))]);
-        assert!(atoms(&[Subject::Never, Subject::Readers(s("docs/1"))], "alice").is_empty());
+        assert!(atoms(&[Subject::Never(String::new()), Subject::Readers(s("docs/1"))], "alice").is_empty());
 
         let p = [Subject::Prop(s("author"))];
         let a = attrs(&[("author", serde_json::json!("bob"))]);

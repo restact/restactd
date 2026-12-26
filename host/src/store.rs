@@ -776,7 +776,7 @@ impl ObjectPolicyRecord {
     /// `Subject::Never`). The management/data-plane path uses this to reject a
     /// malformed `$policy` with `400` rather than silently denying everyone.
     pub fn all_tokens_valid(&self) -> bool {
-        self.read.iter().chain(&self.write).chain(&self.delete).all(|t| Subject::parse(t) != Subject::Never)
+        self.read.iter().chain(&self.write).chain(&self.delete).all(|t| !matches!(Subject::parse(t), Subject::Never(_)))
     }
 
     /// Render an in-memory [`ObjectPolicy`] back to wire tokens (the inverse of
