@@ -2561,19 +2561,16 @@ impl Executor for ProcessExecutor {
     fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         // A stored-attribute read over already-committed shared-store state, not
         // verb execution — safe to answer in-process, exactly like
-        // `object_directly_readable` below.
+        // `object_directly_readable_checked` below.
         self.inner.object_own_policy_raw(object_path)
-    }
-    fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
-        // A policy check over already-committed shared-store state, not verb
-        // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
-        self.inner.object_directly_readable(object_path, principal)
     }
     fn object_directly_readable_checked(
         &self,
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
+        // A policy check over already-committed shared-store state, not verb
+        // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
         self.inner.object_directly_readable_checked(object_path, principal)
     }
     fn object_write_allowed_checked(
