@@ -273,7 +273,7 @@ pub enum Subject {
     /// A malformed/unknown matcher — admits no one (fail closed). Holds the word it was parsed from.
     Never(String),
     /// The readers an object would have from above without a `$policy` (ADR-0062). Only the `read` list of an object's
-    /// own `$policy` holds it ([`parse_read_list`]); it matches nobody itself, and the resolver adds those readers.
+    /// own `$policy` holds it (`parse_read_list`); it matches nobody itself, and the resolver adds those readers.
     Inherited,
 }
 
