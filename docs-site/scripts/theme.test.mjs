@@ -27,7 +27,8 @@ function page(dark, saved) {
     removeItem: (k) => storage.delete(k),
   };
   const provider = source('components/ThemeProvider.astro');
-  const [, script] = provider.match(/<script\b[^>]*>([\s\S]*?)<\/script>/);
+  const start = provider.indexOf('>', provider.indexOf('<script')) + 1;
+  const script = provider.slice(start, provider.indexOf('</script', start));
   runInNewContext(script, { window, document, localStorage });
   document.dispatchEvent(new Event('DOMContentLoaded'));
   return { system, window, storage, toggle, dataset: root.dataset };
