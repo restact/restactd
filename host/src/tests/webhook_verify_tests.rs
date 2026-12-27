@@ -106,6 +106,14 @@ fn meta_of(version: u64) -> SecretMeta {
     SecretMeta { version, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 }
 }
 
+impl Counting {
+    /// Another value under the version it has: what a delete and a re-create on another node leave where the backend
+    /// numbers each name from 1.
+    fn replant(&self, key: &str, value: &[u8]) {
+        self.map.lock().unwrap().get_mut(key).expect("stored").1 = value.to_vec();
+    }
+}
+
 impl SecretsBackend for Counting {
     fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
         let version = self.last_version.fetch_add(1, Ordering::SeqCst) + 1;
@@ -896,6 +904,23 @@ async fn a_kept_key_serves_only_the_version_the_record_names() {
     }
 }
 
+/// A KNOWN GAP, pinned as it is: both real backends number a deleted and re-created name from 1 again, so a node that did not
+/// see the write accepts the deleted key until its kept copy expires. restactd#2777 makes versions that never repeat;
+/// there this cell turns round and expects `403`.
+async fn a_repeated_version_still_serves_the_deleted_key_from_another_nodes_cache() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let first = br#"{"d":1}"#;
+        let kept = deliver(&rig.st, &g.route, first, &github(KEY, first)).await;
+        assert_eq!(kept.status, StatusCode::OK, "[{be:?}] setup: the key is kept: {}", kept.text);
+        rig.backend.replant(&g.reference, b"another-key-0123456789abcdef");
+        let second = br#"{"d":2}"#;
+        let r = deliver(&rig.st, &g.route, second, &github(KEY, second)).await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] the gap restactd#2777 closes: {}", r.text);
+    }
+}
+
 /// A delivery is refused, with no key lookup, once the reference stores no `verifiers`, whatever a declared
 /// default lists.
 async fn a_listing_the_reference_does_not_store_accepts_no_delivery() {
@@ -991,6 +1016,7 @@ async fn each_step_reason_reaches_failure_verb_cases() {
         a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden,
         every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_any_lookup,
         a_kept_key_serves_only_the_version_the_record_names,
+        a_repeated_version_still_serves_the_deleted_key_from_another_nodes_cache,
         a_listing_the_reference_does_not_store_accepts_no_delivery,
         a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs,
     );

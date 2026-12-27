@@ -119,7 +119,7 @@ pub trait SecretsBackend: Send + Sync {
     fn delete(&self, key: &str) -> io::Result<()>;
     /// The value `put` stored at `key` as `version`, the text a record keeps as its `version`. `None` when the
     /// backend holds no value of that version, a newer or an older one included, so a value left behind by a reset or
-    /// a failed write never serves the next record of that name. **Host-internal only**: the callers are the built-in
+    /// a failed write serves no record that names another version. **Host-internal only**: the callers are the built-in
     /// form of the secret lookup (`secret_lookup.rs`) and the webhook key cache (ADR-0161 D17). The returned buffer
     /// zeroizes on drop.
     fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;

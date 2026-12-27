@@ -23,7 +23,8 @@ use crate::wasm_exec::InvokeError;
 /// call. A lookup that calls another service should cache there, within what its own rules allow.
 ///
 /// The call runs on a blocking thread of the server process, never in an isolation worker, and nothing interrupts it:
-/// give it a time limit. During a deployment it runs while the verb's lock is held, so do not call this server from it.
+/// give it a time limit. Until it returns, a call through a connector holds one of the server's few slots for outbound
+/// calls. A delivery asks before its signature is checked, so anybody who knows a webhook's URL can cause a lookup.
 /// A panic counts as [`SecretRefusal::Failed`], but the process's panic hook still prints its message, so
 /// never put a value in one.
 pub trait SecretLookup: Send + Sync {
@@ -45,6 +46,13 @@ pub struct SecretRequest<'a> {
     pub usage: SecretUse<'a>,
 }
 
+impl<'a> SecretRequest<'a> {
+    /// A request, for a test of your own lookup.
+    pub fn new(name: &'a str, principal: &'a Principal, usage: SecretUse<'a>) -> Self {
+        SecretRequest { name, principal, usage }
+    }
+}
+
 /// The use a secret is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -63,6 +71,18 @@ pub enum SecretUse<'a> {
         /// The verb's owner.
         owner: &'a str,
     },
+}
+
+impl<'a> SecretUse<'a> {
+    /// A call through the connector at `path`.
+    pub fn connector(path: &'a str) -> Self {
+        SecretUse::Connector { path }
+    }
+
+    /// The webhook deliveries of the verb at `route`, which `owner` owns.
+    pub fn webhook(route: &'a str, owner: &'a str) -> Self {
+        SecretUse::Webhook { route, owner }
+    }
 }
 
 /// Why a [`SecretLookup`] gives no value. It carries no text, so nothing an implementation knows about the secret can
@@ -198,16 +218,39 @@ impl<'a> SecretSource<'a> {
     }
 }
 
-/// Ask an embedder's lookup. Its error text and its panic never get past here.
+/// Ask an embedder's lookup. Its error text and its panic never get past here; the log says only that there was one.
 pub(crate) fn ask(lookup: &dyn SecretLookup, request: &SecretRequest<'_>) -> Result<SecretValue, Refused> {
     let name = request.name.strip_prefix('/').unwrap_or(request.name);
     let request = SecretRequest { name, ..*request };
     match catch_unwind(AssertUnwindSafe(|| lookup.lookup(&request))) {
         Ok(Ok(v)) if !v.expose_bytes().is_empty() => Ok(v),
-        Ok(Err(r)) => Err(r.into()),
         Ok(Ok(_)) => Err(Refused::NoValue),
-        Err(_) => Err(Refused::Failed),
+        Ok(Err(r)) => {
+            if r == SecretRefusal::Failed {
+                log_undecided("failed", &request);
+            }
+            Err(r.into())
+        }
+        Err(_) => {
+            log_undecided("panicked", &request);
+            Err(Refused::Failed)
+        }
     }
+}
+
+/// An operator tells a lookup that is broken from a secret without a value by this line. The name and the use are a
+/// caller's text, hence the guest target.
+fn log_undecided(what: &'static str, request: &SecretRequest<'_>) {
+    let (kind, used_by) = match request.usage {
+        SecretUse::Connector { path } => ("connector", path),
+        SecretUse::Webhook { route, .. } => ("webhook", route),
+    };
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_AUDIT_SECRETS,
+        "secret-lookup: the lookup {what}; secret={} {kind}={}",
+        crate::egress::escape_field(request.name),
+        crate::egress::escape_field(used_by)
+    );
 }
 
 impl BuiltIn<'_> {

@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use restactd::{
-    HostBuilder, MediatedRequest, RouteContext, RouteError, RouteResponse, SecretLookup, SecretRefusal, SecretRequest,
-    SecretUse, SecretValue,
+    HostBuilder, MediatedRequest, Principal, RouteContext, RouteError, RouteResponse, SecretLookup, SecretRefusal,
+    SecretRequest, SecretUse, SecretValue,
 };
 use serde_json::{json, Value};
 
@@ -48,12 +48,17 @@ const ERROR_TEXT: &str = "planted-error-text-quoting-the-key-57aa";
 const CONNECTOR: &str = "ws/1/connectors/api";
 const CREDENTIAL_NAME: &str = "vault/stripe";
 const KEY_NAME: &str = "vault/github";
+const OTHER_KEY_NAME: &str = "vault/github-next";
 const ROUTE: &str = "hooks/acme:recv";
+const SLOW_ROUTE: &str = "hooks/slow:recv";
+/// A connector that names two secrets, the second one that nobody may use.
+const PAIR: &str = "ws/1/connectors/pair";
 
 type Cell = (&'static str, fn());
 const CELLS: &[Cell] = &[
     ("a_lookup_serves_a_host_without_secrets_of_its_own", || serves(false)),
     ("a_lookup_serves_an_isolating_host", || serves(true)),
+    ("a_lookup_can_be_tested_without_a_server", tested_alone),
     ("two_lookups_refuse_boot", || refuses_boot("2", &[])),
     ("a_lookup_beside_the_servers_own_secrets_refuses_boot", || {
         refuses_boot(
@@ -107,15 +112,23 @@ impl SecretLookup for Lookup {
             "empty" => return Ok(String::new().into()),
             "failed" => Err(std::io::Error::other(ERROR_TEXT))?,
             "panics" => panic!("the lookup panicked"),
+            "waits" if request.name == KEY_NAME => {
+                let end = Instant::now() + Duration::from_secs(60);
+                while *self.0.mode.lock().unwrap() == "waits" && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             _ => {}
         }
         // Both decisions: who may use it, and for what.
         let alice = who.subject.as_deref() == Some("alice");
         match (request.name, request.usage) {
-            (CREDENTIAL_NAME, SecretUse::Connector { path: CONNECTOR, .. }) if alice => {
+            (CREDENTIAL_NAME, SecretUse::Connector { path: CONNECTOR | PAIR, .. }) if alice => {
                 Ok(CREDENTIAL.to_string().into())
             }
-            (KEY_NAME, SecretUse::Webhook { route: ROUTE, owner: "alice", .. }) if alice => {
+            (KEY_NAME | OTHER_KEY_NAME, SecretUse::Webhook { route: ROUTE | SLOW_ROUTE, owner: "alice", .. })
+                if alice =>
+            {
                 Ok(WEBHOOK_KEY.to_string().into())
             }
             (CREDENTIAL_NAME | KEY_NAME, _) if alice => Err(SecretRefusal::NotBound),
@@ -288,10 +301,27 @@ impl Host {
         }
     }
 
+    /// Until the lookup was asked, and what for.
+    fn until_asked(&self) -> Vec<Value> {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let asked = self.asked();
+            if !asked.is_empty() {
+                return asked;
+            }
+            assert!(Instant::now() < end, "the lookup was never asked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn deploy_receiver(&self, sub: &str, route: &str, name: &str) -> Resp {
+        self.deploy(sub, route, &format!("&verify=github&verify_secret={name}"))
+    }
+
+    fn deploy(&self, sub: &str, route: &str, verify: &str) -> Resp {
         let query = format!(
-            "verb={route}&kind=action&exec=public&http=true&request_headers=x-github-event&verify=github\
-&verify_secret={name}&runs_as=owner&event=deny&llm=deny&lang=text/javascript"
+            "verb={route}&kind=action&exec=public&http=true&request_headers=x-github-event{verify}\
+&runs_as=owner&event=deny&llm=deny&lang=text/javascript"
         );
         let source = r#"function handle(i){ obj.set("ran", String(Number(obj.get("ran") || "0") + 1)); return {status: 200, body: "ran"}; }"#;
         self.as_user(sub, "POST", &format!("/act/modules?{query}"), "text/javascript", source)
@@ -393,6 +423,7 @@ fn serves(isolated: bool) {
     connector_calls(&host, origin_port, &seen);
     if runner.is_some() {
         webhook(&host);
+        a_waiting_lookup_holds_no_lock(&host);
     }
     let _ = host.child.kill();
     let _ = host.child.wait();
@@ -445,6 +476,64 @@ fn connector_calls(host: &Host, origin_port: u16, seen: &Mutex<Vec<String>>) {
     host.mode("");
     host.call("alice", CONNECTOR).expect("and it recovers at once");
     host.asked();
+    seen.lock().unwrap().clear();
+
+    // One refusal among several secrets stops the call, whatever the others gave.
+    let mut pair = connector(CREDENTIAL_NAME);
+    pair["secretRefs"] = json!([CREDENTIAL_NAME, "vault/nobodys"]).to_string().into();
+    let headers = json!({"x-api-key": "${secret:vault/stripe}", "x-second": "${secret:vault/nobodys}"});
+    pair["splice"] = json!({ "headers": headers }).to_string().into();
+    host.put("alice", PAIR, &pair);
+    assert_eq!(refused("alice", PAIR), "secret-denied");
+    let asked: Vec<Value> = host.asked().iter().map(|a| a["name"].clone()).collect();
+    assert_eq!(asked, [CREDENTIAL_NAME, "vault/nobodys"]);
+    assert!(seen.lock().unwrap().is_empty(), "the first secret's value went nowhere");
+}
+
+/// A deployment whose lookup waits holds up no write, not even one to the object its verb hangs from; and an answer to a
+/// question that has changed meanwhile deploys nothing.
+fn a_waiting_lookup_holds_no_lock(host: &Host) {
+    host.put("alice", "hooks/slow", &json!({}));
+    host.asked();
+    host.mode("waits");
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| host.deploy_receiver("alice", SLOW_ROUTE, KEY_NAME));
+        host.until_asked();
+        for path in ["hooks/slow", "hooks/other"] {
+            host.put("alice", path, &json!({"written": "1"}));
+        }
+        assert!(!waiting.is_finished(), "the deployment still waits for its lookup");
+        host.mode("");
+        let r = waiting.join().unwrap();
+        assert_eq!(r.status, 201, "{}", r.text);
+    });
+
+    host.asked();
+    host.mode("waits");
+    std::thread::scope(|s| {
+        // It keeps the declaration it finds, whose secret another deployment replaces while it waits.
+        let waiting = s.spawn(|| host.deploy("alice", SLOW_ROUTE, ""));
+        assert_eq!(host.until_asked()[0]["name"], KEY_NAME);
+        let r = host.deploy_receiver("alice", SLOW_ROUTE, OTHER_KEY_NAME);
+        assert!(matches!(r.status, 200 | 201), "{} {}", r.status, r.text);
+        host.mode("");
+        let r = waiting.join().unwrap();
+        assert_eq!((r.status, r.code().as_str()), (503, "unavailable"), "{}", r.text);
+        assert!(r.head.contains("retry-after: 1"), "{}", r.head);
+    });
+    host.asked();
+    let r = host.deploy("alice", SLOW_ROUTE, "");
+    assert!(matches!(r.status, 200 | 201), "the repeat: {} {}", r.status, r.text);
+    assert_eq!(host.asked()[0]["name"], OTHER_KEY_NAME, "the later deployment's secret stayed");
+}
+
+fn tested_alone() {
+    let lookup = Lookup(Arc::default());
+    let alice = Principal { subject: Some("alice".into()), ..Default::default() };
+    let ask = |usage| lookup.lookup(&SecretRequest::new(KEY_NAME, &alice, usage)).map(|_| ());
+    assert_eq!(ask(SecretUse::webhook(ROUTE, "alice")), Ok(()));
+    assert_eq!(ask(SecretUse::webhook(ROUTE, "bob")), Err(SecretRefusal::NotBound));
+    assert_eq!(ask(SecretUse::connector(CONNECTOR)), Err(SecretRefusal::NotBound));
 }
 
 fn webhook(host: &Host) {
@@ -522,6 +611,11 @@ fn leaves_nothing(host: &Host, dir: &Path) {
     let log = host.log();
     assert!(log.contains("egress-audit:"), "the log was captured:\n{log}");
     clean("the log", log.as_bytes());
+    // The operator's only word on a broken lookup, with none of its text.
+    for what in ["failed", "panicked"] {
+        let line = format!("secret-lookup: the lookup {what}; secret={CREDENTIAL_NAME} connector={CONNECTOR}");
+        assert!(log.contains(&line), "no line {line:?}:\n{log}");
+    }
     let (mut files, mut folders) = (0, vec![dir.to_path_buf()]);
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap() {

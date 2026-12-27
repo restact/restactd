@@ -23,8 +23,9 @@ const RESOLVE_PERMITS: usize = 4;
 /// An opaque owner identity (ADR-0161 D21); the cache only compares it.
 pub(crate) type OwnerTag = [u8; 16];
 
-/// Which value: the secret and the `version` its record named at this use. The version is part of the key, so a kept value
-/// serves neither a rotated secret nor the next secret of the same name.
+/// Which value: the secret and the `version` its record named at this use, so a kept value never serves a rotated secret.
+/// Both backends number a deleted and re-created name from 1 again, so on a node that did not see the write a kept value can
+/// still serve the next secret of that name until it expires. Versions that never repeat close that (restactd#2777).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct KeyId {
     pub(crate) reference: String,

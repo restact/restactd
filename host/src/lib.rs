@@ -138,17 +138,8 @@ mod quota;
 mod registrations;
 mod registry;
 mod request;
-// The `SecretsBackend` trait + file backend (ADR-0087 D1/D2/D4): `put`/`delete`/
-// `ping`/`label` are live production callers now (the mediated mount,
-// `wasm_exec::data`'s `secret_seal`/`secret_mount_delete`).
-// `meta`/`resolve` stay genuinely uncalled in production — `resolve()` is
-// host-internal-only for the future egress ADR's point-of-use resolution (no
-// caller exists at this rev, by design), and `meta()` has no caller because the
-// mediation reads the reference's OWN persisted metadata (`version`/
-// `$create_time`/`$update_time`) rather than round-tripping the backend for it.
-// Non-test code is exercised by `secrets::tests` and the D2b conformance suite
-// either way.
 mod secret_lookup;
+// `SecretsBackend::meta` has no caller outside the tests: the mount reads the metadata the reference itself stores.
 #[allow(dead_code)]
 mod secrets;
 
