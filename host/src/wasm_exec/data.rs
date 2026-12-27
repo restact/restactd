@@ -1221,9 +1221,6 @@ impl ExecCtx {
         let delete_allowed = effective.allows_delete(principal);
         let can_read = effective.allows_read(principal);
         let may_read = delete_allowed || can_read;
-        // The set an `onDelete` will carry, from the same policy value that decided this delete (ADR-0159).
-        let read_set = Arc::new(effective.pre_delete_read());
-        drop(effective);
         if delete_allowed {
             crate::telemetry::facade::record_policy_allow(&policy_span);
         } else {
@@ -1254,6 +1251,9 @@ impl ExecCtx {
                 "deleting governing anchor '{object_path}' requires the authority to write its '$policy'"
             )));
         }
+        // The set an `onDelete` will carry, from the same policy value that decided this delete (ADR-0159). Built
+        // for an authorized delete alone: it holds a copy of every name of a member list.
+        let read_set = Arc::new(effective.pre_delete_read());
         Ok(DeleteAuthority { read_set, can_read, anchor })
     }
 
@@ -2704,6 +2704,9 @@ impl ExecCtx {
         // `$policy` (or a governing anchor does). A denial reads as `None` → 404
         // (and the object is omitted from `GET /act` listing), matching the
         // absent-indistinguishable convention — no existence oracle.
+        // What the rules below ask of a `prop:` name, each list read once.
+        let asked: BTreeSet<&str> = rules.iter().flat_map(PropertyRule::read_prop_names).collect();
+        let named = crate::policy::naming(principal, asked.into_iter().filter_map(|n| attrs.get_key_value(n)));
         let ask = Ask {
             path: object_path,
             principal,
@@ -2711,7 +2714,7 @@ impl ExecCtx {
             keep,
             project,
             gate: Some(&attrs),
-            defaults: Some((&attrs, &acl_owner)),
+            defaults: Some((&named, &acl_owner)),
         };
         let (inherited, hidden) = match self.inherit_pass(ask, &wanted)? {
             Pass::Denied { unresolvable } => return Ok(Members::Denied { unresolvable }),
@@ -2741,7 +2744,7 @@ impl ExecCtx {
                 return name == "$create_time" || name == "$update_time";
             }
             // [`Self::member_read_permitted`] over the rules this read already holds.
-            rule_named(&rules, name).is_none_or(|r| r.admits_member_read(principal, &acl_owner, &attrs))
+            rule_named(&rules, name).is_none_or(|r| r.admits_member_read(principal, &acl_owner, &named))
         };
         // One verdict per stored member, in key order.
         let admitted: Vec<bool> = attrs.keys().map(|name| admits(name)).collect();
@@ -2943,7 +2946,7 @@ impl ExecCtx {
             } else {
                 false
             };
-            check_object_write(
+            let judged = check_object_write(
                 &self.registry,
                 object_path,
                 principal,
@@ -2951,8 +2954,27 @@ impl ExecCtx {
                 &with_removals(&incoming, &removals, false),
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
-            )
-            .or_else(|e| {
+            );
+            // ADR-0042: a verb's write, after its authority and before `final`. A `set-at-if` caller who may
+            // not read the property keeps its `precondition-failed`.
+            if matches!(origin, CreateOrigin::VerbFrame)
+                && !host_row
+                && matches!(judged, Ok(()) | Err(InvokeError::PropertyFinal(_)))
+            {
+                if let Err(e) = super::member_list::check_all(&fresh, incoming.keys().chain(&removals), &incoming) {
+                    return Err(match precondition {
+                        Some(WritePrecondition::Cas { name, .. })
+                            if !self.may_read_property(object_path, name, principal, &fresh)? =>
+                        {
+                            InvokeError::PreconditionFailed(format!(
+                                "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
+                            ))
+                        }
+                        _ => e,
+                    });
+                }
+            }
+            judged.or_else(|e| {
                 Err(match (e, precondition) {
                     // A set-at-if on a final property would tell a non-reader the member is already set.
                     (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { name, .. })) => {
@@ -6277,7 +6299,10 @@ impl EffectivePolicy<'_> {
         Ok(())
     }
     pub(crate) fn allows_read(&self, p: &Principal) -> bool {
-        self.policy.allows_read_ctx(p, &self.owner, Some(&self.ctx_attrs))
+        match &self.ctx_attrs {
+            CtxAttrs::Own(own) => self.policy.allows_read_ctx(p, &self.owner, Some(own)),
+            CtxAttrs::Anchor(anchor) => anchor_admits_read(&self.policy, &self.owner, anchor, p),
+        }
     }
     pub(crate) fn allows_write(&self, p: &Principal) -> bool {
         self.policy.allows_write_ctx(p, &self.owner, Some(&self.ctx_attrs))
@@ -6682,13 +6707,38 @@ struct AncestorMemo {
     next: u64,
     next_counted: u64,
     misses: usize,
-    /// Most parsed bytes of records, and of notes, held; unset keeps all and sizes none.
+    /// Most parsed bytes of records, and of notes, held; unset keeps all and sizes none. `naming` holds at most
+    /// as much again: each map is a part of one held record, and is forgotten with it.
     bound: Option<usize>,
     record_bytes: HeldBytes,
     note_bytes: HeldBytes,
+    /// What names `naming_subject` in the records judged, by record. The `Weak` keeps an address from naming a
+    /// second record.
+    naming: std::collections::HashMap<*const crate::store::Attrs, Naming>,
+    naming_subject: Option<String>,
 }
 
+/// A record, and its members that name the subject ([`crate::policy::naming`]).
+type Naming = (std::rc::Weak<crate::store::Attrs>, std::rc::Rc<crate::store::Attrs>);
+
 impl AncestorMemo {
+    /// What names `p` in `record`, found once for each record and subject.
+    fn naming(&mut self, record: &std::rc::Rc<crate::store::Attrs>, p: &Principal) -> std::rc::Rc<crate::store::Attrs> {
+        if self.naming_subject != p.subject {
+            self.naming.clear();
+            self.naming_subject = p.subject.clone();
+        }
+        let (_, named) = self.naming.entry(std::rc::Rc::as_ptr(record)).or_insert_with(|| {
+            (std::rc::Rc::downgrade(record), std::rc::Rc::new(crate::policy::naming(p, record.iter())))
+        });
+        named.clone()
+    }
+
+    /// `naming` ends with its record: a shared ancestor is read again for each row with a parent of its own.
+    fn forget_naming(&mut self, record: &std::rc::Rc<crate::store::Attrs>) {
+        self.naming.remove(&std::rc::Rc::as_ptr(record));
+    }
+
     fn answer(&self, path: &str, floor: u64, need: Need<'_>) -> Option<(u64, Ancestor)> {
         if let Some((stamp, entry)) = self.entries.get(path) {
             let answers = entry.record.is_some() || matches!(need, Need::Governance);
@@ -6732,12 +6782,18 @@ impl AncestorMemo {
         }
         if let Some((_, old)) = self.entries.remove(path) {
             self.record_bytes.give_back(old.bytes);
+            if let Some(record) = &old.record {
+                self.forget_naming(record);
+            }
         }
         if let Some(bound) = self.bound.filter(|b| self.record_bytes.bytes().saturating_add(entry.bytes) > *b) {
             self.note_all(bound);
         }
         if let Some(note) = self.notes.remove(path) {
             self.note_bytes.give_back(note_size(&note));
+            if let Governance::Anchor(cut) = &note.governance {
+                self.forget_naming(cut);
+            }
         }
         self.next += 1;
         self.record_bytes.add(entry.bytes);
@@ -6760,6 +6816,7 @@ impl AncestorMemo {
             }
         }
         self.record_bytes.clear();
+        self.naming.clear();
         if self.note_bytes.bytes() > bound {
             self.drop_notes();
         }
@@ -6773,6 +6830,7 @@ impl AncestorMemo {
     fn drop_held(&mut self) {
         self.entries.clear();
         self.record_bytes.clear();
+        self.naming.clear();
         self.drop_notes();
     }
 }
@@ -6783,6 +6841,26 @@ fn note_size(note: &Note) -> usize {
         Governance::Anchor(cut) => names + crate::store::row_parsed_size(cut),
         _ => names,
     }
+}
+
+/// The read verdict of an anchor's policy over its own record. Under an open memo a member list is read once,
+/// not once for each row below the anchor.
+fn anchor_admits_read(
+    policy: &crate::policy::ObjectPolicy,
+    owner: &str,
+    anchor: &std::rc::Rc<crate::store::Attrs>,
+    p: &Principal,
+) -> bool {
+    let named = if policy.read_names_a_property() { memoised_naming(anchor, p) } else { None };
+    policy.allows_read_ctx(p, owner, Some(named.as_deref().unwrap_or(anchor)))
+}
+
+/// What names `p` in a held record, kept by the open memo; `None` with none open.
+fn memoised_naming(
+    record: &std::rc::Rc<crate::store::Attrs>,
+    p: &Principal,
+) -> Option<std::rc::Rc<crate::store::Attrs>> {
+    ANCESTOR_MEMO.with(|m| m.borrow_mut().as_mut().map(|memo| memo.naming(record, p)))
 }
 
 /// The members of a marked anchor a verdict reads: its policy, its owner and what its policy names.
@@ -7402,6 +7480,8 @@ pub(crate) fn check_object_write(
     // so a PUT with N undeclared properties mints exactly ONE
     // `restact.policy` span for the whole call, not one per property.
     let mut object_write_allowed: Option<bool> = None;
+    // What names the caller for a `prop:` matcher, each list read once for all properties written.
+    let named = std::cell::OnceCell::new();
     // Ownership is fixed (ADR-0111 D1): `$owner` is still accepted on the wire,
     // but only as a no-op restatement. It is admitted when (1) the caller is the
     // object's current effective owner (an unowned object's owner is
@@ -7442,7 +7522,8 @@ pub(crate) fn check_object_write(
                 }
                 // F1: `owner` is the object's `$owner` (the writer, on a creating write).
                 let acl_owner = acl_owner_of(current, (pending_create || current.is_empty()).then_some(caller));
-                if !rule.admits_write(principal, &acl_owner, current) {
+                let named = named.get_or_init(|| crate::policy::naming(principal, current.iter()));
+                if !rule.admits_write(principal, &acl_owner, named) {
                     return Err(InvokeError::PropertyForbidden(format!("may not write property '{name}'")));
                 }
                 if rule.is_final() && current.contains_key(name) {
@@ -10036,6 +10117,197 @@ mod tests {
                 "bob read ws/g/k/c under an anchor narrowed to owner-only, judged by the stale memo: {memoised:?}"
             );
         }
+        /// Under a scope a list is compared once for each record and subject.
+        fn a_long_member_list_of_an_anchor_is_compared_once_in_a_scope() {
+            let names = |first: &str| {
+                let mut l = vec![first.to_string()];
+                l.extend((0..100).map(|i| format!("member-{i}")));
+                std::rc::Rc::new(crate::store::Attrs::from([("m".to_string(), serde_json::json!(l))]))
+            };
+            let (with_bob, with_carol) = (names("bob"), names("carol"));
+            let policy = crate::policy::ObjectPolicy { read: vec![Subject::Prop("m".into())], ..Default::default() };
+            let compares = || crate::policy::LIST_READS.with(std::cell::Cell::get);
+            let asks = [(&with_bob, bob(), true), (&with_carol, bob(), false), (&with_bob, carol(), false)];
+            let ask_all = || {
+                for (record, who, admitted) in &asks {
+                    for _ in 0..5 {
+                        assert_eq!(anchor_admits_read(&policy, "alice", record, who), *admitted, "{who:?}");
+                    }
+                }
+            };
+
+            let start = compares();
+            ask_all();
+            assert_eq!(compares() - start, 15, "control: no scope, no reuse");
+            let scope = AncestorMemoScope::open();
+            let start = compares();
+            ask_all();
+            assert_eq!(compares() - start, 3);
+            ancestor_memo_drop_held();
+            assert!(anchor_admits_read(&policy, "alice", &with_bob, &bob()));
+            assert_eq!(compares() - start, 4, "dropped with the records");
+            drop(scope);
+        }
+        /// Rows with a parent each read the shared holder and anchor again; what names the caller in the record
+        /// before goes with it, for a held record as for one cut to a note.
+        fn what_names_the_caller_is_held_for_no_more_than_the_held_records() {
+            for bound in [None, Some(1), Some(1 << 20)] {
+                let exec = thirty_by_member(true, false);
+                let anchor = policy_json(true, &["prop:m"], &["owner"], &["owner"]);
+                exec.ctx.store.put_attrs("ws/h", &listing_bob(true, Some(anchor))).expect("seed");
+                let scope = AncestorMemoScope::open();
+                with_memo(|m| m.bound = bound);
+                for i in 0..20 {
+                    let row = format!("ws/h/d{i}/r");
+                    seed(&exec, &row, "alice", &[("note", "n")]);
+                    let got = exec.ctx.read_object_checked(&row, &bob()).expect("no fault").expect("readable");
+                    assert_eq!(got.len(), 31, "{bound:?} {row}: {:?}", got.keys());
+                    with_memo(|m| {
+                        assert!(!m.naming.is_empty(), "{bound:?} {row}: control, the memo is used");
+                        let live = m.naming.values().filter(|(record, _)| record.strong_count() > 0).count();
+                        assert_eq!(live, m.naming.len(), "{bound:?} {row}: a map outlived its record");
+                    });
+                }
+                drop(scope);
+            }
+            // A record read again after it was cut to a note.
+            let anchor = policy_json(true, &["prop:m"], &["owner"], &["owner"]);
+            let read = || {
+                let record = std::rc::Rc::new(listing_bob(true, Some(anchor.clone())));
+                let (governance, policy) = Governance::of(&record, true);
+                Ancestor { governance, record: Some(record), policy, bytes: 0 }
+            };
+            let mut memo = AncestorMemo { bound: Some(1 << 20), ..Default::default() };
+            memo.keep("ws/h", read());
+            memo.note_all(1 << 20);
+            let (_, noted) = memo.answer("ws/h", 0, Need::Governance).expect("the note answers");
+            let Governance::Anchor(cut) = noted.governance else { panic!("the note keeps its anchor") };
+            assert!(memo.naming(&cut, &bob()).contains_key("m"));
+            assert_eq!(memo.naming.len(), 1, "control");
+            memo.keep("ws/h", read());
+            assert_eq!(memo.naming.len(), 0, "the note's map went with the note");
+        }
+        /// Thirty properties, each read and written by `prop:m`, under `ws/`.
+        fn thirty_by_member(inherit: bool, default: bool) -> WasmtimeExecutor {
+            let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+            let mut exec = WasmtimeExecutor::new(store).expect("executor");
+            exec.set_policy_inheritance(true);
+            for i in 0..30 {
+                let by = || Subject::Prop("m".into());
+                let mut pd = acl_pdef(&format!("p{i:02}"), PropScope::Instance, by(), by());
+                pd.inherit = inherit;
+                pd.default = default.then(|| serde_json::json!("d"));
+                exec.ctx.registry.insert("ws/", &format!("decl{i}"), verb_owned_by("alice", pd));
+            }
+            exec
+        }
+        /// alice's object with bob last in a long list, the thirty properties when `stored`, and `policy`.
+        fn listing_bob(stored: bool, policy: Option<String>) -> crate::store::Attrs {
+            let mut l: Vec<String> = (0..100).map(|i| format!("member-{i}")).collect();
+            l.push("bob".into());
+            let mut attrs = crate::store::Attrs::from([
+                ("$owner".to_string(), serde_json::json!("alice")),
+                ("m".to_string(), serde_json::json!(l)),
+            ]);
+            attrs.extend(policy.map(|p| ("$policy".to_string(), serde_json::json!(p))));
+            attrs.extend((0..30).filter(|_| stored).map(|i| (format!("p{i:02}"), serde_json::json!("v"))));
+            attrs
+        }
+        fn a_member_list_is_read_once_for_all_properties_of_one_object() {
+            let reads = || crate::policy::LIST_READS.with(std::cell::Cell::get);
+            for (inherit, stored) in [(false, true), (true, false)] {
+                let exec = thirty_by_member(inherit, true);
+                exec.ctx.store.put_attrs("ws/o", &listing_bob(stored, None)).expect("seed");
+                for (who, shown) in [(bob(), 31), (carol(), 1)] {
+                    let start = reads();
+                    let got = exec.ctx.read_object_checked("ws/o", &who).expect("no fault").expect("readable");
+                    assert_eq!(got.len(), shown, "stored={stored} {who:?}");
+                    assert_eq!(reads() - start, 1, "stored={stored} {who:?}");
+                }
+            }
+            // The write lists of one write.
+            let exec = thirty_by_member(false, false);
+            let current = listing_bob(true, Some(policy_json(false, &["public"], &["public"], &["owner"])));
+            let policy = crate::store::object_policy_from_attrs(&current);
+            assert!(policy.allows_write_ctx(&carol(), "alice", None), "control: the object policy admits both");
+            let incoming: crate::store::Attrs = (0..30).map(|i| (format!("p{i:02}"), serde_json::json!("w"))).collect();
+            for (who, admitted) in [(bob(), true), (carol(), false)] {
+                let effective = exec.ctx.effective_object_policy("ws/o", &current);
+                let start = reads();
+                let r = check_object_write(
+                    &exec.ctx.registry,
+                    "ws/o",
+                    &who,
+                    &current,
+                    &incoming,
+                    &effective,
+                    WriteFlags::default(),
+                );
+                assert_eq!(r.is_ok(), admitted, "{who:?}: {r:?}");
+                assert_eq!(reads() - start, 1, "{who:?}");
+            }
+        }
+        fn a_member_list_of_a_holder_is_read_once_for_all_inherited_properties() {
+            let exec = thirty_by_member(true, false);
+            let reads = || crate::policy::LIST_READS.with(std::cell::Cell::get);
+            let mut holder = listing_bob(true, None);
+            holder.extend(["s0", "s1"].map(|n| (n.to_string(), serde_json::json!(["dave"]))));
+            exec.ctx.store.put_attrs("ws/h", &holder).expect("seed");
+            for row in ["ws/h/a", "ws/h/b"] {
+                seed(&exec, row, "alice", &[("note", "n")]);
+            }
+            let own = policy_json(false, &["prop:m"], &["owner"], &["owner"]);
+            for (who, shown, own) in
+                [(bob(), 31, None), (carol(), 1, None), (bob(), 31, Some(&own)), (carol(), 1, Some(&own))]
+            {
+                let mut stored = holder.clone();
+                stored.extend(own.map(|p| ("$policy".to_string(), serde_json::json!(p))));
+                exec.ctx.store.put_attrs("ws/h", &stored).expect("seed");
+                let scope = AncestorMemoScope::open();
+                let start = reads();
+                for row in ["ws/h/a", "ws/h/b"] {
+                    let got = exec.ctx.read_object_checked(row, &who).expect("no fault").expect("readable");
+                    assert_eq!(got.len(), shown, "{row} {who:?} {own:?}: {:?}", got.keys());
+                }
+                assert_eq!(reads() - start, 3, "{who:?} {own:?}: the holder's three lists, once for both rows");
+                drop(scope);
+            }
+            // The holder's own policy refuses whom a property's public rule admits.
+            let mut open = acl_pdef("open", PropScope::Instance, Subject::Public, Subject::Public);
+            open.inherit = true;
+            exec.ctx.registry.insert("ws/", "decl-open", verb_owned_by("alice", open));
+            let mut stored = holder.clone();
+            stored.insert("$policy".into(), serde_json::json!(own));
+            stored.insert("open".into(), serde_json::json!("v"));
+            exec.ctx.store.put_attrs("ws/h", &stored).expect("seed");
+            for (who, shown) in [(bob(), true), (carol(), false)] {
+                let _scope = AncestorMemoScope::open();
+                let got = exec.ctx.read_object_checked("ws/h/a", &who).expect("no fault").expect("readable");
+                assert_eq!(got.contains_key("open"), shown, "{who:?}: {:?}", got.keys());
+            }
+            exec.ctx.store.put_attrs("ws/h", &holder).expect("seed");
+            // A buffered holder is judged by its buffer, not by what the memo kept of the stored record.
+            let _scope = AncestorMemoScope::open();
+            let get = |foreign: &ForeignBufs| {
+                exec.ctx
+                    .object_get_at_checked("ws/h/a", "p00", &bob(), Held { foreign, deleted_bound: None })
+                    .expect("no fault")
+            };
+            let none = ForeignBufs::new();
+            assert_eq!(get(&none), Some(serde_json::json!("v")), "control: the stored list names bob");
+            let mut attrs = holder.clone();
+            attrs.insert("m".into(), serde_json::json!(["dave"]));
+            let buffer = ForeignBuf {
+                attrs,
+                stored: holder.clone(),
+                wrote: HashSet::from(["m".to_string()]),
+                pending_create: false,
+                ancestry_checked: None,
+                deleted: false,
+            };
+            assert_eq!(get(&ForeignBufs::from([("ws/h".to_string(), buffer)])), None);
+            assert_eq!(get(&none), Some(serde_json::json!("v")));
+        }
         /// A holder read fresh is judged by an anchor read after it, not by one memoised for an earlier
         /// row. The holder's own gate walks to the anchor, and that walk starts above the holder's stamp.
         /// The row has its own `$policy`, so only the inherit walk touches ancestors.
@@ -10074,6 +10346,10 @@ mod tests {
             store_fault_on_a_mount_slot_fails_the_inherit_walk_closed,
             a_later_row_is_not_judged_by_an_anchor_memoised_for_an_earlier_row,
             a_holder_read_fresh_is_not_judged_by_an_anchor_memoised_earlier,
+            a_long_member_list_of_an_anchor_is_compared_once_in_a_scope,
+            what_names_the_caller_is_held_for_no_more_than_the_held_records,
+            a_member_list_is_read_once_for_all_properties_of_one_object,
+            a_member_list_of_a_holder_is_read_once_for_all_inherited_properties,
         );
     }
 

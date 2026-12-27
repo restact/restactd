@@ -455,8 +455,8 @@ impl Subject {
 
     /// Does this matcher admit `p`, given the concrete object's instance
     /// attribute map (ADR-0042)? `prop:<name>` admits a principal whose subject
-    /// equals the instance's stored value for `<name>` — exact match, single
-    /// value. Missing attribute, anonymous principal, or no instance context
+    /// the instance's stored value for `<name>` names (`named_subjects`, exact
+    /// match). Missing attribute, anonymous principal, or no instance context
     /// (`attrs: None`) → no match (fail closed).
     pub fn matches_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         match self {
@@ -471,7 +471,7 @@ impl Subject {
             Subject::Scope(s) => p.scopes.iter().any(|x| x == s),
             Subject::Claim(k, v) => p.claims.get(k).map(|x| x == v).unwrap_or(false),
             Subject::Prop(n) => match (&p.subject, attrs.and_then(|a| a.get(n))) {
-                (Some(s), Some(v)) => s == v,
+                (Some(s), Some(v)) => names_subject(v, s),
                 _ => false,
             },
             // `readers:` is evaluated only by `matches_verb` (verb policy,
@@ -479,6 +479,40 @@ impl Subject {
             Subject::Readers(_) | Subject::Never(_) => false,
         }
     }
+}
+
+/// The subjects the value of a `prop:` property names (ADR-0042): a string names one, a list names each of
+/// its strings, anything else nobody. No matcher is read out of a value, and `anonymous` names nobody.
+fn named_subjects(value: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
+    items.iter().filter_map(serde_json::Value::as_str).filter(|s| *s != "anonymous")
+}
+
+fn names_subject(value: &serde_json::Value, subject: &str) -> bool {
+    #[cfg(test)]
+    if value.is_array() {
+        LIST_READS.with(|c| c.set(c.get() + 1));
+    }
+    named_subjects(value).any(|x| x == subject)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lists compared with a subject on this thread.
+    pub(crate) static LIST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The `members` that name `p`, each as that one name. A `prop:` matcher answers from it as from the record, so
+/// one long list is read once however many rules name it.
+pub(crate) fn naming<'a>(
+    p: &Principal,
+    members: impl Iterator<Item = (&'a String, &'a serde_json::Value)>,
+) -> crate::store::Attrs {
+    let Some(subject) = p.subject.as_deref() else { return Default::default() };
+    members
+        .filter(|(_, value)| names_subject(value, subject))
+        .map(|(name, _)| (name.clone(), serde_json::Value::from(subject)))
+        .collect()
 }
 
 /// A `prop:` matcher argument must be a plain property name (the dataProperty
@@ -498,9 +532,16 @@ fn is_valid_prop_matcher_name(name: &str) -> bool {
 /// single wire encoding of the matcher vocabulary, shared by verb policy
 /// ([`Policy`]), per-property ACLs ([`PropAcl`]), and object [`ObjectPolicy`].
 /// Callers that treat an *empty* persisted list as "use the default" must apply
-/// that rule themselves — this preserves an explicit empty list verbatim.
+/// that rule themselves — this preserves an explicit empty list verbatim. A repeated matcher is kept once, so
+/// a member list it names is compared once.
 pub fn parse_subjects(tokens: &[String]) -> Vec<Subject> {
-    tokens.iter().map(|s| Subject::parse(s)).collect()
+    let mut subjects: Vec<Subject> = Vec::with_capacity(tokens.len());
+    for s in tokens.iter().map(|s| Subject::parse(s)) {
+        if !subjects.contains(&s) {
+            subjects.push(s);
+        }
+    }
+    subjects
 }
 
 /// [`parse_subjects`] for a persisted VERB policy: additionally recognizes the
@@ -820,6 +861,10 @@ impl ObjectPolicy {
     pub fn allows_read_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
+    /// Whether a read verdict asks the record for a `prop:` name.
+    pub(crate) fn read_names_a_property(&self) -> bool {
+        self.read.iter().any(|s| matches!(s, Subject::Prop(_)))
+    }
     pub fn allows_write_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
@@ -890,7 +935,10 @@ pub(crate) struct Publishing {
 impl PublishList {
     /// Does an entry admit `who`, where `owner` and `attrs` are the governing record's (ADR-0223 D2 to D6)?
     pub(crate) fn admits(&self, who: &Publishing, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
-        let principal = |m: &Subject| m.matches_ctx(&who.principal, owner, attrs);
+        // Each list a `prop:` name asks for is read once, however many entries name it.
+        let asked: std::collections::BTreeSet<&str> = self.named_properties().collect();
+        let named = attrs.map(|a| naming(&who.principal, asked.into_iter().filter_map(|name| a.get_key_value(name))));
+        let principal = |m: &Subject| m.matches_ctx(&who.principal, owner, named.as_ref());
         self.publishers.iter().any(|entry| match entry {
             Publisher::Principal(m) => principal(m),
             Publisher::Code { author, verb, principal: runs_as } => {
@@ -902,6 +950,15 @@ impl PublishList {
                     && verb.as_ref().is_none_or(|v| *v == who.route)
                     && runs_as.as_ref().is_none_or(principal)
             }
+        })
+    }
+
+    /// The properties its `prop:` matchers name, those that narrow a code entry included.
+    pub(crate) fn named_properties(&self) -> impl Iterator<Item = &str> {
+        self.publishers.iter().filter_map(|entry| match entry {
+            Publisher::Principal(Subject::Prop(name))
+            | Publisher::Code { principal: Some(Subject::Prop(name)), .. } => Some(name.as_str()),
+            _ => None,
         })
     }
 
@@ -1046,7 +1103,7 @@ fn publish_entry(item: &serde_json::Value) -> Result<(PublishEntry, Publisher), 
 
 /// One normalized principal class for the accessor read-boundary comparison: what a matcher
 /// admits, independent of any concrete caller.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ReadAtom {
     Everyone,
     Anon,
@@ -1059,11 +1116,11 @@ pub(crate) enum ReadAtom {
 
 /// Normalize a matcher list to atoms. `readers:` and `never` match no one here, `owner` is the
 /// anonymous principal only for the anonymous owner (as `matches_ctx`), and `prop:` resolves
-/// against `attrs` to a named subject, or nothing.
+/// against `attrs` to every subject the value names.
 pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate::store::Attrs>) -> Vec<ReadAtom> {
-    subjects
-        .iter()
-        .filter_map(|s| match s {
+    let mut atoms = Vec::with_capacity(subjects.len());
+    for s in subjects {
+        let one = match s {
             Subject::Public => Some(ReadAtom::Everyone),
             Subject::Owner if owner == "anonymous" => Some(ReadAtom::Anon),
             Subject::Owner => Some(ReadAtom::Sub(owner.to_string())),
@@ -1072,13 +1129,18 @@ pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate
             Subject::Group(v) => Some(ReadAtom::Group(v.clone())),
             Subject::Scope(v) => Some(ReadAtom::Scope(v.clone())),
             Subject::Claim(k, v) => Some(ReadAtom::Claim(k.clone(), v.clone())),
-            Subject::Prop(n) => match attrs.and_then(|a| a.get(n)).and_then(serde_json::Value::as_str) {
-                Some(v) if v != "anonymous" => Some(ReadAtom::Sub(v.to_string())),
-                _ => None,
-            },
+            Subject::Prop(n) => {
+                let named = attrs.and_then(|a| a.get(n)).into_iter().flat_map(named_subjects);
+                // A repeated name is dropped before it is copied.
+                let mut seen = std::collections::HashSet::new();
+                atoms.extend(named.filter(|v| seen.insert(*v)).map(|v| ReadAtom::Sub(v.to_string())));
+                None
+            }
             Subject::Readers(_) | Subject::Never(_) => None,
-        })
-        .collect()
+        };
+        atoms.extend(one);
+    }
+    atoms
 }
 
 /// The read policy an object had at the instant it was deleted, as principal-independent atoms
@@ -1191,7 +1253,12 @@ pub(crate) fn read_gap(r: &[ReadAtom], e: &[ReadAtom], anonymous_only: bool) -> 
         let r_anon = r.iter().any(|a| matches!(a, ReadAtom::Everyone | ReadAtom::Anon));
         return r_anon && !e_all && !e.contains(&ReadAtom::Anon);
     }
-    !e_all && r.iter().any(|a| !e.contains(a))
+    if e_all {
+        return false;
+    }
+    // Both sides may hold a whole member list.
+    let e: std::collections::HashSet<&ReadAtom> = e.iter().collect();
+    r.iter().any(|a| !e.contains(a))
 }
 
 #[cfg(test)]
@@ -1383,6 +1450,65 @@ mod tests {
     }
 
     #[test]
+    fn a_publish_list_reads_a_member_list_once_however_many_entries_name_it() {
+        use serde_json::json;
+        let mut entries = vec![json!("prop:members"); MAX_PUBLISH_ENTRIES - 1];
+        entries.push(json!({ "code": "owner", "principal": "prop:members" }));
+        let list = PublishList::from_value(&json!(entries)).unwrap();
+        let attrs = [("members".to_string(), json!(["bob", "erin"]))].into_iter().collect();
+        for (name, admitted) in [("erin", true), ("carol", false)] {
+            let who = Publishing {
+                principal: principal(Some(name), &[], &[], &[]),
+                verb_owner: "alice".into(),
+                owner_written: true,
+                route: "rooms/{id}:say".into(),
+            };
+            let start = LIST_READS.with(std::cell::Cell::get);
+            assert_eq!(list.admits(&who, "alice", Some(&attrs)), admitted, "{name}");
+            assert_eq!(LIST_READS.with(std::cell::Cell::get) - start, 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn prop_matcher_admits_each_text_element_of_a_list() {
+        use serde_json::json;
+        let m = Subject::Prop("members".to_string());
+        let with = |v: serde_json::Value| -> crate::store::Attrs { [("members".to_string(), v)].into_iter().collect() };
+        let user = |s: &str| principal(Some(s), &[], &[], &[]);
+        let list = with(json!(["bob", 5, ["carol"], {"dan": 1}, "anonymous", "group:team", "erin"]));
+
+        for name in ["bob", "erin", "group:team"] {
+            assert!(m.matches_ctx(&user(name), "alice", Some(&list)), "{name} is a text element");
+        }
+        for name in ["carol", "dan", "5", "team"] {
+            assert!(!m.matches_ctx(&user(name), "alice", Some(&list)), "{name} is not a text element");
+        }
+        // An element is a subject, never a matcher, and an anonymous caller never matches.
+        let member = principal_with_groups(Some("frank"), &["team"]);
+        assert!(!m.matches_ctx(&member, "alice", Some(&list)));
+        assert!(!m.matches_ctx(&anon(), "alice", Some(&list)));
+        assert!(!m.matches_ctx(&user("bob"), "alice", None));
+        for value in [json!([]), json!({"bob": "bob"}), json!(5), json!(true)] {
+            assert!(!m.matches_ctx(&user("bob"), "alice", Some(&with(value.clone()))), "{value} names nobody");
+        }
+
+        let attrs = with(json!(["carol", "bob"]));
+        let rule = ObjectPolicy { read: vec![m.clone()], write: vec![m.clone()], delete: vec![m.clone()] };
+        let prop = PropAcl { read: vec![m.clone()], write: vec![m] };
+        for (name, admitted) in [("bob", true), ("carol", true), ("dan", false)] {
+            let p = user(name);
+            let got = [
+                rule.allows_read_ctx(&p, "alice", Some(&attrs)),
+                rule.allows_write_ctx(&p, "alice", Some(&attrs)),
+                rule.allows_delete_ctx(&p, "alice", Some(&attrs)),
+                prop.allows_read_ctx(&p, "alice", Some(&attrs)),
+                prop.allows_write_ctx(&p, "alice", Some(&attrs)),
+            ];
+            assert_eq!(got, [admitted; 5], "{name}: read, write, delete, property read, property write");
+        }
+    }
+
+    #[test]
     fn prop_matcher_parsing_context_and_acls() {
         use std::collections::BTreeMap;
         assert_eq!(Subject::parse("prop:for"), Subject::Prop("for".to_string()));
@@ -1408,7 +1534,7 @@ mod tests {
         assert!(!m.matches_ctx(&bob, "alice", Some(&BTreeMap::new())));
         // No instance context (the context-free `matches`) → no match.
         assert!(!m.matches(&bob, "alice"));
-        // Exact, single-value match only: a list-ish value is not split.
+        // A text value is one subject: it is not split.
         let mut multi = BTreeMap::new();
         multi.insert("for".to_string(), serde_json::Value::from("bob,carol".to_string()));
         assert!(!m.matches_ctx(&bob, "alice", Some(&multi)));
@@ -1606,6 +1732,27 @@ mod read_gap_tests {
     }
     fn atoms(subjects: &[Subject], owner: &str) -> Vec<ReadAtom> {
         read_atoms(subjects, owner, None)
+    }
+
+    #[test]
+    fn read_atoms_names_each_text_element_of_a_list() {
+        let p = [Subject::Prop(s("members"))];
+        let a = attrs(&[("members", serde_json::json!(["bob", 7, ["dan"], "anonymous", "group:team"]))]);
+        assert_eq!(read_atoms(&p, "alice", Some(&a)), vec![Sub(s("bob")), Sub(s("group:team"))]);
+    }
+
+    #[test]
+    fn a_repeated_matcher_or_name_counts_once() {
+        let words = |w: &[&str]| w.iter().map(|x| s(x)).collect::<Vec<_>>();
+        assert_eq!(
+            parse_subjects(&words(&["prop:m", "owner", "prop:m", "owner"])),
+            vec![Subject::Prop(s("m")), Subject::Owner]
+        );
+        let a = attrs(&[("m", serde_json::json!(["bob", "", "bob", "", "eve"]))]);
+        assert_eq!(
+            read_atoms(&[Subject::Prop(s("m"))], "alice", Some(&a)),
+            vec![Sub(s("bob")), Sub(s("")), Sub(s("eve"))]
+        );
     }
 
     #[test]
