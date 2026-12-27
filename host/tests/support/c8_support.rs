@@ -279,6 +279,17 @@ fn deploy_js_query(
     r.status
 }
 
+/// Stores the secret `name` as the bearer's subject: its value, for the use of `connector` alone.
+pub fn put_secret(base: &str, bearer: &str, name: &str, value: &str, connector: &str) {
+    let r = send(
+        "PUT",
+        &format!("{base}/secrets/{name}"),
+        &[("Authorization", &format!("Bearer {bearer}")), ("Content-Type", "application/json")],
+        Some(&serde_json::json!({ "value": value, "connectors": [connector] }).to_string()),
+    );
+    assert_eq!(r.status, 201, "harness: PUT of the secret {name} refused: {}", r.body);
+}
+
 /// Deploy a JS verb as `bearer` (a non-anonymous caller is required on an
 /// auth-configured host). Returns the status.
 // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
