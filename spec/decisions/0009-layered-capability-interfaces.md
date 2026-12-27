@@ -18,7 +18,7 @@ rich API into the core would make the spec heavy and every host implement everyt
 Host capabilities are **layered WIT interfaces** a verb declares (deny-by-default) and a host
 grants per policy:
 
-- **minimal** — `log`, plus the ambient `identity` capability
+- **minimal** — `log` and `api-root` ([ADR-0204](0204-api-root-is-act.md) D4), plus the ambient `identity` capability
   ([ADR-0027](0027-caller-identity-capability.md)).
 - **world** — the object-graph API for environment-grade use, realized as the `object`
   ([ADR-0023](0023-object-data-capability.md)), `event`

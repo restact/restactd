@@ -587,29 +587,28 @@ async fn http_verb_openapi_redirects_and_parameters_cases() {
     );
 }
 
-// ---- relative Location and the API root (ADR-0161) -------------------------------
+// ---- relative Location (ADR-0161) and the API root (ADR-0204) -------------------------------
 
 #[test]
-fn both_new_tokens_are_advertised_exactly_when_verb_http_handler_is() {
+fn relative_location_follows_verb_http_handler_and_host_api_root_is_always_advertised() {
     let on = state_with(Some(HttpVerbsConfig::for_test(&["x-a"], &[], false)));
-    let svc = crate::discovery::service_config_json(&on);
-    let f = names(&svc["features"]);
-    for tok in ["verb-http-handler", "verb-relative-location", "request-api-root"] {
-        assert!(f.contains(&tok.to_string()), "{tok} is advertised with the switch on: {f:?}");
-    }
     let off = state_with(None);
-    let f = names(&crate::discovery::service_config_json(&off)["features"]);
-    for tok in ["verb-http-handler", "verb-relative-location", "request-api-root"] {
-        assert!(!f.contains(&tok.to_string()), "{tok} is not advertised with the switch off: {f:?}");
+    for (switch, st) in [("on", &on), ("off", &off)] {
+        let f = names(&crate::discovery::service_config_json(st)["features"]);
+        assert!(f.contains(&"host-api-root".to_string()), "host-api-root with the switch {switch}: {f:?}");
+        assert!(!f.contains(&"request-api-root".to_string()), "request-api-root with the switch {switch}: {f:?}");
+        for tok in ["verb-http-handler", "verb-relative-location"] {
+            assert_eq!(f.contains(&tok.to_string()), switch == "on", "{tok} with the switch {switch}: {f:?}");
+        }
     }
 }
 
-/// The schema's feature enum is strict; a token the host advertises must be in it. Adding the two
-/// tokens to `$defs/featureToken` needs a maintainer's approval (the x-restact schema is a standard).
+/// The schema's feature enum is strict; a token the host advertises must be in it.
 #[test]
-fn the_x_restact_schema_lists_both_new_tokens() {
+fn the_x_restact_schema_lists_host_api_root_and_not_request_api_root() {
     let tokens = names(&schema()["$defs"]["featureToken"]["enum"]);
-    for tok in ["verb-relative-location", "request-api-root"] {
+    for tok in ["verb-relative-location", "host-api-root"] {
         assert!(tokens.contains(&tok.to_string()), "{tok} is missing from the featureToken enum");
     }
+    assert!(!tokens.contains(&"request-api-root".to_string()), "request-api-root is in the featureToken enum");
 }
