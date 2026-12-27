@@ -2063,13 +2063,15 @@ async fn upload_module_inner(
     };
     match result {
         Ok((info, advisory, extras)) => {
+            let mut warnings = extras.warnings;
+            warnings.extend(untrusted_author_warning(&state, &p.verb));
             let created = CreatedVerb {
                 verb: &p.verb,
                 kind,
                 info,
                 grants: extras.grants,
                 http: extras.http,
-                warnings: extras.warnings,
+                warnings,
                 stated_grants,
                 overriding: false,
                 llm_offered,
@@ -2116,6 +2118,24 @@ struct CreatedVerb<'a> {
     source_len: usize,
     stated_fuel: Option<u64>,
     effective_fuel: u64,
+}
+
+/// The `warnings` entry for a stored verb that this server refuses to run as a signed-in caller other than its owner,
+/// or as any, when somebody else saved the code (ADR-0227 D7).
+fn untrusted_author_warning(state: &AppState, route: &str) -> Option<String> {
+    let trusted = state.exec.trusted_authors()?;
+    let verb = state.exec.verb_info(route)?;
+    if !verb.refused_to_others(trusted) {
+        return None;
+    }
+    let text = if verb.code_writer == crate::registry::CodeWriter::NotOwner {
+        "this verb runs with its caller's authority, and this server refuses that for every signed-in caller, the \
+         verb's owner included, because its owner did not save this code; its owner must save it again"
+    } else {
+        "this verb runs with its caller's authority, and this server refuses that for signed-in callers other than you; \
+         deploy it with runs_as=owner, or without object, compose, event and llm"
+    };
+    Some(text.to_string())
 }
 
 /// The `201` for a created definition: its body, `Location` and `Restact-Warning`.
@@ -2808,7 +2828,7 @@ fn save_override(
         info: saved.info,
         grants: saved.grants,
         http: saved.http,
-        warnings: Vec::new(),
+        warnings: untrusted_author_warning(state, route).into_iter().collect(),
         stated_grants: Default::default(),
         overriding: true,
         llm_offered: WriteRules::from_state(state).llm_offered(),

@@ -96,6 +96,17 @@ pub(crate) fn held_grants(rec: &crate::store::DeploymentRecord) -> crate::regist
     }
 }
 
+/// What `rec` is granted of the gated interfaces that act with a caller's authority (ADR-0205).
+pub(crate) fn effective_grants(rec: &crate::store::DeploymentRecord) -> ScriptGrants {
+    ScriptGrants {
+        compose: rec.granted_compose && declares_compose(&rec.imports),
+        object: rec.granted_data && declares_data(&rec.imports),
+        event: super::effective_event_grant(rec.kind, rec.granted_event && declares_event(&rec.imports)),
+        // Never effective for a function (ADR-0095 D4), though the record holds the declared grant.
+        llm: super::effective_llm_grant(rec.kind, &rec.imports, rec.granted_llm),
+    }
+}
+
 /// Is this one import the HTTP `request` or `response` interface?
 pub(crate) fn is_http_import(import: &str) -> bool {
     is_interface(import, "rest-act:plugin/request") || is_interface(import, "rest-act:plugin/response")

@@ -501,6 +501,9 @@ pub(crate) struct ExecCtx {
     /// `RESTACT_CREATION_ALLOW` (ADR-0085 D8): who may create where no anchor governs; `None` is no limit. An
     /// isolation worker reads the same variable.
     creation_allow: Option<Vec<crate::policy::Subject>>,
+    /// `RESTACT_TRUSTED_AUTHORS` (ADR-0227): whose verbs may run with another caller's authority; `None` is no limit.
+    /// An isolation worker reads the same variable.
+    trusted_authors: Option<crate::policy::TrustedAuthors>,
     /// The ancestor-creation guard (restact#292): computed once by the server from
     /// `auth && (coupled binding || policy inheritance)` and handed to every isolation worker
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
@@ -7237,6 +7240,8 @@ fn passes_invoker(caller: &Principal, invoker: &Principal, callee: &DeployedVerb
 const LENT_NOT_OWNER_DETAIL: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; this lasts until its owner saves the code again";
 const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; this lasts until its owner saves the code again with their own credential";
 const LENT_REACH_DETAIL: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it";
+/// The detail of a call ADR-0227 refuses: no route and no principal, as above.
+const UNTRUSTED_AUTHOR_DETAIL: &str = "a verb in this request would run with the authority of someone who did not save its code, and this server allows that only for authors its operator trusts";
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
 #[derive(Clone)]
@@ -7526,6 +7531,14 @@ fn invoke_core_resolved(
             delegation_refusal.lock_safe().record(code, detail);
             return Err(InvokeError::Refused { code: code.to_string(), detail: detail.to_string() });
         }
+    }
+
+    // The operator's trusted authors (ADR-0227 D4): after the checks above and before the switch, over what the callee
+    // was granted. A hook's root runs as its registrant.
+    if !caller.hook_root
+        && !crate::policy::trusted_author_admits(ctx.trusted_authors.as_ref(), principal, &dv.author_facts())
+    {
+        return Err(InvokeError::Forbidden(UNTRUSTED_AUTHOR_DETAIL.to_string()));
     }
 
     // ADR-0084 rule 6, decided on the principal the calling frame runs as, so before this verb's own switch below.
@@ -9023,6 +9036,12 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub(crate) fn set_creation_allow(&mut self, list: Option<Vec<crate::policy::Subject>>) {
         self.ctx.creation_allow = list;
+    }
+
+    /// Test seam for `RESTACT_TRUSTED_AUTHORS`, without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_trusted_authors(&mut self, list: Option<crate::policy::TrustedAuthors>) {
+        self.ctx.trusted_authors = list;
     }
 
     /// Override the per-tenant fuel/calls quota caps (ADR-0089's deploy-metering
