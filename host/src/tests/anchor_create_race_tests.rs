@@ -267,7 +267,7 @@ pub(crate) fn nodes(tag: &str) -> Vec<Node> {
 }
 
 /// Every path below a root that a case with two writers locks.
-const LOCKED: [&str; 28] = [
+const LOCKED: [&str; 30] = [
     "o",
     "o/x",
     "o/x/d",
@@ -283,6 +283,8 @@ const LOCKED: [&str; 28] = [
     "x/m/d",
     "x/m",
     "a",
+    "a/f",
+    "a/f/n",
     "a/kid",
     "a/n",
     "a/n/kid",
