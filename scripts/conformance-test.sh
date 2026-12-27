@@ -426,7 +426,7 @@ webhook_leg() {
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
   RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS,AUTHZ/DELEG-SECRET' RESTACT_CONFORMANCE_NO_SETUP=1 \
     RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
-    CONF_REQUIRE=webhook-verification,secrets-management conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
+    CONF_REQUIRE=webhook-verification,secrets-management,object-policy-inheritance,ancestor-creation-guard,inherited-matcher conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
   for id in OPT/SECRETS-CRUD OPT/SECRETS-MERGE OPT/SECRETS-REFUSED-BODY OPT/SECRETS-NAMES OPT/SECRETS-METHODS \
@@ -434,10 +434,12 @@ webhook_leg() {
       OPT/SECRETS-CREATE-AUTHORITY OPT/SECRETS-LATER-ANCHOR OPT/SECRETS-OBJECT-APART OPT/SECRETS-PRECONDITION \
       OPT/SECRETS-PRECONDITION-NONREADER OPT/SECRETS-HIDDEN OPT/SECRETS-CREDENTIALS OPT/SECRETS-SUBTOKEN \
       OPT/SECRETS-LIST OPT/SECRETS-UNLISTED OPT/SECRETS-FACET OPT/SECRETS-CODE OPT/SECRETS-NO-HOOK \
-      OPT/SECRETS-LISTS-CONNECTORS OPT/SECRETS-LISTS-VERIFIERS OPT/SECRETS-BIND-WEBHOOK OPT/SECRETS-VALUE-HIDDEN \
+      OPT/SECRETS-LISTS-CONNECTORS OPT/SECRETS-LISTS-VERIFIERS OPT/SECRETS-BIND-WEBHOOK OPT/SECRETS-INHERITED-USE \
+      OPT/SECRETS-VALUE-HIDDEN \
       AUTHZ/DELEG-SECRET-VALUE; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
   done
+  if grep -E '^ +PASS (OPT/SECRETS|AUTHZ/DELEG-SECRET)[^ ]* .*not advertised' "$out"; then echo "FAIL ($label webhook): a secrets check left a part out for want of a feature"; RC=1; fi
   if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 6 ]; then echo "FAIL ($label webhook): all six OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
   grep -E '^(fatal|error)' "$out" || true
   rm -f "$out"

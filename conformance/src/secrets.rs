@@ -2,7 +2,7 @@
 //! and that no code, listing or answer reaches its value.
 //!
 //! Each check makes its names under a prefix of its own and deletes them. Every request goes through [`Vault::send`], which
-//! fails the check when a value it planted is in any header field or body. The checks need `RESTACT_TOKEN_ALICE` and
+//! fails the check when a planted value, or an end of one, is in any header field or body. The checks need `RESTACT_TOKEN_ALICE` and
 //! `RESTACT_TOKEN_BOB`, for the subjects `alice` and `bob`; `OPT/SECRETS-ABSENT` needs neither. Not driven here, since the suite cannot
 //! set it up over HTTP: the binding of a connector, a backend that fails, and what an operator's reset or reown does.
 
@@ -45,6 +45,7 @@ const IDS: &[&str] = &[
     "OPT/SECRETS-LISTS-CONNECTORS",
     "OPT/SECRETS-LISTS-VERIFIERS",
     "OPT/SECRETS-BIND-WEBHOOK",
+    "OPT/SECRETS-INHERITED-USE",
     "OPT/SECRETS-VALUE-HIDDEN",
     "AUTHZ/DELEG-SECRET-VALUE",
 ];
@@ -58,7 +59,6 @@ struct Vault<'a> {
     base: String,
     ah: &'a str,
     bh: &'a str,
-    planted: RefCell<Vec<String>>,
     secrets: RefCell<BTreeSet<String>>,
     objects: RefCell<Vec<(String, String)>>,
     verbs: RefCell<Vec<(String, String)>>,
@@ -72,7 +72,6 @@ fn in_vault<T>(c: &Client, ah: &str, bh: &str, check: impl FnOnce(&Vault) -> Res
         base: format!("confsec{}", run_uid()),
         ah,
         bh,
-        planted: RefCell::default(),
         secrets: RefCell::default(),
         objects: RefCell::default(),
         verbs: RefCell::default(),
@@ -101,9 +100,7 @@ impl Vault<'_> {
     /// A value no answer may hold from now on.
     fn value(&self) -> String {
         self.count.set(self.count.get() + 1);
-        let v = format!("sk-planted-{}-{:04}-{}", self.base, self.count.get(), "z9".repeat(8));
-        self.planted.borrow_mut().push(v.clone());
-        v
+        format!("sk-planted-{}-{:04}-{}", self.base, self.count.get(), "z9".repeat(8))
     }
 
     /// `path` is sent as written. No `auth` is the anonymous caller.
@@ -123,20 +120,8 @@ impl Vault<'_> {
         let mut h: Vec<(&str, &str)> = auth.map(|a| ("authorization", a)).into_iter().collect();
         h.extend_from_slice(extra);
         let r = self.c.send(method, path, &h, body.map(str::as_bytes))?;
-        self.holds_no_value(&r).map_err(|e| format!("{method} {}: {e}", path.split('?').next().unwrap_or(path)))?;
+        holds_no_value(&r).map_err(|e| format!("{method} {}: {e}", path.split('?').next().unwrap_or(path)))?;
         Ok(r)
-    }
-
-    fn holds_no_value(&self, r: &Resp) -> Result<(), String> {
-        for value in self.planted.borrow().iter() {
-            if r.body.contains(value) {
-                return Err(format!("the body of the {} holds the secret value", r.status));
-            }
-            if let Some((name, _)) = r.headers.iter().find(|(_, v)| v.contains(value)) {
-                return Err(format!("the {name} field of the {} holds the secret value", r.status));
-            }
-        }
-        Ok(())
     }
 
     fn at(
@@ -204,7 +189,7 @@ impl Vault<'_> {
     fn deploy(&self, auth: &str, route: &str, params: &str, src: &str) -> Result<Resp, String> {
         self.verbs.borrow_mut().push((auth.to_string(), route.to_string()));
         let r = deploy_kind(&self.c, auth, route, "action", params, src.as_bytes())?;
-        self.holds_no_value(&r).map_err(|e| format!("a deployment: {e}"))?;
+        holds_no_value(&r).map_err(|e| format!("a deployment: {e}"))?;
         Ok(r)
     }
 
@@ -231,6 +216,19 @@ impl Vault<'_> {
             Some(part) => Err(format!("{what}: the answer tells whether the secret exists: {part}")),
             None => Ok(()),
         }
+    }
+}
+
+/// `r` holds no value of [`Vault::value`]. A parser's message quotes some ten characters of what it was given, so either end of
+/// a value counts as the value.
+fn holds_no_value(r: &Resp) -> Result<(), String> {
+    let quotes = |text: &str| text.contains("sk-planted") || text.contains("z9z9z9");
+    if quotes(&r.body) {
+        return Err(format!("the body of the {} holds the secret value, or a part of it", r.status));
+    }
+    match r.headers.iter().find(|(_, v)| quotes(v)) {
+        Some((name, _)) => Err(format!("the {name} field of the {} holds the secret value, or a part of it", r.status)),
+        None => Ok(()),
     }
 }
 
@@ -294,6 +292,8 @@ fn shared(lists: &[&str]) -> Value {
 /// A server without the token answers `404` at the root and below it, so a value sent there by mistake is stored nowhere.
 pub(crate) fn absent_check(r: &mut Runner) {
     let has = r.features.contains(TOKEN);
+    let anonymous = r.anonymous;
+    let asked = Cell::new(false);
     r.run_cond("OPT/SECRETS-ABSENT", |c| {
         if has {
             return Ok(Some("secrets-management is advertised".into()));
@@ -307,8 +307,11 @@ pub(crate) fn absent_check(r: &mut Runner) {
                 let h: &[(&str, &str)] = if sends { &[JSON] } else { &[] };
                 let got = c.send(method, &path, h, sends.then_some(body.as_bytes()))?;
                 let what = format!("{method} {}", if path == "/secrets" { "/secrets" } else { "/secrets/<name>" });
-                if got.body.contains(&value) || got.headers.iter().any(|(_, v)| v.contains(&value)) {
-                    return Err(format!("{what}: the refusal holds the value"));
+                holds_no_value(&got).map_err(|e| format!("{what}: {e}"))?;
+                // A server may ask for a credential before it looks at the path, as it does for a write anywhere.
+                if anonymous && (sends || method == "DELETE") && got.status == 401 {
+                    asked.set(true);
+                    continue;
                 }
                 status(&got, 404).map_err(|e| format!("{what}: {e}"))?;
                 if method != "HEAD" && problem_code(&got) != "not-found" {
@@ -322,6 +325,12 @@ pub(crate) fn absent_check(r: &mut Runner) {
         }
         Ok(None)
     });
+    if asked.get() {
+        r.note_pass(
+            "OPT/SECRETS-ABSENT",
+            "a write with no credential is 401; set RESTACT_CONFORMANCE_TOKEN to see its 404",
+        );
+    }
 }
 
 /// Records every check of this module that needs tokens as skipped.
@@ -398,12 +407,19 @@ fn crud(v: &Vault) -> Result<(), String> {
         return Err("a name used again, with no value set, shows a version".into());
     }
     // What names a secret by its name and version must never find a later one, so a version is not used twice.
+    // The value is one and the same: a version that follows from it would let a reader or a writer test a guess at it.
     let mut seen = BTreeSet::from([first.version().map(String::from), second.version().map(String::from)]);
+    let value = json!({"value": v.value()});
     for _ in 0..3 {
-        let r = v.put(v.ah, &p, &json!({"value": v.value()}))?;
-        let now = shown(&r)?;
+        let now = shown(&v.put(v.ah, &p, &value)?)?;
         if !seen.insert(now.version().map(String::from)) {
             return Err(format!("a version of a deleted secret came back under its name: {}", now.body));
+        }
+        let again = v.put(v.ah, &p, &value)?;
+        status(&again, 200).map_err(|e| format!("the same value again: {e}"))?;
+        let again = shown(&again)?;
+        if !seen.insert(again.version().map(String::from)) || again.tag == now.tag {
+            return Err(format!("the same value set again shows no new version and tag: {again:?}, before it {now:?}"));
         }
         status(&v.at(v.ah, "DELETE", &p, &[], None)?, 204).map_err(|e| format!("DELETE: {e}"))?;
     }
@@ -549,8 +565,9 @@ fn names(v: &Vault) -> Result<(), String> {
     }
     for tail in tails {
         let name = v.name(tail);
-        for method in ["GET", "HEAD", "PUT", "DELETE"] {
-            let body = (method == "PUT").then(|| json!({"value": v.value()}).to_string());
+        for method in ["GET", "HEAD", "PUT", "DELETE", "POST", "PATCH"] {
+            let sends = ["PUT", "POST", "PATCH"].contains(&method);
+            let body = sends.then(|| json!({"value": v.value()}).to_string());
             let r = v.at(v.ah, method, &name, &[], body.as_deref())?;
             let what = format!("{method} of the name …/{tail}");
             if method == "HEAD" {
@@ -1163,38 +1180,44 @@ fn credentials(v: &Vault) -> Result<(), String> {
         return Err(format!("the anonymous caller is shown secrets: {}", truncate(&listed.body)));
     }
     v.missing(&free[0], "a refused PUT")?;
-    v.unchanged(&held[0], &before, "a refused request")
+    v.unchanged(&held[0], &before, "a refused request")?;
+    let open = json!({"$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}});
+    status(&v.put(v.ah, &held[0], &open)?, 200).map_err(|e| format!("sharing a secret with public: {e}"))?;
+    let r = v.send(None, "GET", &format!("/secrets/{}", held[0]), &[], None)?;
+    status(&r, 200).and_then(|()| shown(&r)).map_err(|e| format!("GET of a public secret with no credential: {e}"))?;
+    Ok(())
 }
 
 fn sub_token(v: &Vault) -> Result<(), String> {
-    let (held, free) = (v.name("o"), v.name("o/free"));
-    v.put_object(v.ah, &held, r#"{"k":"v"}"#)?;
-    let before = v.made(&held, &json!({"value": v.value()}))?;
-    let mint = json!({"prefix": held}).to_string();
+    let (held, free) = ([v.name("o"), v.name("o/h2")], [v.name("o/f1"), v.name("o/f2")]);
+    v.put_object(v.ah, &held[0], r#"{"k":"v"}"#)?;
+    let before = v.made(&held[0], &json!({"value": v.value()}))?;
+    v.made(&held[1], &json!({"value": v.value()}))?;
+    let mint = json!({"prefix": held[0]}).to_string();
     let r = v.send(Some(v.ah), "POST", "/act/tokens/sub", &[JSON], Some(&mint))?;
     status(&r, 200).map_err(|e| format!("minting a sub-token: {e}"))?;
     let sub = format!("Bearer {}", json_of(&r)["token"].as_str().ok_or("the sub-token response has no token")?);
-    status(&v.object(&sub, "GET", &held, None)?, 200)
+    status(&v.object(&sub, "GET", &held[0], None)?, 200)
         .map_err(|e| format!("control: the sub-token reads the object: {e}"))?;
-    for name in [&held, &free] {
-        for method in ["GET", "HEAD", "PUT", "DELETE"] {
+    for method in ["GET", "HEAD", "PUT", "DELETE"] {
+        v.alike(&format!("{method} with a path-scoped sub-token"), &held, &free, |name| {
             let body = (method == "PUT").then(|| json!({"value": v.value()}).to_string());
             let r = v.at(&sub, method, name, &[], body.as_deref())?;
-            let what = format!("{method} with a path-scoped sub-token");
             if method == "HEAD" {
-                status(&r, 403).map_err(|e| format!("{what}: {e}"))?;
+                status(&r, 403)?;
             } else {
-                vnd_problem(&r, 403, "forbidden").map_err(|e| format!("{what}: {e}"))?;
+                vnd_problem(&r, 403, "forbidden")?;
             }
-        }
+            Ok(r)
+        })?;
     }
     let r = v.send(Some(&sub), "GET", "/secrets", &[], None)?;
     vnd_problem(&r, 403, "forbidden").map_err(|e| format!("GET /secrets with a path-scoped sub-token: {e}"))?;
-    if v.at(&sub, "OPTIONS", &held, &[], None)?.status == 403 {
+    if v.at(&sub, "OPTIONS", &held[0], &[], None)?.status == 403 {
         return Err("OPTIONS is refused to a path-scoped sub-token".into());
     }
-    v.missing(&free, "a refused PUT")?;
-    v.unchanged(&held, &before, "a refused request")
+    v.missing(&free[0], "a refused PUT")?;
+    v.unchanged(&held[0], &before, "a refused request")
 }
 
 // ---- listing ----------------------------------------------------------------------------------------------
@@ -1242,7 +1265,7 @@ fn listing_checks(r: &mut Runner, ah: &str, bh: &str) {
         r.run("OPT/SECRETS-UNLISTED", OPT, |c| in_vault(c, ah, bh, |v| unlisted(c, v, lists, folders)));
     }
     if gate(r, "OPT/SECRETS-FACET", "mcp-facet") {
-        r.run("OPT/SECRETS-FACET", OPT, |c| in_vault(c, ah, bh, |v| facet(v, folders)));
+        r.run("OPT/SECRETS-FACET", OPT, |c| in_vault(c, ah, bh, |v| facet(v, lists)));
     }
 }
 
@@ -1288,12 +1311,23 @@ fn list_rules(v: &Vault) -> Result<(), String> {
     for size in ["0", "-1", "abc"] {
         bad(&of(format!("pageSize={size}"))?, &format!("pageSize={size}"))?;
     }
+    bad(&of("pageToken=conformance".into())?, "a pageToken that the server did not give")?;
+    let head = v.send(Some(v.ah), "HEAD", &format!("/secrets?prefix={}", form_enc(&folder)), &[], None)?;
+    status(&head, 200).map_err(|e| format!("HEAD /secrets: {e}"))?;
+    if !head.body.is_empty() {
+        return Err("HEAD /secrets is answered with a body".into());
+    }
     same("the listing with a pageSize over any maximum", &listing(v, v.ah, &folder, Some(1_000_000_000))?.0)?;
 
     // Another caller sees what they may read, and no sign that there is more.
-    let (hidden, more) = listing(v, v.bh, &folder, None)?;
-    if !hidden.is_empty() || more.is_some() {
-        return Err(format!("a caller who may read none is shown {} entries", hidden.len()));
+    for size in [None, Some(1)] {
+        let (hidden, more) = listing(v, v.bh, &folder, size)?;
+        if !hidden.is_empty() || more.is_some() {
+            return Err(format!(
+                "a caller who may read none is shown {} entries and, with pageSize {size:?}, the nextPageToken {more:?}",
+                hidden.len()
+            ));
+        }
     }
     let nothing = v.name("nothing");
     let page = |prefix: &str| -> Result<AnswerParts, String> {
@@ -1310,6 +1344,17 @@ fn list_rules(v: &Vault) -> Result<(), String> {
     let (seen, _) = listing(v, v.bh, &folder, None)?;
     if seen != want[1..2] {
         return Err(format!("a reader of one secret is listed {}", truncate(&json!(seen).to_string())));
+    }
+    // A server may give a token with every full page, so a folder that holds one secret and no other says what is usual.
+    let alone = v.name("alone/a");
+    status(&v.put(v.bh, &alone, &json!({}))?, 201).map_err(|e| format!("control: another caller's own secret: {e}"))?;
+    let (_, usual) = listing(v, v.bh, &format!("{}/", v.name("alone")), Some(1))?;
+    let (seen, more) = listing(v, v.bh, &folder, Some(1))?;
+    if seen != want[1..2] || more.is_some() != usual.is_some() {
+        return Err(format!(
+            "pages of 1 tell a reader of one secret that there are more: {}, nextPageToken {more:?}, and {usual:?} where it is alone",
+            truncate(&json!(seen).to_string())
+        ));
     }
     Ok(())
 }
@@ -1351,8 +1396,9 @@ fn unlisted(c: &Client, v: &Vault, lists: bool, folders: bool) -> Result<Option<
     Ok((!lists).then(|| Note("object-listing is not advertised, so no listing was read".into())))
 }
 
-fn facet(v: &Vault, folders: bool) -> Result<(), String> {
-    let secret = v.name("f/secret");
+fn facet(v: &Vault, lists: bool) -> Result<Option<Note>, String> {
+    let (secret, object) = (v.name("f/secret"), v.name("f/object"));
+    v.put_object(v.ah, &object, r#"{"k":"v"}"#)?;
     let version = v.made(&secret, &json!({"value": v.value()}))?.version().unwrap_or_default().to_string();
     let tools = mcp_request(&v.c, Some(v.ah), "tools/list", json!({}))?;
     let list = tools["tools"].as_array().ok_or_else(|| format!("no tools: {}", truncate(&tools.to_string())))?;
@@ -1362,12 +1408,33 @@ fn facet(v: &Vault, folders: bool) -> Result<(), String> {
     }
     let call = |tool: &str, args: Value| -> Result<Value, String> {
         let r = mcp_tool_call(&v.c, v.ah, tool, args)?;
-        v.holds_no_value(&r).map_err(|e| format!("{tool}: {e}"))?;
+        holds_no_value(&r).map_err(|e| format!("{tool}: {e}"))?;
         mcp_tool_result(&r)
     };
-    let within = if folders { json!({"prefix": format!("{}/", v.name("f"))}) } else { json!({}) };
-    for (tool, args) in [("list_objects", within), ("list_verbs", json!({}))] {
-        names_no_secret(&call(tool, args)?.to_string(), &secret, tool)?;
+    names_no_secret(&call("list_verbs", json!({}))?.to_string(), &secret, "list_verbs")?;
+    if lists {
+        let mut rows = String::new();
+        let page = |token: Option<&str>| -> Result<Value, String> {
+            let mut args = json!({"prefix": format!("{}/", v.name("f"))});
+            if let Some(token) = token {
+                args["pageToken"] = token.into();
+            }
+            let got = call("list_objects", args)?;
+            names_no_secret(&got.to_string(), &secret, "list_objects")?;
+            if mcp_is_error(&got) {
+                return Err(format!("control: list_objects is refused: {}", truncate(&got.to_string())));
+            }
+            Ok(got["structuredContent"].clone())
+        };
+        read_pages("list_objects", None, page, |page, _| {
+            rows.push_str(&json!(page).to_string());
+            Ok(false)
+        })?;
+        contains(&rows, &object).map_err(|e| format!("control: list_objects does not list the object: {e}"))?;
+    }
+    let got = call("get_object", json!({"path": object}))?;
+    if mcp_is_error(&got) {
+        return Err(format!("control: get_object does not read an ordinary object: {}", truncate(&got.to_string())));
     }
     for path in [secret.clone(), format!("secrets/{secret}"), format!("@secrets/{secret}")] {
         let got = call("get_object", json!({"path": path}))?;
@@ -1375,15 +1442,19 @@ fn facet(v: &Vault, folders: bool) -> Result<(), String> {
             return Err(format!("get_object of {path} is not refused (the secret's version is {version}): {got}"));
         }
     }
-    Ok(())
+    Ok((!lists).then(|| Note("object-listing is not advertised, so no object was listed".into())))
 }
 
 // ---- code -------------------------------------------------------------------------------------------------
 
 fn code_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     if js_gate(r, has_js, "OPT/SECRETS-CODE", "object-data-access") {
-        let queries = r.features.contains("verb-object-query");
-        r.run("OPT/SECRETS-CODE", OPT, |c| in_vault(c, ah, bh, |v| code_reaches_none(v, queries)));
+        let more: Vec<_> = [("query", "verb-object-query"), ("remove", "object-remove"), ("delete", "object-delete")]
+            .into_iter()
+            .filter(|(_, token)| r.features.contains(*token))
+            .map(|(op, _)| op)
+            .collect();
+        r.run("OPT/SECRETS-CODE", OPT, |c| in_vault(c, ah, bh, |v| code_reaches_none(v, &more)));
     }
     if js_gate(r, has_js, "OPT/SECRETS-NO-HOOK", "lifecycle-hooks")
         && gate(r, "OPT/SECRETS-NO-HOOK", "object-data-access")
@@ -1409,32 +1480,57 @@ const REACH_SRC: &str = r#"function invoke(i){
     if (q.op === "get") r = obj.getAt(q.path, q.prop);
     if (q.op === "set") { obj.setAt(q.path, q.prop, "changed"); r = "stored"; }
     if (q.op === "shape") r = obj.shapeAt(q.path);
+    if (q.op === "remove") { obj.removeAt(q.path, q.prop); r = "removed"; }
+    if (q.op === "delete") { obj.deleteAt(q.path); r = "deleted"; }
     if (q.op === "query") r = obj.query({prefix: q.path + "/", limit: 50}).objects;
-  } catch (e) { return "refused"; }
+  } catch (e) { return "refused: " + e + " " + JSON.stringify(e); }
   if (r === undefined || r === null || r.length === 0) return "none";
   if (q.op === "shape" && !r.properties.length && !r.children.length && !r.verbs.length) return "none";
   return "got:" + JSON.stringify(r);
 }"#;
 
-fn code_reaches_none(v: &Vault, queries: bool) -> Result<Option<Note>, String> {
-    let secret = v.name("s/one");
+/// `more` names the operations of [`REACH_SRC`] that need a feature of their own and may be asked for.
+fn code_reaches_none(v: &Vault, more: &[&str]) -> Result<Option<Note>, String> {
+    let (secret, folder) = (v.name("s/one"), v.name("s"));
     let before = v.made(&secret, &json!({"value": v.value(), "connectors": [v.name("conn")]}))?;
     let object = v.name("s/object");
+    v.put_object(v.ah, &folder, r#"{"k":"v"}"#)?;
     v.put_object(v.ah, &object, r#"{"version":"plain"}"#)?;
     let route = format!("{}:reach", v.name("code"));
     status(&v.deploy(v.ah, &route, "", REACH_SRC)?, 201).map_err(|e| format!("deploying the probe verb: {e}"))?;
+    // What the verb learns, a refusal with its words, and the path masked.
     let reach = |op: &str, path: &str, prop: &str| -> Result<String, String> {
         let input = json!({"op": op, "path": path, "prop": prop}).to_string();
         let r =
             v.send(Some(v.ah), "POST", &format!("/act/{route}"), &[("content-type", "text/plain")], Some(&input))?;
-        Ok(if r.status == 200 { r.body } else { "refused".into() })
+        let said = if r.status == 200 {
+            r.body
+        } else {
+            format!("refused: {} {} {}", r.status, problem_code(&r), json_of(&r)["detail"])
+        };
+        Ok(said.replace(path, "<path>").replace(path.trim_start_matches("@secrets/"), "<name>"))
     };
-    let control = reach("get", &object, "version")?;
-    if !control.starts_with("got:") {
-        return Err(format!("control: the verb does not read an ordinary object: {}", truncate(&control)));
+    for op in ["get", "set", "shape"] {
+        let got = reach(op, &object, "version")?;
+        if !got.starts_with("got:") {
+            return Err(format!("control: `{op}` of an ordinary object: {}", truncate(&got)));
+        }
     }
-    let folder = v.name("s");
-    // A read has no error to give, so it may find nothing. A write, and a query of such a prefix, must be refused.
+    contains(&v.object(v.ah, "GET", &object, None)?.body, "changed")
+        .map_err(|e| format!("control: the verb's write is not stored: {e}"))?;
+    let shape = reach("shape", &folder, "")?;
+    let children = shape.strip_prefix("got:").and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_default();
+    let lists = |tail: &str| {
+        children["children"].as_array().is_some_and(|c| c.iter().any(|p| p.as_str().is_some_and(|p| p.ends_with(tail))))
+    };
+    if !lists("object") {
+        return Err(format!("control: `shape` does not list the object: {}", truncate(&shape)));
+    }
+    if lists("one") || shape.contains("@secrets") {
+        return Err(format!("a `shape` names a secret: {}", truncate(&shape)));
+    }
+
+    // A read has no error to give, so it may find nothing. The others must be refused.
     let mut asks = vec![
         ("get", "s/one", "version", false),
         ("get", "s/one", "value", false),
@@ -1443,67 +1539,85 @@ fn code_reaches_none(v: &Vault, queries: bool) -> Result<Option<Note>, String> {
         ("shape", "s", "", false),
         ("set", "s/one", "connectors", true),
     ];
-    if queries {
-        asks.push(("query", "s", "", true));
+    for (op, tag, prop) in [("query", "s", ""), ("remove", "s/one", "connectors"), ("delete", "s/one", "")] {
+        if more.contains(&op) {
+            asks.push((op, tag, prop, true));
+        }
     }
+    let kind = |answer: &str| answer.split(':').next().unwrap_or_default().to_string();
     for (op, tag, prop, refused) in asks {
         let name = v.name(tag);
         let at = format!("@secrets/{name}");
-        let got = reach(op, &at, prop)?;
-        if got != "refused" && (refused || got != "none") {
-            return Err(format!("`{op}` of {at} is not refused: {}", truncate(&got)));
-        }
-        for other in [format!("@secrets/{}", v.name("free/one")), format!("@conformance/{name}")] {
-            let like = reach(op, &other, prop)?;
-            if like != got {
-                return Err(format!("`{op}` of {at} is answered '{got}', and of {other} '{}'", truncate(&like)));
+        let (mut held, mut free) = (Vec::new(), Vec::new());
+        for _ in 0..2 {
+            for (side, path) in [(&mut held, &at), (&mut free, &format!("@secrets/{}", v.name("f/ree")))] {
+                side.push(AnswerParts::from([("answer".to_string(), reach(op, path, prop)?)]));
             }
         }
+        let got = &held[0]["answer"];
+        if kind(got) != "refused" && (refused || got != "none") {
+            return Err(format!("`{op}` of {at} is not refused: {}", truncate(got)));
+        }
+        if let Some(part) = telling_part(&held, &free) {
+            return Err(format!("`{op}` of {at} tells a verb whether the secret exists: {part}"));
+        }
+        let like = reach(op, &format!("@conformance/{name}"), prop)?;
+        if kind(&like) != kind(got) {
+            return Err(format!("`{op}` of {at} is answered '{got}', and of @conformance/{name} '{like}'"));
+        }
         // The plain path is an ordinary object path, where nothing is stored.
-        if op == "get" {
+        if ["get", "remove", "delete"].contains(&op) {
             let got = reach(op, &name, prop)?;
-            if got.starts_with("got:") {
+            if op == "get" && got.starts_with("got:") {
                 return Err(format!("`get` at the secret's name reads it: {}", truncate(&got)));
             }
         }
     }
-    if queries {
+    if more.contains(&"query") {
         let rows = reach("query", &folder, "")?;
-        if !rows.contains(&object) {
+        if !rows.contains("/object") {
             return Err(format!("control: `query` does not list the object: {}", truncate(&rows)));
         }
-        names_no_secret(&rows, &secret, "a `query`")?;
+        if rows.contains("/one") || rows.contains("@secrets") {
+            return Err("a `query` names a secret".into());
+        }
     }
     v.unchanged(&secret, &before, "a verb")?;
-    Ok((!queries).then(|| Note("verb-object-query is not advertised, so no query was made".into())))
+    let not_asked: Vec<_> = ["query", "remove", "delete"].into_iter().filter(|op| !more.contains(op)).collect();
+    Ok((!not_asked.is_empty()).then(|| Note(format!("not advertised, so not asked: {}", not_asked.join(", ")))))
 }
 
 fn no_hook(v: &Vault) -> Result<(), String> {
     let (folder, mark) = (v.name("h"), v.name("mark"));
     v.put_object(v.ah, &mark, r#"{"k":"v"}"#)?;
     let src = format!(
-        r#"function invoke(i){{ obj.setAt("{mark}", i.indexOf("{folder}/secret") >= 0 ? "forsecret" : "forobject", "ran"); return "ok"; }}"#
+        r#"function invoke(i){{ obj.setAt("{mark}", i.indexOf("{folder}/secret") >= 0 ? "forsecret" : "hookran", "yes"); return "ok"; }}"#
     );
     for hook in ["onCreate", "onChange", "onDelete"] {
         status(&v.deploy(v.ah, &format!("{folder}/%7Bid%7D:{hook}"), "", &src)?, 201)
             .map_err(|e| format!("deploying {hook}: {e}"))?;
     }
+    let marked = |by: &[&str]| -> Result<(), String> {
+        let r = v.object(v.ah, "GET", &mark, None)?;
+        status(&r, 200)?;
+        if by.iter().any(|m| r.body.contains(m)) {
+            return Err("a lifecycle hook ran for a secret".into());
+        }
+        Ok(())
+    };
     let secret = format!("{folder}/secret");
     v.made(&secret, &json!({"value": v.value()}))?;
     status(&v.put(v.ah, &secret, &json!({"value": v.value()}))?, 200)?;
     status(&v.at(v.ah, "DELETE", &secret, &[], None)?, 204)?;
+    // A hook runs after the write it follows, so one for the secret may still be on its way. Its input need not name the
+    // path, so until an object is stored here any run at all is one for the secret.
+    std::thread::sleep(Duration::from_secs(1));
+    marked(&["forsecret", "hookran"])?;
     v.put_object(v.ah, &format!("{folder}/object"), r#"{"k":"v"}"#)?;
-    if !poll_body(&v.c, v.ah, &mark, "forobject", 15)? {
+    if !poll_body(&v.c, v.ah, &mark, "hookran", 15)? {
         return Err("control: no hook ran for an ordinary object".into());
     }
-    // A hook runs after the write it follows, so one for the secret may still be on its way.
-    std::thread::sleep(Duration::from_secs(1));
-    let r = v.object(v.ah, "GET", &mark, None)?;
-    status(&r, 200)?;
-    if r.body.contains("forsecret") {
-        return Err("a lifecycle hook ran for a secret".into());
-    }
-    Ok(())
+    marked(&["forsecret"])
 }
 
 /// `member` is declared, with a default, over a folder that also stores it. An ordinary object there shows what a read does
@@ -1553,46 +1667,90 @@ fn only_as_stored(v: &Vault, member: &str) -> Result<(), String> {
 // ---- webhooks, the planted value, delegation --------------------------------------------------------------
 
 fn webhook_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
-    if gate(r, "OPT/SECRETS-BIND-WEBHOOK", "verb-http-handler")
-        && js_gate(r, has_js, "OPT/SECRETS-BIND-WEBHOOK", WEBHOOK_TOKEN)
-    {
+    let mut ready = |id| gate(r, id, "verb-http-handler") && js_gate(r, has_js, id, WEBHOOK_TOKEN);
+    let binds = ready("OPT/SECRETS-BIND-WEBHOOK");
+    let inherits = ready("OPT/SECRETS-INHERITED-USE");
+    if binds {
         r.run("OPT/SECRETS-BIND-WEBHOOK", OPT, |c| in_vault(c, ah, bh, bound_webhook));
+    }
+    if inherits
+        && gate(r, "OPT/SECRETS-INHERITED-USE", "inherited-matcher")
+        && gate(r, "OPT/SECRETS-INHERITED-USE", "object-policy-inheritance")
+    {
+        r.run("OPT/SECRETS-INHERITED-USE", OPT, |c| in_vault(c, ah, bh, inherited_use));
     }
 }
 
-/// A deployment may name a key its deployer may read and whose `verifiers` name the route and its owner.
-fn bound_webhook(v: &Vault) -> Result<(), String> {
+/// Deploys a webhook that names `secret` as its key.
+fn deploy_webhook(v: &Vault, auth: &str, route: &str, secret: &str) -> Result<Resp, String> {
+    let params = format!("&exec=public&http=true&object=deny&compose=deny&verify=github&verify_secret={secret}");
+    v.deploy(auth, route, &params, r#"function invoke(i){ return "ok"; }"#)
+}
+
+fn needs_github(v: &Vault) -> Result<(), String> {
     let disc = v.send(Some(v.ah), "GET", "/.well-known/restact", &[], None)?;
     if webhook_schemes(&disc.body).is_some_and(|l| !l.iter().any(|s| s == "github")) {
         return Err(format!("{UNAVAILABLE}webhookSchemes does not list 'github'"));
     }
+    Ok(())
+}
+
+fn use_refused(r: &Resp, code: &str, what: &str) -> Result<(), String> {
+    vnd_problem(r, 403, code).map_err(|e| format!("{what}: {e}"))
+}
+
+/// A deployment may name a key its deployer may read and whose `verifiers` name the route and its owner.
+fn bound_webhook(v: &Vault) -> Result<(), String> {
+    needs_github(v)?;
     let (key, space) = (v.name("key"), v.name("hook"));
     let (mine, theirs) = (format!("{space}/a:recv"), format!("{space}-b/b:recv"));
-    let deploy = |auth: &str, route: &str, secret: &str| {
-        let params = format!("&exec=public&http=true&object=deny&compose=deny&verify=github&verify_secret={secret}");
-        v.deploy(auth, route, &params, r#"function invoke(i){ return "ok"; }"#)
-    };
-    let refused = |r: &Resp, code: &str, what: &str| vnd_problem(r, 403, code).map_err(|e| format!("{what}: {e}"));
     // Bound for bob's route too, so his refusal is about who may use the key.
-    let theirs_too = json!({"route": theirs, "owner": "bob"});
-    v.made(&key, &json!({"value": v.value(), "verifiers": [theirs_too]}))?;
-    refused(&deploy(v.bh, &theirs, &key)?, "secret-denied", "a deployer who may not read the key")?;
-    refused(&deploy(v.bh, &theirs, &v.name("nokey"))?, "secret-denied", "a key that does not exist")?;
-    refused(&deploy(v.ah, &mine, &key)?, "secret-not-bound", "a key whose verifiers name another route")?;
+    let theirs_too = json!({"value": v.value(), "verifiers": [{"route": theirs, "owner": "bob"}]});
+    let (held, free) = ([key.clone(), v.name("key2")], [v.name("nokey"), v.name("nokey2")]);
+    for name in &held {
+        v.made(name, &theirs_too)?;
+    }
+    v.alike("a deployer who may not read the key", &held, &free, |name| {
+        let r = deploy_webhook(v, v.bh, &theirs, name)?;
+        use_refused(&r, "secret-denied", "a deployment")?;
+        Ok(r)
+    })?;
+    let not_bound = |auth: &str, route: &str, what: &str| {
+        use_refused(&deploy_webhook(v, auth, route, &key)?, "secret-not-bound", what)
+    };
+    not_bound(v.ah, &mine, "a key whose verifiers name another route")?;
     let bind = |verifiers: Value| -> Result<(), String> {
         status(&v.put(v.ah, &key, &json!({"verifiers": verifiers}))?, 200)
             .map_err(|e| format!("writing verifiers: {e}"))
     };
     bind(json!([{"route": mine, "owner": "bob"}]))?;
-    refused(
-        &deploy(v.ah, &mine, &key)?,
-        "secret-not-bound",
-        "a key whose verifiers name the route with another owner",
-    )?;
+    not_bound(v.ah, &mine, "a key whose verifiers name the route with another owner")?;
     bind(json!([{"route": mine, "owner": "alice"}]))?;
-    status(&deploy(v.ah, &mine, &key)?, 201).map_err(|e| format!("a key bound to the route and its owner: {e}"))?;
+    status(&deploy_webhook(v, v.ah, &mine, &key)?, 201)
+        .map_err(|e| format!("a key bound to the route and its owner: {e}"))?;
     status(&v.put(v.ah, &key, &shared(&["read"]))?, 200)?;
-    refused(&deploy(v.bh, &theirs, &key)?, "secret-not-bound", "a deployer who may read a key not bound to the route")
+    not_bound(v.bh, &theirs, "a deployer who may read a key not bound to the route")
+}
+
+/// Whoever reads a secret through `inherited` alone sees its metadata and may not use it.
+fn inherited_use(v: &Vault) -> Result<(), String> {
+    needs_github(v)?;
+    let (team, route) = (v.name("team"), format!("{}:recv", v.name("hook")));
+    let key = format!("{team}/key");
+    let anchor =
+        json!({"$policy": {"inherit": true, "read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}});
+    v.put_object(v.ah, &team, &anchor.to_string())?;
+    v.made(&key, &json!({"value": v.value(), "verifiers": [{"route": route, "owner": "bob"}]}))?;
+    let read_by = |who: &str| -> Result<(), String> {
+        let policy = json!({"$policy": {"read": ["owner", who], "write": ["owner"], "delete": ["owner"]}});
+        status(&v.put(v.ah, &key, &policy)?, 200).map_err(|e| format!("a $policy whose read holds {who}: {e}"))
+    };
+    read_by("inherited")?;
+    status(&v.get(v.bh, &key)?, 200).map_err(|e| format!("GET by a reader through inherited: {e}"))?;
+    use_refused(&deploy_webhook(v, v.bh, &route, &key)?, "secret-denied", "a use by a reader through inherited alone")?;
+    read_by("sub:bob")?;
+    status(&deploy_webhook(v, v.bh, &route, &key)?, 201)
+        .map_err(|e| format!("control: a use by a reader the secret names: {e}"))
 }
 
 /// Sends values in requests that succeed and in requests that are refused, then reads everything a caller can.
@@ -1650,7 +1808,7 @@ fn value_hidden_check(r: &mut Runner, ah: &str, bh: &str) {
                     ("get_object", json!({"path": format!("@secrets/{p}")})),
                 ] {
                     let r = mcp_tool_call(&v.c, v.ah, tool, args)?;
-                    v.holds_no_value(&r).map_err(|e| format!("{tool}: {e}"))?;
+                    holds_no_value(&r).map_err(|e| format!("{tool}: {e}"))?;
                 }
             }
             status(&v.at(v.ah, "DELETE", &p, &[], None)?, 204)

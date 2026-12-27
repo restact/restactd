@@ -588,6 +588,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/SECRETS-CRUD" Connectors "Writing, reading and deleting";
     "OPT/SECRETS-FACET" Connectors "What cannot reach a secret";
     "OPT/SECRETS-HIDDEN" Connectors "Who may do what";
+    "OPT/SECRETS-INHERITED-USE" Connectors "Using a secret";
     "OPT/SECRETS-LATER-ANCHOR" Connectors "Who may do what";
     "OPT/SECRETS-LIST" Connectors "Listing secrets";
     "OPT/SECRETS-LISTS-CONNECTORS" Connectors "The members of a secret";

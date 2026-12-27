@@ -26,6 +26,9 @@ const FEATURES: &[&str] = &[
     "invocation-write-scope",
     "verb-http-handler",
     "webhook-verification",
+    "inherited-matcher",
+    "object-remove",
+    "object-delete",
 ];
 
 /// Every check but `OPT/SECRETS-ABSENT`, which runs only without the token.
@@ -56,6 +59,7 @@ const CHECKS: &[&str] = &[
     "OPT/SECRETS-LISTS-CONNECTORS",
     "OPT/SECRETS-LISTS-VERIFIERS",
     "OPT/SECRETS-BIND-WEBHOOK",
+    "OPT/SECRETS-INHERITED-USE",
     "OPT/SECRETS-VALUE-HIDDEN",
     "AUTHZ/DELEG-SECRET-VALUE",
 ];
@@ -73,6 +77,8 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("CRUD", "delete-keeps", "left something at the name"),
     ("CRUD", "version-remembered", "shows a version"),
     ("CRUD", "version-repeats", "came back under its name"),
+    ("CRUD", "same-value", "the same value set again"),
+    ("CRUD", "version-hash", "the same value set again"),
     ("MERGE", "put-replaces", "`verifiers` is"),
     ("MERGE", "keeps-slash", "one leading /"),
     ("MERGE", "empty-list-ignored", "an empty list"),
@@ -85,11 +91,14 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("REFUSED-BODY", "repeat-taken", "a repeated member"),
     ("REFUSED-BODY", "text-plain-taken", "text/plain"),
     ("REFUSED-BODY", "refusal-quotes", "holds the secret value"),
+    ("REFUSED-BODY", "quotes-start", "a part of it"),
+    ("REFUSED-BODY", "quotes-end", "a part of it"),
     ("REFUSED-BODY", "refused-stores", "a refused PUT"),
     ("REFUSED-BODY", "owner-moves", "$owner"),
     ("NAMES", "braces-taken", "%7B"),
     ("NAMES", "at-segment-taken", "@x"),
     ("NAMES", "bad-name-404", "of the name"),
+    ("NAMES", "bad-name-405", "POST of the name"),
     ("NAMES", "preflight-400", "a preflight"),
     ("METHODS", "method-404", "wanted 405"),
     ("METHODS", "short-allow", "Allow is"),
@@ -145,7 +154,9 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("CREDENTIALS", "anonymous-put-by-state", "PUT with no credential"),
     ("CREDENTIALS", "bad-token-as-anonymous", "an invalid credential"),
     ("CREDENTIALS", "anonymous-lists-all", "shown secrets"),
+    ("CREDENTIALS", "anonymous-never", "GET of a public secret"),
     ("SUBTOKEN", "sub-token-taken", "path-scoped sub-token"),
+    ("SUBTOKEN", "sub-token-tells", "tells whether the secret exists"),
     ("SUBTOKEN", "sub-token-lists", "GET /secrets with a path-scoped"),
     ("SUBTOKEN", "sub-token-options", "OPTIONS is refused"),
     ("LIST", "list-folds-case", "by name"),
@@ -157,6 +168,10 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("LIST", "page-size-refused", "wanted 200"),
     ("LIST", "list-cacheable", "no-store"),
     ("LIST", "list-hints-more", "is shown 0 entries"),
+    ("LIST", "page-then-filter", "is shown 0 entries"),
+    ("LIST", "filters-later-pages", "pages of 1 tell"),
+    ("LIST", "head-list-405", "HEAD /secrets"),
+    ("LIST", "token-garbage", "did not give"),
     ("LIST", "list-pages-over", "more than its pageSize"),
     ("UNLISTED", "in-object-listing", "the object listing names"),
     ("UNLISTED", "in-discovery", "discovery names"),
@@ -165,14 +180,27 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("FACET", "mcp-tool", "a tool for secrets"),
     ("FACET", "in-object-listing", "list_objects names"),
     ("FACET", "mcp-get", "get_object of"),
+    ("FACET", "mcp-dead", "control: list_objects"),
+    ("FACET", "mcp-get-dead", "control: get_object"),
+    ("FACET", "mcp-lists-nothing", "does not list the object"),
     ("CODE", "code-gets", "`get` of @secrets/"),
     ("CODE", "code-sets", "`set` of @secrets/"),
     ("CODE", "code-shapes", "`shape` of @secrets/"),
     ("CODE", "code-query-empty", "`query` of @secrets/"),
-    ("CODE", "code-tells", "is answered 'refused'"),
+    ("CODE", "code-tells", "tells a verb whether"),
+    ("CODE", "code-set-tells", "tells a verb whether"),
+    ("CODE", "code-query-tells", "tells a verb whether"),
+    ("CODE", "code-dead", "control: `get`"),
+    ("CODE", "code-set-lost", "write is not stored"),
+    ("CODE", "code-shapes-plain", "a `shape` names"),
+    ("CODE", "code-shape-empty", "does not list the object"),
+    ("CODE", "code-removes", "`remove` of @secrets/"),
+    ("CODE", "code-deletes", "`delete` of @secrets/"),
+    ("CODE", "code-deletes-plain", "after a verb"),
     ("CODE", "code-queries", "a `query` names"),
     ("CODE", "code-gets-plain", "at the secret's name"),
     ("NO-HOOK", "hook-runs", "ran for a secret"),
+    ("NO-HOOK", "hook-no-path", "ran for a secret"),
     ("NO-HOOK", "no-hooks-at-all", "control: no hook ran"),
     ("LISTS-CONNECTORS", "shows-default", "shows a declared default as `connectors`"),
     ("LISTS-CONNECTORS", "shows-inherited", "shows an inherited value as `connectors`"),
@@ -180,14 +208,20 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("LISTS-CONNECTORS", "no-inheritance", "control: an inherited value"),
     ("LISTS-VERIFIERS", "shows-default", "shows a declared default as `verifiers`"),
     ("LISTS-VERIFIERS", "shows-inherited", "shows an inherited value as `verifiers`"),
-    ("BIND-WEBHOOK", "absent-key-tells", "a key that does not exist"),
+    ("BIND-WEBHOOK", "absent-key-tells", "a free name"),
     ("BIND-WEBHOOK", "binding-first", "may not read the key"),
+    ("BIND-WEBHOOK", "denied-detail", "tells whether the secret exists"),
     ("BIND-WEBHOOK", "any-route", "name another route"),
     ("BIND-WEBHOOK", "any-owner", "with another owner"),
     ("BIND-WEBHOOK", "never-bound", "a key bound to the route"),
+    ("INHERITED-USE", "inherited-uses", "through inherited alone"),
+    ("INHERITED-USE", "inherited-nobody", "GET by a reader through inherited"),
+    ("INHERITED-USE", "never-bound", "control: a use"),
     ("VALUE-HIDDEN", "html-shows", "holds the secret value"),
     ("VALUE-HIDDEN", "access-shows", "holds the secret value"),
     ("VALUE-HIDDEN", "refusal-quotes", "holds the secret value"),
+    ("VALUE-HIDDEN", "quotes-start", "a part of it"),
+    ("VALUE-HIDDEN", "quotes-end", "a part of it"),
     ("VALUE-HIDDEN", "header-shows", "field of the"),
     ("DELEG-SECRET-VALUE", "delegate-sets-value", "wanted 403"),
     ("DELEG-SECRET-VALUE", "delegate-by-state", "a value under a write grant"),
@@ -327,6 +361,19 @@ impl World {
             .find(|o| o.policy.as_ref().is_some_and(|p| p["inherit"] == true))
     }
 
+    /// May `who` read the secret `s` at `name`, its `inherited` matcher resolved?
+    fn reads(&self, name: &str, s: &Secret, who: Option<&str>) -> bool {
+        let list = &s.policy["read"];
+        let inherits =
+            list.as_array().is_some_and(|l| l.contains(&json!("inherited"))) && !self.has("inherited-nobody");
+        let above =
+            || self.anchor(name).is_some_and(|a| a.policy.as_ref().is_some_and(|p| admits(&p["read"], who, &a.owner)));
+        if who.is_none() && self.has("anonymous-never") {
+            return false;
+        }
+        admits(list, who, &s.owner) || (inherits && above())
+    }
+
     /// May `who` create an object at `path`, with a write that carries a `$policy` or one that does not?
     fn may_create(&self, who: &str, path: &str, carries: bool) -> Result<(), Refusal> {
         if let Some(a) = self.anchor(path) {
@@ -410,7 +457,7 @@ impl World {
                 o.policy = policy.or(o.policy.take());
                 o.data.extend(body);
                 if held.is_none() {
-                    self.hook(path, "onCreate", "forobject");
+                    self.hook(path, "onCreate", "hookran");
                 }
                 Reply::empty(if held.is_some() { 204 } else { 201 })
             }
@@ -468,17 +515,23 @@ impl World {
                         || listed.contains(&entry)
                         || (self.has("any-owner") && listed.iter().any(|e| e["route"] == entry["route"])))
             };
+            // The `inherited` matcher lets nobody use a secret.
+            let may_use = |s: &Secret| {
+                admits(&s.policy["read"], Some(&name), &s.owner)
+                    || (self.has("inherited-uses") && self.reads(&key, s, Some(&name)))
+            };
             let refusal = match self.secrets.get(&key) {
                 None if self.has("absent-key-tells") => Some(GONE),
                 None => Some((403, "secret-denied")),
-                Some(s) if self.has("binding-first") && !admits(&s.policy["read"], Some(&name), &s.owner) => {
-                    Some((403, "secret-not-bound"))
-                }
-                Some(s) if !admits(&s.policy["read"], Some(&name), &s.owner) => Some((403, "secret-denied")),
+                Some(s) if self.has("binding-first") && !may_use(s) => Some((403, "secret-not-bound")),
+                Some(s) if !may_use(s) => Some((403, "secret-denied")),
                 Some(s) if !bound(s) => Some((403, "secret-not-bound")),
                 Some(_) => None,
             };
             if let Some(r) = refusal {
+                if self.has("denied-detail") && self.secrets.contains_key(&key) {
+                    return problem_with(r, "detail", json!("the secret does not admit you"));
+                }
                 return problem(r);
             }
         }
@@ -491,25 +544,67 @@ impl World {
         let text = |s: String| Reply { content_type: "text/plain", body: s, ..Reply::empty(200) };
         let (op, path) = (input["op"].as_str().unwrap(), input["path"].as_str().unwrap());
         let prop = input["prop"].as_str().unwrap();
+        if self.has("code-dead") {
+            return text("refused: dead".into());
+        }
         if path.contains('@') {
-            let leaks = [("get", "code-gets"), ("set", "code-sets"), ("shape", "code-shapes")];
+            let leaks = [
+                ("get", "code-gets"),
+                ("set", "code-sets"),
+                ("shape", "code-shapes"),
+                ("remove", "code-removes"),
+                ("delete", "code-deletes"),
+            ];
             if leaks.iter().any(|(o, fault)| *o == op && self.has(fault)) {
                 return text("got:\"1\"".into());
             }
-            let held = path.strip_prefix("@secrets/").is_some_and(|n| self.secrets.contains_key(n));
+            let below = path.strip_prefix("@secrets/").unwrap_or("@");
+            let held = self.secrets.keys().any(|n| n.starts_with(below));
             let refuses = match op {
-                "set" => true,
+                "get" | "shape" => self.has("reads-refused") || (held && self.has("code-tells")),
                 "query" => !self.has("code-query-empty"),
-                _ => self.has("reads-refused") || (held && self.has("code-tells")),
+                _ => true,
             };
-            return text(if refuses { "refused" } else { "none" }.into());
+            let tells = held && (op, self.fault) == ("set", "code-set-tells")
+                || held && (op, self.fault) == ("query", "code-query-tells");
+            return text(match (refuses, tells) {
+                (true, true) => format!("refused: forbidden {path}"),
+                (true, false) => format!("refused: invalid-input {path}"),
+                _ => "none".into(),
+            });
         }
-        if op == "query" {
-            let mut rows = self.listed_objects(Some(owner), path);
-            if self.has("code-queries") {
-                rows.extend(self.secrets.keys().map(|n| json!({"path": n})));
+        match op {
+            "query" => {
+                let mut rows = self.listed_objects(Some(owner), &format!("{path}/"));
+                if self.has("code-queries") {
+                    rows.extend(self.secrets.keys().map(|n| json!({"path": n})));
+                }
+                return text(format!("got:{}", Value::Array(rows)));
             }
-            return text(format!("got:{}", Value::Array(rows)));
+            "shape" => {
+                let below = format!("{path}/");
+                let mut children: Vec<_> = self.objects.keys().filter(|p| p.starts_with(&below)).cloned().collect();
+                if self.has("code-shapes-plain") {
+                    children.extend(self.secrets.keys().filter(|p| p.starts_with(&below)).cloned());
+                }
+                if self.has("code-shape-empty") {
+                    children.clear();
+                }
+                return text(format!("got:{}", json!({"properties": ["k"], "children": children, "verbs": []})));
+            }
+            "set" => {
+                if let Some(o) = self.objects.get_mut(path).filter(|_| self.fault != "code-set-lost") {
+                    o.data.insert(prop.into(), json!("changed"));
+                }
+                return text("got:\"stored\"".into());
+            }
+            "remove" | "delete" => {
+                if self.has("code-deletes-plain") {
+                    self.secrets.remove(path);
+                }
+                return text("refused: not-found".into());
+            }
+            _ => {}
         }
         if self.has("code-gets-plain") && self.secrets.contains_key(path) {
             return text("got:\"1\"".into());
@@ -527,7 +622,12 @@ impl World {
             false,
             match call["params"]["name"].as_str() {
                 Some("list_objects") => {
-                    json!(self.listed_objects(who.subject.as_deref(), args["prefix"].as_str().unwrap_or_default()))
+                    let prefix = args["prefix"].as_str().unwrap_or_default();
+                    let mut rows = self.listed_objects(who.subject.as_deref(), prefix);
+                    if self.has("mcp-lists-nothing") {
+                        rows.clear();
+                    }
+                    json!({"objects": rows})
                 }
                 Some("list_verbs") => json!(self.verbs.keys().collect::<Vec<_>>()),
                 Some("get_object") => {
@@ -549,7 +649,12 @@ impl World {
         if content.is_null() && !self.has("mcp-get") {
             error = true;
         }
-        let result = json!({"content": [{"type": "text", "text": content.to_string()}], "isError": error});
+        let tool = call["params"]["name"].as_str();
+        if self.has("mcp-dead") || (self.has("mcp-get-dead") && tool == Some("get_object")) {
+            error = true;
+        }
+        let result = json!({"content": [{"type": "text", "text": content.to_string()}], "structuredContent": content,
+            "isError": error});
         Reply::json(200, json!({"jsonrpc": "2.0", "id": 1, "result": result}))
     }
 
@@ -644,10 +749,15 @@ impl World {
             return Err(Reply::empty(204));
         }
         if name.is_some_and(|n| self.bad_name(n)) {
-            return Err(problem(if self.has("bad-name-404") { GONE } else { BAD }));
+            return Err(problem(match self.fault {
+                "bad-name-404" => GONE,
+                "bad-name-405" if method == "POST" || method == "PATCH" => (405, "method-not-allowed"),
+                _ => BAD,
+            }));
         }
         let allow = if name.is_some() { "GET, HEAD, PUT, DELETE, OPTIONS" } else { "GET, HEAD, OPTIONS" };
-        if !allow.split(", ").any(|m| m == method) {
+        let head_list = name.is_none() && method == "HEAD" && self.has("head-list-405");
+        if head_list || !allow.split(", ").any(|m| m == method) {
             return Err(match self.fault {
                 "method-404" => problem(GONE),
                 "short-allow" => problem((405, "method-not-allowed")).with_header("allow", "GET"),
@@ -674,6 +784,9 @@ impl World {
         }
         let lists = name.is_none() && self.has("sub-token-lists");
         if who.kind == Kind::Sub && !self.has("sub-token-taken") && !lists {
+            if self.has("sub-token-tells") && name.is_some_and(|n| self.secrets.contains_key(n)) {
+                return Err(problem_with(NO, "detail", json!("a secret is out of reach")));
+            }
             return Err(problem(NO));
         }
         let writes = method == "PUT" || method == "DELETE";
@@ -696,6 +809,10 @@ impl World {
         let refused = || {
             if self.has("refusal-quotes") {
                 problem_with(BAD, "detail", json!(format!("cannot read {text}")))
+            } else if let Some(at) = text.find("sk-planted").filter(|_| self.has("quotes-start")) {
+                problem_with(BAD, "detail", json!(format!("unexpected token, \"{}\"...", &text[at..at + 10])))
+            } else if let Some(at) = text.rfind("z9z9z9z9").filter(|_| self.has("quotes-end")) {
+                problem_with(BAD, "detail", json!(format!("unexpected token, ...\"{}\"", &text[at..at + 8])))
             } else {
                 problem(BAD)
             }
@@ -776,7 +893,13 @@ impl World {
         let Some(name) = name else { return self.list(req, who) };
         let subject = who.subject.as_deref();
         let held = self.secrets.get(&name).cloned();
-        let may = |s: &Secret, op: &str| admits(&s.policy[op], subject, &s.owner);
+        let may = |s: &Secret, op: &str| {
+            if op == "read" {
+                self.reads(&name, s, subject)
+            } else {
+                admits(&s.policy[op], subject, &s.owner)
+            }
+        };
         let read_only = who.kind == Kind::Delegated { read_only: true } && !self.has("read-only-writes");
         if req.method == "PUT" {
             return self.put(req, subject.unwrap(), &name, body, read_only);
@@ -852,6 +975,10 @@ impl World {
         if self.has("hook-runs") {
             self.hook(name, event, "forsecret");
         }
+        // The input of this server's hooks does not name the path.
+        if self.has("hook-no-path") {
+            self.hook(name, event, "hookran");
+        }
     }
 
     fn condition(&self, req: &Req, held: Option<&Secret>, reads: bool) -> Result<(), Refusal> {
@@ -909,7 +1036,7 @@ impl World {
         if admits(&s.policy["write"], Some(who), &s.owner) && policy_ok && owner_ok {
             return Ok(());
         }
-        if admits(&s.policy["read"], Some(who), &s.owner) {
+        if self.reads(name, s, Some(who)) {
             return Err(if self.has("reader-404") { GONE } else { NO });
         }
         // A caller who may not read gets what a free name would answer, or not-found.
@@ -937,7 +1064,7 @@ impl World {
             return Reply { body: reply.clone(), ..Reply::empty(200) }.with_header("etag", &tag);
         }
         let held = self.secrets.get(name).cloned();
-        let reads = held.as_ref().is_none_or(|s| admits(&s.policy["read"], Some(who), &s.owner));
+        let reads = held.as_ref().is_none_or(|s| self.reads(name, s, Some(who)));
         let condition = self.condition(req, held.as_ref(), reads);
         if self.has("condition-first") && condition.is_err() {
             return problem((412, "precondition-failed"));
@@ -996,9 +1123,14 @@ impl World {
         if let Some(v) = value {
             s.value = Some(v.into());
         }
-        if (value.is_some() || self.has("version-without-value")) && !(self.has("version-kept") && s.version.is_some())
-        {
-            s.version = Some(if self.has("version-repeats") { s.version.unwrap_or(0) + 1 } else { rev });
+        let same = held.as_ref().is_some_and(|h| h.value == s.value) && self.has("same-value");
+        let kept = same || (self.has("version-kept") && s.version.is_some());
+        if (value.is_some() || self.has("version-without-value")) && !kept {
+            s.version = Some(match self.fault {
+                "version-repeats" => s.version.unwrap_or(0) + 1,
+                "version-hash" => value.unwrap_or_default().bytes().fold(7, |h, b| (h * 31 + u64::from(b)) % 1_000_003),
+                _ => rev,
+            });
         }
         if !(self.has("tag-without-policy") && body.keys().all(|k| k == "$policy")) || held.is_none() {
             s.rev = rev;
@@ -1006,7 +1138,7 @@ impl World {
         self.secrets.insert(name.into(), s.clone());
         self.hook_for_secret(name, if held.is_some() { "onChange" } else { "onCreate" });
         let status = if held.is_some() || self.has("create-200") { 200 } else { 201 };
-        let sees = admits(&s.policy["read"], Some(who), &s.owner);
+        let sees = self.reads(name, &s, Some(who));
         if !sees && !self.has("blind-writer-sees") {
             let shown = if value.is_some() { json!({"version": s.version.map(|v| v.to_string())}) } else { json!({}) };
             let reply = Reply::json(status, shown);
@@ -1038,7 +1170,8 @@ impl World {
         };
         let mut from = 0;
         if let Some(t) = req.query("pageToken") {
-            let Some((n, of)) = t.split_once(' ') else { return problem(BAD) };
+            let unknown = if self.has("token-garbage") { Some(("0", prefix)) } else { None };
+            let Some((n, of)) = t.split_once(' ').or(unknown) else { return problem(BAD) };
             if of != prefix && !self.has("list-token-loose") {
                 return problem(BAD);
             }
@@ -1049,7 +1182,7 @@ impl World {
         let under: Vec<_> = self.secrets.iter().filter(|(n, _)| n.starts_with(prefix)).collect();
         let mut rows: Vec<Value> = under
             .iter()
-            .filter(|(_, s)| all || admits(&s.policy["read"], subject, &s.owner))
+            .filter(|(n, s)| all || self.reads(n, s, subject))
             .map(|(n, s)| {
                 let mut row = self.representation(n, s);
                 row["name"] = json!(n);
@@ -1061,9 +1194,18 @@ impl World {
         }
         let hidden = rows.len() < under.len() && self.has("list-hints-more") && from == 0;
         let take = if self.has("list-pages-over") { size + 1 } else { size };
-        let page: Vec<Value> = rows.iter().skip(from).take(take).cloned().collect();
+        let mut page: Vec<Value> = rows.iter().skip(from).take(take).cloned().collect();
+        let mut more = from + take < rows.len() || hidden;
+        if self.has("page-then-filter") {
+            let taken: Vec<_> = under.iter().skip(from).take(take).map(|(n, _)| json!(n)).collect();
+            page = rows.iter().filter(|r| taken.contains(&r["name"])).cloned().collect();
+            more = from + take < under.len();
+        }
+        if self.has("filters-later-pages") {
+            more |= !page.is_empty() && rows.len() < under.len();
+        }
         let mut body = json!({"secrets": page});
-        if from + take < rows.len() || hidden {
+        if more {
             body["nextPageToken"] = json!(format!("{} {prefix}", from + take));
         }
         if self.has("list-counts") {
@@ -1248,13 +1390,16 @@ const NEEDS: &[(&str, &[&str])] = &[
     ("invocation-write-scope", &["WSCOPE"]),
     ("path-scoped-tokens", &["SUBTOKEN"]),
     ("mcp-facet", &["FACET"]),
-    ("object-policy-inheritance", &["LATER-ANCHOR"]),
+    ("object-policy-inheritance", &["LATER-ANCHOR", "INHERITED-USE"]),
+    ("inherited-matcher", &["INHERITED-USE"]),
+    ("object-remove", &[]),
+    ("object-listing", &[]),
     ("object-data-access", &["CODE", "NO-HOOK"]),
     ("lifecycle-hooks", &["NO-HOOK"]),
     ("data-properties", &["LISTS-CONNECTORS", "LISTS-VERIFIERS"]),
     ("property-inheritance", &["LISTS-CONNECTORS", "LISTS-VERIFIERS"]),
-    ("webhook-verification", &["BIND-WEBHOOK"]),
-    ("verb-http-handler", &["BIND-WEBHOOK"]),
+    ("webhook-verification", &["BIND-WEBHOOK", "INHERITED-USE"]),
+    ("verb-http-handler", &["BIND-WEBHOOK", "INHERITED-USE"]),
     ("delegated-tokens", &["DELEG-SECRET-VALUE"]),
 ];
 
@@ -1296,7 +1441,11 @@ fn absent_stub(fault: &'static str) -> stub::Stub {
             let held = stored.lock().unwrap().iter().any(|p| path.ends_with(p.as_str()));
             return if held { Reply::json(200, json!({})) } else { problem(GONE) };
         }
+        let writes = ["PUT", "POST", "PATCH", "DELETE"].contains(&req.method.as_str());
         let reply = match (fault, req.method.as_str()) {
+            ("asks-first", _) if writes && req.header("authorization").is_none() => problem((401, "unauthorized")),
+            ("always-401", _) if writes => problem((401, "unauthorized")),
+            ("reads-401", "GET") => problem((401, "unauthorized")),
             ("put-405", "PUT") | ("root-405", "POST") if fault == "put-405" || path == "/secrets" => {
                 problem((405, "method-not-allowed"))
             }
@@ -1322,13 +1471,20 @@ fn a_server_without_the_token_has_nothing_at_secrets() {
     for tokens in [false, true] {
         let rep = run(&absent_stub(""), ALL, tokens);
         assert_eq!(rep.tag(id), "PASS", "{}", rep.dump());
+        // A server may ask for a credential first, and then the run says what it did not see.
+        let rep = run(&absent_stub("asks-first"), id, tokens);
+        assert_eq!(rep.tag(id), "PASS", "{}", rep.dump());
+        assert_eq!(rep.dump().contains("set RESTACT_CONFORMANCE_TOKEN to see"), !tokens, "{}", rep.dump());
     }
+    let rep = run(&absent_stub("always-401"), id, true);
+    assert_eq!(rep.tag(id), "FAIL", "a 401 to a valid credential: {}", rep.dump());
     for (fault, words) in [
+        ("reads-401", "GET /secrets"),
         ("put-405", "PUT /secrets/"),
         ("root-405", "POST /secrets"),
         ("options-204", "OPTIONS"),
         ("other-code", "not-found"),
-        ("echoes", "holds the value"),
+        ("echoes", "holds the secret value"),
         ("stores", "stored something"),
     ] {
         let rep = run(&absent_stub(fault), id, false);
