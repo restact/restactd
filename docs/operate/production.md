@@ -107,6 +107,7 @@ A WAF, API gateway or proxy rule that inspects request bodies has to read them t
   location ~ ^/secrets(/|$) {
       # First repeat every proxy_set_header and auth_request line that applies to /act.
       proxy_pass http://restactd:8080;
+      proxy_http_version 1.1;        # the default before nginx 1.29.7 is 1.0, which buffers a chunked body regardless of the next line
       proxy_request_buffering off;   # or a client_body_buffer_size as large as client_max_body_size
       gzip off;
   }
