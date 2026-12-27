@@ -725,7 +725,7 @@ pub(crate) fn audit(op: &str, object_path: &str, principal: &str, outcome: &str)
 
 // ---------------------------------------------------------------------------
 // D2b: the shared backend-conformance suite. Written once against the trait;
-// tranche (b) calls `conformance::run` again over the OpenBao adapter (under the
+// the OpenBao adapter's tests run it again (over a mock server, and under the
 // out-of-CI compose harness) — unchanged.
 // ---------------------------------------------------------------------------
 

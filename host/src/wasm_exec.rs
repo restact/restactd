@@ -9072,25 +9072,13 @@ impl WasmtimeExecutor {
         self.ctx.egress_connector_prefix = prefix;
     }
 
-    /// Override the configured secrets mount PATTERN (ADR-0087 D3). Production
-    /// derives it from `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` in `new()`;
-    /// this test-only seam sets the pattern the R1 verb-tier refusal checks
-    /// against without touching process-global env (which would race parallel
-    /// tests).
-    #[cfg(test)]
-    pub fn set_secrets_mount_pattern(&mut self, pattern: Option<String>) {
-        self.ctx.secrets_mount_pattern = pattern;
-    }
-
     /// Wire the boot-verified secrets backend into the engine (ADR-0087 D3/D4),
     /// AFTER the executor already exists — `serve()` opens the backend once the
     /// executor is built (mirroring the other post-construction setters above,
     /// which flip fields tests need without an env round-trip). Never called for
     /// a worker's own executor: a worker never serves the HTTP data plane
     /// (`build_worker_executor` leaves this unset, so `secrets_backend` stays
-    /// `None` there — the mediated seal/DELETE trait methods are unreachable on
-    /// that path in the first place, since `data_plane.rs` only ever holds the
-    /// PARENT's `Arc<dyn Executor>`).
+    /// `None` there; `/secrets` is served by the parent alone).
     pub fn set_secrets_backend(&mut self, backend: Arc<dyn crate::secrets::SecretsBackend>) {
         self.ctx.secrets_backend = Some(backend);
     }

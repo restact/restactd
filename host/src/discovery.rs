@@ -607,8 +607,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // `RouteContext::mediated_call` itself reads, so this token can never
     // advertise a surface that would answer `None`, or vice versa (the house
     // pattern `mcp-facet` and `secrets-management` above already follow). The
-    // interlock is asymmetric: the mount WITHOUT an allowlist advertises
-    // nothing and boots unchanged; the allowlist without the mount never boots.
+    // interlock is asymmetric: secrets WITHOUT an allowlist advertise
+    // nothing here and boot unchanged; the allowlist without secrets never boots.
     if state.egress.is_some() {
         features.push("mediated-egress");
     }

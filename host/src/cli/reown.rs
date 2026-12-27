@@ -7,7 +7,7 @@
 //! event.
 //!
 //! The order, each step before everything after it: the values (exit 2), the confirmation rule
-//! (exit 2), the secrets mount (exit 2), the store target, the restore marker (exit 1), the store
+//! (exit 2), the store target, the restore marker (exit 1), the store
 //! root (exit 2), then the lock (a real move) or the connection, and the run.
 
 use std::io::{IsTerminal, Write};

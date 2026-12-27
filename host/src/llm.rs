@@ -683,7 +683,7 @@ fn dispatch(
     // call `egress::send` — see below.
     //
     // D4: resolve the ONE declared secret reference — the SAME resolution
-    // logic (two-sided binding, mount residency, read gate, resolve, the
+    // logic (two-sided binding, read gate, resolve, the
     // D7.1 min-length/UTF-8 gates, scrub-learn) the untyped connector's
     // template splice uses — THEN build and send, all
     // inside ONE closure the scrub tail below wraps. Fix round 1 (I-1):
@@ -4102,7 +4102,7 @@ mod tests {
                 attrs.insert("$policy".to_string(), policy.into());
                 store.put_attrs(path, &attrs).expect("seed");
             };
-            put(SECRET, READ_BY_BOB, secret_obj());
+            put(&record_key(SECRET), READ_BY_BOB, secret_obj());
             if let Some((policy, value)) = above {
                 put(ABOVE, policy, BTreeMap::from([(member.to_string(), value.into())]));
             }

@@ -25819,10 +25819,8 @@ impl crate::coordinator::Coordinator for R3pFailingLocks {
 // =========================================================================
 // Round 4 (restact#583, restact#612): a refused write to an existing object the caller may not
 // read is answered exactly as the same request is where nothing is stored, in every case: a
-// secrets slot under a marked anchor, a write with no properties, and the host operator.
+// write with no properties, and the host operator.
 // =========================================================================
-
-const R4_ABSENT_SLOT: &str = "ws/w1/secrets/r4-absent-sibling";
 
 /// `updated.subject` of `path` as the owner reads it through the provenance facet.
 async fn r4_updated_subject(fx: &R3Fx, path: &str) -> String {

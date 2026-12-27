@@ -1006,3 +1006,41 @@ mod tests {
         assert_ne!(s.port, 0);
     }
 }
+
+/// A stored upload as the registry holds it, inserted past the deploy gate.
+pub(crate) fn uploaded(props: Vec<crate::policy::PropertyDef>) -> crate::registry::DeployedVerb {
+    use crate::registry::{CodeWriter, DeployedVerb};
+    DeployedVerb {
+        call_owners: Default::default(),
+        declared: Default::default(),
+        owner_authored: false,
+        code_writer: CodeWriter::NotOwner,
+        anonymous_code: false,
+        http: None,
+        sha256: "deadbeef".into(),
+        kind: VerbKind::Action,
+        limits: Limits::default(),
+        imports: vec![],
+        allowed_calls: Default::default(),
+        action_calls: Default::default(),
+        policy: crate::tests::secrets_rig::public_policy("mallory"),
+        granted_compose: false,
+        granted_data: false,
+        granted_event: false,
+        granted_llm: false,
+        source_media_type: "application/wasm".into(),
+        source_sha256: None,
+        produces: None,
+        description: None,
+        requires: Vec::new(),
+        schemas: Default::default(),
+        data_properties: props.into_iter().map(Into::into).collect(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        invoker_via: Vec::new(),
+        elevated: None,
+        paused: false,
+        code_fault: None,
+        native: None,
+    }
+}

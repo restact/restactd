@@ -218,6 +218,66 @@ async fn a_connectors_entry_that_names_a_verb_is_refused() {
     assert!(record(&r, NAME).is_empty() && r.vault.calls("put") == 0, "nothing is stored");
 }
 
+/// A caller who may not read a secret meets the answers of a name nobody uses, whatever the method.
+#[tokio::test]
+async fn a_secret_the_caller_may_not_read_answers_as_an_absent_one() {
+    let r = rig();
+    stored(&r, NAME, CANARY).await;
+    let absent = "ws/absent";
+    for (method, query) in [("GET", ""), ("GET", "?meta=policy"), ("GET", "?meta=access"), ("HEAD", ""), ("DELETE", "")]
+    {
+        let ask = |name: &str| Req { query, ..Req::new(method, &format!("/secrets/{name}")).by("bob") };
+        let (there, not) = (send(&r, ask(NAME)).await, send(&r, ask(absent)).await);
+        let said = |x: &R, name: &str| (x.status, x.text.replace(name, "<name>"), x.header("etag").to_string());
+        assert_eq!(said(&there, NAME), said(&not, absent), "{method} {query}");
+        assert!(there.status == StatusCode::NOT_FOUND, "{method} {query}: {}", there.status);
+    }
+    assert!(!send(&r, Req::new("GET", "/secrets").by("bob")).await.text.contains("stripe"));
+    assert_eq!(r.vault.versions(NAME).len(), 1, "nothing was removed");
+}
+
+/// `null` is no value of any member, and a refused request stores nothing.
+#[tokio::test]
+async fn a_null_member_is_refused() {
+    let r = rig();
+    for member in ["value", "connectors", "verifiers", "$policy", "$owner"] {
+        let mut body = json!({"value": CANARY});
+        body[member] = Value::Null;
+        let res = send(&r, secret_req(NAME, body)).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{member}: {}", res.text);
+        assert!(!res.text.contains(CANARY), "{member}: {}", res.text);
+    }
+    assert!(record(&r, NAME).is_empty() && r.vault.calls("put") == 0, "nothing is stored");
+}
+
+/// A reset takes every value its records name, an earlier one a rotation left included, and one it cannot remove
+/// serves nobody after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_takes_the_values_with_the_records() {
+    for fails in [false, true] {
+        let r = rig();
+        r.vault.fail("delete");
+        stored(&r, NAME, "one").await;
+        stored(&r, NAME, "two").await;
+        stored(&r, "bob/key", "three").await;
+        assert_eq!(r.vault.versions(NAME).len(), 2, "setup: the rotation left the earlier value");
+        let left = version(&r, NAME);
+        if !fails {
+            r.vault.heal();
+        }
+        r.exec.reset().expect("reset");
+        assert!(record(&r, NAME).is_empty(), "the record is gone");
+        assert_eq!(
+            (r.vault.versions(NAME).len(), r.vault.versions("bob/key").len()),
+            if fails { (2, 1) } else { (0, 0) }
+        );
+        r.vault.heal();
+        stored(&r, NAME, "four").await;
+        assert_ne!(version(&r, NAME), left);
+        assert_eq!(r.vault.value(NAME, &version(&r, NAME)), Some(b"four".to_vec()));
+    }
+}
+
 // ---- a backend or a store that fails part way -----------------------------------------------------
 
 #[tokio::test]

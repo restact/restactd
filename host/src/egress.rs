@@ -35,8 +35,8 @@
 //! [`send`] is the single outbound seam and it refuses unconditionally
 //! (`egress-not-implemented`). Nothing in this module opens a socket.
 //!
-//! - Part 2 — D4 secret affinity: two-sided binding, mount residency, the
-//!   `read` gate on each reference, `SecretsBackend::resolve()` (its first
+//! - Part 2 — D4 secret affinity: two-sided binding, the
+//!   `read` gate on each secret, `SecretsBackend::resolve()` (its first
 //!   caller), whole-value substitution into the connector's `splice` slots, and
 //!   the `splice-slot-conflict`/`splice-body-not-json` caller-shape refusals.
 //! - Part 3 — D5 SSRF (the `RESTACT_EGRESS_ALLOW` destination match, resolve
@@ -1066,7 +1066,7 @@ pub(crate) fn egress_from_env(secrets_in_service: bool) -> Result<Option<Arc<Egr
     match decide_egress_boot(allow.as_deref(), prefix.as_deref(), allow_loopback, secrets_in_service, ceilings) {
         EgressBoot::Absent => {
             // D8: no token, no warning, no quota dimension, `mediated_call` →
-            // `None`. A host with the mount in service and no allowlist boots
+            // `None`. A host with secrets in service and no allowlist boots
             // exactly as it did before this ADR.
             Ok(None)
         }
@@ -6004,8 +6004,8 @@ mod tests {
         }
     }
 
-    /// The D7 host: a governed connector with a splice slot, a mount-resident
-    /// reference bound back to it, and a backend holding [`MARKER`].
+    /// The D7 host: a governed connector with a splice slot, a
+    /// secret bound back to it, and a backend holding [`MARKER`].
     fn d7_host(port: u16, splice: &str) -> (Arc<AppState>, Arc<Vault>, EgressConfig) {
         d7_host_with_secret(port, splice, MARKER)
     }

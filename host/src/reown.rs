@@ -279,7 +279,7 @@ impl Progress {
     pub(crate) fn audit_message(&self, operator: &str, req: &ReownRequest, part_way: bool) -> String {
         use crate::egress::escape_field;
         format!(
-            "warning: admin reown by '{}': '{}' -> '{}' at '{}' (subtree={}): {} verbs, {} objects, {} secret slots skipped{}",
+            "warning: admin reown by '{}': '{}' -> '{}' at '{}' (subtree={}): {} verbs, {} objects, {} secrets skipped{}",
             escape_field(operator),
             escape_field(&req.from),
             escape_field(&req.to),

@@ -8026,7 +8026,6 @@ mod tests {
     use crate::page_token::{QueryIdentity, TokenPlane};
     use crate::policy::{PropAcl, Subject};
     use crate::store::MemStore;
-    use crate::tests::test_support::seal_core;
     use crate::tests::BlobUnbounded;
 
     /// An `inherit`-declared property with a default, like an `aura` declared on a
@@ -10979,7 +10978,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_reads_a_mount_cases() {
+    fn snapshot_read_cases() {
         /// The inherited values a snapshot reports over a mixed ancestry: held at several depths, one holder
         /// refused by its `$policy`, one member refused by the declaration's ACL.
         fn snapshot_reports_the_same_inherited_values_over_a_mixed_ancestry() {
@@ -13589,7 +13588,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_1020_secret_mount_cases() {
+    fn issue_1020_delete_boundary_cases() {
         /// restact#983: fail closed. If the boundary cannot be recorded (transport returns seq 0), the delete is
         /// refused as a store fault and the object is untouched. (Not asserted: that no `onDelete` hook fired; the
         /// refusal returns before `on_object_delete`, and a deterministic hook probe needs a deployed guest.)
@@ -13759,11 +13758,6 @@ mod tests {
         }
     }
 
-    // ---- ADR-0087 D4-D8 (tranche c): the mediated mount ----
-
-    const MOUNT_PATH: &str = "ws/w1/secrets/stripe-key";
-    const SENTINEL: &[u8] = b"sk_live_PLANTED_SENTINEL_never_persisted";
-
     #[test]
     fn a_verb_tier_create_cases() {
         /// M1: the VERB-TIER half of ADR-0094's creating-write
@@ -13893,9 +13887,6 @@ mod tests {
                 assert_eq!(policies[0].fields.get("restact.policy.decision").map(String::as_str), Some(want));
             }
         }
-        // Span-volume measurement for a SUCCESSFUL secrets-mount delete, not just the already-pinned refusal above.
-        // Printed with `--nocapture`; asserted only as a sanity floor, never an exact-count regression pin.
-
         fn object_delete_cascade_refused_by_a_corrupt_manifest_errors_and_leaves_the_verb_served_and_the_file_untouched(
         ) {
             let dir = tempfile::tempdir().expect("tempdir");

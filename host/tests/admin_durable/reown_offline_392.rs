@@ -1024,7 +1024,7 @@ fn filesystem_move_carries_over_what_the_adr_says_and_names_restactd_reown() {
         );
         // D6: the audit line on stderr names the actor.
         let audit = format!(
-            "warning: admin reown by 'restactd:reown': 'bob' -> 'alice' at 'ws/acme' (subtree=true): {v} verbs, {o} objects, 0 secret slots skipped"
+            "warning: admin reown by 'restactd:reown': 'bob' -> 'alice' at 'ws/acme' (subtree=true): {v} verbs, {o} objects, 0 secrets skipped"
         );
         assert!(out.stderr.lines().any(|l| l == audit), "[{name}] the audit line {audit:?}: {}", out.dump());
         // D5: --no-secrets alone runs and says so.
@@ -1805,7 +1805,7 @@ fn d5_a_full_pair_skips_and_counts_the_slot() {
             o.dump()
         );
         if !dry {
-            assert!(o.stderr.contains("1 secret slots skipped"), "{}", o.dump());
+            assert!(o.stderr.contains("1 secrets skipped"), "{}", o.dump());
             let h = boot(d.path(), &auth_env(INPROC, &[]));
             let v = h.json(&mint("bob"), "/act/ws/acme/secrets/k?meta=policy");
             assert_eq!(v["owner"], "bob", "the slot stays with from: {v}");

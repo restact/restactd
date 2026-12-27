@@ -154,7 +154,7 @@ pub(crate) async fn serve(
     let secrets_backend = crate::secrets::open_secrets_backend_from_env()?;
     // What webhooks and connectors need: a value can be looked up, wherever it is kept.
     let secrets_in_service = secrets_backend.is_some() || secret_lookup.is_some();
-    // One wrapped backend for the mount's writers and every reader, so a write on this node drops
+    // One wrapped backend for the writes at /secrets and every reader, so a write on this node drops
     // the webhook key cache's entry (ADR-0161 D17); a worker never holds one.
     let (secrets_backend, webhook_keys) = match secrets_backend {
         Some(b) => {
