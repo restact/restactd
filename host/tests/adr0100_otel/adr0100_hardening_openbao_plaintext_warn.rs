@@ -80,9 +80,11 @@ fn sec_url_plaintext_http_to_lan_ip_warns_once_and_still_boots() {
     let stub = OpenBaoStub::start(&format!("{ip}:0"));
     let port = stub.port;
     let (_dir, token_file) = make_token_file();
+    // Sign-in is configured, so the warning about secrets without it is not a second line.
     let host = HostProc::start(&[
         ("RESTACT_SECRETS_URL", &format!("http://{ip}:{port}/secret")),
         ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", "X-User"),
     ]);
     let stderr = host.stderr_text();
     let warnings = warning_lines(&stderr);
