@@ -2005,7 +2005,7 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
 
 ### D33 — Verify-gated verbs: reachable only by a signed delivery (ADR-0161 D22, Channel reach)
 
-A verb whose discovery entry carries `httpVerb.verify` (the scheme only; the secret reference never
+A verb whose discovery entry carries `httpVerb.verify` (the scheme only; the secret's name never
 appears) is called by a sender that signs its requests, never by a tool call, so the bridge treats
 discovery as the one source for "gated" and keeps no list of its own.
 
@@ -2020,7 +2020,7 @@ discovery as the one source for "gated" and keeps no list of its own.
   A refused secret check can name the reference, and only its owner reaches that check.
 - **Parameters.** `verify` and `verify_secret` are strings, refused naming `webhook-verification`
   (nothing sent) when the host does not advertise it, and count as options (D23). An options redeploy
-  sends neither, so the host keeps the gate; the secret reference is not in discovery to carry over.
+  sends neither, so the host keeps the gate; the secret's name is not in discovery to carry over.
   Naming a scheme on a **create** also sends `exec=public` and `llm=deny` unless given: the host
   refuses a signed receiver that is not public to execute or that holds `llm`. A webhook sender calls
   anonymously (D22) and the signature check is its authentication. This is the one place a call
@@ -2028,7 +2028,7 @@ discovery as the one source for "gated" and keeps no list of its own.
   existing verb is not widened (a verb that is not yet public gets the host's refusal, and a verb admin
   answers it with an explicit `exec`).
 - **Gates.** `verify: "none"` removes the signature check, so it needs
-  `RESTACT_MCP_ALLOW_VERB_ADMIN` at call time like `runs_as`; a scheme and a secret reference do not.
+  `RESTACT_MCP_ALLOW_VERB_ADMIN` at call time like `runs_as`; a scheme and a secret's name do not.
   The host's own refusals (a short key, a missing secret, clearing `verify` on a verb that runs as its
   owner without `runs_as`) come back as tool errors carrying the host's detail, like any other refusal.
   Clearing the gate never carries the descriptor's `runs_as=owner` over, so that last rule can fire.

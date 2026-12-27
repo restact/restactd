@@ -88,7 +88,7 @@ itself.
 - Someone who may store an object below a verb's path can cost its owner that extra request. It gives them no access.
 - Code deletes and `props` writes on paths with as many segments wait for each other, on all nodes, for one write.
 - A `props` write needs the stored code (ADR-0016). Where that is missing, the owner uploads it again first. Where an
-  upload is refused too (a reserved name, or a path that begins with `{…}` under `strict`), the rule stays until the code
+  upload is refused too (a path that begins with `{…}` under `strict`), the rule stays until the code
   is restored.
 - The server process decides, so both executors behave alike, and all three stores answer the same few lookups.
 

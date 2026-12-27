@@ -1079,7 +1079,7 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
 - `GET /openapi.json` lists, per operation, the statuses the verb's kind and grant admit (narrowed by an accessor's
   name), the declared request header fields as header parameters (not `Accept`, `Content-Type` or
   `Authorization`, which OpenAPI ignores), the declared query names as query parameters, and a `Location` response header on `302` and `303`.
-- A receiver for a signed webhook adds `verify=<scheme>` and `verify_secret=<reference>`; the host checks the
+- A receiver for a signed webhook adds `verify=<scheme>` and `verify_secret=<secret name>`; the host checks the
   signature and the replay guard before the verb runs. See [Receive signed webhooks](guides/webhooks.md).
 - Discovery gives the verb an `httpVerb` member (`requestHeaders`, `requestQuery` with `*` last, `produces` with its own type first,
   `redirects`) and lists `request` and `response` in its `interfaces`.

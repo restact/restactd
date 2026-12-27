@@ -1314,7 +1314,7 @@ fn deploy_verb_tool(
         "verify_secret".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The secret reference the signature is checked against, e.g. \"ws/1/secrets/hook-key\" (the host reads the secret; it is never shown). Sent with `verify`. Needs `webhook-verification`."
+            "description": "The name of the secret the signature is checked against, e.g. \"ws/1/hook-key\" (the host reads the secret; it is never shown). Sent with `verify`. Needs `webhook-verification`."
         }),
     );
     properties.insert(
@@ -1385,7 +1385,7 @@ fn deploy_verb_tool(
              and a status of 400 or more the verb set is a tool error with the same shape. \
              `runs_as` takes owner or caller (with verb admin enabled). An options redeploy keeps the declaration unless you name it; \
              `http: false` drops it, except on a verb with a `verify` gate, which keeps it until `verify: \"none\"`.\n\n\
-             Webhook section: `verify` (a scheme) and `verify_secret` (the secret reference) make \
+             Webhook section: `verify` (a scheme) and `verify_secret` (the secret's name) make \
              the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
              no call_function or call_action recipe. `verify: \"none\"` needs verb admin, and clearing verify on a verb \
              that runs as its owner also needs runs_as (the bridge does not restate the owner); the host refuses \

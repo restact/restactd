@@ -112,7 +112,7 @@ refuse it. Both `get_verb` and the deploy result show `reachable: "signed delive
 and omit the `call_function` or `call_action` recipe.
 
 For webhooks, `deploy_verb` takes `verify` (a scheme or `none`) and `verify_secret`
-(the secret reference). If the server lacks `webhook-verification`, the error names
+(the secret's name). If the server lacks `webhook-verification`, the error names
 that feature. Choosing a scheme on creation also sets `exec=public` and `llm=deny`
 as the host requires. The sender calls anonymously and the signature authenticates
 the delivery. Only this creation step can set `execute` without verb admin.

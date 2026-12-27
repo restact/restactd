@@ -526,7 +526,7 @@ A sender reports failed deliveries to a verb deployed with `verify`. The host lo
 | `stale-timestamp`, `future-timestamp` | `403` | The signed timestamp is more than 300 seconds from the host's clock. Check NTP on both ends. |
 | `mismatch` | `403` | The signature differs. The key stored at the reference is not the sender's, or the body was changed on the way (a proxy that re-encodes it). |
 | `not-bound` | `503` | The reference's `verifiers` no longer lists this route and owner. Add the entry. |
-| `secret-denied` | `503` | The owner can no longer read the reference. |
+| `secret-denied` | `503` | The owner can no longer read the secret. |
 | `secret-unavailable` | `503` | The secrets backend or the object store did not answer. Senders that retry recover on their own. |
 | `key-too-short` | `503` | The stored key is under 16 bytes. Generate a longer one at the sender (`openssl rand -hex 32`) and write it to the reference again. |
 | `owner-changed` | `503` | The verb's owner changed after the deploy. Redeploy it as the new owner and list that owner in `verifiers`. |

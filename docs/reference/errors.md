@@ -178,7 +178,7 @@ for the next step.
 
 | Code | Status | Cause | What to do |
 |---|---|---|---|
-| `secret-not-declared` | `403` | The connector's `splice` names a secret reference that its `secretRefs` does not list. | Add the reference to `secretRefs`, or take it out of `splice`. |
+| `secret-not-declared` | `403` | The connector's `splice` names a secret that its `secretRefs` does not list. | Add the secret to `secretRefs`, or take it out of `splice`. |
 | `secret-not-bound` | `403` | The secret does not allow this use: its `connectors` member does not list the connector, or, when a signed webhook receiver is deployed, its `verifiers` member does not list the route and owner. | The secret's owner adds the entry. On a deploy the `detail` gives it. |
 | `secret-too-short` | `403` | The value is under 8 bytes for a connector. For a webhook receiver it is under 16 bytes, or is not valid base64 for `standard-webhooks`. | Store a value that meets the rule. |
 | `placeholder-in-caller-data` | `403` | The headers or body the verb passed to the call contain the text `${secret:`. | Remove it. A secret is named only in the connector's own `splice`. |
