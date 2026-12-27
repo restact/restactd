@@ -1128,6 +1128,93 @@ async fn a_new_reader_through_an_anchor_gets_no_earlier_event() {
     report(failures);
 }
 
+const UNHANDING: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+
+/// Alice's object `g`, which hands nothing down and stands below no folder that does, with the mark `own`; and
+/// the tombstone `held` already standing at its path.
+fn plant_marked(fx: &ReplayFx, g: &str, own: &str, held: Option<&str>) {
+    let mut m = Attrs::new();
+    m.insert("$owner".to_string(), Value::from("alice"));
+    m.insert("$policy".to_string(), Value::from(UNHANDING));
+    m.insert(crate::replay_floor::ATTR.to_string(), Value::from(own));
+    fx.st.store.put_attrs(g, &m).expect("plant");
+    if let Some(held) = held {
+        let t = Attrs::from([(crate::replay_floor::ATTR.to_string(), Value::from(held))]);
+        fx.st.store.put_attrs(&crate::replay_floor::tombstone_key(g), &t).expect("plant");
+    }
+}
+
+/// Where a deletion changes nobody's authority it leaves the mark that stands, the one withholding more when a
+/// tombstone is already there. Marks without an order that holds at every boot, and marks that cannot be read,
+/// give a mark of the moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_changes_nobodys_authority_leaves_the_mark_that_stands() {
+    let mut failures = Vec::new();
+    for b in backends() {
+        let fx = ReplayFx::on(b.store.clone(), false);
+        let (epoch, _) = fx.st.event_bus.floor_basis().expect("an epoch");
+        let now = |seq: u64| format!("{epoch}:{seq}");
+        let high = (0..20).map(|_| fx.publish(&fx.p("elsewhere"), "x")).max().expect("published");
+        // (name, the object's mark, a standing tombstone's, the tombstone left; `None` is a mark of the moment)
+        let cases: [(&str, String, Option<String>, Option<String>); 7] = [
+            ("another-epoch", "gone:7".into(), None, Some("gone:7".into())),
+            ("higher-own", now(9), Some(now(3)), Some(now(9))),
+            ("higher-held", now(3), Some(now(9)), Some(now(9))),
+            ("epochs-differ", now(3), Some("gone:9".into()), None),
+            ("unreadable-own", "x".into(), None, None),
+            ("unreadable-held", now(3), Some("x".into()), None),
+            ("pending-held", now(3), Some("pending".into()), None),
+        ];
+        for (name, own, held, want) in cases {
+            let at = format!("[{}/{name}]", b.name);
+            let g = fx.p(name);
+            plant_marked(&fx, &g, &own, held.as_deref());
+            let r = fx.call("DELETE", &format!("/act/{g}"), &fx.alice, None, b"").await;
+            assert!(r.status.is_success(), "{at} DELETE: {} {}", r.status, r.text());
+            let tomb = fx.stored(&crate::replay_floor::tombstone_key(&g));
+            let got = tomb.get(crate::replay_floor::ATTR).and_then(Value::as_str).unwrap_or_default();
+            let ok = match &want {
+                Some(want) => got == want,
+                None => got
+                    .rsplit_once(':')
+                    .is_some_and(|(e, seq)| e == epoch && seq.parse::<u64>().is_ok_and(|s| s >= high)),
+            };
+            if !ok {
+                failures.push(format!("{at} tombstone {got:?}, want {want:?}"));
+            }
+        }
+    }
+    report(failures);
+}
+
+/// What the mark withheld before the deletion stays withheld after it, and what it let through still comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_event_withheld_before_a_deletion_stays_withheld_after_it() {
+    let mut failures = Vec::new();
+    for b in backends() {
+        let fx = ReplayFx::on(b.store.clone(), false);
+        let (epoch, _) = fx.st.event_bus.floor_basis().expect("an epoch");
+        let g = fx.p("g");
+        let x = format!("{g}/x");
+        put_raw(&fx, &x, "bob", None, None);
+        let secret = fx.publish(&x, "E-secret");
+        // A tombstone of an earlier object at this path, below the object's own mark.
+        plant_marked(&fx, &g, &format!("{epoch}:{secret}"), Some(&format!("{epoch}:0")));
+        fx.publish(&x, "E-seen");
+        for (when, delete) in [("before", false), ("after", true)] {
+            if delete {
+                let r = fx.call("DELETE", &format!("/act/{g}"), &fx.alice, None, b"").await;
+                assert!(r.status.is_success(), "[{}] DELETE: {} {}", b.name, r.status, r.text());
+            }
+            let s = fx.sse(&fx.bob, &x, Cur::After(0), "E-seen").await;
+            if !s.has("E-seen") || s.has("E-secret") {
+                failures.push(format!("[{}] {when}: {} {}", b.name, s.status, s.text));
+            }
+        }
+    }
+    report(failures);
+}
+
 /// A folder stops closing what lies below it, then is deleted: the mark that change left goes into a tombstone,
 /// although the object by then stores no `$policy`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

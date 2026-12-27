@@ -77,6 +77,9 @@ fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
         elevated: None,
         policy: crate::policy::Policy::owner_only("alice"),
         paused: false,
+        code_writer: Default::default(),
+        anonymous_code: false,
+        native: false,
     }
 }
 

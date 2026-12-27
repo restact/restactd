@@ -27,7 +27,8 @@ advertises.
 }
 ```
 
-Discovery lists only the verbs the caller may read or invoke (or owns), so two
+Discovery lists only the verbs the caller may read or invoke (or owns), without
+those the operator's `RESTACT_TRUSTED_AUTHORS` would refuse to them, so two
 callers can see different lists; a bad credential gets `401`. Responses vary on
 the identity headers. With `verb-owned-by-caller`, each entry carries `ownedByCaller`
 (beside `route` and `verb`, never inside `verb`): `true` when the caller owns the
@@ -44,7 +45,7 @@ owner-only, `403` for others).
 
 | Field | Acting on it |
 |---|---|
-| `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together, but overlapping read-then-write calls can still lose an update; `conditional` = per-key last-writer-wins |
+| `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together, but overlapping read-then-write calls can still lose an update of an `instance` property; `conditional` = per-key last-writer-wins |
 | `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns and may write — `PUT /act/<obj>` first, then deploy, else `409`. `implicit`: independent planes |
 | `accessorDispatch` | when true, bare-object CRUD may dispatch to accessor verbs (`:get`/`:list`/`:update`/`:set`/`:create`/`:delete`) instead of serving stored data |
 | `lifecycleHooks` | when true, data-plane PUT/DELETE fire a deployed `onCreate`/`onChange`/`onDelete` hook |

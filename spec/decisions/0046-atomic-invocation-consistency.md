@@ -47,7 +47,8 @@ the whole set** (logged): all-or-nothing where the conditional path drops per ke
 refusal: a declared property's `final` or `acl` answers `409` `property-final` or `403` `forbidden`; a property whose
 declaration moved between `instance` and `shared` during the call answers `503` `unavailable` with `Retry-After: 1`; a
 store failure answers `503` (see *Consequences*); an ancestor claim answers `409` `ancestor-claim` (ADR-0118), the
-object-count or storage cap `429` `quota`, and a lost anchor or a missing parent `409` `conflict` (ADR-0209); a timeout
+object-count or storage cap `429` `quota`, a lost anchor or a missing parent `409` `conflict` (ADR-0209), and a value
+that changed after the frame read it from the `shared` record it writes `409` `conflict` (ADR-0020); a timeout
 ends the call as a timeout; any other policy drop (`$policy`, an object size cap, the creation gate) is silent when the
 set holds only puts. Then each
 per-key write is applied; per-path semantics are preserved (a foreign commit stamps `$owner`
@@ -61,7 +62,7 @@ The level and the `object-cas` feature ([ADR-0061](0061-atomic-conditional-write
 
 1. **Refusal at the call site.** While an invocation executes at `atomic-invocation`, a `set-at-if` call MUST fail with a host error (guest-visible code `unsupported-consistency`, message naming the level) and MUST perform no compare and no write. At every other level ADR-0061's synchronous-commit contract stands.
 2. **Discovery stays honest.** A host whose advertised level is `atomic-invocation` MUST NOT advertise `object-cas`. The token emission and the refusal read the same `consistency_from_env()` seam. `atomic-conditional` is unaffected (the data-plane `If-Match` path is not part of an invocation frame). Component linking is unaffected: the WIT interface still exports the function, the token is the availability signal and the runtime refusal is its backstop.
-3. **The narrowing, stated plainly.** At this level the host offers no lost-update-free collection primitive: a buffered read-modify-write of a JSON-encoded membership list is last-writer-wins at frame commit (the commit-time re-check is an authorization re-check, not a version check). The level suits single-writer and structural frame-atomic workloads, not the create-then-CAS-append pattern.
+3. **The narrowing, stated plainly.** At this level the host offers no lost-update-free collection primitive for an `instance` property (a `shared` one is compared at commit, [ADR-0020](0020-declared-data-properties.md)): a buffered read-modify-write of a JSON-encoded membership list is last-writer-wins at frame commit (the commit-time re-check is an authorization re-check, not a version check). The level suits single-writer and structural frame-atomic workloads, not the create-then-CAS-append pattern.
 4. **Re-admission.** CAS intents may rejoin the atomic write set, validated when called, re-validated and committed atomically at frame end under a write-intent journal that also closes the crash-apply residual below. The refusal is then removed in the same change, and the changed conflict-surfacing semantics (a conflict between call and commit propagates after guest return) get their own ADR. Re-admission is additive.
 
 The draft's §consistency-txn and the `set-at-if` doc comment in `wit/object.wit` carry this rule.

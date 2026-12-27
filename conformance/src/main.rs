@@ -5062,7 +5062,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // JavaScript counter fixture (source) that increments a `count` attribute.
     match fixture_opt("RESTACT_FIX_COUNTER") {
         None => {
-            for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03", "OPT/PUTNULL-FINAL"] {
+            for id in [
+                "OPT/DATAPROP-01",
+                "OPT/DATAPROP-02",
+                "OPT/DATAPROP-03",
+                "OPT/DATAPROP-SHARED-RACE",
+                "OPT/PUTNULL-FINAL",
+            ] {
                 r.skip(id, "no RESTACT_FIX_COUNTER JavaScript fixture / runtime");
             }
         }
@@ -5079,6 +5085,55 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 status(&a, 200).and_then(|_| contains(&a.body, "\"count\":1"))?;
                 let b = c.send("POST", &format!("/act/{base}/2:bump"), &[], None)?;
                 status(&b, 200).and_then(|_| contains(&b.body, "\"count\":2"))
+            });
+            // Concurrent writers of a shared property lose no update: overlapping counting calls that succeed each
+            // answer with a number of their own. A call may be refused. Two successes with one number are never a flake.
+            r.run("OPT/DATAPROP-SHARED-RACE", Optional("data-properties"), |c| {
+                const CALLERS: usize = 4;
+                const ROUNDS: usize = 20;
+                let base = format!("dp-race-{}", run_uid());
+                let route = format!("{base}/%7Bid%7D:bump");
+                dp_deploy(c, &route, &counter)?;
+                props_exposed(c, &route, &["PUT"])?;
+                dp_props(c, &route, r#"[{"name":"count","scope":"shared"}]"#)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for round in 0..ROUNDS {
+                    let barrier = std::sync::Barrier::new(CALLERS);
+                    let answers: Vec<Result<Resp, String>> = std::thread::scope(|s| {
+                        let calls: Vec<_> = (0..CALLERS)
+                            .map(|i| {
+                                let (barrier, path) = (&barrier, format!("/act/{base}/{i}:bump"));
+                                s.spawn(move || {
+                                    let own = c.fresh();
+                                    barrier.wait();
+                                    own.send("POST", &path, &[], None)
+                                })
+                            })
+                            .collect();
+                        calls
+                            .into_iter()
+                            .map(|j| j.join().unwrap_or_else(|_| Err("a caller panicked".into())))
+                            .collect()
+                    });
+                    for answer in answers {
+                        let answer = answer.map_err(|e| format!("round {round}: {e}"))?;
+                        if answer.status != 200 {
+                            continue;
+                        }
+                        let body: serde_json::Value = serde_json::from_str(&answer.body)
+                            .map_err(|e| format!("round {round}: {e}: {}", truncate(&answer.body)))?;
+                        let n = body["count"].as_u64().ok_or("the counter answered no count")?;
+                        if !seen.insert(n) {
+                            return Err(format!(
+                                "round {round}: two calls both succeeded with count {n}, so one was lost"
+                            ));
+                        }
+                    }
+                }
+                if seen.is_empty() {
+                    return Err("no call succeeded".into());
+                }
+                Ok(())
             });
             // final: a second write to a write-once property → 409 property-final.
             r.run("OPT/DATAPROP-02", Optional("data-properties"), |c| {
@@ -18997,9 +19052,10 @@ mod tests {
     }
 
     /// The checks that leave state on the server, so a second run must name other objects.
-    const LASTING_STATE_IDS: [&str; 22] = [
+    const LASTING_STATE_IDS: [&str; 23] = [
         "OPT/DATAPROP-01",
         "OPT/DATAPROP-02",
+        "OPT/DATAPROP-SHARED-RACE",
         "OPT/PROPDEF-01",
         "AUTHZ/CREATE-ONLY",
         "AUTHZ/COND-VERB-FACETS",

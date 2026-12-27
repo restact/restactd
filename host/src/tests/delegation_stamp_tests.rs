@@ -2556,6 +2556,10 @@ mod mcpd;
 #[path = "lent_authority_tests.rs"]
 mod lent;
 
+// ADR-0227: whose code may run with a caller's authority (child module).
+#[path = "trusted_authors_tests.rs"]
+mod trusted;
+
 // Saving code over an inherited verb (child module).
 #[path = "code_override_tests.rs"]
 mod code_override;

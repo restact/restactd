@@ -150,23 +150,31 @@ pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Ve
     let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
     let readers = RequestReaders::new(&exec_readers);
     let advertised = state.exec.advertised_features();
+    let trusted = state.exec.trusted_authors();
     state
         .exec
         .descriptors()
         .into_iter()
-        .filter(|vi| listed_to(&vi.requires, &vi.policy, advertised.as_deref(), principal, &readers))
+        .filter(|vi| {
+            let author = vi.author_facts();
+            listed_to(&vi.requires, &vi.policy, advertised.as_deref(), principal, &readers, trusted, &author)
+        })
         .collect()
 }
 
-/// Whether discovery lists a verb with these `requires` and this policy to `principal`.
+/// Whether discovery lists a verb with these `requires`, this policy and this author to `principal`.
 pub(crate) fn listed_to(
     requires: &[String],
     policy: &crate::policy::Policy,
     advertised: Option<&std::collections::BTreeSet<String>>,
     principal: &Principal,
     readers: &dyn crate::policy::ReadersResolver,
+    trusted: Option<&crate::policy::TrustedAuthors>,
+    author: &crate::policy::AuthorFacts<'_>,
 ) -> bool {
-    requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str()))) && policy.visible_to(principal, readers)
+    requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str())))
+        && policy.visible_to(principal, readers)
+        && crate::policy::trusted_author_lists(trusted, principal, author)
 }
 
 /// [`visible_descriptors`] plus the secrets mount's server-provided `seal`, for the callers its HTTP edge does not
@@ -1108,6 +1116,9 @@ mod tests {
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
             paused: false,
+            code_writer: Default::default(),
+            anonymous_code: false,
+            native: false,
         };
         let desc = super::verb_descriptor_json(&vi);
         let keys: Vec<&str> = desc.as_object().expect("descriptor is an object").keys().map(String::as_str).collect();
@@ -1334,6 +1345,9 @@ mod tests {
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
             paused: false,
+            code_writer: Default::default(),
+            anonymous_code: false,
+            native: false,
         }
     }
 

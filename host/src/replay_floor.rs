@@ -109,10 +109,23 @@ pub(crate) const PENDING: &str = "pending";
 /// `pending` qualified by the parent's epoch: `pending:<epoch>`.
 pub(crate) const PENDING_PREFIX: &str = "pending:";
 
-/// Whether `v` is a mark that [`mark_seq`] places among the seqs of `epoch`.
-pub(crate) fn dated_in(v: &serde_json::Value, epoch: &str) -> bool {
-    let Some(v) = v.as_str().filter(|v| !is_pending(v)) else { return false };
-    v.rsplit_once(':').is_some_and(|(e, seq)| e == epoch && seq.parse::<u64>().is_ok())
+/// The epoch and seq of a mark; `None` for one that is pending or cannot be read.
+fn readable(v: &serde_json::Value) -> Option<(&str, u64)> {
+    let (epoch, seq) = v.as_str().filter(|v| !is_pending(v))?.rsplit_once(':')?;
+    Some((epoch, seq.parse().ok()?))
+}
+
+/// The mark a deletion that changes nobody's authority leaves (ADR-0158 D4): the object's, or whichever of it and
+/// the standing tombstone's withholds more. `None`, for a mark of the moment, where one is pending or cannot be
+/// read, or where their epochs differ: which of those withholds more changes with the boot.
+pub(crate) fn left_by_delete<'a>(
+    own: &'a serde_json::Value,
+    held: Option<&'a serde_json::Value>,
+) -> Option<&'a serde_json::Value> {
+    let (epoch, seq) = readable(own)?;
+    let Some(held) = held else { return Some(own) };
+    let (held_epoch, held_seq) = readable(held)?;
+    (held_epoch == epoch).then_some(if held_seq > seq { held } else { own })
 }
 
 /// Whether `v` is a worker's `pending` mark, qualified or not.
@@ -334,13 +347,20 @@ mod tests {
     }
 
     #[test]
-    fn only_a_readable_mark_of_the_epoch_is_dated_in_it() {
+    fn a_delete_carries_only_readable_marks_of_one_epoch() {
         let v = |s: &str| serde_json::Value::from(s);
-        assert!(dated_in(&v("e1:7"), "e1") && dated_in(&v("a:b:9"), "a:b"));
-        for other in ["e2:7", "e1:x", "e1", "pending", "pending:e1"] {
-            assert!(!dated_in(&v(other), "e1"), "{other}");
+        let left = |own: &str, held: Option<&str>| {
+            left_by_delete(&v(own), held.map(v).as_ref()).map(|m| m.as_str().expect("text").to_string())
+        };
+        assert_eq!(left("a:b:9", None).as_deref(), Some("a:b:9"));
+        assert_eq!(left("e1:2", Some("e1:7")).as_deref(), Some("e1:7"));
+        assert_eq!(left("e1:7", Some("e1:2")).as_deref(), Some("e1:7"));
+        for bad in ["e1:x", "e1", "pending", "pending:e1", "pending:7"] {
+            assert_eq!(left(bad, None), None, "{bad}");
+            assert_eq!(left("e1:7", Some(bad)), None, "{bad}");
         }
-        assert!(!dated_in(&serde_json::json!(5), "e1"));
+        assert_eq!(left("e1:7", Some("e2:7")), None);
+        assert_eq!(left_by_delete(&serde_json::json!(5), None), None);
     }
 
     #[test]
