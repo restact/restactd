@@ -33,10 +33,8 @@ const manifest = JSON.parse(
   readFileSync(fileURLToPath(new URL('./content.manifest.json', import.meta.url)), 'utf8'),
 );
 
-/* The diagram palette lives in theme.css as the `--c4-*` tokens in its base `:root` block, and
-   scripts/gen-c4.mjs reads the same names for the DSL `styles`. They are never re-bound for the
-   light scheme (a diagram keeps its own plate in both), which is what makes one build-time render
-   correct in both. */
+/* The LikeC4 exporter and Mermaid share the base `--c4-*` palette in theme.css.
+   Static SVGs use the same background and foreground colors in both schemes. */
 function themeTokens() {
   const css = readFileSync(
     fileURLToPath(new URL('./src/styles/theme.css', import.meta.url)),
@@ -194,9 +192,10 @@ export default defineConfig({
               securityLevel: 'strict',
               theme: 'base',
               fontFamily: sans,
-              /* These reach what the generated C4 exports leave unstyled (the outer title, edges,
-                 edge-label plate, markers) and any hand-written `graph` fence. Per-node colours
-                 come from the `styles` block gen-c4.mjs writes into the DSL. */
+              // Keep arrows from showing through the labels on the static diagrams.
+              themeCSS: '.edgeLabel rect.background { opacity: 1; }',
+              /* The LikeC4 exporter sets node colors. Mermaid styles the edges, labels,
+                 markers and clusters, and supplies defaults for hand-written diagrams. */
               themeVariables: {
                 darkMode: true,
                 background: plate,

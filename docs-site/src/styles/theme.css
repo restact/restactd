@@ -22,8 +22,8 @@
  */
 
 /* ---- 0. Tokens that do not change with the scheme ----------------------------------------- */
-/* astro.config.mjs reads this FIRST `:root` block (up to the light-scheme rule) for the diagram
-   plate; scripts/gen-c4.mjs reads the --c4-* names from it. Keep every value here a plain hex. */
+/* Astro and the LikeC4 exporter read the first `:root` block. Use plain hex
+   values for every --c4-* token. */
 :root {
   --font-sans: 'Space Grotesk Variable', 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
   /* restact-site's face, for the header wordmark and its label only. */
@@ -31,12 +31,10 @@
   --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   --gutter: clamp(16px, 4vw, 40px);
 
-  /* >>> C4 DIAGRAM TOKENS (read by name by scripts/gen-c4.mjs and by the mermaid theme) >>>
-     The diagram plate is the dark scheme's recessed ground in BOTH schemes: a diagram is drawn
-     once at build time (rehype-mermaid) and keeps its own light, like a photograph.
-     One light: only the system or container in scope (restactd, the host) carries the signal
-     edge. Every other element is a slate surface edged in a strong line; an external element is
-     a darker surface, drawn with a dashed edge, with faint text.
+  /* >>> C4 DIAGRAM TOKENS (shared by the LikeC4 exporter and Mermaid) >>>
+     Build-time SVGs keep their dark background in both color schemes.
+     Use the focus border on at most one element per view. External systems
+     use a darker background and softer text.
      Contrast on --c4-plate #0b1114 (WCAG 2.x):
        lines   --c4-edge #8794a0 6.13:1 (needs 3)  --c4-focus-line #56d5c9 10.64:1
                --c4-element-line #647380 3.90:1 (3.24:1 on --c4-element)  --c4-external-line #5d6b76 3.47:1

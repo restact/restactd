@@ -21,7 +21,7 @@
 # Where jobs run: every job is on a GitHub-hosted runner with a pinned label (ubuntu-26.04; build-hosted's
 # matrix adds ubuntu-24.04-arm and macos-15).
 #   build-hosted (aarch64 linux, macOS arm64)  skipped while the repository is private and for a nightly
-#   docs                                       Docker for Structurizr and the Playwright image, and public
+#   docs                                       LikeC4 via pnpm, the Playwright image and public
 #                                              registries; skipped while the repository is private and for a nightly
 #   sbom                                       compiles nothing; skipped while the repository is private and for a nightly
 #   publish-nightly                            only while the repository is private or NIGHTLY_PRERELEASE is
@@ -231,7 +231,7 @@ jobs:
           retention-days: ${{ github.event.repository.private == true && 1 || 7 }}
 
   # The built docs site as a release asset, for restact.org/docs (restact#901). Hosted for the reasons
-  # docs-site.yml's build job is: Docker (Structurizr, the Playwright image) and public registries. The
+  # docs-site.yml's build job is: Docker for the Playwright image and access to public registries. The
   # private dry run and a nightly skip it, and checksums.sh --x86-only does not expect its files. No cache.
   docs:
     name: docs site

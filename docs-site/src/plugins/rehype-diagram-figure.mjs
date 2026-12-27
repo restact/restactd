@@ -35,15 +35,14 @@
  * screen-reader path, and they sit in a plain `<div>`, not a `<figcaption>`, because a caption
  * would name the figure "Open full size Download SVG".
  *
- * THE SVG CARRIES ITS OWN CORRECTIONS, so the standalone file looks like the inline one. They used
- * to live in theme.css (the `.ta-diagram` rules), where a standalone copy could not see them; a `<style>` scoped to the
- * drawing's own id and a backdrop `<rect>` now travel inside the `<svg>` (see `ownStyles` below).
+ * Mermaid embeds the diagram styles. Add the same background rectangle to the inline
+ * and standalone copies so labels stay readable on a white page or in an image viewer.
  *
  * EVERY DRAWING FITS THE COLUMN. The canvas carries no minimum width and the svg scales down to the
  * column (theme.css), so the whole drawing is visible at once; the full-size file is one click away.
  *
  * It builds hast nodes — tag names and property objects — and moves the already-parsed <svg> into
- * them as a child. No string is parsed as markup; the one text node it creates is CSS.
+ * them as a child. It never parses strings as markup.
  *
  * Must be registered AFTER rehype-mermaid (it looks for what that plugin left behind) and BEFORE
  * rehype-base-links (which prefixes the links this one writes).
@@ -55,35 +54,6 @@ import path from 'node:path';
 /** Where the standalone files are served, relative to the site's base. One home: diagram-files.mjs
  *  imports it to decide where to write. */
 export const DIAGRAM_DIR = 'diagrams';
-
-/* The corrections every exported diagram needs, scoped to one drawing by its id.
-
-   THE TWO RECTS THE DSL CANNOT REACH. The element styles in the generated DSL (from the `--c4-*` tokens in theme.css) colour every node, but
-   Structurizr's Mermaid exporter writes `fill:#ffffff` for the outer `diagram` subgraph and for
-   every boundary subgraph with no style consulted at all — so without these rules the whole
-   diagram sits on a white slab. `fill` itself is unwinnable: mermaid emits it inline with
-   `!important`, and an inline `!important` beats any stylesheet's. `fill-opacity` is a SEPARATE
-   property that the inline declaration never sets, which is why it lands where `fill` cannot.
-
-   The outer wrapper additionally strokes itself white; it is the only cluster whose border is
-   hidden, because the boundary rects' own stroke is the `--c4-element-line` colour and is worth keeping. Matching it
-   by the exporter's own subgraph id (`…-diagram`, from `subgraph diagram [...]`) is deliberate: if a
-   future exporter renames it, the diagram goes visibly wrong rather than quietly wrong. Re-check
-   this on any mermaid or Structurizr bump.
-
-   AND THE EDGES, which the exporter also paints white — `linkStyle default fill:#ffffff` becomes an
-   inline `style="fill:#ffffff"` on every `<path class="flowchart-link">`. An edge is an OPEN curve,
-   so a fill paints the region it implies: on the plate that is a white wash under half the diagram.
-   Unlike the node directives this one carries NO `!important`, so an `!important` here beats it.
-
-   The relationship plane itself (edge strokes, arrowheads, label ink and label plate) is mermaid's,
-   set from theme tokens by `themeVariables` in `docs-site/astro.config.mjs` — nothing to correct here. */
-const ownStyles = (id) =>
-  [
-    `#${id} g.cluster > rect { fill-opacity: 0; }`,
-    `#${id} g.cluster[id$='-diagram'] > rect { stroke-opacity: 0; }`,
-    `#${id} .flowchart-link { fill: none !important; }`,
-  ].join('\n');
 
 /** A stable name for a drawing: a hash of its tree with source positions dropped and its own id
  *  normalised, so moving a fence within a page does not rename its file, and one drawing on two
@@ -145,18 +115,15 @@ export default function rehypeDiagramFigure(options = {}) {
     /** @param {any} svg */
     const dress = (svg) => {
       const id = svg.properties?.id;
-      // The corrections are scoped by this id, so it is checked before it is written into CSS — and
-      // a drawing that fails the check stops the build rather than shipping a white slab quietly.
+      // The content hash normalises Mermaid's diagram id and every reference to it.
       if (typeof id !== 'string' || !/^[A-Za-z][\w-]*$/.test(id)) {
         throw new Error(`rehype-diagram-figure: a mermaid svg has no usable id (${JSON.stringify(id)})`);
       }
-      const own = [el('style', {}, [text(ownStyles(id))])];
       const box = String(svg.properties?.viewBox ?? '').trim().split(/[\s,]+/).map(Number);
       if (plate && box.length === 4 && box.every(Number.isFinite)) {
         const [x, y, width, height] = box;
-        own.push(el('rect', { x, y, width, height, fill: plate, className: ['ta-diagram-backdrop'] }));
+        svg.children.unshift(el('rect', { x, y, width, height, fill: plate, className: ['ta-diagram-backdrop'] }));
       }
-      svg.children = [...own, ...(svg.children ?? [])];
       unbreak(svg);
     };
 

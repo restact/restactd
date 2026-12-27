@@ -131,15 +131,14 @@ check("4. a second diagram on one page gets a numbered download name", () => {
   assert(download.properties.download === "restactd-c4-context-2.svg", `download ${download.properties.download}`);
 });
 
-check("5. the svg carries its own scoped corrections and a backdrop", () => {
-  const [figure] = render([mermaidSvg()]).children;
+check("5. the svg keeps Mermaid's original styles and adds a backdrop", () => {
+  const drawing = mermaidSvg();
+  const css = "#mermaid-0 .node rect { stroke: #56d5c9; }";
+  drawing.children.unshift(el("style", {}, [{ type: "text", value: css }]));
+  const [figure] = render([drawing]).children;
   const svg = figure.children[0].children[0];
-  const style = svg.children.find((n) => n.tagName === "style");
-  assert(style, "no <style> in the svg");
-  const css = style.children[0].value;
-  for (const rule of ["#mermaid-0 g.cluster > rect", "fill-opacity: 0", "stroke-opacity: 0", ".flowchart-link"]) {
-    assert(css.includes(rule), `css lacks ${rule}`);
-  }
+  const styles = svg.children.filter((n) => n.tagName === "style");
+  assert(styles.length === 1 && styles[0].children[0].value === css, "the figure changed Mermaid's styling");
   const rect = svg.children.find((n) => n.tagName === "rect");
   assert(rect && rect.properties.fill === PLATE, "no plate backdrop");
   assert(rect.properties.x === -8 && rect.properties.width === 900, `backdrop geometry ${JSON.stringify(rect.properties)}`);

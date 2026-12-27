@@ -1,9 +1,9 @@
 name: Docs site
 # Builds the Astro Starlight site in docs-site/ and, on a push to main, publishes it to GitHub Pages.
-# Runs on GitHub-hosted ubuntu-26.04: the job needs Docker for
-# Structurizr, the pinned Playwright image for the build-time Mermaid render, and public package
-# registries. Nothing here reads a secret; actions/deploy-pages authenticates with the job's own
-# OIDC token. The site is not a required check.
+# Runs on GitHub-hosted ubuntu-26.04: LikeC4 runs on the host using the locked pnpm dependencies.
+# Docker runs the pinned Playwright image for the build-time Mermaid render.
+# The job uses public package registries and reads no secrets. actions/deploy-pages uses
+# the job's own OIDC token. The site is not a required check.
 on:
   push:
     branches: [main]

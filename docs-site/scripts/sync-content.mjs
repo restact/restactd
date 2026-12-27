@@ -266,39 +266,16 @@ export function rewriteImages(md, { srcPath, base = '', root }) {
   return { md: out, assets: [...assets].sort() };
 }
 
-/* One light per view. Structurizr styles the restactd boundary subgraph with the same Focus tag as
-   the host, so a component view would carry two lit outlines. A boundary named
-   "restactd" loses its stroke and colour here; the host (or the system node, in SystemContext,
-   which is not a subgraph) stays the one lit element. */
-export function oneLight(mmd) {
-  return mmd.replace(
-    /^(\s*subgraph \w+ \["restactd"\]\n\s*style \w+ fill:#[0-9a-fA-F]{6}),stroke:#[0-9a-fA-F]{6},color:#[0-9a-fA-F]{6}$/gm,
-    '$1',
-  );
-}
-/* The Containers view without its restactd boundary box. Mermaid lays the nodes outside a boundary
-   out badly: the five external systems stack in one column, one rank each, and the host's Uses edges
-   run behind the boxes in between. With no boundary they share a rank and every edge is clear. Each
-   container's type line says Container, and the view title names the system.
-   Structurizr's own switch for this (structurizr.softwareSystemBoundaries) is not honoured by its
-   Mermaid exporter, so the box is removed from the exported text: the subgraph opener, its style line
-   and its closing `end` (the boundary holds no nested subgraph). */
-export function dropSystemBoundary(mmd) {
-  const lines = mmd.split('\n');
-  const open = lines.findIndex((l) => /^\s*subgraph \w+ \["restactd"\]$/.test(l));
-  if (open === -1) return mmd;
-  const close = lines.findIndex((l, i) => i > open && /^\s*end$/.test(l));
-  if (close === -1) throw new Error('dropSystemBoundary: the restactd boundary has no closing end');
-  if (lines.slice(open + 1, close).some((l) => /^\s*subgraph /.test(l))) throw new Error('dropSystemBoundary: nested subgraph inside the restactd boundary');
-  const id = /subgraph (\w+)/.exec(lines[open])[1];
-  return lines
-    .filter((l, i) => i !== open && i !== close && !(i > open && i < close && new RegExp(`^\\s*style ${id} `).test(l)))
-    .join('\n');
-}
+// LikeC4 exports are complete Mermaid diagrams. Both the gallery and individual
+// pages embed the same source, including the exporter's node styles and boundaries.
+const viewFile = (c4Dir, key) => path.join(c4Dir, `likec4-${key}.mmd`);
+const viewKeys = (c4Dir) => (fs.existsSync(c4Dir) ? fs.readdirSync(c4Dir) : [])
+  .map((file) => /^likec4-([\w-]+)\.mmd$/.exec(file)?.[1])
+  .filter(Boolean);
+
 const fence = (c4Dir, key) => {
-  const raw = fs.readFileSync(path.join(c4Dir, `structurizr-${key}.mmd`), 'utf8');
-  const mmd = key === 'Containers' ? dropSystemBoundary(raw) : raw;
-  return `\`\`\`mermaid\n${oneLight(mmd).replace(/\n+$/, '')}\n\`\`\``;
+  const source = fs.readFileSync(viewFile(c4Dir, key), 'utf8');
+  return `\`\`\`mermaid\n${source.replace(/\n+$/, '')}\n\`\`\``;
 };
 
 /** `<!-- c4:Key -->` embeds one view; `<!-- c4:Prefix* -->` embeds every view whose key starts with Prefix. */
@@ -309,14 +286,11 @@ export function embedC4(md, c4Dir, mode = 'fail') {
     return `> C4 view ${label} unavailable: run \`make c4-export\` to generate it.`;
   };
   return md.split('\n').map((line) => {
-    const m = /^<!-- c4:([A-Za-z0-9]+)(\*?) -->\s*$/.exec(line);
+    const m = /^<!-- c4:([\w-]+)(\*?) -->\s*$/.exec(line);
     if (!m) return line;
-    if (!m[2]) return fs.existsSync(path.join(c4Dir, `structurizr-${m[1]}.mmd`)) ? fence(c4Dir, m[1]) : missing(m[1]);
-    const keys = (fs.existsSync(c4Dir) ? fs.readdirSync(c4Dir) : [])
-      .map((f) => /^structurizr-(.+)\.mmd$/.exec(f)?.[1])
-      .filter((k) => k && k.startsWith(m[1]))
-      .sort(natural);
-    return keys.length ? keys.map((k) => `**${k}**\n\n${fence(c4Dir, k)}`).join('\n\n') : missing(`${m[1]}*`);
+    if (!m[2]) return fs.existsSync(viewFile(c4Dir, m[1])) ? fence(c4Dir, m[1]) : missing(m[1]);
+    const keys = viewKeys(c4Dir).filter((k) => k.startsWith(m[1])).sort(natural);
+    return keys.length ? keys.map((k, i) => `**Part ${i + 1} of ${keys.length}**\n\n${fence(c4Dir, k)}`).join('\n\n') : missing(`${m[1]}*`);
   }).join('\n');
 }
 
@@ -365,9 +339,7 @@ export function viewLabel(key, all) {
 }
 
 function allViewsBody(c4Dir, mode) {
-  const keys = fs.existsSync(c4Dir)
-    ? orderViews(fs.readdirSync(c4Dir).map((f) => /^structurizr-(.+)\.mmd$/.exec(f)?.[1]).filter(Boolean))
-    : [];
+  const keys = orderViews(viewKeys(c4Dir));
   if (!keys.length) {
     if (mode === 'fail') throw new Error(`no C4 views in ${c4Dir} (run make c4-export)`);
     return '> C4 views unavailable: run `make c4-export` to generate them.\n';

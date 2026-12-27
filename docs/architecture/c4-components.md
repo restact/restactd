@@ -1,12 +1,12 @@
 # Host components
 
-This diagram opens the host container. Each component is one module of the host crate, and an arrow means that one module imports and uses the other (`use crate::…`), or refers to it by path often enough to count. Every arrow is labelled `uses`. The number of references between the pair, counted from the source, decides which arrows the overview shows, so an arrow is evidence of a real dependency in the source and nothing else.
+Read an arrow from the Rust module that uses a dependency to the module it uses. For example, `store` points to `policy` because the store uses the policy code. These arrows describe source dependencies. To follow a single HTTP call, see the [request lifecycle](request-lifecycle.md).
 
-The host container carries the accent outline; modules are neutral. Modules are grouped by the architectural concern they serve. The groups come from the repository's subsystem notes, and a module that no note lists falls into support.
+The overview shows the most frequent dependencies. Open it at full size to trace a path, or jump to a subsystem below to find one module. Modules that don’t appear in a subsystem note are under [Support](#support).
 
 <!-- c4:HostComponents -->
 
-The overview shows the most-connected modules, those joined to another by an arrow of at least 35 references, and the group views below list every module. It hides the arrows under 35 references, the minor ones. Each group below has its own view with the group's modules and the neighbours joined to a member by an arrow of at least 35 references. A group with more than 12 modules is split into several views.
+The overview shows only arrows with at least 35 references and the modules they connect. The group views below include every module in each group, plus neighbours linked to a member by at least 35 references. Groups with more than 12 modules span several views.
 
 ## HTTP surface
 
@@ -16,7 +16,7 @@ The router and the handlers behind it: invocation, the management plane for depl
 
 ## Execution engine
 
-The core of the host. It resolves a route to a verb, instantiates the component with its limits, runs it, and mediates every capability call. It also owns the verb registry, composition, and native verbs.
+The engine resolves a route to a verb, instantiates the component with its limits, runs it and mediates every capability call. It also manages the verb registry, composition and native verbs.
 
 <!-- c4:HostExecutionEngine -->
 
@@ -28,7 +28,7 @@ The code that decides what a verb may do: the policy matchers, the identity chai
 
 ## Executor backends
 
-The seam between the HTTP layer and the code that runs verbs, with the in-process executor and the process-isolation executor behind it, plus the stores: memory, filesystem and PostgreSQL, and the coordination of writes.
+The HTTP layer can run verbs in process or in a separate worker. These modules implement both executors, coordinate writes and provide the memory, filesystem and PostgreSQL stores.
 
 <!-- c4:HostExecutorBackends* -->
 
