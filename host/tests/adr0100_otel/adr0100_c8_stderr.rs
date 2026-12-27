@@ -84,7 +84,7 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
             ("traceparent", &grafted.header()),
             ("Content-Type", "application/json"),
         ],
-        Some(r#"{"k":"v"}"#),
+        Some(r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#),
     );
     assert!((200..300).contains(&r.status), "bearer PUT: {} {}", r.status, r.body);
     let mark_a = wait_for_access_line(&host, mark_g, "c8pineleven/g");
