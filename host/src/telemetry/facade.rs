@@ -668,7 +668,6 @@ pub(crate) enum EgressOutcome {
     Ok,
     SecretNotDeclared,
     SecretNotBound,
-    SecretNotMount,
     SecretDenied,
     SecretTooShort,
     SecretNotUtf8,
@@ -700,7 +699,6 @@ impl EgressOutcome {
             EgressOutcome::Ok => "ok",
             EgressOutcome::SecretNotDeclared => "secret-not-declared",
             EgressOutcome::SecretNotBound => "secret-not-bound",
-            EgressOutcome::SecretNotMount => "secret-not-mount",
             EgressOutcome::SecretDenied => "secret-denied",
             EgressOutcome::SecretTooShort => "secret-too-short",
             EgressOutcome::SecretNotUtf8 => "secret-not-utf8",
@@ -730,7 +728,6 @@ impl EgressOutcome {
         match code {
             "secret-not-declared" => EgressOutcome::SecretNotDeclared,
             "secret-not-bound" => EgressOutcome::SecretNotBound,
-            "secret-not-mount" => EgressOutcome::SecretNotMount,
             "secret-denied" => EgressOutcome::SecretDenied,
             "secret-too-short" => EgressOutcome::SecretTooShort,
             "secret-not-utf8" => EgressOutcome::SecretNotUtf8,

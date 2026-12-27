@@ -2345,24 +2345,8 @@ impl Executor for ConflictExec {
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         self.inner.quota_debit(tenant, fuel)
     }
-    fn secret_seal(
-        &self,
-        p: &str,
-        who: &crate::auth::Principal,
-        value: zeroize::Zeroizing<Vec<u8>>,
-        if_version: Option<&str>,
-        origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<crate::wasm_exec::Sealed, InvokeError> {
-        self.inner.secret_seal(p, who, value, if_version, origin)
-    }
-    fn secret_mount_delete(
-        &self,
-        p: &str,
-        who: &crate::auth::Principal,
-        pre: &crate::Preconditions,
-        cascade: bool,
-    ) -> Result<(), InvokeError> {
-        self.inner.secret_mount_delete(p, who, pre, cascade)
+    fn secrets(&self) -> &crate::wasm_exec::ExecCtx {
+        self.inner.secrets()
     }
 }
 

@@ -182,7 +182,7 @@ fn delivery_request<'a>(
 fn lookup_refused(r: secret_lookup::Refused) -> Refused {
     use secret_lookup::Refused as L;
     unavailable(match r {
-        L::NotMount | L::NotBound(_) => "not-bound",
+        L::NotBound(_) => "not-bound",
         L::Denied => "secret-denied",
         L::Fault(_) | L::NoValue | L::Failed => "secret-unavailable",
     })

@@ -30,7 +30,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::secrets::{base64_decode, base64_encode, check_secure_permissions, SecretMeta, SecretsBackend};
+use crate::secrets::{base64_decode, base64_encode, check_secure_permissions, SecretsBackend};
 
 /// Cap on any single HTTP response body we read (metadata/data/lookup-self are
 /// all small) — the `oidc.rs` `MAX_JWKS_BYTES` precedent, sized down: nothing
@@ -192,8 +192,15 @@ fn require_status(resp: &ureq::http::Response<ureq::Body>, allowed: &[u16], acti
     )))
 }
 
+/// The KV key of one version of a secret. A version is one segment, so no two pairs share a key, and the KV engine's own
+/// version numbers, which start again after a purge, are not used.
+fn versioned(key: &str, version: &str) -> String {
+    format!("{key}/{version}")
+}
+
 impl SecretsBackend for OpenBaoSecretsBackend {
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
+    fn put(&self, key: &str, version: &str, value: &[u8]) -> io::Result<()> {
+        let key = &versioned(key, version);
         let mut value_b64 = Zeroizing::new(base64_encode(value));
         let mut body_json = Zeroizing::new(
             serde_json::to_vec(&serde_json::json!({"data": {"value_b64": value_b64.as_str()}}))
@@ -209,55 +216,11 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             .map_err(|e| map_ureq_err(e, &self.base_url));
         body_json.zeroize();
         let resp = result?;
-        require_status(&resp, &[200, 204], "writing a secret")?;
-        // The write response echoes only {"data":{"version":N,...}} — re-read the
-        // authoritative metadata (birth + rotation timestamps, current version)
-        // rather than trust two independently-shaped success bodies to agree.
-        self.meta(key)?.ok_or_else(|| {
-            io::Error::other(
-                "openbao: put succeeded but a metadata read-back immediately after \
-                 found nothing (unexpected — possible backend inconsistency)",
-            )
-        })
+        require_status(&resp, &[200, 204], "writing a secret")
     }
 
-    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
-        // Nothing can exist at a key this adapter cannot address.
-        if !Self::key_addressable(key) {
-            return Ok(None);
-        }
-        let resp = match self.agent.get(&self.metadata_url(key)?).header("X-Vault-Token", self.token.as_str()).call() {
-            Ok(r) => r,
-            Err(ureq::Error::StatusCode(404)) => return Ok(None),
-            Err(e) => return Err(map_ureq_err(e, &self.base_url)),
-        };
-        require_status(&resp, &[200], "reading a secret's metadata")?;
-        let body = Self::read_body(resp)?;
-        let parsed: KvMetadataResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
-        let data = parsed.data;
-        let current_key = data.current_version.to_string();
-        let current_created = data.versions.get(&current_key).map(|v| v.created_time.clone()).ok_or_else(|| {
-            io::Error::other(format!(
-                "openbao: metadata response for current_version={} has no matching \
-                     entry in its own versions map (unexpected shape)",
-                data.current_version
-            ))
-        })?;
-        // Version "1"'s created_time is the secret's birth — stable across every
-        // later rotation (the D2b `created_at is birth-only` contract). Falls back
-        // to the current version's own timestamp only in the defensive case where
-        // version 1 was individually destroyed out-of-band (this adapter's own
-        // `delete` always purges everything, so that never happens through it).
-        let birth_created =
-            data.versions.get("1").map(|v| v.created_time.clone()).unwrap_or_else(|| current_created.clone());
-        Ok(Some(SecretMeta {
-            version: data.current_version,
-            created_at_unix: parse_rfc3339_to_unix(&birth_created)?,
-            updated_at_unix: parse_rfc3339_to_unix(&current_created)?,
-        }))
-    }
-
-    fn delete(&self, key: &str) -> io::Result<()> {
+    fn delete(&self, key: &str, version: &str) -> io::Result<()> {
+        let key = &versioned(key, version);
         // Nothing can exist at a key this adapter cannot address.
         if !Self::key_addressable(key) {
             return Ok(());
@@ -276,14 +239,12 @@ impl SecretsBackend for OpenBaoSecretsBackend {
     }
 
     fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        // Nothing can exist at a key this adapter cannot address, or at a version KV v2 never gives. It reads
-        // `version=0` as "the latest", so that one must not be sent.
-        let known = version.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == version);
-        if !known || !Self::key_addressable(key) {
+        let key = &versioned(key, version);
+        // Nothing can exist at a key this adapter cannot address.
+        if !Self::key_addressable(key) {
             return Ok(None);
         }
-        let url = format!("{}?version={version}", self.data_url(key)?);
-        let resp = match self.agent.get(&url).header("X-Vault-Token", self.token.as_str()).call() {
+        let resp = match self.agent.get(&self.data_url(key)?).header("X-Vault-Token", self.token.as_str()).call() {
             Ok(r) => r,
             Err(ureq::Error::StatusCode(404)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
@@ -344,9 +305,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
 
 /// Split `RESTACT_SECRETS_URL` into `(base_url, mount)`. The KV v2 mount name is
 /// everything after the host — R7: "for OpenBao, the KV v2 key under the mount
-/// named in RESTACT_SECRETS_URL". `RESTACT_SECRETS_MOUNT` (the OTHER env var) is
-/// a distinct thing entirely — the mediated object-path pattern (D4, tranche c) —
-/// and is not consulted here.
+/// named in RESTACT_SECRETS_URL".
 fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
     // ADR-0100 D10: every error path below quotes the
     // operator's URL back at them; `redacted` is a display-only copy so a
@@ -492,22 +451,6 @@ fn openbao_status_class(code: u16) -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct KvMetadataResponse {
-    data: KvMetadataData,
-}
-
-#[derive(Deserialize)]
-struct KvMetadataData {
-    current_version: u64,
-    versions: std::collections::BTreeMap<String, KvVersionMeta>,
-}
-
-#[derive(Deserialize)]
-struct KvVersionMeta {
-    created_time: String,
-}
-
-#[derive(Deserialize)]
 struct KvDataReadResponse {
     data: KvDataReadData,
 }
@@ -517,37 +460,6 @@ struct KvDataReadData {
     /// `null` for a soft-deleted version; the object under it holds our own
     /// `value_b64` field alongside whatever else, so parsed generically.
     data: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-// ---------------------------------------------------------------------------
-// RFC3339 (OpenBao/Vault always emits UTC `...Z` timestamps) → Unix seconds.
-// Hand-rolled rather than a new dependency: the input shape is fixed by the API we're parsing, and
-// `crate::civil` has the calendar.
-// ---------------------------------------------------------------------------
-
-/// Parse `YYYY-MM-DDTHH:MM:SS[.fraction]Z` to Unix seconds (fraction truncated —
-/// `SecretMeta` timestamps are second-resolution, matching the file backend's
-/// `store::now_unix()`).
-fn parse_rfc3339_to_unix(s: &str) -> io::Result<u64> {
-    // ADR-0100 D10: `s` is a
-    // 200-body scalar a non-conformant server or proxy controls -- never
-    // echoed, matching `map_openbao_parse_err`'s shape-only sibling.
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "openbao: not a valid RFC3339 UTC timestamp");
-    let s = s.strip_suffix('Z').ok_or_else(bad)?;
-    let (date, time) = s.split_once('T').ok_or_else(bad)?;
-    let mut date_parts = date.splitn(3, '-');
-    let y: i64 = date_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let mo: i64 = date_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let d: i64 = date_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    // Strip fractional seconds, if any.
-    let time = time.split('.').next().ok_or_else(bad)?;
-    let mut time_parts = time.splitn(3, ':');
-    let hh: i64 = time_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let mm: i64 = time_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let ss: i64 = time_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let days = crate::civil::days_from_date(y, mo, d);
-    let secs = days * 86400 + hh * 3600 + mm * 60 + ss;
-    u64::try_from(secs).map_err(|_| bad())
 }
 
 #[cfg(test)]

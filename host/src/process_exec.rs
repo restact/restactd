@@ -2627,27 +2627,9 @@ impl Executor for ProcessExecutor {
     ) -> Result<bool, InvokeError> {
         Executor::object_put_origin(&self.inner, object_path, principal, incoming, removals, pre, origin)
     }
-    // ADR-0087: the mediated secrets mount is parent-side state (the backend
-    // handle lives only on the parent's WasmtimeExecutor, exactly like the
-    // registry + store above) — delegate to `inner` rather than a worker.
-    fn secret_seal(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        value: zeroize::Zeroizing<Vec<u8>>,
-        if_version: Option<&str>,
-        origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<crate::wasm_exec::Sealed, InvokeError> {
-        self.inner.secret_seal(object_path, principal, value, if_version, origin)
-    }
-    fn secret_mount_delete(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        pre: &crate::Preconditions,
-        cascade: bool,
-    ) -> Result<(), InvokeError> {
-        self.inner.secret_mount_delete(object_path, principal, pre, cascade)
+    // Parent-side state (ADR-0087): the backend is only on the parent's executor.
+    fn secrets(&self) -> &crate::wasm_exec::ExecCtx {
+        self.inner.secrets()
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(

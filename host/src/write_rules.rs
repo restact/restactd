@@ -333,6 +333,33 @@ fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String,
     Ok(serde_json::to_string(&rec).unwrap_or_default())
 }
 
+/// [`canonical_policy`] for a secret (ADR-0087), which governs nothing below it, has no topic and no subject property.
+/// The refusals are fixed texts, since the body they are about may hold a value.
+pub(crate) fn secret_policy(v: &serde_json::Value) -> Result<String, &'static str> {
+    const DETAIL: &str = "'$policy' of a secret must be an object that names 'read', and may name 'write' and 'delete', \
+                          each an array of 1 to 64 known subject matchers";
+    for (name, member) in v.as_object().ok_or(DETAIL)? {
+        match name.as_str() {
+            "read" | "write" | "delete" => {}
+            "inherit" if *member == serde_json::Value::Bool(false) => {}
+            "inherit" => return Err("'$policy' of a secret takes 'inherit' only as false: it governs nothing below it"),
+            "list" | "publish" => return Err("'$policy' of a secret takes neither 'list' nor 'publish'"),
+            _ => return Err(DETAIL),
+        }
+    }
+    let text = canonical_policy(v, false).map_err(|_| DETAIL)?;
+    let rec: store::ObjectPolicyRecord = serde_json::from_str(&text).map_err(|_| DETAIL)?;
+    for word in rec.read.iter().chain(&rec.write).chain(&rec.delete) {
+        if matches!(Subject::try_parse(word), Some(Subject::Prop(_))) {
+            return Err("'$policy' of a secret takes no 'prop:' matcher: a secret has no subject property");
+        }
+        if word.contains('\0') {
+            return Err(DETAIL);
+        }
+    }
+    Ok(text)
+}
+
 /// Why a `$policy` is refused from a writer who does not own the object (ADR-0031): the lists it leaves out.
 /// `None` when it names all three. `text` is the canonical form, which holds no list that was not sent.
 pub(crate) fn unnamed_lists_refusal(text: &str) -> Option<String> {

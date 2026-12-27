@@ -76,10 +76,6 @@ pub(crate) const SECRET_NOT_DECLARED: &str = "secret-not-declared";
 /// D4.1's other half: the secret reference's own `connectors` member does not
 /// list this connector, so the secret's owner never bound it here (D9, 403).
 pub(crate) const SECRET_NOT_BOUND: &str = "secret-not-bound";
-/// D4.2: the placeholder names an object outside the configured secrets mount —
-/// the splice path must never become a second way to read an ordinary object
-/// (D9, 403).
-pub(crate) const SECRET_NOT_MOUNT: &str = "secret-not-mount";
 /// D4.3: the calling principal cannot read the secret reference — the
 /// use-grant's second half (D9, 403).
 pub(crate) const SECRET_DENIED: &str = "secret-denied";
@@ -1704,11 +1700,6 @@ pub(crate) fn resolve_secret_refs<'a>(
 /// A refused lookup in this surface's words. A detail names the reference and never the source's own error text.
 fn secret_refused(reference: &str, connector: &str, refused: Refused) -> EgressError {
     let (code, detail) = match refused {
-        // D4.2: a splice must never become a second way to read an ordinary object's members.
-        Refused::NotMount => (
-            SECRET_NOT_MOUNT,
-            format!("{reference:?} is not under the configured secrets mount; rule secret-not-mount"),
-        ),
         Refused::Fault(_) => {
             ("unavailable", "the secret reference's record could not be read from the object store".to_string())
         }
@@ -1822,8 +1813,7 @@ fn splice_request_inner(
     // extracted to [`resolve_secret_refs`] so ADR-0095's typed `llm` splice
     // (`host::llm::complete`) shares the IDENTICAL logic.
     let principal = &prepared.principal;
-    let read =
-        |path: &str, princ: &Principal| Ok(state.exec.object_get_for_use(path, princ)?.map(|(record, _)| record));
+    let read = |name: &str, who: &Principal| state.exec.secrets().secret_for_use(name, who);
     let values = resolve_secret_refs(
         &state.secret_source(&read),
         &prepared.connector,
@@ -2173,8 +2163,8 @@ fn validate_record(
                 let p = item
                     .as_str()
                     .ok_or_else(|| invalid("secret-refs", "a `secretRefs` entry is not a string".into()))?;
-                if !valid_object_path(p) {
-                    return Err(invalid("secret-refs", format!("`secretRefs` entry {p:?} is not an object path")));
+                if !crate::wasm_exec::secret_records::valid_name(p) {
+                    return Err(invalid("secret-refs", format!("`secretRefs` entry {p:?} is not a secret's name")));
                 }
                 out.push(p.to_string());
             }

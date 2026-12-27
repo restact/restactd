@@ -1700,9 +1700,7 @@ async fn webhook_pipeline(
     } else {
         let state2 = state.clone();
         let checked = run_blocking_read(read_permit, move || {
-            let read = |path: &str, princ: &Principal| {
-                Ok(state2.exec.object_get_for_use(path, princ)?.map(|(record, _)| record))
-            };
+            let read = |name: &str, who: &Principal| state2.exec.secrets().secret_for_use(name, who);
             v::check_reference(&state2.secret_source(&read), &decl2, &route2, &owner2)
         })
         .await;

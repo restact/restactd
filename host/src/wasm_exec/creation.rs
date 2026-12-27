@@ -17,6 +17,7 @@ pub(super) enum CreationRule {
     Precondition,
     Connector,
     MountBirth,
+    SecretBirth,
     Size,
     GovernorHold,
     Count,
@@ -38,6 +39,18 @@ pub(super) const AUTHORITY: &[CreationRule] = &[
     CreationRule::Precondition,
     CreationRule::Connector,
     CreationRule::MountBirth,
+];
+
+/// [`AUTHORITY`] for a record behind `/secrets` (ADR-0087): the rules of an object at the secret's name, whose birth
+/// policy is judged with the authority and so before the precondition.
+pub(super) const SECRET_AUTHORITY: &[CreationRule] = &[
+    CreationRule::Depth,
+    CreationRule::Gate,
+    CreationRule::Resolved,
+    CreationRule::PolicyAuthority,
+    CreationRule::WriteCheck,
+    CreationRule::SecretBirth,
+    CreationRule::Precondition,
 ];
 
 /// Then: may what they create be stored? The order is ADR-0129 D4's (size, count, guard), with ADR-0209's hold,
@@ -80,6 +93,8 @@ pub(super) struct Creation<'a, 'h> {
     pub(super) principal: &'a Principal,
     pub(super) origin: CreateOrigin,
     pub(super) site: &'a str,
+    /// The rules that decide whether the caller may create here, which the hidden answer asks again.
+    pub(super) authority: &'static [CreationRule],
     /// The members the write carries, as `AUTHORITY` judges them; `None` for a binary write, which carries none
     /// (its hidden answer passes an empty map, judged the same).
     pub(super) incoming: Option<&'a crate::store::Attrs>,
@@ -120,6 +135,7 @@ impl<'a> Creation<'a, '_> {
             principal,
             origin,
             site,
+            authority: AUTHORITY,
             incoming: None,
             removals: NO_REMOVALS,
             pre: None,
@@ -227,6 +243,12 @@ impl ExecCtx {
                         }
                     }
                 }
+                CreationRule::SecretBirth => {
+                    let own_policy = c.incoming.and_then(|m| m.str_of("$policy"));
+                    if let Some(detail) = crate::secrets::birth_policy_refusal(own_policy) {
+                        return Err(InvokeError::BadRequest(detail));
+                    }
+                }
                 CreationRule::Size => {
                     if let Some(row) = &c.sized {
                         let stamp = row.stamps_owner.then(|| c.principal.label());
@@ -299,7 +321,7 @@ impl ExecCtx {
         let sized = SizedRow { base: &created, extra: None, stamps_owner: true };
         let blob = c.blob.map(|b| BlobCharge { current: NO_ATTRS, ..b });
         let mut c = Creation { creates: true, hidden: true, sized: Some(sized), blob, ..c };
-        match self.admit(AUTHORITY, &mut c) {
+        match self.admit(c.authority, &mut c) {
             Ok(_) => self.hidden_admission(c),
             Err(e) => e,
         }

@@ -201,20 +201,25 @@ pub(crate) async fn handle_act(
         data_plane::mark_object_read(&cache_state, &mut resp, signed_in);
     }
     if is_head {
-        use http_body::Body as _;
-        let (mut parts, body) = resp.into_parts();
-        // The length the GET would have had (RFC 9110 §9.3.2); axum would otherwise measure the emptied body.
-        if let (Some(n), false, false) = (
-            body.size_hint().exact(),
-            parts.headers.contains_key(axum::http::header::CONTENT_LENGTH),
-            crate::server::middleware::is_bodyless(parts.status),
-        ) {
-            parts.headers.insert(axum::http::header::CONTENT_LENGTH, n.into());
-        }
-        Response::from_parts(parts, Body::empty())
+        without_body(resp)
     } else {
         resp
     }
+}
+
+/// The answer of a `HEAD`, from the `GET`'s.
+pub(crate) fn without_body(resp: Response) -> Response {
+    use http_body::Body as _;
+    let (mut parts, body) = resp.into_parts();
+    // The length the GET would have had (RFC 9110 §9.3.2); axum would otherwise measure the emptied body.
+    if let (Some(n), false, false) = (
+        body.size_hint().exact(),
+        parts.headers.contains_key(axum::http::header::CONTENT_LENGTH),
+        crate::server::middleware::is_bodyless(parts.status),
+    ) {
+        parts.headers.insert(axum::http::header::CONTENT_LENGTH, n.into());
+    }
+    Response::from_parts(parts, Body::empty())
 }
 
 /// Whether a site check covers what `/act/{path}` addresses, whatever the request then gets (ADR-0221 D11).
@@ -340,7 +345,7 @@ pub(crate) fn path_refusal(path: &str) -> Option<(StatusCode, &'static str, Stri
 
 /// The bound `?meta=access` puts on `write`, `delete` and `manage` (ADR-0201): may this request's credential and
 /// write scope change `path` at all. It asks the write paths' own predicates; `PUT` stands for any change.
-fn access_bound_admits_change(
+pub(crate) fn access_bound_admits_change(
     state: &AppState,
     principal: &Principal,
     deleg: &Option<delegation::Delegation>,
@@ -822,21 +827,6 @@ async fn handle_act_inner(
     // ADR-0100 C.8 (D8 (iii)): the verb/management arm's own deciding
     // resolution.
     telemetry::decide_graft(headers.get("traceparent").and_then(|v| v.to_str().ok()), !principal.is_anonymous());
-    // ADR-0087: the mount's `seal` is answered apart, ahead of everything that reads a body as a verb's input.
-    if property.is_none() && verb == "seal" && crate::secrets::is_mount_path(&state, obj) {
-        let request = crate::server::seal::SealRequest {
-            method: &method,
-            object_path: obj,
-            route: &route,
-            principal,
-            delegated: deleg.is_some(),
-            params: &params,
-            headers: &headers,
-            deadline: deadline.map(|d| d.0),
-            write_scope: write_scope.as_deref(),
-        };
-        return crate::server::seal::answer(&state, request, body).await;
-    }
     // ADR-0052: a write at a native verb's route, or one that would override it, is refused here, before the
     // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota. It reads the
     // store only for a `props` write that may open a closed rule under a reserved name. An anonymous caller on an

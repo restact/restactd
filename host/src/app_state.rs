@@ -332,15 +332,13 @@ impl AppState {
         &'a self,
         read: &'a crate::secret_lookup::RecordRead<'a>,
     ) -> crate::secret_lookup::SecretSource<'a> {
-        let mount = self.secrets_mount.as_deref();
-        crate::secret_lookup::SecretSource::of(self.secret_lookup.as_ref(), mount, self.secrets_backend.as_ref(), read)
+        crate::secret_lookup::SecretSource::of(self.secret_lookup.as_ref(), self.secrets_backend.as_ref(), read)
     }
 
     /// The same, owned, for a deployment that outlives the borrow.
     pub(crate) fn secret_parts(&self) -> crate::secret_lookup::SecretParts {
         crate::secret_lookup::SecretParts {
             embedder: self.secret_lookup.clone(),
-            mount: self.secrets_mount.clone(),
             backend: self.secrets_backend.clone(),
         }
     }

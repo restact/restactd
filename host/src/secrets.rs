@@ -36,7 +36,6 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::store::now_unix;
 
 /// One secret value, alive only while it is used. An embedder's [`crate::SecretLookup`] makes one from the
 /// bytes or the string it holds, with `into()`; the buffer is taken over, not copied.
@@ -90,49 +89,33 @@ impl std::fmt::Debug for SecretValue {
     }
 }
 
-/// Metadata about a stored secret — **never a value, never a value length**
-/// (ADR-0087 D1). `version` is monotonic, bumped on every `put` (create counts as
-/// version 1).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SecretMeta {
-    pub version: u64,
-    pub created_at_unix: u64,
-    pub updated_at_unix: u64,
-}
-
-/// A backend for external secret values (ADR-0087 D1). Backend keys are derived
-/// mechanically from the reference object's full concrete path — injective, not
-/// user-visible, no per-deployment naming knob (that derivation is a later
-/// tranche's job; this trait just takes the derived `key` as a string).
+/// A store for the values of secrets (ADR-0087 D1). A value is kept by the secret's name and the version that its record
+/// gave it, so a value that no record names any more can never serve the name again.
 ///
-/// No method here returns a value to anything reachable from a verb or an HTTP
-/// response — `resolve()` is host-internal only: the secret lookup (`secret_lookup.rs`) and the webhook key
-/// cache (ADR-0161 D17) call it.
+/// No method here returns a value to anything reachable from a verb or an HTTP response: `resolve()` is host-internal
+/// only, called by the secret lookup (`secret_lookup.rs`) and the webhook key cache (ADR-0161 D17).
 pub trait SecretsBackend: Send + Sync {
-    /// Create or rotate `key` to `value`: every put bumps the version. Returns
-    /// metadata only — never echoes the value back.
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta>;
-    /// Metadata for `key`, or `None` if it has never been put (or was deleted).
-    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>>;
-    /// Purge `key`. Idempotent: deleting an absent key is not an error (a crashed
-    /// half-delete can complete on retry — the R5 posture this trait supports).
-    fn delete(&self, key: &str) -> io::Result<()>;
-    /// The value `put` stored at `key` as `version`, the text a record keeps as its `version`. `None` when the
-    /// backend holds no value of that version, a newer or an older one included, so a value left behind by a reset or
-    /// a failed write never serves the next record of that name. **Host-internal only**: the callers are the built-in
-    /// form of the secret lookup (`secret_lookup.rs`) and the webhook key cache (ADR-0161 D17). The returned buffer
-    /// zeroizes on drop.
+    /// Keep `value` as `version` of `key`. The caller never gives one version two values.
+    fn put(&self, key: &str, version: &str, value: &[u8]) -> io::Result<()>;
+    /// Remove `version` of `key`. One that is not there counts as removed, so a delete that failed half way completes on
+    /// retry.
+    fn delete(&self, key: &str, version: &str) -> io::Result<()>;
+    /// Remove each `(key, version)` in turn, up to the first that fails.
+    fn purge(&self, values: &[(String, String)]) -> io::Result<()> {
+        values.iter().try_for_each(|(key, version)| self.delete(key, version))
+    }
+    /// The value kept as exactly `version` of `key`. **Host-internal only.** The returned buffer zeroizes on drop.
     fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
-    /// Fail-fast readiness/connectivity check, run at boot (D3): open/parse (file
-    /// backend) or an authenticated round-trip (OpenBao, tranche b).
+    /// Fail-fast readiness/connectivity check, run at boot (D3): open/parse (file backend) or an authenticated
+    /// round-trip (OpenBao).
     fn ping(&self) -> io::Result<()>;
     /// Human label for logs (matches the `Store`/`Coordinator` convention).
     fn label(&self) -> &'static str;
 }
 
-/// A backend whose writes drop the webhook key cache's entry for the key (ADR-0161 D17), so a
-/// rotated or deleted verify key stops serving on this node at once. Reads pass straight through:
-/// the cache resolves through the inner backend.
+/// A backend whose writes drop the webhook key cache's entries for the key (ADR-0161 D17), so a rotated or deleted
+/// verify key leaves this node's memory at once. Reads pass straight through: the cache resolves through the inner
+/// backend.
 pub(crate) struct InvalidatingBackend {
     inner: Arc<dyn SecretsBackend>,
     cache: Arc<crate::http_verb::webhook::keys::KeyCache>,
@@ -145,18 +128,22 @@ impl InvalidatingBackend {
 }
 
 impl SecretsBackend for InvalidatingBackend {
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
-        // Invalidate whatever the write's outcome: a failed write may still have landed.
-        let r = self.inner.put(key, value);
+    // Each write invalidates whatever its outcome: a failed one may still have landed.
+    fn put(&self, key: &str, version: &str, value: &[u8]) -> io::Result<()> {
+        let r = self.inner.put(key, version, value);
         self.cache.invalidate(key);
         r
     }
-    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
-        self.inner.meta(key)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        let r = self.inner.delete(key);
+    fn delete(&self, key: &str, version: &str) -> io::Result<()> {
+        let r = self.inner.delete(key, version);
         self.cache.invalidate(key);
+        r
+    }
+    fn purge(&self, values: &[(String, String)]) -> io::Result<()> {
+        let r = self.inner.purge(values);
+        for (key, _) in values {
+            self.cache.invalidate(key);
+        }
         r
     }
     fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -185,16 +172,12 @@ impl SecretsBackend for InvalidatingBackend {
 /// `RESTACT_JWT_SECRET` env-file already occupies.
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredSecret {
-    version: u64,
-    created_at_unix: u64,
-    updated_at_unix: u64,
     value_b64: String,
 }
 
-impl From<&StoredSecret> for SecretMeta {
-    fn from(s: &StoredSecret) -> Self {
-        SecretMeta { version: s.version, created_at_unix: s.created_at_unix, updated_at_unix: s.updated_at_unix }
-    }
+/// The map's key for one version of a secret. A name never holds a `:`, so no two pairs share a key.
+fn map_key(key: &str, version: &str) -> String {
+    format!("{key}:{version}")
 }
 
 type SecretsMap = BTreeMap<String, StoredSecret>;
@@ -270,49 +253,38 @@ impl FileSecretsBackend {
 }
 
 impl SecretsBackend for FileSecretsBackend {
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
+    fn put(&self, key: &str, version: &str, value: &[u8]) -> io::Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read_map()?;
-        let now = now_unix();
-        let mut value_b64 = Zeroizing::new(base64_encode(value));
-        let version = map.get(key).map(|s| s.version + 1).unwrap_or(1);
-        let created_at_unix = map.get(key).map(|s| s.created_at_unix).unwrap_or(now);
-        let rec =
-            StoredSecret { version, created_at_unix, updated_at_unix: now, value_b64: std::mem::take(&mut *value_b64) };
-        let meta = SecretMeta::from(&rec);
-        map.insert(key.to_string(), rec);
+        map.insert(map_key(key, version), StoredSecret { value_b64: base64_encode(value) });
         let result = self.write_map(&map);
         zeroize_map(&mut map);
-        result?;
-        Ok(meta)
+        result
     }
 
-    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = self.read_map()?;
-        let out = map.get(key).map(SecretMeta::from);
-        zeroize_map(&mut map);
-        Ok(out)
+    fn delete(&self, key: &str, version: &str) -> io::Result<()> {
+        self.purge(&[(key.to_string(), version.to_string())])
     }
 
-    fn delete(&self, key: &str) -> io::Result<()> {
+    /// One rewrite of the file for all of them.
+    fn purge(&self, values: &[(String, String)]) -> io::Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read_map()?;
-        // Idempotent: an absent key counts as already-purged (R5).
-        if map.remove(key).is_some() {
-            let result = self.write_map(&map);
-            zeroize_map(&mut map);
-            result?;
-        } else {
-            zeroize_map(&mut map);
+        let before = map.len();
+        for (key, version) in values {
+            if let Some(mut gone) = map.remove(&map_key(key, version)) {
+                gone.value_b64.zeroize();
+            }
         }
-        Ok(())
+        let result = if map.len() == before { Ok(()) } else { self.write_map(&map) };
+        zeroize_map(&mut map);
+        result
     }
 
     fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read_map()?;
-        let out = match map.get(key).filter(|s| s.version.to_string() == version) {
+        let out = match map.get(&map_key(key, version)) {
             Some(s) => Some(Zeroizing::new(base64_decode(&s.value_b64).map_err(io::Error::other)?)),
             None => None,
         };
@@ -474,8 +446,6 @@ enum Selection {
     Off,
     /// `file:` (or `file://`) scheme: the path to open.
     File(String),
-    /// Exactly one of URL/mount set — never half-on.
-    FatalPartialConfig,
     /// `http(s)://` scheme, and the `openbao` Cargo feature IS compiled: the raw
     /// URL to open the OpenBao adapter against (tranche b). Whether the resulting
     /// open/ping actually succeeds is NOT decided here — `decide` stays pure and
@@ -490,10 +460,10 @@ enum Selection {
     FatalUnknownScheme(String),
 }
 
-fn decide(url: Option<&str>, mount: Option<&str>, openbao_compiled: bool) -> Selection {
-    match (url, mount) {
-        (None, None) => Selection::Off,
-        (Some(u), Some(_)) => {
+fn decide(url: Option<&str>, openbao_compiled: bool) -> Selection {
+    match url {
+        None => Selection::Off,
+        Some(u) => {
             if let Some(rest) = u.strip_prefix("file://").or_else(|| u.strip_prefix("file:")) {
                 Selection::File(rest.to_string())
             } else if u.starts_with("http://") || u.starts_with("https://") {
@@ -506,29 +476,30 @@ fn decide(url: Option<&str>, mount: Option<&str>, openbao_compiled: bool) -> Sel
                 Selection::FatalUnknownScheme(u.to_string())
             }
         }
-        _ => Selection::FatalPartialConfig,
     }
 }
 
-/// Is any of the server's own secrets configuration set, complete or not?
+/// Does the server keep secrets of its own?
 pub(crate) fn built_in_configured() -> bool {
-    env_opt("RESTACT_SECRETS_URL").is_some() || env_opt("RESTACT_SECRETS_MOUNT").is_some()
+    env_opt("RESTACT_SECRETS_URL").is_some()
 }
 
-/// Select + boot-verify the secrets backend from `RESTACT_SECRETS_URL` /
-/// `RESTACT_SECRETS_MOUNT` (ADR-0087 D3). `None` means the feature does not exist
-/// (both unset — byte-identical host). Every other outcome either returns a
-/// backend that has already passed its fail-fast `ping()`, or is FATAL: emits a
-/// [`crate::telemetry::facade::TARGET_SECRETS`] `error` event (which reaches
-/// stderr, conditional on `RESTACT_LOG` — ADR-0100 B.6 cluster 7a; this may run
-/// before the parent/worker split in a future tranche threads it through
-/// `ExecCtx`, but today it is called from `serve()` only — see `server/serve.rs`) and
-/// refuses to start with a `BootError`, matching the `open_backends` / governed-creation
-/// precedents' posture.
+/// The variable of an earlier version, which made object paths into secrets. Ignored, it would leave those paths ordinary
+/// objects, where a value written the old way would be stored and shown.
+const RETIRED_MOUNT: &str = "RESTACT_SECRETS_MOUNT is no longer used: secrets are at /secrets/<name> wherever RESTACT_SECRETS_URL \
+                             is set. Unset it, and create each secret again with PUT /secrets/<name>";
+
+/// Select + boot-verify the secrets backend from `RESTACT_SECRETS_URL` (ADR-0087 D3). `None` means the feature does not
+/// exist. Every other outcome either returns a backend that has already passed its fail-fast `ping()`, or is FATAL: emits
+/// a [`crate::telemetry::facade::TARGET_SECRETS`] `error` event (which reaches stderr, conditional on `RESTACT_LOG`) and
+/// refuses to start with a `BootError`, matching the `open_backends` / governed-creation precedents' posture.
 pub(crate) fn open_secrets_backend_from_env() -> Result<Option<Arc<dyn SecretsBackend>>, BootError> {
     let url = env_opt("RESTACT_SECRETS_URL");
-    let mount = env_opt("RESTACT_SECRETS_MOUNT");
-    match decide(url.as_deref(), mount.as_deref(), cfg!(feature = "openbao")) {
+    if env_opt("RESTACT_SECRETS_MOUNT").is_some() {
+        tracing::error!(target: crate::telemetry::facade::TARGET_SECRETS, "fatal: {RETIRED_MOUNT}");
+        return Err(BootError::refused(RETIRED_MOUNT));
+    }
+    match decide(url.as_deref(), cfg!(feature = "openbao")) {
         Selection::Off => Ok(None),
         Selection::File(path) => {
             let backend = match FileSecretsBackend::open(&path) {
@@ -551,22 +522,13 @@ pub(crate) fn open_secrets_backend_from_env() -> Result<Option<Arc<dyn SecretsBa
             println!("secrets: file backend at {path}");
             Ok(Some(Arc::new(backend)))
         }
-        Selection::FatalPartialConfig => {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_SECRETS,
-                "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither"
-            );
-            Err(BootError::refused(
-                "RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither",
-            ))
-        }
         Selection::OpenBao(url) => open_openbao_backend(url),
         Selection::FatalOpenBaoNotCompiled => {
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_SECRETS,
-                "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature. Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {{\"value\":…}} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."
+                "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature. Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is nothing to fall back to. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."
             );
-            Err(BootError::refused("RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature. Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {\"value\":…} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."))
+            Err(BootError::refused("RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature. Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is nothing to fall back to. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."))
         }
         Selection::FatalUnknownScheme(u) => {
             // ADR-0100 D10: defence in depth — an
@@ -761,7 +723,7 @@ fn open_openbao_backend(_url: String) -> Result<Option<Arc<dyn SecretsBackend>>,
 /// URL scheme or backend reachability here: `serve()`'s boot check has already
 /// exited on any misconfiguration.
 pub(crate) fn secrets_mount_pattern_from_env() -> Option<String> {
-    secrets_mount_pattern(env_opt("RESTACT_SECRETS_URL").as_deref(), env_opt("RESTACT_SECRETS_MOUNT").as_deref())
+    None
 }
 
 /// The pure half of [`secrets_mount_pattern_from_env`]: the mount pattern when BOTH values are
@@ -776,20 +738,8 @@ pub(crate) fn secrets_mount_pattern(url: Option<&str>, mount: Option<&str>) -> O
 /// ADR-0131 D5: the mount pattern `restactd reown` skips, from the server's own decision
 /// function and without opening a backend. `Ok(None)` when both variables are unset; `Err` is the
 /// reason a server would refuse to start with the pair.
-pub(crate) fn mount_pattern_for_command(url: Option<&str>, mount: Option<&str>) -> Result<Option<String>, String> {
-    match decide(url, mount, cfg!(feature = "openbao")) {
-        Selection::Off => Ok(None),
-        Selection::File(_) | Selection::OpenBao(_) => Ok(mount.map(str::to_string)),
-        Selection::FatalPartialConfig => {
-            Err("RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together; set both, or neither".into())
-        }
-        Selection::FatalOpenBaoNotCompiled => Err(
-            "RESTACT_SECRETS_URL names an http(s) OpenBao backend, but this binary was built without the `openbao` feature".into(),
-        ),
-        Selection::FatalUnknownScheme(_) => {
-            Err("RESTACT_SECRETS_URL must start with file:, http:// or https://".into())
-        }
-    }
+pub(crate) fn mount_pattern_for_command(_url: Option<&str>, _mount: Option<&str>) -> Result<Option<String>, String> {
+    Ok(None)
 }
 
 /// ADR-0087 D4: does concrete object path `path` match mount PATTERN `pattern`

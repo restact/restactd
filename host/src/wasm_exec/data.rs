@@ -10,6 +10,7 @@ use super::creation::{Admitted, BlobCharge, Creation, SizedRow, ADMISSION, AUTHO
 use super::governor_hold::{takes_from_above, MetHidden};
 use super::*;
 mod inherit_pass;
+pub(crate) mod secret_records;
 use crate::ancestry_guard::CreateOrigin;
 use crate::policy::{allow_list_admits, Decision, Publishing, Subject};
 use crate::site_checks::judge::{PageChecks, RowVerdict};
@@ -72,34 +73,6 @@ fn origin_site(origin: CreateOrigin) -> &'static str {
     match origin {
         CreateOrigin::Request { .. } | CreateOrigin::Seed => "request write",
         CreateOrigin::VerbFrame => "verb write",
-    }
-}
-
-/// ADR-0087 D8: a coarse, metadata-safe outcome label for an audit record —
-/// tells apart an authorization denial, another refusal of the caller's
-/// request, a backend-unreachable failure and a plain host fault, WITHOUT ever including the error's own detail
-/// string (which is safe today — no `InvokeError` message this mediation
-/// produces ever carries the value — but this keeps the audit surface immune
-/// to that becoming true by accident in some future edit).
-fn audit_outcome(e: &InvokeError) -> &'static str {
-    match e {
-        InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) | InvokeError::Unauthorized => "denied",
-        InvokeError::NotFound => "not-found",
-        // The cascade of a delete reports a store that refused as a `503` of this variant.
-        InvokeError::Refused { code, .. } if crate::http_util::restact_status_for(code).is_server_error() => {
-            "backend-error"
-        }
-        InvokeError::PreconditionFailed(_)
-        | InvokeError::BadRequest(_)
-        | InvokeError::BadParameter { .. }
-        | InvokeError::TooLarge(_)
-        | InvokeError::PropertyFinal(_)
-        | InvokeError::Quota(_)
-        | InvokeError::BlockedByVerbs { .. }
-        | InvokeError::Refused { .. } => "refused",
-        InvokeError::Unavailable(m) if m.starts_with(crate::wasm_exec::EVENT_LOG_REFUSAL) => "event-log-error",
-        InvokeError::Unavailable(_) => "backend-error",
-        _ => "error",
     }
 }
 
@@ -605,345 +578,6 @@ impl WasmtimeExecutor {
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
         self.ctx.object_delete_as(object_path, principal, mode.for_request(pre), pre)
-    }
-
-    /// ADR-0087 D4: the secrets mount's `seal`, its create and rotate. `value` forwards to the configured backend
-    /// (bumping its version) and is zeroized; the object write that lands carries metadata only (R1).
-    ///
-    /// Routes through the SAME per-object write lock, creation-admission gate and manage-tightening checks an ordinary
-    /// `$policy`-bearing PUT would clear (`check_creation_gate`, `authorize_policy_write`, `check_object_write`), so
-    /// ACL, governed creation (a creation self-anchors, and a marked anchor makes it a manage act reserved to the
-    /// anchor's owner), size caps and lifecycle hooks apply as to any other object write. The execute policy is never
-    /// consulted.
-    ///
-    /// Authorization is decided against a PLACEHOLDER incoming map carrying the real key NAMES (`version`, and
-    /// `$policy` on a creation or a legacy policy-less slot) but not the backend-derived values: `check_object_write`
-    /// decides on names, so `value` is not forwarded until the write is known to be authorized (R5). The comparison,
-    /// the forward and the metadata write sit inside the lock that serializes every writer of this reference.
-    ///
-    /// Every refusal, the object size cap included, is decided BEFORE the backend write. A caller who may neither read an
-    /// existing slot nor write it by its own `$policy` is answered `NotFound`, as for an absent one; a reader who may not
-    /// write it gets `Forbidden`.
-    /// `if_version` is compared after every authorization gate; see [`check_if_version`].
-    pub(crate) fn secret_seal(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        value: Zeroizing<Vec<u8>>,
-        if_version: Option<&str>,
-        origin: CreateOrigin,
-    ) -> std::result::Result<Sealed, InvokeError> {
-        refuse_over_cap(object_path)?;
-        if !is_addressable_object_path(object_path) {
-            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
-        }
-        let backend = self
-            .ctx
-            .secrets_backend
-            .clone()
-            .ok_or_else(|| InvokeError::Trap("secrets mount is not configured on this host".into()))?;
-        let caller = principal.label().to_string();
-        let mut was_created = false;
-        let mut version = String::new();
-        let mut restamp_done = false;
-        // What the same write presents at an absent path: a creation always
-        // establishes its own `$policy` (the birth record), whether or not this write does,
-        // so the answer for a slot the caller may not read is decided by that same rule
-        // wherever an anchor does or does not govern the path.
-        let hide_probe = crate::store::Attrs::from([
-            ("version".to_string(), serde_json::Value::from(String::new())),
-            ("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json())),
-        ]);
-        let free_check = |_: &crate::store::Attrs| check_if_version(if_version, None, true);
-        let free_pre: FreePre<'_> = Some(&free_check);
-        // What this write presents at a path with nothing stored.
-        let at_empty_path = || Creation {
-            incoming: Some(&hide_probe),
-            pre: free_pre,
-            ..Creation::new(object_path, principal, origin, "secret mount write")
-        };
-        let answer = || self.ctx.hidden_answer(at_empty_path(), &BTreeMap::new());
-        let result = self.ctx.with_hidden_answer(object_path, &answer, &mut |hold, met| {
-            let mut fresh = self
-                .ctx
-                .store
-                .get_attrs(object_path)
-                .map_err(|e| store_fault(object_path, "read", &e))?;
-            // ADR-0111 D1 / restact#275: a birth is an ABSENT object, not an absent
-            // `$owner`. A legacy ownerless slot is a rotation and must not be claimed.
-            was_created = fresh.is_empty();
-            if was_created {
-                refuse_new_object_depth(object_path)?;
-            }
-            restamp_done = false;
-            // A slot with NO own `$policy` is stamped owner-only by this write
-            // whether it is a birth or not: a slot created before value-less
-            // creates were born owner-only (`$owner`, no `$policy`) still
-            // inherits the workspace grant, so the first seal
-            // closes it. The audit op stays `rotate` for such a write (it is
-            // not a birth); an explicit own `$policy` is never clobbered.
-            let stamp_policy = was_created || !fresh.contains_key("$policy");
-            // Rule 2 is the OWNER's act: only the slot's own `$owner` may stamp a
-            // legacy policy-less slot. Otherwise the stamp would lock the real
-            // owner out while a planter keeps the power to substitute the value.
-            // (The anchor owner can still delete a policy-less slot and recreate it.)
-            let restamp = stamp_policy && !was_created;
-
-            // Refusals independent of stored state come first, so they answer alike
-            // for an existing slot and an absent path.
-            let mut probe = crate::store::Attrs::new();
-            write_stateless_refusal(&self.ctx.registry, object_path, &probe)?;
-
-            probe.insert("version".to_string(), serde_json::Value::from(String::new()));
-            if stamp_policy {
-                probe.insert("$policy".to_string(), serde_json::Value::from(String::new()));
-            }
-
-            let (_, missing) = if was_created {
-                // Before any backend I/O, so a refused create never rotates the backend.
-                let mut creation = at_empty_path();
-                self.ctx.admit(AUTHORITY, &mut creation)?;
-                creation.governors
-            } else {
-                let effective = self.ctx.write_policy(object_path, &fresh, principal);
-                // A stored slot the caller may neither read nor write by its own `$policy` is judged by the
-                // creation rule a write at an absent slot meets (the manage gate below), so both paths
-                // reach the same refusal and no state of the stored slot shows through.
-                let hidden = !effective.allows_read(principal);
-                let gate_stamp = stamp_policy || effective.judged_as_creation(&fresh, principal);
-
-                // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an ordinary PUT. A slot it applies
-                // to self-anchors (D6.1): this write stamps its `$policy`.
-                let gated = |e: InvokeError| self.ctx.hidden_gate_refusal(object_path, &fresh, principal, false, e);
-                let governors = self
-                    .ctx
-                    .creation_gate_anchor(object_path, &fresh, principal, stamp_policy, false)
-                    .map_err(gated)?;
-                // After the stateless refusals and the creation gate, in the JSON core's order: an
-                // unresolvable policy is a store fault, not a rule the caller can be told about earlier.
-                effective.require_resolved().map_err(gated)?;
-
-                // D6.2/D6.3: the SAME manage-tightening gate an ordinary
-                // `$policy`-bearing PUT would clear. Evaluated BEFORE any backend I/O.
-                // Runs only when this write stamps `$policy` (a legacy policy-less slot, rule 2);
-                // a later rotation never does. A caller who may neither read the slot
-                // nor write it by its own `$policy` is answered as at an absent one, by these gates too.
-                // The hidden presentation alone asks the absent-path question (empty attrs); the stored
-                // slot's own owner counts only when this write stamps `$policy`.
-                let gate_attrs = if stamp_policy { fresh.clone() } else { crate::store::Attrs::new() };
-                let policy_write_authorized = if gate_stamp {
-                    self.ctx.authorize_policy_write(object_path, &gate_attrs, principal).map_err(|e| {
-                        self.ctx.hide_unreadable(&effective, &fresh, principal, gated(e), || met.refuse())
-                    })?
-                } else {
-                    false
-                };
-
-                check_object_write(
-                    &self.ctx.registry,
-                    object_path,
-                    principal,
-                    &fresh,
-                    &probe,
-                    &effective,
-                    WriteFlags { policy_write_authorized, pending_create: false },
-                )
-                .map_err(|e| self.ctx.hide_unreadable(&effective, &fresh, principal, e, || met.refuse()))?;
-                drop(effective);
-
-                // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
-                // who cannot even write the slot gets that gate's ordinary refusal and
-                // never text revealing the slot's unprotected state.
-                if restamp && fresh.str_of("$owner") != Some(caller.as_str()) {
-                    return Err(InvokeError::Forbidden(
-                        "only the owner of an unprotected secret slot may fill it; an ownerless legacy slot cannot be \
-filled: delete and recreate the slot as the anchor owner"
-                            .into(),
-                    ));
-                }
-
-                // After every authorization gate and before any backend I/O, so a refused write never rotates it.
-                check_if_version(if_version, fresh.str_of("version"), !hidden)?;
-                governors
-            };
-
-            // The admission rules run after every authorization gate and precondition and before any backend
-            // I/O, so a refused write leaves no backend value. The size rule judges the candidate map, the
-            // backend-derived members stood in for by their widest forms.
-            let mut candidate = fresh.clone();
-            candidate.insert("version".to_string(), serde_json::Value::from(u64::MAX.to_string()));
-            // The widest instant the fixed-width renderer emits (9999-12-31T23:59:59Z).
-            candidate.insert("$create_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(253_402_300_799)));
-            candidate.insert("$update_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(253_402_300_799)));
-            if stamp_policy {
-                candidate.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
-            }
-            if was_created {
-                candidate.entry("$owner".to_string()).or_insert_with(|| caller.clone().into());
-            }
-            // A birth holds its missing parents before any backend I/O (ADR-0209). It stores its own
-            // `$policy`, unmarked, so it has no anchor.
-            let mut hold_rule = || {
-                if was_created { hold.admit(object_path, None, &missing, false, principal) } else { Ok(true) }
-            };
-            let mut write = Creation {
-                creates: was_created,
-                sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
-                hold: Some(&mut hold_rule),
-                ..Creation::new(object_path, principal, origin, "secret mount write")
-            };
-            if let Admitted::RunAgain = self.ctx.admit(ADMISSION, &mut write)? {
-                return Ok(());
-            }
-            // A verb the server provides starts no host call after its wall-clock limit.
-            if crate::wasm_exec::request_deadline().is_some_and(|d| std::time::Instant::now() >= d) {
-                return Err(InvokeError::Timeout);
-            }
-
-            // Authorized — now forward `value` to the backend (D1/R1).
-            let m = backend.put(object_path, &value).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::InvalidInput {
-                    // `BadRequest` is the data plane's 400; `Refused` would map `invalid-input` to 422.
-                    return InvokeError::BadRequest("the secrets backend refuses this slot path".into());
-                }
-                InvokeError::Unavailable(format!(
-                    "secrets backend unreachable for '{object_path}': {e}"
-                ))
-            })?;
-
-            let mut incoming = crate::store::Attrs::new();
-            incoming.insert("version".to_string(), serde_json::Value::from(m.version.to_string()));
-            incoming.insert("$create_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(m.created_at_unix)));
-            incoming.insert("$update_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(m.updated_at_unix)));
-            if stamp_policy {
-                incoming.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
-            }
-            // The value lives only in the backend: drop any `value` member stored before the
-            // mount was configured.
-            // A binary reference stored before the mount was configured goes the same way; the
-            // bytes are reclaimed once nothing else references them (ADR-0151), as after any overwrite that drops `$blob`.
-            fresh.remove("value");
-            for k in ["$blob", "$blob-type", "$blob-size"] {
-                fresh.remove(k);
-            }
-            let read_props = crate::replay_floor::ReadProps::of(&fresh);
-            for (name, val) in &incoming {
-                fresh.insert(name.clone(), val.clone());
-            }
-            if was_created {
-                fresh.entry("$owner".to_string()).or_insert_with(|| caller.clone().into());
-            }
-            // A creation commits the backend value and the object's reference together or
-            // neither: any refusal after the backend write purges the value just written (still
-            // under the object lock) and reports the original error. A rotation keeps the slot
-            // it already had.
-            let purge_new = || {
-                if was_created {
-                    if let Err(pe) = backend.delete(object_path) {
-                        tracing::error!(
-                            target: crate::telemetry::facade::TARGET_SECRETS,
-                            "secrets mount: a creation that failed after its backend write could not purge its backend value for '{}': {pe}",
-                            crate::egress::escape_field(object_path)
-                        );
-                    }
-                }
-            };
-            check_object_size(&fresh).inspect_err(|_| purge_new())?;
-            // ADR-0109 D10: the mediated secrets-mount write is a committed
-            // mutation too; stamped into the very map `put_attrs` writes.
-            crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), crate::delegation::request_actor().as_deref(), was_created);
-            // A write that sets the slot's `$policy` changes who may read it, so it carries the replay mark
-            // (ADR-0158 D1).
-            if stamp_policy {
-                self.ctx.stamp_replay_floor(object_path, &mut fresh).inspect_err(|_| purge_new())?;
-            } else if read_props.changed_in(&fresh) {
-                // So does a member its own `prop:` read matcher names, `version` included (ADR-0158 D11).
-                self.ctx.stamp_prop_replay_floor(object_path, &mut fresh).inspect_err(|_| purge_new())?;
-            }
-            if let Err(e) = self.ctx.store.put_attrs(object_path, &fresh) {
-                purge_new();
-                return Err(store_fault(object_path, "write", &e));
-            }
-            version = m.version.to_string();
-            restamp_done = restamp;
-            publish_write_event(&self.ctx, object_path, was_created, principal.subject.as_deref());
-            Ok(())
-        });
-        // D8: every mediated operation — including denials — gets a
-        // metadata-only audit record (never a value, never a value length).
-        // The operation label distinguishes a genuine authorization/backend
-        // denial from a plain host fault (`Trap`), so the record is honest
-        // about WHAT happened without ever naming the material involved.
-        // A value write that re-governed a legacy policy-less slot stays
-        // `op=rotate` (not a birth) but carries `restamped=true`, so operators
-        // can list the slots that had been exposed.
-        let op = if was_created { "create" } else { "rotate" };
-        let restamped = restamp_done;
-        match &result {
-            Ok(()) => crate::secrets::audit_restamp(op, object_path, &caller, "ok", restamped),
-            Err(e) => crate::secrets::audit_restamp(op, object_path, &caller, audit_outcome(e), false),
-        }
-        result?;
-        // The lock is released BEFORE firing hooks — the same ordering
-        // `write_object_props_row` uses, for the same reentrancy reason.
-        fire_write_hook(&self.ctx, object_path, was_created, principal);
-        Ok(Sealed { created: was_created, version })
-    }
-
-    /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE`, one critical
-    /// section. Existence, delete authority, the data-plane preconditions, the
-    /// backend purge (idempotent: an already-absent key counts as purged, so a
-    /// crashed half-delete can complete on retry) and the reference removal all
-    /// run under the object's single write lock, so a concurrent rotate or
-    /// re-create cannot interleave and the authority is judged against the slot
-    /// that is actually removed. Nothing is purged for a request that is not
-    /// authorized: a caller who may not read the slot gets `NotFound` (as for an
-    /// absent one), a reader who may not delete it gets `Forbidden`, and a failed
-    /// precondition leaves the secret intact. The `onDelete` hook (R6) fires after
-    /// the lock is released, exactly as for an ordinary object `DELETE`. `cascade` (a coupled
-    /// binding mode) also removes every verb anchored at the slot, under the same lock.
-    pub fn secret_mount_delete(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        pre: &crate::Preconditions,
-        cascade: bool,
-    ) -> std::result::Result<(), InvokeError> {
-        refuse_over_cap(object_path)?;
-        if !is_addressable_object_path(object_path) {
-            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
-        }
-        let backend = self
-            .ctx
-            .secrets_backend
-            .clone()
-            .ok_or_else(|| InvokeError::Trap("secrets mount is not configured on this host".into()))?;
-        let mut empty_slot = false;
-        let result = self.ctx.object_delete_then_hook(
-            object_path,
-            principal,
-            CascadeMode::of_coupled(cascade).for_request(Some(pre)),
-            None,
-            &mut |attrs| {
-                empty_slot = attrs.is_empty();
-                if *pre != crate::Preconditions::default() {
-                    check_mount_preconditions(object_path, pre, !attrs.is_empty())?;
-                }
-                Ok(())
-            },
-            &mut |_attrs| {
-                backend.delete(object_path).map_err(|e| {
-                    InvokeError::Unavailable(format!("secrets backend unreachable for '{object_path}': {e}"))
-                })
-            },
-        );
-        match &result {
-            // Only verbs went from an empty slot, so no secret was deleted.
-            Ok(()) if empty_slot => {}
-            Ok(()) => crate::secrets::audit("delete", object_path, principal.label(), "ok"),
-            Err(e) => crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(e)),
-        }
-        result
     }
 }
 
@@ -2144,6 +1778,7 @@ impl ExecCtx {
         let plane_label = match plane {
             TokenPlane::Listing => "listing",
             TokenPlane::Query => "query",
+            TokenPlane::Secrets => "secrets",
         };
         // Collect up to `limit + 1` READABLE objects: the extra one tells us whether a
         // further page exists, so a continuation cursor is emitted ONLY when a further
@@ -2571,6 +2206,7 @@ impl ExecCtx {
         let plane_label = match plane {
             TokenPlane::Listing => "listing",
             TokenPlane::Query => "query",
+            TokenPlane::Secrets => "secrets",
         };
         let want = if limit == 0 { usize::MAX } else { limit.saturating_add(1) };
         let pred = identity.predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
@@ -5721,43 +5357,9 @@ impl ExecCtx {
         current: &crate::store::Attrs,
         pre: &crate::Preconditions,
     ) -> std::result::Result<(), InvokeError> {
-        // A malformed header or a refused query is answered here, after the caller's authority was
-        // established by the gates that precede this call.
-        if let Some(e) = pre.refusal() {
-            return Err(e);
-        }
-        if pre.if_match.is_none() && pre.if_none_match.is_none() {
-            return Ok(());
-        }
-        // The tag is computed only when a condition compares it: `If-None-Match: *` is decided by existence.
-        let compared =
-            pre.if_match.is_some() || matches!(&pre.if_none_match, Some(t) if !matches!(t, crate::EntityTags::Star));
-        let etag = if compared { self.current_etag(object_path, principal, current)? } else { None };
-        if let Some(want) = &pre.if_match {
-            // A caller who may not read the object holds no tag, so `If-Match` (`*`
-            // included) never holds for them: a pass would tell them the object exists.
-            let satisfied = etag.as_deref().is_some_and(|t| match want {
-                crate::EntityTags::Star => true,
-                tags => tags.admits_strong(t),
-            });
-            if !satisfied {
-                return Err(InvokeError::PreconditionFailed(format!(
-                    "If-Match did not match the current state of /act/{object_path}"
-                )));
-            }
-        }
-        if let Some(want) = &pre.if_none_match {
-            let refused = match want {
-                crate::EntityTags::Star => !current.is_empty(),
-                tags => etag.as_deref().is_some_and(|t| tags.matches_weak(t)),
-            };
-            if refused {
-                return Err(InvokeError::PreconditionFailed(format!(
-                    "If-None-Match matched the current state of /act/{object_path}"
-                )));
-            }
-        }
-        Ok(())
+        judge_preconditions(pre, !current.is_empty(), &format!("/act/{object_path}"), || {
+            self.current_etag(object_path, principal, current)
+        })
     }
 
     // ---- Prefix-inherited object policy (ADR-0062) -------------------------
@@ -6860,58 +6462,52 @@ impl ExecCtx {
     }
 }
 
-/// The host-internal `Refused` code for a malformed `If-Match` / `If-None-Match`;
-/// the data plane answers it `400 invalid-input` (it is not a reserved code).
-pub(crate) const MALFORMED_PRECONDITION: &str = "malformed-precondition";
-
-/// The outcome of a `seal`.
-pub(crate) struct Sealed {
-    /// Whether this seal created the reference. The edge answers `200` either way.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) created: bool,
-    pub(crate) version: String,
-}
-
-/// The one `ifVersion` refusal. It never states the current version.
-const VERSION_MISMATCH: &str = "the reference's version is not the one 'ifVersion' names, or you may not read it";
-
-/// `ifVersion` against the reference's stored `version`, as strings; `"0"` names a reference that has none, an absent
-/// one too. A caller who may not read the reference is refused without the comparison.
-fn check_if_version(
-    if_version: Option<&str>,
-    stored: Option<&str>,
-    readable: bool,
-) -> std::result::Result<(), InvokeError> {
-    match if_version {
-        Some(want) if !readable || want != stored.unwrap_or("0") => {
-            Err(InvokeError::PreconditionFailed(VERSION_MISMATCH.into()))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// The preconditions of a `DELETE` of a secrets-mount slot, which has no ETag: `If-None-Match: *` refuses a slot that
-/// `exists` (`412`); a malformed header, any `If-Match`, or a tag-list `If-None-Match` is refused `400`. Called only
-/// after the caller's authority is established.
-fn check_mount_preconditions(
-    object_path: &str,
+/// The write preconditions over a resource that `exists` or not, named `what` in a refusal. `etag` is its tag for this
+/// caller, `None` where they may not read it.
+fn judge_preconditions(
     pre: &crate::Preconditions,
     exists: bool,
+    what: &str,
+    etag: impl FnOnce() -> std::result::Result<Option<String>, InvokeError>,
 ) -> std::result::Result<(), InvokeError> {
-    let refuse = |detail: String| InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail };
+    // A malformed header or a refused query is answered here, after the caller's authority was
+    // established by the gates that precede this call.
     if let Some(e) = pre.refusal() {
         return Err(e);
     }
-    if pre.if_match.is_some() || (pre.if_none_match.is_some() && !pre.is_create_only()) {
-        return Err(refuse("a secrets mount value has no ETag: only 'If-None-Match: *' is supported".into()));
+    if pre.if_match.is_none() && pre.if_none_match.is_none() {
+        return Ok(());
     }
-    if pre.is_create_only() && exists {
-        return Err(InvokeError::PreconditionFailed(format!(
-            "If-None-Match: * refused, /act/{object_path} already exists"
-        )));
+    // The tag is computed only when a condition compares it: `If-None-Match: *` is decided by existence.
+    let compared =
+        pre.if_match.is_some() || matches!(&pre.if_none_match, Some(t) if !matches!(t, crate::EntityTags::Star));
+    let etag = if compared { etag()? } else { None };
+    if let Some(want) = &pre.if_match {
+        // A caller who may not read holds no tag, so `If-Match` (`*` included) never holds for them: a pass would
+        // tell them that something is there.
+        let satisfied = etag.as_deref().is_some_and(|t| match want {
+            crate::EntityTags::Star => true,
+            tags => tags.admits_strong(t),
+        });
+        if !satisfied {
+            return Err(InvokeError::PreconditionFailed(format!("If-Match did not match the current state of {what}")));
+        }
+    }
+    if let Some(want) = &pre.if_none_match {
+        let refused = match want {
+            crate::EntityTags::Star => exists,
+            tags => etag.as_deref().is_some_and(|t| tags.matches_weak(t)),
+        };
+        if refused {
+            return Err(InvokeError::PreconditionFailed(format!("If-None-Match matched the current state of {what}")));
+        }
     }
     Ok(())
 }
+
+/// The host-internal `Refused` code for a malformed `If-Match` / `If-None-Match`;
+/// the data plane answers it `400 invalid-input` (it is not a reserved code).
+pub(crate) const MALFORMED_PRECONDITION: &str = "malformed-precondition";
 
 /// What a bound write is told, from the stored snapshot.
 pub(super) enum BoundDecision {

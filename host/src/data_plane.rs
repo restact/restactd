@@ -448,23 +448,6 @@ pub(crate) fn data_plane_op(
             // auth. A coupled object-binding mode (ADR-0030) additionally cascades to
             // the verbs anchored here and clears the shared state stored there, fail-closed
             // if any verb is foreign-owned; `implicit` deletes only data.
-            //
-            // ADR-0087 D4/R5: on a mount path, DELETE purges the backend FIRST,
-            // then removes the reference — `secret_mount_delete` owns that
-            // ordering (and its own authorization pre-check) entirely; it is
-            // not just `object_delete` with an extra step, so it is dispatched
-            // here instead of falling through.
-            if mount_match {
-                return match state.exec.secret_mount_delete(
-                    object_path,
-                    principal,
-                    &pre,
-                    state.object_binding.is_coupled(),
-                ) {
-                    Ok(()) => empty_response(StatusCode::NO_CONTENT),
-                    Err(e) => write_error_to_problem(object_path, e),
-                };
-            }
             let cascade = state.object_binding.is_coupled();
             match state.exec.object_delete(
                 object_path,

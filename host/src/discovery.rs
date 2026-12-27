@@ -565,15 +565,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.exec.object_delete_supported() {
         features.push("object-delete");
     }
-    // ADR-0087 D7: a secrets mount is in service. Pushed iff `RESTACT_SECRETS_URL`
-    // + `RESTACT_SECRETS_MOUNT` are both configured AND the backend passed its
-    // boot-time `ping()` (D3 makes those the same condition — a misconfigured or
-    // unreachable backend is fatal at boot, so a live process only ever observes
-    // "fully configured" or "not configured at all"). Captured on `AppState` at
-    // construction from the SAME env source the engine's
-    // `ExecCtx::secrets_mount_pattern` reads, so the advert can't drift from the
-    // mediation's own behavior.
-    if state.secrets_mount.is_some() {
+    // ADR-0087 D7: read from the handle that mounts the routes, so the advert cannot drift from them.
+    if state.secrets_backend.is_some() {
         features.push("secrets-management");
     }
     // Path-scoped sub-tokens (ADR-0092 D7): advertised ONLY

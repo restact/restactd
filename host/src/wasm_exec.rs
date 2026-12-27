@@ -107,12 +107,12 @@ pub use types::*;
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 use data::store_fault;
+pub(crate) use data::secret_records;
 pub(crate) use data::store_fault_answer;
 pub(crate) use data::store_fault_def_key;
 pub(crate) use data::BlobReadError;
 use data::BoundDecision;
 pub(crate) use data::CascadeMode;
-pub(crate) use data::Sealed;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::{ancestor_paths, governs_descendants};
 pub(crate) use data::{check_object_size_stamped, WritePrecondition};
@@ -666,8 +666,7 @@ impl ExecCtx {
         &'a self,
         read: &'a crate::secret_lookup::RecordRead<'a>,
     ) -> crate::secret_lookup::SecretSource<'a> {
-        let mount = self.secrets_mount_pattern.as_deref();
-        crate::secret_lookup::SecretSource::of(self.secret_lookup.as_ref(), mount, self.secrets_backend.as_ref(), read)
+        crate::secret_lookup::SecretSource::of(self.secret_lookup.as_ref(), self.secrets_backend.as_ref(), read)
     }
 
     /// The boot-verified mediated-egress config (ADR-0094 D8) — `Some` only
@@ -9268,6 +9267,7 @@ impl WasmtimeExecutor {
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();
         self.ctx.source_cache.lock_safe().clear();
+        let secret_values = self.secret_values_for_reset();
         if let Err(e) = self.store.wipe_all() {
             // The store may still hold records, and an empty registry applies none of their declarations
             // (ADR-0016): rebuild what is left while the reconcile guard is held.
@@ -9284,7 +9284,34 @@ impl WasmtimeExecutor {
         // Before the refusal lifts, so no subscribe is admitted while the old rings are there.
         self.ctx.event_bus.reset();
         rebuild.settle();
+        self.purge_after_reset(&secret_values);
         Ok(())
+    }
+
+    /// What the wipe is about to forget: the values its secrets have in the backend. Best effort, since a value that no
+    /// record names can never be used (ADR-0087).
+    fn secret_values_for_reset(&self) -> Vec<(String, String)> {
+        if self.ctx.secrets_backend.is_none() {
+            return Vec::new();
+        }
+        self.ctx.secret_values().unwrap_or_else(|_| {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_SECRETS,
+                "secrets backend: the reset could not list the secrets, so their values stay in the backend"
+            );
+            Vec::new()
+        })
+    }
+
+    fn purge_after_reset(&self, values: &[(String, String)]) {
+        let Some(backend) = self.ctx.secrets_backend.as_ref().filter(|_| !values.is_empty()) else { return };
+        if let Err(e) = backend.purge(values) {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_SECRETS,
+                "secrets backend: the reset left values behind ({:?})",
+                e.kind()
+            );
+        }
     }
 
     /// Durable checkpoint (ADR-0048): snapshot the backing store to `dest`.

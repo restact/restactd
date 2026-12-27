@@ -41,6 +41,8 @@ pub(crate) enum TokenPlane {
     Listing,
     /// `object.query`, `NativeCtx::query`.
     Query,
+    /// `GET /secrets`.
+    Secrets,
 }
 
 /// Where a token resumes.
@@ -57,6 +59,7 @@ impl TokenPlane {
         match self {
             TokenPlane::Listing => 0x01,
             TokenPlane::Query => 0x02,
+            TokenPlane::Secrets => 0x03,
         }
     }
 }

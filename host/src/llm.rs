@@ -696,7 +696,7 @@ fn dispatch(
     // than only claiming to.
     let mut scrubber = Scrubber::default();
     let outcome: Result<MediatedResponse, LlmError> = (|| {
-        let read = |path: &str, princ: &Principal| Ok(ctx.read_object_for_use(path, princ)?.map(|(record, _)| record));
+        let read = |name: &str, who: &Principal| ctx.secret_for_use(name, who);
         let values = match egress::resolve_secret_refs(
             &ctx.secret_source(&read),
             &req.connector,

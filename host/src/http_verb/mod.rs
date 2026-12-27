@@ -672,7 +672,10 @@ pub(crate) fn parse_verify(verify: Option<&str>, secret: Option<&str>) -> Result
                 return at("verify", "verify must be 'github', 'stripe', 'slack', 'standard-webhooks' or 'none'");
             }
             match secret {
-                Some(s) if !s.is_empty() => Ok(VerifyParam::Set { scheme: scheme.to_string(), secret: s.to_string() }),
+                Some(s) if !s.is_empty() => Ok(VerifyParam::Set {
+                    scheme: scheme.to_string(),
+                    secret: crate::wasm_exec::without_leading_slash(s).to_string(),
+                }),
                 _ => at("verify", "verify needs verify_secret, the path of the secret reference holding the key"),
             }
         }

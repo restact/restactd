@@ -2344,7 +2344,7 @@ fn resolve_verify(
     .map_err(invalid)?;
     if let Some(v) = opts.http.as_ref().and_then(|h| h.verify.as_ref()) {
         let route = crate::registry::canonical_route(verb);
-        let read = |path: &str, princ: &Principal| Ok(exec.object_get_for_use(path, princ)?.map(|(record, _)| record));
+        let read = |name: &str, who: &Principal| exec.secrets().secret_for_use(name, who);
         let checked =
             crate::http_verb::verify_deploy::check_secret(&secrets.source(&read), v, &route, &opts.policy.owner, who);
         warnings.extend(checked.map_err(|r| GateOrDeploy::Param {

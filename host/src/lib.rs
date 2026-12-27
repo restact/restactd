@@ -383,7 +383,7 @@ impl HostBuilder {
         // A route at or under `/act` would shadow the object plane. It is recorded
         // here and the host refuses to start (see `check_routes`), so a dropped
         // route's path never silently becomes an ordinary object path.
-        if path == "/act" || path.starts_with("/act/") {
+        if ["/act", "/secrets"].iter().any(|own| path.strip_prefix(own).is_some_and(|r| r.is_empty() || r.starts_with('/'))) {
             self.rejected_routes.push(path);
             return self;
         }
@@ -458,7 +458,7 @@ impl HostBuilder {
         match self.secret_lookups.as_slice() {
             [] => Ok(None),
             [_] if built_in => {
-                Err("a secret lookup is registered and RESTACT_SECRETS_URL or RESTACT_SECRETS_MOUNT is \
+                Err("a secret lookup is registered and RESTACT_SECRETS_URL is \
                  set; a server takes its secrets from one of the two"
                     .into())
             }

@@ -141,14 +141,8 @@ pub(crate) async fn serve(
             return Err(BootError::refused(e));
         }
     };
-    // Secrets backend selection + boot interlock (ADR-0087 D3): a misconfigured
-    // RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
-    // unreachable/unusable backend, or an OpenBao URL this binary can't yet
-    // serve) is fatal here rather than discovered on first use — same posture
-    // as `open_backends`'s bad RESTACT_DATABASE_URL below. Captured (not
-    // discarded, unlike tranche (a)): wired into `wexec` below via
-    // `set_secrets_backend`, once the executor exists, so the mediated mount
-    // (D4, tranche c) can reach it.
+    // Secrets backend selection + boot interlock (ADR-0087 D3): a backend that cannot be used is fatal here rather than
+    // discovered on first use. Wired into `wexec` below, once the executor exists.
     // An embedder's own lookup replaces it, so the two together are refused before the backend is opened.
     let secret_lookup = match builder.checked_secret_lookup(crate::secrets::built_in_configured()) {
         Ok(l) => l,
@@ -415,6 +409,12 @@ pub(crate) async fn serve(
     // HTTP data plane, so `secret_seal`/`secret_mount_delete` are
     // unreachable there in the first place).
     if let Some(backend) = secrets_backend.clone() {
+        if !auth_configured {
+            tracing::warn!(
+                target: telemetry::facade::TARGET_BOOT,
+                "warning: RESTACT_SECRETS_URL is set and no authentication is configured: every caller is the same anonymous owner, so any of them can replace, delete and use every secret"
+            );
+        }
         wexec.set_secrets_backend(backend);
     }
     if let Some(lookup) = secret_lookup.clone() {
