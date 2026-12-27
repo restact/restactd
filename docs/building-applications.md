@@ -506,8 +506,8 @@ Both decisions are yours, and the server checks neither again. Whoever writes a 
 - The server logs one `secret-lookup:` line when your lookup fails or panics, with the secret's name and the use, and none of your text.
 - To test a lookup, build its input with `SecretRequest::new` and `SecretUse::connector` or `SecretUse::webhook`.
 - Never put a value in a log line or a panic message. The server drops the text of your errors, but it does not see what you print.
-- A lookup and `RESTACT_SECRETS_URL` or `RESTACT_SECRETS_MOUNT` together refuse the boot, and so do two lookups.
-- Discovery lists `webhook-verification` and `mediated-egress` as with the server's own secrets, but not `secrets-management`: there is nothing to manage here.
+- A lookup and `RESTACT_SECRETS_URL` together refuse the boot, and so do two lookups.
+- Discovery lists `webhook-verification` and `mediated-egress` as with the server's own secrets, but not `secrets-management`, and `/secrets` is `404`: there is nothing to manage here.
 - With `RESTACT_ISOLATION=process` only the server process asks. Build the lookup in `main` as usual; a worker never calls it, so connect to your service at the first lookup and not while you build it.
 
 ## Site checks

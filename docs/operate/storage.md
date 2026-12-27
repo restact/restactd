@@ -339,6 +339,7 @@ A stopping host finishes a checkpoint that is already copying, with no cap, and 
 
 A snapshot holds the store: deployed verbs and their records, objects, registrations (including schedules and subscriptions) and grants. It also holds the list of refused subjects. It does not hold:
 
+- The values of [secrets](../http-api.md#secrets). They are in the file or the OpenBao that `RESTACT_SECRETS_URL` names, and the store holds only a record of each. Back up both at the same moment and restore both: a record names one version of its value, so a store restored beside a backend that no longer holds that version leaves the secret without a value until somebody stores a new one.
 - `identity.key`, the pairwise-identity key, in the data directory beside `store/` ([The identity key](#the-identity-key)). A snapshot carries only its non-secret id, `store/identity.key-id`, and the recorded identity mode, `store/identity.mode`; `restactd restore` installs both and keeps the live key. Back the key up on its own: a store restored beside the wrong key, or none, refuses to boot.
 - `store/page-token.key`, the key that seals page tokens and query cursors. A restore makes a new one, so outstanding `pageToken`s and any query cursor a verb stored stop working. Nothing else depends on it. To rotate the key on purpose, stop every node and delete the file. Never delete it while a node runs: that node's isolation workers fail every invocation until it restarts. The data directory must support hard links, or the host refuses to boot.
 - The compile cache (`RESTACT_COMPILE_CACHE_DIR`). Verbs recompile once after a restore.
@@ -352,7 +353,7 @@ A snapshot carries owners, `$policy` objects, grants, deployment records (with t
 
 ### PostgreSQL
 
-`restactd checkpoint` and `restactd restore` exit 3 when `RESTACT_DATABASE_URL` is set, without connecting to the database, and point here. `POST /admin/checkpoint` is also not available on PostgreSQL. Use the database's own tools: `pg_dump` and `pg_restore`, WAL archiving, or your provider's snapshots. Back up the whole database; restactd keeps nothing important outside it.
+`restactd checkpoint` and `restactd restore` exit 3 when `RESTACT_DATABASE_URL` is set, without connecting to the database, and point here. `POST /admin/checkpoint` is also not available on PostgreSQL. Use the database's own tools: `pg_dump` and `pg_restore`, WAL archiving, or your provider's snapshots. Back up the whole database; restactd keeps nothing important outside it except the values of [secrets](#what-a-snapshot-leaves-out).
 
 ```sh
 pg_dump --format=custom --file=restact.dump "$RESTACT_DATABASE_URL"
@@ -361,6 +362,18 @@ pg_dump --format=custom --file=restact.dump "$RESTACT_DATABASE_URL"
 To restore, stop every restactd node first. Restore into an empty database (`pg_restore --clean --if-exists --dbname=...`). The dump brings its own list of refused subjects, which can be older than the last one you had: check it with `restactd subject list` and [refuse](#refuse-a-subject) who is missing. Then start the nodes. A node that keeps running against a database you are restoring serves stale caches and can write into the half-restored data.
 
 The page-token key is the `host_keys` row named `page-token`; it travels with the dump. To rotate it, stop every node and delete the row.
+
+## Upgrade from a secrets mount
+
+An earlier release kept secrets as objects under `RESTACT_SECRETS_MOUNT`. Secrets are now at [`/secrets/<name>`](../http-api.md#secrets), and nothing is moved for you: every value has to be stored again. A host with the variable still set refuses to start.
+
+1. **Note what you have.** List the objects under the mount with `GET /act?prefix=…`, and the `connectors`, `verifiers` and `$policy` of each.
+2. **Stop every node and back up the data directory (or the database) and the secrets backend together.** The earlier release cannot use what the new one writes. To go back, restore both and set `RESTACT_SECRETS_MOUNT` again.
+3. **Unset `RESTACT_SECRETS_MOUNT`, keep `RESTACT_SECRETS_URL` and start the new release.** It starts on the old secrets file.
+4. **Store each secret again** with `PUT /secrets/<name>`. If you use the old object's path as the name, connectors and receivers need no change. Until then their calls are refused `secret-denied` and deliveries are not accepted. `connectors` and `verifiers` are now JSON arrays, not strings.
+5. **Remove what is left.** The old objects are ordinary objects now, and hold no value: delete them with `DELETE /act/<path>`. The old values stay in the backend and are never used. In the secrets file, stop the host and remove the entries whose key is an old object path without a `:<version>` at its end. In OpenBao, delete them with `bao kv metadata delete`.
+
+If a reverse proxy forwards only listed paths, add `/secrets` and `/secrets/*`: see [the proxy rules](production.md#running-behind-a-filtering-proxy).
 
 ## Audit a store for ancestor claims
 
@@ -442,13 +455,13 @@ Use `restactd reown` to transfer one subject's verbs and objects under a path to
 restactd reown --from alice --to bob --path area/x --subtree --dry-run
 # verb area/x/{id}:render runs-as-cleared=true invoker-cleared=false paused=false
 # object area/x
-# done from=alice to=bob path=area/x subtree=true dry-run=true verbs=1 objects=1 secret-slots-skipped=0
+# done from=alice to=bob path=area/x subtree=true dry-run=true verbs=1 objects=1 secrets-skipped=0
 restactd reown --from alice --to bob --path area/x --subtree --yes
 ```
 
-It reads the same `RESTACT_*` variables as the server: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, and the secrets settings. It reads no authentication setting. A real move on a terminal selects first and asks `Move N verbs and M objects that alice owns under area/x to bob? [y/N]`; off a terminal it refuses with exit 2 unless you pass `--yes`. A dry run never asks.
+It reads the same `RESTACT_*` variables as the server: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. It reads no authentication setting. A real move on a terminal selects first and asks `Move N verbs and M objects that alice owns under area/x to bob? [y/N]`; off a terminal it refuses with exit 2 unless you pass `--yes`. A dry run never asks.
 
-The server skips a verb's secret slot when the slot lies under its secrets mount, so the command needs the same mount. Set `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` as the server has them, or pass `--no-secrets` if the server runs without one. With neither, the command exits 2 before it opens the store, a dry run included. It never opens the secrets backend.
+It never moves a [secret](../http-api.md#secrets), whose value the old owner supplied. It counts the ones it leaves in `secrets-skipped`, and it does not open the secrets backend.
 
 **Filesystem.** A real move takes the data-directory lock, so it exits 6 while a server or another command holds the directory. Stop the server first, or send the move through the running server with `restact admin reown`. The change goes live when a server next starts on the directory and loads the records. A dry run takes no lock and runs beside a live server. A directory with an interrupted restore is refused (exit 1) and a directory that is not a store root is refused (exit 2).
 
@@ -458,13 +471,13 @@ Pairwise caller identifiers are per owner, so after a move the verbs under it se
 
 A moved object's event replay starts after the move, as with the HTTP route. On PostgreSQL the command records the cluster's event sequence; on a filesystem store it records the position of the durable event log in the directory, if there is one, and nothing otherwise, since a boot that finds no log keeps no earlier event. A log that is present but unreadable stops the move. A durable boot that follows a boot without `RESTACT_DURABLE_EVENTS` keeps the log's earlier events away from any object whose authority changed in between.
 
-Stdout has one line per moved item, verbs first and then objects, and a final `done` line; `--json` prints the HTTP route's `200` body on one line instead. Stderr carries a note naming the secrets mount in effect and, for a real move, the audit line `warning: admin reown by 'restactd:reown': ...`. Moved objects are stamped in their provenance with the subject `restactd:reown` and no actor. A verb's record does not record the move.
+Stdout has one line per moved item, verbs first and then objects, and a final `done` line; `--json` prints the HTTP route's `200` body on one line instead. For a real move, stderr carries the audit line `warning: admin reown by 'restactd:reown': ...`. Moved objects are stamped in their provenance with the subject `restactd:reown` and no actor. A verb's record does not record the move.
 
 | Exit | Meaning |
 |---|---|
 | 0 | Done, including a dry run and a run that matched nothing. |
 | 1 | The move could not complete (a store error part-way, an interrupted restore, an unreachable database, or stdout could not be written). Committed items are listed on stdout when it can be written and the audit line ends `(stopped part-way)`; run it again to finish. If stdout fails only after a complete move, when the `done` line or the `--json` body is written, the exit is still 1 but the audit line says the move completed, and a re-run then reports that nothing matched. |
-| 2 | Usage or configuration: a refused value; no confirmation, or a declined prompt; no secrets setting, a half secrets pair, or `--no-secrets` beside a set secrets variable; no store configured; a directory that is not a store root; a PostgreSQL URL the server's TLS rule refuses; or a database schema this build does not match. |
+| 2 | Usage or configuration: a refused value; no confirmation, or a declined prompt; no store configured; a directory that is not a store root; a PostgreSQL URL the server's TLS rule refuses; or a database schema this build does not match. |
 | 3 | The filesystem cannot lock. |
 | 6 | Busy: a server or another restactd command holds the directory. |
 

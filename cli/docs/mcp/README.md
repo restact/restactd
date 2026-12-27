@@ -118,16 +118,9 @@ as the host requires. The sender calls anonymously and the signature authenticat
 the delivery. Only this creation step can set `execute` without verb admin.
 Redeploying never does so. See DESIGN.md D33.
 
-**Secrets.** On a server with `secrets-management`, the bridge omits the mount's
-[`seal` verb](../../../docs/http-api.md#the-secrets-mounts-seal-verb) from the tool list.
-Both `call_function` and `call_action` refuse a `seal` route locally if it matches the
-mount's discovery entry or no listed verb matches. A server with that mount lists
-no other verb of the same name, so this covers every `seal` call there.
-
-Keep secret values out of the model's context. Set one yourself with
-`restact call <path>:seal -`, supplying the input on stdin. The agent can use
-`put_object` to update a reference's `verifiers` and `connectors` without handling
-the value. These safeguards apply only to calls through the bridge.
+**Secrets.** No tool reads, writes or lists a [secret](../../../docs/http-api.md#secrets), so its value stays out of
+the model's context. Set one yourself with `PUT /secrets/<name>`, with the value on stdin. The same request says which
+connectors and webhook receivers may use it. An agent can then name the secret in a connector or in `verify_secret`.
 
 **Built-in tools.** The last column lists the settings and server features each tool needs.
 
@@ -414,7 +407,7 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   call it through `call_function` or `call_action`.
 - **A verb is deployed but has no tool.** Check whether the server lists it for this caller.
   For an ordinary verb, try `call_function` or `call_action` and let the server check access.
-  The bridge deliberately excludes signed webhooks and the secrets mount's sealing verb.
+  The bridge deliberately excludes signed webhooks.
 - **A tool is missing.** Check the switch for it under [Tools and limits](#tools-and-limits), then
   `host_features`: tools that need a server feature are listed only when the server advertises it.
 - **A call fails with `unexpected argument`.** A built-in tool refuses an argument its input schema

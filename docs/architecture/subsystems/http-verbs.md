@@ -43,7 +43,7 @@ Both `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICATION` default to 
 They accept strict boolean values (see docs/configuration.md). At startup, the host reads
 these switches and the lists below into `EnvValues`. The pure function `config_from_values`
 returns `AppState.http_verbs`, which is `Some` exactly when the first switch is on.
-Its `webhooks` member is `Some` when both switches are on and the secrets mount is open.
+Its `webhooks` member is `Some` when both switches are on and a source of secrets is in service.
 This step does not inspect the store.
 
 For an in-memory store, `serve.rs` then clears `webhooks` and logs one `warning:` if the
