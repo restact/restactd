@@ -288,7 +288,7 @@ nothing to anyone.) The existing paused, stamp, depth and quota lines keep their
 The gate sits in `fire_hook`, which every hook firing goes through, so it covers data-plane
 `PUT`/`DELETE`, accessor-mediated writes (they write through `object.set`), the object capability's
 `set`/`set-at`, the atomic commit's Phase C (`persist_atomic` fires `on_object_write` per changed
-object after the commit, and each object is gated on its own), and secrets-mount writes. On the
+object after the commit, and each object is gated on its own). On the
 process backend, data-plane hooks fire in the parent and capability-write hooks in the worker; both
 evaluate the same predicate against the same store.
 

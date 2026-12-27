@@ -4,7 +4,7 @@ amends: [93, 187, 188, 190]
 summary: >-
   The MCP facet's fixed list is six tools: call_function and call_action replace invoke_verb with no alias,
   get_operation reads an operation by name, and every tool but call_action is read-only. A wrong-kind call is 405
-  once the route resolves, seal on the secrets mount is 403, and no facet call starts an asynchronous operation.
+  once the route resolves, and no facet call starts an asynchronous operation.
 ---
 # ADR-0211 — The MCP facet's six tools (restactd#2232, restactd#2233)
 
@@ -52,12 +52,8 @@ within the request deadline, and there is no wait loop: it could not be reached.
 asynchronous execution on its own, or if the facet starts to pass the field on. Either needs the wait and the
 "still running" result that the draft describes. `get_operation` reads an operation the caller started over HTTP.
 
-**D6. The seal guard.** The facet neither lists nor calls `seal` at the mediated secrets mount, so a secret never
-travels as a tool argument. The guard is keyed on the configured mount and the verb name, and it is decided before the
-route is resolved: `list_verbs` omits such entries, and either call tool refuses `<path>:seal` on the mount
-(`ws/{ws}/secrets/{name}:seal`) with a `403` `forbidden` tool error, before the wrong-kind answer. While a mount is
-configured, `seal` on any other path is a `404` `not-found` tool error, as over HTTP (ADR-0087 D4). Without a mount
-the call is an ordinary invocation. HTTP discovery is unchanged.
+**D6. No tool for secrets.** The facet has no tool that reads, writes or lists `/secrets`
+([ADR-0087](0087-secrets-backend-and-mediated-mount.md)), so a value never travels as a tool argument.
 
 **D7. Write scope and read-only grants.** `Restact-Write-Scope` is read on `call_function` and `call_action`; on any
 other tool, `get_operation` included, it is a `400` `invalid-input` tool error. Under a read-only grant,

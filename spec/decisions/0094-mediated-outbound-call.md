@@ -72,7 +72,7 @@ where structured):
 | Member | Required | Meaning |
 |---|---|---|
 | `destination` | yes | JSON-encoded `{"host": "<dns-name>", "port": "<1–65535>", "tls": "required"}`. `host` is a DNS name — **never an IP literal** (an IP literal is refused at call time; the operator allowlist is the only place an address may be spelled). `tls` MUST be the literal `"required"` — **everywhere, with no connector-side exception**; any other value refuses the connector. (The harness-only loopback transport downgrade of D5.5 lives in operator configuration, never in this owner-writable object.) |
-| `secretRefs` | no | JSON-encoded array of object paths, each a reference object under the [ADR-0087] mount. The connector's **declared secret set**: only these references may be spliced into a call through this connector (D4). Absent or `[]` = a credential-free connector. |
+| `secretRefs` | no | JSON-encoded array of object paths, each the name of a secret ([ADR-0087]). The connector's **declared secret set**: only these references may be spliced into a call through this connector (D4). Absent or `[]` = a credential-free connector. |
 | `splice` | required iff `secretRefs` is non-empty **and the connector is untyped** (`kind` absent or `"http"` — a connector used through this surface); a connector of a typed `kind` ([ADR-0095]) MUST NOT carry `splice`, because the typed interface's registry row owns its splice sites. (On this surface any non-`http` kind is refused first, `connector-kind-mismatch`; typed connectors go through their own interface.) | JSON-encoded `{"headers": {"<header-name>": "<template>", …}, "body": {"<json-pointer>": "<template>", …}}` — the **only places a placeholder is honored** (D4.4). Each template is an owner-written string that MAY contain `${secret:<path>}` placeholders; header names are lowercase; body pointers are RFC 6901 pointers into a JSON request body. |
 | `pathPrefixes` | no | JSON-encoded array of URL path prefixes (each beginning with `/`). When present, a request path not under one of them is refused. Absent = any path on the destination. |
 | `limits` | no | JSON-encoded `{"maxRequestBytes", "maxResponseBytes", "timeoutMs"}`, decimal strings. Each is **clamped to the host ceiling**, never raised past it (the ADR-0071 clamp posture). Absent members take the host ceilings. |
@@ -91,7 +91,7 @@ accident. Two rules, both host-enforced:
 1. A connector MUST carry its **own** `$policy`, established in the creating write (the [ADR-0087]
    R4 / [ADR-0085] self-anchoring birth idiom). Two enforcement points. **At birth (OQ5, A6):** the
    operator declares the positional prefix connectors live under
-   (`RESTACT_EGRESS_CONNECTOR_PREFIX`, the `RESTACT_SECRETS_MOUNT` shape — `*` and `{seg}` each
+   (`RESTACT_EGRESS_CONNECTOR_PREFIX`, a path pattern in which `*` and `{seg}` each
    match one segment); a write that CREATES an object under it (data-plane, verb-tier `set-at` at the default
    `conditional` level, or blob) must carry its own
    `$policy` whose `write` and `delete` are each exactly `["owner"]` (rule 3), else the write is
@@ -222,7 +222,7 @@ manage rules of [ADR-0062]/[ADR-0064]/[ADR-0085] govern who may *write* that pol
 anchor, the anchor's owner); inheritance never *supplies* it. A principal that cannot read the
 connector gets the same refusal it would get reading it directly (absent-indistinguishable; no
 existence oracle). There is **no new policy action** and no second authorization kernel — the exact structure
-[ADR-0051] was rejected for importing, and the structure [ADR-0087] D5 R3 pinned for the mount.
+[ADR-0051] was rejected for importing, and the structure [ADR-0087] D5 R3 pins for secrets.
 
 Whether "may bind this secret into an outbound call" is `read` or a new `use` action is **decided:
 `read`, on both objects.** A splice of `${secret:<path>}` requires the calling principal to hold `read` on the
@@ -256,26 +256,21 @@ of that ADR untouched. (Routes have no authority switch; this sentence exists fo
 The `${secret:<path>}` placeholder grammar is `\$\{secret:([^}]+)\}`, where the capture MUST be a
 syntactically valid object path under the draft's addressing grammar with no `.` or `..` segment,
 and MUST match a `secretRefs` entry **byte-for-byte** — no normalization on either side, so the
-declared-set check and the mount check below can never disagree about which object is named.
+connector and the lookup can never disagree about which secret is named.
 Splicing is governed by six rules, each refusing with its name:
 
 1. **Two-sided binding (`secret-not-declared` / `secret-not-bound`).** `<path>` MUST be a member of
    the connector's `secretRefs` — **and** the connector's path MUST be a member of the secret
-   reference's own `connectors` member: a JSON-encoded array of connector object paths that the
-   secret's owner writes onto the reference through the ordinary non-value data-plane `PUT` that
-   [ADR-0087] R1 already admits for non-reserved members (a manage act on the reference; under a
-   marked anchor, the anchor owner's). Both sides must agree, or nothing splices. This is [ADR-0051]
+   reference's own `connectors` member: an array of connector paths, which whoever may `write` the
+   secret sets at `/secrets/<name>` ([ADR-0087] D4). Both sides must agree, or nothing splices. This is [ADR-0051]
    salvage 4 made structural *from the secret's side* — "`stripe/key` can only ever travel to
    `api.stripe.com`" becomes: the key's owner lists the connectors it may ride, each of which names
    one destination — and it closes the rebinding gap a connector-side-only rule leaves (a grantee
-   creating their own connector at another allowlisted destination). The host takes `connectors` only
-   from the value the reference itself stores. An inherited value or a declared default never supplies
-   it, whoever wrote the declaration, and no read of the reference shows one: a reference that stores
-   no `connectors` lists nothing, and the call is refused `secret-not-bound`.
-2. **Mount-resident only (`secret-not-mount`).** `<path>` MUST match the configured
-   `RESTACT_SECRETS_MOUNT` pattern ([ADR-0087] D3). A placeholder naming an ordinary object is refused
-   — an ordinary object's members are already readable through the data plane, and the splice path
-   must never become a second way to read one.
+   creating their own connector at another allowlisted destination). The host takes `connectors` from
+   the secret's own record. A secret is no object, so nothing is inherited by it and no default applies: one that lists
+   no connector is refused `secret-not-bound`.
+2. **Secrets only.** `<path>` names a secret, never an object: the lookup asks `/secrets`' records alone, so the splice path
+   is no second way to read an object.
 3. **Readable (`secret-denied`).** D3's `read` requirement on the reference.
 4. **Connector-declared slots only — never caller data (A2).** A placeholder is honored in
    exactly two places: the value templates of the connector's `splice.headers` map, and the string
@@ -303,7 +298,7 @@ Splicing is governed by six rules, each refusing with its name:
    already-encoded form as the secret. The host never parses the surrounding value.
 6. **Every declared placeholder resolves, or nothing sends (`secret-unresolvable`).** Below.
 
-Rules 1 (its second half), 2 and 3 are the server's own form of the lookup. Where an embedder supplied one, its answer replaces them:
+Rules 1 (its second half) and 3 are the server's own form of the lookup. Where an embedder supplied one, its answer replaces them:
 `secret-denied`, `secret-not-bound`, or `secret-unresolvable` when it has no value or failed. The first half of rule 1 and the
 others hold for both forms.
 
@@ -438,10 +433,10 @@ Mechanisms, each required:
 The feature is **opt-in and absent by default**, and the interlock is deliberately **asymmetric**:
 
 - `RESTACT_EGRESS_ALLOW` unset → the feature does not exist, whatever else is configured. A host
-  with the [ADR-0087] mount in service and no allowlist boots **exactly as without this ADR** —
+  with secrets ([ADR-0087]) in service and no allowlist boots **exactly as without this ADR** —
   no warning, no token, `RouteContext::mediated_call` returns `None` (an embedder's route answers
   `404 not-found`), no quota dimension registered, byte-identical.
-- `RESTACT_EGRESS_ALLOW` set **without** a source of secrets (the mount, or an embedder's lookup, [ADR-0087](0087-secrets-backend-and-mediated-mount.md#a-lookup-an-embedder-supplies-restactd2776)), **or without
+- `RESTACT_EGRESS_ALLOW` set **without** a source of secrets (`RESTACT_SECRETS_URL`, or an embedder's lookup, [ADR-0087](0087-secrets-backend-and-mediated-mount.md#a-lookup-an-embedder-supplies-restactd2776)), **or without
   `RESTACT_EGRESS_CONNECTOR_PREFIX`** → a **fatal boot error** (an `error:` line naming the
   missing variable): an allowlist with nothing to splice, or with no declared place for connectors
   to be born governed, is a misconfiguration.
@@ -473,7 +468,7 @@ distinct caller fallback:
 | `splice-slot-conflict` / `splice-body-not-json` | 422 | D4 rule 4's caller-shape refusals |
 | `egress-not-allowed` | 403 | destination not in `RESTACT_EGRESS_ALLOW`, or path not under `pathPrefixes` |
 | `egress-blocked-address` | 403 | a resolved address falls in a blocked range |
-| `secret-not-declared` / `secret-not-bound` / `secret-not-mount` / `secret-denied` / `placeholder-in-caller-data` | 403 | D4 rules 1–4 |
+| `secret-not-declared` / `secret-not-bound` / `secret-denied` / `placeholder-in-caller-data` | 403 | D4 rules 1–4 |
 | `secret-too-short` | 403 | D7.1's floor: refused before it is spliced |
 | `secret-unresolvable` | 503 | backend unreachable or key absent at send time |
 | `secret-not-utf8` | 422 | D4.5 forbids interpretation, so a value that cannot be spelled into a header or JSON string is refused rather than sent mangled |

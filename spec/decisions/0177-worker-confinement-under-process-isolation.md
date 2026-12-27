@@ -142,7 +142,7 @@ names the child's domain.
 **D9. The worker's environment is an allowlist.** A worker starts from `env_clear()` plus `WORKER_INHERITED` (and
 `WORKER_INHERITED_PG` for a PostgreSQL parent), named one by one so a future `RESTACT_PG_*` or `*_TOKEN` name cannot pass by
 prefix. Everything else a worker needs travels resolved in `WireRequest`: the per-boot key K_b, the artifact answer cap, the
-connector prefix, the secrets mount pattern and the caps, never the operator's raw settings. A guard test classifies every environment name that
+connector prefix and the caps, never the operator's raw settings. A guard test classifies every environment name that
 worker-path code reads as allowlisted, handed over, or parent-only with a reason, and fails on an unclassified one, so a new read
 cannot quietly split the two backends. A worker holds no `HOME`, so when the grant above names `~/.pgpass` the parent hands the worker that
 path as `PGPASSFILE`, resolved by the same function as the grant; a `PGPASSFILE` the parent already holds passes unchanged.

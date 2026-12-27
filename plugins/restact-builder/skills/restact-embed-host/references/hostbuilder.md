@@ -74,7 +74,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   `NoValue` or `Failed`; any error converts into `Failed` and its text is dropped (the log gets one fixed `secret-lookup:` line). Set your own time
   limit: a waiting connector call holds one of the `RESTACT_EGRESS_MAX_INFLIGHT` slots, and an unsigned delivery can cause a lookup.
   Test yours with `SecretRequest::new(name, &principal, SecretUse::connector(path))` or `SecretUse::webhook(route, owner)`. Two lookups, or one
-  beside `RESTACT_SECRETS_URL`/`_MOUNT`, refuse the boot. `secrets-management` is then not advertised. Only the server process
+  beside `RESTACT_SECRETS_URL`, refuse the boot. `secrets-management` is then not advertised and `/secrets` is `404`. Only the server process
   asks, never an isolation worker.
 - **Determinism rule:** under `RESTACT_ISOLATION=process` the worker re-execs the binary and
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited

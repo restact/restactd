@@ -380,23 +380,21 @@ carries the element (Stripe `v1`, Standard Webhooks `v1`) never matches and ends
 
 ## The webhook key cache
 
-`host/src/http_verb/webhook/keys.rs` is the one place a verify key is resolved from the secrets mount
+`host/src/http_verb/webhook/keys.rs` is the one place a verify key is resolved from the secrets backend
 (ADR-0161 D17). `serve()` passes the configured backend through `keys::wrap_for_boot` once and hands the
-wrapped backend to both the engine and `AppState`; `AppState.webhook_keys` holds the cache (`None` with no
-secrets mount).
+wrapped backend to both the engine and `AppState`; `AppState.webhook_keys` holds the cache (`None` without a
+backend).
 
-- A key serves for 30 seconds. A failed or empty resolve is remembered for 5 seconds, for every owner.
-- A signature mismatch on a key more than 5 seconds old may force one refresh. A refresh whose resolve fails
-  answers a mismatch and spends the same 5-second window as a failed lookup (one memory covers both), so a down
-  backend costs one call per reference per window; the cached key keeps serving until its 30 seconds run out.
+- An entry is keyed by the secret's name and the `version` its record named at this delivery, so a rotated key and that of a
+  secret deleted and created again are never served. It serves for 30 seconds. A failed or empty resolve is remembered for 5 seconds, for every owner.
+- A signature mismatch is final: a second resolve of the same version could give no other key.
 - Resolves are single-flight per reference, run on the blocking pool detached from the request (a dropped request
   leaves its permit with the resolve and still fills the cache), take one of four host-wide permits, and at most
-  one is in flight per owner. A second reference of a busy owner, and a refresh whose owner already has a resolve
-  in flight or that finds no free permit, are refused at once as rate-limited; a lookup from another owner waits
+  one is in flight per owner. A second secret of a busy owner is refused at once as rate-limited; a lookup from another owner waits
   for a permit.
 - Invalidation: `secrets::InvalidatingBackend` drops the reference's entry (key and remembered failure) after
   every `put` and `delete` through the wrapped backend, and marks a resolve already in flight so its value is
-  neither cached nor served: its waiters, including a lookup or refresh that joined after the write, go round
-  once more on a fresh resolve. The mount's data-plane writes are the only writers in the server process. A write
-  made in another process is covered by the 30-second lifetime. An expired entry is dropped when a lookup meets
+  neither cached nor served: its waiters, including a lookup that joined after the write, go round
+  once more on a fresh resolve. The writes at `/secrets` are the only writers in the server process. One
+  made on another node changes the version, so the next delivery here asks for that. An expired entry is dropped when a lookup meets
   it, and a once-a-minute task sweeps the rest.

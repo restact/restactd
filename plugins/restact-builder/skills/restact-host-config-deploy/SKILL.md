@@ -93,10 +93,10 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   and working directory: claims and orphans are listed only when the guard is on there, and what the host's own
   seeding wrote is shown as `host-bootstrap` and not counted. Remedy: `POST /admin/reown`, or `restactd reown` when the
   server is stopped.
-- **Reown offline:** `restactd reown --from S --to S --path P [--subtree] [--dry-run] [--yes] [--json] [--no-secrets]` is the
+- **Reown offline:** `restactd reown --from S --to S --path P [--subtree] [--dry-run] [--yes] [--json]` is the
   offline door to `POST /admin/reown`: same engine, no bearer, no `RESTACT_ADMIN_REOWN`. A real move takes the data-directory
   lock on a filesystem store (exit 6 while a server holds it; a dry run takes none) and runs as one more node on PostgreSQL.
-  Set `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` as the server has them, or pass `--no-secrets`; neither is exit 2.
+  It never moves a secret and counts the ones it leaves (`secrets-skipped`).
 - **Stop one person:** `restactd subject refuse <name> [--note TEXT]` (undo: `allow`; show: `list`) works beside a live server, on
   both stores. Within seconds every credential for the name is `401`, its streams end, and no schedule, subscription, hook or
   `runs_as=owner` verb starts as it (callers of those verbs get `503`). Nothing is deleted. It needs store access (a shell in the

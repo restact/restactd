@@ -50,7 +50,7 @@ reown, or a creation with no marked anchor above it. The rule covers the data pl
 *Missing parents.* On a host where the ancestor-creation guard (ADR-0118) is also on, a write that
 creates an object also holds a shared lock on each parent path that has no stored object, up to its nearest marked
 anchor, or up to the root when there is none. A creation that carries its own `$policy` holds them too, without the
-anchor unless that policy holds `inherited`, and so does the first `seal` of a secret. The creation of such a parent holds the same lock exclusively, so the
+anchor unless that policy holds `inherited`. The creation of such a parent holds the same lock exclusively, so the
 two run one after the other. A creation whose parents are all stored takes no parent lock. With the guard off, or with
 inheritance off, both objects stored is a result that one order of the two creations gives, and no parent lock is taken.
 
