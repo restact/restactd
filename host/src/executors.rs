@@ -319,6 +319,8 @@ pub(crate) trait Executor: Send + Sync {
     /// The set last given to `set_advertised_features`; none until then, and a verb that requires a
     /// token is refused and hidden against none, so invocation and discovery share one predicate.
     fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>>;
+    /// The list of `RESTACT_TRUSTED_AUTHORS` this executor judges by, so lists and writes answer as the call does.
+    fn trusted_authors(&self) -> Option<&crate::policy::TrustedAuthors>;
 
     /// Replace an existing verb's code, preserving its other metadata. `None` without a registration
     /// at exactly `route`; an inherited path is `commit_override`'s.

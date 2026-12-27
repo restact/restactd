@@ -221,8 +221,11 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
 - A write that a declared property's `final` or `acl` refuses at commit answers `409`
   `property-final` or `403` `forbidden`, and commits none of the frame's buffered writes. A `503`
   `unavailable` with `Retry-After: 1` there can mean that the property moved between `instance` and `shared` scope during
-  the call: none of those writes commit, and the request can be sent again. Other
-  policy discards at commit (a `$policy` veto, a size cap) are not store failures; the call answers
+  the call: none of those writes commit, and the request can be sent again.
+- A call that read a `shared` property and writes a `shared` one answers `409` `conflict` when a value it read from the
+  same shared record has changed since. None of the writes it still held are stored. Send it again
+  ([Count in a shared property](guides/object-data.md#count-in-a-shared-property)).
+- Other policy discards at commit (a `$policy` veto, a size cap) are not store failures; the call answers
   as it would without them.
 
 ## Data plane (the noun)
@@ -314,8 +317,8 @@ Boundaries:
     without trying the change. Each member is the decision the matching request would meet, made now for the caller
     and credential that ask. `write` is the object's `write` policy (its own, a governing anchor's or the default),
     the grant a `PUT` of an undeclared member needs; `delete` is its `delete` policy, and for a governing anchor also the authority to write its `$policy` that `DELETE` needs (a `409` for stored descendants is not part of it, and neither are the rules for the verbs a `DELETE` would remove under strict binding, so the `DELETE` can still be refused); `manage` is whether the caller
-    may set `$policy`, the decision a `$policy` write gets, and holding it also admits `?meta=policy`. A row with no
-    `$owner` counts as not yet created, so `write` and `manage` also need the creation rules to admit the write: the
+    may set `$policy`, the decision a `$policy` write gets, and holding it also admits `?meta=policy`. A row with neither
+    `$owner` nor `$policy` counts as not yet created, so `write` and `manage` also need the creation rules to admit the write: the
     marked anchor's `write` policy, or, under governed creation with no anchor, a write that carries its own `$policy`
     (`manage` is decided for a write that does). `read` is always `true`, since a caller who may not read the
     object, a missing object and a caller who may write but not read all get the `404` a `GET` of the path
@@ -340,8 +343,8 @@ Boundaries:
     authenticated caller that carries `$owner` stays `403`, because an absent object's effective
     owner is `anonymous`. An object a verb creates with a bound `object.set` records the frame
     principal as its owner, and no write records an owner on an existing ownerless object. An
-    ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it (a named
-    caller is refused unless the object's write policy admits the caller); data-member writes to it claim nothing. A governing anchor's write policy must admit the caller, and its `owner` matcher means the anchor's `$owner`. With no governing anchor the write is admitted, except under `RESTACT_GOVERNED_CREATION=1`, which refuses it with `403`. The bound `object.set` and the foreign `set-at` follow the same rule. `RESTACT_CREATION_ALLOW` is asked only where nothing is stored, so it does not affect these writes to a stored object. A creation with no `$policy` of its own below a governing anchor and a `DELETE` of that anchor run one after the other; if the anchor changed first, the creation is refused `409` `conflict`, or by governed creation when it is on and no anchor is left. With authentication configured too, a creation also runs one after the other with the creation of a parent path that has no object yet, and can be refused `409` `conflict` when a parent changed during the write; retry (see [Errors](#errors--rfc-9457-problem-details)).
+    ownerless object's `$owner` is restated, and outside a governing anchor its `$policy` set, as if `anonymous` owned it, so a named
+    caller is refused; data-member writes to it claim nothing. With a `$policy` of its own it is an existing object: that policy decides its reads, data-member writes and `DELETE`, and `owner` in it admits no authenticated caller. Without one it counts as not yet created: a governing anchor's write policy must admit the caller, and its `owner` matcher means the anchor's `$owner`. With no governing anchor the write is admitted, except under `RESTACT_GOVERNED_CREATION=1`, which refuses it with `403`. The bound `object.set` and the foreign `set-at` follow the same rule. `RESTACT_CREATION_ALLOW` is asked only where nothing is stored, so it does not affect these writes to a stored object. A creation with no `$policy` of its own below a governing anchor and a `DELETE` of that anchor run one after the other; if the anchor changed first, the creation is refused `409` `conflict`, or by governed creation when it is on and no anchor is left. With authentication configured too, a creation also runs one after the other with the creation of a parent path that has no object yet, and can be refused `409` `conflict` when a parent changed during the write; retry (see [Errors](#errors--rfc-9457-problem-details)).
 - **`shared`-scoped properties are not writable here** (`403`) — they're single-valued on the
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).
@@ -1281,7 +1284,7 @@ OPTIONS /act/<obj>:<verb>/<prop>   # the Allow set for a property
 The discovery document advertises the service `version`, `consistency` level, the optional
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
 declared capabilities, and call graph (each edge with the kind recorded when the caller was written). A verb the server provides itself (a native verb) carries `maxDurationSeconds` but not `maxComputeUnits` or `maxMemoryBytes`, which it is exempt from; the same holds for the `verb` member of its `:verb/meta` and for its `/openapi.json` descriptor. It lists only the verbs the caller may read, invoke or
-manage, so two callers can see different lists; a credential that fails is refused `401`, and no
+manage, without those `RESTACT_TRUSTED_AUTHORS` would refuse to them (an owner still sees their own), so two callers can see different lists; a credential that fails is refused `401`, and no
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
 reads, and every response carries `Cache-Control: no-cache` (`private, no-cache` when computed for a signed-in caller).
 
@@ -1455,6 +1458,8 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `508` | composition cycle / depth / fan-out exceeded |
 
 A `503` `unavailable` or `403` `delegation-bound` can also mean that a verb below a lent frame was not written by its owner with their own credential, or, for the `503`, that it belongs to an owner the lender did not choose; the detail says how long it lasts, and [Lent authority](#lent-authority) says how to find the verb and what to do.
+
+With `RESTACT_TRUSTED_AUTHORS` set, a `403` `forbidden` can also mean that a verb in the request would run with the authority of someone who did not save its code, and that its author is not one the operator trusts. The detail is fixed and names no verb. Nothing of that verb ran, and a repeat gets the same answer until its code is saved by a trusted author or the operator changes the list. An asynchronous start still answers `202`, and the operation ends with this error. See [Trusted authors](concepts/identity-and-authority.md#trusted-authors).
 
 A `403 forbidden` detail names the refused action and path (`may not write 'links/x'`), never a principal: a verb that
 composes or writes sees the same text, so a refusal cannot be used to read the caller's, an owner's or a delegation

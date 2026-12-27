@@ -29,9 +29,9 @@ internally inconsistent: §Object data said a declared member "additionally" fol
 - **D1 — Write.** For an instance-scope member `n` on object `O`, principal `P` may write `n` iff, in
   this order: (1) the object grant holds (below); (2) the property's `acl.write` admits `P`; (3) the
   member is not already set when `final`. The object grant is the exact predicate an undeclared member
-  passes today: if `O` has a recorded `$owner`, `O`'s EFFECTIVE `$policy.write` (own, else the
-  governing anchor's, else default) must admit `P`; an existing object with no `$owner` and a write
-  that creates `O` pass here (first-writer-owns and the creation gate decide).
+  passes today: if `O` is stored with a `$owner` or a `$policy` of its own, `O`'s EFFECTIVE
+  `$policy.write` (own, else the governing anchor's, else default) must admit `P`; an existing object
+  with neither and a write that creates `O` pass here (first-writer-owns and the creation gate decide).
   A verb is refused besides when `n` is a member list that `O`'s own `$policy` names
   ([ADR-0042](0042-per-instance-prop-matcher.md)).
 - **D2 — Read.** `P` may read `n` iff `O`'s effective `$policy.read` and `acl.read` both admit `P`; a

@@ -170,6 +170,9 @@ impl Executor for WasmtimeExecutor {
     fn advertised_features(&self) -> Option<Arc<std::collections::BTreeSet<String>>> {
         WasmtimeExecutor::advertised_features(self)
     }
+    fn trusted_authors(&self) -> Option<&crate::policy::TrustedAuthors> {
+        self.ctx.trusted_authors.as_ref()
+    }
     fn replace_code(
         &self,
         route: &str,

@@ -350,6 +350,15 @@ object does not admit it. Read the list with `GET /act/<object>?meta=policy`, as
 
 Both lists are read at startup, and each node reads its own environment, so set the same value on every node. See [Configuration](../configuration.md).
 
+### `403` only for authors its operator trusts
+
+| `detail` | Cause and fix |
+|---|---|
+| `a verb in this request would run with the authority of someone who did not save its code, and this server allows that only for authors its operator trusts` | `RESTACT_TRUSTED_AUTHORS` is set and does not cover the verb that was called, or one that it calls. At start the server logs how many stored verbs this affects and up to 20 of their routes. Add the author as `sub:<id>`, or `seeded` for seeded verbs, and restart. If the author is listed already, someone else or an agent saved the code last, or the verb has a new owner: the owner saves it again with their own credential. |
+| `the target's code was saved neither by you nor by an author this server trusts, so this registration would never fire` | The same, for the target of a schedule or subscription. |
+
+The list is read at startup, and each node reads its own environment, so set the same value on every node.
+
 ### `409 object-binding` when deleting an object
 
 Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. With no object at the path, create it again first. If that create is refused, clear the reason: for `ancestor-claim` the owners of what lies below remove it, under governed creation send a `$policy`, and for `quota` delete another object of yours. The list may be incomplete when it holds 16, so repeat until the object goes.
