@@ -5,7 +5,7 @@
 #   C.list (the output of `cargo package -p C --list`) and C.bytes (the compressed .crate size).
 #   Exit 0 when all hold, else non-zero with a line naming the crate and the rule:
 #     - every list carries Cargo.toml and README.md
-#     - restactd carries wit/world.wit and src/pg/migrations/0001_init.sql, and no tests/ path
+#     - restactd carries wit/world.wit and src/pg/migrations/0001_init.sql, no tests/ path and no unit-test source
 #     - no crate lists a tests/ or fixtures path of another kind except restact's tests/fixtures/
 #     - no .crate exceeds 5 MiB (5242880 bytes; crates.io's limit is 10 MB, this keeps headroom)
 #     - a crate whose list is missing fails
@@ -31,9 +31,12 @@ good e; printf 'Cargo.toml\nsrc/lib.rs\n' > "$D/restact-cwasm.list"; run; bad_ca
 good f; sed -i '/world.wit/d' "$D/restactd.list"; run; bad_case "restactd package without wit/world.wit" "wit"
 good g; sed -i '/migrations/d' "$D/restactd.list"; run; bad_case "restactd package without sqlx migrations" migrations
 good h; echo 'tests/big_fixture.rs' >> "$D/restactd.list"; run; bad_case "restactd package carries tests/" "tests/"
-good h2; echo 'src/tests/http_tests.rs' >> "$D/restactd.list"; run; [ "$RC" -eq 0 ] && ok "restactd unit-test sources under src/tests/: accepted" || bad "src/tests/ refused: $OUT"
-good h3; echo 'src/tests/fixtures/x.json' >> "$D/restactd.list"; run; bad_case "a fixtures path under src/tests/" "tests/"
-good h4; echo 'src/tests/data.bin' >> "$D/restactd.list"; run; bad_case "a non-.rs file under src/tests/" "tests/"
+n=1
+for f in src/tests/http_tests.rs src/tests.rs src/pg/tests.rs src/policy_tests.rs src/pg/store_tests.rs src/wasm_exec/data_tests/get.rs src/pg/tests/rows.rs; do
+  n=$((n + 1)); good "h$n"; echo "$f" >> "$D/restactd.list"; run; bad_case "a unit-test source ($f)" "unit-test source"; done
+good h9; echo 'src/tests/fixtures/x.json' >> "$D/restactd.list"; run; bad_case "a fixtures path under src/tests/" "tests/"
+good h10; echo 'src/tests/data.bin' >> "$D/restactd.list"; run; bad_case "a non-.rs file under src/tests/" "tests/"
+good h11; printf 'src/latests.rs\nsrc/contests/a.rs\nsrc/tests_util.rs\n' >> "$D/restactd.list"; run; [ "$RC" -eq 0 ] && ok "names that only resemble a unit-test source: accepted" || bad "a look-alike name refused: $OUT"
 good i; rm "$D/restact.list"; run; bad_case "missing listing" restact
 good j; sed -i '/Cargo.toml/d' "$D/restact-conformance.list"; run; bad_case "no Cargo.toml in the package" restact-conformance
 
@@ -81,7 +84,7 @@ pc() { ( cd "$scratch" && timeout 600 make package-check 2>&1 ); }
 why() { { printf '%s\n' "$1" | grep -E 'error|failed|lock file|package-check:' | tail -15; printf '%s\n' "$1" | tail -5; } | tr '\n' '|'; }
 OUT="$(pc)"; RC=$?
 if [ "$RC" -eq 0 ]; then ok "make package-check passes on the real tree (control)"; else bad "make package-check must pass on the real tree; rc=$RC out: $(why "$OUT")"; fi
-sed -i 's|"wit/\*\*", ||' "$scratch/host/Cargo.toml"
+sed -i 's|"wit/\*\*",||' "$scratch/host/Cargo.toml"
 if grep -q '"wit/\*\*"' "$scratch/host/Cargo.toml"; then bad "mutation did not apply (host/Cargo.toml include)"; fi
 ( cd "$scratch" && git add -A && git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t commit -q -m mut ) >/dev/null 2>&1
 OUT="$(pc)"; RC=$?
