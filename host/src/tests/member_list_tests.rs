@@ -20,10 +20,10 @@ use crate::InvocationError;
 
 // ---- the native fixture ---------------------------------------------------------------------------
 
-type Mid = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+pub(crate) type Mid = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 /// `(code, message)` of one command: `("ok", "")` or the refusal.
-type Outcome = (String, String);
+pub(crate) type Outcome = (String, String);
 
 fn line(r: Result<(), InvocationError>) -> String {
     match r {
@@ -34,7 +34,7 @@ fn line(r: Result<(), InvocationError>) -> String {
 
 /// One command per line, one result line each; a JSON argument holds no space. `pause` runs what the
 /// test left in `mid`, after the calls before it and before the commit.
-fn interpreter(mid: Mid) -> NativeHandler {
+pub(crate) fn interpreter(mid: Mid) -> NativeHandler {
     Arc::new(move |ctx: &mut NativeCtx| {
         let input = String::from_utf8(ctx.input().to_vec()).unwrap();
         let mut out: Vec<String> = Vec::new();
@@ -51,6 +51,7 @@ fn interpreter(mid: Mid) -> NativeHandler {
                 "setatj" => line(ctx.set_value_at(a(1), a(2), &j(3))),
                 "subat" => line(ctx.set_subject_at(a(1), a(2))),
                 "rmat" => line(ctx.remove_at(a(1), a(2))),
+                "delat" => line(ctx.delete_at(a(1))),
                 "query" => match ctx.query(a(1), None, false, None, 100, None) {
                     Ok((rows, _)) => rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>().join(";"),
                     Err(e) => format!("ERR:{}:{}", e.code, e.message),
@@ -86,18 +87,18 @@ fn declared() -> Vec<PropertyDef> {
 }
 
 /// alice owns every object and the native verb `<root>/{id}:run`; bob is the second writer.
-struct Nat {
-    fx: Fx,
+pub(crate) struct Nat {
+    pub(crate) fx: Fx,
     mid: Mid,
-    alice: String,
-    bob: String,
+    pub(crate) alice: String,
+    pub(crate) bob: String,
 }
 
 fn consenting(sub: &str) -> String {
     token_with(sub, json!({ "scope": CONSENT_SCOPE }))
 }
 
-fn native(store: Arc<dyn Store>, atomic: bool) -> Nat {
+pub(crate) fn native(store: Arc<dyn Store>, atomic: bool) -> Nat {
     native_with(store, atomic, "owner,code:owner")
 }
 
@@ -120,7 +121,7 @@ fn native_with(store: Arc<dyn Store>, atomic: bool, publish_default: &str) -> Na
     Nat { fx, mid, alice: consenting("alice"), bob: consenting("bob") }
 }
 
-fn outcome_of(status: StatusCode, text: &str) -> Outcome {
+pub(crate) fn outcome_of(status: StatusCode, text: &str) -> Outcome {
     if status.is_success() {
         return guest::split(text.lines().last().unwrap_or_default());
     }
@@ -141,12 +142,12 @@ impl Nat {
         (r.status, r.text())
     }
 
-    async fn run(&self, who: &str, path: &str, ops: &str) -> Outcome {
+    pub(crate) async fn run(&self, who: &str, path: &str, ops: &str) -> Outcome {
         let (status, text) = self.run_text(who, path, ops).await;
         outcome_of(status, &text)
     }
 
-    async fn seed(&self, path: &str, policy: &Value, members: Value) {
+    pub(crate) async fn seed(&self, path: &str, policy: &Value, members: Value) {
         let mut body = members;
         body["$policy"] = policy.clone();
         self.fx.must_put(&self.alice, path, &body.to_string()).await;
@@ -201,7 +202,7 @@ impl Nat {
     }
 }
 
-fn none_failed(failed: Vec<String>) {
+pub(crate) fn none_failed(failed: Vec<String>) {
     assert!(failed.is_empty(), "{} case(s) failed:\n{}", failed.len(), failed.join("\n"));
 }
 
@@ -756,6 +757,15 @@ fn remove_probe() -> Option<Vec<u8>> {
     b
 }
 
+/// Deploys the remove probe as `{id}:rmv`; `false` when it is not built.
+pub(crate) async fn deploy_remove(fx: &guest::Fx, name: &str) -> bool {
+    let Some(wasm) = remove_probe() else { return false };
+    let q = format!("modules?verb={}/{{id}}:rmv&kind=action&exec=public&object=allow&wall_ms=30000", fx.root);
+    let r = fx.call("POST", &q, Some(&fx.alice), Some("application/wasm"), wasm).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{name}] deploy the remove probe: {}", r.text);
+    true
+}
+
 /// `(verb, command)` on the bound object `&`; `@` is another one.
 const GUEST_ON_A_LIST: [(&str, &str); 9] = [
     ("run", "set members y"),
@@ -781,17 +791,11 @@ async fn guest_cells(process: bool) {
         eprintln!("  (skip) process isolation with RESTACT_DATABASE_URL set");
         return;
     }
-    let remove = remove_probe();
     let mut failed = Vec::new();
     for atomic in [false, true] {
         let cfg = guest::Cfg { atomic, ..Default::default() };
         for (name, fx) in guest::lanes(&probe, &runner, process, cfg).await {
-            if let Some(wasm) = &remove {
-                let q =
-                    format!("modules?verb={}/{{id}}:rmv&kind=action&exec=public&object=allow&wall_ms=30000", fx.root);
-                let r = fx.call("POST", &q, Some(&fx.alice), Some("application/wasm"), wasm.clone()).await;
-                assert_eq!(r.status, StatusCode::CREATED, "[{name}] deploy the remove probe: {}", r.text);
-            }
+            let removes = deploy_remove(&fx, &name).await;
             let writers = json!(["owner", format!("sub:{}", fx.bob_s)]);
             let rule = json!({ "read": ["public", "prop:members"], "write": writers, "delete": ["owner"] }).to_string();
             let tables: [Table; 2] = [
@@ -802,7 +806,7 @@ async fn guest_cells(process: bool) {
             for (state, ops, stored) in &tables {
                 for (verb, op) in ops.iter() {
                     // `set-at-if` is refused outright in atomic mode.
-                    if (atomic && op.starts_with("cas")) || (*verb == "rmv" && remove.is_none()) {
+                    if (atomic && op.starts_with("cas")) || (*verb == "rmv" && !removes) {
                         continue;
                     }
                     for (caller, who) in [("owner", &fx.alice), ("editor", &fx.bob)] {

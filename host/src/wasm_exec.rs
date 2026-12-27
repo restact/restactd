@@ -2082,6 +2082,11 @@ struct ObjData {
     /// Whether `shared_attrs` was read: at the start if a rule kept a value there, else when one first does
     /// (`load_shared_late`).
     shared_loaded: bool,
+    /// The `@shared/<def>` values this frame read (`None`: absent). A commit that writes the record is refused
+    /// when one of them has changed (ADR-0020).
+    seen_shared: BTreeMap<String, Option<serde_json::Value>>,
+    /// Two reads of one such value differed: `get` reads the snapshot and `get-at` the store.
+    shared_reads_differ: bool,
     /// Names written this invocation (per scope), merged back on success.
     wrote_instance: HashSet<String>,
     wrote_shared: HashSet<String>,
@@ -2125,6 +2130,26 @@ struct ObjData {
 }
 
 impl ObjData {
+    /// Keeps a value read from the `@shared/<def>` record for the commit to compare.
+    fn note_shared(&mut self, name: &str, value: Option<serde_json::Value>) {
+        match self.seen_shared.get(name) {
+            Some(seen) => self.shared_reads_differ |= *seen != value,
+            None => {
+                self.seen_shared.insert(name.to_string(), value);
+            }
+        }
+    }
+
+    /// Refuses a commit that writes the shared record when a value this frame read from it has changed (ADR-0020).
+    fn refuse_changed_shared(&self, stored: Option<&crate::store::Attrs>) -> std::result::Result<(), InvokeError> {
+        let changed =
+            |(name, seen): (&String, &Option<serde_json::Value>)| stored.and_then(|r| r.get(name)) != seen.as_ref();
+        if self.wrote_shared.is_empty() || !(self.shared_reads_differ || self.seen_shared.iter().any(changed)) {
+            return Ok(());
+        }
+        Err(InvokeError::Refused { code: "conflict".into(), detail: SHARED_CHANGED_DETAIL.into() })
+    }
+
     /// This frame's first swap on an object it loaded as absent. `row` is what the swap committed, whose
     /// `$owner` may be another principal's; the writes still buffered lie over it.
     fn adopt_created(&mut self, row: crate::store::Attrs) {
@@ -2293,12 +2318,13 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// invocation). Every record the commit reads or writes is locked once, in sorted order, and
 /// reloaded: just the keys this invocation wrote are applied (so a concurrent writer of OTHER keys
 /// on the same object is not clobbered). Locks are never held across guest execution or a nested
-/// invocation, so this cannot deadlock. Consistency is last-writer-wins per key (the host
-/// advertises only `conditional`; ADR-0013).
+/// invocation, so this cannot deadlock. An `instance` key is last-writer-wins (ADR-0013). A write of the
+/// shared record is refused when a value the frame read from that record has changed (ADR-0020).
 ///
 /// Returns `Err` when a bound delete's checks refuse, when a declared property's rule, as read at this commit,
 /// refuses a buffered write (`PropertyForbidden`, `PropertyFinal`) or keeps its value in another record than the one
-/// it was buffered for (`Busy`), when the ancestor-creation guard or the owner's object-count cap refused
+/// it was buffered for (`Busy`), when a shared value the frame read has changed (`Refused`, `conflict`), when the
+/// ancestor-creation guard or the owner's object-count cap refused
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
 /// `Unavailable`). A refusal discards the invocation's writes and the caller receives it. These drops stay
@@ -2380,6 +2406,7 @@ fn persist_object_data_checked(
         if moved {
             return Err(redeclared());
         }
+        d.refuse_changed_shared(records.get(own.row.as_str()))?;
         // ADR-0042: judged again on the fresh row, and dropped as the object's `$policy` drops a write.
         let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
         if let Some(checked) = delete {
@@ -2477,6 +2504,9 @@ fn reload_records<'k>(
 
 const REDECLARED_DETAIL: &str = "the property's declaration changed during the call; send the request again";
 
+const SHARED_CHANGED_DETAIL: &str =
+    "a shared property this call read has changed; none of the writes it still held were stored, send the request again";
+
 /// A rule admits a buffered value but now keeps it in the other record: nothing is moved.
 fn redeclared() -> InvokeError {
     InvokeError::Busy { detail: REDECLARED_DETAIL.into(), retry_after_secs: 1 }
@@ -2551,7 +2581,7 @@ fn instance_gates(
     }
     // ADR-0087: a bound `set` never creates a secrets-mount object. It carries no birth `$policy`, so the slot would
     // inherit the workspace grant: a secret is born only through 'seal' or a manage-gated data-plane write.
-    if ctx.is_secret_mount_path(&d.object_path) && !fresh.contains_key("$owner") {
+    if ctx.is_secret_mount_path(&d.object_path) && data::decided_as_creation(fresh) {
         let object_path_esc = crate::egress::escape_field(&d.object_path);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
@@ -2569,12 +2599,11 @@ fn instance_gates(
     // write already (`creation_gate_at_call`); this recheck under
     // the object lock is the race backstop (the anchor or the
     // object changed since), and drops the whole write if denied.
-    // No-op when governed-tree-admitted / gate off / already owned.
-    // an EXISTING ownerless object (legacy data, no
-    // `$owner`) is held to the same anchor admission, as on the data
-    // plane; a no-op without a governing anchor.
+    // No-op when governed-tree-admitted or the gate is off. A stored object
+    // with neither `$owner` nor `$policy` is held to the same anchor
+    // admission, as on the data plane.
     let (mut anchor, mut missing) = (None, Vec::new());
-    if !fresh.contains_key("$owner") {
+    if data::decided_as_creation(fresh) {
         let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false, false);
         if let Err(e) = gate.map(|g| (anchor, missing) = g) {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
@@ -2604,7 +2633,7 @@ fn instance_gates(
                     object_path_esc
                 );
             } else {
-                // an existing ownerless object, not a creation.
+                // a stored object, not a first write.
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
                     "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e}) principal='{who}'",
@@ -2618,7 +2647,7 @@ fn instance_gates(
     // UNDER THE LOCK, what the buffered gate decided against the
     // (possibly stale) snapshot — for UNDECLARED and DECLARED
     // instance members alike, the object's CURRENT effective
-    // `$policy.write` (once owned). A concurrent create or a narrowed
+    // `$policy.write` (unless decided as a creation). A concurrent create or a narrowed
     // `$policy` makes the racing write drop rather than land; a declared
     // member's own lists and `final` are `judge_at_commit`'s.
     // An unresolvable policy is a store fault, not a narrowing: failing
@@ -2627,7 +2656,7 @@ fn instance_gates(
     if let Some(s) = &stored {
         s.require_resolved()?;
     }
-    let object_vetoed = fresh.contains_key("$owner")
+    let object_vetoed = !data::decided_as_creation(fresh)
         && stored.as_ref().is_some_and(|s| {
             !s.allows_write(principal) || ctx.mount_own_grant_gate(&d.object_path, fresh, s, principal).is_err()
         });
@@ -3182,7 +3211,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // secrets-mount object (bound `set` or foreign `set-at`): it can
                 // neither stamp the birth policy nor clear the manage gate, so the
                 // whole write set is discarded. Re-checked under the lock.
-                if ctx.is_secret_mount_path(op) && !merged.contains_key("$owner") {
+                if ctx.is_secret_mount_path(op) && data::decided_as_creation(&merged) {
                     let key_esc = crate::egress::escape_field(&p.key);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
@@ -3342,10 +3371,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             }
             staged.push(Staged { merged, created, effective: true, announce, blob_removed });
         }
-        // A property refusal has returned by now; then the redeclaration, then the silent drop.
+        // A property refusal has returned by now; then the redeclaration, the changed shared value, the silent drop.
         if moved {
             return Err(redeclared());
         }
+        d.refuse_changed_shared(records.get(own.row.as_str()))?;
         if let Some(e) = dropped.take() {
             return Err(e);
         }
@@ -4115,7 +4145,8 @@ impl HostState {
                 }
             }
         }
-        let read = |this: &Self| {
+        let mut seen: Option<Option<serde_json::Value>> = None;
+        let mut read = |this: &Self| {
             let Some(d) = this.data.as_ref() else { return Ok(None) };
             this.ctx.buffered_prop_read_checked(
                 &d.object_path,
@@ -4126,16 +4157,21 @@ impl HostState {
                 &this.principal,
                 &name,
                 d.pending_create,
+                // A name this frame wrote answers from its buffer, which is no read of the record.
+                &mut |v| seen = (d.shared_loaded && !d.wrote_shared.contains(&name)).then(|| v.cloned()),
             )
         };
-        let found = read(self)?;
+        let mut found = read(self)?;
         // Asked after the read, so a declaration that turned shared before it is not missed.
         let turned_shared = found.is_none()
             && self.data.as_ref().is_some_and(|d| {
                 !d.shared_loaded && self.ctx.registry.rules_if_shared_at(&d.object_path, &d.def_path).is_some()
             });
         if turned_shared && self.load_shared_late()? {
-            return read(self);
+            found = read(self)?;
+        }
+        if let (Some(v), Some(d)) = (seen, self.data.as_mut()) {
+            d.note_shared(&name, v);
         }
         Ok(found)
     }
@@ -4273,15 +4309,30 @@ impl HostState {
         {
             return self.get_at_bound(&path, name);
         }
+        self.get_at_noted(&path, &name)
+    }
+
+    /// `get-at` past the bound object's buffer. A value from this definition's shared record is kept for the commit
+    /// to compare, through whichever object it was read (ADR-0020).
+    fn get_at_noted(&mut self, path: &str, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
         // the same gates over the buffered view, as does an ancestor of the path.
         let held = self.data.as_ref().map_or(Held::NOTHING, ObjData::held);
-        if let Some(buf) = held.foreign.get(&path) {
-            let (attrs, pending) = (&buf.attrs, buf.pending_create);
-            return self.ctx.object_get_at_in(&path, &name, &self.principal, attrs, pending, held);
+        let own = self.data.as_ref().map_or("", |d| d.def_path.as_str());
+        let mut seen = None;
+        let mut note = |home: &str, v: Option<&serde_json::Value>| seen = (home == own).then(|| v.cloned());
+        let found = match held.foreign.get(path) {
+            Some(buf) => {
+                let (attrs, pending) = (&buf.attrs, buf.pending_create);
+                self.ctx.object_get_at_in(path, name, &self.principal, attrs, pending, held, &mut note)
+            }
+            None => self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note),
+        };
+        if let (Some(v), Some(d)) = (seen, self.data.as_mut()) {
+            d.note_shared(name, v);
         }
-        self.ctx.object_get_at_checked(&path, &name, &self.principal, held)
+        found
     }
 
     /// `get-at` of the bound path: names this call has a buffered write or removal of come from the buffer, the
@@ -4306,7 +4357,7 @@ impl HostState {
         {
             return self.get_value(name);
         }
-        self.ctx.object_get_at_checked(path, &name, &self.principal, d.held())
+        self.get_at_noted(path, &name)
     }
 
     /// Drop everything resolved for inherited members: a write this frame made to another object may have
@@ -4812,11 +4863,11 @@ impl HostState {
                             })
                         })
                 })
-                // ADR-0087: a buffered foreign `set-at` never CREATES a secrets-mount object, an
-                // ownerless one included. After the authorization gates, so a caller refused those
-                // is answered by them.
+                // ADR-0087: a buffered foreign `set-at` never CREATES a secrets-mount object, a stored one
+                // with neither `$owner` nor `$policy` included. After the authorization gates, so a caller
+                // refused those is answered by them.
                 .and_then(|()| {
-                    if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+                    if ctx.is_secret_mount_path(&path) && data::decided_as_creation(&buf.attrs) {
                         Err(InvokeError::Forbidden(format!(
                             "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
                         )))
@@ -4930,8 +4981,8 @@ impl HostState {
         {
             let effective = ctx.effective_object_policy(&path, &buf.stored);
             // The creation gate `buffer_foreign_set` runs at the call (ADR-0062 rule 5/ADR-0085): an
-            // ownerless legacy object under a non-admitting anchor is refused here, as `set-at`
-            // answers, rather than discarding the whole write set at the commit gate.
+            // object with neither `$owner` nor `$policy` under a non-admitting anchor is refused here, as
+            // `set-at` answers, rather than discarding the whole write set at the commit gate.
             let checked = ctx
                 .check_creation_gate(&path, &buf.stored, &self.principal, false)
                 .and_then(|()| effective.require_resolved())
@@ -8307,6 +8358,8 @@ fn try_load_frame_snapshot(
         instance_attrs,
         shared_attrs,
         shared_loaded: needs_shared,
+        seen_shared: BTreeMap::new(),
+        shared_reads_differ: false,
         wrote_instance: HashSet::new(),
         wrote_shared: HashSet::new(),
         blob_holds: HashMap::new(),
@@ -10605,6 +10658,8 @@ mod script_blob_read_tests {
                 instance_attrs: BTreeMap::new(),
                 shared_attrs: BTreeMap::new(),
                 shared_loaded: true,
+                seen_shared: BTreeMap::new(),
+                shared_reads_differ: false,
                 wrote_instance: HashSet::new(),
                 wrote_shared: HashSet::new(),
                 blob_holds: HashMap::new(),

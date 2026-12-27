@@ -123,7 +123,8 @@ Consequences of the rule as stated:
 - An ownerless object's `$policy` and `$owner` writes are owner-only, and its owner is `anonymous`: no
   authenticated caller sets its `$policy`, whatever its `write` policy admits (below a governing anchor, the anchor's
   owner does, ADR-0062). The refusal is `403` to a caller who may read the object and `404` to one who may not.
-  Data-member writes to it claim nothing, and they pass the same
+  Data-member writes to it claim nothing. When it stores a `$policy` of its own, that policy decides them,
+  and a delete, as for any other object, and `owner` in it admits no authenticated caller. Without one they pass the same
   anchor admission as a creating write (restact#375): a governing anchor's `write` policy must admit
   the caller (its `owner` matcher means the anchor's `$owner`), and with no governing anchor the write
   is admitted unless `RESTACT_GOVERNED_CREATION` is on, which refuses it. The data plane, the bound
