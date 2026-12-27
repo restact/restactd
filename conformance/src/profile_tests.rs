@@ -66,6 +66,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
             "Capability Model",
             "The guest contract (WIT)",
             "Caller Identity",
+            "The API root's path",
             "Resource Limits",
             "Composition",
             "Authorization and Identity",
@@ -236,6 +237,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
 /// (`OPT/QINPUT-0n` became `CORE/QINPUT-0n`); that is main's rename, not one of RD2's three.
 const LEGACY_IDS: &[&str] = &[
     "ACL/PROP-MATCHER",
+    "ACL/PROP-MATCHER-LIST",
     "AUTHZ/ANCESTOR-CLAIM",
     "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
     "AUTHZ/ANCHOR-DELETE",
@@ -618,8 +620,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HOOK-READ-GATE",
     "OPT/HOOK-CHAIN-BOUND",
     "OPT/HOOKNAME-01",
+    "OPT/HOST-API-ROOT",
     "OPT/HTTPV-ABSENT",
-    "OPT/HTTPV-API-ROOT",
     "OPT/HTTPV-ASYNC",
     "OPT/HTTPV-CACHING",
     "OPT/HTTPV-COMMIT",
@@ -652,6 +654,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/IDEM-ASYNC",
     "OPT/DEPLOY-UNKNOWN-PARAM",
     "OPT/DEPLOY-KIND-REQUIRED",
+    "OPT/DEPLOY-LANGUAGE",
     "OPT/SECRETS-BIRTH-POLICY",
     "OPT/SECRETS-LISTS-CONNECTORS",
     "OPT/SECRETS-LISTS-VERIFIERS",
@@ -1144,9 +1147,8 @@ fn restactd_defined_rows_allowlist_and_profile_exclusion() {
 }
 
 /// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00`.
-const HTTP_VERB_ROWS: [(&str, &str); 30] = [
+const HTTP_VERB_ROWS: [(&str, &str); 29] = [
     ("OPT/HTTPV-ABSENT", "Feature tokens and absent servers"),
-    ("OPT/HTTPV-API-ROOT", "Request access"),
     ("OPT/HTTPV-ASYNC", "Other entries"),
     ("OPT/HTTPV-CACHING", "Caching and validators"),
     ("OPT/HTTPV-COMMIT", "The commit predicate"),
@@ -1176,6 +1178,25 @@ const HTTP_VERB_ROWS: [(&str, &str); 30] = [
     ("OPT/HTTPV-STATUS-BASELINE", "Status"),
     ("OPT/HTTPV-STATUS-REFUSED", "Status"),
 ];
+
+/// Every verb may read the API root, so its check is core and gated on its own token alone: a server without HTTP
+/// verbs still runs it, and one without the token skips it.
+#[test]
+fn api_root_row_is_core_and_gated_on_its_own_token() {
+    let id = "OPT/HOST-API-ROOT";
+    let r = row(id);
+    assert_eq!((r.doc, r.section), (Doc::Core, "The API root's path"));
+    assert!(registered_ids().contains(id), "{id} is in the table but no check registers it");
+
+    let src = runner_source();
+    let body = src.split("fn api_root_checks(").nth(1).and_then(|s| s.split("\n}\n").next()).expect("the check moved");
+    assert!(body.contains("let api_tok = \"host-api-root\";"), "{body}");
+    assert!(body.contains("js_gate(r, has_js, \"OPT/HOST-API-ROOT\", api_tok)"), "{body}");
+    assert!(body.contains("r.run(\"OPT/HOST-API-ROOT\", Optional(api_tok)"), "{body}");
+    assert!(!body.contains("request-api-root"), "{body}");
+    let http_group = src.split("fn http_verb_checks(").nth(1).expect("the HTTP verbs group moved");
+    assert!(!http_group.split("\n}\n").next().is_some_and(|g| g.contains(id)), "{id} is inside the HTTP verbs group");
+}
 
 const SECRETS_VERIFIERS_ROW: &str = "OPT/SECRETS-LISTS-VERIFIERS";
 
@@ -1244,8 +1265,6 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
             );
         } else if id == "OPT/HTTPV-LOCATION-RELATIVE" {
             assert!(site.contains("rel_tok,"), "{id} is not gated on verb-relative-location: {site}");
-        } else if id == "OPT/HTTPV-API-ROOT" {
-            assert!(site.contains("Optional(api_tok)"), "{id} is not gated on request-api-root: {site}");
         } else {
             assert!(
                 site.contains("tok,") || site.contains("Optional(\"verb-http-handler\")"),

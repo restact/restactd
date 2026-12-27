@@ -322,7 +322,7 @@ Turn on [authentication](../configuration.md#authentication--authorization) firs
 Once any authentication is configured, anonymous callers cannot deploy, change verbs, or write object data. Send a bearer token:
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @verb.wasm \
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/wasm' --data-binary @verb.wasm \
   'localhost:8080/act/modules?verb=mine:hi&kind=function'
 ```
 
@@ -427,7 +427,7 @@ Under `RESTACT_ISOLATION=process` a confined worker cannot read the host binary,
 {"detail":"the stored verb 'docs/1:summarize' no longer links against this host (import rest-act:plugin/retired@0.1.0); redeploy it against this host or delete it","restact_code":"verb-unlinkable",…}
 ```
 
-The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it.
+The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it. A JavaScript or Python verb keeps the script runner it was deployed with, so deploy the same source again; there is nothing to change or build.
 
 ### `500 internal` or `503` on the first call to a stored verb
 
@@ -586,13 +586,13 @@ If the feature is missing from the list, the host does not support it. If it is 
 ### curl changes the `{id}` in a route
 
 ```sh
-curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
 ```
 
 This deploys the verb as `things/id:poke`. curl treats `{id}` as a glob set and sends only `id`. The same happens when you call `GET /act/things/{id}:poke`. Pass `-g` (globoff), or URL-encode the braces as `%7B` and `%7D`:
 
 ```sh
-curl -g -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
+curl -g -X POST -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=things/{id}:poke&kind=function'
 ```
 
 Remove the wrongly named verb with `DELETE /act/things/id:poke/code` (answers `204`), then deploy again with `-g`.
@@ -610,7 +610,7 @@ Remove the wrongly named verb with `DELETE /act/things/id:poke/code` (answers `2
 | `409` | `object-binding` | Strict binding and the object does not exist; see above. |
 | `412` | `precondition-failed` | You sent `If-None-Match: *` and the route already holds a verb. |
 | `413` | `payload-too-large` | The upload is over the 10 MiB module limit (`module is N bytes; limit is 10485760`). A request body over 12 MiB is refused earlier by the HTTP layer; that is the same `413` problem document. |
-| `415` | `unsupported-language` | No runtime for that source language; see above. |
+| `415` | `unsupported-language` | No runtime for that source language (see above), or the upload names none. Send `Content-Type: application/wasm` for a component; `curl --data-binary` alone sends `application/x-www-form-urlencoded`, which is refused. |
 | `422` | `invalid-source` | The script has a syntax error. |
 
 Verb names are camelCase identifiers: letters and digits, starting with a lowercase letter, no underscores or hyphens.

@@ -93,6 +93,10 @@ admits, refuses or could not tell (`policy::Decision`): the last is a store read
 admission, and is answered `503` when no other matcher admits. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
 
+**A verb changes no member list (ADR-0042).** A `prop:` property may hold a list of names. Where the object's own
+`$policy` names it, `host/src/wasm_exec/member_list.rs` refuses every verb-tier write or removal, at the call and again
+under the object's lock at commit; the data plane, seeds and the host's own rows do not meet the check.
+
 **The publish list (ADR-0223).** The `event` grant does not say on which topics a verb may publish. The `publish`
 list of the `$policy` that governs the topic's object does, and `RESTACT_EVENT_PUBLISH_DEFAULT` where it has none.
 Beside the subject matchers, its `code:` entries judge who wrote the running code, the fact lent authority records.
@@ -106,3 +110,7 @@ authorization matchers above still compare the real subject, and `set-subject`/`
 `object-set-subject`, `object` capability) are how a verb stores the real subject for `prop:` matchers. On a pairwise host they are refused unless the caller's credential carries the `identity:disclose` scope and the frame has no delegation actor; a frame on a chain rooted in its verb's owner (`runs_as=owner`, hooks, a registrant's own verb, and the owner's own verbs composed below those) is exempt, delegated or not, while a third party's verb composing the owner's verb is not. No refusal text
 built in the engine names a principal. The llm budget keys its per-caller entries by the same rule, through
 `IdentityConfig::visible_subject` for the budget's owner (ADR-0174).
+
+**The API root's path is a constant (ADR-0204 D4).** `host.api-root` (feature `host-api-root`) answers `/act` from the
+`host::Host` implementation in `host/src/wasm_exec.rs`, for every verb in every frame. It reads neither the request nor
+a setting, so both executor backends give the same answer and a worker is handed nothing for it.

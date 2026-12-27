@@ -150,6 +150,9 @@ impl host::Host for StubHost {
     fn log(&mut self, _: types::LogLevel, _: String) -> wasmtime::Result<()> {
         never()
     }
+    fn api_root(&mut self) -> wasmtime::Result<String> {
+        never()
+    }
 }
 
 impl compose::Host for StubHost {
@@ -160,9 +163,6 @@ impl compose::Host for StubHost {
 
 impl request::Host for StubHost {
     fn method(&mut self) -> wasmtime::Result<String> {
-        never()
-    }
-    fn api_root(&mut self) -> wasmtime::Result<String> {
         never()
     }
     fn header(&mut self, _: String) -> wasmtime::Result<Result<Option<String>, types::InvocationError>> {

@@ -153,18 +153,24 @@ def _webhook_without_secrets(doc: dict) -> None:
     doc["info"]["x-restact"]["features"].remove("secrets-management")
 
 
-NEED_HTTP_HANDLER = ("webhook-verification", "verb-http-query", "verb-relative-location", "request-api-root")
+NEED_HTTP_HANDLER = ("webhook-verification", "verb-http-query", "verb-relative-location")
 
 
-def _without_http_handler(token: str):
+def _without_http_handler(token: str, keep: str | None = None):
     """Drop verb-http-handler and every other token that needs it, so only the rule for `token` may refuse."""
 
     def mutate(doc: dict) -> None:
         features = doc["info"]["x-restact"]["features"]
         for gone in ("verb-http-handler", *(t for t in NEED_HTTP_HANDLER if t != token)):
             features.remove(gone)
+        if keep:
+            assert keep in features, f"the fixture must list {keep}"
 
     return mutate
+
+
+def _removed_api_root_token(doc: dict) -> None:
+    doc["info"]["x-restact"]["features"].append("request-api-root")
 
 
 def _query_underscore(doc: dict) -> None:
@@ -215,7 +221,13 @@ HTTP_REFUSALS = (
     ("duplicate requestQuery name", _query_duplicate, "has non-unique elements"),
     ("verb-http-query without verb-http-handler", _without_http_handler("verb-http-query"), "'verb-http-query'"),
     ("verb-relative-location without verb-http-handler", _without_http_handler("verb-relative-location"), "'verb-relative-location'"),
-    ("request-api-root without verb-http-handler", _without_http_handler("request-api-root"), "'request-api-root'"),
+    ("unknown token request-api-root", _removed_api_root_token, "'request-api-root' is not one of"),
+)
+
+# (name, mutation) pairs the schema must accept.
+HTTP_ACCEPTS = (
+    # `host-api-root` does not depend on the HTTP switch; every token that does is dropped with it.
+    ("host-api-root without verb-http-handler", _without_http_handler("host-api-root", keep="host-api-root")),
 )
 
 
@@ -246,6 +258,16 @@ def check_http_fixture(validator: Draft202012Validator) -> bool:
         else:
             print(f"FAIL refused: {name}")
             fail(f"want one error, naming '{token}'; errors: {[m[:160] for m in msgs[:3]] or 'none (accepted)'}")
+            ok = False
+    for name, mutate in HTTP_ACCEPTS:
+        doc = copy.deepcopy(base)
+        mutate(doc)
+        msgs = [e.message for e in validator.iter_errors(doc)]
+        if base_ok and not msgs:
+            print(f"OK   accepted: {name}")
+        else:
+            print(f"FAIL accepted: {name}")
+            fail(f"errors: {[m[:160] for m in msgs[:3]]}")
             ok = False
     return ok
 

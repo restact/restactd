@@ -48,7 +48,7 @@ pub fn object_get() -> Vec<u8> {
     read(BUILT.get_or_init(|| cargo_fixture("object-get", "wasm_runner_object_get")), "the object-get build did not produce it")
 }
 
-/// An HTTP verb that calls `api-root`, `query` and `query-all`, which `http-probe` does not, built like the probe.
+/// An HTTP verb that calls `host.api-root`, `request.query` and `query-all`, which `http-probe` does not, built like the probe.
 pub fn http_calls() -> Vec<u8> {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     read(BUILT.get_or_init(|| cargo_fixture("http-calls", "wasm_runner_http_calls")), "the http-calls build did not produce it")

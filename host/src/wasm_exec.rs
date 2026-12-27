@@ -82,6 +82,7 @@ pub use lifecycle::StoreRole;
 pub(crate) use lifecycle::{deploy_error_of, refresh_failure};
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
+mod member_list;
 mod pre_cache;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
@@ -176,7 +177,6 @@ wasmtime::component::bindgen!({
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
-        "rest-act:plugin/request.api-root": trappable,
         "rest-act:plugin/request.query": trappable,
         "rest-act:plugin/request.query-all": trappable,
         "rest-act:plugin/response.set-status": trappable,
@@ -2302,8 +2302,9 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
 /// `Unavailable`). A refusal discards the invocation's writes and the caller receives it. These drops stay
-/// silent: by the object's `$policy`, the size caps, the path depth, the secrets mount, governed creation and the
-/// connector prefix. A stored object whose governing policy cannot be resolved fails with `Unavailable`.
+/// silent: by the object's `$policy` (a member list it names included), the size caps, the path depth, the
+/// secrets mount, governed creation and the connector prefix. A stored object whose governing policy cannot be
+/// resolved fails with `Unavailable`.
 fn persist_object_data_checked(
     ctx: &ExecCtx,
     d: &ObjData,
@@ -2363,21 +2364,24 @@ fn persist_object_data_checked(
         let rule = |name: &String| rules.get(name).and_then(Option::as_ref);
         // Every name of both records is decided before the first write.
         let mut moved = false;
+        let row = (&fresh, &std::cell::OnceCell::new());
         for name in sorted_names(&d.wrote_instance) {
             // A closed gate drops the object's own writes; a shared value meets no object gate.
             if open.is_none() && !rule(name).is_some_and(PropertyRule::is_shared) {
                 continue;
             }
             let (removal, named) = (!d.instance_attrs.contains_key(name), (name.as_str(), rule(name)));
-            moved |= judge_at_commit(principal, &d.object_path, named, removal, &d.object_path, &fresh, &records)?;
+            moved |= judge_at_commit(principal, &d.object_path, named, removal, &d.object_path, row, &records)?;
         }
         for name in sorted_names(&d.wrote_shared) {
             let (removal, named) = (!d.shared_attrs.contains_key(name), (name.as_str(), rule(name)));
-            moved |= judge_at_commit(principal, &d.object_path, named, removal, &own.row, &fresh, &records)?;
+            moved |= judge_at_commit(principal, &d.object_path, named, removal, &own.row, row, &records)?;
         }
         if moved {
             return Err(redeclared());
         }
+        // ADR-0042: judged again on the fresh row, and dropped as the object's `$policy` drops a write.
+        let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
         if let Some(checked) = delete {
             // Every name is judged and no shared value is stored yet, so a refusal above commits none of them.
             // `deleted` is set once the row is gone; it is marked and `onDelete` fires once the locks are released.
@@ -2479,7 +2483,8 @@ fn redeclared() -> InvokeError {
 }
 
 /// One buffered set or removal of `name` on `path`, judged by `rule`, as read for it at this commit. `row`
-/// is the object's fresh row, `held_in` the record the write was buffered for, `records` the other locked records.
+/// is the object's fresh row and what names the caller in it, found once for all names, `held_in` the record the
+/// write was buffered for, `records` the other locked records.
 /// `Ok(true)`: the rule admits it but keeps the value in a record other than `held_in`.
 #[allow(clippy::too_many_arguments)]
 fn judge_at_commit(
@@ -2488,7 +2493,7 @@ fn judge_at_commit(
     (name, rule): (&str, Option<&PropertyRule>),
     removal: bool,
     held_in: &str,
-    row: &crate::store::Attrs,
+    (row, naming): (&crate::store::Attrs, &std::cell::OnceCell<crate::store::Attrs>),
     records: &BTreeMap<&str, crate::store::Attrs>,
 ) -> std::result::Result<bool, InvokeError> {
     let Some(rule) = rule else {
@@ -2511,7 +2516,8 @@ fn judge_at_commit(
         let created = row.is_empty();
         data::acl_owner_of(row, created.then(|| principal.label()))
     };
-    if !rule.admits_write(principal, &owner, row) {
+    let naming = naming.get_or_init(|| crate::policy::naming(principal, row.iter()));
+    if !rule.admits_write(principal, &owner, naming) {
         return Err(InvokeError::PropertyForbidden(format!("may not write property '{name}'")));
     }
     if rule.is_final() && kept.is_some_and(|r| r.contains_key(name)) {
@@ -3105,6 +3111,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             // The names this record's own gates decide. A shared value, and one the rule now keeps in shared
             // state, is judged here by its rule alone.
             let mut written: Vec<&String> = Vec::with_capacity(p.written.len());
+            let naming = std::cell::OnceCell::new();
             for name in sorted_names(p.written) {
                 let path = p.object_path.unwrap_or(&d.object_path);
                 // This read picks the record's gates and the refusal the caller gets; the object gates resolve the name
@@ -3120,7 +3127,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 };
                 let empty = crate::store::Attrs::new();
                 let (removal, named) = (!p.src.contains_key(name), (name.as_str(), rule.as_ref()));
-                let row = row.unwrap_or(&empty);
+                let row = (row.unwrap_or(&empty), &naming);
                 moved |= judge_at_commit(principal, path, named, removal, &p.key, row, &records)?;
                 if p.object_path.is_none() {
                     written.push(name);
@@ -3210,7 +3217,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     // Before the property rules, so the mount's own gate is never answered as one of them.
                     .and_then(|()| ctx.mount_own_grant_gate(op, &merged, &effective, principal))
                     .and_then(|()| {
-                        data::check_object_write(
+                        let judged = data::check_object_write(
                             &ctx.registry,
                             op,
                             principal,
@@ -3218,7 +3225,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             &authz,
                             &effective,
                             data::WriteFlags::default(),
-                        )
+                        );
+                        // ADR-0042: judged again on the fresh row. A `final` refusal is the caller's answer and stays.
+                        judged.and_then(|()| member_list::check_all(&merged, written.iter().copied(), p.src))
                     })
                     // ADR-0094 D1 rule 1 / restact#327: the connector birth
                     // rule, AFTER the authorization gates (an unauthorized writer
@@ -3642,6 +3651,11 @@ impl rest_act::plugin::host::Host for HostState {
             }
             crate::guest_log::GuestLogAdmit::Dropped => {}
         }
+    }
+
+    /// The base URL has no prefix (ADR-0163), so `/act` in every frame, never read from the request (ADR-0204 D4).
+    fn api_root(&mut self) -> String {
+        "/act".to_string()
     }
 }
 
@@ -4165,6 +4179,16 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
+        // ADR-0042: after the write's authority and before `final`. A `final` refusal of the object's own
+        // value means the authority passed.
+        let authorized = match &decision {
+            Ok(BoundDecision::Object) => true,
+            Err(Deny::PropertyFinal(_)) => d.stored_instance.contains_key(&name),
+            _ => false,
+        };
+        if authorized {
+            member_list::check(&d.stored_instance, &name, Some(&value)).map_err(invoke_error_to_ie)?;
+        }
         match decision {
             Ok(BoundDecision::Shared) => {
                 // restact#450: the per-object size caps apply to the shared scope too.
@@ -4801,6 +4825,13 @@ impl HostState {
                     }
                 })
         };
+        // ADR-0042: after the write's authority and before `final`.
+        let authorized = match authorized {
+            a @ (Ok(()) | Err(InvokeError::PropertyFinal(_))) => {
+                member_list::check(&buf.stored, &name, Some(&value)).and(a)
+            }
+            a => a,
+        };
         let checked = authorized
             .and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
                 Some(m) => Err(InvokeError::PropertyFinal(m)),
@@ -4918,6 +4949,13 @@ impl HostState {
                     })
                 })
                 .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, true, e));
+            // ADR-0042: after the removal's authority and before `final`, told to a non-reader too.
+            let checked = match checked {
+                a @ (Ok(()) | Err(InvokeError::PropertyFinal(_))) => {
+                    member_list::check(&buf.stored, &name, None).and(a)
+                }
+                a => a,
+            };
             if let Err(e) = checked {
                 return Err(self.write_error(e));
             }
@@ -5446,22 +5484,16 @@ impl rest_act::plugin::object::Host for HostState {
                 && !d.pending_create
                 && !d.stored_instance.is_empty()
                 && !this.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&this.principal);
-            Ok(if hidden_existing {
-                this.ctx
-                    .buffered_prop_write_decide(
-                        &d.object_path,
-                        &d.stored_instance,
-                        &d.shared_attrs,
-                        &d.def_path,
-                        &this.principal,
-                        &name,
-                        d.pending_create,
-                    )
-                    .map_err(|e| match e {
-                        // A store fault is not a hidden object: it must stay visible.
-                        Deny::Refused { ref code, .. } if code == "unavailable" => e,
-                        _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
-                    })
+            let decided = if hidden_existing {
+                this.ctx.buffered_prop_write_decide(
+                    &d.object_path,
+                    &d.stored_instance,
+                    &d.shared_attrs,
+                    &d.def_path,
+                    &this.principal,
+                    &name,
+                    d.pending_create,
+                )
             } else {
                 this.ctx.buffered_prop_write_check(
                     &d.object_path,
@@ -5472,6 +5504,24 @@ impl rest_act::plugin::object::Host for HostState {
                     &name,
                     d.pending_create,
                 )
+            };
+            // ADR-0042: after the removal's authority and before `final`, told to a non-reader too.
+            let authorized = match &decided {
+                Ok(shared) => !shared,
+                Err(Deny::PropertyFinal(_)) => d.stored_instance.contains_key(&name),
+                Err(_) => false,
+            };
+            if authorized {
+                member_list::check(&d.stored_instance, &name, None).map_err(invoke_error_to_ie)?;
+            }
+            Ok(if hidden_existing {
+                decided.map_err(|e| match e {
+                    // A store fault is not a hidden object: it must stay visible.
+                    Deny::Refused { ref code, .. } if code == "unavailable" => e,
+                    _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
+                })
+            } else {
+                decided
             })
         };
         let mut decision = decide(self)?;
@@ -5950,10 +6000,6 @@ impl rest_act::plugin::request::Host for HostState {
     fn query_all(&mut self, name: String) -> wasmtime::Result<std::result::Result<Vec<String>, InvocationError>> {
         self.script_http_guard(crate::http_verb::frame::HttpCall::RequestQueryAll)?;
         Ok(self.http_frame().call_query_all(&name).map_err(|d| ie("invalid-input", d)))
-    }
-    fn api_root(&mut self) -> wasmtime::Result<String> {
-        self.script_http_guard(crate::http_verb::frame::HttpCall::ApiRoot)?;
-        Ok(self.http_frame().api_root().to_string())
     }
 }
 

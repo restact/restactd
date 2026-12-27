@@ -62,9 +62,9 @@ start_host() {
 # deploy the three hooks on widget/{id} (all actions).
 deploy_hooks() {
   local p="$1"
-  code "[$p] deploy widget/{id}:onCreate" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
-  code "[$p] deploy widget/{id}:onChange" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onChange&kind=action&object=allow&$WALL"
-  code "[$p] deploy widget/{id}:onDelete" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
+  code "[$p] deploy widget/{id}:onCreate" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
+  code "[$p] deploy widget/{id}:onChange" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onChange&kind=action&object=allow&$WALL"
+  code "[$p] deploy widget/{id}:onDelete" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
 }
 
 # firing_checks <label> — onCreate/onChange/onDelete observable via the hooklog.
@@ -86,7 +86,7 @@ firing_checks() {
 # Needs firing_checks' hooks (deployed) on the same host.
 binary_checks() {
   local p="$1" HL="$B/act/hooklog" before n
-  code "[$p] deploy widget/{id}:probe (obj-probe)" 201 -X POST --data-binary @"$PROBE" "$B/act/modules?verb=widget/%7Bid%7D:probe&kind=action&exec=public&object=allow&$WALL"
+  code "[$p] deploy widget/{id}:probe (obj-probe)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$PROBE" "$B/act/modules?verb=widget/%7Bid%7D:probe&kind=action&exec=public&object=allow&$WALL"
   code "[$p] binary PUT widget/bin -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-one' "$B/act/widget/bin"
   body "[$p] a binary create fires onCreate" '\"event\":\"onCreate\"' "$HL"
   body "[$p] ... for the object" 'widget/bin' "$HL"
@@ -136,12 +136,12 @@ firing_checks "in-proc"
 binary_checks "in-proc"
 
 # Deploy-time kind gate: a hook deployed as a function is refused.
-code "[gate] onChange as function -> 400" 400 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget:onChange&kind=function&$WALL"
-body "[gate] error says must be an action" "must be an action" -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget:onChange&kind=function&$WALL"
+code "[gate] onChange as function -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=widget:onChange&kind=function&$WALL"
+body "[gate] error says must be an action" "must be an action" -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=widget:onChange&kind=function&$WALL"
 
 # Best-effort: a hook whose object capability is withheld errors, but the PUT is
 # kept (the hook's set-at to its log object is forbidden, so no log is written).
-code "[besteffort] deploy flaky/{id}:onCreate (object=deny)" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=flaky/%7Bid%7D:onCreate&kind=action&object=deny&$WALL"
+code "[besteffort] deploy flaky/{id}:onCreate (object=deny)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=flaky/%7Bid%7D:onCreate&kind=action&object=deny&$WALL"
 code "[besteffort] PUT flaky/1 still -> 201" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/flaky/1"
 body "[besteffort] mutation kept"            '"k"' -X GET "$B/act/flaky/1"
 
@@ -152,7 +152,7 @@ body "[disc] hook verb role"           '"role":"lifecycle-hook"' -X GET "$B/.wel
 
 say "RESTACT_LIFECYCLE_HOOKS=off makes a deployed hook inert + omits the feature"
 start_host RESTACT_LIFECYCLE_HOOKS=off || exit 1
-code "[off] deploy widget/{id}:onCreate -> 201" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
+code "[off] deploy widget/{id}:onCreate -> 201" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
 code "[off] PUT widget/1 -> 201"                201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/act/widget/1"
 code "[off] hook inert: GET hooklog -> 404"     404 -X GET "$B/act/hooklog"
 # off disables AUTO-firing, NOT direct invocation: the hook is still a plain action.
@@ -168,8 +168,8 @@ say "onDelete after a coupled-mode cascade: an {id} hook survives + fires (ADR-0
 start_host RESTACT_OBJECT_BINDING=strict || exit 1
 code "[cascade] create gear"                      201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/gear"
 code "[cascade] create gear/5"                    201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/gear/5"
-code "[cascade] deploy gear/{id}:onDelete" 201 -X POST --data-binary @"$HOOK" "$B/act/modules?verb=gear/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
-code "[cascade] deploy gear/5:probe exact" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=gear/5:probe&kind=action&$WALL"
+code "[cascade] deploy gear/{id}:onDelete" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "$B/act/modules?verb=gear/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
+code "[cascade] deploy gear/5:probe exact" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=gear/5:probe&kind=action&$WALL"
 code "[cascade] GET gear/5 -> 200"              200 -X GET "$B/act/gear/5"
 code "[cascade] DELETE gear/5 -> 204"             204 -X DELETE "$B/act/gear/5"
 code "[cascade] gear/5:probe cascade-deleted"     404 -X GET "$B/act/gear/5:probe/code"
@@ -202,13 +202,13 @@ gate_checks() {
   A="Authorization: Bearer $(mint alice)"; B="Authorization: Bearer $(mint bob)"
   local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
   for h in onCreate onChange onDelete; do
-    code "[$p] bob deploys widget/{id}:$h" 201 -X POST -H "$B" --data-binary @"$HOOK" "${B_URL}/act/modules?verb=widget/%7Bid%7D:$h&kind=action&object=allow&$WALL"
+    code "[$p] bob deploys widget/{id}:$h" 201 -X POST -H "$B" -H 'Content-Type: application/wasm' --data-binary @"$HOOK" "${B_URL}/act/modules?verb=widget/%7Bid%7D:$h&kind=action&object=allow&$WALL"
   done
   # The hooklog keeps only the LAST event, so each step checks it straight after the write: a
   # readable object's step must land in it (control), an unreadable one's must not.
   local HL="${B_URL}/act/hooklog" mark=0
   if [ "$via" = verb ]; then
-    code "[$p] alice deploys the writer verb" 201 -X POST -H "$A" --data-binary @"$PROBE" "${B_URL}/act/modules?verb=poke:probe&kind=action&exec=public&object=allow&$WALL"
+    code "[$p] alice deploys the writer verb" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary @"$PROBE" "${B_URL}/act/modules?verb=poke:probe&kind=action&exec=public&object=allow&$WALL"
     code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/act/widget/open"
     code "[$p] alice creates widget/closed (owner-only read)" 201 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/act/widget/closed"
     code "[$p] verb set-at widget/open -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/open color blue' "${B_URL}/act/poke:probe"

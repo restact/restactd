@@ -78,7 +78,7 @@ one.
   pure Rust — no WASI SDK / C — but fetches the pinned `monty` crate). monty comes from crates.io, pinned
   to an exact version (`=1.4.0` in `examples/py-runner/Cargo.toml`, with `monty-types`,
   `monty-alloc` and `monty-macros` at the same version, + committed `Cargo.lock`). A fresh checkout that skips it just starts without the Python tier (`PUT text/x-python` →
-  415). The runner has no Python preamble — `log`/`compose` are monty external functions and `obj`
+  415). The runner has no Python preamble — `log`/`api_root`/`compose`/`publish` are monty external functions and `obj`
   (the `object` capability) and `caller` (the ambient `identity` capability, ADR-0027:
   `caller.subject()`/`subject_kind()`/`is_anonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`) are host dataclasses whose
   methods bridge to the matching WIT import. (The JS runner exposes the same identity as a `caller`

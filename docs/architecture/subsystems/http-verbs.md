@@ -175,9 +175,6 @@ detail names the rule and the field, never the value the verb supplied.
   percent-encoded, so `?`, `#`, `%` and `\` in an object path cannot start a query, a fragment or an
   escape, and no query. `HttpEntry::frame_target` picks between them for the parent and the engine alike, and
   `invoke.rs` sets the request's target with `with_target`, and `wasm_exec` sets a frame's route target with `with_route` only for an HTTP verb.
-- **The API root.** `request.api-root` (feature `request-api-root`) answers `/act` from `HttpFrame::api_root`, a host constant, in the root frame and every synthetic one, so no frame derives it from the request. The JS
-  and Python runners and the SDK wrap the one import; both tokens are pushed in `discovery.rs` when
-  `http_verbs` is set.
 - **One setter entry.** `validate_header` runs the allowlist, the value characters and the field's
   own rule, and returns the exact value to store. `check_response` returns the stored fields. The
   8192-byte total is checked twice: on the verb's raw values first, before any field is parsed,
@@ -308,7 +305,7 @@ is not UTF-8 has no `body` member and rides base64 in a second content item. Ref
 `http_verb_response` builds the response from the `HttpOutcome`: the verb's status, body and
 `Location`, `Content-Language` and `Content-Disposition`, under the host's marking. A function answers
 `Cache-Control: private, no-cache` plus the verb's `no-store` or `must-revalidate`, and `Vary:
-Authorization` followed by the verb's declared request header names; an action answers `no-store`. An `ETag` is emitted for a function's `200` only, the
+Authorization` followed by the verb's declared request header names; an action answers `no-store`. A weak `ETag` is emitted for a function's `200` only, the
 SHA-256 of the length-prefixed media type, content language, built disposition and body, and
 `If-None-Match` and `If-Match` are evaluated only then. The output hardening runs last: when it forces
 `attachment` the disposition is rebuilt as `attachment` with the verb's file name. The CORS layer

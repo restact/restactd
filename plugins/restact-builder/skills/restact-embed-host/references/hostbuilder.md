@@ -135,7 +135,7 @@ return `unavailable` (503).
 | `subject() -> Result<Option<String>, _>` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | run-as-caller identity as an uploaded verb of the same owner reads it: pairwise over the native verb's own owner by default, real when the operator discloses; `claim` passes only operator-listed names, `actor` reads `delegated` under a delegation, `invoker` fails the invocation with `forbidden` unless `invoker_grant`, and below another owner's `runs_as=owner` verb unless `invoker_via` lists that owner; a host with no identity key fails the invocation with `internal` and refuses the frame's later writes, publishes and composes, and `block_on` returns `None` (ADR-0173 D9) |
 | `is_anonymous()` / `roles()` / `scopes()` / `groups()` | the caller's credential |
 | `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the REAL identity, server-side use only (`real_invoker` returns a `Result`, refused where `invoker` is): never let it reach a verb an untrusted party wrote (its output, a property such a verb may read, an event, a composed input); `header()` is raw, so an identity-bearing header falls under the same rule |
-| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property for a `prop:` matcher, under the checks of `set`/`set_at`; on a pairwise host also the caller's consent (`identity:disclose` scope, never delegated) unless the frame is on its verb owner's own chain |
+| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property for a `prop:` matcher, under the checks of `set`/`set_at` (so `forbidden` on a list of names that the object's own `$policy` names); on a pairwise host also the caller's consent (`identity:disclose` scope, never delegated) unless the frame is on its verb owner's own chain |
 | `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation; `set_content_type` has no effect in a lifecycle hook |
 | `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |
 
@@ -183,7 +183,7 @@ unrouted path answers the host's one 404.
   `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API). A
   type the host cannot send as written (a non-ASCII parameter) is served as
   `application/octet-stream`, as an attachment. A function that reads `accept()` answers with
-  `Vary: Authorization, Accept` and an `ETag` that covers the content type; under process isolation a
+  `Vary: Authorization, Accept` and a weak `ETag` that covers the content type; under process isolation a
   native verb is not given `Accept`.
 - **Run-as-caller** — every capability is evaluated against the caller's principal; a
   platform verb that must act with its *owner's* authority opts in with `runs_as_owner`
