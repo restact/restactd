@@ -114,6 +114,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Added
 
+- The documentation has one page on [access control](docs/concepts/access-control.md): who can be named in a rule, which list decides, and recipes for sharing with one person, sharing with a group and blocking a sender.
 - A `$policy` with `"inherit": ["read"]` (feature `object-read-inheritance`) lets its readers read the objects below it that have no `$policy`, whoever owns them. `GET /act/<obj>?meta=policy` names that folder in `readFrom`.
 - An object's `$policy` accepts `list`, who finds the object in listings, apart from `read` (feature `object-list-policy`). `{"read":["owner"],"list":["public"]}` shows everyone that the object exists, `{"read":["public"],"list":["owner"]}` keeps it out of listings, and `"inherit":["list"]` on a folder shows the names of what is below. An entry of `GET /act` for an object the caller may only list has no `properties`.
 - `inherited` in the `read` list of an object's `$policy` (feature `inherited-matcher`) adds the readers the object would have from above without its own `$policy`.

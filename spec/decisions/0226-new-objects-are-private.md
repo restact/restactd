@@ -10,7 +10,7 @@ summary: >-
 
 **Status.** Accepted. · **Amends:** ADR-0031, ADR-0062, ADR-0085, ADR-0087, ADR-0118, ADR-0158, ADR-0193, ADR-0199,
 ADR-0209 · **Feature token:** `object-read-inheritance` · **Driven by:** restactd#2707, restactd#2708 · **Relates to:**
-ADR-0027, ADR-0035, ADR-0099, ADR-0108, ADR-0159, ADR-0200, ADR-0201, ADR-0208. The core draft (default, E6,
+ADR-0027, ADR-0035, ADR-0099, ADR-0108, ADR-0159, ADR-0200, ADR-0201, ADR-0208, ADR-0224. The core draft (default, E6,
 `inherit`), the Objects and Events drafts, the feature registry and the token list of the x-restact schema change with
 it. No `wit/` and no stored-format change.
 

@@ -123,6 +123,8 @@ the exact rule and examples.
 
 ## Policies and matchers
 
+[Access control](access-control.md) shows the whole model on one page, with recipes. This section has the matchers and the details.
+
 Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write`, `delete` and `publish`, and optionally [`list`](#who-finds-an-object) and [`inherit`](#share-what-is-below-a-folder). A request is allowed if any matcher in the list admits the principal.
 
 | Matcher | Admits |

@@ -71,4 +71,5 @@ C|object-binding|./scripts/object-binding-test.sh
 C|schedule|./scripts/schedule-test.sh
 C|mcp?mcp|make mcp-black-box-run
 C|query|./scripts/query-test.sh
+C|access-recipes|./scripts/access-recipes-test.sh
 C|plugins-e2e?plugins_e2e|RESTACT_PLUGINS_E2E_NO_BUILD=1 ./scripts/plugins-e2e.sh

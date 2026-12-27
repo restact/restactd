@@ -11,7 +11,7 @@ summary: >-
 
 **Status.** Accepted. · **Amends:** ADR-0028, ADR-0031, ADR-0033, ADR-0038, ADR-0071, ADR-0083, ADR-0087, ADR-0159,
 ADR-0201, ADR-0226 · **Feature token:** `object-list-policy` · **Driven by:** restactd#2712 · **Relates to:** ADR-0062,
-ADR-0139, ADR-0158, ADR-0209. The core draft (extension point E14, a reserved name), the Objects, Events and
+ADR-0139, ADR-0158, ADR-0209, ADR-0224. The core draft (extension point E14, a reserved name), the Objects, Events and
 Connectors drafts, the feature registry and the token list of the x-restact schema change with it. No `wit/` change.
 
 ## Context
