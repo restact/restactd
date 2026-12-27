@@ -24,7 +24,7 @@ has no directories. The host rejects disallowed component imports at upload with
   declared call targets and policies. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md).
 - The `object` capability and the HTTP data plane share their access checks. The host evaluates
   object policies and property ACLs for the principal the verb runs as. An object without
-  one is read, written and deleted by its owner only; one that `anonymous` owns is readable by everyone.
+  a `$policy` is read, written and deleted by its owner only; one that `anonymous` owns is readable by everyone.
 - Functions cannot write, publish or call actions. The host enforces these rules at runtime
   even when an interface offers both read and write operations.
 
