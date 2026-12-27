@@ -221,15 +221,18 @@ impl ExecCtx {
 
     /// `?meta=access`: a refusal is the `GET`'s.
     pub(crate) fn secret_access(&self, name: &str, principal: &Principal) -> Outcome<Option<ObjectAccess>> {
-        let Some(record) = self.readable_secret(name, principal)? else { return Ok(None) };
-        let policy = self.effective_object_policy_checked(name, &record).map_err(|_| unresolved())?;
-        policy.require_resolved()?;
-        Ok(Some(ObjectAccess {
-            read: true,
-            write: policy.allows_write(principal),
-            delete: policy.allows_delete(principal),
-            manage: owns(principal, &record),
-        }))
+        // One judgement around both reads: a reset between them must not turn into an answer from cleared rows.
+        self.registry.judged(|| -> Outcome<_> {
+            let Some(record) = self.readable_secret(name, principal)? else { return Ok(None) };
+            let policy = self.effective_object_policy_checked(name, &record).map_err(|_| unresolved())?;
+            policy.require_resolved()?;
+            Ok(Some(ObjectAccess {
+                read: true,
+                write: policy.allows_write(principal),
+                delete: policy.allows_delete(principal),
+                manage: owns(principal, &record),
+            }))
+        })?
     }
 
     /// May `principal` make this write of the stored secret? A caller who may not read it is answered as at a free name
