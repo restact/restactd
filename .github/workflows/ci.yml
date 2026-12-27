@@ -982,7 +982,6 @@ jobs:
         # `store_children_` and `shape_cost_` run the parent-scoped children listing and shape's cost cells on PostgreSQL too.
         # `claim_race_tests` is the subscription claim's deletion check under the cursor row lock (SKIPs without the URL).
         # `pg_reg_cap_` is the per-owner schedule and subscription cap across two PostgreSQL nodes (SKIPs without the URL).
-        # `pg_seal_` is a deploy that declares a call to the secrets mount's pinned `seal` (SKIPs without the URL).
         # `pg_fr_` is the fenced-record cells and the isolation worker's restore read bound on PostgreSQL (restactd#1769, #1816; each makes its own scratch database).
         # `pg_rt_` is a keyed idempotency claim waiting on a row lock and a `respond-async` operation create waiting on its owner's advisory lock, while one runtime worker serves unrelated requests.
         # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
@@ -995,7 +994,6 @@ jobs:
         # `page_store_tests`, `page_key_tests`, `page_limit_tests`, `page_end_tests` and `long_key_tests` run the paging cells (ADR-0071) on PostgreSQL too.
         # `hidden_size_cap_tests` runs the hidden object's size-cap cells on PostgreSQL too.
         # `a_failed_reset_cannot_succeeds` and `d7_embedder_custom_reset` run a reset that succeeds, each on a database of its own.
-        # `below_slot` runs the refusal of writes below a secrets mount path on PostgreSQL too (restactd#2531).
         # `d7_admin_checkpoint_delegated_value_cases` checks that `POST /admin/checkpoint` says PostgreSQL has no host checkpoint.
         # `pg::` takes every test of the PostgreSQL store, so a new module there cannot be left out: without the URL its
         # tests skip and count as passed. Its webhook deliveries run one real isolation worker on this database on purpose.

@@ -353,7 +353,8 @@ fn b6c34_egress_fatal_no_secrets_stderr_byte_identical_and_exits_1() {
     assert_eq!(code, Some(1), "a fatal egress boot config must exit(1); stderr so far:\n{stderr}");
     let expected = "error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — a \
                      destination allowlist with nothing to splice is a misconfiguration. \
-                         Set RESTACT_SECRETS_URL, or unset RESTACT_EGRESS_ALLOW.";
+                         Set RESTACT_SECRETS_URL, register HostBuilder::secret_lookup in a program that \
+                         embeds the server, or unset RESTACT_EGRESS_ALLOW.";
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -424,7 +425,8 @@ fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str,
 
 const FATAL_MSG: &str = "error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — \
                           a destination allowlist with nothing to splice is a misconfiguration. \
-                         Set RESTACT_SECRETS_URL, or unset RESTACT_EGRESS_ALLOW.";
+                         Set RESTACT_SECRETS_URL, register HostBuilder::secret_lookup in a program that \
+                         embeds the server, or unset RESTACT_EGRESS_ALLOW.";
 const WARN_MSG: &str = "warning: RESTACT_EGRESS_ALLOW_LOOPBACK is set — the host will reach the \
                          loopback destination(s) [127.0.0.1] in plain http, with the \
                          blocked-range exemption covering exactly those addresses. \

@@ -156,7 +156,7 @@ Three code paths write it:
 - the data-plane `PUT` or `PATCH` that changes `$policy` (a `null` removal included);
 - `move_object_owner` (`host/src/reown.rs`), the one owner write, for both the online and offline
   reown;
-- any commit that changes a `prop:`-read property (D11): the data plane, the verb commits and the secrets mount.
+- any commit that changes a `prop:`-read property (D11): the data plane and the verb commits.
 
 A verb cannot write a `$` name; a worker's `prop:` commit stores `pending:<parent epoch>`, not a mark (D11).
 

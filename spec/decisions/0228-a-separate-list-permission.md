@@ -69,7 +69,7 @@ listing to those who may read. A marked anchor governs with its `list` as with t
 anchor, the `409` `governing-anchor` of a delete and the lock of a creation (ADR-0226 D4, D5) count people who would
 newly find an object as they count people who would newly read it.
 
-**D8. Secrets.** A reference is created with a `$policy` whose `list`, if it has one, admits only the owner (ADR-0087).
+**D8. Secrets.** The `$policy` of a secret takes no `list`: the list of secrets shows what the caller may read (ADR-0087).
 
 **D9. Reading it back.** `?meta=policy` shows `list` when the policy that applies has one, and `listFrom` when a folder
 handed it down. `&raw=1` shows it when it is stored.

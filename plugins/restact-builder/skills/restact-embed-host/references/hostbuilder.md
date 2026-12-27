@@ -71,8 +71,10 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   instead of the server's own secrets. `SecretRequest` has `name` (untrusted), `principal` and `usage`
   (`SecretUse::Connector { path, .. }` or `Webhook { route, owner, .. }`). Your code decides permission **and** binding; the server
   checks neither again, asks at every use and caches nothing. Refuse with `Denied` (also for an unknown name), `NotBound`,
-  `NoValue` or `Failed`; any error converts into `Failed` and its text is dropped. Set your own time limit. Two lookups, or one
-  beside `RESTACT_SECRETS_URL`/`_MOUNT`, refuse the boot. `secrets-management` is then not advertised. Only the server process
+  `NoValue` or `Failed`; any error converts into `Failed` and its text is dropped (the log gets one fixed `secret-lookup:` line). Set your own time
+  limit: a waiting connector call holds one of the `RESTACT_EGRESS_MAX_INFLIGHT` slots, and an unsigned delivery can cause a lookup.
+  Test yours with `SecretRequest::new(name, &principal, SecretUse::connector(path))` or `SecretUse::webhook(route, owner)`. Two lookups, or one
+  beside `RESTACT_SECRETS_URL`, refuse the boot. `secrets-management` is then not advertised and `/secrets` is `404`. Only the server process
   asks, never an isolation worker.
 - **Determinism rule:** under `RESTACT_ISOLATION=process` the worker re-execs the binary and
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited

@@ -183,8 +183,8 @@ below are the ones a session can break by not knowing them:
 - **Seeding is operator-only and strict (ADR-0193).** A bad seed entry, or an `optional` entry whose file exists but is unreadable, refuses boot (exit 1); only a missing file is skipped. `scripts/lib/test-host.sh` exports `RESTACT_SEED_DIRS` empty; a suite that needs the example and doc bundles calls `test_host_seed_default` after sourcing it, which never overwrites a value the caller set (even empty).
 - **Identity key and mode boot refusals (ADR-0173).** A store that holds data but has no identity key refuses to boot until `restactd identity-key create` is run or `RESTACT_IDENTITY_DISCLOSE_REAL=1` is set; data written under an identity mode that differs from the one `RESTACT_IDENTITY_DISCLOSE_REAL` asks for refuses until the setting matches or `restactd identity-key mode <pairwise|real>` runs; stored real subjects compared against `subject()` no longer match.
 - **The bridge scopes other principals' actions (ADR-0190).** With a bearer, `restact mcp`'s default `RESTACT_MCP_FOREIGN_ACTIONS=read-only` sends another principal's actions with `Restact-Write-Scope: none`, and refuses them on a host that lacks `invocation-write-scope` or the ownership marker. A fixture that tests the host's own answers through the bridge sets `allow`.
-- **Egress boot interlock (ADR-0094).** `RESTACT_EGRESS_ALLOW` without the ADR-0087 secrets
-  mount (or an embedder's `HostBuilder::secret_lookup`), or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, refuses to start; a loopback allowlist
+- **Egress boot interlock (ADR-0094).** `RESTACT_EGRESS_ALLOW` without `RESTACT_SECRETS_URL`
+  (or an embedder's `HostBuilder::secret_lookup`), or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, refuses to start; a loopback allowlist
   entry is fatal without `RESTACT_EGRESS_ALLOW_LOOPBACK`.
 - **External subjects are restricted.** A subject from OIDC or the trusted identity header is
   refused `401` when it starts with a `RESTACT_RESERVED_SUBJECT_PREFIXES` / `reserve_subject_prefix`

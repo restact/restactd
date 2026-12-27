@@ -63,10 +63,10 @@ Egress needs three settings to agree. If they do not, restactd exits at startup 
 | Variable | Meaning |
 |---|---|
 | `RESTACT_EGRESS_ALLOW` | Comma-separated `host[:port]` destinations the host may call. A DNS name, a `*.`-prefixed suffix or an address literal. Unset means the feature does not exist. |
-| `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` | The secrets backend, and the object-path pattern where secrets are written, for example `ws/{ws}/secrets/{name}`. Both must be set together. |
+| `RESTACT_SECRETS_URL` | The backend that keeps the values of [secrets](../http-api.md#secrets), a local file or OpenBao. It also turns `/secrets` on. |
 | `RESTACT_EGRESS_CONNECTOR_PREFIX` | Where connector objects are created, for example `ws/{ws}/connectors`. |
 
-An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots normally and advertises `secrets-management` but not `mediated-egress`. On the in-memory store that host also logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`, because [webhook verification](webhooks.md) is on by default and keeps its replay guard in the store; the line is harmless here and goes away with `RESTACT_DATA_DIR` (as in section 3) or `RESTACT_WEBHOOK_VERIFICATION=off`.
+An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting `RESTACT_SECRETS_URL` alone boots normally and advertises `secrets-management` but not `mediated-egress`. On the in-memory store that host also logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`, because [webhook verification](webhooks.md) is on by default and keeps its replay guard in the store; the line is harmless here and goes away with `RESTACT_DATA_DIR` (as in section 3) or `RESTACT_WEBHOOK_VERIFICATION=off`.
 
 In a second terminal, start from the checkout root. Use a fresh test checkout
 if you already have a secrets file or data directory there. The next command
@@ -81,14 +81,13 @@ RESTACT_EGRESS_ALLOW=api.example.com:443 cargo run -p restactd
 ```
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset RESTACT_EGRESS_ALLOW.
+error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — a destination allowlist with nothing to splice is a misconfiguration. Set RESTACT_SECRETS_URL, register HostBuilder::secret_lookup in a program that embeds the server, or unset RESTACT_EGRESS_ALLOW.
 ```
 
 ```sh
-# 2. A secrets mount, but no connector prefix.
+# 2. Secrets, but no connector prefix.
 RESTACT_EGRESS_ALLOW=api.example.com:443 \
-RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
-RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' cargo run -p restactd
+RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json cargo run -p restactd
 ```
 
 ```text
@@ -99,7 +98,6 @@ error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not �
 # 3. A loopback destination with no acknowledgement.
 RESTACT_EGRESS_ALLOW=127.0.0.1:9290 \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
-RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' cargo run -p restactd
 ```
 
@@ -118,7 +116,6 @@ RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATA_DIR=./data \
 RESTACT_DEMO_NATIVE=1 \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
-RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
 RESTACT_EGRESS_ALLOW=localhost:9290 \
 RESTACT_EGRESS_ALLOW_LOOPBACK=1 \
 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
@@ -138,43 +135,33 @@ Discovery now lists `mediated-egress` and `secrets-management` under `service.fe
 ## 4. Store a secret
 
 In a third terminal at the checkout root, mint a token for `alice`
-(see [Add authentication](authentication.md#mint-a-test-token)). Check that
-discovery identifies the mount’s [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb)
-as native before sending it the test value. A `PUT` then authorizes one
-connector to use the secret. The connector must also name the secret before
-the host can send it.
+(see [Add authentication](authentication.md#mint-a-test-token)). Then store the
+value with a `PUT` that also names the one connector that may use it. The connector
+must name the secret too before the host can send it.
 
 ```sh
 export RESTACT_JWT_SECRET="$SECRET"     # the value the host was started with
-export RESTACT_TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
-export RESTACT_URL=http://localhost:8080
-TOKEN=$RESTACT_TOKEN
+TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
 printf 'sk-live-EXAMPLE-0123456789abcdef' > key.txt     # stands in for your credential file
 
-# expect "application/x-native": the mount's own seal, not a verb someone deployed
-cargo run -q -p restact -- discover --raw |
-  jq '.verbs[] | select(.route == "ws/{id}/secrets/{id}:seal") | .verb.sourceMediaType'
-
-jq -Rs '{value: rtrimstr("\n")}' < key.txt | cargo run -q -p restact -- call ws/1/secrets/key:seal -
-
-curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"connectors":"[\"ws/1/connectors/api\"]"}' \
-  http://localhost:8080/act/ws/1/secrets/key
+jq -Rs '{value: rtrimstr("\n"), connectors: ["ws/1/connectors/api"]}' < key.txt |
+  curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    --data-binary @- http://localhost:8080/secrets/ws/1/key
 ```
 
-The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: on a host without a secrets mount, `seal` can be someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Only a `connectors` list stored on the reference itself counts: the host never takes one from an ancestor object or a declared default, and a read of the reference shows none that it does not store. A reference that stores no list lets no connector use the secret. Reading the secret back returns metadata only:
+The value reaches `curl` on stdin, so it is in no argument list. The answer is a `201` with everything but the value, and a `GET` gives the same:
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/key
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/secrets/ws/1/key
 ```
 
 ```json
-{"$create_time":"2026-10-18T16:42:40Z","$update_time":"2026-10-18T16:42:40Z","connectors":"[\"ws/1/connectors/api\"]","version":"1"}
+{"connectors":["ws/1/connectors/api"],"verifiers":[],"version":"5f0c2f7e1b0d4a6c9e83a1d27b64f590"}
 ```
 
-No request returns the value. Another user asking for the same path gets `404`.
+No request returns the value. Another user asking for the same name gets `404`, and a secret that lists no connector can be used by none.
 
-A reference is born owner-only. A creating `PUT` at the mount may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner`; `read` must be named, no list may be empty, and an `inherit` mark is not judged. Any other policy is `400` `invalid-input` and nothing is created. A create with no `$policy` gets the owner-only one, and the owner can widen it afterwards with an ordinary `$policy` write.
+A new secret is its creator's alone. To let somebody else use it through the connector, the owner adds them to `read` with a later `PUT` of `$policy`. [Secrets](../http-api.md#secrets) has every rule.
 
 ## 5. Create a connector
 
@@ -183,8 +170,8 @@ A connector is an object under the connector prefix that names a destination, th
 ```json
 {"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},
  "destination":"{\"host\":\"localhost\",\"port\":\"9290\",\"tls\":\"required\"}",
- "secretRefs":"[\"ws/1/secrets/key\"]",
- "splice":"{\"headers\":{\"authorization\":\"Bearer ${secret:ws/1/secrets/key}\"}}",
+ "secretRefs":"[\"ws/1/key\"]",
+ "splice":"{\"headers\":{\"authorization\":\"Bearer ${secret:ws/1/key}\"}}",
  "pathPrefixes":"[\"/v1\"]"}
 ```
 
@@ -232,7 +219,7 @@ The route called `mediated_call` with the connector path and a target path. The 
 6. Wrote one audit line to the log, without the value:
 
 ```text
-egress-audit: connector=ws/1/connectors/api principal=alice method=GET target=localhost:9290/v1/things secrets=ws/1/secrets/key outcome=ok status=200 bytes_in=20 bytes_out=0 wall_ms=0 ts=1792341769
+egress-audit: connector=ws/1/connectors/api principal=alice method=GET target=localhost:9290/v1/things secrets=ws/1/key outcome=ok status=200 bytes_in=20 bytes_out=0 wall_ms=0 ts=1792341769
 ```
 
 ## Check that secrets stay out of responses

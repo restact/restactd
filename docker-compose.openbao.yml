@@ -79,11 +79,6 @@ services:
         WITH_OPENBAO: "true"
     environment:
       RESTACT_SECRETS_URL: http://openbao:8200/secret
-      # The mediated-mount PATTERN (D4) has no HTTP surface yet at this pin
-      # (tranche c) — set here only because D3 requires both env vars together
-      # ("set both, or neither"); the host boots and the adapter is live, but no
-      # object path is natively mediated until tranche c lands.
-      RESTACT_SECRETS_MOUNT: "ws/{ws}/secrets/{name}"
       RESTACT_SECRETS_TOKEN_FILE: /shared/token
       RESTACT_BIND: 0.0.0.0:8080
       # This demo runs with no authentication, and the host refuses a non-loopback bind with

@@ -225,7 +225,9 @@ fn http_verbs_on_with_the_switch_off_boot_on_the_in_memory_store() {
 /// With no secrets nothing is offered, so there is nothing to refuse: the no-secrets warning stands.
 fn the_switch_on_without_secrets_boots_on_the_in_memory_store_with_the_no_secrets_warning() {
     let err = serving(&[("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "1")]);
-    let want = format!("warning: {SWITCH} is on but no secrets are configured, so webhook verification is not offered");
+    let want = format!(
+        "warning: {SWITCH} is on but there is neither a RESTACT_SECRETS_URL nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered"
+    );
     assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
 }
 

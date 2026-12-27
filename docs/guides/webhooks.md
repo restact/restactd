@@ -14,11 +14,11 @@ A signature covers the body and not the URL, so a receiver declares no query par
 
 ## Prerequisites
 
-- A restactd with the JavaScript tier, a secrets mount and a durable store, `curl` and `openssl`. HTTP verbs and webhook verification are on by default; `RESTACT_VERB_HTTP_HANDLERS=off` and `RESTACT_WEBHOOK_VERIFICATION=off` turn them off. Verification is offered only with the secrets mount open and a durable store (`RESTACT_DATA_DIR` or PostgreSQL), so the replay guard survives a restart. Without a mount the host starts without the feature and logs nothing, so check discovery for `webhook-verification` and `service.httpVerbs.webhookSchemes`. With a mount and an in-memory store, the host starts without the feature and logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. If you set `RESTACT_WEBHOOK_VERIFICATION=on` yourself with an in-memory store, the host refuses to start with `fatal: RESTACT_WEBHOOK_VERIFICATION needs a durable store to keep accepted deliveries across restarts: set RESTACT_WEBHOOK_VERIFICATION=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. With the switch on and no mount, it logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered`.
+- A restactd with the JavaScript tier, `RESTACT_SECRETS_URL` set and a durable store, `curl` and `openssl`. HTTP verbs and webhook verification are on by default; `RESTACT_VERB_HTTP_HANDLERS=off` and `RESTACT_WEBHOOK_VERIFICATION=off` turn them off. Verification is offered only with `RESTACT_SECRETS_URL` set and a durable store (`RESTACT_DATA_DIR` or PostgreSQL), so the replay guard survives a restart. Without secrets the host starts without the feature and logs nothing, so check discovery for `webhook-verification` and `service.httpVerbs.webhookSchemes`. With secrets and an in-memory store, the host starts without the feature and logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. If you set `RESTACT_WEBHOOK_VERIFICATION=on` yourself with an in-memory store, the host refuses to start with `fatal: RESTACT_WEBHOOK_VERIFICATION needs a durable store to keep accepted deliveries across restarts: set RESTACT_WEBHOOK_VERIFICATION=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. With the switch on and no secrets, it logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but there is neither a RESTACT_SECRETS_URL nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered`.
 
 Use a fresh working directory for this demo. The setup overwrites the secrets
 file. See [section 2](egress.md#2-understand-what-the-host-refuses-to-start-with)
-of the egress guide for how the mount works. Run `restactd` from the release
+of the egress guide for the settings. Run `restactd` from the release
 bundle or `cargo run -p restactd` from a clean source checkout.
 
 Pause after the first three commands so you can copy the test signing secret
@@ -30,29 +30,24 @@ echo '{}' > secrets/secrets.json && chmod 600 secrets/secrets.json
 export RESTACT_JWT_SECRET=$(openssl rand -base64 48)
 RESTACT_DATA_DIR=./data \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
-RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
 restactd
 ```
 
 In another shell, export the same `RESTACT_JWT_SECRET` value and mint a token for `alice`: `TOKEN=$(restactd token mint --sub alice)` (see [Add authentication](authentication.md)). The examples use `http://localhost:8080`.
 
-The examples store secrets under `ws/1/secrets/`, which is the mount pattern `ws/{ws}/secrets/{name}` from the egress guide. Use your own mount.
-
 ## 1. Store the key and bind it to the route
 
-Generate a key and write it to the mount. GitHub accepts any length, and the host refuses a key shorter than 16 bytes, so `openssl rand -hex 32` is a good choice. A `PUT` creates the reference with its binding, and the mount's [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb) writes the key, read from stdin. This step also needs `jq` and the [`restact` client](../cli.md) (`cargo run -p restact --` from a source checkout). Check the `seal` route against discovery, as its reference describes, before you send a real key.
+Generate a key and store it as a [secret](../http-api.md#secrets) that names the verb it checks. GitHub accepts any length, and the host refuses a key shorter than 16 bytes, so `openssl rand -hex 32` is a good choice. This step also needs `jq`.
 
 ```sh
 KEY=$(openssl rand -hex 32)
-curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"verifiers":"[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}' \
-  http://localhost:8080/act/ws/1/secrets/github-acme
-
-printf '%s' "$KEY" | jq -Rs '{value: .}' |
-  RESTACT_URL=http://localhost:8080 RESTACT_TOKEN=$TOKEN restact call ws/1/secrets/github-acme:seal -
+printf '%s' "$KEY" |
+  jq -Rs '{value: ., verifiers: [{route: "github/acme:recv", owner: "alice"}]}' |
+  curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    --data-binary @- http://localhost:8080/secrets/ws/1/github-acme
 ```
 
-The `verifiers` member is a string that holds a JSON array. Each entry names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the reference lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Only a list stored on the reference itself counts, never an ancestor's value or a declared default: a reference that stores no `verifiers` lists no route. Paste `$KEY` into the webhook's secret field at GitHub.
+Each entry of `verifiers` names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the secret lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Paste `$KEY` into the webhook's secret field at GitHub.
 
 ## 2. Deploy the receiver
 
@@ -94,7 +89,7 @@ function handle(input) {
 
 ```sh
 curl -gX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/javascript' --data-binary @recv.js \
-  'http://localhost:8080/act/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny'
+  'http://localhost:8080/act/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/github-acme&exec=public&runs_as=owner&llm=deny'
 ```
 
 The response is `201`, and its `http.verify` member names the scheme, the secret reference and the principal that accepted the deliveries. A receiver may not hold `llm`; a new verb holds it only with `llm=allow`, so `llm=deny` here only states that. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may. A function or action the receiver composes runs with that owner's authority too, so it starts only when its own owner wrote its current code with their own credential and belongs to the receiver's owner or to an owner the receiver's owner recorded for that exact call (see [Lent authority](../http-api.md#lent-authority)).
@@ -106,9 +101,8 @@ The deploy is refused when a rule is not met. The detail names the rule:
 | Refusal | Cause |
 |---|---|
 | `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` (refused for every HTTP verb, not only receivers), or it is granted `llm`. A new verb holds `llm` only with `llm=allow`, so leave that out; a redeploy that omits the flag keeps the stored grant, so send `llm=deny` when you turn a verb that holds `llm` into a receiver |
-| `403` `secret-not-mount` | `verify_secret` is not under the secrets mount |
-| `403` `secret-denied` | the reference does not exist or you may not read it, answered alike |
-| `403` `secret-not-bound` | the reference's `verifiers` member does not list this route and owner; the detail gives the entry to add |
+| `403` `secret-denied` | the secret does not exist or you may not read it, answered alike |
+| `403` `secret-not-bound` | the secret's `verifiers` member does not list this route and owner; the detail gives the entry to add |
 | `403` `secret-too-short` | the key is under 16 bytes, or a `standard-webhooks` value is not valid base64 |
 
 ## 3. Send a delivery
@@ -334,12 +328,12 @@ Stored bytes are not part of the account. Each object counts against its own `$o
 The host keeps a resolved key in memory for 30 seconds, and the owner's `read` permission and the `verifiers` listing are checked on every delivery. Three consequences follow.
 
 - Removing the route from `verifiers`, or taking away the owner's `read` on the secret, stops deliveries at once.
-- A key changed through the mount applies at the next delivery on every node. A key changed directly in OpenBao, behind the mount, is not used: the reference still names the earlier version, so write the new value through the mount.
+- A new value counts at the next delivery on every node, and a deleted key stops at the next delivery on every node, also when a secret of the same name is created again. A value changed directly in the backend is never used: change it at `/secrets`.
 - A delivery that needs a key while another of the same owner's keys is loading gets `503` with `Retry-After: 1`. This happens only on a cold cache and at most once per key every 30 seconds. Stripe and Slack retry it. A `github` delivery needs a redelivery.
 
 A program that embeds restactd can supply the keys itself, see [Secrets from your own store](../building-applications.md#secrets-from-your-own-store). Its answer is asked for at every delivery, and the server keeps no key.
 
-Rotate per sender, and give each route its own secret. When one reference lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, send the new value to `seal`, and update the sender. Between the two steps deliveries signed with the old value are refused.
+Rotate per sender, and give each route its own secret. When one reference lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, `PUT` the new `value`, and update the sender. Between the two steps deliveries signed with the old value are refused.
 
 ## Rules for a verify-gated verb
 

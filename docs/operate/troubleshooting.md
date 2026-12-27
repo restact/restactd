@@ -236,10 +236,10 @@ The host keeps the cache bounded with a lock file in the cache directory, and th
 Setting `RESTACT_EGRESS_ALLOW` turns on mediated outbound calls, and the host checks the surrounding configuration before it starts. Three messages, in the order you will meet them:
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset RESTACT_EGRESS_ALLOW.
+error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — a destination allowlist with nothing to splice is a misconfiguration. Set RESTACT_SECRETS_URL, register HostBuilder::secret_lookup in a program that embeds the server, or unset RESTACT_EGRESS_ALLOW.
 ```
 
-Configure the secrets mount: `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json` and `RESTACT_SECRETS_MOUNT=ws/{ws}/secrets/{name}` (or an OpenBao URL on a build with the `openbao` feature). The secrets file must be mode `0600` in a directory that is not group- or world-writable, or the host reports `fatal: cannot open RESTACT_SECRETS_URL=…`.
+Set `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json`, or an OpenBao URL on a build with the `openbao` feature. A host that still has `RESTACT_SECRETS_MOUNT` set stops with `fatal: RESTACT_SECRETS_MOUNT is no longer used`: see [Upgrade from a secrets mount](storage.md#upgrade-from-a-secrets-mount). The secrets file must be mode `0600` in a directory that is not group- or world-writable, or the host reports `fatal: cannot open RESTACT_SECRETS_URL=…`.
 
 ```text
 error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not — the host must know where connectors live before it will call through one. Set it to the positional prefix connectors are created under, e.g. 'ws/{ws}/connectors'.
@@ -259,7 +259,7 @@ Remove the loopback entry from the allowlist. `RESTACT_EGRESS_ALLOW_LOOPBACK` ex
 warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)
 ```
 
-The secrets mount is open, but the store is in-memory and `RESTACT_WEBHOOK_VERIFICATION` is unset. The replay guard has to survive a restart, so the host starts without `webhook-verification` and a deploy with `verify` is refused. Set `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, or set `RESTACT_WEBHOOK_VERIFICATION=off` if you do not want the feature and the line.
+`RESTACT_SECRETS_URL` is set, but the store is in-memory and `RESTACT_WEBHOOK_VERIFICATION` is unset. The replay guard has to survive a restart, so the host starts without `webhook-verification` and a deploy with `verify` is refused. Set `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, or set `RESTACT_WEBHOOK_VERIFICATION=off` if you do not want the feature and the line.
 
 ```text
 fatal: RESTACT_WEBHOOK_VERIFICATION needs a durable store to keep accepted deliveries across restarts: set RESTACT_WEBHOOK_VERIFICATION=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)

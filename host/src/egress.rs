@@ -825,7 +825,8 @@ pub(crate) fn decide_egress_boot(
         return EgressBoot::Fatal(
             "error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — a \
              destination allowlist with nothing to splice is a misconfiguration. \
-             Set RESTACT_SECRETS_URL, or unset RESTACT_EGRESS_ALLOW."
+             Set RESTACT_SECRETS_URL, register HostBuilder::secret_lookup in a program that \
+             embeds the server, or unset RESTACT_EGRESS_ALLOW."
                 .to_string(),
         );
     }
@@ -1319,7 +1320,10 @@ fn dispatch(
     // refusal above and inside the in-flight slot, so a resolved value's
     // lifetime is exactly the request being built.
     let (result, scrubber) = splice_request(state, &prepared, req);
-    let outcome = result.and_then(|spliced| send(cfg, &prepared, &spliced));
+    let outcome = result.and_then(|spliced| {
+        still_wanted(crate::wasm_exec::request_deadline())?;
+        send(cfg, &prepared, &spliced)
+    });
     // D7.1's backstop, applied to EVERY plane the caller can see: an
     // upstream that echoes the credential (an error page quoting the header
     // it received, a `Location` built from the request) cannot launder it
@@ -1622,6 +1626,17 @@ fn splice_request(
     let mut scrubber = Scrubber::default();
     let result = splice_request_inner(state, prepared, req, &mut scrubber);
     (result, scrubber)
+}
+
+/// A slow secret lookup can outlast the request, whose caller then has a `504`: the credential is not sent for them.
+pub(crate) fn still_wanted(deadline: Option<std::time::Instant>) -> Result<(), EgressError> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(EgressError::new(
+            "unavailable",
+            "the request's time ran out before the call was sent; rule deadline",
+        ));
+    }
+    Ok(())
 }
 
 /// D4.1-D4.3, D4.6, D7.1: the value of every reference in `secretRefs`, in declaration order, or a refusal of the
@@ -4949,6 +4964,19 @@ mod tests {
             force_tls_for_test: false,
         };
         (st, cfg, exec)
+    }
+
+    /// A lookup that outlasts the request leaves a caller who already has a `504`: no credential is sent for them.
+    #[test]
+    fn a_call_whose_request_is_over_is_not_sent() {
+        let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let over = Some(std::time::Instant::now());
+        let err = crate::wasm_exec::with_request_deadline(over, || dispatch(&st, &cfg, &alice(), &req()))
+            .expect_err("the request is over");
+        assert_eq!(err.code, "unavailable");
+        assert!(err.detail.contains("rule deadline"), "another rule refused the call");
+        assert!(listener.requests().is_empty(), "nothing was sent");
     }
 
     #[test]

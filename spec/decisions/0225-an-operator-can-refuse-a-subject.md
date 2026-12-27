@@ -201,7 +201,7 @@ To hand the person's verbs and objects to somebody else, an operator uses `/admi
 ## Residual risk
 
 1. **What a refusal does not stop.** The same person without a token or under another name; the person's ordinary verbs
-   when others run them, with those others' authority; connectors and secret slots the person owns, for whoever may use
+   when others run them, with those others' authority; connectors and secrets the person owns, for whoever may use
    them; and access the person gave to others.
 2. **A database restored from a dump brings the older list back.** The storage guide has the step that checks it.
 3. **The list does not say who changed it.** It has a time and a note. The person behind the command is in the shell or

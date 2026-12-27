@@ -76,8 +76,8 @@ A verb's return value becomes the tool result:
 - **`null`/`undefined`** (or no return at all) produces an empty body.
 - An **uncaught error** is a `422` `script-error` tool error with a fixed `detail`. The runtime's
   message and source position are in `restact_failure`, sent only to a caller who may replace the
-  verb's code. Error text also reaches the host's log, so never put secrets in it. A secret value on the secrets mount is not written by a tool: a
-  person sets it with `restact call <path>:seal -` (stdin) or over HTTP, outside your context.
+  verb's code. Error text also reaches the host's log, so never put secrets in it. No tool writes a secret: a
+  person does, with `PUT /secrets/<name>`, outside your context.
 
 ## HTTP verbs: your own status, `Location` and header fields
 
@@ -128,9 +128,9 @@ child it created in `Location`.
 ### Signed webhooks
 
 A receiver for GitHub, Stripe, Slack or a Standard Webhooks sender deploys with `verify`
-(`github`, `stripe`, `slack` or `standard-webhooks`) and `verify_secret` (a reference under
-the secrets mount whose `verifiers` member lists this route and owner; a tool can write that
-member but not the value, which a person sets with `restact call <path>:seal -` or over HTTP), plus `http: true`,
+(`github`, `stripe`, `slack` or `standard-webhooks`) and `verify_secret` (the name of
+a secret whose `verifiers` member lists this route and owner; no tool writes a secret, so a
+person sets both with `PUT /secrets/<name>`), plus `http: true`,
 an action, a concrete route and `exec: public`. A receiver may not hold `llm`: a new verb
 does not hold it unless deployed with `llm: "allow"`, but a redeploy keeps a stored grant, so
 pass `llm: "deny"` when you turn a verb that holds it into a receiver. Only on a host
