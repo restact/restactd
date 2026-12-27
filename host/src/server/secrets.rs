@@ -167,7 +167,11 @@ async fn item_answer(
             Some("policy") => ItemRead::Policy { raw },
             Some(_) => ItemRead::Access {
                 may_change: crate::server::dispatch::access_bound_admits_change(
-                    state, &principal, &delegation, None, &name,
+                    state,
+                    &principal,
+                    &delegation,
+                    None,
+                    &name,
                 ),
             },
             None => ItemRead::Secret,
@@ -261,9 +265,13 @@ fn item_query_refusal(reads: bool, facet: Option<&str>, query: &ParsedQuery) -> 
 
 enum ItemRead {
     Secret,
-    Policy { raw: bool },
+    Policy {
+        raw: bool,
+    },
     /// `may_change`: whether the credential's own bounds leave room for a write.
-    Access { may_change: bool },
+    Access {
+        may_change: bool,
+    },
 }
 
 /// One answer for an absent secret and one the caller may not read.
@@ -369,8 +377,7 @@ fn policy_shown(found: crate::executors::PolicyReadback, raw: bool) -> Response 
     let body = if raw {
         json!(record)
     } else {
-        let mut body =
-            json!({ "owner": owner, "read": record.read, "write": record.write, "delete": record.delete });
+        let mut body = json!({ "owner": owner, "read": record.read, "write": record.write, "delete": record.delete });
         if let Some(source) = source {
             body["source"] = source.into();
         }
@@ -480,7 +487,9 @@ fn connectors(member: Value) -> Result<Value, &'static str> {
     let Value::Array(entries) = member else { return Err(DETAIL) };
     let paths = entries.into_iter().map(|entry| match entry {
         Value::String(path) => {
-            Some(strip_leading_slash(path)).filter(|p| is_addressable_object_path(p)).map(Value::from).ok_or(DETAIL)
+            let path = strip_leading_slash(path);
+            // A ':' would name a verb.
+            (is_addressable_object_path(&path) && !path.contains(':')).then_some(Value::from(path)).ok_or(DETAIL)
         }
         _ => Err(DETAIL),
     });

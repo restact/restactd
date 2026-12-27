@@ -527,13 +527,6 @@ impl WasmtimeExecutor {
             object_delete_supported: true,
             site_checks: None,
             verb_cap: None,
-            // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
-            // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
-            // worker — mirrors `governed_creation` above. The backend handle
-            // itself is NOT set here (it doesn't exist until `serve()`'s boot
-            // interlock runs, after this constructor returns); see
-            // `set_secrets_backend`.
-            secrets_mount_pattern: crate::secrets::secrets_mount_pattern_from_env(),
             egress_connector_prefix: crate::egress::connector_prefix_from_env(),
             secrets_backend: None,
             secret_lookup: None,
@@ -585,22 +578,16 @@ impl WasmtimeExecutor {
         self.restore_refusal().map_or(Ok(()), Err)
     }
 
-    /// The two resolved values a worker cannot derive: the connector prefix the creating-write rule checks
-    /// and the secrets mount pattern. A worker's environment holds neither setting, so its own reads at
-    /// construction find nothing and the parent hands these over in the request.
-    pub(crate) fn worker_hand_over(&self) -> (Option<String>, Option<String>) {
-        (self.ctx.egress_connector_prefix.clone(), self.ctx.secrets_mount_pattern.clone())
+    /// The resolved connector prefix, which the creating-write rule checks. A worker's environment holds no egress
+    /// setting, so the parent hands it over in the request.
+    pub(crate) fn worker_hand_over(&self) -> Option<String> {
+        self.ctx.egress_connector_prefix.clone()
     }
 
-    /// Install what [`worker_hand_over`](Self::worker_hand_over) produced, replacing whatever the worker's own
-    /// environment yielded, so both backends decide a verb's writes the same way.
-    pub(crate) fn adopt_worker_hand_over(
-        &mut self,
-        connector_prefix: Option<String>,
-        secrets_mount_pattern: Option<String>,
-    ) {
+    /// Install what [`worker_hand_over`](Self::worker_hand_over) gave, replacing whatever the worker's own environment
+    /// yielded, so both backends decide a verb's writes the same way.
+    pub(crate) fn adopt_worker_hand_over(&mut self, connector_prefix: Option<String>) {
         self.ctx.egress_connector_prefix = connector_prefix;
-        self.ctx.secrets_mount_pattern = secrets_mount_pattern;
     }
 
     /// Rebuild the in-memory resolution index from the durable store. Each record goes

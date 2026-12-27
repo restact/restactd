@@ -1,6 +1,5 @@
 //! The webhook key cache (ADR-0161 D17): the one place a webhook verify key is resolved from the
-//! secrets mount. A key serves for 30 s; a failed or empty resolve is remembered for 5 s; a mismatch
-//! may force one refresh per reference per 5 s. Resolves run on the blocking pool, detached from the
+//! secrets backend. A key serves for 30 s; a failed or empty resolve is remembered for 5 s. Resolves run on the blocking pool, detached from the
 //! caller's future, under a four-permit bound and at most one in flight per owner, so a flood of
 //! unauthenticated deliveries cannot drive unbounded backend calls.
 
@@ -15,7 +14,7 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 /// How long a resolved key serves before the next lookup resolves again.
 const KEY_TTL: Duration = Duration::from_secs(30);
-/// How long a failed or empty resolve is remembered, and the least age of a key a mismatch may refresh.
+/// How long a failed or empty resolve is remembered.
 const NEGATIVE_TTL: Duration = Duration::from_secs(5);
 /// Backend resolves allowed at once across every owner.
 const RESOLVE_PERMITS: usize = 4;
@@ -54,25 +53,6 @@ impl KeyRefusal {
     }
 }
 
-/// The answer to a refresh after a signature mismatch.
-#[derive(Debug)]
-pub(crate) enum RefreshOutcome {
-    Refreshed(ResolvedKey),
-    Mismatch,
-    RateLimited,
-}
-
-impl RefreshOutcome {
-    #[allow(dead_code)] // the audit path names the reason
-    pub(crate) fn audit_reason(&self) -> Option<&'static str> {
-        match self {
-            RefreshOutcome::Refreshed(_) => None,
-            RefreshOutcome::Mismatch => Some("mismatch"),
-            RefreshOutcome::RateLimited => Some("rate-limited"),
-        }
-    }
-}
-
 enum Entry {
     Key(ResolvedKey),
     Negative { at: Instant },
@@ -98,20 +78,11 @@ struct Flight {
     poisoned: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Lookup,
-    Refresh,
-}
-
 #[derive(Default)]
 struct State {
     entries: HashMap<KeyId, Entry>,
     flights: HashMap<KeyId, Flight>,
     owners: HashSet<OwnerTag>,
-    /// When a refresh's resolve last failed, per reference. The attempt spends the 5 s window, so a
-    /// down backend plus forged deliveries still costs one backend call per reference per window.
-    refresh_failed: HashMap<KeyId, Instant>,
 }
 
 #[cfg(test)]
@@ -149,7 +120,6 @@ impl Inner {
         &self,
         id: &KeyId,
         owner: OwnerTag,
-        kind: Kind,
         key: Option<Arc<SecretValue>>,
         permit: Option<OwnedSemaphorePermit>,
         tx: &watch::Sender<Option<Verdict>>,
@@ -165,18 +135,8 @@ impl Inner {
             if poisoned {
                 Verdict::Retry
             } else {
-                match (&resolved, kind) {
-                    (Some(r), _) => {
-                        st.refresh_failed.remove(id);
-                        st.entries.insert(id.clone(), Entry::Key(r.clone()));
-                    }
-                    (None, Kind::Lookup) => {
-                        st.entries.insert(id.clone(), Entry::Negative { at: now });
-                    }
-                    (None, Kind::Refresh) => {
-                        st.refresh_failed.insert(id.clone(), now);
-                    }
-                }
+                let entry = resolved.as_ref().map_or(Entry::Negative { at: now }, |r| Entry::Key(r.clone()));
+                st.entries.insert(id.clone(), entry);
                 resolved.map_or(Verdict::Failed, Verdict::Key)
             }
         };
@@ -189,29 +149,16 @@ impl Inner {
 }
 
 /// Registers a flight for `id` and starts its resolve, detached from any caller.
-fn start_flight(
-    inner: &Arc<Inner>,
-    st: &mut State,
-    owner: OwnerTag,
-    id: &KeyId,
-    kind: Kind,
-    permit: Option<OwnedSemaphorePermit>,
-) -> FlightRx {
+fn start_flight(inner: &Arc<Inner>, st: &mut State, owner: OwnerTag, id: &KeyId) -> FlightRx {
     let (tx, rx) = watch::channel(None);
     st.flights.insert(id.clone(), Flight { rx: rx.clone(), poisoned: false });
     st.owners.insert(owner);
     let inner = inner.clone();
     let id = id.clone();
     tokio::spawn(async move {
-        let permit = match permit {
-            Some(p) => p,
-            None => match inner.permits.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => {
-                    inner.finish(&id, owner, kind, None, None, &tx);
-                    return;
-                }
-            },
+        let Ok(permit) = inner.permits.clone().acquire_owned().await else {
+            inner.finish(&id, owner, None, None, &tx);
+            return;
         };
         let worker = inner.clone();
         let (r, t) = (id.clone(), tx.clone());
@@ -221,12 +168,12 @@ fn start_flight(
                 Ok(Ok(Some(v))) if !v.is_empty() => Some(Arc::new(SecretValue::new(v))),
                 _ => None,
             };
-            worker.finish(&r, owner, kind, key, Some(permit), &t);
+            worker.finish(&r, owner, key, Some(permit), &t);
         })
         .await;
         if joined.is_err() {
             // A panicked or cancelled closure has already dropped the permit.
-            inner.finish(&id, owner, kind, None, None, &tx);
+            inner.finish(&id, owner, None, None, &tx);
         }
     });
     rx
@@ -270,59 +217,17 @@ impl KeyCache {
                     }
                     None => {}
                 }
-                if st.refresh_failed.get(id).is_some_and(|at| age(now, *at) < NEGATIVE_TTL) {
-                    return Err(KeyRefusal::SecretUnavailable);
-                }
                 if let Some(f) = st.flights.get(id) {
                     f.rx.clone()
                 } else if st.owners.contains(&owner) {
                     return Err(KeyRefusal::RateLimited);
                 } else {
-                    start_flight(&self.inner, &mut st, owner, id, Kind::Lookup, None)
+                    start_flight(&self.inner, &mut st, owner, id)
                 }
             };
             match wait(rx).await {
                 Verdict::Key(k) => return Ok(k),
                 Verdict::Failed => return Err(KeyRefusal::SecretUnavailable),
-                Verdict::Retry => {}
-            }
-        }
-    }
-
-    /// One forced re-resolve after a signature mismatch on the key resolved at `stale_resolved_at`.
-    /// A key under 5 s old is final (no call); a refresh takes a permit without waiting.
-    pub(crate) async fn refresh(&self, owner: OwnerTag, id: &KeyId, stale_resolved_at: Instant) -> RefreshOutcome {
-        loop {
-            let rx = {
-                let mut st = self.inner.st.lock_safe();
-                let now = self.inner.clock.now();
-                match st.entries.get(id) {
-                    Some(Entry::Key(k)) if k.resolved_at > stale_resolved_at && age(now, k.resolved_at) < KEY_TTL => {
-                        return RefreshOutcome::Refreshed(k.clone())
-                    }
-                    Some(Entry::Negative { at }) if age(now, *at) < NEGATIVE_TTL => return RefreshOutcome::Mismatch,
-                    _ => {}
-                }
-                if age(now, stale_resolved_at) <= NEGATIVE_TTL {
-                    return RefreshOutcome::Mismatch;
-                }
-                if st.refresh_failed.get(id).is_some_and(|at| age(now, *at) < NEGATIVE_TTL) {
-                    return RefreshOutcome::Mismatch;
-                }
-                if let Some(f) = st.flights.get(id) {
-                    f.rx.clone()
-                } else if st.owners.contains(&owner) {
-                    return RefreshOutcome::RateLimited;
-                } else {
-                    let Ok(permit) = self.inner.permits.clone().try_acquire_owned() else {
-                        return RefreshOutcome::RateLimited;
-                    };
-                    start_flight(&self.inner, &mut st, owner, id, Kind::Refresh, Some(permit))
-                }
-            };
-            match wait(rx).await {
-                Verdict::Key(k) => return RefreshOutcome::Refreshed(k),
-                Verdict::Failed => return RefreshOutcome::Mismatch,
                 Verdict::Retry => {}
             }
         }
@@ -335,14 +240,12 @@ impl KeyCache {
             Entry::Key(k) => age(now, k.resolved_at) < KEY_TTL,
             Entry::Negative { at } => age(now, *at) < NEGATIVE_TTL,
         });
-        st.refresh_failed.retain(|_, at| age(now, *at) < NEGATIVE_TTL);
     }
 
-    /// Forgets every version of `reference` (keys and remembered failures) after a write to the mount.
+    /// Forgets every version of `reference` (keys and remembered failures) after a write to it.
     pub(crate) fn invalidate(&self, reference: &str) {
         let mut st = self.inner.st.lock_safe();
         st.entries.retain(|id, _| id.reference != reference);
-        st.refresh_failed.retain(|id, _| id.reference != reference);
         for (_, f) in st.flights.iter_mut().filter(|(id, _)| id.reference == reference) {
             f.poisoned = true;
         }

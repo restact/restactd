@@ -147,7 +147,8 @@ impl ExecCtx {
             }
         }
         // Keyed by the record's own path, so it never equals the tag of an object of the same name.
-        let etag = self.page_token_key.object_tag(&record_key(name), &crate::canonical_json::canonical_json_map(&basis));
+        let etag =
+            self.page_token_key.object_tag(&record_key(name), &crate::canonical_json::canonical_json_map(&basis));
         SecretView { members, etag }
     }
 
@@ -189,7 +190,12 @@ impl ExecCtx {
     }
 
     /// `?meta=policy`: for the secret's own owner alone, as every change of the policy is.
-    pub(crate) fn secret_policy(&self, name: &str, principal: &Principal, raw: bool) -> Outcome<Option<PolicyReadback>> {
+    pub(crate) fn secret_policy(
+        &self,
+        name: &str,
+        principal: &Principal,
+        raw: bool,
+    ) -> Outcome<Option<PolicyReadback>> {
         self.registry.judged(|| -> Outcome<_> {
             let record = self.secret_record(name)?;
             if record.is_empty() || !owns(principal, &record) {
@@ -299,9 +305,7 @@ impl ExecCtx {
                 self.admit(SECRET_AUTHORITY, &mut at_free_name())?;
             } else {
                 let readable = self.may_write_secret(name, &stored, principal, write, met)?;
-                judge_preconditions(pre, true, &what, || {
-                    Ok(readable.then(|| self.secret_view(name, &stored).etag))
-                })?;
+                judge_preconditions(pre, true, &what, || Ok(readable.then(|| self.secret_view(name, &stored).etag)))?;
             }
 
             let in_service = stored.str_of(VERSION).map(String::from);

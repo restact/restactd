@@ -119,10 +119,6 @@ pub struct WireRequest {
     /// without the prefix a verb's create under it would skip the born-governed check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_connector_prefix: Option<String>,
-    /// The parent's resolved secrets mount pattern (ADR-0087): the worker's environment holds no secrets
-    /// setting, and without the pattern a verb could write a mount member's `value`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secrets_mount_pattern: Option<String>,
     /// Present for an HTTP entry (ADR-0161 D10): what the worker's root frame sees and the pin of the
     /// record the parent resolved. Absent for every other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1322,7 +1318,7 @@ impl ProcessExecutor {
         blob_scope: &str,
     ) -> WireRequest {
         let hook_allowance = self.inner.hook_allowances();
-        let (egress_connector_prefix, secrets_mount_pattern) = self.inner.worker_hand_over();
+        let egress_connector_prefix = self.inner.worker_hand_over();
         WireRequest {
             root: route.to_string(),
             input_b64: b64(input),
@@ -1353,7 +1349,6 @@ impl ProcessExecutor {
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
             parent_persists_history: self.inner.event_bus().persists_history(),
             egress_connector_prefix,
-            secrets_mount_pattern,
             http_entry: http.map(|r| r.wire.clone()),
             parent_pid: std::process::id(),
             confinement: self.confinement.clone(),

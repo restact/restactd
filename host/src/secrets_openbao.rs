@@ -293,10 +293,6 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             )?;
         require_status(&resp, &[200], "the boot ping")
     }
-
-    fn label(&self) -> &'static str {
-        "openbao"
-    }
 }
 
 // ---------------------------------------------------------------------------

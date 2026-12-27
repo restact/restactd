@@ -403,11 +403,7 @@ pub(crate) async fn serve(
     wexec.set_verb_cap(verb_cap);
     wexec.install_publish_default(publish_default);
     wexec.set_source_validate_wall_ms(source_validate_wall_ms);
-    // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
-    // mediated mount (D4) can reach it — a worker's own executor never gets
-    // this (`build_worker_executor` never calls it; a worker never serves the
-    // HTTP data plane, so `secret_seal`/`secret_mount_delete` are
-    // unreachable there in the first place).
+    // ADR-0087: only this process holds the backend, never a worker.
     if let Some(backend) = secrets_backend.clone() {
         if !auth_configured {
             tracing::warn!(
@@ -491,22 +487,12 @@ pub(crate) async fn serve(
     // routes are taken out here for the parent's router (the worker serves no HTTP).
     let custom_routes = builder.take_routes();
     builder.apply(&wexec);
-    // The secrets mount's `seal` (ADR-0087), pinned over what the store already indexed.
     let request_timeout_ms = env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS)
         .map_err(|e| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             BootError::refused(e)
         })?;
     wexec.set_request_deadline_ms(request_timeout_ms);
-    crate::secrets::warn_shadowed_seal(&wexec.pin_configured_secret_seal());
-    // An embedder's own verb of the reserved name would never run, so the start is refused.
-    if let Some(route) = wexec.registry().reserved_natives().first() {
-        let line = format!(
-            "fatal: the native verb {route} uses the name seal, which is reserved while RESTACT_SECRETS_MOUNT is set"
-        );
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
-        return Err(BootError::refused(line));
-    }
     // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
     let precedence_registry = wexec.registry().clone();
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
@@ -951,12 +937,6 @@ pub(crate) async fn serve(
         // source the engine's gate reads, so they can't disagree.
         governed_creation: crate::wasm_exec::governed_creation_from_env(),
         ancestry_guard: ancestry_guard.is_on(),
-        // ADR-0087 D3/D7: the secrets mount pattern, from the SAME env source
-        // the engine's `ExecCtx::secrets_mount_pattern` reads (and, transitively,
-        // whether the boot-verified backend was actually opened above) — so
-        // discovery's `secrets-management` token and the data plane's own mount
-        // check can't drift from the engine or from each other.
-        secrets_mount: crate::secrets::secrets_mount_pattern_from_env(),
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.

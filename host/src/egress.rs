@@ -800,7 +800,7 @@ pub(crate) enum EgressBoot {
 /// rows can be unit-tested without spawning a process:
 ///
 /// - `allow` unset/empty → [`EgressBoot::Absent`], whatever else is set.
-/// - `allow` set with no secrets in service, neither the mount nor an embedder's lookup → FATAL (an allowlist
+/// - `allow` set with no secrets in service, neither the server's own nor an embedder's lookup → FATAL (an allowlist
 ///   with nothing to splice is a misconfiguration; ADR-0087 D3's never-half-on
 ///   posture applied to this feature's own two halves).
 /// - `allow` set without `RESTACT_EGRESS_CONNECTOR_PREFIX` → FATAL (OQ5: the
@@ -823,10 +823,9 @@ pub(crate) fn decide_egress_boot(
     };
     if !secrets_in_service {
         return EgressBoot::Fatal(
-            "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a \
+            "error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — a \
              destination allowlist with nothing to splice is a misconfiguration. \
-             Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset \
-             RESTACT_EGRESS_ALLOW."
+             Set RESTACT_SECRETS_URL, or unset RESTACT_EGRESS_ALLOW."
                 .to_string(),
         );
     }
@@ -1002,8 +1001,7 @@ pub(crate) fn is_dns_name(h: &str) -> bool {
 }
 
 /// The declared connector prefix, or `None` when the feature does not exist —
-/// the ONE home of that both-or-neither rule for readers outside `serve()`
-/// (`secrets::secrets_mount_pattern_from_env` is the precedent it follows).
+/// the ONE home of that both-or-neither rule for readers outside `serve()`.
 ///
 /// `RESTACT_EGRESS_CONNECTOR_PREFIX` alone means nothing: D8 makes
 /// `RESTACT_EGRESS_ALLOW` the feature's on-switch, and a host with a stray
@@ -3284,7 +3282,7 @@ mod tests {
             let d = decide_egress_boot(Some("api.example.com:443"), Some(PREFIX), false, false, ceilings());
             let EgressBoot::Fatal(msg) = d else { panic!("expected fatal, got {d:?}") };
             assert!(msg.contains("RESTACT_EGRESS_ALLOW"), "{msg}");
-            assert!(msg.contains("RESTACT_SECRETS_MOUNT"), "{msg}");
+            assert!(!msg.contains("RESTACT_SECRETS_MOUNT"), "names no retired variable: {msg}");
         }
         fn allow_without_a_connector_prefix_is_fatal() {
             let d = decide_egress_boot(Some("api.example.com:443"), None, false, true, ceilings());

@@ -92,6 +92,7 @@ pub(crate) struct FaultStore {
     timeout_load: std::sync::atomic::AtomicBool,
     fail_put_deployment: std::sync::atomic::AtomicBool,
     fail_put_attrs: Mutex<HashSet<String>>,
+    lose_put_attrs: Mutex<Option<String>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
     fail_blob: Mutex<HashSet<String>>,
     fail_put_blob: Mutex<HashSet<String>>,
@@ -177,6 +178,7 @@ impl FaultStore {
             timeout_load: std::sync::atomic::AtomicBool::new(false),
             fail_put_deployment: std::sync::atomic::AtomicBool::new(false),
             fail_put_attrs: Mutex::new(HashSet::new()),
+            lose_put_attrs: Mutex::new(None),
             force_probe_bound: std::sync::atomic::AtomicBool::new(false),
             fail_blob: Mutex::new(HashSet::new()),
             fail_put_blob: Mutex::new(HashSet::new()),
@@ -338,6 +340,10 @@ impl FaultStore {
     /// Arm: `put_attrs` / `put_attrs_batch` touching `path` now return `Err` (counted by `injected()`).
     pub(crate) fn fail_put_attrs(&self, path: &str) {
         self.fail_put_attrs.lock().unwrap().insert(path.to_string());
+    }
+    /// Arm: the NEXT `put_attrs(path)` is stored and still returns `Err`, as a write whose answer was lost does.
+    pub(crate) fn lose_next_put_attrs(&self, path: &str) {
+        *self.lose_put_attrs.lock().unwrap() = Some(path.to_string());
     }
     /// Arm: `probe_foreign_descendant` now answers `BoundReached` (the check limit).
     pub(crate) fn force_probe_bound(&self) {
@@ -790,7 +796,13 @@ impl Store for FaultStore {
             return Err(io::Error::other("injected put_attrs failure"));
         }
         Self::park_if(&self.park_put_attrs, |path| path == p);
-        self.inner.put_attrs(p, a)
+        let lost = self.lose_put_attrs.lock().unwrap().take_if(|path| path == p).is_some();
+        self.inner.put_attrs(p, a)?;
+        if lost {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected lost put_attrs answer"));
+        }
+        Ok(())
     }
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
         if w.iter().any(|(p, _)| self.fail_put_attrs.lock().unwrap().contains(p)) {

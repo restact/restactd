@@ -394,25 +394,6 @@ fn flatten_query(declared: Option<&[String]>, raw: &Value) -> Result<Vec<(String
     Ok(out)
 }
 
-/// The host feature that provides the secrets mount and its `seal` action.
-const SECRETS_FEATURE: &str = "secrets-management";
-
-/// The mount's own `seal`: server code, unlike an uploaded verb that happens to share the name.
-fn is_mount_seal(verb: &restact::discovery::VerbDescriptor) -> bool {
-    verb.name == "seal" && verb.source_media_type.as_deref() == Some("application/x-native")
-}
-
-/// The object of a route whose verb name is exactly `seal`.
-pub(crate) fn seal_object(route: &str) -> Option<&str> {
-    let (object, verb) = route.rsplit_once(':')?;
-    (verb.split('/').next().map(str::trim) == Some("seal")).then_some(object)
-}
-
-/// The answer to a refused seal. Fixed text: nothing of the call is repeated.
-const SEAL_REFUSAL: &str = "This bridge does not call the secrets mount's seal action, because a secret value must \
-     not pass through a model. Nothing was sent. A person sets a secret outside the model's context, with \
-     \"restact call <path>:seal -\" (the input on stdin) or over HTTP.";
-
 /// What `reachable` says of a verify-gated verb (ADR-0161 D22).
 pub(crate) const SIGNED_DELIVERIES_ONLY: &str = "signed deliveries only";
 
@@ -425,8 +406,6 @@ pub struct Catalog {
     verbs: Vec<(usize, String, restact::discovery::VerbDescriptor)>,
     /// Whose each listed route is, for the foreign-action gate (ADR-0190).
     pub foreign: crate::mcp::foreign::ForeignIndex,
-    /// The hosts that advertise the secrets mount.
-    secrets_hosts: Vec<usize>,
 }
 
 impl Catalog {
@@ -451,29 +430,6 @@ impl Catalog {
             route,
         )
         .filter(|v| v.http_verb.is_some())
-    }
-
-    /// The one rule every verb call passes before anything is sent: the refusal when `route` may
-    /// be the mount's `seal` on `host`. An unlisted route counts, since a caller's discovery can
-    /// omit the mount's entry. A courtesy to the user, not a boundary: any bearer can POST.
-    pub fn seal_refusal(&self, host: usize, route: &str) -> Option<CallToolResult> {
-        let object = seal_object(route)?;
-        if !self.secrets_hosts.contains(&host) {
-            return None;
-        }
-        let route = format!("{}:seal", restact::route::drop_empty_segments(object));
-        let listed = || self.verbs.iter().filter(|(h, _, _)| *h == host).map(|(_, r, v)| (r.as_str(), v));
-        // Any matching mount entry wins: an upload that outranks it in the listing does not change
-        // which verb the host runs on a mount path.
-        let on_mount = restact::http_verb::find_in(listed().filter(|(_, v)| is_mount_seal(v)), &route).is_some();
-        if !on_mount && restact::http_verb::find_in(listed(), &route).is_some() {
-            return None;
-        }
-        let mut result = CallToolResult::structured_error(
-            serde_json::json!({"title": "seal is not a tool", "detail": SEAL_REFUSAL}),
-        );
-        result.content = vec![rmcp::model::ContentBlock::text(SEAL_REFUSAL)];
-        Some(result)
     }
 
     /// Resolve a route to its verb kind on the given host, the generic invokers' kind lookup (M8). The
@@ -739,14 +695,9 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
 
     let query_hosts: std::collections::HashSet<usize> =
         docs.iter().filter(|hd| hd.doc.service.has_feature(restact::host::VERB_HTTP_QUERY)).map(|hd| hd.host).collect();
-    let secrets_hosts: Vec<usize> =
-        docs.iter().filter(|hd| hd.doc.service.has_feature(SECRETS_FEATURE)).map(|hd| hd.host).collect();
     let name_entries: Vec<NameEntry<'_>> = entries
         .iter()
-        .map(|e| {
-            let hidden = e.verb.is_verify_gated() || (secrets_hosts.contains(&e.host) && is_mount_seal(e.verb));
-            NameEntry { host_name: e.host_name, route: e.route, listed: !hidden }
-        })
+        .map(|e| NameEntry { host_name: e.host_name, route: e.route, listed: !e.verb.is_verify_gated() })
         .collect();
     let final_names = assign_names(&name_entries, multi_host, &route_hash);
     let mut tools = Vec::with_capacity(entries.len());
@@ -873,7 +824,7 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     tools.extend(built_in_tools(gates, &has_feature, multi_host, &host_names));
 
     let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
-    Catalog { tools, by_name, verbs, foreign, secrets_hosts }
+    Catalog { tools, by_name, verbs, foreign }
 }
 
 /// The bridge's own tools that `gates` open, with what `has_feature` adds to them. The call-time
@@ -1739,8 +1690,8 @@ fn put_object_tool(multi_host: bool, host_names: &[&str], create_only: bool) -> 
              and any `final` declaration — properties already stored but absent from \
              `value` are left untouched. A field whose value is JSON null REMOVES that \
              property (a null for an absent property changes nothing). Creates the object (and its ownership) if it \
-             doesn't exist yet. A secret value on the secrets mount is not written by this or any tool: a \
-             person sets it with \"restact call <path>:seal -\" or over HTTP. The object's expected fields, when documented, are in the \
+             doesn't exist yet. A secret is not an object: no tool reads or writes /secrets, and a \
+             person sets a secret's value over HTTP, outside your context. The object's expected fields, when documented, are in the \
              server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
              you don't already know this object's shape."
         ),
@@ -1895,7 +1846,7 @@ pub fn parse_call_verb_args(arguments: Option<JsonObject>, tool_name: &str) -> R
         ));
     }
     // The route is judged first, and a wrong `input` is answered here: serde's message would quote
-    // it, and it may be a secret sent to a misspelled `seal` route.
+    // it, and it may hold a secret.
     let member = |name: &str| arguments.as_ref().and_then(|args| args.get(name));
     let route = match member("route").and_then(Value::as_str) {
         Some(route) => {

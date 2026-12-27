@@ -497,11 +497,10 @@ impl ExecCtx {
         Ok(kept.into_iter().zip(going).map(held).collect())
     }
 
-    /// Whether the verb `route` may take no write of its declarations but the one that opens them: its name is
-    /// reserved, or its path begins with `{…}`, where strict binding refuses the others.
+    /// Whether the verb `route` may take no write of its declarations but the one that opens them: its path
+    /// begins with `{…}`, where strict binding refuses the others.
     pub(super) fn may_take_only_opening(&self, route: &str) -> bool {
-        let (path, verb) = split_route(route);
-        self.registry.is_reserved(verb) || (!path.is_empty() && crate::registry::concrete_ancestor(route).is_none())
+        !split_route(route).0.is_empty() && crate::registry::concrete_ancestor(route).is_none()
     }
 
     /// Whether the write that opens the declarations `held` of `rec` is itself refused (ADR-0220).
@@ -710,7 +709,6 @@ impl WasmtimeExecutor {
         let (op, v) = split_route(route);
         self.ctx.registry.resolve_exact(op, v).map(|dv| crate::executors::ExactRegistration {
             policy: dv.policy.clone(),
-            code_sha: dv.source_sha256.as_ref().unwrap_or(&dv.sha256).clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
             http: dv.http.clone(),

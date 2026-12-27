@@ -244,7 +244,9 @@ fn listed_connectors(record: &Attrs) -> Result<Vec<String>, &'static str> {
     const NOT_ARRAY: &str = "`connectors` is not an array of strings";
     match record.get("connectors") {
         None => Ok(Vec::new()),
-        Some(serde_json::Value::Array(a)) => a.iter().map(|c| c.as_str().map(str::to_string).ok_or(NOT_ARRAY)).collect(),
+        Some(serde_json::Value::Array(a)) => {
+            a.iter().map(|c| c.as_str().map(str::to_string).ok_or(NOT_ARRAY)).collect()
+        }
         Some(_) => Err(NOT_ARRAY),
     }
 }

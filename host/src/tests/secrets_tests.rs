@@ -1,0 +1,570 @@
+//! Secrets at `/secrets/<name>` (ADR-0087), what a black-box check cannot reach: a backend or a store that fails part way,
+//! writes that meet, the versions the backend keeps, and where a planted value may not appear. The conformance suite has
+//! the requests and answers.
+//!
+//! The backend lives in the server process alone, so the in-process executor covers both executor modes here.
+//!
+//! One filter selects the file: cargo test -p restactd --lib secrets_tests.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+
+use crate::secret_lookup::{Refused, SecretParts, SecretRequest, SecretUse};
+use crate::store::{Attrs, MemStore, Store};
+use crate::tests::fault_store_tests::FaultStore;
+use crate::tests::grants_tests::{backends, uniq};
+use crate::tests::secrets_rig::*;
+use crate::wasm_exec::secret_records::record_key;
+
+const NAME: &str = "ws/stripe";
+
+fn get(name: &str) -> Req {
+    Req::new("GET", &format!("/secrets/{name}")).by("alice")
+}
+
+fn delete(name: &str) -> Req {
+    Req::new("DELETE", &format!("/secrets/{name}")).by("alice")
+}
+
+async fn stored(r: &Rig, name: &str, value: &str) -> R {
+    let res = send(r, secret_req(name, json!({ "value": value }))).await;
+    assert!(res.status.is_success(), "store {name}: {} {}", res.status, res.text);
+    res
+}
+
+/// The value a connector at `connector` gets of `name` when `caller` uses it.
+fn used(r: &Rig, name: &str, caller: &str, connector: &str) -> Result<Vec<u8>, Refused> {
+    let parts = SecretParts { embedder: None, backend: Some(r.vault.clone()) };
+    let read = |name: &str, principal: &crate::auth::Principal| r.exec.secrets().secret_for_use(name, principal);
+    let principal = who(caller);
+    let request = SecretRequest { name, principal: &principal, usage: SecretUse::Connector { path: connector } };
+    let source = parts.source(&read);
+    let granted = source.check(&request)?;
+    source.value(&request, &granted).map(|value| value.expose_bytes().to_vec())
+}
+
+/// The backend holds exactly the value the record names.
+fn assert_agree(r: &Rig, name: &str, what: &str) {
+    let named = record(r, name);
+    let named: Vec<String> = named.str_of("version").map(String::from).into_iter().collect();
+    assert_eq!(r.vault.versions(name), named, "{what}: the backend and the record differ");
+}
+
+/// Runs `first` until the backend call the hook holds, then `second` for a fixed window, then lets `first` go on.
+fn while_held(r: &Arc<Rig>, op: &'static str, first: Req, second: Req) -> ((StatusCode, String), (StatusCode, String)) {
+    let (reached, at_gate) = mpsc::channel();
+    let (open, gate) = mpsc::channel::<()>();
+    let (reached, gate) = (Mutex::new(Some(reached)), Mutex::new(gate));
+    r.vault.on(move |called, _, _| {
+        // Only the first such call is held.
+        if called == op {
+            if let Some(reached) = reached.lock().unwrap().take() {
+                reached.send(()).unwrap();
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            }
+        }
+        Act::Go
+    });
+    let run = |r: Arc<Rig>, q: Req| {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            let res = rt.block_on(send(&r, q));
+            (res.status, res.text)
+        })
+    };
+    let a = run(r.clone(), first);
+    at_gate.recv_timeout(Duration::from_secs(20)).expect("the first request reaches the backend");
+    let b = run(r.clone(), second);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!b.is_finished(), "the second request did not wait for the first");
+    open.send(()).unwrap();
+    let out = (a.join().unwrap(), b.join().unwrap());
+    r.vault.heal();
+    out
+}
+
+// ---- the life of a secret -------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_is_created_rotated_and_deleted_on_every_store() {
+    for b in backends() {
+        let tag = uniq("sec-life");
+        let _scratch = b.scratch(&tag);
+        let name = format!("{tag}/key");
+        let r = rig_with(Opts { store: Some(b.store.clone()), ..Opts::default() }, |_| {});
+        let made = stored(&r, &name, "one").await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", b.name);
+        let first = version(&r, &name);
+        assert_eq!(made.json, json!({"version": first, "connectors": [], "verifiers": []}), "{}", b.name);
+        let turned = stored(&r, &name, "two").await;
+        assert_eq!(turned.status, StatusCode::OK, "{}", b.name);
+        let second = version(&r, &name);
+        assert_ne!(first, second, "{}", b.name);
+        assert_ne!(made.header("etag"), turned.header("etag"), "{}", b.name);
+        assert_eq!(r.vault.value(&name, &second), Some(b"two".to_vec()), "{}", b.name);
+        assert_agree(&r, &name, b.name);
+        assert_eq!(send(&r, delete(&name)).await.status, StatusCode::NO_CONTENT, "{}", b.name);
+        assert!(r.vault.versions(&name).is_empty() && record(&r, &name).is_empty(), "{}", b.name);
+        assert_eq!(send(&r, get(&name)).await.status, StatusCode::NOT_FOUND, "{}", b.name);
+        // Something for the scratch to find.
+        stored(&r, &name, "three").await;
+    }
+}
+
+/// B1: an anchor made above a secret after it gives the anchor's owner nothing of the secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_anchor_above_a_secret_gives_its_owner_nothing() {
+    for b in backends() {
+        let tag = uniq("sec-anchor");
+        let _scratch = b.scratch(&tag);
+        let (above, name) = (format!("{tag}/team"), format!("{tag}/team/keys/stripe"));
+        let r = rig_with(Opts { store: Some(b.store.clone()), governed: true, ..Opts::default() }, |_| {});
+        let lists = json!({"value": CANARY, "connectors": [format!("{tag}/conn")]});
+        assert_eq!(send(&r, secret_req(&name, lists)).await.status, StatusCode::CREATED);
+        // Stored as another principal's, whatever the ancestor guard would answer to the request.
+        let mut anchor = Attrs::new();
+        anchor.insert("$owner".into(), "mallory".into());
+        let all = json!({"inherit": true, "read": ["owner"], "write": ["owner"], "delete": ["owner"]});
+        anchor.insert("$policy".into(), all.to_string().into());
+        r.store.put_attrs(&above, &anchor).unwrap();
+        let before = record(&r, &name);
+
+        let as_mallory = |mut q: Req| {
+            q.token = Some(crate::tests::grants_tests::token("mallory"));
+            q
+        };
+        let mut read_policy = get(&name);
+        read_policy.query = "?meta=policy";
+        let res = send(&r, as_mallory(read_policy)).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{} ?meta=policy: {}", b.name, res.text);
+        let open = json!({"$policy": {"read": ["sub:mallory"], "write": ["sub:mallory"], "delete": ["owner"]}});
+        let bind = json!({"connectors": ["mallory/conn"]});
+        for (what, body) in [("$policy", open), ("connectors", bind), ("value", json!({"value": "x"}))] {
+            let res = send(&r, as_mallory(secret_req(&name, body))).await;
+            assert!(res.status.is_client_error(), "{} {what}: {} {}", b.name, res.status, res.text);
+            assert!(!res.text.contains(CANARY));
+            assert_eq!(record(&r, &name), before, "{} {what} changed the record", b.name);
+        }
+        assert!(matches!(used(&r, &name, "mallory", &format!("{tag}/conn")), Err(Refused::Denied)), "{}", b.name);
+        // The owner of the secret keeps the last word on its policy.
+        let own = json!({"$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}});
+        assert_eq!(send(&r, secret_req(&name, own)).await.status, StatusCode::OK, "{}", b.name);
+    }
+}
+
+// ---- versions: which value serves -----------------------------------------------------------------
+
+/// B2: a value kept from before a rotation, a delete or a reset serves nobody afterwards, the next owner included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_value_serves_neither_a_rotated_a_deleted_nor_the_next_secret_of_the_name() {
+    let r = rig();
+    // The backend keeps every value, as one that restores a backup does.
+    let body = json!({"value": "old", "connectors": ["alice/conn"]});
+    send(&r, secret_req(NAME, body)).await;
+    let old = version(&r, NAME);
+    r.vault.fail("delete");
+    stored(&r, NAME, "new").await;
+    assert_eq!(r.vault.value(NAME, &old), Some(b"old".to_vec()), "the old value is still held");
+    assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"new");
+
+    // A reset discards the record and leaves both values; bob takes the name.
+    r.store.delete_attrs(&record_key(NAME)).unwrap();
+    assert!(matches!(used(&r, NAME, "alice", "alice/conn"), Err(Refused::Denied)));
+    let taken = secret_req(NAME, json!({"connectors": ["bob/conn"]})).by("bob");
+    assert_eq!(send(&r, taken).await.status, StatusCode::CREATED);
+    assert!(matches!(used(&r, NAME, "bob", "bob/conn"), Err(Refused::NoValue)), "bob gets no value of alice's");
+    store_secret(&r.exec, "bob", NAME, "bobs", &[]).unwrap();
+    assert_eq!(used(&r, NAME, "bob", "bob/conn").unwrap(), b"bobs");
+}
+
+/// A record without a `version` never resolves, even where the backend holds a value under some version of the name.
+#[test]
+fn a_record_without_a_version_never_resolves() {
+    let r = rig();
+    store_secret(&r.exec, "alice", NAME, "v", &["alice/conn"]).unwrap();
+    let mut record = record(&r, NAME);
+    record.remove("version");
+    r.store.put_attrs(&record_key(NAME), &record).unwrap();
+    let resolves = r.vault.calls("resolve");
+    assert!(matches!(used(&r, NAME, "alice", "alice/conn"), Err(Refused::NoValue)));
+    assert_eq!(r.vault.calls("resolve"), resolves, "the backend is not even asked");
+}
+
+#[test]
+fn a_connector_gets_only_a_secret_that_lists_it() {
+    let r = rig();
+    store_secret(&r.exec, "alice", NAME, "v", &["alice/conn"]).unwrap();
+    assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"v");
+    for other in ["alice/other", "alice/conn/x", "alice"] {
+        assert!(matches!(used(&r, NAME, "alice", other), Err(Refused::NotBound(_))), "{other}");
+    }
+    assert!(matches!(used(&r, NAME, "bob", "alice/conn"), Err(Refused::Denied)));
+    assert!(matches!(used(&r, "ws/absent", "bob", "alice/conn"), Err(Refused::Denied)), "absent looks the same");
+}
+
+#[tokio::test]
+async fn a_connectors_entry_that_names_a_verb_is_refused() {
+    let r = rig();
+    for entry in ["a/b:c", "a:c", "/a/b:c", "a/b:", ":c"] {
+        let res = send(&r, secret_req(NAME, json!({"value": CANARY, "connectors": ["ok/conn", entry]}))).await;
+        assert_eq!((res.status, res.code()), (StatusCode::BAD_REQUEST, "invalid-input"), "{entry}: {}", res.text);
+        assert!(!res.text.contains(CANARY) && !res.text.contains(entry), "{entry}: {}", res.text);
+    }
+    assert!(record(&r, NAME).is_empty() && r.vault.calls("put") == 0, "nothing is stored");
+}
+
+// ---- a backend or a store that fails part way -----------------------------------------------------
+
+#[tokio::test]
+async fn a_put_the_backend_refuses_leaves_the_secret_as_it_was() {
+    for act in [Act::Fail, Act::FailAfter] {
+        let r = rig();
+        let created = secret_req(NAME, json!({"value": CANARY}));
+        r.vault.on(move |op, _, _| if op == "put" { act } else { Act::Go });
+        let res = send(&r, created.clone()).await;
+        assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{}", res.text);
+        assert!(!res.text.contains(CANARY), "{}", res.text);
+        assert!(record(&r, NAME).is_empty() && r.vault.versions(NAME).is_empty(), "no half-made secret");
+
+        r.vault.heal();
+        stored(&r, NAME, "one").await;
+        let before = record(&r, NAME);
+        r.vault.on(move |op, _, _| if op == "put" { act } else { Act::Go });
+        assert_eq!(send(&r, created).await.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(record(&r, NAME), before);
+        assert_agree(&r, NAME, "a failed rotation");
+    }
+}
+
+/// T1 and H1: a value a rotation could not remove is remembered and goes with a later write or the `DELETE`.
+#[tokio::test]
+async fn an_earlier_value_a_rotation_left_is_removed_later() {
+    for by_rotation in [true, false] {
+        let r = rig();
+        stored(&r, NAME, "one").await;
+        r.vault.fail("delete");
+        for value in ["two", "three"] {
+            assert_eq!(stored(&r, NAME, value).await.status, StatusCode::OK, "the rotation itself succeeded");
+        }
+        assert_eq!(r.vault.versions(NAME).len(), 3, "both removals failed");
+        let shown = send(&r, get(NAME)).await;
+        assert_eq!(shown.json, json!({"version": version(&r, NAME), "connectors": [], "verifiers": []}));
+        r.vault.heal();
+        if by_rotation {
+            stored(&r, NAME, "four").await;
+            assert_agree(&r, NAME, "after the next rotation");
+        } else {
+            assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::NO_CONTENT);
+            assert!(r.vault.versions(NAME).is_empty(), "no older value outlives the DELETE");
+        }
+    }
+}
+
+/// H2: a record write whose answer was lost may have landed, and then its value stays.
+#[tokio::test]
+async fn a_record_write_that_landed_keeps_its_value_and_one_that_did_not_leaves_none() {
+    let store = FaultStore::new(Arc::new(MemStore::new()));
+    let r = rig_with(Opts { store: Some(store.clone()), ..Opts::default() }, |_| {});
+    let key = record_key(NAME);
+    send(&r, secret_req(NAME, json!({"value": "one", "connectors": ["alice/conn"]}))).await;
+
+    store.lose_next_put_attrs(&key);
+    let res = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.text);
+    assert_eq!(store.injected(), 1);
+    assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two", "the landed version resolves");
+
+    store.fail_put_attrs(&key);
+    let res = send(&r, secret_req(NAME, json!({"value": "three"}))).await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.text);
+    store.heal();
+    assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two", "the secret is unchanged");
+    stored(&r, NAME, "four").await;
+    assert_agree(&r, NAME, "after a later write");
+}
+
+#[tokio::test]
+async fn a_delete_the_backend_fails_for_an_earlier_version_changes_nothing_and_a_retry_completes() {
+    let r = rig();
+    send(&r, secret_req(NAME, json!({"value": "one", "connectors": ["alice/conn"]}))).await;
+    let old = version(&r, NAME);
+    r.vault.fail("delete");
+    stored(&r, NAME, "two").await;
+    let (before, stays) = (record(&r, NAME), old.clone());
+    r.vault.on(move |op, _, v| if op == "delete" && v == stays { Act::Fail } else { Act::Go });
+    let res = send(&r, delete(NAME)).await;
+    assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{}", res.text);
+    assert!(!res.text.contains(CANARY), "the backend's own text stays out: {}", res.text);
+    assert_eq!(record(&r, NAME), before, "the record is unchanged");
+    assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two", "and the secret still works");
+    r.vault.heal();
+    assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::NO_CONTENT);
+    assert!(r.vault.versions(NAME).is_empty() && record(&r, NAME).is_empty());
+}
+
+#[tokio::test]
+async fn a_delete_the_backend_fails_for_the_value_in_service_leaves_a_record_a_retry_or_a_new_value_ends() {
+    for retry in [true, false] {
+        for act in [Act::Fail, Act::FailAfter] {
+            let r = rig();
+            send(&r, secret_req(NAME, json!({"value": "one", "connectors": ["alice/conn"]}))).await;
+            r.vault.on(move |op, _, _| if op == "delete" { act } else { Act::Go });
+            assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::SERVICE_UNAVAILABLE);
+            r.vault.heal();
+            assert!(!record(&r, NAME).is_empty(), "the record stays, so the caller can finish");
+            let gone = act == Act::FailAfter;
+            assert_eq!(matches!(used(&r, NAME, "alice", "alice/conn"), Err(Refused::NoValue)), gone);
+            // A write without a value is still answered, and gives the secret no value back.
+            let res = send(&r, secret_req(NAME, json!({"verifiers": []}))).await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+            assert_eq!(matches!(used(&r, NAME, "alice", "alice/conn"), Err(Refused::NoValue)), gone);
+            if retry {
+                assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::NO_CONTENT);
+                assert!(r.vault.versions(NAME).is_empty() && record(&r, NAME).is_empty());
+            } else {
+                stored(&r, NAME, "two").await;
+                assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two");
+                assert_agree(&r, NAME, "after a new value");
+            }
+        }
+    }
+}
+
+/// The values are gone and the record's own removal fails: the retry finds nothing to remove and completes.
+#[tokio::test]
+async fn a_delete_whose_record_stays_is_finished_by_a_retry() {
+    let store = FaultStore::new(Arc::new(MemStore::new()));
+    let r = rig_with(Opts { store: Some(store.clone()), ..Opts::default() }, |_| {});
+    stored(&r, NAME, "one").await;
+    store.fail_delete_attrs(&record_key(NAME));
+    assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.vault.versions(NAME).is_empty() && !record(&r, NAME).is_empty());
+    store.heal();
+    assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(send(&r, get(NAME)).await.status, StatusCode::NOT_FOUND);
+}
+
+// ---- writes that meet -----------------------------------------------------------------------------
+
+/// T2: whichever rotation comes last, the backend holds the version the record names, and no other.
+#[test]
+fn two_rotations_at_once_leave_the_value_the_record_names() {
+    for held in ["put", "delete"] {
+        let r = Arc::new(rig());
+        store_secret(&r.exec, "alice", NAME, "one", &[]).unwrap();
+        let rotate = |value: &str| secret_req(NAME, json!({ "value": value }));
+        let (a, b) = while_held(&r, held, rotate("two"), rotate("three"));
+        assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{a:?} {b:?}");
+        assert_agree(&r, NAME, held);
+        assert_eq!(r.vault.value(NAME, &version(&r, NAME)), Some(b"three".to_vec()));
+    }
+}
+
+#[test]
+fn a_put_that_meets_a_delete_creates_the_secret_anew() {
+    let r = Arc::new(rig());
+    store_secret(&r.exec, "alice", NAME, "one", &["alice/conn"]).unwrap();
+    let (gone, made) = while_held(&r, "delete", delete(NAME), secret_req(NAME, json!({"value": "two"})));
+    assert_eq!((gone.0, made.0), (StatusCode::NO_CONTENT, StatusCode::CREATED), "{gone:?} {made:?}");
+    assert_agree(&r, NAME, "after both");
+    assert!(record(&r, NAME).get("connectors").is_none(), "nothing of the deleted secret is kept");
+}
+
+#[test]
+fn a_delete_that_meets_a_put_removes_what_the_put_stored() {
+    let r = Arc::new(rig());
+    store_secret(&r.exec, "alice", NAME, "one", &[]).unwrap();
+    let (turned, gone) = while_held(&r, "put", secret_req(NAME, json!({"value": "two"})), delete(NAME));
+    assert_eq!((turned.0, gone.0), (StatusCode::OK, StatusCode::NO_CONTENT), "{turned:?} {gone:?}");
+    assert!(r.vault.versions(NAME).is_empty() && record(&r, NAME).is_empty());
+}
+
+/// The precondition is judged on the record as it is when the write or the `DELETE` has its turn.
+#[test]
+fn if_match_is_judged_after_the_write_it_met() {
+    let tag = |r: &Rig| r.exec.secrets().secret_get(NAME, &who("alice")).unwrap().unwrap().etag;
+    let r = Arc::new(rig());
+    store_secret(&r.exec, "alice", NAME, "one", &[]).unwrap();
+    let old = tag(&r);
+    let rotate = secret_req(NAME, json!({"value": "two"}));
+    let (turned, refused) = while_held(&r, "put", rotate.clone(), delete(NAME).header("if-match", &old));
+    assert_eq!((turned.0, refused.0), (StatusCode::OK, StatusCode::PRECONDITION_FAILED), "{refused:?}");
+    assert_eq!(r.vault.value(NAME, &version(&r, NAME)), Some(b"two".to_vec()), "the answered write stands");
+
+    let current = tag(&r);
+    let (gone, refused) = while_held(&r, "delete", delete(NAME), rotate.header("if-match", &current));
+    assert_eq!((gone.0, refused.0), (StatusCode::NO_CONTENT, StatusCode::PRECONDITION_FAILED), "{refused:?}");
+    assert!(r.vault.versions(NAME).is_empty() && record(&r, NAME).is_empty(), "and nothing was created");
+}
+
+// ---- counting, reown, audit and the planted value -------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_counts_towards_its_owners_object_quota_on_every_store() {
+    for b in backends() {
+        let tag = uniq("sec-count");
+        let _scratch = b.scratch(&tag);
+        let owner = format!("{tag}-owner");
+        let r = rig_with(Opts { store: Some(b.store.clone()), ..Opts::default() }, |_| {});
+        let name = format!("{tag}/key");
+        store_secret(&r.exec, &owner, &name, "v", &[]).unwrap();
+        assert_eq!(r.store.owner_object_count(&owner).unwrap(), 1, "{}", b.name);
+        store_secret(&r.exec, &owner, &name, "w", &[]).unwrap();
+        assert_eq!(r.store.owner_object_count(&owner).unwrap(), 1, "{} after a rotation", b.name);
+        r.exec.secrets().secret_delete(&name, &who(&owner), &crate::Preconditions::default()).unwrap();
+        assert_eq!(r.store.owner_object_count(&owner).unwrap(), 0, "{} after the delete", b.name);
+        store_secret(&r.exec, &owner, &name, "x", &[]).unwrap();
+    }
+}
+
+fn captured<T>(f: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let out = tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
+        tracing::callsite::rebuild_interest_cache();
+        rt.block_on(f)
+    });
+    (out, layer.events().iter().map(|e| format!("{} {:?}", e.target, e.fields)).collect())
+}
+
+#[test]
+fn every_request_writes_one_audit_line_with_its_operation_and_outcome() {
+    let r = rig();
+    let named = |op: &str, who: &str, outcome: &str| (op.to_string(), who.to_string(), outcome.to_string());
+    let mut policy = get(NAME);
+    policy.query = "?meta=policy";
+    let mut access = get(NAME);
+    access.query = "?meta=access";
+    let mut anonymous = secret_req(NAME, json!({"value": CANARY}));
+    anonymous.token = None;
+    let cases = [
+        (secret_req(NAME, json!({"value": CANARY})), named("create", "alice", "ok")),
+        (secret_req(NAME, json!({"value": CANARY})), named("rotate", "alice", "ok")),
+        (secret_req(NAME, json!({"connectors": []})), named("update", "alice", "ok")),
+        (get(NAME), named("get", "alice", "ok")),
+        (policy, named("policy", "alice", "ok")),
+        (access, named("access", "alice", "ok")),
+        (Req::new("GET", "/secrets").by("alice"), named("list", "alice", "ok")),
+        (secret_req(NAME, json!({"value": 7})), named("put", "alice", "refused")),
+        (secret_req(NAME, json!({"value": CANARY})).by("bob"), named("put", "bob", "")),
+        (anonymous, named("put", "", "denied")),
+        (delete(NAME).by("bob"), named("delete", "bob", "not-found")),
+        (delete(NAME), named("delete", "alice", "ok")),
+        (delete(NAME), named("delete", "alice", "not-found")),
+    ];
+    for (i, (request, (op, caller, outcome))) in cases.into_iter().enumerate() {
+        let (res, events) = captured(send(&r, request));
+        let lines: Vec<&String> = events.iter().filter(|e| e.contains("secrets-audit:")).collect();
+        assert_eq!(lines.len(), 1, "case {i} ({}): {events:#?}", res.status);
+        for part in [op, caller, outcome].iter().filter(|p| !p.is_empty()) {
+            assert!(lines[0].contains(part.as_str()), "case {i}: no {part:?} in {}", lines[0]);
+        }
+        let length = format!("{}", CANARY.len());
+        assert!(!events.iter().any(|e| e.contains(CANARY)), "case {i} logs the value: {events:#?}");
+        assert!(!lines[0].contains(&length), "case {i} logs the value's length: {}", lines[0]);
+    }
+}
+
+/// A value sent in any request, accepted or refused, is in no answer, no log event, no bus event and no stored record.
+#[test]
+fn a_planted_value_is_in_no_answer_log_event_or_record() {
+    for b in backends() {
+        let tag = uniq("sec-leak");
+        let _scratch = b.scratch(&tag);
+        let name = format!("{tag}/key");
+        let r = rig_with(Opts { store: Some(b.store.clone()), ..Opts::default() }, |_| {});
+        let put = |body: Value| secret_req(&name, body);
+        let raw = |body: String| Req::new("PUT", &format!("/secrets/{name}")).by("alice").json(body);
+        let mut in_the_query = put(json!({"value": "x"}));
+        in_the_query.query = "?value=sk-canary-7Q2mZ";
+        let requests = vec![
+            put(json!({"value": CANARY, "connectors": ["alice/conn"]})),
+            put(json!({"value": CANARY})),
+            get(&name),
+            Req::new("GET", "/secrets").by("alice"),
+            put(json!({"value": [CANARY]})),
+            put(json!({"value": CANARY, "extra": 1})),
+            put(json!({"value": CANARY, "version": "1"})),
+            put(json!({"value": CANARY, "connectors": CANARY})),
+            put(json!({"value": CANARY, "connectors": [format!("{CANARY}:x")]})),
+            put(json!({"value": CANARY, "verifiers": [{"route": CANARY}]})),
+            put(json!({"value": CANARY, "$policy": CANARY})),
+            put(json!({"value": CANARY, "$owner": CANARY})),
+            put(json!({ CANARY: 1 })),
+            raw(format!("{{\"value\": \"{CANARY}\"")),
+            raw(format!("{{\"value\": \"{CANARY}\", \"value\": \"{CANARY}\"}}")),
+            raw(format!("\"{CANARY}\"")),
+            in_the_query,
+            put(json!({"value": CANARY})).header("if-match", "\"stale\""),
+            put(json!({"value": CANARY})).by("bob"),
+        ];
+        for failing in [false, true] {
+            if failing {
+                // Its error text holds the value.
+                r.vault.on(|op, _, _| if op == "put" { Act::Fail } else { Act::Go });
+            }
+            for (i, request) in requests.iter().cloned().enumerate() {
+                let (res, events) = captured(send(&r, request));
+                let what = format!("{} request {i} (failing backend: {failing}): {}", b.name, res.status);
+                assert!(!res.text.contains(CANARY), "{what}: the answer has it: {}", res.text);
+                assert!(!format!("{:?}", res.headers).contains(CANARY), "{what}: a header has it");
+                assert!(!events.iter().any(|e| e.contains(CANARY)), "{what}: a log event has it: {events:#?}");
+            }
+        }
+        r.vault.heal();
+        let kept = record(&r, &name);
+        assert!(!kept.is_empty() && !format!("{kept:?}").contains(CANARY), "{}: {kept:?}", b.name);
+        let (sent, missed) = r.exec.event_bus().replay(&name, 0, usize::MAX, usize::MAX);
+        assert!(sent.is_empty() && !missed, "{}: a secret has no events", b.name);
+        if let Some(dir) = b.dir() {
+            assert_eq!(files_holding(dir, CANARY), Vec::<std::path::PathBuf>::new(), "{}", b.name);
+        }
+    }
+}
+
+fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_holding(&path, needle));
+        } else if std::fs::read(&path).unwrap().windows(needle.len()).any(|w| w == needle.as_bytes()) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// No object route, listing or verb-facing read reaches a record.
+#[tokio::test]
+async fn a_record_is_no_object() {
+    let r = rig();
+    stored(&r, NAME, CANARY).await;
+    for path in [NAME.to_string(), record_key(NAME), format!("%40secrets/{NAME}")] {
+        for method in ["GET", "DELETE"] {
+            let res = send(&r, Req::new(method, &format!("/act/{path}")).by("alice")).await;
+            assert!(res.status.is_client_error(), "{method} /act/{path}: {} {}", res.status, res.text);
+        }
+    }
+    let listed = send(&r, Req::new("GET", "/act").by("alice")).await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert!(!listed.text.contains("stripe"), "{}", listed.text);
+    assert!(!record(&r, NAME).is_empty(), "and the DELETEs removed nothing");
+}
+
+#[tokio::test]
+async fn a_host_without_a_backend_has_no_secrets() {
+    let r = rig_with(Opts { no_secrets: true, ..Opts::default() }, |_| {});
+    for request in [get(NAME), delete(NAME), secret_req(NAME, json!({"value": CANARY})), Req::new("GET", "/secrets")] {
+        let res = send(&r, request).await;
+        assert_eq!((res.status, res.code()), (StatusCode::NOT_FOUND, "not-found"), "{}", res.text);
+        assert!(!res.text.contains(CANARY));
+    }
+}

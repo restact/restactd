@@ -106,8 +106,8 @@ pub use types::*;
 // CAS discipline directly over `ExecCtx::write_host_row` (it only ever holds
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
-use data::store_fault;
 pub(crate) use data::secret_records;
+use data::store_fault;
 pub(crate) use data::store_fault_answer;
 pub(crate) use data::store_fault_def_key;
 pub(crate) use data::BlobReadError;
@@ -524,22 +524,8 @@ pub(crate) struct ExecCtx {
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
     /// HTTP management plane only, in the parent process.
     verb_cap: Option<u64>,
-    /// ADR-0087 D3: the configured secrets mount's route PATTERN
-    /// (`RESTACT_SECRETS_MOUNT`, present only when `RESTACT_SECRETS_URL` is ALSO
-    /// set — `secrets::secrets_mount_pattern_from_env`'s both-or-neither rule).
-    /// Read from the SAME source by both the parent and a
-    /// `RESTACT_ISOLATION=process` worker (the env reaches the worker at spawn,
-    /// mirroring `governed_creation`), so the R1 verb-tier `value`/`version`
-    /// refusal (`secrets::is_mount_reserved_member`) is enforced identically
-    /// wherever a verb actually executes. `None` (the default) makes every mount
-    /// check `false` — byte-identical to before this ADR.
-    secrets_mount_pattern: Option<String>,
-    /// ADR-0087 D4: the mediated mount's backend handle. `Some` ONLY on the
-    /// executor that serves the HTTP data plane (always the PARENT — a worker
-    /// never handles a data-plane PUT/DELETE, so `build_worker_executor` never
-    /// sets this; a worker's own `ExecCtx` leaves it `None`). Wired in by
-    /// `WasmtimeExecutor::set_secrets_backend` AFTER construction, once `serve()`
-    /// has boot-verified the backend — the executor already exists by then.
+    /// The server's own secrets backend (ADR-0087). Only the server's executor has it, set by `serve()` once the
+    /// backend is verified; a worker's never does.
     secrets_backend: Option<Arc<dyn crate::secrets::SecretsBackend>>,
     /// The embedder's own secret lookup, in place of `secrets_backend`. Set as that is: only on the server's
     /// executor, never on a worker's.
@@ -553,7 +539,7 @@ pub(crate) struct ExecCtx {
     /// whether the object existed, and the create/update classification is the
     /// one the write itself makes rather than a racy pre-read. Read from the
     /// SAME env source in the parent and in a `RESTACT_ISOLATION=process` worker
-    /// (which inherits it at spawn), exactly like `secrets_mount_pattern` and
+    /// (which inherits it at spawn), exactly like
     /// `governed_creation` above, so a verb-tier create is judged identically
     /// wherever it executes.
     egress_connector_prefix: Option<String>,
@@ -642,21 +628,9 @@ impl ExecCtx {
         &self.quotas
     }
 
-    /// The configured secrets mount's route pattern (ADR-0087 D3) — the same
-    /// source `secrets_mount_pattern_from_env` populated at construction.
-    pub(crate) fn secrets_mount_pattern(&self) -> Option<&str> {
-        self.secrets_mount_pattern.as_deref()
-    }
-
     /// The mode a verb's own delete runs in (ADR-0199 D6): see [`data::CascadeMode::for_verb_delete`].
     pub(crate) fn verb_delete_mode(&self) -> CascadeMode {
         CascadeMode::for_verb_delete(self.object_binding)
-    }
-
-    /// Is `object_path` under the configured secrets mount (ADR-0087 D3)? Always
-    /// `false` when no mount is configured.
-    pub(crate) fn is_secret_mount_path(&self, object_path: &str) -> bool {
-        self.secrets_mount_pattern.as_deref().is_some_and(|pat| crate::secrets::mount_matches(pat, object_path))
     }
 
     /// Where a use of a secret gets its value: the backend `serve()` boot-verified, or the embedder's lookup. A
@@ -2338,8 +2312,8 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
 /// `Unavailable`). A refusal discards the invocation's writes and the caller receives it. These drops stay
-/// silent: by the object's `$policy` (a member list it names included), the size caps, the path depth, the
-/// secrets mount, governed creation and the connector prefix. A stored object whose governing policy cannot be
+/// silent: by the object's `$policy` (a member list it names included), the size caps, the path depth,
+/// governed creation and the connector prefix. A stored object whose governing policy cannot be
 /// resolved fails with `Unavailable`.
 fn persist_object_data_checked(
     ctx: &ExecCtx,
@@ -2426,7 +2400,7 @@ fn persist_object_data_checked(
             if !ctx.admit_delete(hold, path, &checked, principal)? {
                 return Ok(());
             }
-            ctx.object_delete_checked(path, principal, mode, checked, &mut |_| Ok(()), &mut deleted)?;
+            ctx.object_delete_checked(path, principal, mode, checked, &mut deleted)?;
         } else if let Some((anchor, missing)) = &open {
             if !commit_instance(ctx, d, principal, hold, anchor.as_deref(), missing, fresh, &mut instance_change)? {
                 return Ok(());
@@ -2592,17 +2566,6 @@ fn instance_gates(
         );
         return Ok(None);
     }
-    // ADR-0087: a bound `set` never creates a secrets-mount object. It carries no birth `$policy`, so the slot would
-    // inherit the workspace grant: a secret is born only through 'seal' or a manage-gated data-plane write.
-    if ctx.is_secret_mount_path(&d.object_path) && data::decided_as_creation(fresh) {
-        let object_path_esc = crate::egress::escape_field(&d.object_path);
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_GUEST_WASM,
-            "warning: dropped bound object.set create of '{}' (a secrets-mount object is born only through the 'seal' verb or a data-plane write)",
-            object_path_esc
-        );
-        return Ok(None);
-    }
     // Governed-tree creation admission (ADR-0062 rule 5, extended by
     // ADR-0085): if this bound `set` is creating the object under a
     // marked anchor, the runs-as-caller must be admitted by the
@@ -2669,10 +2632,8 @@ fn instance_gates(
     if let Some(s) = &stored {
         s.require_resolved()?;
     }
-    let object_vetoed = !data::decided_as_creation(fresh)
-        && stored.as_ref().is_some_and(|s| {
-            !s.allows_write(principal) || ctx.mount_own_grant_gate(&d.object_path, fresh, s, principal).is_err()
-        });
+    let object_vetoed =
+        !data::decided_as_creation(fresh) && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
     if object_vetoed {
         for name in sorted_names(&d.wrote_instance) {
             if !d.instance_attrs.contains_key(name) && !fresh.contains_key(name) {
@@ -3120,7 +3081,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // not run yet): the whole set is discarded (all-or-nothing). Every delete is
         // re-judged first, by the body the data plane's DELETE runs, against the row stored now.
         for path in &doomed {
-            match ctx.delete_checks_locked(path, principal, delete_mode, None, &mut |_| Ok(()), &departing) {
+            match ctx.delete_checks_locked(path, principal, delete_mode, None, &departing) {
                 Ok(c) => checked.push((path, c)),
                 Err(e) => {
                     delete_failed.set(true);
@@ -3224,20 +3185,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     dropped.get_or_insert(InvokeError::Trap("atomic-invocation write inadmissible".into()));
                     continue;
                 }
-                // ADR-0087 (fix round 1, F1): a buffered write never CREATES a
-                // secrets-mount object (bound `set` or foreign `set-at`): it can
-                // neither stamp the birth policy nor clear the manage gate, so the
-                // whole write set is discarded. Re-checked under the lock.
-                if ctx.is_secret_mount_path(op) && data::decided_as_creation(&merged) {
-                    let key_esc = crate::egress::escape_field(&p.key);
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: atomic-invocation commit DISCARDED ('{}' is a secrets-mount object; it is born only through the 'seal' verb or a data-plane write)",
-                        key_esc
-                    );
-                    dropped.get_or_insert(InvokeError::Trap("atomic-invocation write inadmissible".into()));
-                    continue;
-                }
                 // Creation-admission for a governed tree (ADR-0062 rule 5, extended
                 // by ADR-0085): a verb's foreign first write under a marked anchor
                 // needs the anchor's `write` policy to admit the runs-as-caller;
@@ -3251,8 +3198,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.write_policy(op, &merged, principal);
                 let (mut anchor, mut missing) = (None, Vec::new());
-                if let Err(e) = ctx
-                    .write_path_refusal(op, &authz)
+                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, &authz)
                     .and_then(|()| {
                         ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"), false)
                             .map(|g| (anchor, missing) = g)
@@ -3260,8 +3206,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     // An unresolvable policy is a store fault, answered before the grant rules in the
                     // JSON core's order and returned as such rather than as a discarded write.
                     .and_then(|()| if merged.is_empty() { Ok(()) } else { effective.require_resolved() })
-                    // Before the property rules, so the mount's own gate is never answered as one of them.
-                    .and_then(|()| ctx.mount_own_grant_gate(op, &merged, &effective, principal))
                     .and_then(|()| {
                         let judged = data::check_object_write(
                             &ctx.registry,
@@ -3442,7 +3386,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // the object's readers (limited by its read set; a tombstone fails closed), and both withhold earlier history.
         for (path, c) in &checked {
             // No cascade here: a verb's delete is refused while a verb is anchored at the object (ADR-0199 D6).
-            if let Err(e) = ctx.delete_prepare_locked(path, principal, c, &mut |_| Ok(())) {
+            if let Err(e) = ctx.delete_prepare_locked(path, principal, c) {
                 delete_failed.set(true);
                 return Err(e);
             }
@@ -3768,16 +3712,6 @@ impl HostState {
             return Ok(());
         }
         self.scope_refusal(&self.bound_write_target(name))
-    }
-
-    /// Nothing is written below a secrets mount path; a `shared` member writes no object, so it stays (restactd#2531).
-    fn bound_below_mount_refusal(&self, name: &str) -> std::result::Result<(), InvocationError> {
-        let Some(d) = self.data.as_ref() else { return Ok(()) };
-        let refused = self.ctx.below_mount_refusal(&d.object_path);
-        if refused.is_err() && self.ctx.registry.resolve_property(&d.object_path, name).is_some_and(|r| r.is_shared()) {
-            return Ok(());
-        }
-        refused.map_err(invoke_error_to_ie)
     }
 
     /// The object a write of `name` on the bound object lands on: the definition object for a `shared`-scoped member
@@ -4206,7 +4140,6 @@ impl HostState {
         self.write_refusal()?;
         refuse_unstorable(None, &name, &[&value])?;
         self.bound_scope_refusal(&name)?;
-        self.bound_below_mount_refusal(&name)?;
         if self.bound_member_closed(&name) {
             return Err(write_after_delete_refusal());
         }
@@ -4266,7 +4199,6 @@ impl HostState {
                 // (restact#262). A create is sized with the `$owner` the commit stamps (restact#295).
                 let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, Some(d), &d.object_path);
                 let mut write = Creation {
-                    held: true,
                     creates: d.pending_create,
                     recreates: self.call_stack.recreates(&d.object_path),
                     counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
@@ -4290,7 +4222,6 @@ impl HostState {
                 let staged = data::own_writes(&d.instance_attrs, &d.wrote_instance);
                 let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, Some(d), &d.object_path);
                 let write = Creation {
-                    held: true,
                     pending,
                     sized: Some(SizedRow { base: &staged, extra: Some((name.as_str(), &value)), stamps_owner: true }),
                     no_subject: check_only,
@@ -4591,7 +4522,8 @@ impl HostState {
         let ct = ctx.check_blob_input(&target, &content_type, data.len()).map_err(invoke_error_to_ie)?;
         ExecCtx::check_verb_blob_type(&ct).map_err(invoke_error_to_ie)?;
         // The delegation paths are reserved on every server, as for `set-at`.
-        ctx.write_path_refusal(&target, &crate::store::Attrs::new()).map_err(invoke_error_to_ie)?;
+        data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
+            .map_err(invoke_error_to_ie)?;
         let sha = crate::store::sha256_hex(&data);
         if bound {
             self.stage_bound_blob(&target, ct, data, sha)?;
@@ -4644,7 +4576,6 @@ impl HostState {
             own
         };
         let gate = Creation {
-            held: true,
             pending,
             blob: Some(BlobCharge { current: &d.stored_instance, len, inflight: &inflight }),
             verdict: Some(&mut d.ancestry_checked),
@@ -4660,7 +4591,6 @@ impl HostState {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
         let mut write = Creation {
-            held: true,
             creates: d.pending_create,
             recreates: cs.recreates(path),
             counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
@@ -4740,7 +4670,6 @@ impl HostState {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
         let gate = Creation {
-            held: true,
             pending: pending_creates,
             blob: Some(BlobCharge { current: &buf.stored, len, inflight: &inflight }),
             verdict: Some(&mut buf.ancestry_checked),
@@ -4749,7 +4678,6 @@ impl HostState {
         let gated = ctx.blob_write_gate(&buf.stored, None, gate, |c| ctx.hidden_answer(c, &own()));
         let checked = gated.and_then(|_| {
             let mut write = Creation {
-                held: true,
                 creates: buf.pending_create,
                 recreates: cs.recreates(path),
                 counted: leaves_set(&buf.wrote, &buf.attrs),
@@ -4794,16 +4722,11 @@ impl HostState {
         if is_reserved_property(&name) {
             return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
         }
-        // ADR-0087 R1 — see `object_set_at`'s identical check. This is the
-        // atomic-invocation buffered FOREIGN write path.
-        if crate::secrets::is_mount_reserved_member(self.ctx.secrets_mount_pattern.as_deref(), &path, &name) {
-            return Err(ie("forbidden", format!("'{name}' is reserved on the secrets mount at '{path}'")));
-        }
         let ctx = self.ctx.clone();
         {
             let mut probe = BTreeMap::new();
             probe.insert(name.clone(), value.clone());
-            if let Err(e) = ctx.write_path_refusal(&path, &probe) {
+            if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &probe) {
                 return Err(invoke_error_to_ie(e));
             }
         }
@@ -4853,7 +4776,6 @@ impl HostState {
         let authorized = if buf.stored.is_empty() {
             let mut creation = Creation {
                 incoming: Some(&incoming),
-                held: true,
                 ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
             };
             ctx.admit(AUTHORITY, &mut creation).map(drop)
@@ -4863,45 +4785,29 @@ impl HostState {
                 .and_then(|()| effective.require_resolved())
                 .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
                 .and_then(|()| {
-                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
-                        .and_then(|()| {
-                            data::check_object_write(
-                                &ctx.registry,
-                                &path,
-                                &self.principal,
-                                &buf.stored,
-                                &incoming,
-                                &effective,
-                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                            )
+                    data::check_object_write(
+                        &ctx.registry,
+                        &path,
+                        &self.principal,
+                        &buf.stored,
+                        &incoming,
+                        &effective,
+                        data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                    )
+                    // The same shaping the direct write applies: a non-reader is
+                    // answered as the same write is at an empty path.
+                    .map_err(|e| {
+                        ctx.hide_unreadable(&effective, &buf.attrs, &self.principal, e, || {
+                            let hidden = Creation {
+                                incoming: Some(&incoming),
+                                pending: pending_creates,
+                                no_subject: check_only,
+                                verdict: Some(&mut buf.ancestry_checked),
+                                ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+                            };
+                            ctx.hidden_answer(hidden, &data::own_writes(&buf.attrs, &buf.wrote))
                         })
-                        // The same shaping the direct write applies: a non-reader is
-                        // answered as the same write is at an empty path.
-                        .map_err(|e| {
-                            ctx.hide_unreadable(&effective, &buf.attrs, &self.principal, e, || {
-                                let hidden = Creation {
-                                    incoming: Some(&incoming),
-                                    held: true,
-                                    pending: pending_creates,
-                                    no_subject: check_only,
-                                    verdict: Some(&mut buf.ancestry_checked),
-                                    ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
-                                };
-                                ctx.hidden_answer(hidden, &data::own_writes(&buf.attrs, &buf.wrote))
-                            })
-                        })
-                })
-                // ADR-0087: a buffered foreign `set-at` never CREATES a secrets-mount object, a stored one
-                // with neither `$owner` nor `$policy` included. After the authorization gates, so a caller
-                // refused those is answered by them.
-                .and_then(|()| {
-                    if ctx.is_secret_mount_path(&path) && data::decided_as_creation(&buf.attrs) {
-                        Err(InvokeError::Forbidden(format!(
-                            "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
-                        )))
-                    } else {
-                        Ok(())
-                    }
+                    })
                 })
         };
         // ADR-0042: after the write's authority and before `final`.
@@ -4919,7 +4825,6 @@ impl HostState {
             // At the call, after the authorization gates; sized with the `$owner` a create stamps (restact#295).
             .and_then(|()| {
                 let mut write = Creation {
-                    held: true,
                     creates: buf.pending_create,
                     recreates,
                     counted: leaves_set(&buf.wrote, &buf.attrs),
@@ -4956,13 +4861,10 @@ impl HostState {
         if is_reserved_property(&name) {
             return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
         }
-        if crate::secrets::is_mount_reserved_member(self.ctx.secrets_mount_pattern.as_deref(), &path, &name) {
-            return Err(ie("forbidden", format!("'{name}' is reserved on the secrets mount at '{path}'")));
-        }
         let ctx = self.ctx.clone();
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), serde_json::Value::from(String::new()));
-        if let Err(e) = ctx.write_path_refusal(&path, &incoming) {
+        if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &incoming) {
             return Err(invoke_error_to_ie(e));
         }
         let d = match self.data.as_mut() {
@@ -5015,17 +4917,15 @@ impl HostState {
                 .check_creation_gate(&path, &buf.stored, &self.principal, false)
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
-                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal).and_then(|()| {
-                        data::check_object_write(
-                            &ctx.registry,
-                            &path,
-                            &self.principal,
-                            &buf.stored,
-                            &incoming,
-                            &effective,
-                            data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                        )
-                    })
+                    data::check_object_write(
+                        &ctx.registry,
+                        &path,
+                        &self.principal,
+                        &buf.stored,
+                        &incoming,
+                        &effective,
+                        data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                    )
                 })
                 .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, true, e));
             // ADR-0042: after the removal's authority and before `final`, told to a non-reader too.
@@ -5074,12 +4974,6 @@ fn removal_after_delete_refusal() -> InvocationError {
     ie("not-found", "object not found".into())
 }
 
-/// No verb deletes an object in a secrets mount, whose delete purges a backend value. Judged from the path alone,
-/// so an existing and a free mount path answer alike.
-fn mount_delete_refusal() -> InvocationError {
-    ie("forbidden", "an object in the secrets mount is not deleted by a verb".into())
-}
-
 /// A bound delete the commit refuses fails the invocation, and the frame's other bound writes are not committed.
 /// A target that is gone by then (deleted by another writer, or no longer readable) is a conflict, not a verb `not-found`.
 fn commit_time_not_found() -> InvokeError {
@@ -5098,7 +4992,7 @@ fn check_bound_delete(
 ) -> std::result::Result<data::DeleteChecked, InvokeError> {
     data::refuse_unaddressable_delete(&d.object_path)?;
     let (mode, departing) = (ctx.verb_delete_mode(), Default::default());
-    ctx.delete_checks_locked(&d.object_path, principal, mode, None, &mut |_| Ok(()), &departing).map_err(|e| match e {
+    ctx.delete_checks_locked(&d.object_path, principal, mode, None, &departing).map_err(|e| match e {
         InvokeError::NotFound => commit_time_not_found(),
         other => other,
     })
@@ -5125,14 +5019,11 @@ impl HostState {
         self.refuse_past_wall()
     }
 
-    /// The refusals decided from the path alone: a reserved delegation path (the data plane answers it as absent and
-    /// every other verb write refuses it) and a path in a secrets mount.
+    /// The refusal decided from the path alone: a reserved delegation path, which the data plane answers as absent and
+    /// every other verb write refuses.
     fn delete_path_refusal(&self, path: &str) -> std::result::Result<(), InvocationError> {
         data::write_stateless_refusal(&self.ctx.registry, path, &crate::store::Attrs::new())
             .map_err(invoke_error_to_ie)?;
-        if self.ctx.is_secret_mount_path(path) {
-            return Err(mount_delete_refusal());
-        }
         Ok(())
     }
 
@@ -5302,11 +5193,12 @@ impl HostState {
         if self.path_closed(&target) {
             return Err(removal_after_delete_refusal());
         }
-        // The refusals `set-bytes` meets before any store access (a secrets-mount path, the reserved delegation
+        // The refusals `set-bytes` meets before any store access (the reserved delegation
         // paths), so an absent and a held path answer alike and a removal never probes them.
         let ctx = self.ctx.clone();
         ctx.check_blob_input(&target, "", 0).map_err(invoke_error_to_ie)?;
-        ctx.write_path_refusal(&target, &crate::store::Attrs::new()).map_err(invoke_error_to_ie)?;
+        data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
+            .map_err(invoke_error_to_ie)?;
         if bound {
             return self.remove_bound_bytes();
         }
@@ -5525,7 +5417,6 @@ impl rest_act::plugin::object::Host for HostState {
         }
         // Before the stateful step 4 below, so a target outside the scope answers alike whether or not it exists.
         self.bound_scope_refusal(&name)?;
-        self.bound_below_mount_refusal(&name)?;
         if self.bound_member_closed(&name) {
             return Err(removal_after_delete_refusal());
         }
@@ -5534,16 +5425,6 @@ impl rest_act::plugin::object::Host for HostState {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
-            if crate::secrets::is_mount_reserved_member(
-                this.ctx.secrets_mount_pattern.as_deref(),
-                &d.object_path,
-                &name,
-            ) {
-                return Err(ie(
-                    "forbidden",
-                    format!("'{name}' is reserved on the secrets mount at '{}'", d.object_path),
-                ));
-            }
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
             let own_shared = this
@@ -6624,7 +6505,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::VerbFailed(failure) => ie(failure.code(), failure.detail().to_string()),
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in
-        // `buffer_foreign_set`; ADR-0087's mount backend outage is HTTP-only.
+        // `buffer_foreign_set`.
         InvokeError::Unavailable(m) | InvokeError::Superseded(m) => ie("unavailable", m),
         InvokeError::Busy { detail, .. } => ie("unavailable", detail),
         InvokeError::Internal(m) => ie("internal", m),
@@ -7364,14 +7245,7 @@ pub(crate) fn resolve_route_def(
     if !object_path.is_empty() && !is_addressable_object_path(object_path) {
         return Err(InvokeError::NotFound);
     }
-    registry.resolve_def_route(object_path, verb).ok_or_else(|| {
-        // Under a reserved name `not-found` is the answer, so it says nothing of what is stored.
-        if registry.is_reserved(verb) {
-            InvokeError::NotFound
-        } else {
-            InvokeError::VerbNotDeployed
-        }
-    })
+    registry.resolve_def_route(object_path, verb).ok_or(InvokeError::VerbNotDeployed)
 }
 
 /// `restact_code` grammar: a stable lower-kebab-case token (ASCII letters a-z, digits, single
@@ -11112,9 +10986,6 @@ mod refused_owner_tests;
 
 #[cfg(test)]
 mod write_scope_site_tests;
-
-#[cfg(test)]
-mod below_slot_site_tests;
 
 #[cfg(test)]
 mod blob_repair_site_tests;

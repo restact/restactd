@@ -214,13 +214,6 @@ pub(crate) struct AppState {
     /// computed once by `serve()`, mirrored on the executor and handed to isolation workers. Drives the
     /// `ancestor-creation-guard` discovery token, so the advert cannot drift from the behaviour.
     pub(crate) ancestry_guard: bool,
-    /// The configured secrets mount's route PATTERN (ADR-0087 D3), or `None`
-    /// when the feature does not exist (the default). Captured ONCE at
-    /// construction from the SAME source (`secrets::secrets_mount_pattern_from_env`)
-    /// the engine's `ExecCtx::secrets_mount_pattern` reads, so the discovery
-    /// `secrets-management` token (D7) and the data plane's own mount check
-    /// (`data_plane.rs`) can't drift from each other or from the engine.
-    pub(crate) secrets_mount: Option<String>,
     /// Registered schedules + topic subscriptions (ADR-0045): the live registry
     /// the firing loops consult, persistence (`registrations.json`), and the
     /// env-configured bounds.

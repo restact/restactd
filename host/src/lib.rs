@@ -138,28 +138,13 @@ mod quota;
 mod registrations;
 mod registry;
 mod request;
-// The `SecretsBackend` trait + file backend (ADR-0087 D1/D2/D4): `put`/`delete`/
-// `ping`/`label` are live production callers now (the mediated mount,
-// `wasm_exec::data`'s `secret_seal`/`secret_mount_delete`).
-// `meta`/`resolve` stay genuinely uncalled in production — `resolve()` is
-// host-internal-only for the future egress ADR's point-of-use resolution (no
-// caller exists at this rev, by design), and `meta()` has no caller because the
-// mediation reads the reference's OWN persisted metadata (`version`/
-// `$create_time`/`$update_time`) rather than round-tripping the backend for it.
-// Non-test code is exercised by `secrets::tests` and the D2b conformance suite
-// either way.
 mod secret_lookup;
-#[allow(dead_code)]
 mod secrets;
 
 // The OpenBao adapter (ADR-0087 D2, tranche b): compiled only under the
 // `openbao` Cargo feature (the `postgres`/`mod pg` precedent just above), so a
-// default build's dependency graph and binary are unchanged. Same `dead_code`
-// posture as `secrets` above — `put`/`resolve`/etc. gain a real caller once the
-// mediated mount (D4, tranche c) lands; today it's reached only via
-// `secrets::open_secrets_backend_from_env`'s boot-time construct-then-`ping()`.
+// default build's dependency graph and binary are unchanged.
 #[cfg(feature = "openbao")]
-#[allow(dead_code)]
 mod secrets_openbao;
 mod shared_state;
 mod store;
@@ -383,7 +368,10 @@ impl HostBuilder {
         // A route at or under `/act` would shadow the object plane. It is recorded
         // here and the host refuses to start (see `check_routes`), so a dropped
         // route's path never silently becomes an ordinary object path.
-        if ["/act", "/secrets"].iter().any(|own| path.strip_prefix(own).is_some_and(|r| r.is_empty() || r.starts_with('/'))) {
+        if ["/act", "/secrets"]
+            .iter()
+            .any(|own| path.strip_prefix(own).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+        {
             self.rejected_routes.push(path);
             return self;
         }
@@ -457,11 +445,9 @@ impl HostBuilder {
     pub(crate) fn checked_secret_lookup(&self, built_in: bool) -> Result<Option<Arc<dyn SecretLookup>>, String> {
         match self.secret_lookups.as_slice() {
             [] => Ok(None),
-            [_] if built_in => {
-                Err("a secret lookup is registered and RESTACT_SECRETS_URL is \
+            [_] if built_in => Err("a secret lookup is registered and RESTACT_SECRETS_URL is \
                  set; a server takes its secrets from one of the two"
-                    .into())
-            }
+                .into()),
             [one] => Ok(Some(one.clone())),
             _ => Err("secret_lookup was called more than once; a server has one lookup".into()),
         }

@@ -378,26 +378,11 @@ mod inherited_matcher_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
-/// restactd#2531: nothing is written below a secrets mount path.
-#[cfg(test)]
-pub(crate) mod below_slot_tests;
 // restactd#2329: a creation holds its missing parents against their creation.
 #[cfg(test)]
 pub(crate) mod creation_parent_lock_tests;
 #[cfg(test)]
 pub(crate) mod ijson_tests;
-#[cfg(test)]
-pub(crate) mod secret_seal_authz_tests;
-#[cfg(test)]
-pub(crate) mod secret_seal_registry_tests;
-#[cfg(test)]
-pub(crate) mod secret_seal_reserved_tests;
-#[cfg(test)]
-pub(crate) mod secret_seal_tests;
-#[cfg(test)]
-pub(crate) mod secret_slot_grant_tests;
-#[cfg(test)]
-pub(crate) mod secret_slot_path_tests;
 // ADR-0149: a deploy under an accessor name carries the accessor-name notice.
 #[cfg(test)]
 pub(crate) mod accessor_name_warning_tests;
@@ -627,8 +612,6 @@ pub(crate) mod link_at_deploy_tests;
 /// restactd#1816: a worker's restore reads no deployed code it does not run; every writer records the kind.
 #[cfg(test)]
 pub(crate) mod restore_blob_read_tests;
-#[cfg(test)]
-pub(crate) mod secret_mount_lock_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]
 pub(crate) mod stack_overflow_tests;
@@ -789,3 +772,8 @@ mod policy_write_graph_tests;
 #[cfg(test)]
 mod read_resolver_tests;
 mod registration_allow_tests;
+/// Secrets at /secrets/<name> (ADR-0087).
+#[cfg(test)]
+pub(crate) mod secrets_rig;
+#[cfg(test)]
+pub(crate) mod secrets_tests;

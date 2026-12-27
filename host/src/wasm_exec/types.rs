@@ -929,8 +929,7 @@ pub enum InvokeError {
     /// the host's own resolution; a verb that ran never passes it up (`invoke_core` answers it
     /// `not-found`).
     VerbNotDeployed,
-    /// A request the host refuses as malformed with the data plane's own `400 invalid-input` (a body
-    /// the secrets mount cannot take). Minted by the host in the parent only.
+    /// A request the host refuses as malformed with the data plane's own `400 invalid-input`. Minted by the host in the parent only.
     BadRequest(String),
     /// A query parameter the call may not carry (restactd#2206): `400 invalid-input` whose problem names
     /// `parameter` as its source. Minted by the host in the parent only; it never crosses the worker wire.
@@ -973,9 +972,8 @@ pub enum InvokeError {
     Remote { status: u16, code: String, detail: String, over_limit: bool },
     /// The guest trapped, or instantiation failed.
     Trap(String),
-    /// ADR-0087 R5: a mediated secrets-mount operation could not reach its
-    /// configured backend at runtime → `503`, never a fallback to storing the
-    /// value. Carries the operation + secret NAME only — never material.
+    /// Something the call needs could not be reached or read (the store, the secrets backend): `503`. The text
+    /// never carries a secret's value or a backend's own words.
     Unavailable(String),
     /// The host cannot serve the call right now (a compile it needs is waiting on load, or a property's declaration
     /// changed under it) → `503` with `Retry-After: retry_after_secs`.

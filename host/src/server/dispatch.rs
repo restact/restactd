@@ -409,9 +409,6 @@ async fn handle_act_inner(
                 headers.get("traceparent").and_then(|v| v.to_str().ok()),
                 !principal.is_anonymous(),
             );
-            // Below a secrets mount path the path alone refuses a write, so no other reading of the body answers
-            // first (restactd#2531).
-            let below_mount = crate::secrets::is_below_mount_path(&state, &path);
             // A JSON body that repeats a member name is refused after authentication
             // (an anonymous mutation is a 401 first, body unparsed) and before any
             // authority or lookup decision.
@@ -419,8 +416,7 @@ async fn handle_act_inner(
                 if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                     return resp;
                 }
-                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path).filter(|_| !below_mount)
-                {
+                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path) {
                     return resp;
                 }
             }
@@ -585,18 +581,7 @@ async fn handle_act_inner(
             // accessor is VERB invocation, which is refused for a sub-token
             // unconditionally — an in-scope GET always falls through to the raw
             // stored-representation read below instead.
-            //
-            // NEVER on a secrets-mount path, for any method (ADR-0087 D4/R1): no
-            // guest holds a slot's value and the visible surface is the native one,
-            // so an accessor deployed at the slot pattern or at an ancestor is not
-            // consulted and the data plane serves the request.
-            // Nor may an accessor receive a body sent below a slot.
-            let unwritable = below_mount && matches!(method, Method::PUT | Method::PATCH | Method::POST);
-            if state.accessor_dispatch
-                && principal.sub_scope.is_none()
-                && !crate::secrets::is_mount_path(&state, &path)
-                && !unwritable
-            {
+            if state.accessor_dispatch && principal.sub_scope.is_none() {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
                     // DEPLOYED (ancestry walk) handles the request (ADR-0031/ADR-0037).
@@ -767,7 +752,7 @@ async fn handle_act_inner(
             // A repeated Content-Type is read first-wins by `HeaderMap::get`, so a filter
             // keyed on the last or joined value would see a different type than the host
             // acts on (#660). Refuse it here, after the same auth/M3/accessor steps.
-            if method == Method::PUT && !below_mount && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
+            if method == Method::PUT && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
                 let resp = problem(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "invalid-input",
@@ -792,7 +777,7 @@ async fn handle_act_inner(
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 crate::wasm_exec::with_request_deadline(deadline.map(|d| d.0), || {
                     delegation::with_request_actor(actor, || {
-                        data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
+                        data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, origin)
                     })
                 })
             })
@@ -828,9 +813,8 @@ async fn handle_act_inner(
     // resolution.
     telemetry::decide_graft(headers.get("traceparent").and_then(|v| v.to_str().ok()), !principal.is_anonymous());
     // ADR-0052: a write at a native verb's route, or one that would override it, is refused here, before the
-    // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota. It reads the
-    // store only for a `props` write that may open a closed rule under a reserved name. An anonymous caller on an
-    // authenticated host is 401 first, as everywhere.
+    // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota. An anonymous
+    // caller on an authenticated host is 401 first, as everywhere.
     if let Some(prop) = property.as_deref() {
         if let Some(resp) =
             management::native_property_refusal(&state, &principal, deleg.is_some(), &route, prop, &method)
@@ -842,27 +826,7 @@ async fn handle_act_inner(
             {
                 return r;
             }
-            // A write that only opens the closed rules of a reserved-name verb the caller can remove goes on.
-            let opens = prop == "props"
-                && method == Method::PUT
-                && management::may_open_under_reserved_name(&state, &route)
-                && {
-                    // ADR-0175: the permit is taken before the hop.
-                    let permit = match state.acquire_read(&principal, &route).await {
-                        Ok(p) => p,
-                        Err(resp) => return resp,
-                    };
-                    let (st, who, at, sent) = (state.clone(), principal.clone(), route.clone(), body.clone());
-                    let delegated = deleg.is_some();
-                    invoke::run_blocking_read(permit, move || {
-                        management::opens_reserved_verb(&st, &who, delegated, &at, &sent)
-                    })
-                    .await
-                    .unwrap_or(false)
-                };
-            if !opens {
-                return resp;
-            }
+            return resp;
         }
     }
     // A JSON body that repeats a member name is refused after authentication (an
@@ -902,14 +866,6 @@ async fn handle_act_inner(
     if let Some(resp) = delegation::deny_change(&deleg, &method, &route) {
         return resp;
     }
-    // The name is reserved and this is not the mount: no input is read and nothing is stored, only the
-    // access log's line is written (ADR-0087).
-    if property.is_none() && registry::is_reserved_name(state.secrets_mount.is_some(), verb) {
-        let resp = problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), &route);
-        log_invocation_access(method.as_str(), &route, principal.label(), resp.status());
-        return resp;
-    }
-
     // The 405 sites below (a wrong-method invocation, a method the property does
     // not support) all get the OPTIONS method set as `Allow`.
     let allow_prop = property.clone();

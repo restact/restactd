@@ -112,8 +112,6 @@ pub(crate) fn data_plane_op(
     body: Bytes,
     pre: Preconditions,
     content_type: Option<String>,
-    // No arm reads it: a delegated token's secret write is refused at `seal`.
-    _delegated: bool,
     origin: crate::ancestry_guard::CreateOrigin,
 ) -> Response {
     // The bare-object path must be a client-addressable object — not empty and
@@ -132,12 +130,6 @@ pub(crate) fn data_plane_op(
     {
         return problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at /act/{object_path}"), object_path);
     }
-    // ADR-0087 D4: is `object_path` under the configured secrets mount? `None`
-    // (the feature not configured, the default) makes this always `false` —
-    // byte-identical to before this ADR. Computed once here since both PUT
-    // (create/rotate + the reserved-member refusals) and DELETE (purge-before-
-    // reference) branch on it.
-    let mount_match = crate::secrets::is_mount_path(state, object_path);
     if let Some(e) = state.exec.restore_refusal() {
         return invoke_error_to_problem(object_path, e);
     }
@@ -262,25 +254,6 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::PUT => {
-            // Nothing is written below a mount path (restactd#2531): the path alone decides, ahead of every check on
-            // the body. Only the query refusal answers first.
-            if crate::secrets::is_below_mount_path(state, object_path) {
-                let query = pre.refused_parameter.as_ref().and_then(|_| pre.refusal());
-                let below = || InvokeError::BadRequest(crate::secrets::BELOW_MOUNT_REFUSAL.into());
-                return write_error_to_problem(object_path, query.unwrap_or_else(below));
-            }
-            // ADR-0087: a slot on the mount must be nameable in a connector's `secretRefs`;
-            // any other path is refused before a body is read, anything is created or a
-            // backend is asked. The check reads the path alone, so it answers alike whether or
-            // not the slot exists.
-            if mount_match && !crate::egress::valid_object_path(object_path) {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    "a secrets mount path must be printable ASCII with no space or any of ':?#%\\', and no empty, '.' or '..' segment".into(),
-                    object_path,
-                );
-            }
             // A blank or malformed media type (`Content-Type:`, `;charset=...`, a comma-joined
             // list, `x+json`) is no type.
             // A control character (a tab is legal in a field value) passes through to the blob
@@ -313,17 +286,6 @@ pub(crate) fn data_plane_op(
             // is stored as a queryable JSON noun, not an opaque blob (review M6).
             let is_binary =
                 !body.is_empty() && content_type.as_deref().map(|c| !is_json_media_type(c)).unwrap_or(false);
-            // ADR-0087 R1: a non-JSON (blob) PUT on a mount path is refused — a
-            // blob is content-addressed stored bytes, i.e. a persisted value,
-            // exactly what this mount exists to prevent.
-            if is_binary && mount_match {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    "a binary (non-JSON) PUT is refused on a secrets mount path".into(),
-                    object_path,
-                );
-            }
             if is_binary {
                 let tenant = principal.label();
                 // The fuel/calls quota as for a JSON PUT. The stored-bytes quota
@@ -368,30 +330,6 @@ pub(crate) fn data_plane_op(
                     object_path,
                 );
             };
-            // ADR-0087 D4/R1: on a mount path, `version` is mediation-owned and
-            // NEVER caller-writable — on every PUT, whatever else its body carries.
-            // Checked before ANYTHING else on a mount path so a client can never
-            // observe a partial merge of it.
-            if mount_match && obj.contains_key("version") {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    "'version' is mediation-owned on a secrets mount and cannot be set directly".into(),
-                    object_path,
-                );
-            }
-            // ADR-0087 R1: a value enters a secrets mount through `seal` alone. Every other member is an ordinary object
-            // write (a grant's `$policy` among them).
-            if mount_match && obj.contains_key("value") {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    format!(
-                        "a secret value is not written with PUT on a secrets mount; send it to the 'seal' verb: POST /act/{object_path}:seal"
-                    ),
-                    object_path,
-                );
-            }
             // Shared with every other write door (ADR-0193 D15).
             let Members { incoming, removals } = match check_members(obj, object_path, state.policy_inheritance) {
                 Ok(m) => m,
@@ -589,15 +527,13 @@ pub(crate) fn meta_op(
             Err(e @ InvokeError::Forbidden(_)) => invoke_error_to_problem(object_path, e),
             Err(e) => read_fault_problem(object_path, e),
             Ok(Some(a)) => {
-                // Below a mount path nothing is written; a delete still is.
-                let may_write = may_change && !crate::secrets::is_below_mount_path(state, object_path);
                 let mut resp = json_response(
                     StatusCode::OK,
                     serde_json::json!({
                         "read": a.read,
-                        "write": a.write && may_write,
+                        "write": a.write && may_change,
                         "delete": a.delete && may_change,
-                        "manage": a.manage && may_write,
+                        "manage": a.manage && may_change,
                     }),
                 );
                 // The answer depends on the credential, its grant and the scope, none of which an
@@ -668,9 +604,7 @@ pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Re
 /// data plane's `405` carries as `Allow` (RFC 9110 15.5.6). `Err` where a method would be left out on a look-up
 /// that does not count.
 pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Result<Vec<&'static str>, Box<Response>> {
-    let accessors = state.accessor_dispatch
-        && !crate::secrets::is_mount_path(state, object_path)
-        && !crate::secrets::is_below_mount_path(state, object_path);
+    let accessors = state.accessor_dispatch;
     let note = crate::invoke::lookup_note(state);
     let resolves = |verb: &str| accessors && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some();
     let mut methods: Vec<&'static str> = vec!["GET", "HEAD"];
