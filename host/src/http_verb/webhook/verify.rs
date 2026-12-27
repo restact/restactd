@@ -8,6 +8,7 @@
 use super::keys::{KeyCache, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
 use super::schemes::{self, Parsed, Reason, Scheme};
 use crate::quota::QuotaClock;
+use crate::secret_lookup::{self, SecretLookup, SecretRequest, SecretSource, SecretUse};
 use crate::sync::LockExt;
 use crate::webhook_replay::{FullScope, ReplayId, Retention, HOST_CAP_VAR, OWNER_CAP_VAR};
 use axum::body::Bytes;
@@ -127,36 +128,61 @@ pub(crate) fn parse_fields(
     schemes::parse(scheme, headers.unwrap_or(&empty), now_secs).map_err(|r| signature_invalid(r.as_str(), r.as_str()))
 }
 
-/// The entries a reference's `verifiers` member lists, as `(route, owner)`.
-type Listed = Vec<(String, String)>;
-
-/// Step 5 up to the key: the owner is still who accepted the deliveries, the reference is a canonical
-/// path under the mount, the owner may read it and its `verifiers` member lists this route and owner.
-/// `read` is the owner's own read of the reference, so a reference it cannot read answers as an absent one.
-/// Its `Err` is a store fault.
-pub(crate) fn check_reference<E>(
-    mount: Option<&str>,
-    decl: &crate::http_verb::VerifyDecl,
-    route: &str,
-    owner: &str,
-    read: impl FnOnce(&str) -> Result<Option<crate::store::Attrs>, E>,
-) -> Result<(), Refused> {
+/// Step 5, first: the owner is still who accepted the deliveries.
+pub(crate) fn check_accepted_by(decl: &crate::http_verb::VerifyDecl, owner: &str) -> Result<(), Refused> {
     if decl.accepted_by != owner {
         return Err(unavailable("owner-changed"));
     }
-    let reference = decl.secret.as_str();
-    let canonical = reference.split('/').all(|seg| !seg.is_empty());
-    if !canonical || !mount.is_some_and(|m| crate::secrets::mount_matches(m, reference)) {
-        return Err(unavailable("not-bound"));
-    }
-    let read = read(reference).map_err(|_| unavailable("secret-unavailable"))?;
-    let Some(record) = read else { return Err(unavailable("secret-denied")) };
-    let listed: Listed = crate::http_verb::verify_deploy::listed(&record).unwrap_or_default();
-    let route = crate::registry::canonical_route(route);
-    if !listed.iter().any(|(r, o)| crate::registry::canonical_route(r) == route && o == owner) {
-        return Err(unavailable("not-bound"));
-    }
     Ok(())
+}
+
+/// Step 5 up to the key, for the server's own secrets: the owner may read the reference and its `verifiers` member lists
+/// this route and owner. A reference the owner cannot read answers as an absent one.
+pub(crate) fn check_reference(
+    source: &SecretSource<'_>,
+    decl: &crate::http_verb::VerifyDecl,
+    route: &str,
+    owner: &str,
+) -> Result<(), Refused> {
+    let route = crate::registry::canonical_route(route);
+    let principal = crate::wasm_exec::registrant_principal(owner);
+    source.check(&delivery_request(decl, &route, owner, &principal)).map(|_| ()).map_err(lookup_refused)
+}
+
+/// Step 5's key from an embedder's lookup. It is asked at every delivery, so a refusal or a new key counts at once and
+/// a mismatch needs no second look. Blocking.
+pub(crate) fn ask_key(
+    lookup: &dyn SecretLookup,
+    decl: &crate::http_verb::VerifyDecl,
+    route: &str,
+    owner: &str,
+    scheme: Scheme,
+) -> Result<Key, Refused> {
+    let route = crate::registry::canonical_route(route);
+    let principal = crate::wasm_exec::registrant_principal(owner);
+    let value = SecretSource::Embedder(lookup)
+        .value(&delivery_request(decl, &route, owner, &principal))
+        .map_err(lookup_refused)?;
+    decode(scheme, &ResolvedKey { key: Arc::new(value), resolved_at: Instant::now() })
+}
+
+fn delivery_request<'a>(
+    decl: &'a crate::http_verb::VerifyDecl,
+    route: &'a str,
+    owner: &'a str,
+    principal: &'a crate::auth::Principal,
+) -> SecretRequest<'a> {
+    SecretRequest { name: &decl.secret, principal, usage: SecretUse::Webhook { route, owner } }
+}
+
+/// A refused lookup as its audit reason; the wire answer is the same for all of them.
+fn lookup_refused(r: secret_lookup::Refused) -> Refused {
+    use secret_lookup::Refused as L;
+    unavailable(match r {
+        L::NotMount | L::NotBound(_) => "not-bound",
+        L::Denied => "secret-denied",
+        L::Fault(_) | L::NoValue | L::Failed => "secret-unavailable",
+    })
 }
 
 /// The first 16 bytes of the SHA-256 of the owner's webhook account key (ADR-0161 D21).
@@ -192,6 +218,10 @@ pub(crate) async fn resolve_key(
     let resolved = cache.lookup(owner, reference).await.map_err(|r: KeyRefusal| unavailable(r.audit_reason()))?;
     decode(scheme, &resolved)
 }
+
+/// Calls of an embedder's lookup at once on this node, of which one owner may hold half: a delivery is not yet
+/// authenticated there, so a slow lookup must not let one route's senders take every blocking thread.
+pub(crate) const LOOKUP_PERMITS: usize = 32;
 
 /// The blocking-thread bound of step 6: `max(2, cores / 2)` permits, of which one owner tag may hold
 /// at most half, so a flood signed for one owner cannot starve every other owner's deliveries.
@@ -319,11 +349,12 @@ async fn mac_once(
 
 /// Step 6: the MAC over the scheme's signed content. A mismatch against a key older than five seconds
 /// re-resolves the key once and checks again, so a key rotated on another node verifies at once; no
-/// MAC permit is held across the re-resolve. Returns the MAC the server computed.
+/// MAC permit is held across the re-resolve. Without a cache the key was fetched for this delivery, so a mismatch is
+/// final. Returns the MAC the server computed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_signature(
     gate: &MacGate,
-    cache: &KeyCache,
+    cache: Option<&KeyCache>,
     owner: OwnerTag,
     reference: &str,
     scheme: Scheme,
@@ -332,7 +363,9 @@ pub(crate) async fn check_signature(
     key: Key,
 ) -> Result<[u8; 32], Refused> {
     let stale = key.resolved_at;
-    match mac_once(gate, owner, key, parsed, body).await {
+    let first = mac_once(gate, owner, key, parsed, body).await;
+    let Some(cache) = cache else { return first };
+    match first {
         Err(first) if first.reason == "mismatch" => match cache.refresh(owner, reference, stale).await {
             RefreshOutcome::Refreshed(newer) => mac_once(gate, owner, decode(scheme, &newer)?, parsed, body).await,
             RefreshOutcome::RateLimited => Err(signature_invalid("does not match", "rate-limited")),

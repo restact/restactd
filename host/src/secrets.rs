@@ -38,14 +38,24 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::store::now_unix;
 
-/// One resolved secret value, alive only while a request is being built.
+/// One secret value, alive only while it is used. An embedder's [`crate::SecretLookup`] makes one from the
+/// bytes or the string it holds, with `into()`; the buffer is taken over, not copied.
 ///
-/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
-/// `{:?}` on any structure that transitively holds one — a tracing span, a
-/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
-/// There is deliberately NO `Display`, no `Serialize`, and no public accessor: the
-/// accessors are crate-private and borrow, so a value is never copied out.
-pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
+/// It is wiped when dropped, and its `Debug` prints a fixed marker, so a `{:?}` on anything that holds one cannot
+/// leak it. There is no `Display`, no `Serialize` and no public way to read it back.
+pub struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
+
+impl From<Vec<u8>> for SecretValue {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+}
+
+impl From<String> for SecretValue {
+    fn from(text: String) -> Self {
+        text.into_bytes().into()
+    }
+}
 
 impl SecretValue {
     pub(crate) fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
@@ -496,6 +506,11 @@ fn decide(url: Option<&str>, mount: Option<&str>, openbao_compiled: bool) -> Sel
         }
         _ => Selection::FatalPartialConfig,
     }
+}
+
+/// Is any of the server's own secrets configuration set, complete or not?
+pub(crate) fn built_in_configured() -> bool {
+    env_opt("RESTACT_SECRETS_URL").is_some() || env_opt("RESTACT_SECRETS_MOUNT").is_some()
 }
 
 /// Select + boot-verify the secrets backend from `RESTACT_SECRETS_URL` /

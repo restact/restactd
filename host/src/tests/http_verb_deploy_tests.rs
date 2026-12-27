@@ -35,7 +35,7 @@ fn cfg(v: &EnvValues<'_>) -> HttpVerbsConfig {
 fn the_handlers_switch_defaults_on_and_webhook_needs_a_mount() {
     assert!(config_from_values(&EnvValues::default()).expect("parses").is_some());
     let cfg =
-        config_from_values(&EnvValues { secrets_mount: true, ..Default::default() }).expect("parses").expect("on");
+        config_from_values(&EnvValues { secrets_in_service: true, ..Default::default() }).expect("parses").expect("on");
     assert!(cfg.webhooks.is_some());
 }
 
@@ -107,7 +107,8 @@ fn the_handlers_switch_reads_boolean_alone_cases() {
 }
 
 fn webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured() {
-    let mk = |handlers, webhook, mount| EnvValues { handlers, webhook, secrets_mount: mount, ..Default::default() };
+    let mk =
+        |handlers, webhook, mount| EnvValues { handlers, webhook, secrets_in_service: mount, ..Default::default() };
     let got = |v: EnvValues<'_>| config_from_values(&v).expect("parses");
     assert!(got(mk(Some("1"), Some("1"), true)).expect("on").webhooks.is_some());
     // No mount is not an error: the token is just not advertised.

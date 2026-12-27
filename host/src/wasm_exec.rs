@@ -541,6 +541,9 @@ pub(crate) struct ExecCtx {
     /// `WasmtimeExecutor::set_secrets_backend` AFTER construction, once `serve()`
     /// has boot-verified the backend — the executor already exists by then.
     secrets_backend: Option<Arc<dyn crate::secrets::SecretsBackend>>,
+    /// The embedder's own secret lookup, in place of `secrets_backend`. Set as that is: only on the server's
+    /// executor, never on a worker's.
+    secret_lookup: Option<Arc<dyn crate::secret_lookup::SecretLookup>>,
     /// ADR-0094's creating-write rule (D1 rule 1): the declared connector
     /// prefix, or `None` when the mediated-egress feature does not exist — which
     /// is every host that has not set `RESTACT_EGRESS_ALLOW`, and which makes
@@ -656,12 +659,15 @@ impl ExecCtx {
         self.secrets_mount_pattern.as_deref().is_some_and(|pat| crate::secrets::mount_matches(pat, object_path))
     }
 
-    /// The mediated mount's backend handle (ADR-0087 D4) — `Some` only once
-    /// `serve()` has boot-verified it (`set_secrets_backend`); `None` in a
-    /// `RESTACT_ISOLATION=process` worker's own `ExecCtx`, which is moot for
-    /// `llm.complete` since D7 refuses it under a worker before this is read.
-    pub(crate) fn secrets_backend(&self) -> Option<&Arc<dyn crate::secrets::SecretsBackend>> {
-        self.secrets_backend.as_ref()
+    /// Where a use of a secret gets its value: the backend `serve()` boot-verified, or the embedder's lookup. A
+    /// `RESTACT_ISOLATION=process` worker has neither, which is moot for `llm.complete` since D7 refuses it there
+    /// before this is read.
+    pub(crate) fn secret_source<'a>(
+        &'a self,
+        read: &'a crate::secret_lookup::RecordRead<'a>,
+    ) -> crate::secret_lookup::SecretSource<'a> {
+        let mount = self.secrets_mount_pattern.as_deref();
+        crate::secret_lookup::SecretSource::of(self.secret_lookup.as_ref(), mount, self.secrets_backend.as_ref(), read)
     }
 
     /// The boot-verified mediated-egress config (ADR-0094 D8) — `Some` only
@@ -9214,6 +9220,11 @@ impl WasmtimeExecutor {
     /// PARENT's `Arc<dyn Executor>`).
     pub fn set_secrets_backend(&mut self, backend: Arc<dyn crate::secrets::SecretsBackend>) {
         self.ctx.secrets_backend = Some(backend);
+    }
+
+    /// Wire the embedder's secret lookup into the engine, for `llm` connectors. Never called for a worker.
+    pub(crate) fn set_secret_lookup(&mut self, lookup: Arc<dyn crate::secret_lookup::SecretLookup>) {
+        self.ctx.secret_lookup = Some(lookup);
     }
 
     /// The server's request deadline (`0` = none, which keeps the default), stated as the wall limit of the

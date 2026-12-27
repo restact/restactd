@@ -821,7 +821,7 @@ fn webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered(
         config_from_values(&EnvValues {
             handlers: Some("1"),
             webhook: Some("1"),
-            secrets_mount: false,
+            secrets_in_service: false,
             ..Default::default()
         })
         .expect("not an error")
@@ -835,7 +835,7 @@ fn webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered(
         config_from_values(&EnvValues {
             handlers: Some("1"),
             webhook: Some("1"),
-            secrets_mount: true,
+            secrets_in_service: true,
             ..Default::default()
         })
     });
@@ -844,7 +844,7 @@ fn webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered(
         config_from_values(&EnvValues {
             handlers: Some("1"),
             webhook: Some("0"),
-            secrets_mount: false,
+            secrets_in_service: false,
             ..Default::default()
         })
     });
@@ -869,7 +869,8 @@ fn an_unset_webhook_switch_draws_no_warning_that_names_it() {
     for handlers in [None, Some("1")] {
         for secrets_mount in [false, true] {
             let (_, lines) = logged(|| {
-                config_from_values(&EnvValues { handlers, secrets_mount, ..Default::default() }).expect("boots")
+                config_from_values(&EnvValues { handlers, secrets_in_service: secrets_mount, ..Default::default() })
+                    .expect("boots")
             });
             assert!(
                 !lines.iter().any(|(_, m)| m.contains("RESTACT_WEBHOOK_VERIFICATION")),

@@ -1660,8 +1660,7 @@ async fn upload_module_inner(
         return r.into_upload_response();
     }
     let runs_as_stated = p.runs_as.is_some();
-    let secrets_mount = rules.secrets_mount.clone();
-    let secrets_backend = state.secrets_backend.clone();
+    let secrets = state.secret_parts();
 
     // Declared schemas (ADR-0137): refused before any deploy side effect.
     let mut schemas = crate::registry::VerbSchemas::default();
@@ -2015,8 +2014,7 @@ async fn upload_module_inner(
             prior.as_ref(),
             &verify_param,
             runs_as_stated,
-            secrets_mount.as_deref(),
-            secrets_backend.as_ref(),
+            &secrets,
         )?;
         let effective_http = opts.http.clone();
         // RESTACT_QUOTA_VERBS: a CREATE (no stored record at this route) for an owner already at the
@@ -2286,11 +2284,9 @@ fn resolve_verify(
     prior: Option<&crate::executors::ExactRegistration>,
     param: &crate::http_verb::VerifyParam,
     runs_as_stated: bool,
-    mount: Option<&str>,
-    backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
+    secrets: &crate::secret_lookup::SecretParts,
 ) -> Result<Vec<String>, GateOrDeploy> {
     use crate::http_verb::{VerifyDecl, VerifyParam};
-    let refused = |status: StatusCode, code: &'static str, detail: String| GateOrDeploy::Gate { status, code, detail };
     let invalid = |refusal| GateOrDeploy::Param { status: StatusCode::BAD_REQUEST, code: "invalid-input", refusal };
     let prior_http = prior.and_then(|r| r.http.clone());
     let prior_verify = prior_http.as_ref().and_then(|h| h.verify.clone());
@@ -2348,30 +2344,11 @@ fn resolve_verify(
     .map_err(invalid)?;
     if let Some(v) = opts.http.as_ref().and_then(|h| h.verify.as_ref()) {
         let route = crate::registry::canonical_route(verb);
-        let mut fault = None;
-        let checked = crate::http_verb::verify_deploy::check_secret(
-            mount,
-            v,
-            &route,
-            &opts.policy.owner,
-            |r| {
-                let read = exec.object_get_for_use(r, who).unwrap_or_else(|e| {
-                    fault = Some(e);
-                    None
-                });
-                read.map(|(record, _)| record)
-            },
-            |r| backend.and_then(|b| crate::http_verb::verify_deploy::resolve_secret(b.as_ref(), r)),
-        );
-        // A store fault is `unavailable`, not the refusal the check gives a record it could not see.
-        if let Some(e) = fault {
-            return Err(match e {
-                InvokeError::Unavailable(detail) => refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail),
-                e => GateOrDeploy::Invoke(e),
-            });
-        }
+        let read = |path: &str, princ: &Principal| Ok(exec.object_get_for_use(path, princ)?.map(|(record, _)| record));
+        let checked =
+            crate::http_verb::verify_deploy::check_secret(&secrets.source(&read), v, &route, &opts.policy.owner, who);
         warnings.extend(checked.map_err(|r| GateOrDeploy::Param {
-            status: StatusCode::FORBIDDEN,
+            status: r.status,
             code: r.code,
             refusal: InputRefusal::new(r.cause, r.detail),
         })?);

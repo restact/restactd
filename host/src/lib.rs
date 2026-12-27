@@ -33,6 +33,8 @@ pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse}
 pub use page_token::PageTokenError;
 pub use policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
 pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
+pub use secret_lookup::{SecretLookup, SecretRefusal, SecretRequest, SecretUse};
+pub use secrets::SecretValue;
 pub use store::QueryObject;
 // The struct itself: bindgen's world alias cannot carry a doc comment.
 pub use wasm_exec::rest_act::plugin::types::InvocationError;
@@ -146,6 +148,7 @@ mod request;
 // `$create_time`/`$update_time`) rather than round-tripping the backend for it.
 // Non-test code is exercised by `secrets::tests` and the D2b conformance suite
 // either way.
+mod secret_lookup;
 #[allow(dead_code)]
 mod secrets;
 
@@ -288,6 +291,8 @@ pub struct HostBuilder {
     // In registration order; `serve()` validates and freezes them (ADR-0221).
     site_checks: Vec<site_checks::Registration>,
     site_check_time_ms: u32,
+    // At most one; `serve()` refuses a second, and one beside the server's own secrets.
+    secret_lookups: Vec<Arc<dyn SecretLookup>>,
 }
 
 impl HostBuilder {
@@ -315,6 +320,18 @@ impl HostBuilder {
     /// fingerprint no longer matches.
     pub fn compile_child_exe(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.compile_child_exe = Some(path.into());
+        self
+    }
+
+    /// Use the embedder's own secrets for webhook verification, [`RouteContext::mediated_call`] and `llm`
+    /// connectors, in place of the server's (`RESTACT_SECRETS_URL`). The lookup decides who may use a secret and for
+    /// what; see [`SecretLookup`]. The server then offers those features without `secrets-management`.
+    ///
+    /// One lookup per server: a second one, or one beside `RESTACT_SECRETS_URL`, stops the host at boot. Only
+    /// the server process calls it. An isolation worker builds the same builder, so open connections and read
+    /// credentials on first use, not while building.
+    pub fn secret_lookup(mut self, lookup: impl SecretLookup + 'static) -> Self {
+        self.secret_lookups.push(Arc::new(lookup));
         self
     }
 
@@ -433,6 +450,21 @@ impl HostBuilder {
             policy::parse_invoker_via(&spec.invoker_via).map_err(|e| format!("the native verb {route}: {e}"))?;
         }
         Ok(())
+    }
+
+    /// The registered lookup, or why the host may not start with what is registered. `built_in` says whether the
+    /// server's own secrets are configured.
+    pub(crate) fn checked_secret_lookup(&self, built_in: bool) -> Result<Option<Arc<dyn SecretLookup>>, String> {
+        match self.secret_lookups.as_slice() {
+            [] => Ok(None),
+            [_] if built_in => {
+                Err("a secret lookup is registered and RESTACT_SECRETS_URL or RESTACT_SECRETS_MOUNT is \
+                 set; a server takes its secrets from one of the two"
+                    .into())
+            }
+            [one] => Ok(Some(one.clone())),
+            _ => Err("secret_lookup was called more than once; a server has one lookup".into()),
+        }
     }
 
     /// Apply the native-verb registrations to `exec` (does not consume the routes,

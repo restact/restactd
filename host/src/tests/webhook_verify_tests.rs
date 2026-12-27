@@ -314,7 +314,7 @@ impl Rig {
         st.http_verbs = config_from_values(&EnvValues {
             handlers: Some("1"),
             webhook: Some("1"),
-            secrets_mount: true,
+            secrets_in_service: true,
             ..Default::default()
         })
         .expect("the switches parse");

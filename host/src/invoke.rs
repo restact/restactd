@@ -1633,7 +1633,8 @@ async fn webhook_pipeline(
         audit(r.reason, r.scope);
         Box::new(refusal_response(route, &r))
     };
-    let (Some(cfg), Some(cache)) = (cfg, state.webhook_keys.as_ref()) else {
+    let cache = state.webhook_keys.as_deref().filter(|_| state.secret_lookup.is_none());
+    let Some(cfg) = cfg.filter(|_| cache.is_some() || state.secret_lookup.is_some()) else {
         return Err(refuse(v::unavailable("secret-unavailable")));
     };
     v::check_size(body.len(), cfg.max_body_bytes).map_err(refuse)?;
@@ -1686,20 +1687,29 @@ async fn webhook_pipeline(
         .ok_or_else(|| refuse(v::unavailable("not-bound")))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let parsed = Arc::new(v::parse_fields(scheme, entry.raw_headers(), now).map_err(refuse)?);
-    // The reference read is a store call, so it runs off the reactor (ADR-0100 D4 carries the span across).
-    let reference = {
-        let (state, decl, route, owner) = (state.clone(), decl.clone(), route.to_string(), owner.to_string());
-        run_blocking_read(read_permit, move || {
-            v::check_reference(state.secrets_mount.as_deref(), &decl, &route, &owner, |r| {
-                let read = state.exec.object_get_for_use(r, &crate::wasm_exec::registrant_principal(&owner))?;
-                Ok::<_, InvokeError>(read.map(|(record, _)| record))
-            })
-        })
-        .await
-    };
-    reference.map_err(|_| refuse(v::unavailable("secret-unavailable")))?.map_err(refuse)?;
     let tag = v::owner_tag(owner);
-    let key = v::resolve_key(cache, tag, &decl.secret, scheme).await.map_err(refuse)?;
+    v::check_accepted_by(decl, owner).map_err(refuse)?;
+    // Both forms block, so they run off the reactor (ADR-0100 D4 carries the span across).
+    let (decl2, route2, owner2) = (decl.clone(), route.to_string(), owner.to_string());
+    let key = if let Some(lookup) = state.secret_lookup.clone() {
+        // An embedder's lookup may wait on another service, so it holds its own permit and not a store read's.
+        drop(read_permit);
+        let permit = cfg.lookups.acquire(tag).await;
+        let asked = hop_holding(permit, move || v::ask_key(lookup.as_ref(), &decl2, &route2, &owner2, scheme)).await;
+        asked.map_err(|_| refuse(v::unavailable("secret-unavailable")))?.map_err(refuse)?
+    } else {
+        let state2 = state.clone();
+        let checked = run_blocking_read(read_permit, move || {
+            let read = |path: &str, princ: &Principal| {
+                Ok(state2.exec.object_get_for_use(path, princ)?.map(|(record, _)| record))
+            };
+            v::check_reference(&state2.secret_source(&read), &decl2, &route2, &owner2)
+        })
+        .await;
+        checked.map_err(|_| refuse(v::unavailable("secret-unavailable")))?.map_err(refuse)?;
+        let Some(cache) = cache else { return Err(refuse(v::unavailable("secret-unavailable"))) };
+        v::resolve_key(cache, tag, &decl.secret, scheme).await.map_err(refuse)?
+    };
     let mac =
         v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
     // A query the verb does not declare (a verify-gated verb declares none) is refused here, after the signature
