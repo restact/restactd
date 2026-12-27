@@ -1,8 +1,5 @@
-/* Light is the default, as on restact.org (#902). Starlight's Page.astro writes
-   `<html data-theme="dark">` into every page, and ThemeProvider replaces it before first paint
-   with the stored choice, else light. Without JavaScript nothing replaces it, so this rewrites the
-   served attribute to light: a reader without JavaScript gets the light theme, Expressive Code's
-   syntax colours included, rather than dark. It runs at build time for the prerendered pages. */
+/* Starlight outputs dark HTML. Serve light as the no-JavaScript fallback, including
+   syntax highlighting. ThemeProvider applies a saved choice or the OS preference before paint. */
 import { defineMiddleware } from 'astro:middleware';
 
 export const onRequest = defineMiddleware(async (_context, next) => {

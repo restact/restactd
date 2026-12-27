@@ -47,7 +47,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | *(unset)* | Alice with `aud: ["restact-delegated"]`, validly signed; `CORE/RESERVED-DELEG-AUD-01` expects `401` from a server that does not advertise `delegated-tokens`. |
 | `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegated `seal` checks (`AUTHZ/DELEG-SECRET-*`) and the `OPT/SECRETS-*` checks (the `seal` verb, the `PUT` refusal, the owner-only birth policy, the `connectors` and `verifiers` lists). They write fake secrets under names that start with it and delete them. `OPT/SECRETS-LISTS-*` also writes the object at its parent path and deploys a verb on that path's children, and removes both; it skips when the parent already holds an object. |
-| `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
+| `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to skip initial fixture setup if the `conf:*` verbs are already deployed. Individual checks can still deploy verbs and change data. |
 | `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; with neither it nor the shipped `counter.js` the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
 | `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable that is set always wins. A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
 | `RESTACT_FIX_WC` | *(unset)* | Path to the `word-count` fixture component. |
@@ -82,7 +82,7 @@ The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED
   `OPT/VERB-OWNED-04` run with bob's write made as a rollback: they need the alice and bob bearers,
   `code-management` and `object-policy`, and the first and last also `verb-history`.
 - **Pre-deployed fixtures.** Deploy the `conf:*` verbs yourself and set
-  `RESTACT_CONFORMANCE_NO_SETUP=1`. The suite then only invokes them.
+  `RESTACT_CONFORMANCE_NO_SETUP=1`. Use a test server even with this setting. Checks can still create, replace or delete verbs and objects.
 
 ## Check-id scheme
 
@@ -181,10 +181,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
 
 ## Interpreting a run
 
-- **Exit 0, a mix of PASS + SKIP** — conformant. The SKIPs are features this server doesn't
-  advertise; they are not gaps.
-- **Any FAIL** — a real violation (a MUST, or an advertised feature that misbehaves). Fix it.
-- **A WARN** — a `SHOULD` not met, whole check or one part of it; review, but the run still passes.
-- **All-SKIP for a feature you expected** — the server isn't advertising it. Check
-  `service.features` in discovery and the host's config/build (an env kill-switch, a missing Cargo
-  feature). To get a feature *tested*, advertise it — then it must actually work.
+- **Exit 0, a mix of PASS + SKIP** means no check failed. Read each skip reason to see what the runner couldn't test.
+- **Any FAIL** means a requirement or a check failed. Read the detail and the cited rule before diagnosing the server.
+- **A WARN** flags a `SHOULD` recommendation that the server missed in all or part of a check. Review it even though the run can still pass.
+- **All-SKIP for a feature you expected** can mean the server omitted the feature from `service.features` in discovery. If it appears there, check the skip reasons for missing fixtures, test tokens or other prerequisites.

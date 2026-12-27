@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// gen-c4.mjs: derive a Structurizr DSL workspace for restactd from the repository: its directory layout,
+// gen-c4.mjs: derive a LikeC4 workspace for restactd from the repository: its directory layout,
 // doc comments, subsystem notes and the module references that rust-deps.mjs counts.
 // Node built-ins only, deterministic (sorted, no timestamps). See CONTRACT.md for the rules this encodes.
 import fs from 'node:fs';
@@ -14,8 +14,7 @@ const TOKENS = ['plate', 'element', 'element-line', 'focus', 'focus-line', 'pers
 const camel = (n) => n.replace(/-(\w)/g, (_, c) => c.toUpperCase());
 
 /** The diagram colours live in the theme (`--c4-*` custom properties with plain hex values); this reads
- *  them, so the site look has one source. Structurizr's mermaid export bakes colours into each node as
- *  inline styles, so the workspace `styles` block is the only lever. A missing token or file is an error. */
+ *  them for native LikeC4 colours and the site renderer. A missing token or file is an error. */
 export function readPalette(themePath) {
   if (!themePath || !fs.existsSync(themePath)) throw new Error(`theme file missing: ${themePath}`);
   const css = fs.readFileSync(themePath, 'utf8');
@@ -38,15 +37,8 @@ export const GROUPS = [
 ];
 const SUPPORT = { slug: null, name: 'Support', key: 'HostSupport' };
 
-// Layout direction per view, chosen by exporting each view both ways and keeping the one with the
-// smaller rendered width (the text is larger when the drawing is fitted to the page column) unless
-// its height passes about 2.5 times its width. Top to bottom wins everywhere except Capability
-// confinement, a shallow row top to bottom (2314 by 556) and a narrow column left to right.
-// Containers is top to bottom too, but sync-content.mjs drops its restactd boundary box (see
-// dropSystemBoundary there). These are Structurizr's keywords. Mermaid flips the direction inside the
-// export's wrapper subgraph, so `tb` draws left to right and `lr` top to bottom.
-const DEFAULT_LAYOUT = 'tb';
-const VIEW_LAYOUT = { HostCapabilityConfinement: 'lr' };
+// The site fits each diagram to the column width. These views are narrower top to bottom.
+const TOP_BOTTOM = new Set(['SystemContext', 'BridgeComponents', 'HostCapabilityConfinement', 'HostSupport1']);
 
 const DESC_MAX = 160;
 const COMP_DESC_MAX = 120;
@@ -56,7 +48,7 @@ const GROUP_VIEW_MAX = 12;
 const exists = (p) => fs.existsSync(p);
 const isDir = (p) => exists(p) && fs.statSync(p).isDirectory();
 const read = (p) => fs.readFileSync(p, 'utf8');
-// A double quote would survive into the Mermaid export and break it, so it becomes a single quote.
+// Keep inline labels readable in both the DSL and exported diagrams.
 const q = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, "'")}"`;
 
 function need(root, rel, dir = false) {
@@ -199,17 +191,10 @@ function modulesOf(srcDir, overrides = {}) {
 // `use` links them or the references between them reach minWeight. With `minor`, an arrow below minWeight is
 // tagged Minor (the overview hides it); otherwise every arrow is strong.
 function edgesOf(pairs, names, minWeight, minor) {
-  const used = new Set();
   return pairs
     .filter((p) => names.has(p.from) && names.has(p.to) && (p.declared || p.weight >= minWeight))
-    .map((p) => ({ a: p.from, b: p.to, w: p.weight, label: 'uses', minor: minor && p.weight < minWeight, id: `r_${p.from}_${p.to}` }))
-    .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : x.a < y.a ? -1 : 1))
-    .map((e) => {
-      let id = e.id;
-      for (let n = 2; used.has(id); n++) id = `${e.id}_${n}`;
-      used.add(id);
-      return { ...e, id };
-    });
+    .map((p) => ({ a: p.from, b: p.to, minor: minor && p.weight < minWeight }))
+    .sort((x, y) => x.a === y.a ? (x.b < y.b ? -1 : 1) : (x.a < y.a ? -1 : 1));
 }
 
 // A `tests` or `*_tests` segment at any depth is test code.
@@ -308,32 +293,36 @@ export function generate({ root, minWeight = 35, themePath }) {
   const hostEdges = edgesOf(hostPairs, hostNames, minWeight, true);
   const concepts = subsystemSources(root);
 
-  const ext = [
-    ['idp', has('host/src/oidc.rs') || has('host/src/oidc'), 'OIDC provider', 'Issues the JWTs the host verifies against its JWKS.'],
-    ['postgres', has('host/src/pg'), 'PostgreSQL', 'Optional shared object, blob and registry store.'],
-    ['origins', has('host/src/egress.rs'), 'External HTTP services', 'Origins that verbs reach through mediated egress.'],
-    ['otel', has('host/src/telemetry'), 'OTLP collector', 'Receives traces and metrics when telemetry is enabled.'],
-    ['secrets', has('docker-compose.openbao.yml'), 'Secrets store', 'OpenBao or a mounted secrets directory that holds egress credentials.'],
-    ['conformance', has('conformance/Cargo.toml'), 'Conformance suite', 'Black-box client that checks a host against the discovery document.'],
-  ].filter((e) => e[1]);
-  const extIds = ext.map((e) => e[0]);
 
-  const L = [];
-  L.push('// generated by docs-site/scripts/gen-c4.mjs from the repository; do not edit.');
-  L.push('workspace "restactd" "Architecture of the restactd reference server." {');
-  L.push(`${pad(1)}!identifiers hierarchical`);
-  L.push(`${pad(1)}model {`);
-  L.push(`${pad(2)}client = person "API client" "An application or script that calls verbs and reads objects over HTTP." "Person"`);
-  L.push(`${pad(2)}author = person "Verb author" "Uploads verbs written in Rust, JavaScript or Python." "Person"`);
-  if (hasMcp) L.push(`${pad(2)}agent = person "AI agent" "Drives restactd through the restact mcp bridge." "Person"`);
-  for (const [id, , name, desc] of ext.filter((e) => e[0] !== 'conformance')) {
-    L.push(`${pad(2)}${id} = softwareSystem ${q(name)} ${q(desc)} "External"`);
+  const ext = [
+    ['idp', has('host/src/oidc.rs') || has('host/src/oidc'), 'OIDC provider', 'Publishes the keys the host uses to verify JWTs.', 'Fetches keys'],
+    ['postgres', has('host/src/pg'), 'PostgreSQL', 'Optional shared storage for objects, blobs and verb deployments.', 'Stores data'],
+    ['origins', has('host/src/egress.rs'), 'External HTTP services', 'Services that verbs can reach through a configured connector.', 'Sends requests'],
+    ['otel', has('host/src/telemetry'), 'OTLP collector', 'Receives traces and metrics when telemetry is enabled.', 'Exports telemetry'],
+    ['secrets', has('docker-compose.openbao.yml'), 'Secrets store', 'OpenBao or a mounted directory holds credentials for outbound requests.', 'Reads secrets'],
+    ['conformance', has('conformance/Cargo.toml'), 'Conformance suite', 'Checks the features the server advertises.'],
+  ].filter((e) => e[1]);
+
+  const L = ['// LikeC4 model generated by docs-site/scripts/gen-c4.mjs from the repository. Do not edit.'];
+  const line = (depth, value) => L.push(pad(depth) + value);
+  L.push('specification {');
+  // LikeC4 derives a palette from each base colour. The site renderer uses the same theme tokens.
+  for (const [role, color] of Object.entries({ normal: P.elementLine, actor: P.personLine, accent: P.focusLine, outside: P.externalLine, arrow: P.edge })) {
+    line(1, `color ${role} ${color}`);
   }
-  const conf = ext.find((e) => e[0] === 'conformance');
-  if (conf) L.push(`${pad(2)}conformance = softwareSystem ${q(conf[2])} ${q(conf[3])} "External"`);
+  line(1, 'element person { style { shape person color actor } }');
+  for (const kind of ['softwareSystem', 'container', 'component']) line(1, `element ${kind} { style { color normal } }`);
+  for (const kind of ['dockerImage', 'composeStack', 'composeService']) line(1, `deploymentNode ${kind} { style { color normal } }`);
+  for (const tag of ['Focus', 'External', 'Minor', ...GROUPS.map((g) => g.key), SUPPORT.key]) line(1, `tag ${tag}`);
+  L.push('}', '', 'model {');
+  line(1, 'client = person "API client" "An application or script that calls verbs and reads objects over HTTP."');
+  line(1, 'author = person "Verb author" "Uploads verbs written in Rust, JavaScript or Python."');
+  if (hasMcp) line(1, 'agent = person "AI agent" "Uses REST:ACT tools through the restact mcp bridge."');
+  for (const [id, , name, desc] of ext) line(1, `${id} = softwareSystem ${q(name)} ${q(desc)} { #External }`);
   L.push('');
-  L.push(`${pad(2)}restactd = softwareSystem "restactd" ${q(typeof overrides.system === 'string' ? sentenceCap(scrubInternal(overrides.system.replace(/\s+/g, ' ').trim()), DESC_MAX) : readmeDescription(readme))} "Focus" {`);
-  L.push(`${pad(3)}host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." ${q(`Rust · Wasmtime ${wasmtime}`)} "Focus" {`);
+  const description = typeof overrides.system === 'string' ? sentenceCap(scrubInternal(overrides.system.replace(/\s+/g, ' ').trim()), DESC_MAX) : readmeDescription(readme);
+  line(1, `restactd = softwareSystem "restactd" ${q(description)} { #Focus`);
+  line(2, `host = container "Host" "Serves the HTTP API and runs verbs under fuel, memory and time limits." ${q(`Rust · Wasmtime ${wasmtime}`)} { #Focus`);
 
   const byGroup = new Map();
   for (const m of hostMods) {
@@ -342,17 +331,17 @@ export function generate({ root, minWeight = 35, themePath }) {
     byGroup.get(g.name).mods.push(m);
   }
   const ordered = [...GROUPS, SUPPORT].filter((g) => byGroup.has(g.name)).map((g) => byGroup.get(g.name));
+
+  const component = (m) => `${m.name} = component ${q(m.name)} ${q(m.desc)} "Rust module"`;
   for (const { g, mods } of ordered) {
-    L.push(`${pad(4)}group ${q(g.name)} {`);
-    for (const m of mods) L.push(`${pad(5)}${m.name} = component ${q(m.name)} ${q(m.desc)} "Rust module" "Component"`);
-    L.push(`${pad(4)}}`);
+    for (const m of mods) line(3, `${component(m)} { #${g.key} }`);
   }
-  L.push(`${pad(3)}}`);
-  L.push(`${pad(3)}verbs = container "Verbs" "Uploaded verb components, each confined to the capabilities it was granted." "wasip2 components"`);
-  if (has('examples/js-runner')) L.push(`${pad(3)}jsRunner = container "JavaScript runner" "Interprets uploaded JavaScript verbs inside QuickJS." "Rust · QuickJS, wasip2 component"`);
-  if (has('examples/py-runner')) L.push(`${pad(3)}pyRunner = container "Python runner" "Interprets uploaded Python verbs inside monty." "Rust · monty, wasip2 component"`);
-  L.push(`${pad(3)}store = container "Object store" "Objects and content-addressed blobs, in memory or on disk." "Mem and Fs backends"`);
-  L.push(`${pad(2)}}`);
+  line(2, '}');
+  line(2, 'verbs = container "Verbs" "Uploaded components can use only the capabilities granted to them." "WASI 0.2"');
+  if (has('examples/js-runner')) line(2, 'jsRunner = container "JavaScript runner" "Interprets JavaScript verbs." "Rust · QuickJS"');
+  if (has('examples/py-runner')) line(2, 'pyRunner = container "Python runner" "Interprets Python verbs." "Rust · Monty"');
+  line(2, 'store = container "Local object store" "Stores objects and content-addressed blobs in memory or on disk." "Memory or disk"');
+  line(1, '}');
 
   let bridgeEdges = [];
   let cliEdges = [];
@@ -366,11 +355,11 @@ export function generate({ root, minWeight = 35, themePath }) {
     cliEdges = edgesOf(cliPairs, new Set(mods.map((m) => `core:${m.name}`)), minWeight, false).map((e) => ({ ...e, a: e.a.slice(5), b: e.b.slice(5) }));
     cliHasHost = mods.some((m) => m.name === 'host');
     L.push('');
-    L.push(`${pad(2)}cli = softwareSystem "restact client core" "The Rust library that talks to a REST:ACT host over HTTP. The MCP bridge builds on it." {`);
-    L.push(`${pad(3)}core = container "Client core" "Discovery model, safe route builder, problem parsing and the HTTP client for one host." "Rust library" {`);
-    for (const m of mods) L.push(`${pad(4)}${m.name} = component ${q(m.name)} ${q(m.desc)} "Rust module" "Component"`);
-    L.push(`${pad(3)}}`);
-    L.push(`${pad(2)}}`);
+    line(1, 'cli = softwareSystem "restact client core" "Rust library for accessing a REST:ACT host over HTTP." {');
+    line(2, 'core = container "Client core" "Handles discovery, route construction, HTTP requests and error responses." "Rust library" {');
+    for (const m of mods) line(3, component(m));
+    line(2, '}');
+    line(1, '}');
   }
   if (hasMcp) {
     // `mod.rs` is the module root (the bridge's startup), like `lib` for the core: not a component.
@@ -378,72 +367,106 @@ export function generate({ root, minWeight = 35, themePath }) {
     // Like the core, the bridge's arrows are never Minor: its views are small and each box must stay connected.
     bridgeEdges = edgesOf(cliPairs, new Set(mods.map((m) => `bridge:${m.name}`)), minWeight, false).map((e) => ({ ...e, a: e.a.slice(7), b: e.b.slice(7) }));
     L.push('');
-    L.push(`${pad(2)}mcp = softwareSystem "restact mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {`);
-    L.push(`${pad(3)}bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {`);
-    for (const m of mods) L.push(`${pad(4)}${m.name} = component ${q(m.name)} ${q(m.desc)} "Rust module" "Component"`);
-    L.push(`${pad(3)}}`);
-    L.push(`${pad(2)}}`);
+    line(1, 'mcp = softwareSystem "restact mcp" "Exposes a REST:ACT host’s verbs as MCP tools." {');
+    line(2, 'bridge = container "MCP bridge" "Builds tools from the discovery document and forwards calls." "Rust" {');
+    for (const m of mods) line(3, component(m));
+    line(2, '}');
+    line(1, '}');
   }
 
   L.push('');
-  const rel = [];
-  rel.push(`client -> restactd.host "Calls verbs, reads and writes objects" "HTTP"`);
-  rel.push(`author -> restactd.host "Uploads verbs" "HTTP"`);
-  for (const id of extIds.filter((i) => i !== 'conformance')) rel.push(`restactd.host -> ${id} "Uses"`);
-  if (has('examples/js-runner')) rel.push(`restactd.host -> restactd.jsRunner "Runs JavaScript verbs"`);
-  if (has('examples/py-runner')) rel.push(`restactd.host -> restactd.pyRunner "Runs Python verbs"`);
-  rel.push(`restactd.host -> restactd.verbs "Instantiates and calls"`);
-  rel.push(`restactd.host -> restactd.store "Reads and writes"`);
-  if (conf) rel.push(`conformance -> restactd.host "Checks" "HTTP"`);
+  line(1, 'client -> restactd.host "Calls verbs and accesses objects" { technology "HTTP" }');
+  line(1, 'author -> restactd.host "Uploads verbs" { technology "HTTP" }');
+  for (const [id, , , , label] of ext) {
+    if (id === 'conformance') line(1, 'conformance -> restactd.host "Checks features" { technology "HTTP" }');
+    else line(1, `restactd.host -> ${id} ${q(label)} { style { line solid color arrow } }`);
+  }
+  if (has('examples/js-runner')) line(1, 'restactd.host -> restactd.jsRunner "Runs JavaScript"');
+  if (has('examples/py-runner')) line(1, 'restactd.host -> restactd.pyRunner "Runs Python"');
+  line(1, 'restactd.host -> restactd.verbs "Runs Wasm"');
+  line(1, 'restactd.host -> restactd.store "Reads and writes"');
   if (hasMcp) {
-    rel.push(`agent -> mcp.bridge "Calls tools" "MCP"`);
-    rel.push(`mcp.bridge -> restactd.host "Calls verbs" "HTTP"`);
-    if (hasCli) {
-      rel.push(`mcp.bridge -> cli.core "Builds on" "Rust crate"`);
-      if (cliHasHost) rel.push(`mcp.bridge -> cli.core.host "Makes its HTTP calls through" "Rust crate"`);
-    }
+    line(1, 'agent -> mcp.bridge "Calls tools" { technology "MCP" }');
+    line(1, 'mcp.bridge -> restactd.host "Calls verbs" { technology "HTTP" }');
+    // LikeC4 merges these two links at system level. Matching labels keep that edge readable.
+    line(1, 'mcp.bridge -> cli.core "Uses HTTP client" { technology "Rust crate" }');
+    if (cliHasHost) line(1, 'mcp.bridge -> cli.core.host "Uses HTTP client" { technology "Rust crate" }');
   }
-  for (const r of rel) L.push(`${pad(2)}${r}`);
-  L.push('');
-  for (const e of hostEdges) L.push(`${pad(2)}${e.id} = restactd.host.${e.a} -> restactd.host.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);
-  for (const e of cliEdges) L.push(`${pad(2)}cli.core.${e.a} -> cli.core.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);
-  for (const e of bridgeEdges) L.push(`${pad(2)}mcp.bridge.${e.a} -> mcp.bridge.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);
+  for (const [scope, edges] of [['restactd.host', hostEdges], ['cli.core', cliEdges], ['mcp.bridge', bridgeEdges]]) {
+    if (edges.length) L.push('');
+    for (const { a, b, minor } of edges) line(1, `${scope}.${a} -> ${scope}.${b} "uses"${minor ? ' #Minor' : ''}`);
+  }
+  L.push('}');
 
-  // Deployment
-  const nodes = [];
-  for (const f of ['docker-compose.postgres.yml', 'docker-compose.openbao.yml']) {
-    if (has(f)) for (const k of serviceKeys(path.join(root, f))) nodes.push(k);
+  // Each Compose file is a separate example. Don't infer cross-stack links from logical instances.
+  const deployments = [];
+  const stacks = ['postgres', 'openbao'].map((id) => {
+    const file = `docker-compose.${id}.yml`;
+    return { id, services: has(file) ? serviceKeys(path.join(root, file)).sort() : [] };
+  }).filter(({ services }) => services.length);
+  if (has('Dockerfile') || stacks.length) {
+    L.push('', 'deployment {');
+    if (has('Dockerfile')) {
+      line(1, 'image = dockerImage "restactd image" {');
+      line(2, 'instanceOf restactd.host');
+      if (has('examples/js-runner')) line(2, 'instanceOf restactd.jsRunner');
+      if (has('examples/py-runner')) line(2, 'instanceOf restactd.pyRunner');
+      line(2, 'instanceOf restactd.verbs');
+      line(2, 'instanceOf restactd.store');
+      line(1, '}');
+      deployments.push('image');
+    }
+    for (const { id, services } of stacks) {
+      const stack = `${id}Example`;
+      deployments.push(stack);
+      line(1, `${stack} = composeStack "${id === 'postgres' ? 'PostgreSQL' : 'OpenBao'} example" {`);
+      // Compose also accepts leading digits and dots, which LikeC4 identifiers cannot contain.
+      const ids = new Map();
+      for (const name of services) {
+        let key = name;
+        if (!/^[A-Za-z_][\w-]*$/.test(name)) {
+          key = `_service_${ids.size}`;
+          while (services.includes(key)) key += '_';
+        }
+        ids.set(name, key);
+      }
+      for (const [name, key] of ids) line(2, `${key} = composeService ${q(name)}`);
+      const connect = (a, b, label) => {
+        if (ids.has(a) && ids.has(b)) line(2, `${ids.get(a)} -> ${ids.get(b)} ${q(label)}`);
+      };
+      if (id === 'postgres') {
+        for (const node of ['node-a', 'node-b']) connect(node, 'postgres', 'Stores data');
+      } else {
+        connect('host', 'openbao', 'Reads secrets');
+        connect('token-writer', 'host', 'Writes token to shared volume');
+      }
+      line(1, '}');
+    }
+    L.push('}');
   }
-  const hasDocker = has('Dockerfile');
-  if (hasDocker || nodes.length) {
+
+  L.push('', 'views {');
+  line(1, 'style element.tag = #External { border dashed color outside }');
+  line(1, 'style element.tag = #Focus { color accent }');
+  const view = (key, scope, title, description, rules = ['include *']) => {
     L.push('');
-    L.push(`${pad(2)}deploymentEnvironment "Docker" {`);
-    if (hasDocker) {
-      L.push(`${pad(3)}deploymentNode "restactd image" "Container built from the Dockerfile." "Docker" {`);
-      L.push(`${pad(4)}containerInstance restactd.host`);
-      if (has('examples/js-runner')) L.push(`${pad(4)}containerInstance restactd.jsRunner`);
-      if (has('examples/py-runner')) L.push(`${pad(4)}containerInstance restactd.pyRunner`);
-      L.push(`${pad(4)}containerInstance restactd.verbs`);
-      L.push(`${pad(4)}containerInstance restactd.store`);
-      L.push(`${pad(3)}}`);
-    }
-    for (const n of [...new Set(nodes)].sort()) {
-      L.push(`${pad(3)}deploymentNode ${q(n)} "Compose service." "Docker" {`);
-      L.push(`${pad(4)}infrastructureNode ${q(`${n} service`)} "Service defined in a compose file." "Docker"`);
-      L.push(`${pad(3)}}`);
-    }
-    L.push(`${pad(2)}}`);
-  }
-  L.push(`${pad(1)}}`);
-  L.push('');
-
-  // Views
-  const dirOf = (key) => VIEW_LAYOUT[key] || DEFAULT_LAYOUT;
+    const type = scope === 'deployment' ? 'deployment view' : 'view';
+    const of = scope && type === 'view' ? ` of ${scope}` : '';
+    line(1, `${type} ${key}${of} {`);
+    line(2, `title ${q(title)}`);
+    line(2, `description ${q(description)}`);
+    for (const rule of rules) line(2, rule);
+    line(2, `autoLayout ${TOP_BOTTOM.has(key) ? 'TopBottom' : 'LeftRight'}`);
+    line(1, '}');
+  };
+  view('SystemContext', null, 'REST:ACT system context', 'See who calls restactd and which external services it can use.', hasCli ? ['include *', 'exclude cli'] : ['include *']);
+  view('Containers', 'restactd', 'Inside restactd', 'Follow an HTTP request to the host, its verb runners and the object store.');
   const strongNames = [...new Set(hostEdges.filter((e) => !e.minor).flatMap((e) => [e.a, e.b]))].sort();
-  L.push(`${pad(1)}views {`);
-  L.push(`${pad(2)}systemContext restactd "SystemContext" {`, `${pad(3)}include *`, ...(hasMcp ? [`${pad(3)}include agent`] : []), `${pad(3)}autoLayout ${dirOf('SystemContext')}`, `${pad(2)}}`);
-  L.push(`${pad(2)}container restactd "Containers" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('Containers')}`, `${pad(2)}}`);
-  L.push(`${pad(2)}component restactd.host "HostComponents" {`, ...(strongNames.length ? strongNames.map((n) => `${pad(3)}include restactd.host.${n}`) : [`${pad(3)}include *`]), `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout ${dirOf('HostComponents')}`, `${pad(2)}}`);
+  const includeHost = (n) => `include restactd.host.${n}`;
+  view('HostComponents', 'restactd.host', 'Host dependencies', 'Trace the most frequent dependencies between modules in the host crate.', [
+    ...(strongNames.length ? strongNames.map(includeHost) : ['include *']),
+    'exclude * -> * where tag is #Minor',
+  ]);
   for (const { g, mods } of ordered) {
     const parts = Math.ceil(mods.length / GROUP_VIEW_MAX);
     const size = Math.ceil(mods.length / parts);
@@ -455,33 +478,22 @@ export function generate({ root, minWeight = 35, themePath }) {
         if (members.has(e.a)) inc.add(e.b);
         if (members.has(e.b)) inc.add(e.a);
       }
-      L.push(`${pad(2)}component restactd.host "${g.key}${parts > 1 ? p + 1 : ''}" {`);
-      for (const n of [...inc].sort()) L.push(`${pad(3)}include restactd.host.${n}`);
+      const rules = [...inc].sort().map(includeHost);
       for (const e of hostEdges) {
-        if (e.minor && inc.has(e.a) && inc.has(e.b) && !(members.has(e.a) && members.has(e.b))) L.push(`${pad(3)}exclude ${e.id}`);
+        if (e.minor && inc.has(e.a) && inc.has(e.b) && !(members.has(e.a) && members.has(e.b))) {
+          rules.push(`exclude restactd.host.${e.a} -> restactd.host.${e.b}`);
+        }
       }
-      L.push(`${pad(3)}autoLayout ${dirOf(g.key)}`, `${pad(2)}}`);
+      const suffix = parts > 1 ? p + 1 : '';
+      const range = [...members];
+      const description = range.length === 1 ? `Dependencies of the ${range[0]} module.`
+        : `Modules from ${range[0]} through ${range.at(-1)} and their dependencies.`;
+      view(`${g.key}${suffix}`, 'restactd.host', `${g.name}${suffix ? ` (${suffix} of ${parts})` : ''}`, description, rules);
     }
   }
-  if (hasMcp) L.push(`${pad(2)}component mcp.bridge "BridgeComponents" {`, `${pad(3)}include *`, `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout ${dirOf('BridgeComponents')}`, `${pad(2)}}`);
-  if (hasCli) L.push(`${pad(2)}component cli.core "ClientCoreComponents" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('ClientCoreComponents')}`, `${pad(2)}}`);
-  if (hasDocker || nodes.length) L.push(`${pad(2)}deployment restactd "Docker" "DockerDeployment" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('DockerDeployment')}`, `${pad(2)}}`);
-
-  L.push('');
-  L.push(`${pad(2)}styles {`);
-  const style = (tag, body) => L.push(`${pad(3)}element ${q(tag)} {`, ...body.map((b) => `${pad(4)}${b}`), `${pad(3)}}`);
-  style('Person', ['shape person', `background ${P.person}`, `color ${P.ink}`, `stroke ${P.personLine}`]);
-  for (const tag of ['Software System', 'Container', 'Component', 'Deployment Node']) {
-    style(tag, [`background ${P.element}`, `color ${P.ink}`, `stroke ${P.elementLine}`]);
-  }
-  style('External', [`background ${P.external}`, `color ${P.inkSoft}`, `stroke ${P.externalLine}`, 'border dashed']);
-  style('Infrastructure Node', [`background ${P.external}`, `color ${P.inkSoft}`, `stroke ${P.externalLine}`]);
-  // The one light: the system and the host container carry the focus tag, and the site build
-  // (oneLight in sync-content.mjs) strips it from the restactd boundary, so each view has one lit element.
-  style('Focus', [`background ${P.focus}`, `color ${P.ink}`, `stroke ${P.focusLine}`]);
-  L.push(`${pad(3)}relationship "Relationship" {`, `${pad(4)}color ${P.edge}`, `${pad(3)}}`);
-  L.push(`${pad(2)}}`);
-  L.push(`${pad(1)}}`);
+  if (hasMcp) view('BridgeComponents', 'mcp.bridge', 'MCP bridge', 'See how restact mcp turns the verbs a host advertises into tools.');
+  if (hasCli) view('ClientCoreComponents', 'cli.core', 'Client core', 'Find the modules that build routes, send HTTP requests and interpret responses.');
+  if (deployments.length) view('DockerDeployment', 'deployment', 'Docker image and Compose examples', 'Compare the standalone image with the PostgreSQL and OpenBao setups.', deployments.flatMap((n) => [`include ${n}`, `include ${n}.*`]));
   L.push('}');
   return `${L.join('\n')}\n`;
 }
@@ -506,7 +518,7 @@ function main(argv) {
       ...('min-weight' in opt ? { minWeight: Number(opt['min-weight']) } : {}),
       themePath: opt.theme ? path.resolve(opt.theme) : undefined,
     });
-    const out = path.resolve(opt.out ?? path.join(root, 'docs/architecture/c4/workspace.dsl'));
+    const out = path.resolve(opt.out ?? path.join(root, 'docs/architecture/c4/workspace.c4'));
     if (opt.check) {
       const rel = path.relative(root, out);
       if (!fs.existsSync(out)) {

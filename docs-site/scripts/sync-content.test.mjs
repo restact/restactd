@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SYNC = path.join(HERE, 'sync-content.mjs');
 const FIX = path.join(HERE, 'fixtures/sync');
-const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, dropSystemBoundary, orderViews, viewLabel, rewriteImages, stripRefs } = await import(pathToFileURL(SYNC).href);
+const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, orderViews, viewLabel, rewriteImages, stripRefs } = await import(pathToFileURL(SYNC).href);
 
 const REPO = 'https://github.com/restact/restactd';
 const PAGES = [
@@ -96,9 +96,9 @@ test('rewriteLinks: links inside fenced code are untouched; a missing target thr
 });
 
 // ---- c4 embedding
-test('embedC4: marker becomes a mermaid fence with the .mmd content', () => {
+test('embedC4: marker embeds the LikeC4 export as Mermaid', () => {
   const out = embedC4('before\n<!-- c4:SystemContext -->\nafter\n', path.join(FIX, 'c4'), 'fail');
-  assert.equal(out, 'before\n```mermaid\nC4Context\n  title Context\n```\nafter\n');
+  assert.equal(out, 'before\n```mermaid\nflowchart TB\n  client["Client"] --> restactd["restactd"]\n```\nafter\n');
 });
 
 test('embedC4: a missing view throws in fail mode and shows a placeholder otherwise', () => {
@@ -152,7 +152,7 @@ test('CLI: writes pages with frontmatter, converted body, wipes stale output, ke
   assert.match(page, /\(\/restactd\/guides\/guide\/#setup\)/);
   assert.match(page, new RegExp(`\\(${REPO}/blob/main/host/src/lib\\.rs\\)`));
   assert.match(page, /:::note\nRemember this\.\n:::/);
-  assert.match(page, /```mermaid\nC4Context/);
+  assert.match(page, /```mermaid\nflowchart TB/);
   assert.match(page, /\[not rewritten\]\(missing-in-fence\.md\)/);
   assert.equal(fs.readFileSync(path.join(out, 'index.mdx'), 'utf8'), 'HOME');
   assert.equal(fs.readFileSync(path.join(out, '404.md'), 'utf8'), 'NF');
@@ -160,15 +160,20 @@ test('CLI: writes pages with frontmatter, converted body, wipes stale output, ke
   assert.ok(!fs.existsSync(path.join(out, 'old')));
 });
 
-test('CLI: generates architecture/c4-all-views.md with every .mmd, context first, with human headings and an intro', () => {
+test('CLI: generates architecture/c4-all-views.md with only LikeC4 exports, context first, with human headings and an intro', () => {
   const { root, out } = setup();
+  fs.writeFileSync(path.join(root, 'c4/other-HostOther.mmd'), 'flowchart TB');
+  fs.writeFileSync(path.join(root, 'c4/likec4-Service_v2-API.mmd'), 'flowchart LR\n  api["HTTP API"]');
   assert.equal(run(root, out).status, 0);
   const p = fs.readFileSync(path.join(out, 'architecture/c4-all-views.md'), 'utf8');
+  assert.equal(p.match(/```mermaid/g)?.length, 3);
+  assert.match(p, /## Service_v2-API/);
+  assert.doesNotMatch(p, /HostOther|<!-- c4:/);
   const a = p.indexOf('## System context'), b = p.indexOf('## Containers');
   assert.ok(a > 0 && b > a, 'System context before Containers');
   assert.match(p, /^[^#\n].*\.\n/m, 'a one-sentence intro');
-  assert.match(p, /```mermaid\nC4Container/);
-  assert.match(p, /```mermaid\nC4Context/);
+  assert.match(p, /```mermaid\n---\nconfig:\n  htmlLabels: false\n---\nflowchart LR/);
+  assert.match(p, /```mermaid\nflowchart TB/);
   assert.match(p, /\neditUrl: false\n/, 'a generated page has no source to edit');
 });
 
@@ -189,7 +194,7 @@ test('CLI: a repo URL with a trailing slash still gives a clean edit link', () =
 
 test('CLI: a missing c4 view fails by default and passes with --c4-missing placeholder', () => {
   const { root, out } = setup();
-  fs.rmSync(path.join(root, 'c4/structurizr-SystemContext.mmd'));
+  fs.rmSync(path.join(root, 'c4/likec4-SystemContext.mmd'));
   const r = run(root, out);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /SystemContext/);
@@ -292,9 +297,9 @@ test('CLI: referenced images are copied to public/docs-assets and the reference 
 // ---- wildcard c4 markers
 test('embedC4: <!-- c4:Prefix* --> embeds every matching view, naturally sorted, each under a caption', () => {
   const d = tmp();
-  for (const k of ['HostSupport10', 'HostSupport2', 'HostSupport1', 'HostOther']) fs.writeFileSync(path.join(d, `structurizr-${k}.mmd`), `graph ${k}\n`);
+  for (const k of ['HostSupport10', 'HostSupport2', 'HostSupport1', 'HostOther']) fs.writeFileSync(path.join(d, `likec4-${k}.mmd`), `flowchart LR\n  ${k}\n`);
   const out = embedC4('x\n<!-- c4:HostSupport* -->\ny\n', d, 'fail');
-  assert.equal(out, 'x\n**HostSupport1**\n\n```mermaid\ngraph HostSupport1\n```\n\n**HostSupport2**\n\n```mermaid\ngraph HostSupport2\n```\n\n**HostSupport10**\n\n```mermaid\ngraph HostSupport10\n```\ny\n');
+  assert.equal(out, 'x\n**Part 1 of 3**\n\n```mermaid\nflowchart LR\n  HostSupport1\n```\n\n**Part 2 of 3**\n\n```mermaid\nflowchart LR\n  HostSupport2\n```\n\n**Part 3 of 3**\n\n```mermaid\nflowchart LR\n  HostSupport10\n```\ny\n');
   assert.doesNotMatch(out, /HostOther/);
 });
 
@@ -329,21 +334,26 @@ test('rewriteLinks: a reference-style link to a decision record throws', () => {
   assert.equal(rw('See [x][r].\n\n[r]: ../../host/src/lib.rs\n'), `See [x][r].\n\n[r]: ${REPO}/blob/main/host/src/lib.rs\n`);
 });
 
-test('oneLight: the restactd boundary loses the focus stroke; the host and other styles are untouched', () => {
-  const src = 'subgraph 10 ["restactd"]\n  style 10 fill:#ffffff,stroke:#56d5c9,color:#56d5c9\n  subgraph 11 ["Host"]\n    style 11 fill:#ffffff,stroke:#56d5c9,color:#56d5c9\n';
-  const out = oneLight(src);
-  assert.match(out, /style 10 fill:#ffffff\n/);
-  assert.match(out, /style 11 fill:#ffffff,stroke:#56d5c9,color:#56d5c9/);
+test('embedC4: preserves Containers boundaries, labels and styles exactly', () => {
+  const dir = path.join(FIX, 'c4');
+  const source = fs.readFileSync(path.join(dir, 'likec4-Containers.mmd'), 'utf8');
+  assert.equal(embedC4('<!-- c4:Containers -->', dir), '```mermaid\n' + source + '```');
 });
 
-test('dropSystemBoundary: the restactd box goes, its children and the other nodes stay', () => {
-  const src = ['graph TB', '  subgraph diagram ["View"]', '    4["Other"]', '    subgraph 10 ["restactd"]', '      style 10 fill:#ffffff', '      11["Host"]', '    end', '    11-. "Uses" .->4', '  end'].join('\n');
-  const out = dropSystemBoundary(src);
-  assert.doesNotMatch(out, /restactd|style 10/);
-  assert.match(out, /11\["Host"\]/);
-  assert.equal(out.split('\n').filter((l) => /^\s*end$/.test(l)).length, 1, 'only the diagram end is left');
-  assert.equal(dropSystemBoundary('graph TB\n  a-->b'), 'graph TB\n  a-->b');
-  assert.throws(() => dropSystemBoundary('subgraph 10 ["restactd"]\n  subgraph 11 ["Host"]\n  end\nend'), /nested subgraph/);
+test('embedC4: single and wildcard markers accept every character the exporter allows in a key', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'likec4-Service_v2-API.mmd'), 'flowchart LR\n  api\n');
+  for (const key of ['Service_v2-API', 'Service_v2-*']) {
+    assert.match(embedC4(`<!-- c4:${key} -->`, dir), /```mermaid\nflowchart LR\n  api\n```/);
+  }
+});
+
+test('embedC4: other Mermaid files cannot fill a missing single view or wildcard', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'other-HostSupport.mmd'), 'flowchart TB');
+  for (const key of ['HostSupport', 'HostSupport*']) {
+    assert.throws(() => embedC4(`<!-- c4:${key} -->`, dir), /HostSupport/);
+  }
 });
 
 // ---- stripRefs (manifest flag stripRefs: true)

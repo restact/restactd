@@ -1,41 +1,44 @@
 # Embed restactd in a Rust app
 
-Use restactd as a Rust library: register native verbs and custom HTTP routes in your own binary, and let users extend your platform with uploaded verbs.
+Embed restactd when your Rust app needs to serve its own HTTP routes or let
+uploaded code call a Rust function you provide. For example, your app can
+fetch posts for a reader and let that reader write a verb to rank them.
 
-This page is for platform builders. [Authoring verbs](authoring-verbs.md) is written for the people who upload verbs to your platform.
+If you're writing the ranking function to upload, see [Authoring verbs](authoring-verbs.md).
 
 ## The two-tier model
 
-A REST:ACT application has two kinds of code, with a hard trust boundary between them:
+The code you compile into your binary has the permissions of the server
+process. The host runs code your users upload in a sandbox.
 
-| | Trusted platform | Untrusted experience layer |
+| | Code in your application | Uploaded verbs |
 |---|---|---|
-| Who writes it | You (the operator) | Your users / third parties |
-| What it is | Native Rust verbs + custom HTTP routes, compiled into your binary | Sandboxed verbs uploaded over HTTP (wasm / JavaScript / Python) |
-| Trust | TCB, full authority of the process | Confined to what its world imports and what the caller could do |
-| How it runs | A host function | Wasmtime sandbox, fuel/epoch/memory metered |
-| Examples | `feed:candidates`, a WebFinger route, federation delivery | a user's custom feed ranking, a profile widget, a redaction filter |
+| Who writes it | You, the operator | Your users or third parties |
+| What it is | Native Rust verbs and custom HTTP routes compiled into your binary | WebAssembly, JavaScript or Python verbs uploaded over HTTP |
+| Trust | Trusted code with full process authority | Limited to granted interfaces and the permissions of the identity it runs as |
+| How it runs | A host function | A Wasmtime sandbox with fuel, time and memory limits |
+| Examples | `feed:candidates`, a WebFinger route, federation delivery | A custom feed ranking, profile widget or redaction filter |
 
-The platform exposes primitives; users compose them. A native `feed:candidates` verb does the
-privileged, expensive work (an indexed query over everyone's posts, run as the caller); an uploaded
-`timeline:rank` verb a user wrote calls it and re-orders the result however they like. The user's
-code never touches the database directly and is bounded by fuel, but the behavior is theirs. It runs
-with that user's authority, so every read is checked against what the user may read.
+For the feed, write a native `feed:candidates` verb that runs an indexed query
+over everyone's posts. Run it as the caller so it returns only posts that
+person may read. A reader can then upload a `timeline:rank` verb that calls
+yours and sorts the results. The reader controls the ranking without direct
+access to the database. The server limits how much fuel the ranking can use.
 
 > [!NOTE]
-> If everything your platform does can be expressed as uploaded
-> verbs over object data, you don't need to. Run the stock `restactd` binary and deploy verbs to it.
-> Embed when the platform itself needs to do something untrusted code can't be given directly:
-> talk to another server (federation, outbound HTTP), serve a non-`/act` URL (WebFinger, an
-> ActivityPub actor document), or expose a privileged primitive (a cross-user indexed query) as a
-> verb users may compose but not bypass.
+> Use the stock `restactd` binary for applications built entirely from uploaded
+> verbs and object data. Embed it if you need to contact another server,
+> serve a non-`/act` URL such as a WebFinger endpoint or an ActivityPub actor
+> document, or offer a controlled way to run a privileged query.
 
 ## The embedding API
 
 The `restactd` crate provides both the Rust library and the stock server.
 This example assumes your application and the `restactd` checkout are
 sibling directories. Adjust the path to your checkout or use a Git
-dependency pinned to a commit.
+dependency pinned to a commit. The example registers a feed function that
+returns an empty array. Replace the body with your own query when you're
+ready to connect a data source.
 
 ```toml
 # Cargo.toml of your platform crate
@@ -66,26 +69,37 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-`restactd::run(builder)` is the embedding entry point: it opens the configured backends (the same
-`RESTACT_DATA_DIR` / `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies
-your `HostBuilder`, bootstraps, and serves. The stock binary calls `restactd::cli::main()`, which
-parses the command line: `--help`, `--version` and the `healthcheck`, `checkpoint`, `restore`, `reown`,
-`audit ancestry`, `identity-key create`, `subject` and `token mint` subcommands run to completion without starting a server, and with
-no subcommand it calls `restactd::run_default()`. `cli::main()` returns `anyhow::Result<ExitCode>`.
-`run_default()` is `run(configure_host())` with the default extension set, and both it and `run` return
-`Result<(), restactd::BootError>`. The host never ends the process itself: a boot refusal (a bad
-setting, an unusable store, an interlock) or a runtime failure (a bind that fails) is logged once
-and comes back as the error, whose `exit_code()` is 1. Call `run` once per process: telemetry and the
-isolation label are process-global, so a second call after a failure keeps the first call's. Map the error with `fn main() -> ExitCode`, as above. Returning the `Result` from `main`
-would make Rust print a second `Error:` line after the one the host logged.
-Both print the build line on stdout before the host's own boot output (a process-isolation worker
-never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
-Embedding only adds native verbs, routes and site checks. The reference host serves no website, so `GET /` and
-every other path outside the API are free for your own routes.
+Call `restactd::run(builder)` to open the configured storage backends, apply
+your `HostBuilder` registrations and start serving. Your binary uses the same
+settings for storage (`RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`), isolation
+and authentication as the stock server. See [Configuration](configuration.md)
+for the full list. You can register native verbs, custom routes and site checks.
+The server has no built-in website, so `GET /` and other paths outside the
+API are available for your own routes.
+
+**Call `run` once per process.** Telemetry and the isolation label are
+global. Retrying after a startup failure keeps the first call's settings.
+
+The stock binary starts in `restactd::cli::main()`. It handles `--help`,
+`--version`, `healthcheck`, `checkpoint`, `restore`, `reown`, `audit ancestry`,
+`identity-key create`, `subject` and `token mint` without starting a server. With no
+subcommand it calls `restactd::run_default()`. The return type of `cli::main()`
+is `anyhow::Result<ExitCode>`.
+
+`run_default()` is shorthand for `run(configure_host())`, which uses the default
+extensions. Both it and `run` return `Result<(), restactd::BootError>` and
+print the build information to stdout before startup, except in isolation
+workers. The host logs startup failures (bad settings, unusable stores or
+failed safety checks) and runtime failures (such as a failed bind) once.
+It returns an error with `exit_code()` 1. Your application decides when to exit.
+
+In your own binary, map that error to an exit code as shown in
+`fn main() -> ExitCode` above. Returning a `Result` from `main` would make
+Rust print a second `Error:` line.
 
 ### `HostBuilder`
 
-A builder collected before serving. Its chainable methods:
+Chain these methods to register your application's handlers before the server starts.
 
 ```rust
 HostBuilder::new()
@@ -108,11 +122,10 @@ answer refuses boot.
 
 ### Get the script runners
 
-JavaScript and Python verbs run in two WebAssembly components, `js_runner.wasm` and `py_runner.wasm`. Cargo does not
-deliver them with the `restactd` crate, so your binary builds and starts without them, and an upload in either language
-answers `415`. Add the runner for each language you want to accept.
-
-Use the runner that belongs to the restactd code you depend on:
+For JavaScript uploads, install `js_runner.wasm`. For Python, install
+`py_runner.wasm`. Cargo doesn't include these components with the `restactd`
+crate. The server can build and start without them, but uploads in a
+language with no runner return `415`. Match each runner to your dependency.
 
 | Your `restactd` dependency | Runner to use |
 |---|---|
@@ -214,13 +227,17 @@ curl -X POST --data 'Ada' localhost:8080/act/demo:hello      # -> hello Ada
 
 ### Debug builds and the scripting tiers
 
-Cargo reads `[profile]` settings only from the root manifest of the workspace it is building, so your crate does not
-inherit the `[profile.dev.package.*]` overrides in restactd's `Cargo.toml`. Those overrides optimize the Cranelift
-compile path, which a debug build otherwise leaves unoptimized. Without them, a debug build of your binary can need more
-than the compile child's CPU limit (`RESTACT_COMPILE_CPU_SECONDS`, 30 seconds by default) to compile the JavaScript or
-Python runner on a cold compile cache. The host then logs a warning that names the limit and boots with that tier off, so
-`PUT text/javascript` or `text/x-python` answers `415`. A release build is not affected. To keep the tiers in debug
-builds, copy the overrides into the root `Cargo.toml` of your workspace:
+If a script upload works in a release build but fails in a debug build,
+check the startup log. With an empty compile cache, a debug build can exceed
+the compile process's CPU limit (`RESTACT_COMPILE_CPU_SECONDS`, 30 seconds by
+default) while compiling a runner. The server logs the limit, starts without
+that language and returns `415` for `PUT text/javascript` or `text/x-python`.
+
+Cargo reads `[profile]` settings only from the root manifest of the workspace
+you're building. That means your crate doesn't inherit the
+`[profile.dev.package.*]` overrides in restactd's `Cargo.toml` that optimize
+Cranelift for debug builds. Copy these overrides into your workspace's root
+`Cargo.toml` to keep the runners available during development.
 
 ```toml
 [profile.dev.package.cranelift-codegen]
@@ -268,12 +285,36 @@ The list follows restactd's own `Cargo.toml`, so compare the two when you move t
 
 ### Native verbs
 
-A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
-accessor-dispatched, run-as-caller, policy-checked, and quota'd exactly like any verb. It's just
-backed by a Rust function instead of a wasm component, and is protocol-invisible (a client cannot
-tell). It consumes no fuel (it's TCB code), is exempt from the memory and compute limits, and is bounded by wall-time + the per-tenant quota. Its descriptor in discovery, `:verb/meta` and `/openapi.json` therefore carries `maxDurationSeconds` and no `maxComputeUnits` or `maxMemoryBytes`. A native verb's `limits.wall_clock_ms` (2 s by default) is its wall like a wasm verb's, and a native root's wall bounds the verbs it composes. The calls that reach the store, the bus, another verb or outside work (`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `delete_at`, `remove_bytes_at`, `publish`, `compose` and `block_on`) are refused with `timeout` after the wall and take no effect; the bound `set`/`set_value`/`set_subject`/`remove` still return `Ok` and are dropped with the buffer at the verdict. A handler that returns after the wall answers `504` and commits nothing it buffered, whether it returns a success or an error. Native code cannot be stopped, so the `504` is sent when the handler returns (or at the request timeout if it never does); keep slow work inside the wall.
+A native verb is a trusted Rust function. Clients call it in the same way as
+an uploaded verb. The host applies the same routing, composition, accessor
+dispatch, caller permissions, policy checks and tenant quotas to both.
 
-A native verb's errors keep their code and status, with one exception: only the host's quota, deadline and idempotency checks raise `quota`, `timeout` and `request-in-flight`, so a native that returns one of them answers `422` `invalid-input` naming the code, with no `Retry-After`. A refusal the host itself raised in the same request, such as a composed call's `quota` or `timeout` or the commit's `quota`, keeps its status when the native passes it up. A native fronting a busy or slow upstream answers `unavailable` (`503`) instead.
+Native code consumes no WebAssembly fuel and has no guest memory or compute
+limit. In discovery, `:verb/meta` and `/openapi.json`, its descriptor includes
+`maxDurationSeconds` and omits `maxComputeUnits` and `maxMemoryBytes`.
+
+The deadline in `limits.wall_clock_ms` defaults to 2 seconds. When the native
+verb starts a call chain, its deadline also limits the verbs it calls.
+
+- After the deadline, `set_at`, `set_value_at`, `set_subject_at`, `remove_at`,
+  `delete_at`, `remove_bytes_at`, `publish`, `compose` and `block_on` fail with
+  `timeout` and take no effect.
+- On the bound object, `set`, `set_value`, `set_subject` and `remove` can still
+  return `Ok`. The host discards those buffered writes.
+- A handler that returns late gets `504` whether it succeeded or failed.
+  The host can't interrupt native code, so it sends the `504` only when the
+  handler returns or the request times out. Set time limits on slow work in your handler.
+
+Native errors normally keep their code and status. Some codes, including
+`quota`, `timeout` and `request-in-flight`, require a matching failure in
+the host. Returning one yourself produces `422` `invalid-input` with the
+attempted code and no `Retry-After`. You can pass through a composed call's
+`quota` or `timeout` or a commit's `quota` from the same request and keep the
+original status. For a busy or slow upstream service, return `unavailable`
+(`503`).
+
+This counter action needs the object grant. The read can fail, so propagate
+a store error before handling a missing or nonnumeric count.
 
 ```rust
 use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
@@ -282,7 +323,7 @@ use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
 let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
 spec.granted_data = true;                       // grant the `object` capability
 let handler = std::sync::Arc::new(|ctx: &mut NativeCtx| {
-    let n: u64 = ctx.get("count").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let n: u64 = ctx.get("count")?.and_then(|s| s.parse().ok()).unwrap_or(0);
     ctx.set("count", &(n + 1).to_string())?;    // buffered; commits if the invocation succeeds
     Ok(serde_json::to_vec(&serde_json::json!({ "count": n + 1 })).unwrap_or_default())
 });
@@ -418,9 +459,14 @@ built-in route panics at startup (an operator error, surfaced loudly). `GET /` a
 
 ## Site checks
 
-A site check is a rule your application registers on `HostBuilder` for what leaves an address: only the games a caller may
-choose, no banned words. It holds whoever wrote the code there, also after the code is edited, inherited or replaced. No verb,
-upload or policy change can add, replace or remove one. The types are in `restactd::site_checks`.
+A site check lets your application decide which results a caller can receive.
+Register the rule on `HostBuilder` for a particular address. The rule still
+applies if someone edits, replaces or inherits the verb that answers there.
+Only your application can change the rule. The types live in `restactd::site_checks`.
+
+In this example, a club lets members upload a function to plan a game night.
+The application supplies the list of games and accepts up to five IDs from
+that list. A second rule rejects results that contain a banned word.
 
 This example also needs `serde_json = "1"` in your `Cargo.toml`.
 
@@ -455,9 +501,10 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-The check reads every function result, action answer, HTTP verb answer, error, plainly read object, listed value and streamed event under `club`. The preparation reads the club's games with
-the caller's own permissions, gives them to `club/rules:plan` as its input and accepts only an answer that picks from them. What a caller sends as input is
-ignored, so tell the people who call the function.
+The word check applies to all seven kinds of results under `club` listed below.
+The preparation reads the games with the caller's permissions and passes them
+to `club/rules:plan`. Tell callers that the server replaces whatever input
+they send with this list.
 
 ### What is checked, and what you can skip
 
@@ -646,17 +693,19 @@ On a route with a preparation, an error keeps its code only if it is `invalid-in
 
 ## The enablers
 
-Four capabilities make a data-shaped application (a feed, a profile, media) buildable.
+A social app can use these four capabilities to build a feed, serve profile pictures and control which posts each reader sees.
 
 ### The query primitive (collections)
 
-Object data is more than key/value lookups: the store has an ordered, prefix-scoped,
-predicate-filtered, cursor-paginated query. A native verb reaches it via `ctx.query(...)`, and it is
-the foundation of any collection: a timeline, an outbox, a search result, a leaderboard. Uploaded
-verbs reach the same primitive through the `object` capability's `query` (feature
-`verb-object-query`), which returns an ACL-filtered, cursor-paginated page under a host-clamped
-per-call cap. The separate `object-query` token gates only the `GET /act?filter=/readMask=` listing
-refinement.
+To build a timeline, ask the store for one page of posts under a path prefix.
+You can specify an order, filter on a property and pass a cursor to fetch
+the next page. A native verb uses `ctx.query(...)`. Uploaded verbs use the
+`object` capability's `query` when the server advertises `verb-object-query`.
+The host filters each page by access rights and caps the page size per call.
+The separate `object-query` token covers just the listing options in
+`GET /act?filter=/readMask=`.
+
+This native handler asks for Alice's 20 newest posts.
 
 ```rust
 // "newest 20 posts in this user's outbox", run as the caller, so ACLs apply.
@@ -723,8 +772,7 @@ and a custom route stores one with `rc.exec.object_put_blob`. Streaming is not a
 
 ### Representation negotiation
 
-One object, many representations. A native verb (or accessor) inspects `Accept` and emits the right
-content type per invocation:
+A native verb, including an accessor, can read `Accept` to decide how to return a profile. A browser might want HTML while a federated server needs an ActivityStreams document.
 
 ```rust
 let handler = std::sync::Arc::new(|ctx: &mut NativeCtx| {
@@ -761,15 +809,14 @@ setuid-style.)
 
 ## Worked example: a social platform users can reshape
 
-Here is a motivating case: an ActivityPub server that interoperates with Mastodon, whose
-differentiator is that users shape their own experience: custom feed ranking, custom search,
-custom views of their own data.
+Suppose you're building an ActivityPub server that works with Mastodon.
+Alice wants posts with images near the top of her timeline. Another reader
+wants a custom search or a different view of their profile.
 
-The split: the federation engine (HTTP signatures, delivery, inbox processing, key management)
-is trusted native code in your binary (it makes outbound calls and owns crypto, which untrusted
-code can't be handed). The experience layer (how a timeline is ranked, what a search does, how a
-profile renders) is untrusted, user-uploaded verbs that run as the user and compose your
-primitives.
+Keep HTTP signatures, delivery, inbox processing and key management in trusted
+Rust code. Readers can upload their own ranking, search and display verbs.
+Those verbs run as the reader and call the native functions you register.
+This sketch shows the registrations. You supply the handlers and policies.
 
 ```rust
 fn main() -> std::process::ExitCode {
@@ -791,8 +838,9 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-Now a user makes the platform theirs without you shipping anything. They upload a verb (JavaScript,
-no toolchain) that re-ranks the native candidates:
+Alice uploads this JavaScript verb to rank the posts your native query returns.
+It moves posts with media up the list and links without other content down,
+then returns the first 40 results.
 
 ```javascript
 // timeline:rank, deployed by the user at users/alice/timeline:rank.

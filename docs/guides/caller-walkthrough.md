@@ -63,9 +63,14 @@ ALICE=$(restactd token mint --sub alice --role staff)
 BOB=$(restactd token mint --sub bob)
 ```
 
-`restactd` keeps no user list. A user is whoever a valid token names. Alice is a librarian with the `staff` role. Bob is a reader with no role. Each token lasts an hour by default. You can change that with `--ttl` up to the server’s limit, seven days by default.
+`restactd` gets each user’s identity and roles from a valid token. There’s
+no separate user list. Alice’s token gives her the `staff` role. Bob’s token
+has no role. Both tokens expire in an hour by default. You can change that
+with `--ttl` up to the server’s limit, seven days by default.
 
-`restact` sends the token in `RESTACT_TOKEN` only to a server you named, which is why `RESTACT_URL` is set. For longer use, a named context stores the server and token: see [Tokens](../cli.md#tokens).
+`restact` sends the token in `RESTACT_TOKEN` only to a server you named.
+That’s why step 1 set `RESTACT_URL`. To save a server and token together for
+later use, see [Tokens](../cli.md#tokens).
 
 ## 3. Seed the library as Alice
 
@@ -77,9 +82,15 @@ echo '{"title":"Children of Dune","pages":"444","author":"frank-herbert","series
 echo '{"title":"Foundation","pages":"255","author":"isaac-asimov","series":"foundation"}' | RESTACT_TOKEN=$ALICE restact put library/book/9 --content-type application/json
 ```
 
-Each command prints nothing. The records use the paths and fields of the demo library, which numbers its books by row, so book 9 is *Foundation*.
+These commands print nothing on success. The paths and fields match the
+demo library, which numbers its books by row. That’s why *Foundation* is book 9.
 
-Books 1 and 9 have no `$policy`, so anyone may read them. Books 2 and 3 carry `"$policy":{"read":["role:staff"]}`, so only a caller whose token holds the `staff` role may read them. `library` has to exist first, because on a server with authentication a verb is deployed onto an object its deployer owns.
+Anyone can read books 1 and 9 because they have no `$policy`. Books 2 and 3
+carry `"$policy":{"read":["role:staff"]}`, so only callers with the `staff`
+role can read them.
+
+Alice creates `library` first so she can deploy a function there in the next
+step. With authentication enabled, she must own the object she deploys to.
 
 ## 4. Deploy one function as Alice
 
@@ -102,9 +113,17 @@ RESTACT_TOKEN=$ALICE restact deploy summary.js --verb library:summary --kind fun
 deployed library:summary
 ```
 
-`obj.query` returns one page of the objects under a prefix that the caller may read. Four books fit on one page; a bigger library pages with `cursor` (see [Query a subtree](object-data.md#query-a-subtree)). `--exec public` lets anyone call the verb, since a new verb is otherwise private to its deployer. `--deny compose --deny event` withholds two capabilities this read-only verb does not need; step 9 shows the result.
+`obj.query` returns one page of objects under the prefix, filtered by the
+caller’s read permissions. All four books fit on one page. For a larger
+library, use `cursor` to fetch the remaining pages before adding up the totals
+(see [Query a subtree](object-data.md#query-a-subtree)).
 
-Nothing on the command line says whose permissions the verb uses. Running as the caller is the default.
+`--exec public` lets anyone call the function. By default, only the deployer
+can call a new verb. Making it public leaves the books’ read policies intact
+because the function runs as its caller by default.
+
+`--deny compose --deny event` withholds two capabilities this function
+doesn’t need. You’ll see the effect in step 9.
 
 ## 5. Call the same URL as each user
 
@@ -135,9 +154,15 @@ restact call library:summary
 {"books":2,"pages":667,"titles":["Dune","Foundation"]}
 ```
 
-The URL and the code are the same, and the token is the only difference. The function ran as Alice and then as Bob, and the host checked every read it made against that caller. Bob's call reads only books 1 and 9. The last call runs without a token in a subshell, so it gets the same answer as Bob and leaves your shell's token setting alone.
+Bob and the anonymous caller both see books 1 and 9. The host checks each
+read against the caller’s permissions before the function totals the pages.
+The last call unsets the token in a subshell, leaving your shell’s token
+setting alone.
 
-Alice reads books 2 and 3 because her token carries `staff`, not because she wrote them: a token for `alice` without `--role staff` gets the same two books as Bob. A policy that should always admit the owner lists `owner` too.
+Alice can read books 2 and 3 because her token carries `staff`. Even though
+she owns both books, a token for `alice` without `--role staff` gets the same
+two books as Bob. To give the owner access regardless of role, include `owner`
+in the read policy too.
 
 The response is marked `Cache-Control: private, no-cache` and `Vary: Authorization`, so a shared cache does not hand Alice's answer to Bob.
 
@@ -185,7 +210,8 @@ RESTACT_TOKEN=$BOB restact call library:summary
 {"books":3,"pages":1111,"titles":["Dune","Children of Dune","Foundation"]}
 ```
 
-`null` removes book 3's policy, so everyone can read it. Nothing was redeployed, and Bob's call to the same URL now includes the book. The policy decided the earlier answer.
+`null` removes book 3’s policy, so everyone can read it. Bob’s next call
+includes all 444 pages of *Children of Dune* without a redeploy.
 
 ## 9. See what the verb may do
 
@@ -218,7 +244,7 @@ RESTACT_TOKEN=$BOB restact discover --raw | jq '.verbs[] | select(.route == "lib
 }
 ```
 
-The owner's view needs no `jq`:
+As the owner, Alice can read the metadata and policy directly, without `jq`.
 
 ```sh
 RESTACT_TOKEN=$ALICE restact get library:summary/meta
@@ -269,6 +295,12 @@ Stopping the in-memory server clears the library. The script and log remain
 in `$DEMO`. The server also keeps a [compile cache](../configuration.md)
 across runs.
 
-The host checked the verb's `execute` policy against each caller, ran it as that caller, and checked each object read against the caller. One deployed function gave each user the answer that user may see.
+The verb’s `execute` policy determines who can call it. For this function,
+each book’s read policy determines which titles and pages count toward the
+caller’s totals.
 
-Next, [Add authentication](authentication.md) covers OIDC and proxies, and [Identity and authority](../concepts/identity-and-authority.md) explains the model. The [Tutorial](../start/tutorial.md) builds a multi-user app, and [Walkthrough: an agent calls a verb on an object](agent-walkthrough.md) calls a verb from an MCP client.
+For OIDC and proxies, see [Add authentication](authentication.md).
+[Identity and authority](../concepts/identity-and-authority.md) explains how
+the host checks permissions. To build a multi-user app, follow the
+[Tutorial](../start/tutorial.md). To try an MCP client, see
+[Walkthrough: an agent calls a verb on an object](agent-walkthrough.md).

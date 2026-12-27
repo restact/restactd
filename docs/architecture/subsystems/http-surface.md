@@ -37,16 +37,27 @@ sources:
 
 # HTTP surface
 
-`host/src/lib.rs` is the library root and the embedding boundary: `run` / `run_default` (an
-embedder builds a `HostBuilder` with native verbs, custom routes and site checks, then calls `run`; `handle_act` marks
-answers from covered verbs and objects `Cache-Control: private`, and `data_plane.rs` judges a covered stored read, ADR-0221). Both return
-`Result<(), BootError>` (`host/src/boot_error.rs`): every refusal or failure is logged once where it
-happens and the library never exits the process, so the caller maps the error to an exit status
-(`e.into()`, 1).
-`host/src/server/router.rs` holds `build_router` (the route table), `host/src/custom_routes.rs` the
-`custom_route_handler` (adapts embedder routes and resolves the request's principal ONCE, before the
-handler runs — ADR-0094 D2), and `host/src/server/dispatch.rs` `handle_act`, the
-`/act/...` dispatcher. `host/src/edge_auth.rs` walks the identity chain per request, and answers a credential of a refused subject as one that fails verification. For `/mcp` a layer on the facet's own router (`mcp_facet.rs`) walks it once for each `POST`, in a `restact.auth` span and inside the delegation recognition scope, before the message is read: a refusal is returned as the HTTP response, and the identity reaches the tool in the request's extensions. So the facet admits a delegated token exactly when the router recognises delegation. Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
+`host/src/lib.rs` exposes the library entry points `run` and `run_default`. An embedder
+configures a `HostBuilder` with native verbs, custom routes and site checks, then calls `run`.
+For site checks, `handle_act` marks responses from covered verbs and objects
+`Cache-Control: private`, and `data_plane.rs` judges covered reads from storage (ADR-0221).
+Both entry points return `Result<(), BootError>` (`host/src/boot_error.rs`). The library logs
+each refusal or failure once where it occurs and never exits the process. The caller maps
+the error to an exit status (`e.into()`, 1).
+
+`host/src/server/router.rs` defines the route table in `build_router`. In `host/src/custom_routes.rs`,
+`custom_route_handler` adapts embedder routes and resolves the request's principal once before
+the handler runs (ADR-0094 D2). In `host/src/server/dispatch.rs`, `handle_act` dispatches
+`/act/...` requests.
+
+`host/src/edge_auth.rs` walks the identity chain for each request. It answers a credential
+of a refused subject as one that fails verification. On `/mcp`, the facet's
+router (`mcp_facet.rs`) does this once per `POST` before reading the message, in a
+`restact.auth` span within the delegation recognition scope. A refusal becomes the HTTP response.
+Otherwise, the request's extensions carry the identity to the tool. The facet admits delegated
+tokens exactly when the router recognises delegation.
+
+Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
 contains `%00` with `400 invalid-input`, on every method and route, embedder routes included,
 before authentication. Just inside the unread-body layer, the CORS layer (`cors_layer` in `server/middleware.rs`, only with `RESTACT_CORS_ALLOW_ORIGIN` set) answers preflights itself (one the Host guard refuses is left to that guard) and adds the response fields to everything inside it, so a slot or deadline refusal carries them; its two header lists are one table of registry rows, filtered by the advertised features (ADR-0213). Inside it, `server/inflight.rs` takes the request permit; under authentication it first classifies the caller (`edge_auth::budget_class`) and takes an anonymous request a slot of its share without waiting (ADR-0170). The innermost router-wide layer, `body_budget.rs`, charges each request body to a
 per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of ADR-0170); the guards above it never read a body. Handlers are split per concern over the shared `AppState`

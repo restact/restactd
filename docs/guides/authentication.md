@@ -1,6 +1,10 @@
 # Add authentication
 
-By default restactd has no authentication: every caller is anonymous and can do anything. This guide turns on authentication with signed tokens, shows two users getting different results from the same verb, and then covers verifying tokens from a real identity provider, running behind an authenticating proxy and signing in from a browser app.
+By default, restactd treats every caller as anonymous and allows anyone
+who can reach the server to change code and data. Keep that setup local.
+For a first test, use signed tokens to give Alice and Bob different access
+to the same verb. If you already have an identity provider or an authenticating
+proxy, you can use it to sign users in, including from a browser app.
 
 ## Prerequisites
 
@@ -32,7 +36,10 @@ echo "$SECRET"
 RESTACT_JWT_SECRET="$SECRET" cargo run -p restactd
 ```
 
-The host refuses to start with an HS256 secret shorter than 32 bytes, and with the well-known example value `replace-with-at-least-32-random-bytes`. The host runs in the foreground, so keep the printed secret for the second terminal; the token commands below need the same value.
+Keep this test secret private. The server runs in the foreground, so you’ll
+need the printed value in a second terminal to sign tokens. The host refuses
+to start with a secret shorter than 32 bytes or the well-known example value
+`replace-with-at-least-32-random-bytes`.
 
 The log confirms the mode:
 
@@ -43,7 +50,14 @@ object binding: strict
 …
 ```
 
-Once any authentication is configured two things change. Anonymous callers can still read, but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And `RESTACT_OBJECT_BINDING` now defaults to `strict`: deploying a verb onto an object that does not exist answers `409`, so create the object first, and deploying onto an existing object requires owning it and being allowed to write it (`403` otherwise). [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) has the full rules.
+With authentication enabled, anonymous callers can still read public data.
+Deploys and data writes (`PUT`, `PATCH` or `DELETE`) without a token return
+`401` in this example.
+
+`RESTACT_OBJECT_BINDING` now defaults to `strict`. Create the object before
+deploying a verb on it or the host returns `409`. You must own the object
+and be able to write it, or the host returns `403`. See
+[Who may define a verb where](../configuration.md#who-may-define-a-verb-where).
 
 ```sh
 curl -i -X PUT -H 'Content-Type: application/json' -d '{}' http://localhost:8080/act/x
@@ -205,7 +219,12 @@ The signing algorithm is taken from the key (RSA means RS256, EC P-256 means ES2
 
 ### Try it without a provider
 
-This Node script plays the identity provider: it serves a key set on `127.0.0.1:9400` and prints a signed token for each name you give it. Save it as `fake-idp.js`:
+This Node script serves a key set on `127.0.0.1:9400` and prints a signed
+token for each name you give it. Save it as `fake-idp.js`.
+
+Stop the earlier HS256 server before trying this setup. Run the Node command
+in one terminal and leave it serving keys. Run the remaining command in a
+fresh terminal from the checkout root to start restactd with OIDC.
 
 ```js
 const http = require('http');
@@ -320,7 +339,10 @@ At startup the host logs which header it trusts, so the mode is never silent.
 
 ## Sign in from a browser app
 
-restactd authenticates each request on its own, from a bearer token or from the identity header of a proxy you trust. It has no login page, runs no login flow, sets no cookies and keeps no login sessions. Sign-in happens somewhere else, in your identity provider or in a proxy in front of restactd, and the browser then sends proof of who the user is on each request. There are two arrangements.
+Users sign in with your identity provider or with a proxy in front of
+restactd. On each request, restactd checks a bearer token or reads an identity
+header from a trusted proxy. It has no login page or login flow of its own,
+sets no cookies and keeps no login sessions.
 
 ### A single-page app with an OIDC provider
 

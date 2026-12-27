@@ -1,6 +1,8 @@
 # Lifecycle hooks
 
-A lifecycle hook is a verb that restactd runs for you when an object is created, changed or deleted. This guide deploys three hooks that write an audit trail, then shows what runs the hook, how failures are handled and how to switch hooks off.
+When an object changes, restactd can run a verb called a lifecycle hook.
+In this example, three hooks record the latest creation, change and deletion
+of a note. A failed hook leaves the original write in place.
 
 ## Prerequisites
 
@@ -19,7 +21,9 @@ function invoke(input) {
 }
 ```
 
-The hook records each event on a separate `audit` object. It does not write back to the object that fired it, which would be circular for `onDelete`.
+The hook writes to a separate `audit` object, so the record survives deletion
+of the note, including when `onDelete` runs. It uses the event name as the property key. Each new event of
+the same kind replaces the previous entry.
 
 ## 2. Deploy it for every `notes/{id}`
 
@@ -47,7 +51,8 @@ A hook must be an action. Deploying one with `kind=function` is refused at deplo
 
 ## 3. Trigger the hooks
 
-Write, rewrite and delete a note, then read the audit object after each step:
+Create a note and check the audit object. Then change and delete the note
+before reading the audit object again.
 
 ```sh
 curl -X PUT -H 'Content-Type: application/json' -d '{"title":"first"}'  http://localhost:8080/act/notes/1

@@ -19,15 +19,18 @@ creates the library, uploads both verbs and changes the filter at the same URL.
 
 ## Run
 
-From the root of a [repository checkout](https://github.com/restact/restactd),
-start the server with the pinned Rust toolchain.
+If you plan to try the book club example, follow the JavaScript runner
+instructions below before starting the server. From the root of a
+[repository checkout](https://github.com/restact/restactd),
+use the pinned Rust toolchain to start the server.
 
 ```sh
 cargo run -p restactd
 ```
 
-With an installed binary, run `restactd`. In a second terminal, check the
-server and see which languages and features it offers.
+If you installed a binary, start it with `restactd` instead. Leave the server
+running. In a second terminal, check its health and list the languages and
+features it offers.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/healthz
@@ -36,7 +39,8 @@ curl -fsS http://127.0.0.1:8080/.well-known/restact
 
 By default the server listens on loopback, keeps data in memory and treats
 everyone as the same anonymous caller. Anyone who can reach a fresh server
-can change the code and data. Keep this setup local.
+can change the code and data. Keep this setup local. Stopping the server
+clears the in-memory store.
 
 ## Choose a language
 

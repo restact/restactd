@@ -24,13 +24,15 @@ On [GitHub Releases](https://github.com/restact/restactd/releases), look for the
 | Linux, arm64 | `aarch64-unknown-linux-gnu` |
 | macOS, Apple silicon | `aarch64-apple-darwin` |
 
-Other platforms, Intel Macs included, build from source untested. Windows is not supported.
+Source builds on other platforms, including Intel Macs, are untested. Windows is unsupported.
 
 Set `VERSION` to the release tag without its leading `v`, including any `-rc` suffix. The commands use `0.1.0-rc.2` and x86-64 Linux as examples. Replace both values with the ones you selected.
 
 ### Pick an archive
 
-The host comes in two flavours. `restactd` is the default: it keeps data in memory, or on the filesystem when `RESTACT_DATA_DIR` is set, and refuses to start if `RESTACT_DATABASE_URL` is set. `restactd-full` adds the PostgreSQL backend, the OpenBao secrets backend and OpenTelemetry export, so pick it for a PostgreSQL cluster or for traces and metrics. The OpenTelemetry exporter in the `-full` build starts when an OTLP endpoint is set (`OTEL_EXPORTER_OTLP_ENDPOINT` or a per-signal one); setting `OTEL_SDK_DISABLED=true` turns it off whatever else is set. See [Observability](../operate/observability.md).
+Both server archives include the JavaScript and Python runners. Choose `restactd` for the quickstart. It keeps data in memory unless you set `RESTACT_DATA_DIR` to store it on disk. It refuses to start if you set `RESTACT_DATABASE_URL`.
+
+Choose `restactd-full` if you need PostgreSQL, OpenBao for secrets or OpenTelemetry export. In the `-full` build, setting an OTLP endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT` or a per-signal endpoint) starts the exporter. Setting `OTEL_SDK_DISABLED=true` disables it even with an endpoint configured. See [Observability](../operate/observability.md).
 
 | Archive | Contents |
 |---|---|
@@ -248,7 +250,7 @@ restact --url http://127.0.0.1:8080 discover
 
 ### Optional pieces
 
-Without them the server still starts. It omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`. A seed bundle's `optional` entries whose module is missing are skipped (see [Seed content at startup](../seeding.md)).
+The server starts even if a runner is missing. It leaves that language out of discovery and returns `415` for uploads in that language. When loading a seed bundle, the server skips `optional` entries whose modules are missing. See [Seed content at startup](../seeding.md).
 
 | You want | Run | Notes |
 |---|---|---|

@@ -1,10 +1,10 @@
 # Capabilities and budgets
 
-A verb can reach only what it imports, and it can spend only what its budget allows. This page explains both limits and what a caller sees when one is hit.
+Capabilities determine which operations an uploaded verb can request. Budgets limit the work it can do. For example, a verb might have permission to read books from a library but run out of time before it finishes searching them.
 
 ## Capabilities
 
-Every verb is a WebAssembly component built for a WIT world. The world lists the host interfaces the component imports, and the host links nothing else. No world offers sockets, and the WASI filesystem interface is linked with no directories, so a verb has no way to read a file or open a connection. At upload the host inspects the component's imports and refuses any it does not offer: a component importing `wasi:sockets` is rejected with `403 disallowed-import`.
+Each uploaded component, including the runners for JavaScript and Python, targets a WIT world. The world lists the host interfaces the component imports, and the host links nothing else. No world offers sockets, and the WASI filesystem interface is linked with no directories, so a verb has no way to read a file or open a connection. At upload the host inspects the component's imports and refuses any it does not offer: a component importing `wasi:sockets` is rejected with `403 disallowed-import`.
 
 The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every verb that imports them. Others are gated, meaning the host links them only for verbs that import them and then checks each call.
 
@@ -31,7 +31,7 @@ Script verbs are in the same position, with one difference. The JavaScript and P
 
 ## Metering
 
-Each invocation runs under three limits, enforced by Wasmtime:
+Wasmtime enforces three limits on uploaded code.
 
 | Resource | Mechanism | When it runs out |
 |---|---|---|
@@ -39,7 +39,29 @@ Each invocation runs under three limits, enforced by Wasmtime:
 | Wall clock | Epoch interruption, a deadline in milliseconds; a sleep or WASI clock wait is cut at the same deadline | `504` |
 | Memory | A cap on guest linear memory | `507` |
 
-A verb that requests nothing gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory. The memory limit bounds the total across all of the verb's linear memories, not each one, and a verb's tables together hold at most 100,000 elements (`RESTACT_WASM_MAX_TABLE_ELEMENTS`) and its store at most 10,000 live component handles, the runtime's own included (`RESTACT_WASI_MAX_HANDLES`). A verb's `wasi:random` call returns at most 64 KiB (`RESTACT_WASI_MAX_RANDOM_BYTES`). A `wasi:io` stream write carries at most 64 KiB (`RESTACT_WASI_MAX_STREAM_WRITE_BYTES`) and a blocking write 4096 bytes (`RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES`), and a `poll` over more than 10,000 pollables is refused (`RESTACT_WASI_MAX_POLL_LIST`); a larger `wasi:random` request, write or poll list traps. The values shown are the defaults. Fuel and wall-clock time are shared across a composition: the whole call tree runs within the root verb's wall-clock limit, and a composed verb runs in what remains of it (its own smaller limit still applies). The memory limit applies to each verb separately. A verb may request its own limits at deploy time with `?fuel=`, `?wall_ms=` and `?mem_mb=`. The host clamps each request to an operator ceiling (`RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_WALL_MS`, `RESTACT_MAX_VERB_MEMORY_MB`; defaults 100000000000, 30000 and 512), so an upload cannot grant itself unbounded compute. The wall-clock limit is the real bound on CPU time. The same limits apply on both executor backends.
+By default, an invocation gets 200,000,000 fuel units, 2 seconds and 32 MiB
+of memory. All calls in a chain share fuel and the first verb's deadline.
+A nested call gets only the time left, or its own shorter limit. Each verb has
+a separate memory limit covering all its linear memories together.
+
+At deployment, request limits with `?fuel=`, `?wall_ms=` and `?mem_mb=`.
+The server caps them at the operator's ceilings (`RESTACT_MAX_VERB_FUEL`,
+`RESTACT_MAX_VERB_WALL_MS`, `RESTACT_MAX_VERB_MEMORY_MB`, respectively
+100000000000, 30000 and 512 by default). The deadline bounds CPU time even
+with a high fuel allowance. Both executor backends enforce the same limits.
+
+The host also limits the resources a single verb can allocate or request.
+These are the defaults.
+
+- All tables together can hold 100,000 elements (`RESTACT_WASM_MAX_TABLE_ELEMENTS`).
+  The store can hold 10,000 live component handles, including the runtime's
+  own handles (`RESTACT_WASI_MAX_HANDLES`).
+- Each `wasi:random` request can return up to 64 KiB (`RESTACT_WASI_MAX_RANDOM_BYTES`).
+- A `wasi:io` stream write can carry 64 KiB (`RESTACT_WASI_MAX_STREAM_WRITE_BYTES`).
+  A blocking write can carry 4096 bytes (`RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES`).
+- A `poll` can take up to 10,000 pollables (`RESTACT_WASI_MAX_POLL_LIST`).
+
+An oversized `wasi:random` request, stream write or poll list traps.
 
 A JavaScript or Python verb is parsed again on every call, and the parse uses part of the run fuel before the verb's own code starts. A large source can use up the default 200,000,000 units on loading alone and answer `429`. Roughly, depending on the source, Python hits this at about 73 KB and JavaScript at about 185 KB; both are accepted at upload up to 256 KiB. Deploy a large source with a higher `?fuel=`, up to the operator's ceiling. A deploy of a JavaScript source over 163,840 bytes or a Python source over 65,536 bytes with no `fuel=` warns in the response.
 

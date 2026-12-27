@@ -1,6 +1,6 @@
 # Language tiers
 
-Every verb runs as a WebAssembly component in one sandbox. What differs is how it gets there. You can bring a compiled component, or upload JavaScript or Python source that the host interprets inside a shared runner component.
+restactd runs uploaded code in a WebAssembly sandbox. Upload a compiled component directly, or send JavaScript or Python source for the corresponding runner to interpret. The runners are themselves WebAssembly components.
 
 | Tier | You upload | Needs a toolchain | Who runs it |
 |---|---|---|---|
@@ -16,9 +16,17 @@ Any language that compiles to a WASI 0.2 component can write a verb. Rust is the
 
 ## JavaScript
 
-A JavaScript verb defines `function invoke(input)`. The host stores the source and, on each request, passes it with the request input to one trusted QuickJS runner component. Nothing is compiled per upload, so the host has no compiler to attack.
+A JavaScript verb defines `function invoke(input)`. The host stores the source and, on each request, passes it with the request input to one trusted QuickJS runner component. The host doesn't compile a separate WebAssembly component for each script.
 
-The runner exposes the host capabilities as globals: `log`, `apiRoot`, `compose`, `publish`, `obj` (`get`, `getBytes`, `getBytesAt`, `set`, `getAt`, `setAt`, `setAtIf`, `remove`, `removeAt`, `delete`, `deleteAt`, `removeBytes`, `removeBytesAt`, `query`, `path`, `shape`, `shapeAt`, `setSubject`, `setSubjectAt`; on a pairwise host the two store the caller's real subject only with the caller's consent, see [Authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller)), `llm` (`complete`) and `caller` (`subject`, `isAnonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`, `subjectKind`), beside a pure-computation part of the web platform (`TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto`, `navigator`, `reportError` and `self`; the [guide](../guides/javascript.md) lists each name and what it leaves out). The runner caps its heap at 24 MiB and its stack at 192 KiB, below the host limits, and declares a 160 MiB linear-memory maximum. A script that recurses without end, or allocates past the heap, exhausts memory and the request fails with `507` and `restact_code: memory-limit`; the host is unaffected. A source that does not parse is rejected at upload with `422`. See [Write verbs in JavaScript](../guides/javascript.md).
+The runner exposes host capabilities through global functions and objects.
+
+- Call `log`, `apiRoot`, `compose` and `publish` directly.
+- Use `obj` for object data (`get`, `getBytes`, `getBytesAt`, `set`, `getAt`, `setAt`, `setAtIf`, `remove`, `removeAt`, `delete`, `deleteAt`, `removeBytes`, `removeBytesAt`, `query`, `path`, `shape`, `shapeAt`, `setSubject`, `setSubjectAt`). On a pairwise host, the last two methods need the caller's consent outside the owner's own chain. See [Authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller).
+- Use `llm` (`complete`) for text generation and `caller` for identity (`subject`, `isAnonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`, `subjectKind`).
+
+The runner also provides a subset of web APIs (`TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto`, `navigator`, `reportError` and `self`; the [guide](../guides/javascript.md) lists each name and what it leaves out).
+
+The runner caps its heap at 24 MiB and its stack at 192 KiB, below the host limits, and declares a 160 MiB linear-memory maximum. A script that recurses without end, or allocates past the heap, exhausts memory and the request fails with `507` and `restact_code: memory-limit`; the host is unaffected. A source that does not parse is rejected at upload with `422`. See [Write verbs in JavaScript](../guides/javascript.md).
 
 ## Python
 
@@ -27,7 +35,7 @@ A Python verb defines `def invoke(input)`. It is interpreted by monty, a Python 
 - `log`, `api_root`, `compose` and `publish` are functions. `obj`, `llm` and `caller` are host-provided objects in snake_case: `obj.get`, `get_bytes`, `get_bytes_at`, `set`, `get_at`, `set_at`, `remove`, `remove_at`, `delete`, `delete_at`, `remove_bytes`, `remove_bytes_at`, `shape`, `shape_at`, `set_at_if`, `path`, `query`, `set_subject`, `set_subject_at`, `llm.complete` and `caller.subject`, `is_anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`, `subject_kind`. `obj.query` takes keyword arguments and returns a page object, with the same fields as the JavaScript page in snake_case.
 - Input is a `str`. Return a string, or a dict or list that is serialised as JSON; `None` gives an empty body.
 
-What runs, checked against the pinned runner:
+The pinned runner supports the following subset.
 
 - Works: functions, lambdas, default arguments, `*args` and `**kwargs` parameters, decorators, `global` and `nonlocal`, comprehensions (list, dict, set) and generator expressions, f-strings with format specs and `!r`, `try`/`except`/`else`/`finally`, `raise ... from`, `assert`, the walrus operator, type annotations, slicing, big integers, and `async def` with `await`, `asyncio.run` and `asyncio.gather`.
 - Also works: `class` definitions, `%` formatting and `str.format`.
@@ -49,4 +57,4 @@ A source that does not parse is rejected at upload with `422`. See [Write verbs 
 
 ## Choosing a tier
 
-Use JavaScript or Python for glue logic, data shaping and quick iteration: you can upload with `curl` and edit in place. Use a component when you need binary data, a language with a mature ecosystem, or the tightest control over which interfaces the verb imports. A script and a component can call each other with `compose`; the caller cannot tell which tier a callee uses.
+For filters and small data transformations, start with JavaScript or Python. You can upload with `curl` and edit in place. Choose a compiled component for binary input, libraries the runners lack or precise control over imports. Scripts and components can call each other through `compose` without knowing which language the other verb uses.

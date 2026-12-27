@@ -1,6 +1,7 @@
 # The model in one page
 
-Take the book club’s [quickstart](../start/quickstart.md) URL apart.
+A REST:ACT URL can name both a resource and a program to run on it.
+Consider the book club’s [quickstart](../start/quickstart.md) link.
 In `GET /act/library:shortlist?input=300`, **library** names the object,
 **shortlist** names a program attached to it and **300** is the input for
 this call. REST:ACT calls the program a **verb**.
@@ -11,8 +12,7 @@ The club creates the library with `PUT /act/library`. Its `books` property
 holds an array of titles and page counts. A plain `GET /act/library` reads
 the data back.
 
-The club adds two verbs with [`POST /act/modules`](../http-api.md#deploy-a-verb).
-Each has a different job.
+The club uses [`POST /act/modules`](../http-api.md#deploy-a-verb) to add two verbs.
 
 | | `library:shortlist` | `library:pick` |
 |---|---|---|

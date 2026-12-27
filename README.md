@@ -5,28 +5,34 @@
 
 # restactd
 
-**Let people and their agents add features to a web application while it runs.**
+**restactd** is the main reference implementation of [REST:ACT](https://github.com/restact/restact),
+an open HTTP protocol for adding programs to web resources. The Rust server
+stores data in **objects**, each with its own URL. With permission, you can
+attach a small program called a **verb** to an object while the server is
+running. Other people and their agents can then call it by URL.
 
-Your book club has two weeks until the next meeting. Which books in the library
-have 300 pages or fewer? Write a filter yourself or describe the rule to an
-AI agent. Review the code, add it to the library and share the **shortlist** link.
-The next member who opens it gets an answer from the current collection.
+For example, your book club has two weeks until the next meeting. Which books
+in the library have 300 pages or fewer? Write a filter yourself or ask an AI
+agent to draft it. Review the code, add it to the library and share the
+shortlist link.
 
 ```http
 GET /act/library                       # all the books
 GET /act/library:shortlist?input=300    # titles that fit the page limit
 ```
 
-The shortlist is a **verb**, a small program attached to an object over HTTP.
-Once you publish the filter, anyone with access can use it without an AI
-assistant. The site decides who can add a verb and what it can do.
-By default, it runs with the permissions of the person who calls it.
+The first request reads the library. The second runs the filter on the server
+and returns just the matching titles. The link still works when someone adds a
+book or changes the filter. Anyone with access can use it without an AI assistant.
 
-**restactd** is the main reference implementation of [REST:ACT](https://github.com/restact/restact).
-It's a standalone Rust server for enterprise applications, with OpenID Connect,
-access rules for individual properties, per-user quotas and optional process isolation.
-For a quick start on a new JavaScript project or to embed REST:ACT in an existing
-app, see [restact-js](https://github.com/restact/restact-js).
+You decide who can add a verb and what it can do. By default, a verb runs with
+the caller's permissions. For enterprise applications, the standalone server
+supports OpenID Connect, access rules for individual properties,
+per-user quotas and optional process isolation.
+
+This repository also includes the command line client, a Rust SDK for writing
+verbs and a conformance suite for testing servers. To start a JavaScript project
+or add REST:ACT to an existing JavaScript app, see [restact-js](https://github.com/restact/restact-js).
 
 restactd is [pre-1.0](docs/project/status.md). Its API can change and it
 [hasn't had an independent security audit](SECURITY.md).
@@ -102,14 +108,14 @@ stops the server and clears the library. [Troubleshoot a failed request](docs/st
 
 ## A mutable web
 
-A link usually lets you share something you found. Here it shares a way to answer
-a question. When a member adds a new book, the same link checks it too. If the club
-changes its rules, a member with permission can update the function in place.
+Suppose the club decides to skip the book it picked last month. A member with
+permission can change the shortlist at its existing URL. Everyone who bookmarked
+it gets the new rule the next time they open it.
 
-That's the idea behind a **mutable web**. A volunteer could add a shift swap to a
-roster. A support team could turn a query they run every Friday into a report on
-their queue. The people doing the work can change their tools without waiting for
-the application team to ship a new version.
+That's what a **mutable web** means here. A volunteer could add a shift swap to
+a roster. A support team could turn a query they run every Friday into a report
+on their queue. In each case the people doing the work can change their tools
+without waiting for the application team to ship a new version.
 
 ## What can an uploaded program do?
 

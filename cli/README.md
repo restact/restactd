@@ -1,10 +1,13 @@
 # restact
 
-The command line and Rust client library for [REST:ACT](https://github.com/restact/restact) hosts.
+Use the command line to work with a [REST:ACT](https://github.com/restact/restact)
+server from your shell, or add the Rust client library to your application.
 
 - Use `restact` to discover a server’s features, deploy and call verbs, and read and write objects.
 - Use [`restact mcp`](https://github.com/restact/restactd/blob/main/cli/docs/mcp/README.md) to offer verbs as tools through the Model Context Protocol.
-- As a library, set `default-features = false` for the HTTP client core. It provides `HostClient`, discovery parsing, RFC 9457 problem documents and a route builder that encodes untrusted path segments.
+- For the Rust HTTP client alone, set `default-features = false`. The library
+  provides `HostClient`, discovery parsing, RFC 9457 problem documents and a
+  route builder that encodes untrusted path segments.
 
 ## Install
 
@@ -25,4 +28,6 @@ VERSION=0.1.0-rc.2
 cargo install --locked --version "$VERSION" restact
 ```
 
-Run `restact --help` or see the [command reference](https://github.com/restact/restactd/blob/main/docs/cli.md).
+Run `restact --help` to see the available commands. The
+[command reference](https://github.com/restact/restactd/blob/main/docs/cli.md)
+explains how to choose a server, supply a token and interpret exit codes.

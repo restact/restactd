@@ -16,7 +16,7 @@ The script starts its own host. If port 8080 is taken, set `RESTACT_TEST_PORT` t
 
 ## Run it against another server
 
-Build the runner and point it at the server:
+Choose a test server where you can leave objects and verbs behind. Build the runner and point it at that server.
 
 ```sh
 ./scripts/build-examples.sh
@@ -36,7 +36,7 @@ RESTACT_FIX_BYTES=examples/bytes-sdk/target/wasm32-wasip2/release/bytes_sdk.wasm
 
 The runner calls `GET /.well-known/restact` first and exits with status 2 if it cannot reach the server. Without `RESTACT_BASE_URL` it uses `http://127.0.0.1:8080`. An `https` server needs a certificate from a public CA: the runner trusts the Mozilla root certificates built into it, not the system trust store.
 
-A server can be tested again without a reset. A run leaves its objects and verbs behind, and a check that needs a new one puts an id for the run in its name. The schedules and subscriptions its registration checks create, and the grants of `AUTHZ/DELEG-GRANT-NOT-YOURS` and `AUTHZ/DELEG-PREFIXES-REFUSED`, are deleted afterwards as far as the server allows. A deploy that replaces a verb from an earlier run may answer `200` or `201`; one to a new route answers `201`.
+You can rerun the suite without resetting the server. Objects and verbs remain after a run. When a check needs a fresh name, it includes the run ID. The runner removes schedules and subscriptions created by the registration checks and grants created by `AUTHZ/DELEG-GRANT-NOT-YOURS` and `AUTHZ/DELEG-PREFIXES-REFUSED` where the server allows it. Replacing a verb from an earlier run may return `200` or `201`. Deploying to a new route returns `201`.
 
 The runner deploys fixture verbs through `POST /act/modules` before it checks anything. A server that deploys verbs some other way can pre-deploy the same verbs, named `conf:*`, and set `RESTACT_CONFORMANCE_NO_SETUP=1`. The `setup` function in [`conformance/src/main.rs`](../../conformance/src/main.rs) lists them. The runner declares a per-verb compute limit (`fuel`) on `conf:slow`; a server that enforces none answers that deploy `501`, and the runner deploys the verb again without the limit. A server that does not advertise `composition` gets the same verbs without their `calls` declarations.
 
@@ -85,7 +85,7 @@ Each check has an id, a level and a reference to a section of the specification.
 
 The core checks cover addressing, verb resolution, the function and action methods, problem-document errors, the three resource limits, and the discovery document itself. Optional checks are tied to the feature tokens in the [features table](features.md): composition, the data plane, conditional requests, async operations, lifecycle hooks, events, schedules, the scripting tiers, delegated tokens, the admin plane and more. A server that advertises nothing optional is checked against the core only.
 
-This gating is how the suite stays useful for a small server. A feature the server does not claim is never counted against it, and a feature it does claim has to work.
+By default, the suite skips unadvertised features. If you require specific features, use the required feature list above to make their absence a failure.
 
 ## Read the results
 
@@ -104,7 +104,11 @@ The runner prints the target and the advertised features to stderr, then one lin
 | `WARN` | A should-level check, or a recommendation inside another check, did not match. |
 | `SKIP` | The server does not advertise the feature, or a token or fixture was not supplied. |
 
-The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`. The exit status is 0 when nothing failed, 1 when any check failed, and 2 when the runner could not start: the server was unreachable, a fixture deploy failed, or two checks shared an id. A skipped or warned check does not change the exit status.
+The last line summarizes the run, for example `120 passed, 0 failed, 1 warned, 30 skipped`. Scripts can use the exit status to distinguish a failed check from a startup error.
+
+- **0** means no check failed. Skips and warnings do not affect the exit status.
+- **1** means at least one check failed.
+- **2** means the runner could not start because the server was unreachable, a fixture deployment failed or two checks shared an ID.
 
 The result words are coloured only when stdout is a terminal and `NO_COLOR` is unset or empty, so output piped to a file or another program has no escape codes.
 

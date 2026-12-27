@@ -1,6 +1,7 @@
 # Quickstart
 
-Give a book club a link to books that fit a page limit. Then save the club's pick
+Use REST:ACT to add a filter to a library and share it with a book club by URL.
+The filter finds books that fit a page limit. Then save the club's pick
 and change the shortlist to leave it out next time. You'll use curl for every step.
 The [command line client](#use-the-restact-cli) is optional.
 
@@ -159,8 +160,9 @@ curl -sS -G "$BASE/act/library:shortlist" --data-urlencode 'input={"maxPages":30
 
 ## Discover what you can call
 
-How would a new client find the shortlist? Ask the server for its discovery
-document, then read the details for just one verb.
+A new client can find the shortlist in the server's discovery document.
+The first request lists the available verbs. The second asks for details
+about the shortlist.
 
 ```sh
 curl -sS -w '\n' "$BASE/.well-known/restact"

@@ -197,8 +197,7 @@ export function checkSiteBuild(opts) {
     if (!existsSync(path.join(opts.dist, f))) violations.push(`dist missing ${f}`);
   }
 
-  // One light per diagram: at most one element in a drawing carries the focus line (see oneLight in
-  // sync-content.mjs). A second means the restactd boundary or another element is lit again.
+  // The LikeC4 export may highlight at most one element per diagram.
   const diagrams = path.join(opts.dist, "diagrams");
   if (existsSync(diagrams)) {
     const theme = readFileSync(new URL("../src/styles/theme.css", import.meta.url), "utf8");

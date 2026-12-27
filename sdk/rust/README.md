@@ -1,9 +1,12 @@
 # restact-sdk
 
-Write [REST:ACT](https://github.com/restact/restactd) verbs in Rust. A verb is a `wasm32-wasip2`
-component that a REST:ACT host runs sandboxed, metered and confined to the capabilities it declares.
-This crate gives you a `Verb` trait, plain-function wrappers for the host capabilities, and one macro
-that exports the component entry point.
+Use this crate to write a Rust function or action that clients can call over HTTP
+on a [REST:ACT](https://github.com/restact/restactd) server. Implement the `Verb` trait
+and export it with the SDK macro. Cargo builds a `wasm32-wasip2` component that the
+server runs in a sandbox with resource limits and capability checks.
+
+**Count words in a request.** Start with a Rust library crate named word-count.
+Add these settings to Cargo.toml, keeping the package section.
 
 ```toml
 [dependencies]
@@ -12,6 +15,8 @@ restact-sdk = "0.1.0-rc.2"
 [lib]
 crate-type = ["cdylib"]
 ```
+
+In src/lib.rs, decode the request as UTF-8 and return the word count as bytes.
 
 ```rust
 use restact_sdk::{export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
@@ -29,7 +34,9 @@ impl Verb for WordCount {
 export_verb!(WordCount);
 ```
 
-Build it with the `wasm32-wasip2` target and upload the component to a host:
+Build for `wasm32-wasip2`, deploy the function and call it. These commands assume
+a local test server on port 8080 that allows anonymous deployment. If your server
+uses strict object binding, create the docs object before deploying.
 
 ```sh
 rustup target add wasm32-wasip2
@@ -39,9 +46,15 @@ curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wa
 curl 'http://127.0.0.1:8080/act/docs:wordCount?input=alpha%20beta%20gamma'
 ```
 
+The last request sends three words. The function returns **3**.
+
 ## Choosing the capabilities
 
-A verb's world is its deny-by-default capability manifest, and a Cargo feature picks it. With `http` the world can be wider than the features; the component's imports are the manifest, and the host derives and grant-gates from them.
+Cargo features select a *world*, the set of interfaces available to your verb.
+Word count needs only logging, so it uses the default world. With `http`, the
+smallest matching world can include extra interfaces. For example, combining HTTP
+with composition also includes object access, identity and events. The host checks
+the component's actual imports against its grants.
 
 | features | reachable host capabilities |
 |---|---|
@@ -50,7 +63,7 @@ A verb's world is its deny-by-default capability manifest, and a Cargo feature p
 | `object` | `host`, `object` (the bound object's data), `identity` (the caller) |
 | `compose,object` | all of the above |
 | `event` (implies `object`) | `host`, `object`, `identity`, `event` (publish to a topic) |
-| `compose,event` | everything |
+| `compose,event` | all the capabilities above |
 | `http` (with any of the above) | adds `request` and `response`, the verb's HTTP request and response; the world is the smallest HTTP world that includes the rest |
 
 With `http`, `restact_sdk::http` wraps `request::{method, header, query, query_all}` and `response::{set_status, set_header, set_content_type}`. The verb must be deployed with `http=true` on a host that advertises `verb-http-handler`; the host validates every setter.
@@ -66,9 +79,8 @@ JSON string, `Json(String)` for any other JSON value as text; ADR-0136). The opt
 anything else `Json` in RFC 8785 canonical form, top-level null is `invalid-input`) and the reverse
 `TryFrom<PropertyValue> for serde_json::Value`. `json` takes effect with `object`; the SDK does not validate a `Json` payload (range ±(2^53−1), depth 64, well-formedness); the host refuses a bad one with `invalid-input`.
 
-Keep the verb crate a leaf of its build: Cargo unifies features across a dependency graph, so a
-transitive dependency that enables one widens the world. The host derives a component's capabilities
-from its actual imports and still grant-gates `compose`, `object` and `event`.
+Cargo combines features across dependencies. If the component imports more than
+you expected, check whether another dependency enabled `compose`, `object` or `event`.
 
 ## More
 

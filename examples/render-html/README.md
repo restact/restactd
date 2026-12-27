@@ -1,25 +1,31 @@
 # `render-html` — markdown → HTML, reading object data
 
-A pure **function** verb that renders the bound object's stored `document`
-(Markdown) to a complete styled HTML page. It is the reference consumer of the
-**object-data capability** ([ADR-0023](../../spec/decisions/0023-object-data-capability.md)):
+This **function** turns Markdown stored in an object's `document` property into a complete,
+styled HTML page. It shows how a pure function can use the **object-data capability**
+([ADR-0023](../../spec/decisions/0023-object-data-capability.md)) to read the object you call it on.
 
-- It targets the **`plugin-object`** world, so it imports the gated `object`
-  interface and reads `this`'s `document` property via `object::get("document")`
-  — it does **not** receive the markdown as invocation input. (A `title`
-  property, if present, sets the page title.)
-- It is deployed on the `docs` collection (`docs:renderHTML`) and resolves to
-  every child (`docs/architecture:renderHTML`, …) through the inheritance walk.
+- The **`plugin-object`** world gives the component the gated `object` interface.
+  The function reads `this` object's `document` property with `object::get("document")`.
+  Store the Markdown on the object before calling the function. It ignores invocation input.
+  You can set the page title with the optional `title` property.
+- Deploy once on the `docs` collection (`docs:renderHTML`). Each child inherits the verb,
+  so a call to `docs/architecture:renderHTML` renders the architecture document.
 - It declares its output media type at deploy (`?produces=text/html`), so the
   invocation response carries `Content-Type: text/html`.
+
+Run the build and the requests below from this example directory. The build requires Rust and cargo-component.
 
 ```sh
 # build (WASI 0.2 component)
 cargo component build --release        # -> target/wasm32-wasip1/release/render_html.wasm
 ```
 
-Deploy + drive it over the API (or just run the host with `RESTACT_SEED_DIRS=examples:docs`, whose
-manifests do this at boot):
+The requests assume a local host on port 8080 with authentication off and implicit object binding.
+They deploy the function, store a sample page, then fetch the rendered HTML.
+
+To render the repository docs instead, start the host from the repository root with
+`RESTACT_SEED_DIRS=examples:docs` after building the component. The manifests load the verb and
+documents at startup. To try the sample page on that host, skip the deployment and run the last two requests.
 
 ```sh
 curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip1/release/render_html.wasm \
@@ -31,15 +37,14 @@ curl localhost:8080/act/docs/page:renderHTML        # -> text/html
 
 ## Notes
 
-- Uses [`pulldown-cmark`](https://github.com/raphlinus/pulldown-cmark) (CommonMark
-  + GFM tables, task lists, strikethrough, footnotes). **Raw HTML in a document
-  is escaped, never passed through**, and **link/image URL schemes are
-  allow-listed** (`http`/`https`/`mailto`/`tel` and relative/anchor; a
-  `javascript:`/`data:`/`vbscript:` destination becomes `#`) — the verb is
-  sandboxed, but its *output* is injected into a page, so an uploaded document
-  must not be able to inject markup, scripts, or script-bearing URLs. The host
-  additionally sends `X-Content-Type-Options: nosniff` and a strict
-  `Content-Security-Policy` on `text/html` responses (defense in depth; ADR-0023).
+- The renderer uses [`pulldown-cmark`](https://github.com/raphlinus/pulldown-cmark) for
+  CommonMark plus GFM tables, task lists, strikethrough and footnotes.
+- A browser displays the output outside the verb's sandbox. To prevent uploaded documents
+  from injecting markup or scripts, the renderer **escapes raw HTML** and **checks link and
+  image URLs**. It allows `http`/`https`/`mailto`/`tel`, relative URLs and anchors. It replaces
+  a `javascript:`/`data:`/`vbscript:` destination with `#`. The host also sends
+  `X-Content-Type-Options: nosniff` and a strict `Content-Security-Policy` on `text/html`
+  responses (ADR-0023).
 - The component imports only `rest-act:plugin/{host,object,types}` (+ the
   authority-free WASI adapter interfaces); it has no filesystem or network
   access. A verb that did not import `object` could not read any object data.

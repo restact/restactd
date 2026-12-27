@@ -1,17 +1,17 @@
 # Containers
 
-This diagram looks inside restactd. Its containers are the boxes typed `[Container: …]`. The others, including `restact mcp` and the conformance suite, are separate systems. A container here is a separately deployable or separately trusted unit, not necessarily a Docker container.
+Start at the host. It receives HTTP requests, runs verbs and controls access to storage. In this diagram a container is a part of the system you can deploy or trust separately. Several can run in the same process. For the Docker image and Compose services, see [Deployment](c4-deployment.md).
 
 ## What you are looking at
 
 - Host. The Rust server: HTTP routing, authentication, policy, the executor and the discovery document. Almost all logic is here. It embeds Wasmtime to run verbs.
 - Verbs. The uploaded components. They are untrusted code and run inside the host's sandbox, one instance per invocation.
 - JavaScript and Python runners. Two trusted components, built once and loaded by the host. Script verbs are stored as source and interpreted by the matching runner inside the same sandbox.
-- Object and blob store. Where deployments, object data and binary values live. It can be in memory, on the filesystem, or in PostgreSQL.
-- `restact mcp`. The MCP bridge, a subcommand of the `restact` client that talks to the host over HTTP. It holds no state of its own and has no access to the host's internals.
+- Storage. The host keeps deployments, object data and binary values in memory or on disk. If you configure PostgreSQL, several hosts can share that database instead.
+- `restact mcp`. The MCP bridge runs as a subcommand of the `restact` client. It uses the same HTTP API as any other client.
 - Conformance suite. A black-box test client that checks any compliant server against its discovery document.
 
-The line between trusted and untrusted is the most important thing to read from this view. The host and the two runners are trusted. The verbs are not.
+The trust boundary separates the trusted host and runners from the untrusted verbs they run.
 
 <!-- c4:Containers -->
 

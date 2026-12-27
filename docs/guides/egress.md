@@ -14,12 +14,14 @@ This guide covers the first path. The demo embedder route `POST /demo/egress` ex
 ## Prerequisites
 
 - A restactd binary built from source (see [Install](../start/install.md)).
-- `curl`, `openssl` and `python3`.
+- `curl`, `openssl` and `python3`, plus jq for the discovery and secret checks.
 - A signing secret for test tokens in a shell variable: run `SECRET=$(openssl rand -base64 48); echo "$SECRET"` in the terminal that starts the host, and run `SECRET='<the value it printed>'` in the terminal you use for the later steps. Authentication is required, because a connector is owned by the person who created it. [Add authentication](authentication.md) explains the token you mint here.
 
 ## 1. Start a local origin
 
-The origin prints the `Authorization` header it receives, which shows the credential arriving. Save this as `origin.py`:
+Use a disposable test credential. This local server prints the `Authorization`
+header so you can check what reaches the destination. Save it as `origin.py`
+and leave it running in its own terminal.
 
 ```python
 import http.server, socket, sys
@@ -64,7 +66,9 @@ Egress needs three settings to agree. If they do not, restactd exits at startup 
 
 An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots normally and advertises `secrets-management` but not `mediated-egress`. On the in-memory store that host also logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`, because [webhook verification](webhooks.md) is on by default and keeps its replay guard in the store; the line is harmless here and goes away with `RESTACT_DATA_DIR` (as in section 3) or `RESTACT_WEBHOOK_VERIFICATION=off`.
 
-Each of these refusals is easy to reproduce. Create an empty secrets file the host can use, then start the host three ways:
+In a second terminal, start from the checkout root. Use a fresh test checkout
+if you already have a secrets file or data directory there. The next command
+overwrites the secrets file. Each of the three startup attempts should fail.
 
 ```sh
 mkdir -p secrets && chmod 700 secrets
@@ -131,7 +135,12 @@ Discovery now lists `mediated-egress` and `secrets-management` under `service.fe
 
 ## 4. Store a secret
 
-Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token)). The value is written by the mount's [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb). The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A `PUT` binds the secret to the connector:
+In a third terminal at the checkout root, mint a token for `alice`
+(see [Add authentication](authentication.md#mint-a-test-token)). Check that
+discovery identifies the mount’s [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb)
+as native before sending it the test value. A `PUT` then authorizes one
+connector to use the secret. The connector must also name the secret before
+the host can send it.
 
 ```sh
 export RESTACT_JWT_SECRET="$SECRET"     # the value the host was started with

@@ -1,6 +1,6 @@
 # Limits, and when not to use restactd
 
-restactd suits a particular job: letting clients add small sandboxed programs to a server that also holds the data those programs act on. This page lists where it stops being the right tool.
+restactd lets clients add small programs to a server that holds their data. Before choosing it for a shared application, consider what the programs need to do and which parts of the server you have to trust.
 
 ## What it is not
 
@@ -68,4 +68,4 @@ A verb has no network access. The one outbound path an uploaded verb has is the 
 
 ## Telemetry
 
-restactd sends no telemetry. The server makes outbound connections only to places the operator configures: an OIDC issuer's key set, an OpenBao secrets server, an OTLP collector, a PostgreSQL database, an `llm` connector's endpoint and the egress allowlist. If none is configured, it makes none.
+restactd sends no telemetry by default. Operators can configure an OTLP collector for metrics and traces. Other outbound connections depend on operator settings for OIDC signing keys, OpenBao secrets, PostgreSQL, an `llm` connector or destinations on the egress allowlist. Without any of these settings, the server makes no outbound connections.

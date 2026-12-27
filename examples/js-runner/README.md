@@ -1,17 +1,21 @@
 # js-runner
 
-The trusted QuickJS component behind the JavaScript tier ([ADR-0024](../../spec/decisions/0024-js-scripting-embed-interpret.md)).
-Build it with `scripts/build-js-runner.sh`. The frame it takes is described in `src/lib.rs` and
-`host/src/wasm_exec/frame.rs`; the optional heap cap is below.
+restactd runs JavaScript verbs in this trusted QuickJS component ([ADR-0024](../../spec/decisions/0024-js-scripting-embed-interpret.md)).
+To build it, install cargo-component and the wasm32-wasip2 Rust target, then run
+`scripts/build-js-runner.sh` from the repository root. The script prints the output path.
+
+If you embed the runner in another host, create a fresh instance for each call. The runner reads
+the frame described in `src/lib.rs`. The reference host builds it in `host/src/wasm_exec/frame.rs`.
+See the per-call heap cap below if you need a smaller heap.
 
 ## Hosting the runner
 
-The runner expects an empty `wasi:cli/environment` apart from the value below.
+Leave `wasi:cli/environment` empty unless you need to lower the tick limit described below.
 
 ### `RESTACT_JS_MAX_TICKS`
 
-A host with no wasm fuel can lower the runner's CPU bound by presenting this one environment value.
-A tick is one call of the QuickJS interrupt handler, about every 10,000 poll points.
+If your host lacks Wasm fuel metering, set this variable to lower the runner's CPU limit.
+Each call to the QuickJS interrupt handler counts as one tick, roughly every 10,000 poll points.
 
 | Value | Result |
 |---|---|
@@ -19,13 +23,13 @@ A tick is one call of the QuickJS interrupt handler, about every 10,000 poll poi
 | a positive integer (`[0-9]+`, leading zeros fine) | the lower of the value and the built-in cap; a value above it is clamped, never raised |
 | `0`, a sign, a decimal point, an exponent, a hex prefix, a non-ASCII digit, or anything else | every frame, run and validate, fails with `internal`; the script is never evaluated |
 
-- Set the value at most once; with duplicates the libc takes the first.
-- A trip is reported as `cpu-budget`, as for the built-in cap.
+- Set the variable once at most. If it appears twice, libc uses the first value.
+- Exceeding either the configured or built-in limit returns `cpu-budget`.
 - The value is read on each frame, but the WASI libc caches the environment per instance, so present the
   same environment for an instance's whole life. A fresh instance per invocation satisfies this.
-- Ticks are not time. One tick costs roughly 50 microseconds on a simple loop under jco, and up to about
-  15 times more per tick on a call-heavy loop. Measure on your platform. The residuals below can still
-  run past a tick, so keep a wall-clock bound too.
+- The time between ticks depends on the workload. Under jco, a simple loop takes roughly 50 microseconds
+  per tick. A loop with many function calls can take about 15 times as long. Measure on your platform
+  and keep a wall-clock limit too. The table below shows where long gaps can occur.
 - Never forward the host process's own environment to the instance.
 - restactd gives every guest an empty environment, so the value has no effect there; tune
   `RESTACT_MAX_VERB_FUEL` instead.
@@ -89,9 +93,10 @@ the runner does around that import is part of its interface.
 
 ### Largest gaps between clock reads
 
-An embedder that polls its deadline every K interrupt ticks needs the most fuel the runner can spend between two
-reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measures it on the built runner and rewrites
-this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
+If you check the deadline every K interrupt ticks, use this table to estimate how much work can happen
+between checks. Each row shows the largest measured fuel use between two reads of `monotonic-clock.now`
+for one workload. Run `make js-gap-figures` to regenerate the table for your build. The stamp identifies
+the measured runner. The workload classes come from `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
 Runner sha256 `cba55b869674eec1f4531b193b85cd56f3a53c4c329b13bfbe2cdd8ceff2227e`, measured 2026-12-17. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by the open issue that owns it; a row no issue owns is one this runner's code must close.
@@ -290,10 +295,10 @@ of its own can lower the heap for one call by adding an options block to the fra
 The low seven bits are the mode (`0x01` run, `0x02` validate, `0x03` HTTP run). Without the bit the frame is the
 unchanged `[0x52 0x41] [mode] [u32 LE script length] [script] [input]`.
 
-- The cap only lowers. A cap above 24 MiB gives 24 MiB; it is not an error.
+- Values above 24 MiB leave the default limit in place without an error.
 - The floor is 1 MiB (1,048,576 bytes). A smaller cap, including 0, makes the frame malformed and the runner
   answers `internal`. Refuse a deploy limit below 1 MiB.
-- The cap applies to that call alone. Validate mode applies it to its compile too.
+- The cap lasts for one call. In validate mode it also applies during compilation.
 - A script that exhausts the heap fails with `memory-limit` and the message `script heap limit exceeded`, the
   same as at the default heap.
 - Out of memory and every `InternalError` (`string too long`, for one) cannot be caught: no `catch` or `finally` runs. After

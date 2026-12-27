@@ -17,8 +17,8 @@ Anyone who can reach that server can replace the example’s code and data.
 With [authentication](../guides/authentication.md) on and the default
 [strict binding](../concepts/verbs-and-objects.md#binding-modes), you need
 to own the object and have write access to attach a verb to it. New verbs
-are private by default. An object’s undeclared properties are publicly
-readable and writable only by its owner by default. Set an
+start out private. By default anyone can read an object’s undeclared
+properties, but only its owner can write them. Set an
 [object policy](../concepts/identity-and-authority.md#policies-and-matchers)
 to protect private data.
 
@@ -97,7 +97,7 @@ own trusted Rust code.
 
 ## What does a call cost?
 
-The caller pays against a [compute budget](../concepts/capabilities-and-budgets.md#metering).
+Each call uses part of the caller’s [compute budget](../concepts/capabilities-and-budgets.md#metering).
 When verbs call each other, they share fuel and a deadline. Each verb has
 its own memory limit. An operator can also set per-tenant quotas. If a call
 fails, look up [`429`, `504` or `507`](../reference/errors.md#resource-limits)

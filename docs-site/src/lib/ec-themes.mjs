@@ -1,13 +1,18 @@
 /* Syntax themes for Expressive Code: restact-site's quiet palette (its src/lib/shiki-theme.mjs).
    The signal colour lights keywords only; strings, constants, functions and property names are ink;
    everything else is ink-2, comments ink-3. Expressive Code resolves colours when it renders, so
-   each scheme gets literal hex values (the same ones as theme.css §1) rather than CSS variables. */
+   each scheme gets literal hex values from the shared CSS tokens. */
 import { ExpressiveCodeTheme } from '@astrojs/starlight/expressive-code';
+import { colors } from './theme-colors.mjs';
 
-export const palette = {
-  dark: { ink: '#e7edf0', ink2: '#a3b0b8', ink3: '#8794a0', signal: '#56d5c9', bg: '#0b1114' },
-  light: { ink: '#14212a', ink2: '#45525e', ink3: '#57646f', signal: '#0d7a70', bg: '#ffffff' },
-};
+function syntax(tokens) {
+  return {
+    ink: tokens['--ink'], ink2: tokens['--ink-2'], ink3: tokens['--ink-3'],
+    signal: tokens['--signal'], bg: tokens['--sunk'],
+  };
+}
+
+export const palette = { dark: syntax(colors.dark), light: syntax(colors.light) };
 
 /** @param {'dark' | 'light'} type */
 function make(type) {

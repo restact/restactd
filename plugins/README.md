@@ -1,30 +1,29 @@
 # REST:ACT agent plugins
 
-Two plugins of [Agent Skills](https://agentskills.io) (`SKILL.md`) that teach
-AI coding agents to work with REST:ACT — usable from **Claude Code** (plugin
-marketplace), **OpenAI Codex CLI**, and **Cursor** (both load `.agents/skills/`).
+Choose the client plugin to work with a running REST:ACT server, the builder plugin to build
+an application or host, or install both. Each plugin groups related [Agent Skills](https://agentskills.io)
+(`SKILL.md` files). **Claude Code** installs plugins through its marketplace. **OpenAI Codex CLI**
+and **Cursor** load skills from `.agents/skills/`.
 
 | Plugin | Audience | Skills |
 |---|---|---|
 | [`restact-client`](restact-client/README.md) | an agent **using** a live REST:ACT server (only needs a URL) | http-basics · auth-tokens · publish-verbs · data-plane · schedules-events |
 | [`restact-builder`](restact-builder/README.md) | an agent **building** a REST:ACT system (embedding the host, apps from verbs, Rust SDK, conformance, deployment) | embed-host · build-application · rust-verb-sdk · conformance-validation · host-config-deploy |
 
-Skill names are globally unique, so both plugins coexist in one skills
-directory. Skills are **discovery-driven**: they gate every behavior on the
-server's advertised `/.well-known/restact` features, so they work against any
-compliant server, not just this repo's reference host.
+The plugins use distinct skill names, so they can share a directory. The skills check
+`/.well-known/restact` to find out which features a server supports before using them.
+This lets the same skills work with different REST:ACT implementations.
 
-`restact-client` additionally bundles a live **MCP server** (`.mcp.json` +
-`mcp/restact-bootstrap.sh mcp`, see "MCP bridge" below) — on Claude Code, an
-installed `restact-client` gives an agent real `mcp__restact__*` tools against
-whatever server the user points it at, in addition to the HTTP-driven skills.
+`restact-client` also includes an **MCP server** (`.mcp.json` and
+`mcp/restact-bootstrap.sh mcp`). In Claude Code, installing `restact-client` gives the agent
+`mcp__restact__*` tools for your chosen server. See "MCP bridge" below for connection settings.
 
 ## Install
 
-**Claude Code** (plugin marketplace — the single canonical
-`.claude-plugin/marketplace.json` at this repo's root; each entry's `source`
-is an explicit `./plugins/<name>` path, the form shipping Claude Code
-releases install — bare names via `metadata.pluginRoot` are refused):
+**Claude Code** users can add the marketplace once, then run the install command for each
+plugin they want. The marketplace file is `.claude-plugin/marketplace.json` at the repository
+root. Each entry's `source` uses an explicit `./plugins/<name>` path because Claude Code
+rejects bare names supplied through `metadata.pluginRoot`.
 
 ```
 /plugin marketplace add restact/restactd      # or a local path to a checkout
@@ -32,8 +31,8 @@ releases install — bare names via `metadata.pluginRoot` are refused):
 /plugin install restact-builder@restact
 ```
 
-**Codex CLI / Cursor** (copies skills into `.agents/skills/`, which both load
-automatically):
+**Codex CLI and Cursor** load `.agents/skills/` automatically. Choose one of the
+following installation methods. The global example installs both plugins for all your projects.
 
 ```sh
 # from a checkout — per-project:
@@ -45,11 +44,10 @@ git clone --depth 1 https://github.com/restact/restactd /tmp/restact \
   && /tmp/restact/plugins/install-skills.sh --plugin restact-client --project .
 ```
 
-`--mode symlink` keeps a checkout live-editable; `--check` reports
-up-to-date / outdated / locally-modified per skill (non-zero exit on outdated —
-CI-friendly); `--uninstall` removes them. State lives in
-`.agents/skills/skills-lock.json` (entries from other skill sources are
-preserved).
+Use `--mode symlink` to pick up edits in your checkout immediately. Use `--check` to see which
+skills are current, outdated, locally modified or missing. It exits with a nonzero status if any
+are outdated. To remove the selected skills, use `--uninstall`. The installer tracks its changes
+in `.agents/skills/skills-lock.json` and preserves entries from other sources.
 
 ## Update
 
@@ -109,10 +107,10 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    stderr; stdout is reserved for the MCP stdio JSON-RPC channel the whole
    script exists to hand off to.
 
-**Cold start:** the pinned-release path is near-instant on a cache hit; a
-first source build compiles restact and its dependencies and can take several minutes — see
-[`restact-client/README.md`](restact-client/README.md) for the client-facing
-note (`MCP_TIMEOUT`, reconnect-after-cold-build).
+**First connection.** If the bootstrap needs to build restact and its dependencies from source,
+the first connection can take several minutes. Later connections reuse the cached binary.
+See [`restact-client/README.md`](restact-client/README.md) for how to set `MCP_TIMEOUT`
+and reconnect after the build.
 
 **Intel Macs** have no prebuilt, so the bootstrap always builds from source
 (a shell running under Rosetta on Apple silicon is detected and gets the
@@ -192,11 +190,15 @@ The updater itself is covered by a network-free fixture test
 
 ## Nightly prereleases
 
-The release workflow builds a nightly prerelease of the conformance runner and its fixtures, weekly (Monday, 06:23 UTC) or
-on demand (channel `nightly`), always from `main`. It does so while the repository is private or the repository variable
-`NIGHTLY_PRERELEASE` is `true` in any letter case (`True` and `TRUE` count, as in the workflow's expressions); with the variable unset or any other value, a public repository builds none, and a
-`nightly` dispatch fails in `preflight`. Setting the variable to anything else stops the nightlies; the published ones stay.
-A nightly is not a release: it has no attestations, no images, no docs site and no non-x86_64 builds, whatever the visibility.
+The release workflow checks for changes every Monday at 06:23 UTC. If the branch has changed
+since the last prerelease, it builds the conformance runner and fixtures. You can also request a
+build on demand through the `nightly` channel. Both use `main` and produce Linux x86_64 assets
+only. These builds omit attestations, images and the docs site.
+
+Private repositories enable these builds automatically. For a public repository, set
+`NIGHTLY_PRERELEASE` to `true` in any letter case (`True` and `TRUE` both work). If you unset it
+or choose another value, scheduled builds stop and a manual `nightly` dispatch fails in `preflight`.
+Previously published builds remain available.
 
 Each nightly gets a tag, `nightly-YYYYMMDD`, and a second build on the same day gets `nightly-YYYYMMDD.2`, then `.3`.
 The version in the file names is the workspace version followed by `nightly` and the same suffix. A workspace at
@@ -213,7 +215,8 @@ gh release download nightly-20261112 -R restact/restactd \
 sha256sum -c --ignore-missing checksums.txt
 ```
 
-Nothing prunes them: the 90-day pruning is part of publishing a new nightly.
+After publishing a new nightly, the workflow deletes nightly prereleases and their tags older
+than 90 days. It always keeps the newest one. If publishing stops, cleanup stops too.
 
 ## Repo development
 
@@ -243,8 +246,7 @@ against a locally built host (`make plugins-e2e`):
   stdout stays protocol-pure, and tool schemas are enriched from the host's
   own `/openapi.json`.
 
-Layout rule (enforced by how installs work on every platform): **each skill
-directory is self-contained or references sibling skills of the same plugin by
-relative path** (`../restact-auth-tokens/...`). Claude Code caches a plugin dir
-wholesale; the installer copies skills as a per-plugin set — both resolve the
-same way. Never reference across plugins by path (name-only, "if installed").
+Keep each skill self-contained. If it needs another skill in the same plugin, use a relative path
+like `../restact-auth-tokens/...`. Claude Code caches the entire plugin and the installer copies
+its skills together, so sibling paths work in both layouts. Refer to skills in other plugins by
+name only and say "if installed".
