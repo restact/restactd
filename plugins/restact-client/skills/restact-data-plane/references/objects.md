@@ -42,6 +42,10 @@ and `404` if they cannot. On an object somebody else owns, that anchor owner
 names `read`, `write` and `delete` (a list left out is `400`): `owner` there is
 the object's owner, so add your own `sub:` to the lists you want to stay in.
 
+`prop:<name>` (feature `prop-matchers`) admits whom the object's `<name>` property names: one name, or each text element
+of a list. Whoever may write the property decides who gets in. No verb changes a list that the object's own `$policy`
+names (`403` `forbidden`); change it with a `PUT`.
+
 `$policy.publish` (feature `event-publish-policy`) decides who publishes to the object's topic. Without it only the
 owner and verbs the owner wrote may, unless the operator sets another default. Create the object before a verb
 publishes to it. `{"$policy":{"read":["public"],"publish":["code:owner"]}}` admits the owner's verbs, whoever runs
@@ -89,8 +93,9 @@ reference exists; `If-Match` is `400`).
 Where a verb makes the write, there is no stored tag to compare, so a precondition is refused: a
 `PUT`/`PATCH`/`POST`/`DELETE` that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`)
 carrying `If-Match` or `If-None-Match` is `400 invalid-input` and the verb does not run. Guard it with
-a version field in the body instead. An accessor-served `GET` (`:get`, `:list`) compares the headers
-with the `ETag` of the verb's output (`412` / `304` / `400` when malformed).
+a version field in the body instead. An accessor-served `GET` (`:get`, `:list`) has a weak
+`ETag` over the verb's output: `If-None-Match` with it is `304`, `If-Match` with any tag is `412` (only `*`
+passes), and a malformed value is `400`.
 
 ## Binary values (features `binary-values` / `object-binary` / `object-binary-write`)
 

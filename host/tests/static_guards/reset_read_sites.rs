@@ -233,7 +233,7 @@ const REVIEWED: &[Reviewed] = &[
     },
     Reviewed { file: "wasm_exec/data.rs", function: "lists_above", calls: &["walk_above"], why: RESOLVER },
     Reviewed { file: "wasm_exec/data.rs", function: "taken_in", calls: &["lists_above"], why: RESOLVER },
-    Reviewed { file: "wasm_exec/data.rs", function: "anchor_admits_read", calls: &["taken_in"], why: WRITE },
+    Reviewed { file: "wasm_exec/data.rs", function: "anchor_lets_read", calls: &["taken_in"], why: WRITE },
     Reviewed {
         file: "wasm_exec/data/inherit_pass.rs",
         function: "taken_in_or_malformed",

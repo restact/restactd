@@ -52,9 +52,7 @@ pub(crate) struct UploadParams {
     fuel: Option<u64>,
     mem_mb: Option<usize>,
     wall_ms: Option<u64>,
-    /// Source language the verb was authored in (MIME; ADR-0010). The compiled
-    /// wasm is uploaded either way; this records provenance (e.g.
-    /// `text/javascript` for a JS source verb). Default `application/wasm`.
+    /// The body's source language, a media type (ADR-0010). Absent, the `Content-Type` declares it.
     lang: Option<String>,
     /// Execution authority (ADR-0044): `caller` (default — runs-as-caller) or
     /// `owner` (setuid-style: the verb executes with its OWNER's authority; the
@@ -412,9 +410,9 @@ fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Resu
     Ok(toks.into_iter().collect())
 }
 
-/// The answer for a request whose preparation was skipped (it was expected to be refused by the
-/// gate) when a concurrent change lets the gate pass: a retryable conflict. Validation never
-/// runs under the lock, so the request is asked to retry rather than compiled late.
+/// The answer for a request a concurrent change left without a valid preparation: a retryable conflict. The
+/// preparation was skipped because the gate was expected to refuse, or it refused the code against an HTTP
+/// declaration that has since come or gone. Validation never runs under the lock, so the caller retries.
 fn skipped_prepare_error() -> DeployError {
     DeployError::Conflict("the verb changed while the request was being checked; retry".to_string())
 }
@@ -1593,7 +1591,13 @@ async fn upload_module_inner(
             return r.into_upload_response();
         }
     }
-    let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
+    let content_type = content_media(&headers);
+    let Some(source_media_type) = p.lang.as_deref().or(content_type.as_deref()) else {
+        let detail = "the upload names no source language: send its Content-Type (application/wasm for a component) \
+                      or the lang parameter"
+            .to_string();
+        return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported-language", detail, &p.verb);
+    };
     // Runs-as-owner (ADR-0044): an explicit setuid-style opt-in by the uploader
     // (who IS the owner at deploy). Only the two canonical tokens are accepted.
     let runs_as_owner = match p.runs_as.as_deref() {
@@ -1820,9 +1824,9 @@ async fn upload_module_inner(
         // always object lock, then verb key. So a deploy and a DELETE of its anchor
         // serialize, and no other writer takes the anchor between the gate and the write.
         // The slow half of the deploy (compile, validate, import check) runs here, before
-        // any lock: it depends only on the uploaded bytes and the declared options, and a
-        // large module must not hold an object lock (or a pooled connection) while it
-        // compiles. A refusal waits for the gate below, so an unauthorized caller still
+        // any lock: it depends only on the uploaded bytes, the declared options and the HTTP
+        // declaration a redeploy keeps (read again under the lock), and a large module must
+        // not hold an object lock (or a pooled connection) while it compiles. A refusal waits for the gate below, so an unauthorized caller still
         // sees the authorization answer first.
         // A malformed precondition is refused below with no validation run, so nothing is
         // prepared (and nothing charged) for it.
@@ -1832,12 +1836,18 @@ async fn upload_module_inner(
         // preparation, unless a concurrent change lets it pass (see `skipped_prepare_error`).
         let skip = bad_precondition.is_some()
             || *refusal_expected.get_or_init(|| write_refusal_expected(&*exec, &verb, &who));
+        let may_keep = opts.http.is_none() && verify_param == crate::http_verb::VerifyParam::Absent;
+        let kept = (may_keep && !skip).then(|| kept_declaration(exec.verb_registration_at(&verb).as_ref())).flatten();
+        let judged_as_kept = kept.is_some();
         let prepared = if skip {
             None
         } else {
+            // The code is judged against the declaration the deployment leaves. The commit checks it again under the lock.
+            let with_kept = kept.map(|http| DeployOptions { http: Some(http), ..opts.clone() });
+            let opts = with_kept.as_ref().unwrap_or(&opts);
             match resolved {
-                None => Some(exec.prepare_deploy(&verb, &bytes, want_wasm, &opts).map_err(GateOrDeploy::Deploy)),
-                Some(r) => prepared_from(&*exec, &verb, &bytes, &opts, r),
+                None => Some(exec.prepare_deploy(&verb, &bytes, want_wasm, opts).map_err(GateOrDeploy::Deploy)),
+                Some(r) => prepared_from(&*exec, &verb, &bytes, opts, r),
             }
         };
         let run = || {
@@ -2019,6 +2029,10 @@ async fn upload_module_inner(
             Err(crate::quota::VerbCapRefusal::Store(d)) => return Err(GateOrDeploy::CountFailed(d)),
         }
         let prepared = match prepared {
+            // Refused against a declaration that has since come or gone: the refusal may not hold, so the caller retries.
+            Some(Err(GateOrDeploy::Deploy(_))) if may_keep && judged_as_kept != kept_declaration(prior.as_ref()).is_some() => {
+                return Err(GateOrDeploy::Deploy(skipped_prepare_error()));
+            }
             Some(done) => done?,
             None => return Err(GateOrDeploy::Deploy(skipped_prepare_error())),
         };
@@ -2235,6 +2249,11 @@ struct DeployExtras {
     http: Option<crate::http_verb::HttpDecl>,
 }
 
+/// The HTTP declaration a deployment that states neither `http=true` nor `verify` keeps: a verify-gated verb's (ADR-0161 D4).
+fn kept_declaration(prior: Option<&crate::executors::ExactRegistration>) -> Option<crate::http_verb::HttpDecl> {
+    prior.and_then(|r| r.http.clone()).filter(|h| h.verify.is_some())
+}
+
 /// Resolve `verify` against the stored record and check the result (ADR-0161 D4, D22): a verb
 /// that is verify-gated keeps its gate unless the deployment says `verify=none`, the record's
 /// invariants hold, and the secret reference passes its checks. Returns the warnings.
@@ -2261,7 +2280,13 @@ fn resolve_verify(
         VerifyParam::Absent => {
             if let Some(mut kept) = prior_verify {
                 kept.accepted_by = who.label().to_string();
-                let mut d = opts.http.take().or_else(|| prior_http.clone()).unwrap_or_default();
+                let mut d = match opts.http.take() {
+                    Some(stated) => stated,
+                    None => {
+                        crate::http_verb::check_own_produces(opts.produces.as_deref()).map_err(invalid)?;
+                        kept_declaration(prior).unwrap_or_default()
+                    }
+                };
                 d.verify = Some(kept);
                 opts.http = Some(d);
             }
@@ -2678,10 +2703,14 @@ fn code_write_target(state: &AppState, route: &str) -> Result<CodeTarget, Respon
 }
 
 /// The source language a `PUT :verb/code` body is in; `None` for a component (ADR-0010).
-fn code_source_media(headers: &HeaderMap) -> Option<&str> {
-    let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
-    let media = ct.split(';').next().unwrap_or(ct).trim();
-    (!(media.is_empty() || media == "application/wasm")).then_some(media)
+fn code_source_media(headers: &HeaderMap) -> Option<String> {
+    content_media(headers).filter(|media| media != "application/wasm")
+}
+
+/// The base media type of a request's `Content-Type`; `None` when absent or blank.
+fn content_media(headers: &HeaderMap) -> Option<String> {
+    let media = crate::http_util::media_base(header_str(headers, CONTENT_TYPE)?);
+    (!media.is_empty()).then_some(media)
 }
 
 /// What an override takes from its caller.
@@ -2773,7 +2802,7 @@ fn save_override(
         },
     }
     let media = code_source_media(headers);
-    let copy = override_write(state, principal, media, via);
+    let copy = override_write(state, principal, media.as_deref(), via);
     let saved = {
         let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
         state.exec.commit_override(from, &copy, body, hint)
@@ -2795,7 +2824,7 @@ fn save_override(
         llm_offered: WriteRules::from_state(state).llm_offered(),
         runs_as_owner: false,
         produces: saved.produces.as_deref(),
-        language: media,
+        language: media.as_deref(),
         source_len: body.len(),
         stated_fuel: None,
         effective_fuel: saved.fuel,
@@ -3015,9 +3044,9 @@ fn replace_hint(
         let media = code_source_media(headers);
         return match code_write_gate(state, route, principal, headers)? {
             CodeTarget::Override(from) => {
-                state.exec.prepare_override(&from, &override_write(state, principal, media, None), body)
+                state.exec.prepare_override(&from, &override_write(state, principal, media.as_deref(), None), body)
             }
-            _ => state.exec.prepare_replace(route, body, media),
+            _ => state.exec.prepare_replace(route, body, media.as_deref()),
         };
     }
     let policy = state.exec.verb_policy(route)?;
@@ -3331,7 +3360,7 @@ fn property_op_locked(
             // (`server/dispatch.rs`, taken before the verb lock like POST /act/modules).
             let put_result = {
                 let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
-                match media {
+                match media.as_deref() {
                     None => state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint),
                     Some(media) => {
                         state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)

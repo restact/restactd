@@ -91,7 +91,7 @@ only reach capabilities its WIT world *imports*.
 - **Substrate.** [Wasmtime](https://wasmtime.dev) (Cranelift), running WASI 0.2 Component Model
   components. Components are validated and content-addressed at upload; a cached `InstancePre` is
   reused per invocation under a pooling allocator.
-- **The worlds (capability manifest).** A verb targets `plugin` (host `log` only), `plugin-compose`
+- **The worlds (capability manifest).** A verb targets `plugin` (the `host` interface: `log` and `api-root`), `plugin-compose`
   (adds gated `compose.invoke`), `plugin-object` (adds gated `object` data access), or
   `plugin-object-compose` (both). The `identity` import comes with the object worlds; `event` and
   `llm` have their own worlds. The host binds the superset world. The world *is* the declaration: the host links a
@@ -117,9 +117,9 @@ only reach capabilities its WIT world *imports*.
   verb's *source* and **interpreted** at invoke time by one trusted, shared QuickJS **runner**
   component the host ships: the
   host frames the stored script + request input into the runner's `invoke(payload)`, and the runner
-  bridges the host capabilities (`log`, `compose`, `obj.get`/`set`/`getAt`) to JS globals — so a JS
+  bridges the host capabilities (`log`, `apiRoot`, `compose`, `obj.get`/`set`/`getAt`) to JS globals — so a JS
   verb has the same behaviors, gating, and limits as a wasm verb. There is no per-upload compilation
-  (no compiler attack surface), and no second execution path: the runner is itself a component. A `text/x-python` upload is interpreted the same way by a shared monty runner component, with `log`, `compose`, `publish`, `obj`, `caller` and `llm` bridged to the matching imports.
+  (no compiler attack surface), and no second execution path: the runner is itself a component. A `text/x-python` upload is interpreted the same way by a shared monty runner component, with `log`, `api_root`, `compose`, `publish`, `obj`, `caller` and `llm` bridged to the matching imports.
 
 ### Composition
 

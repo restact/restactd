@@ -40,7 +40,7 @@ For scripts, the runner chooses the world.
 
 | World | Imports | Use it for |
 |---|---|---|
-| `plugin` | `host` (structured `log`) | The minimal verb. Most business logic. |
+| `plugin` | `host` (structured `log`, `api-root`) | The minimal verb. Most business logic. |
 | `plugin-compose` | `host` + gated `compose` | A verb that invokes other verbs. |
 | `plugin-identity` | `host` + ambient `identity` | A verb that reads its caller. |
 | `plugin-object` | `host` + gated `object` (+ ambient `identity`) | A verb that reads and writes its object's data. |
@@ -155,7 +155,7 @@ return one declares itself an HTTP verb and answers `400` or `422` with a JSON b
 cargo component build --release
 # component lands in target/wasm32-wasip1/release/<crate>.wasm
 
-curl -X POST --data-binary @target/wasm32-wasip1/release/word_count.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip1/release/word_count.wasm \
   'localhost:8080/act/modules?verb=docs:wordCount&kind=function'        # -> 201
 ```
 
@@ -380,6 +380,10 @@ To record the real subject for a `prop:` matcher, use `object::set_subject(name)
 the subject of the principal the verb runs as. It returns no subject, but anyone with read
 access to the property can then read the real value.
 
+The property may also hold a list of names, and `prop:` then admits everyone on it. No verb changes such a list where the
+object's own `$policy` names the property: every write or removal of it, or a write that would put a list there, is
+`forbidden`, whoever calls the verb. A client changes the list with a `PUT` of the object.
+
 - An anonymous principal has no subject to store: the call is refused, and for an object the caller may not read it
   answers as for an absent one.
 - On a pairwise host, the caller needs the `identity:disclose` scope on a non-delegated
@@ -442,6 +446,28 @@ before you publish to it. A redeploy with a delegated token stops the code from 
 owner saves it again. A verb that publishes a topic and a payload taken from its input lets anyone who may run it
 publish wherever its code is admitted, so fix the topic in the code and check the payload.
 
+## Link to an object or a verb
+
+A verb that writes a link into its output starts it with the path of the API root, which the server tells it:
+
+```js
+function invoke(input) {
+  return { next: apiRoot() + "/orders/17" };   // "/act/orders/17" on restactd
+}
+```
+
+The call is `apiRoot()` in JavaScript, `api_root()` in Python and `restact_sdk::api_root()` in Rust (`host.api-root` in
+the WIT). Every verb may make it: a function or an action, called by a request, composed by another verb, or run by a
+hook or a schedule. All of them read the same value.
+
+The value is the path prefix of the server's base URL, then `/act`, with no `/` at its end. restactd has no prefix, so it
+is always `/act` here. A server mounted at `/restact` gives `/restact/act`, and the same verb then writes links that work
+there. Store an object's path, not the link, because the link changes when the server moves. `obj.getAt`, `compose` and
+the other capabilities take the object's path alone, without the API root.
+
+The feature is `host-api-root`, which restactd always advertises. A verb deployed with `requires=host-api-root` is refused
+`501` by a server that lacks it.
+
 ## Composition
 
 To call another verb, target `plugin-compose` (or `plugin-object-compose`) and declare every edge at
@@ -457,7 +483,7 @@ let counted = call_verb("docs:wordCount", text.as_bytes())
 
 ```sh
 # declare the call graph with ?calls=
-curl -X POST --data-binary @summarize.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @summarize.wasm \
   'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount'
 ```
 
@@ -516,6 +542,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | Global | Maps to | Notes |
 |---|---|---|
 | `log(...)`, `console.log(...)`, `console.info`/`debug`/`warn`/`error` | `host.log` | structured logging at the method's level; any number of values of any type, joined with a space (an object as its JSON, an `Error` with its stack; a value that cannot be formatted, such as a cycle or a BigInt inside an object, throws and writes nothing); a line is cut at 64 KiB, and the host drops one over `RESTACT_GUEST_LOG_MAX_BYTES` (4096 bytes, prefix included) |
+| `apiRoot()` | `host.api-root` | the path of the API root, `/act` here, for the [links a verb writes](#link-to-an-object-or-a-verb) |
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
@@ -538,9 +565,8 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 
 The JavaScript runner also provides `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto.getRandomValues`, `crypto.randomUUID`, `self`, `navigator.userAgent` and `reportError`, which bridge to nothing and need no grant; [Write verbs in JavaScript](guides/javascript.md#web-platform-globals) has their limits and the names left out (`fetch`, timers, `Buffer`, `crypto.subtle`, streams).
 
-Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
-declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
-the `Content-Type` selects it:
+Deploy the source the same way as a component. The `Content-Type` declares the
+language. On `POST /act/modules` a `lang` query parameter, when sent, decides instead:
 
 ```sh
 # As a new route (POST /act/modules), declaring the source language:
@@ -701,6 +727,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | Capability | Maps to | Notes |
 |---|---|---|
 | `log(msg)` | `host.log` | structured logging |
+| `api_root()` | `host.api-root` | the path of the API root, `/act` here, for the [links a verb writes](#link-to-an-object-or-a-verb) |
 | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
@@ -732,9 +759,8 @@ it must be a string, and `None` is not a string: unlike `set_at_if` and `query`,
 object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
 also throws on a missing or non-string argument.
 
-Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
-declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
-the `Content-Type` selects it:
+Deploy the source the same way as a component. The `Content-Type` declares the
+language. On `POST /act/modules` a `lang` query parameter, when sent, decides instead:
 
 ```sh
 # As a new route (POST /act/modules), declaring the source language:
@@ -801,7 +827,7 @@ restact deploy make.js --verb 'demo:make' --kind action --exec public \
 ```
 
 The same deploy over HTTP is `POST /act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&request_query=tag,limit&http_produces=text/plain`.
-A code replacement and a rollback keep the declaration; a profile deployment states it again.
+A code replacement and a rollback keep the declaration; a profile deployment states it again, except that a verify-gated verb keeps it until `verify=none`.
 
 ### Read the request
 
@@ -825,11 +851,6 @@ The request body is the verb's input, as for any verb. Two more reads exist:
   the call through, it does not let the verb read. A frame that no HTTP request started (a composed call, a hook, a
   registration) sees no query, so `query` returns none and `queryAll` an empty list for a declared name there.
   `input` is not a declared name: a function reads it as its input, an action's input is the body.
-- `request.apiRoot()` (Python `request.api_root()`, Rust `http::request::api_root()`) is the path of the API root as
-  a client reaches it: the base URL's path prefix, then `/act`. It is `/act` on restactd, whose base URL has no
-  prefix, and the same in every frame, the synthetic ones included. Use it to build a `Location` or a
-  link that does not hard-code the root. The host offers it when discovery lists `request-api-root`, which it does
-  with `verb-http-handler`.
 
 **What the host refuses before your verb runs.** A call whose query holds a name that is not `input`, not declared and
 not covered by `*` is `400` and the verb does not run, as is `access_token`, a name that starts with `_`, a declared
@@ -892,8 +913,8 @@ any top-level `handle` is called, and one that cannot be called fails the call w
 
 Any other key (for example `statusCode`, or a JavaScript symbol key) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
 the same as `{}`, so a `handle` that only calls the setters works. A verb deployed without `http=true` never has
-`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header`, `request.query`, `request.queryAll`, `request.apiRoot()` or a setter ends the call `500` `trap`. The globals are `request.method()`,
-`request.header(name)`, `request.query(name)`, `request.queryAll(name)` (Python `query_all`), `request.apiRoot()` (Python `api_root()`), and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
+`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header`, `request.query`, `request.queryAll` or a setter ends the call `500` `trap`. The globals are `request.method()`,
+`request.header(name)`, `request.query(name)`, `request.queryAll(name)` (Python `query_all`), and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
 `sdk/python/restact.pyi` (in a release, under `share/restactd/types/`). In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
 
@@ -943,7 +964,7 @@ Deploy it with `lang=text/x-python`, `kind=function` and the same parameters.
 
 With `restact-sdk` on the `http` feature, `restact_sdk::http` wraps the calls: `request::method()`,
 `request::header(name)` and `request::query(name)` (`Result<Option<String>, Error>`), `request::query_all(name)`
-(`Result<Vec<String>, Error>`), `request::api_root()` (`String`), `response::set_status(u16)`,
+(`Result<Vec<String>, Error>`), `response::set_status(u16)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`. The world is the smallest curated
 HTTP world that holds the rest of your features (`http` alone is `plugin-http-handler`; `http,object` is
 `plugin-object-http-handler`; anything with `compose` or `event` is `plugin-object-compose-event-http-handler`). `examples/http-sdk/` is
@@ -979,8 +1000,8 @@ Without the SDK, build against the smallest of the four `*-http-handler` worlds 
 `plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and `plugin-object-compose-event-llm-http-handler`), with generated
 bindings as in [Authoring in Rust without the SDK](#authoring-in-rust-without-the-sdk). The calls are
 `request::method()` (a `String`), `request::header(name)` and `request::query(name)`
-(`Result<Option<String>, InvocationError>`), `request::query_all(name)` (`Result<Vec<String>, InvocationError>`),
-`request::api_root()` (a `String`) and the three setters `response::set_status(status)`,
+(`Result<Option<String>, InvocationError>`), `request::query_all(name)` (`Result<Vec<String>, InvocationError>`)
+and the three setters `response::set_status(status)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`, each returning
 `Result<_, InvocationError>`; the body is the `invoke` return. `examples/http-probe/` is a working component. The descriptor reports the HTTP world that extends `plugin`, `plugin-object` or
 `plugin-object-compose-event`; any other world is reported as built.
@@ -999,7 +1020,7 @@ must be `none`). A status of `400` or more discards the commit, so the object st
   `Vary: Authorization` followed by the header names you declared. A verb's own directive is never proof that its
   response does not depend on the caller.
 - A function's `ETag` is sent only for a `200`, and `If-None-Match` and `If-Match` are evaluated only then: the tag covers
-  the content type, language, disposition and body.
+  the content type, language, disposition and body. It is weak, so `If-Match` passes only with `*`.
 - An action answers `Cache-Control: no-store`. With an `Idempotency-Key` the stored response is replayed whole
   (status, header fields, content type and body), but only a response below `400` is stored; an error releases the
   key, except an unknown outcome (a worker lost without a reply under process isolation, a store fault at the commit, when the host can't tell what was written, or on PostgreSQL a claim left with no outcome), whose retry answers `409` `conflict`. A retry while the first call still runs answers `409` `request-in-flight`. See [Idempotency](http-api.md#idempotency).
@@ -1034,7 +1055,7 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
 
 ## Language-agnostic uploads
 
-WASM is the substrate, but the upload declares the source language (`?lang=` on `POST /act/modules`, `Content-Type` on a `PUT …/code`) and the host
+WASM is the substrate, but the upload declares the source language (its `Content-Type`, or `?lang=` on `POST /act/modules`) and the host
 decides how to store and run it: either compiling the source to a component, or storing it and
 interpreting it through a host-provided runtime component:
 

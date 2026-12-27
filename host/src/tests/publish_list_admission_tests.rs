@@ -668,9 +668,12 @@ async fn a_principal_entry_is_judged_on_the_principal_the_frame_runs_as() {
             cases.push(Case { topic, called, lent });
         }
         for (rest, speaker, called, lent) in [
-            ("prop-caller", r.member.sub.as_str(), true, false),
-            ("prop-author", r.ops.sub.as_str(), false, true),
-            ("prop-other", "nobody", false, false),
+            ("prop-caller", json!(r.member.sub), true, false),
+            ("prop-author", json!(r.ops.sub), false, true),
+            ("prop-other", json!("nobody"), false, false),
+            ("prop-list-caller", json!(["nobody", r.member.sub]), true, false),
+            ("prop-list-author", json!([r.ops.sub]), false, true),
+            ("prop-list-other", json!(["nobody", 5, [r.member.sub]]), false, false),
         ] {
             let body = json!({"speaker": speaker});
             let topic = r.listed_with(&r.kim, rest, body, json!(["prop:speaker"]), &mut fails).await;
@@ -994,9 +997,11 @@ async fn a_principal_in_an_entry_narrows_the_code_in_every_kind_of_frame() {
             let topic = r.listed(owner, rest, entry, &mut fails).await;
             cases.push(Case { topic, called, lent });
         }
-        for (rest, speaker, called, lent) in
-            [("prop-caller", r.member.sub.as_str(), true, false), ("prop-author", r.ops.sub.as_str(), false, true)]
-        {
+        for (rest, speaker, called, lent) in [
+            ("prop-caller", json!(r.member.sub), true, false),
+            ("prop-author", json!(r.ops.sub), false, true),
+            ("prop-list-caller", json!(["nobody", r.member.sub]), true, false),
+        ] {
             let entry = json!([{"code": author, "principal": "prop:speaker"}]);
             let topic = r.listed_with(&r.kim, rest, json!({"speaker": speaker}), entry, &mut fails).await;
             cases.push(Case { topic, called, lent });
@@ -1145,6 +1150,32 @@ async fn a_stored_object_follows_its_anchors_record_or_its_own_and_never_a_mix()
             ("the anchor's owner runs a stranger's verb", &r.ops, &mallory, true, false, true),
         ] {
             r.judge(&mut fails, what, who, route, &[(&child, on_child), (&listed, on_listed), (&own, on_own)]).await;
+        }
+    }
+    report(fails);
+}
+
+/// Below an anchor, `prop:` in its list reads the anchor's own property, one name or a list, and never the child's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prop_entry_of_an_anchor_reads_the_anchors_record() {
+    let Some((_stores, rigs)) = rigs(&Cfg { inherit: true, default: None }).await else { return };
+    let mut fails = Vec::new();
+    for r in &rigs {
+        let (_, mallory, _) = three_verbs(r).await;
+        for (rest, speaker) in [("name-box", json!(r.kim.sub)), ("list-box", json!(["nobody", r.kim.sub]))] {
+            let policy = json!({"inherit": true, "read": ["public"], "write": ["public"], "delete": ["owner"],
+                "publish": ["prop:speaker"]});
+            r.object(&r.ops, &r.at(rest), json!({"speaker": speaker, "$policy": policy})).await;
+            let child = r.at(&format!("{rest}/child"));
+            r.object(&r.mallory, &child, json!({"speaker": [r.mallory.sub]})).await;
+            let child = Topic { what: format!("{rest}/child, which names someone else"), path: Some(child) };
+            let empty =
+                Topic { what: format!("an empty path below {rest}"), path: Some(r.at(&format!("{rest}/none"))) };
+            for (what, who, admitted) in
+                [("whom the anchor names", &r.kim, true), ("whom only the child names", &r.mallory, false)]
+            {
+                r.judge(&mut fails, what, who, &mallory, &[(&child, admitted), (&empty, admitted)]).await;
+            }
         }
     }
     report(fails);

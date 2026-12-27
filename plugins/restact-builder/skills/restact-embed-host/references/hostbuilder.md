@@ -50,6 +50,13 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   binary), so `main` must call `restactd::run` before it writes anything to stdout. A binary that cannot (a test
   harness) names one that can, such as the stock `restactd`. The path is resolved once at boot, an unresolvable path
   refuses boot, and a binary that gives no probe answer refuses boot.
+- **Script runners:** Cargo does not deliver `js_runner.wasm` / `py_runner.wasm`; without them a script upload is `415`. A
+  release dependency takes that release's `restactd-runners` archive (copy its `restactd-runners-v<V>/share/` beside `bin/`); any other commit takes runners built from the same
+  commit (`make build-js-runner`, `make build-py-runner`). Put them in `share/restactd/runners/` beside the directory of
+  the executable (`bin/app` or `target/debug/app` → sibling `share/`), or set `RESTACT_{JS,PY}_RUNNER_WASM` (`off` turns
+  one off). A source build has no baked hash: pin with `RESTACT_{JS,PY}_RUNNER_SHA`. Without a pin, a data directory that
+  holds a script verb keeps its stored runner when the runner file is missing from its default place. Check
+  `service.acceptedSourceLanguages`.
 - **Debug builds:** Cargo ignores a dependency's `[profile]`, so your crate does not get restactd's
   `[profile.dev.package.*]` overrides (the Cranelift compile path at `opt-level = 3`). Without them a cold debug boot can
   hit `RESTACT_COMPILE_CPU_SECONDS` (30 s) compiling the JS or Python runner: a boot warning, that tier off, `415` on
@@ -128,7 +135,7 @@ return `unavailable` (503).
 | `subject() -> Result<Option<String>, _>` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | run-as-caller identity as an uploaded verb of the same owner reads it: pairwise over the native verb's own owner by default, real when the operator discloses; `claim` passes only operator-listed names, `actor` reads `delegated` under a delegation, `invoker` fails the invocation with `forbidden` unless `invoker_grant`, and below another owner's `runs_as=owner` verb unless `invoker_via` lists that owner; a host with no identity key fails the invocation with `internal` and refuses the frame's later writes, publishes and composes, and `block_on` returns `None` (ADR-0173 D9) |
 | `is_anonymous()` / `roles()` / `scopes()` / `groups()` | the caller's credential |
 | `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the REAL identity, server-side use only (`real_invoker` returns a `Result`, refused where `invoker` is): never let it reach a verb an untrusted party wrote (its output, a property such a verb may read, an event, a composed input); `header()` is raw, so an identity-bearing header falls under the same rule |
-| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property for a `prop:` matcher, under the checks of `set`/`set_at`; on a pairwise host also the caller's consent (`identity:disclose` scope, never delegated) unless the frame is on its verb owner's own chain |
+| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property for a `prop:` matcher, under the checks of `set`/`set_at` (so `forbidden` on a list of names that the object's own `$policy` names); on a pairwise host also the caller's consent (`identity:disclose` scope, never delegated) unless the frame is on its verb owner's own chain |
 | `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation; `set_content_type` has no effect in a lifecycle hook |
 | `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |
 
@@ -176,7 +183,7 @@ unrouted path answers the host's one 404.
   `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API). A
   type the host cannot send as written (a non-ASCII parameter) is served as
   `application/octet-stream`, as an attachment. A function that reads `accept()` answers with
-  `Vary: Authorization, Accept` and an `ETag` that covers the content type; under process isolation a
+  `Vary: Authorization, Accept` and a weak `ETag` that covers the content type; under process isolation a
   native verb is not given `Accept`.
 - **Run-as-caller** — every capability is evaluated against the caller's principal; a
   platform verb that must act with its *owner's* authority opts in with `runs_as_owner`

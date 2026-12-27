@@ -21,7 +21,7 @@
 //
 // Deploy on an entity pattern so one deployment serves every doc via the ancestor walk:
 //   cargo build --release --target wasm32-wasip2
-//   curl -X POST --data-binary @target/wasm32-wasip2/release/view.wasm \
+//   curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip2/release/view.wasm \
 //     'localhost:8080/act/modules?verb=docs/%7Bid%7D:view&kind=action&exec=public'   # {id} url-encoded; exec=public: born owner-only otherwise (ADR-0108)
 //
 // The verb writes `views` + `lastViewer`; declare those properties' write ACLs on the verb

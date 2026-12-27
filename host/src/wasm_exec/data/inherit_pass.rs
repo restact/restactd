@@ -110,8 +110,8 @@ pub(super) struct Ask<'a> {
     pub(super) project: Projection<'a>,
     /// The object's attributes, when the read is also gated by its `$policy.read`.
     pub(super) gate: Option<&'a crate::store::Attrs>,
-    /// The object's attributes and the owner its rules see, when a property no holder supplies takes its
-    /// default.
+    /// The object's attributes, or what of them names the caller, and the owner its rules see, when a property
+    /// no holder supplies takes its default.
     pub(super) defaults: Option<(&'a crate::store::Attrs, &'a str)>,
 }
 
@@ -271,9 +271,14 @@ fn unjudged(owner: &str, principal: &Principal) -> u8 {
     admits
 }
 
-/// The read verdict of a policy over the record that supplied it: a holder's own, or an anchor's.
-fn judge(policy: &ObjectPolicy, record: &crate::store::Attrs, principal: &Principal) -> bool {
-    policy.allows_read_ctx(principal, record.str_of("$owner").unwrap_or("anonymous"), Some(record))
+/// The read verdict of a holder's own policy over its record, of which `named` is what names the caller.
+fn judge(
+    policy: &ObjectPolicy,
+    record: &crate::store::Attrs,
+    named: &crate::store::Attrs,
+    principal: &Principal,
+) -> bool {
+    policy.allows_read_ctx(principal, record.str_of("$owner").unwrap_or("anonymous"), Some(named))
 }
 
 fn parse_policy(record: &crate::store::Attrs) -> Option<Rc<ObjectPolicy>> {
@@ -368,10 +373,11 @@ impl ExecCtx {
                     Governance::GovernsNothing => None,
                     Governance::Anchor(anchor) => {
                         let policy = found.policy.clone().or_else(|| parse_policy(anchor));
+                        let owner = anchor.str_of("$owner").unwrap_or("anonymous");
                         Some(match policy {
                             None => (false, false),
                             Some(p) => match self.taken_in_or_malformed(path, &ancestor, &p.read, principal)? {
-                                Some(more) => (judge(&p, anchor, principal) || more, false),
+                                Some(more) => (more || super::anchor_admits_read(&p, owner, anchor, principal), false),
                                 None => (false, true),
                             },
                         })
@@ -443,6 +449,14 @@ impl ExecCtx {
                 (None, None) => continue,
             };
             let creator = buffered.is_some_and(|b| b.pending_create).then(|| principal.label());
+            let owner = acl_owner_of(attrs, creator);
+            // What names the caller here, for every rule asked below.
+            let named = std::cell::OnceCell::new();
+            let name_all = || {
+                let kept = found.record.as_ref().filter(|_| buffered.is_none());
+                kept.and_then(|record| super::memoised_naming(record, principal))
+                    .unwrap_or_else(|| Rc::new(crate::policy::naming(principal, attrs.iter())))
+            };
             let mut own: Option<Option<bool>> = None;
             for (rule, slot) in wanted.iter().zip(&mut slots) {
                 // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
@@ -456,7 +470,9 @@ impl ExecCtx {
                     continue;
                 }
                 let Some(value) = attrs.get(rule.name()) else { continue };
-                if own == Some(Some(false)) || !self.holder_admits(&ancestor, attrs, creator, rule, principal) {
+                if own == Some(Some(false))
+                    || !self.holder_admits(&ancestor, &owner, named.get_or_init(name_all), rule, principal)
+                {
                     slot.hide(&ancestor);
                     continue;
                 }
@@ -466,7 +482,14 @@ impl ExecCtx {
                     None => {
                         let parsed = found.policy.clone().filter(|_| buffered.is_none());
                         let judged = as_created(attrs, creator);
-                        *own.insert(self.holder_verdict(path, &ancestor, &judged, parsed, principal)?)
+                        *own.insert(self.holder_verdict(
+                            path,
+                            &ancestor,
+                            &judged,
+                            named.get_or_init(name_all),
+                            parsed,
+                            principal,
+                        )?)
                     }
                 };
                 let admits = match verdict {
@@ -542,13 +565,14 @@ impl ExecCtx {
     }
 
     /// Condition 1 for the holder at `holder` its own record judges; `None` for one with no `$policy`, which what is
-    /// above it judges, unless its owner is reading and needs no walk. `parsed` is the record's `$policy` when the
-    /// read already parsed it.
+    /// above it judges, unless its owner is reading and needs no walk. `named` is what of `attrs` names `principal`,
+    /// and `parsed` the record's `$policy` when the read already parsed it.
     fn holder_verdict(
         &self,
         path: &str,
         holder: &str,
         attrs: &crate::store::Attrs,
+        named: &crate::store::Attrs,
         parsed: Option<Rc<ObjectPolicy>>,
         principal: &Principal,
     ) -> std::result::Result<Option<bool>, InvokeError> {
@@ -559,7 +583,7 @@ impl ExecCtx {
                 None => false,
                 Some(p) => self
                     .taken_in_or_malformed(path, holder, &p.read, principal)?
-                    .is_some_and(|more| more || judge(&p, attrs, principal)),
+                    .is_some_and(|more| more || judge(&p, attrs, named, principal)),
             }
         } else if self.owner_needs_no_walk(attrs, principal) {
             true
@@ -596,28 +620,27 @@ impl ExecCtx {
     }
 
     /// Conditions 2 and 3 of ADR-0112 A1: the rule in effect at the object admits `principal` on the
-    /// holder, and so does a direct read of the holder's member.
+    /// holder, and so does a direct read of the holder's member. `named` is what names `principal` there.
     fn holder_admits(
         &self,
         holder: &str,
-        attrs: &crate::store::Attrs,
-        creator: Option<&str>,
+        owner: &str,
+        named: &crate::store::Attrs,
         rule: &PropertyRule,
         principal: &Principal,
     ) -> bool {
-        let owner = acl_owner_of(attrs, creator);
         // `prop:x` resolves only against members of the holder that `principal` can read there, so a rule
         // in effect at the child is no oracle on hidden members.
         let mut ctx: crate::store::Attrs = BTreeMap::new();
         for x in rule.read_prop_names() {
-            if let Some(xv) = attrs.get(x) {
-                if self.member_read_permitted(holder, attrs, &owner, x, principal) {
+            if let Some(xv) = named.get(x) {
+                if self.member_read_permitted(holder, named, owner, x, principal) {
                     ctx.insert(x.to_string(), xv.clone());
                 }
             }
         }
-        rule.admits_read(principal, &owner, &ctx)
-            && self.member_read_permitted(holder, attrs, &owner, rule.name(), principal)
+        rule.admits_read(principal, owner, &ctx)
+            && self.member_read_permitted(holder, named, owner, rule.name(), principal)
     }
 
     /// Whether any ancestor supplies `rule`'s property to `principal`.

@@ -51,11 +51,11 @@ manifest stays exact):
 
 | features | world | reachable host capabilities |
 |---|---|---|
-| *(none)* | `plugin` | `log` |
-| `compose` | `plugin-compose` | `log`, `compose` |
-| `object` | `plugin-object` | `log`, `object`, `identity` (`caller`) |
+| *(none)* | `plugin` | `host` (`log`, `api_root`) |
+| `compose` | `plugin-compose` | `host`, `compose` |
+| `object` | `plugin-object` | `host`, `object`, `identity` (`caller`) |
 | `compose,object` | `plugin-object-compose` | all of the above |
-| `event` (implies `object`) | `plugin-object-event` | `log`, `object`, `identity`, `event` |
+| `event` (implies `object`) | `plugin-object-event` | `host`, `object`, `identity`, `event` |
 | `compose,event` | `plugin-object-compose-event` | + `compose` |
 
 ## The Verb trait + export_verb!
@@ -106,7 +106,7 @@ Upload the component with `Content-Type: application/wasm`:
 
 ```sh
 # As a new route (declares kind; add &calls=<callee> for a composing verb):
-curl -X POST --data-binary @target/wasm32-wasip2/release/my_verb.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip2/release/my_verb.wasm \
   'localhost:8080/act/modules?verb=docs:wordCount&kind=function&exec=public'  # -> 201
 
 # Or replace an existing verb's code in place:

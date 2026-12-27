@@ -109,7 +109,8 @@ anything). Without it a verb answers `200` with its output.
   the verb returned at `structuredContent.body`. A status of `400` or more is a tool
   error with the same shape, opening "the verb answered NNN". A redirect is reported,
   never followed.
-- **Redeploying** keeps the HTTP declaration, with or without other options; `http: false` drops it.
+- **Redeploying** keeps the HTTP declaration, with or without other options;
+  `http: false` drops it, except on a verb with a `verify` gate, which keeps it until `verify: "none"`.
 
 ```js
 function handle(input) {
@@ -117,7 +118,7 @@ function handle(input) {
   const n = Number(obj.get("count") || 0) + 1;      // numbers each note
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);       // the new resource is a child object
-  return { status: 201, headers: { location: "/act/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
+  return { status: 201, headers: { location: apiRoot() + "/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
 }
 ```
 

@@ -333,7 +333,7 @@ matrix() {
   [ "$(status_of "$out")" = 404 ] && ok "C4 the same POST is admitted (404 verb-not-deployed)" || bad "C4 wanted 404, got: $out"
 
   say "[$label] an async operation's input stays charged until it ends"
-  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bb:spin&kind=action&fuel=100000000000000&wall_ms=5000")"
+  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bb:spin&kind=action&fuel=100000000000000&wall_ms=5000")"
   [ "$dc" = 201 ] && ok "deploy the spinner (HTTP $dc)" || bad "deploy the spinner — wanted 201, got $dc"
   out="$(py post /act/bb:spin "$BODY" 'loop ' async)"
   [ "$(status_of "$out")" = 202 ] && ok "C5 respond-async answers 202" || bad "C5 wanted 202, got: $out"
