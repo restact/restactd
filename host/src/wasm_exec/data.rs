@@ -2674,10 +2674,23 @@ impl ExecCtx {
         Ok(found)
     }
 
+    /// [`reference_rule`](Self::reference_rule), refusing an object whose own `$owner` is corrupt, but only once
+    /// what the rule asks above could be read.
+    #[cfg(test)]
+    fn reference_reads(
+        &self,
+        path: &str,
+        attrs: &crate::store::Attrs,
+        p: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        let allowed = self.reference_rule(path, attrs, p)?;
+        Ok(allowed && !attrs.get("$owner").is_some_and(|v| !v.is_string()))
+    }
+
     /// The object-level read rule of ADR-0226, written out for the reference walk so it shares nothing with the
     /// resolver: an own `$policy`, else a marked folder above, else what the nearest folder with one hands down.
     #[cfg(test)]
-    fn reference_reads(
+    fn reference_rule(
         &self,
         path: &str,
         attrs: &crate::store::Attrs,
@@ -2688,9 +2701,6 @@ impl ExecCtx {
         let parsed = |a: &Attrs| a.str_of("$policy").and_then(parse_object_policy);
         let owner_of = |a: &Attrs| a.str_of("$owner").unwrap_or("anonymous").to_string();
         let judged = |a: &Attrs| parsed(a).is_some_and(|r| r.to_policy().allows_read_ctx(p, &owner_of(a), Some(a)));
-        if malformed_owner(attrs) {
-            return Ok(false);
-        }
         if attrs.contains_key("$policy") {
             return Ok(judged(attrs));
         }
@@ -8624,6 +8634,8 @@ mod tests {
             attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
             attrs.insert("for".to_string(), serde_json::Value::from("bob".to_string()));
             attrs.insert("body".to_string(), serde_json::Value::from("meet at dawn".to_string()));
+            // Everyone reads the object, so the property's own list alone decides `body`.
+            attrs.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#));
             exec.ctx.store.put_attrs("mail/1", &attrs).expect("seed");
             let instance = exec.ctx.store.get_attrs("mail/1").expect("attrs");
             let shared = BTreeMap::new();
@@ -12733,16 +12745,21 @@ mod tests {
         }
         fn un_marking_the_anchor_reverts_the_subtree() {
             let exec = exec_inherit();
-            seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+            seed(
+                &exec,
+                "ws",
+                "alice",
+                &[("$policy", &policy_json(true, &["owner", "sub:carol"], &["owner"], &["owner"]))],
+            );
             seed(&exec, "ws/p1", "alice", &[("body", "b")]);
             assert!(exec.object_get("ws/p1", &bob()).is_none(), "governed → hidden");
+            assert!(exec.object_get("ws/p1", &carol()).is_some(), "governed → the anchor's readers");
             // Rewrite the anchor's policy WITHOUT the marker (alice, its owner). On the
-            // next evaluation the subtree reverts to the default (public read).
+            // next evaluation the subtree reverts to the default (its owner reads it).
             seed(&exec, "ws", "alice", &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"]))]);
-            assert!(
-                exec.object_get("ws/p1", &bob()).is_some(),
-                "un-marking the anchor reverts the subtree to defaults — no stale governance"
-            );
+            assert!(exec.object_get("ws/p1", &bob()).is_none(), "an unmarked list above hands nothing down");
+            assert!(exec.object_get("ws/p1", &carol()).is_none(), "no stale governance");
+            assert!(exec.object_get("ws/p1", &alice()).is_some(), "its owner reads it");
         }
         crate::tests::test_support::run_cases!(
             adr64_unmarked_record_rewrite_is_the_owners_alone,
