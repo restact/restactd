@@ -160,7 +160,7 @@ R6. **Old values go too.** The record that names a new version also remembers, u
     removal is not confirmed. The server removes them after the write: at most four left by former writes, then the one just replaced,
     and it stops at the first failure or at the request's deadline, so a backend that does not delete cannot hold the secret's lock for
     longer with every rotation. A later write or the `DELETE` tries again. After a
-    `204` no value that the secret ever had in service is left in the backend, but for the late write below.
+    `204` no value that the secret ever had in service is left in the backend.
 R7. **The name is the key.** A name is a concrete object path that needs no escaping in a URL (printable ASCII without
     `:?#%\{}`, no segment that is empty, `.`, `..` or starts with `@`), so the connector rule, the URL and the backend key agree.
 
@@ -169,10 +169,9 @@ reports. A write that ended in any other way (a lost connection, a timeout) can 
 proves nothing, and the value stays and is logged. If the write lands, the secret works with the new value. If it never does, a value is
 left that nothing can use. The client gets `503` and settles it by sending the `PUT` again.
 
-One case stays open. The record is written by key, with no condition on what it held, so a late write can land after a later `PUT` that
-succeeded, and replace its record. The secret then works with the value of the first `PUT`, and the version of the later one is named nowhere, so
-a `DELETE` leaves that value behind. For the same reason the server does not write the earlier record back after an unclear failure: a write
-that succeeds does not prove that the first can no longer land. Closing it needs the record written in the transaction that holds the lock.
+The write and the delete of a record apply only while the stored record is still the one that was read under the lock. So a late write takes
+effect only if nothing followed it, and never replaces what a later `PUT` or `DELETE` did. A request that such a write overtakes answers `503`
+itself, has changed no record, and is sent again.
 
 ### D6 — One lock for each secret
 
@@ -188,9 +187,9 @@ secret never interleave.
   authority and precondition are judged under the lock that covers the removal, so nothing can land in between.
 - **On PostgreSQL the lock is only as good as its connection**, as for every object write: when the connection that holds it is lost,
   another node can take it while the first still works. Random versions bound the harm. Neither node can put the other's value under
-  the version its own record names, so no secret ever has the wrong value. What can happen is a secret without a value, a leftover value
-  that nothing names, or a `DELETE` that removes the record of a secret which another node has rotated or created again in the meantime, a new
-  owner's included; the value of that one stays behind.
+  the version its own record names, so no secret ever has the wrong value. The condition on the record (D5) keeps
+  either from replacing or removing a record that the other wrote. What can happen is a secret without a value, or a leftover value
+  that nothing names.
 - **A create takes no lock on the folders above the name**, unlike the create of an object
   ([ADR-0209](0209-a-write-below-a-governing-anchor-holds-the-anchor.md)). No write of an object reads a secret, so whichever of the two lands first, the result is one that
   a valid order gives. The secret has its own owner-only `$policy` from birth, so an anchor created meanwhile gains no authority over it. The

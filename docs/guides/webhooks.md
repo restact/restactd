@@ -92,7 +92,7 @@ curl -gX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/javascrip
   'http://localhost:8080/act/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/github-acme&exec=public&runs_as=owner&llm=deny'
 ```
 
-The response is `201`, and its `http.verify` member names the scheme, the secret reference and the principal that accepted the deliveries. A receiver may not hold `llm`; a new verb holds it only with `llm=allow`, so `llm=deny` here only states that. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may. A function or action the receiver composes runs with that owner's authority too, so it starts only when its own owner wrote its current code with their own credential and belongs to the receiver's owner or to an owner the receiver's owner recorded for that exact call (see [Lent authority](../http-api.md#lent-authority)).
+The response is `201`, and its `http.verify` member names the scheme, the secret and the principal that accepted the deliveries. A receiver may not hold `llm`; a new verb holds it only with `llm=allow`, so `llm=deny` here only states that. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may. A function or action the receiver composes runs with that owner's authority too, so it starts only when its own owner wrote its current code with their own credential and belongs to the receiver's owner or to an owner the receiver's owner recorded for that exact call (see [Lent authority](../http-api.md#lent-authority)).
 
 The verb reads the identifiers from the body and not from `X-GitHub-Delivery` or `X-GitHub-Event`. Those two header fields are not part of what GitHub signs, so anyone who holds a delivery can change them. Key a work item by something inside the signed content.
 
@@ -290,7 +290,7 @@ Answer `2xx` for every event you do not use, and never a `3xx`. A released `gith
 ## Replay protection, not deduplication
 
 The guard checks whether the host already accepted this exact signed request.
-It tracks the route, secret reference and signature the host computed. A retry
+It tracks the route, the secret's name and the signature the host computed. A retry
 with a fresh signature can pass that check, and some senders deliberately
 deliver an event more than once. To process an event only once, keep a record
 keyed by an identifier inside the signed content, as the receiver does with
@@ -333,7 +333,7 @@ The host keeps a resolved key in memory for 30 seconds, and the owner's `read` p
 
 A program that embeds restactd can supply the keys itself, see [Secrets from your own store](../building-applications.md#secrets-from-your-own-store). Its answer is asked for at every delivery, and the server keeps no key.
 
-Rotate per sender, and give each route its own secret. When one reference lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, `PUT` the new `value`, and update the sender. Between the two steps deliveries signed with the old value are refused.
+Rotate per sender, and give each route its own secret. When one secret lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, `PUT` the new `value`, and update the sender. Between the two steps deliveries signed with the old value are refused.
 
 ## Rules for a verify-gated verb
 

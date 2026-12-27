@@ -92,7 +92,7 @@ impl OpenBaoSecretsBackend {
         // `Location` says, including a host never named in
         // `RESTACT_SECRETS_URL`. A fixed, operator-configured OpenBao
         // address has no legitimate need to redirect; every call below
-        // (put, meta, resolve, delete, ping) refuses a status outside its
+        // (put, resolve, delete, ping) refuses a status outside its
         // own allowlist via `require_status` (F1 round 4, R3-I1) —
         // fail-closed, never a silently-followed second hop that leaks the
         // token, and never a redirect response merely accepted because
@@ -175,7 +175,7 @@ impl OpenBaoSecretsBackend {
 /// logic. Without this EXPLICIT check, a redirect response whose body merely
 /// happens to parse (or a delete/put's response body, which is never even
 /// read) would be silently accepted as success. `allowed` differs per call —
-/// `resolve`/`meta`/`ping` take 200 only; `delete`/`put` take 200 OR 204,
+/// `resolve`/`ping` take 200 only; `delete`/`put` take 200 OR 204,
 /// OpenBao's normal write/purge-success shape, so a blanket `!= 200` would
 /// wrongly refuse a legitimate 204. Never echoes the response body, the
 /// token, or the URL's userinfo — only the numeric status and the allowlist.

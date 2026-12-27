@@ -1,4 +1,4 @@
-//! The deploy-time checks of a verify secret reference, in the draft's order (ADR-0161 D22).
+//! The deploy-time checks of a verify secret, in the draft's order (ADR-0161 D22).
 
 use axum::http::StatusCode;
 
@@ -69,7 +69,7 @@ pub(crate) fn check_secret(
     }
     let mut warnings = Vec::new();
     if granted.several_routes {
-        warnings.push("the secret reference lists more than one route in its `verifiers` member; a delivery signed with this secret is accepted once at each listed route".to_string());
+        warnings.push("the secret lists more than one route in its `verifiers` member; a delivery signed with this secret is accepted once at each listed route".to_string());
     }
     Ok(warnings)
 }
@@ -139,19 +139,19 @@ fn refused(reference: &str, route: &str, owner: &str, refused: Refused) -> Refus
         }
         Refused::Denied => forbidden(
             crate::egress::SECRET_DENIED,
-            format!("no secret reference readable at {shown} for this principal; rule secret-denied"),
+            format!("no secret readable at {shown} for this principal; rule secret-denied"),
         ),
         Refused::NotBound(NotBound::Malformed(why)) => forbidden(
             crate::egress::SECRET_NOT_BOUND,
-            format!("the secret reference {shown}: {why}; set it to a JSON array holding {}; rule secret-not-bound", entry()),
+            format!("the secret {shown}: {why}; set it to a JSON array holding {}; rule secret-not-bound", entry()),
         ),
         Refused::NotBound(NotBound::Unlisted) => forbidden(
             crate::egress::SECRET_NOT_BOUND,
-            format!("the secret reference {shown} does not list this route and owner in its `verifiers` member; add {}; rule secret-not-bound", entry()),
+            format!("the secret {shown} does not list this route and owner in its `verifiers` member; add {}; rule secret-not-bound", entry()),
         ),
         Refused::NotBound(NotBound::ByLookup) => forbidden(
             crate::egress::SECRET_NOT_BOUND,
-            format!("the secret reference {shown} may not verify deliveries for this route and owner; rule secret-not-bound"),
+            format!("the secret {shown} may not verify deliveries for this route and owner; rule secret-not-bound"),
         ),
     }
 }

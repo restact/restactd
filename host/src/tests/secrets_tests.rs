@@ -354,8 +354,161 @@ async fn a_record_write_that_lands_after_its_error_finds_its_value() {
     let res = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
     assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.text);
     assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"one", "until it lands the secret is as it was");
-    store.land_late_put_attrs();
+    assert!(store.land_late_put_attrs());
     assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two");
+}
+
+/// Once a later `PUT` or a `DELETE` has succeeded, a write that failed before it does nothing when it lands.
+#[tokio::test]
+async fn a_late_record_write_never_wins_over_a_newer_one() {
+    for creates in [true, false] {
+        for deletes in [true, false] {
+            let what = format!("creates {creates}, deletes {deletes}");
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let r = rig_with(Opts { store: Some(store.clone()), ..Opts::default() }, |_| {});
+            if !creates {
+                stored(&r, NAME, "one").await;
+            }
+            store.delay_next_put_attrs(&record_key(NAME));
+            assert_eq!(stored(&r, NAME, "two").await.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            if !(creates && deletes) {
+                assert!(stored(&r, NAME, "three").await.status.is_success(), "{what}");
+            }
+            if deletes && !creates {
+                assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::NO_CONTENT, "{what}");
+            }
+            let before = record(&r, NAME);
+            // A creation that nothing followed may still take effect: the answer to it was a `503`.
+            assert_eq!(store.land_late_put_attrs(), creates && deletes, "{what}");
+            if !(creates && deletes) {
+                assert_eq!(record(&r, NAME), before, "{what}");
+            }
+        }
+    }
+}
+
+/// The write of a record whose row changed after it was read is not made, and the value it brought is removed.
+#[tokio::test]
+async fn a_write_that_finds_another_record_than_it_read_stores_nothing() {
+    for op in ["put", "delete"] {
+        let r = rig();
+        stored(&r, NAME, "one").await;
+        let mut other = record(&r, NAME);
+        other.insert("connectors".into(), json!(["alice/other"]));
+        let (store, landed) = (r.store.clone(), other.clone());
+        // Another write lands while the backend is asked.
+        r.vault.on(move |called, _, _| {
+            if called == op {
+                store.put_attrs(&record_key(NAME), &landed).unwrap();
+            }
+            Act::Go
+        });
+        let request = if op == "put" { secret_req(NAME, json!({"value": "two"})) } else { delete(NAME) };
+        let res = send(&r, request).await;
+        assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{op}: {}", res.text);
+        assert_eq!(record(&r, NAME), other, "{op}: the other write stays");
+        let kept = r.vault.versions(NAME);
+        assert_eq!(kept.len(), usize::from(op == "put"), "{op}: {kept:?}");
+    }
+}
+
+/// The conditional write and delete of every store.
+#[test]
+fn a_conditional_write_applies_to_the_row_it_names_alone() {
+    for b in backends() {
+        let tag = uniq("sec-cond");
+        let _scratch = b.scratch(&tag);
+        let owner = format!("{tag}-owner");
+        let row = |version: &str| Attrs::from([("$owner".into(), json!(owner)), ("version".into(), json!(version))]);
+        let (path, none, n) = (record_key(&format!("{tag}/key")), Attrs::new(), b.name);
+        assert!(!b.store.put_attrs_if(&path, &row("two"), &row("one")).unwrap(), "{n}: there is no row");
+        assert!(b.store.put_attrs_if(&path, &row("one"), &none).unwrap(), "{n}");
+        assert!(!b.store.put_attrs_if(&path, &row("two"), &none).unwrap(), "{n}: there is a row");
+        assert!(!b.store.put_attrs_if(&path, &row("two"), &row("two")).unwrap(), "{n}: it is another row");
+        assert_eq!(b.store.get_attrs(&path).unwrap(), row("one"), "{n}");
+        assert!(b.store.put_attrs_if(&path, &row("two"), &row("one")).unwrap(), "{n}");
+        assert!(!b.store.delete_attrs_if(&path, &row("one")).unwrap(), "{n}");
+        assert_eq!(b.store.get_attrs(&path).unwrap(), row("two"), "{n}");
+        assert_eq!(b.store.owner_object_count(&owner).unwrap(), 1, "{n}");
+        assert!(b.store.delete_attrs_if(&path, &row("two")).unwrap(), "{n}");
+        assert!(b.store.get_attrs(&path).unwrap().is_empty(), "{n}");
+        assert_eq!(b.store.owner_object_count(&owner).unwrap(), 0, "{n}");
+    }
+}
+
+/// On PostgreSQL a statement can wait on the server while a newer write commits. It then applies to nothing.
+#[cfg(feature = "postgres")]
+#[test]
+fn a_statement_that_waited_for_a_newer_write_does_nothing() {
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|url| !url.is_empty()) else {
+        assert!(
+            std::env::var_os("RESTACT_TEST_REQUIRE_PG").is_none(),
+            "RESTACT_TEST_REQUIRE_PG is set without a database"
+        );
+        return;
+    };
+    let store: Arc<dyn Store> = crate::pg::connect_worker(&url, None, None).unwrap().store;
+    let other = crate::pg::PgBackend::connect_worker(&url).unwrap();
+    let row = |version: &str| Attrs::from([("$owner".into(), json!("sec-late")), ("version".into(), json!(version))]);
+    for deletes in [false, true] {
+        let path = record_key(&uniq("sec-late"));
+        store.put_attrs(&path, &row("one")).unwrap();
+        let (pool, key, newer) = (other.pool(), path.clone(), json!(row("newer")));
+        let held = other
+            .block(async move {
+                let mut tx = pool.begin().await.map_err(crate::pg::to_io)?;
+                sqlx::query("UPDATE object_attrs SET attrs = $2 WHERE object_path = $1")
+                    .bind(key)
+                    .bind(newer)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(crate::pg::to_io)?;
+                Ok(tx)
+            })
+            .unwrap();
+        let (late, key, read, new) = (store.clone(), path.clone(), row("one"), row("late"));
+        let late = std::thread::spawn(move || match deletes {
+            true => late.delete_attrs_if(&key, &read),
+            false => late.put_attrs_if(&key, &new, &read),
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!late.is_finished(), "deletes {deletes}: the statement was to wait for the row");
+        other.block(async move { held.commit().await.map_err(crate::pg::to_io) }).unwrap();
+        assert!(!late.join().unwrap().unwrap(), "deletes {deletes}");
+        assert_eq!(store.get_attrs(&path).unwrap(), row("newer"), "deletes {deletes}");
+        store.delete_attrs(&path).unwrap();
+    }
+
+    // A creation whose commit is still on its way keeps every later one waiting, so it cannot land after one that
+    // succeeded, nor after a `DELETE` of that one.
+    let path = record_key(&uniq("sec-late"));
+    let (pool, key, early) = (other.pool(), path.clone(), json!(row("early")));
+    let held = other
+        .block(async move {
+            let mut tx = pool.begin().await.map_err(crate::pg::to_io)?;
+            sqlx::query("SELECT pg_advisory_xact_lock($2, hashtext($1))")
+                .bind(&key)
+                .bind(crate::pg::PATH_LOCK_CLASS)
+                .execute(&mut *tx)
+                .await
+                .map_err(crate::pg::to_io)?;
+            sqlx::query("INSERT INTO object_attrs (object_path, attrs) VALUES ($1, $2)")
+                .bind(&key)
+                .bind(early)
+                .execute(&mut *tx)
+                .await
+                .map_err(crate::pg::to_io)?;
+            Ok(tx)
+        })
+        .unwrap();
+    let (later, key, new) = (store.clone(), path.clone(), row("later"));
+    let later = std::thread::spawn(move || later.put_attrs_if(&key, &new, &Attrs::new()));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!later.is_finished(), "the later creation was to wait for the earlier one");
+    other.block(async move { held.commit().await.map_err(crate::pg::to_io) }).unwrap();
+    assert!(!later.join().unwrap().unwrap(), "it finds the row of the earlier one");
+    assert_eq!(store.get_attrs(&path).unwrap(), row("early"));
+    store.delete_attrs(&path).unwrap();
 }
 
 /// A refusal by the store is final, so the value it leaves without a record goes at once.

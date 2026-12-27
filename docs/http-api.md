@@ -723,6 +723,7 @@ jq -Rs '{value: rtrimstr("\n"), connectors: ["ws/1/connectors/pay"]}' < secret.t
 | `connectors` | An array of connector paths that may use the secret. `[]` clears it. |
 | `verifiers` | An array of `{"route": …, "owner": …}`: the verbs whose [deliveries](guides/webhooks.md) it checks. `[]` clears it. |
 | `$policy` | `read`, `write`, `delete` and `"inherit": false`. `list`, `publish`, another `inherit` and a `prop:` matcher are `400`. |
+| `$owner` | Only the current owner's own name, sent by that owner. It changes nothing. |
 
 A secret without a `value` is allowed and cannot be used until it gets one. The arrays are JSON arrays, not strings that hold
 JSON. `null`, `version`, an unknown or repeated member and a body that is not one JSON object are `400`, and no refusal
@@ -748,7 +749,8 @@ at most the `version` it made. `Idempotency-Key` and `Prefer: respond-async` hav
 
 **When the backend or the store fails** the answer is `503` `unavailable`. After a `503` to a `PUT` with a `value` you cannot tell whether
 the new value is in service. The `version` shows only the state at that moment, because the earlier write can still land. Send the `PUT`
-again: once it succeeds, its value is the one in service. After a failed `DELETE` the secret is still listed and may have lost its
+again: once it succeeds, its value is the one in service. A `PUT` or `DELETE` that the earlier write overtakes is `503` too: send it
+again. After a failed `DELETE` the secret is still listed and may have lost its
 value, so a use of it can be refused. Repeat the `DELETE` to complete it, or `PUT` a new `value` to put the secret back in service.
 Changes of one secret run one after the other.
 
@@ -756,7 +758,8 @@ Changes of one secret run one after the other.
 in order of name. `prefix`, `pageToken` and the largest page (1000) are those of [the object collection](#object-collection-get-act-and-queries). A page can
 hold fewer entries than asked for and still have a `nextPageToken`, so go on until there is none.
 
-**Limits and bookkeeping.** A secret counts as one object towards its owner's object quota. An [operator reset](#operator-clean-reset-post-adminreset)
+**Limits and bookkeeping.** A secret counts as one object towards its owner's object quota, and a `PUT` or
+`DELETE` as one call towards the caller's call quota (`429` `quota` past either). An [operator reset](#operator-clean-reset-post-adminreset)
 discards secrets, and a [reown](#operator-ownership-recovery-post-adminreown) never moves one. So when the owner is gone, only somebody whom the
 secret's policy names in `delete` can remove it. A secret made before authentication was configured belongs to `anonymous`, and after that
 only a reset removes it. Every request but `OPTIONS` writes one log line, also when the client
@@ -767,8 +770,8 @@ secrets-audit: op=rotate path=ws/1/key principal=alice outcome=ok ts=1798409282
 ```
 
 `op` is `get`, `policy`, `access`, `list`, `create`, `rotate` (a new value), `update` (other members), `put` (a `PUT` that did not succeed),
-`delete` or `other`. `outcome` is `ok`, `denied` (`401`, `403`), `not-found`, `refused` (another `4xx`), `unavailable` (`503`), `error`, or
-`cancelled`: the request ended before its work began, or was a read. A `PUT` or `DELETE` that had begun is finished, and the line has its
+`delete` or `other`. `outcome` is `ok`, `denied` (`401`, `403`), `not-found`, `refused` (another `4xx`), `unavailable` (`503`), `error` (another `5xx`, a
+request over its deadline included), or `cancelled`: the request ended before its work began, or was a read. A `PUT` or `DELETE` that had begun is finished, and the line has its
 real outcome. A name that is not valid, or a caller that is not known, is `-`.
 
 ## Management plane
@@ -1186,7 +1189,7 @@ binding, a `DELETE` of an object is held by the same rules while objects are sto
 another verb's ([Overlapping declarations](#overlapping-declarations)), the `detail` says so and what to do instead,
 without naming the other verb. Where the stored declarations hold a matcher the server does not accept, that write
 would repeat it and be refused, so the `detail` says that whoever may write the declarations has to correct it first.
-For a reserved verb name, or a path that begins with `{…}` under `strict` binding, the server
+For a path that begins with `{…}` under `strict` binding, the server
 takes no such correction, and the `detail` says what is left. The refusal of a delete names the matcher. The refusal of a `PUT …/props` names none; `GET …/props` shows it to
 whoever may read the declarations. A higher owner has to remove its rule, or give it the same `read` list where both are
 `instance` rules and that rule covers every object of yours; opening theirs is not enough. Where an object `DELETE` is
@@ -1197,10 +1200,10 @@ native verb, a changed owner above, or a record stored without that check.
 
 A `PUT …/props` that only opens closed declarations (the same names, every other field unchanged) is also accepted
 where the write would otherwise be refused and the caller can remove the verb: under strict binding, when the object
-the verb is bound to is missing and a `DELETE` of that path would remove the verb but for its closed properties; for a
-verb whose name is reserved; and for the root-scope operator on a verb at root scope. A write accepted only for this reason needs `If-Match` with the
+the verb is bound to is missing and a `DELETE` of that path would remove the verb but for its closed
+properties; and for the root-scope operator on a verb at root scope. A write accepted only for this reason needs `If-Match` with the
 current tag of the declarations: without it the refusal is the ordinary one, and a stale tag is `412`. The root-scope
-operator on a verb at root scope, whoever may remove a verb whose name is reserved and, for a verb with a closed
+operator on a verb at root scope and, for a verb with a closed
 declaration, whoever may delete its missing bound object in the case above may also `GET …/props` of it.
 
 #### Query parameters on a verb property

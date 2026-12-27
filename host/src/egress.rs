@@ -1672,7 +1672,7 @@ pub(crate) fn resolve_secret_refs<'a>(
                     return Err(EgressError::new(
                         SECRET_TOO_SHORT,
                         format!(
-                            "the secret reference {reference:?} resolved to a value shorter \
+                            "the secret {reference:?} resolved to a value shorter \
                              than {MIN_SECRET_LEN} bytes, too short to scrub from \
                              a response without also redacting ordinary text of the same \
                              length; the call is refused rather than sent unspliceable; rule \
@@ -1695,7 +1695,7 @@ pub(crate) fn resolve_secret_refs<'a>(
                     return Err(EgressError::new(
                         SECRET_NOT_UTF8,
                         format!(
-                            "the secret reference {reference:?} resolved to bytes that are not \
+                            "the secret {reference:?} resolved to bytes that are not \
                              valid UTF-8, so they cannot be spliced verbatim into a header value \
                              or a JSON string; the call is refused rather than sent with a \
                              mangled credential; rule secret-not-utf8"
@@ -1713,35 +1713,30 @@ pub(crate) fn resolve_secret_refs<'a>(
 /// A refused lookup in this surface's words. A detail names the reference and never the source's own error text.
 fn secret_refused(reference: &str, connector: &str, refused: Refused) -> EgressError {
     let (code, detail) = match refused {
-        Refused::Fault(_) => {
-            ("unavailable", "the secret reference's record could not be read from the object store".to_string())
-        }
+        Refused::Fault(_) => ("unavailable", "the secret's record could not be read from the object store".to_string()),
         // D4.3: absent and denied are one refusal, as everywhere else.
-        Refused::Denied => (
-            SECRET_DENIED,
-            format!("no secret reference readable at {reference:?} for this principal; rule secret-denied"),
-        ),
+        Refused::Denied => {
+            (SECRET_DENIED, format!("no secret readable at {reference:?} for this principal; rule secret-denied"))
+        }
         // D4.1: the secret's own side of the binding. A malformed list fails closed with its own reason.
         Refused::NotBound(NotBound::Malformed(why)) => {
-            (SECRET_NOT_BOUND, format!("the secret reference {reference:?}: {why}; rule secret-not-bound"))
+            (SECRET_NOT_BOUND, format!("the secret {reference:?}: {why}; rule secret-not-bound"))
         }
         Refused::NotBound(NotBound::Unlisted) => (
             SECRET_NOT_BOUND,
             format!(
-                "the secret reference {reference:?} does not list connector {connector:?} in its `connectors` member — \
+                "the secret {reference:?} does not list connector {connector:?} in its `connectors` member — \
                  a secret travels only where BOTH its owners point; rule secret-not-bound"
             ),
         ),
         Refused::NotBound(NotBound::ByLookup) => (
             SECRET_NOT_BOUND,
-            format!(
-                "the secret reference {reference:?} may not be used by connector {connector:?}; rule secret-not-bound"
-            ),
+            format!("the secret {reference:?} may not be used by connector {connector:?}; rule secret-not-bound"),
         ),
         Refused::NoValue | Refused::Failed => (
             SECRET_UNRESOLVABLE,
             format!(
-                "the secret reference {reference:?} did not resolve; the call is refused rather than sent without \
+                "the secret {reference:?} did not resolve; the call is refused rather than sent without \
                  it; rule secret-unresolvable"
             ),
         ),
