@@ -382,9 +382,24 @@ connectors and verbs it lists.
 use every secret. The host logs a `warning:` at start-up. [Configure authentication](#authentication--authorization) before you store a
 real secret.
 
-**The two backends.** The secrets file must be mode `0600` in a directory that is not group- or world-writable. In OpenBao, every value
-is an entry of its own below `<name>/<version>`, so the token needs to write, read and delete entries and their metadata there. Change a value only
-at `/secrets/<name>`: the host never uses one that was changed directly in the backend.
+**The secrets file** must be mode `0600` in a directory that is not group- or world-writable. It is for one
+node: with a file for each node, a secret stored through one has no value on the others. Several nodes need OpenBao. A host with a
+secrets file and `RESTACT_DATABASE_URL` starts with a `warning:`. Servers that share one file on one machine lose no change, because
+each change locks `<file>.lock` beside it, but do not put the file on a network filesystem. A file that an earlier release wrote is
+refused at start: see [Upgrade from a secrets mount](operate/storage.md#upgrade-from-a-secrets-mount).
+
+**OpenBao** keeps every value as an entry of its own at `<name>/<version>` below the KV v2 mount that the URL names. For
+`https://bao.example.com:8200/secret` the token needs this policy:
+
+```hcl
+path "secret/data/*"     { capabilities = ["create", "update", "read"] }
+path "secret/metadata/*" { capabilities = ["delete"] }
+```
+
+A token that cannot delete leaves old values behind, and a `DELETE` of a secret then answers `503`.
+
+With either backend, change a value only at `/secrets/<name>`: the host never uses one that was changed directly in the backend. A value is
+at most 32,768 bytes of UTF-8.
 
 ### Observability
 

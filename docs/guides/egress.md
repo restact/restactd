@@ -66,6 +66,8 @@ Egress needs three settings to agree. If they do not, restactd exits at startup 
 | `RESTACT_SECRETS_URL` | The backend that keeps the values of [secrets](../http-api.md#secrets), a local file or OpenBao. It also turns `/secrets` on. |
 | `RESTACT_EGRESS_CONNECTOR_PREFIX` | Where connector objects are created, for example `ws/{ws}/connectors`. |
 
+If the host takes identity from a [trusted header](authentication.md#run-behind-an-authenticating-proxy), keep the host's own address out of `RESTACT_EGRESS_ALLOW`: a call that reaches the host without passing the proxy is one whose identity header nobody has checked.
+
 An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting `RESTACT_SECRETS_URL` alone boots normally and advertises `secrets-management` but not `mediated-egress`. On the in-memory store that host also logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`, because [webhook verification](webhooks.md) is on by default and keeps its replay guard in the store; the line is harmless here and goes away with `RESTACT_DATA_DIR` (as in section 3) or `RESTACT_WEBHOOK_VERIFICATION=off`.
 
 In a second terminal, start from the checkout root. Use a fresh test checkout

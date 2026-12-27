@@ -75,7 +75,10 @@ exclude values. Boot refuses permissions looser than `0600` (fail-closed). Write
 (write-temp → fsync → rename → fsync-parent). At-rest posture, stated and accepted: plaintext in
 a root-owned `0600` file — the trust domain the JWT-secret env file already occupies, so no new
 exposure class; age-encryption is a recorded later hardening. Deterministic, credential-free, no
-daemon.
+daemon. It belongs to one node, since a file for each node leaves a secret without a value on the others, so a boot with
+`RESTACT_DATABASE_URL` warns. The lock of D6 covers one secret and the file holds all of them, so each change of the file also
+takes an exclusive lock on `<file>.lock` beside it: servers that share one file on one machine lose no change and bring no
+removed value back. Several nodes use OpenBao.
 
 **OpenBao adapter (the primary documented production backend).** Feature-gated behind the
 `openbao` Cargo feature. Speaks KV v2 (`GET/POST /v1/<kv-mount>/data/<key>`) over `ureq` +
@@ -105,6 +108,8 @@ One variable, dispatched on its scheme, as `RESTACT_DATABASE_URL` is:
 | OpenBao URL with userinfo, a query or a fragment | Fatal, naming the variable and never the value. Plaintext `http://` to another host only warns. |
 | `https?://` without the compiled `openbao` feature, or another scheme | Fatal. A server that offers less than its configuration says would refuse every use of a secret without a reason. |
 | `RESTACT_SECRETS_MOUNT` set | Fatal, naming the replacement: the paths it named are ordinary objects now, and ignoring it would hide that. |
+| `file:` with entries that an earlier release wrote | Fatal, naming how many. No record can name such a value, so it would stay in the file unnoticed, and the earlier release refuses the file once a new entry is in it, so the operator keeps the old file for a rollback and names a new one. |
+| `file:` with `RESTACT_DATABASE_URL` | Boots, with a warning. |
 | No authentication configured | Boots, with a warning: every caller is the same anonymous owner. |
 
 The checks run in `serve()` only. An isolation worker holds no backend and no setting of it.
@@ -127,14 +132,17 @@ The routes exist only where a backend is configured (`server/secrets.rs`). The r
 - **The edge decides first what the request alone decides**: the credential, the name, the parameters, the body's shape. These
   answers are the same for every name. No answer quotes a body, a parser's message included, since a client may have put the
   secret anywhere in it.
-- **One audit line for each request**, written at the edge, so a refusal has one too (D8).
+- **One audit line for each request**, a refusal included (D8). The line of a `PUT` or `DELETE` is written with the work itself, since the
+  handler is dropped when the client disconnects while the work runs on.
 
 ### D5 — The rules
 
 R1. **A value is never stored, logged or returned.** It goes from the request to the backend and is zeroized. The record holds
     the version, the two lists, `$owner`, `$policy` and the system stamps.
 R2. **A `PUT` merges**, and its members are checked by type. A create without a value is allowed: the bindings can be made
-    first.
+    first. A value is at most 32,768 bytes of UTF-8, and a longer one is `413` before anything stored is read. The OpenBao adapter reads
+    at most 64 KiB of an answer, base64 included, so without a limit it could accept a value that it can never give back, and the file
+    backend reads every value at each use.
 R3. **Authority is what it would be over an object at the same path that carries the secret's own `$policy`**, judged by the same
     engine (`creation.rs` for a create, the effective object policy after it). There is no second set of rules. One rule differs:
     **only the secret's own owner may change its `$policy`**, whatever governs the path (Nathan, 2026-12-27). An anchor created
@@ -149,13 +157,22 @@ R5. **Backend first, then the record, fail closed.** Every new value gets a rand
     resolves, and a use asks only for the version the record names, so a value that a crash, a reset or a failed write left behind
     is never used.
 R6. **Old values go too.** The record that names a new version also remembers, under an internal member, the versions whose
-    removal is not confirmed. The server removes them after the write, and a later write or the `DELETE` tries again. After a
-    `204` no value that the secret ever had in service is left in the backend.
+    removal is not confirmed. The server removes them after the write: at most four left by former writes, then the one just replaced,
+    and it stops at the first failure or at the request's deadline, so a backend that does not delete cannot hold the secret's lock for
+    longer with every rotation. A later write or the `DELETE` tries again. After a
+    `204` no value that the secret ever had in service is left in the backend, but for the late write below.
 R7. **The name is the key.** A name is a concrete object path that needs no escaping in a URL (printable ASCII without
     `:?#%\{}`, no segment that is empty, `.`, `..` or starts with `@`), so the connector rule, the URL and the backend key agree.
 
-**A failed record write.** The value that the record would have named is removed, but only after the record was read again and
-does not name it, since a write that timed out may have landed. If it cannot be read, the value stays.
+**A failed record write.** The new value is removed only after a definite refusal by the store: a quota, or an error that the database itself
+reports. A write that ended in any other way (a lost connection, a timeout) can still commit later, so a read that shows the earlier record
+proves nothing, and the value stays and is logged. If the write lands, the secret works with the new value. If it never does, a value is
+left that nothing can use. The client gets `503` and settles it by sending the `PUT` again.
+
+One case stays open. The record is written by key, with no condition on what it held, so a late write can land after a later `PUT` that
+succeeded, and replace its record. The secret then works with the value of the first `PUT`, and the version of the later one is named nowhere, so
+a `DELETE` leaves that value behind. For the same reason the server does not write the earlier record back after an unclear failure: a write
+that succeeds does not prove that the first can no longer land. Closing it needs the record written in the transaction that holds the lock.
 
 ### D6 — One lock for each secret
 
@@ -171,8 +188,13 @@ secret never interleave.
   authority and precondition are judged under the lock that covers the removal, so nothing can land in between.
 - **On PostgreSQL the lock is only as good as its connection**, as for every object write: when the connection that holds it is lost,
   another node can take it while the first still works. Random versions bound the harm. Neither node can put the other's value under
-  the version its own record names, so the worst case is a secret without a value or a leftover
-  value that nothing names, never a secret with the wrong value.
+  the version its own record names, so no secret ever has the wrong value. What can happen is a secret without a value, a leftover value
+  that nothing names, or a `DELETE` that removes the record of a secret which another node has rotated or created again in the meantime, a new
+  owner's included; the value of that one stays behind.
+- **A create takes no lock on the folders above the name**, unlike the create of an object
+  ([ADR-0209](0209-a-write-below-a-governing-anchor-holds-the-anchor.md)). No write of an object reads a secret, so whichever of the two lands first, the result is one that
+  a valid order gives. The secret has its own owner-only `$policy` from birth, so an anchor created meanwhile gains no authority over it. The
+  lock would also let a slow backend block writes to somebody else's folder.
 
 ### D7 — Discovery: `secrets-management`
 
@@ -181,7 +203,8 @@ knows where to go. The MCP facet and the `restact mcp` bridge have no tool for `
 
 ### D8 — Audit
 
-One line for each request, refusals included: operation, name, caller, outcome, time. Never a value or its length. A name that is
+One line for each request but `OPTIONS`, refusals included: operation, name, caller, outcome, time. A request that ends before its work
+began is `cancelled`; a write that had begun is finished and its line names the real outcome. Never a value or its length. A name that is
 not a valid one is not logged. OpenBao's audit device is an optional layer on top, and the only stated difference between the
 adapters.
 
@@ -190,7 +213,10 @@ adapters.
 - **Quota.** A record counts as one object of its owner.
 - **Reset** (`/admin/reset`) removes the records with the other client-created state, then the values as far as the backend answers.
 - **Reown** never moves a secret: the new owner would gain the use of a credential the old one supplied. The report counts them in
-  `skipped.secrets` ([ADR-0111](0111-ownership-is-fixed-admin-reown.md)).
+  `skipped.secrets` ([ADR-0111](0111-ownership-is-fixed-admin-reown.md)). So the secret of an owner who is gone, or of `anonymous` once
+  authentication is configured, stays until somebody its policy names in `delete` removes it, or a reset does.
+- **The list can end a page early**, with a token, after it has examined many records the caller may not read. So an empty page with a token
+  tells that there are many, as in the object listing. Accepted: it names none of them and gives no count.
 - **An object at the same path is unrelated.** It neither governs the secret nor is governed by it.
 
 ## What is not offered

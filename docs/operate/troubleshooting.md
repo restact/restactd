@@ -239,7 +239,11 @@ Setting `RESTACT_EGRESS_ALLOW` turns on mediated outbound calls, and the host ch
 error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — a destination allowlist with nothing to splice is a misconfiguration. Set RESTACT_SECRETS_URL, register HostBuilder::secret_lookup in a program that embeds the server, or unset RESTACT_EGRESS_ALLOW.
 ```
 
-Set `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json`, or an OpenBao URL on a build with the `openbao` feature. A host that still has `RESTACT_SECRETS_MOUNT` set stops with `fatal: RESTACT_SECRETS_MOUNT is no longer used`: see [Upgrade from a secrets mount](storage.md#upgrade-from-a-secrets-mount). The secrets file must be mode `0600` in a directory that is not group- or world-writable, or the host reports `fatal: cannot open RESTACT_SECRETS_URL=…`.
+Set `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json`, or an OpenBao URL on a build with the `openbao` feature. The secrets settings have refusals of their own:
+
+- `RESTACT_SECRETS_MOUNT is no longer used, so unset it.` The variable of an earlier release is still set. Follow [Upgrade from a secrets mount](storage.md#upgrade-from-a-secrets-mount).
+- `RESTACT_SECRETS_URL secrets file failed its boot check: it holds N entries of an earlier version of restactd`. Keep that file for a rollback, name a new one, and store each secret again, as the same page describes.
+- `cannot open RESTACT_SECRETS_URL=…`. The secrets file must be mode `0600` in a directory that is not group- or world-writable.
 
 ```text
 error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not — the host must know where connectors live before it will call through one. Set it to the positional prefix connectors are created under, e.g. 'ws/{ws}/connectors'.
