@@ -395,18 +395,19 @@ impl World {
         (s, gate.is_ok())
     }
 
-    /// Every interface's yes or no for `who` reading `x`, hooks and streams apart. `tag` is an `ETag` of `x`, asked with
-    /// where `who` is answered none of their own; `look` is a verb that whoever reads `x` may run.
-    async fn ask(&self, who: &str, root: &str, x: &str, tag: &str, look: Option<&str>) -> Vec<(&'static str, bool)> {
+    /// Every interface's yes or no for `who` reading `x`, hooks and streams apart; `look` is a verb that whoever
+    /// reads `x` may run.
+    async fn ask(&self, who: &str, root: &str, x: &str, look: Option<&str>) -> Vec<(&'static str, bool)> {
         let marker = format!("mark-{root}");
         let (s, b) = self.get(who, x).await;
         let mut out = vec![("GET", s == StatusCode::OK && b.contains(&marker))];
         let uri = format!("/act/{x}");
         let (s, _) = self.send("HEAD", &uri, who, &[], "").await;
         out.push(("HEAD", s == StatusCode::OK));
-        // The tag covers the stored `$policy`, so it is the one of the state being asked about.
+        // The tag covers the stored `$policy`, so it is the one of the state being asked about. A caller answered
+        // none asks with `*`, which matches whatever stands.
         let own = self.tag_of(who, x).await;
-        let held = own.as_deref().unwrap_or(tag);
+        let held = own.as_deref().unwrap_or("*");
         let (s, _) = self.send("GET", &uri, who, &[("if-none-match", held)], "").await;
         out.push(("If-None-Match", s == StatusCode::NOT_MODIFIED));
         let (s, b) = self.get(who, &format!("{root}/f/g/b")).await;
@@ -474,11 +475,10 @@ async fn ask_direct(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec
     let x = w.arrange(&root, r);
     let b = format!("{root}/f/g/b");
     let (stored, stored_b) = (w.open_up(&x), w.open_up(&b));
-    let tag = w.tag_of("carol", &x).await.expect("an ETag");
     // Under folder rules `?meta=access` answers `manage` from the folders above, so it cannot answer past one
     // that does not parse, whatever `x` says of its own readers.
     let unsure = r.inheritance_on && r.broken == Broken::Malformed;
-    for (face, yes) in w.ask(who, &root, &x, &tag, look.as_deref()).await {
+    for (face, yes) in w.ask(who, &root, &x, look.as_deref()).await {
         let want = !(unsure && face == "meta=access");
         assert_eq!(yes, want, "{at} / {who} / {face}: control, x is public");
     }
@@ -491,7 +491,7 @@ async fn ask_direct(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec
     if r.broken == Broken::StoreFault {
         w.store.fail_get_attrs(&format!("{root}/f/g"));
     }
-    let answers = w.ask(who, &root, &x, &tag, look.as_deref()).await;
+    let answers = w.ask(who, &root, &x, look.as_deref()).await;
     let want = r.want[caller];
     for (face, got) in answers {
         if got != want {
