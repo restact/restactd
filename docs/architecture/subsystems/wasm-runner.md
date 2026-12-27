@@ -23,7 +23,7 @@ sources:
 
 # wasm-runner: Pulley artifacts and the host contract
 
-`examples/wasm-runner/` is one crate that builds two `wasm32-wasip2` components, outside the Cargo workspace with its own lock. They let a host that cannot run Wasmtime natively, such as one in a JavaScript runtime, run an uploaded Wasm verb as data. restactd does not load them; its own Wasm verbs run natively. The consumer-facing contract is [the reference page](../../reference/wasm-runner.md), and the decisions are in ADR-0162.
+The crate in `examples/wasm-runner/` builds two `wasm32-wasip2` components. It sits outside the Cargo workspace and has its own lockfile. These components let a host that cannot run Wasmtime natively, such as a JavaScript runtime, run an uploaded Wasm verb as data. restactd runs Wasm verbs natively and never loads these components. See [the reference page](../../reference/wasm-runner.md) for the host contract and ADR-0162 for the design decisions.
 
 ## Two builds, one frame
 

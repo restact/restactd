@@ -1,6 +1,15 @@
 # Errors and status codes
 
-restactd reports errors as RFC 9457 problem documents with the extension members `restact_code` and `restact_verb`. A failed verb or a refusal can add a member of its own. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on. Nearly every code is registered in the [REST:ACT specification](https://github.com/restact/restact), so another compliant server answers with the same code for the same condition. The one code only restactd uses is in [Codes outside the registry](#codes-outside-the-registry). A client that does not recognise a code should act on the status alone.
+When a request fails, check the HTTP status and the RFC 9457 problem
+document. restactd adds `restact_code` to identify the cause and
+`restact_verb` to identify the verb. A failed verb or a refusal can add
+other fields.
+
+Match on `restact_code` when your client knows how to handle a specific
+failure. Most codes are registered in the
+[REST:ACT specification](https://github.com/restact/restact) and have the
+same meaning across compliant servers. For [codes outside the registry](#codes-outside-the-registry)
+or any code you don’t recognize, use the HTTP status.
 
 ## Response shape
 
@@ -30,7 +39,22 @@ content-type: application/problem+json
 | `restact_blocking_verbs` | Only on the `409` `object-binding` that refuses an object `DELETE` under strict binding: the definition paths of the verbs that run as their owner or have the invoker grant, and of the verbs with a [closed data property](../http-api.md#keeping-a-closed-data-property) while objects are stored below, or of every verb the delete would remove when it carries [`_cascade=refuse`](../http-api.md#refusing-the-cascade-delete-refuse-cascade), sorted, at most 16 (an array of 16 may be incomplete). Where a listed verb has a closed property, declare it with `scope` `instance` and `read` `["public"]`. Where that write is refused because another verb's rule overlaps, the `detail` says what to do instead. Delete each listed verb that runs as its owner or has the invoker grant (after `_cascade=refuse`, every listed verb) with `DELETE /act/<verb>/code`, then delete the object. With no object at the path and a listed verb to delete, create it again first. |
 | `restact_failure` | The runtime's message and source position for a failed verb, only for a caller who may replace its code. See [A failed verb's runtime message](#a-failed-verbs-runtime-message). |
 
-Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408`, a compute-budget `429`, a `429` for a full anonymous share, a `429` for a caller's own schedule or subscription writes in progress, a `503` for a full request-body or response budget, a `409` `request-in-flight`, a `503` for a key or delivery the store could not claim or a `503` for a management request the store or a lock refused, where a repeat is safe and can succeed, carries `Retry-After: 1`, an advisory number of seconds. A `504` carries none, because a deadline the server enforced recurs on retry (a first use of a stored component still compiling at the request deadline is one). A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap, the storage quota or the object count).
+Check the response headers before retrying.
+
+- A `401` carries `WWW-Authenticate: Bearer`.
+- A `408`, a compute-budget `429`, a `429` for a full anonymous share or a
+  `429` for a caller’s schedule or subscription writes in progress can all
+  indicate a short wait. So can a `503` for a full request-body or response
+  budget, a `409` `request-in-flight`, a `503` when the store couldn’t claim
+  a key or delivery, or a `503` when a store or lock refused a management
+  request. When repeating the request is safe and can succeed, the server
+  sends `Retry-After: 1`, advising you to wait one second.
+- A `504` carries no retry delay. The request hit a deadline that may apply
+  again on retry, for example when a stored component is still compiling
+  on first use.
+- A quota `429` gives the seconds remaining in the quota window. The server
+  omits `Retry-After` if waiting won’t help, as with a lifetime cap, storage
+  quota or object count limit.
 
 A body over a size limit is always a `413` problem document on the REST routes.
 
@@ -68,7 +92,10 @@ An operation that ends in an error carries the same problem document in its `err
 
 ## A refusal under lent authority
 
-A `503` `unavailable` or `403` `delegation-bound` whose detail begins "a verb in this request would run with lent authority" does not name the verb, because the same answer goes to every caller. Each detail says what ends the refusal. It does not say which verb, so finding the verb is left to you.
+If the detail for `503` `unavailable` or `403` `delegation-bound` begins
+"a verb in this request would run with lent authority", it explains what
+must change. It omits the verb’s name because every caller gets the same
+message. Check the route and its owner before saving any code.
 
 | The detail says | Do this |
 |---|---|
@@ -76,14 +103,20 @@ A `503` `unavailable` or `403` `delegation-bound` whose detail begins "a verb in
 | its code was written under a delegation | The same: save each verb you own that the request reaches again with your own credential, after the check below. |
 | the verb it reaches belongs to another principal | First find who owns the verb the route reaches. If another principal deployed it at a more specific route than the one you declared (a shadow), choosing it would lend it your authority, so change the route instead (for a registration, delete it and create one for the new route) and the refusal ends once the route stops reaching it. Only when you chose that owner, name the verb exactly in the calling verb's `calls` and save the calling verb again; for a schedule or subscription firing, delete the registration and create it again. A `*:` pattern never pins an owner. |
 
-**Check before you save.** Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it your authority. The same holds for a schedule or subscription: deleting the registration and creating it again records the owner of its target's route as it is now.
+**Check ownership before saving.** When you save a verb, the host records
+who owns the verb at each exact route it calls. Someone else may have added
+a more specific definition that now handles the call. Saving would lend
+that person your authority. Recreating a schedule or subscription also
+records the current owner of its target.
 
-To tell which verbs to save, look only at the verbs the request reaches: the one it called and everything that verb composes. Two signs help, and neither is complete:
+Check the verb you called and each verb it calls, including indirect calls.
+Two records can help identify the changed verb, though neither is complete.
 
 - Discovery shows `ownedByCaller` `false` on a verb you own when its latest write was not yours. Discovery has no owner filter, and `false` also shows on every other principal's verb.
 - `GET <route>/history` shows `deployedBy` and `deployedVia` for each save. A verb reowned to its writer, and an agent that saves unchanged bytes again, show neither.
 
-So when in doubt, save again, with your own credential, each verb you own that the request reaches, after the check above.
+If you still can’t identify the verb after checking ownership, review and
+save each verb you own in that call tree with your own credential.
 
 ## An invalid component
 
@@ -131,7 +164,8 @@ Composed calls share one budget, so a callee can exhaust the caller's fuel. The 
 
 ## Errors from outbound calls
 
-The mediated outbound call and the `llm` interface add their own codes. They fall into four groups.
+For a mediated outbound call or an `llm` request, use the status to narrow
+down the cause.
 
 - A `403` means the call was refused by policy (a scoped request, [`Restact-Write-Scope`](../http-api.md#write-scope-invocation-write-scope), also gets `forbidden` for a connector its caller does not own): the destination is not on the allowlist (`egress-not-allowed`), resolves to a blocked address (`egress-blocked-address`), or a connector or secret is not governed or not readable by the caller (`egress-denied`, `egress-connector-ungoverned`, `secret-denied`, `llm-model-not-allowed`).
 - A `422` means the connector or request is invalid (`egress-connector-invalid`, `connector-kind-mismatch`, `llm-provider-unsupported`, `budget-unconfigured`, `secret-not-utf8`, and `invalid-input` for a method or header the call does not admit). `egress-connector-invalid` and `budget-unconfigured` also mean that a member the host needs has a value it may not read, stored, inherited or default ([which members](../guides/egress.md#refusals-you-will-meet)); the `detail` does not name it, the host's log does.
@@ -139,7 +173,8 @@ The mediated outbound call and the `llm` interface add their own codes. They fal
 - A `503` means the secret backend or the object store could not be read (the connector, the secret reference, the budget or its ledger), or the call is refused for capacity: every mediated-call slot is in use or the budget ledger is contended (`secret-unresolvable`, `unavailable`). Retry later.
 - A `501` means the call needs something this host does not provide: the mediated call is switched off (`unsupported-feature`), or a typed connector is called from a verb under process isolation (`typed-call-unavailable-under-isolation`).
 
-The codes below name one rule each.
+For errors involving a connector, secret or budget, look up the specific code
+for the next step.
 
 | Code | Status | Cause | What to do |
 |---|---|---|---|
@@ -157,7 +192,20 @@ See [Outbound calls and secrets](../guides/egress.md).
 
 ## Errors from your own verbs
 
-A verb returns an error as an `invocation-error` with a `code` and a `message`; see [WIT interfaces](wit.md). Only four reserved codes are the verb's to raise: `invalid-input`, `forbidden`, `not-found` and `conflict`. They take the status above. Any other reserved code, such as `unauthorized`, `quota`, `cpu-budget`, `timeout` or an `egress-*` code, answers `422` `invalid-input` with the attempted code named in `detail`, and carries no `WWW-Authenticate` or `Retry-After`: only the host attests those. A reserved code the host itself raised somewhere in the same request, including one a verb passes up from a call it made, keeps its status and headers. Any code the host does not reserve becomes a `422` with that code in `restact_code`, so a verb can report its own failures, such as `out-of-stock`, without a new status.
+A verb returns an `invocation-error` with a `code` and a `message`
+(see [WIT interfaces](wit.md)). A verb may raise four reserved codes itself.
+They are `invalid-input`, `forbidden`, `not-found` and `conflict`, with the
+statuses listed above.
+
+If a verb tries to raise another reserved code such as `unauthorized`,
+`quota`, `cpu-budget`, `timeout` or an `egress-*` code, the host returns
+`422` `invalid-input` and names the attempted code in `detail`. That response
+carries neither `WWW-Authenticate` nor `Retry-After`. Only the host can
+attest those errors. If the host raised the code earlier in the same request,
+including in a call the verb made, the code keeps its status and headers.
+
+You can define your own code for an application error. The host returns
+`422` and puts your code in `restact_code`, for example `out-of-stock`.
 
 `application-error` is not the code of a response. A schedule or subscription records it in `lastError.code` when a run failed in the verb with a code of the verb's own, so that the record holds only codes the host fixes; see [Schedules](../guides/schedules.md).
 
@@ -202,7 +250,12 @@ On a host with no authentication an anonymous caller can replace the code of an 
 
 ### Composed verbs
 
-A verb that calls another receives the callee's code and the fixed sentence, never the runtime's message, whoever is calling. If it passes that error on unchanged, the outer answer carries `restact_failure` about the callee, and the test is made on the callee: a caller who may replace the callee gets it even without write access to the verb they called. A verb that catches the error and returns words of its own has made its own error.
+A calling verb receives the callee’s code and fixed explanation. It never
+gets the runtime’s message. If it passes the error through unchanged, the
+outer response can include `restact_failure` for the callee. The host checks
+whether the caller can replace the callee’s code, even if the caller can’t
+edit the outer verb. If the outer verb catches the error and supplies its
+own message, the host treats it as a new error.
 
 The host's log records the runtime's text only when a lifecycle hook, a schedule or a subscription firing fails. Keep secrets out of error messages all the same. The `restact` command line and the `restact mcp` bridge print the member with the error. At the host's [`/mcp` endpoint](../guides/ai-agents.md#1-use-the-built-in-mcp-endpoint), a failed call's tool error carries the member under the same test.
 

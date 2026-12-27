@@ -17,7 +17,8 @@ and deployment options for all three languages.
 
 - Invoke a *function* with `GET`. It can read data but cannot change it. Respect the response's
   cache headers. Invoke an *action* with `POST` when a call may change state. Set `kind`
-  to `function` or `action` on every upload. There is no default. The host enforces the HTTP method.
+  to `function` or `action` when you deploy a route. The host requires an explicit kind and
+  enforces the corresponding HTTP method.
 - For a compiled verb, the component's imports determine which host interfaces the code can use.
   JavaScript and Python share runner components. The host checks each script's own grants,
   declared calls and permissions when it runs.
@@ -34,13 +35,13 @@ See [The model in one page](concepts/overview.md) for the full model.
 
 ## The worlds
 
-A WIT world describes the interfaces available to a `wasm32-wasip2` component. Choose the
+A WebAssembly Interface Types (WIT) world describes the interfaces available to a `wasm32-wasip2` component. Choose the
 smallest world in [`rest-act:plugin@0.1.0`](../wit/) that covers what your component needs.
 For scripts, the runner chooses the world.
 
 | World | Imports | Use it for |
 |---|---|---|
-| `plugin` | `host` (structured `log`, `api-root`) | The minimal verb. Most business logic. |
+| `plugin` | `host` (structured `log`, `api-root`) | Compute a result from the input alone. |
 | `plugin-compose` | `host` + gated `compose` | A verb that invokes other verbs. |
 | `plugin-identity` | `host` + ambient `identity` | A verb that reads its caller. |
 | `plugin-object` | `host` + gated `object` (+ ambient `identity`) | A verb that reads and writes its object's data. |
@@ -59,11 +60,13 @@ No world offers `wasi:sockets`, and `wasi:filesystem` provides no directories. A
 necessary to use an interface, but the deployer can withhold a grant. For example, even a
 component that imports `compose` needs the grant and a declared target in `calls`.
 A script's [discovery entry](http-api.md#discovery) lists its effective capabilities. The
-shared runner imports more interfaces than any one script may need. `object` and `compose` are
+shared runner imports more interfaces than any one script may need. On the first deployment,
+`object` and `compose` are
 granted unless the deploy says `object=deny` or `compose=deny`; `event`, `llm` and `webhook` are
 granted only with `event=allow`, `llm=allow` or `webhook=allow`
 ([capability grants](http-api.md#deploy-a-verb)). The deploy response names each one that was
-withheld because its flag was left out.
+withheld because its flag was left out. On later deployments, omitting a flag keeps
+the previous decision. A newly declared capability gets the first-deployment default.
 
 Inspect the contract with `wasm-tools`.
 
@@ -73,9 +76,10 @@ wasm-tools component wit wit/
 
 ## Authoring in Rust without the SDK
 
-Verbs are built with [`cargo-component`](https://github.com/bytecodealliance/cargo-component),
-which generates the `wit-bindgen` bindings. The two annotated examples are the canonical
-reference:
+To work with the bindings directly, use
+[`cargo-component`](https://github.com/bytecodealliance/cargo-component).
+It generates the `wit-bindgen` bindings for the world you choose. These two
+examples show how to use them.
 
 - [`examples/word-count`](../examples/word-count) is a pure function on the minimal `plugin`
   world (`GET /…:wordCount`, cacheable, only `host.log`).
@@ -93,7 +97,8 @@ reference:
 
 ### 1. Crate setup
 
-A verb crate is a `cdylib` that picks its world in `Cargo.toml`:
+Build the verb as a `cdylib` and select its world in `Cargo.toml`. The relative
+path below assumes the same directory layout as the examples in this repository.
 
 ```toml
 [dependencies]
@@ -112,6 +117,9 @@ world = "plugin"          # or "plugin-compose" to compose other verbs
 > different target with a different tool.
 
 ### 2. Implement the `Guest` trait
+
+The word counter receives bytes. It checks that the input is UTF-8, counts
+words separated by whitespace and returns the count as text.
 
 ```rust
 mod bindings;
@@ -150,6 +158,10 @@ return one declares itself an HTTP verb and answers `400` or `422` with a JSON b
 ([Shape the response](#shape-the-response)); it cannot use `application/problem+json` there.
 
 ### 3. Build and deploy
+
+Run the build in the word count example's directory. The upload assumes
+a fresh local server on port 8080 with authentication off. Keep it on
+loopback. If your server uses strict binding, create the docs object first.
 
 ```sh
 cargo component build --release
@@ -336,11 +348,10 @@ Other refusals stay the verb's to handle: the object's own policy, a reserved na
 limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. To avoid the
 refusal, read a `final` property before you write it.
 
-The [`render-html`](../examples/render-html) example is the reference consumer: it reads
-`this.document` (Markdown) and returns HTML.
-
-A verb reads and writes data through the capability. The data is stored through the
-[data plane](http-api.md#data-plane-the-noun) (`PUT /act/<obj>`) or by another verb's `set`.
+For a working example, [`render-html`](../examples/render-html) reads Markdown
+from `this.document` and returns HTML. You can store the Markdown through the
+[data plane](http-api.md#data-plane-the-noun) with `PUT /act/<obj>` or from
+another verb with `set`.
 
 ## Reading the caller (identity)
 
@@ -448,7 +459,8 @@ publish wherever its code is admitted, so fix the topic in the code and check th
 
 ## Link to an object or a verb
 
-A verb that writes a link into its output starts it with the path of the API root, which the server tells it:
+When your verb returns a link, ask the server for the API root. That keeps
+the link valid even if you move the verb to a server with a different URL prefix.
 
 ```js
 function invoke(input) {
@@ -470,8 +482,9 @@ The feature is `host-api-root`, which restactd always advertises. A verb deploye
 
 ## Composition
 
-To call another verb, target `plugin-compose` (or `plugin-object-compose`) and declare every edge at
-deploy time:
+To call another verb from Rust, choose `plugin-compose` or `plugin-object-compose`.
+Declare each target at deployment. Here the summarizer calls the word counter
+and passes along any error it receives.
 
 ```rust
 use bindings::rest_act::plugin::compose::invoke as call_verb;
@@ -487,8 +500,15 @@ curl -X POST -H 'Content-Type: application/wasm' --data-binary @summarize.wasm \
   'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount'
 ```
 
-The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
-depth/fan-out limits, cycle detection (`508`), and capability attenuation. Every edge must be declared. A function may declare calls only to other functions; an action may call either kind. Each edge's kind is recorded when the verb is written, so redeploy a caller after a callee changes kind (a call over a stale function edge is `403` `forbidden-side-effect`). See [Architecture → Composition](architecture.md#composition).
+The host rejects undeclared calls with `403`, limits the depth and number of
+calls, and detects cycles (`508`). Calls share a request budget and each verb's
+capabilities remain restricted.
+
+A function may call only other functions. An action may call either kind.
+The host records each target's kind when you save the calling verb. If a
+target changes kind, redeploy the caller. A call recorded as a function
+that now reaches an action fails with `403` `forbidden-side-effect`.
+See [Architecture → Composition](architecture.md#composition).
 
 A verb that traps, or is stopped by its wall, leaves the fuel it burned unknown, so the tenant's fuel quota is charged what was measured plus a ceiling of 120 fuel per nanosecond of its own run time, never more than its grant. At the default wall a wall stop reaches its whole grant, so the cap mainly bounds instant and early traps. The caller that composed it still receives the error and keeps the rest of the shared budget, so catching a callee's trap does not make it cheaper, and a tree whose children trap is bounded by its wall, fan-out and depth rather than by one budget.
 
@@ -514,13 +534,13 @@ An operator can limit whose code runs with a caller's authority (`RESTACT_TRUSTE
 
 ## JavaScript (server-side, no toolchain)
 
-You can author a verb in plain JavaScript and upload it as source, with no `cargo-component` and no
-build step. The host does not compile it. It stores the script and interprets it at invoke time
-through one trusted, shared QuickJS runner component it ships. The script runs inside the
-same wasmtime sandbox under the same fuel/epoch/memory limits as any verb, and reaches the same host
-interfaces through the globals below, subject to the script's grants and permissions.
+Upload JavaScript source directly. You don't need `cargo-component` or a build
+step. The server stores the source and interprets it on each call in a shared,
+trusted QuickJS runner. Wasmtime enforces the same fuel, time and memory
+limits as for compiled verbs. The host checks each script's own permissions.
 
-Write a single file defining `function invoke(input)`:
+Save this action in a file called view.js. Its `function invoke(input)` reads
+the view count, increments it and returns the new count as text.
 
 ```js
 function invoke(input) {
@@ -705,13 +725,13 @@ The JavaScript tier is interpreted, and a few properties follow from that design
 
 ## Python (server-side, no toolchain)
 
-You can author a verb in plain Python and upload it as source, with no `cargo-component` and no
-build step. The host does not compile it. It stores the script and interprets it at invoke time
-through one trusted, shared monty runner component it ships. The script runs inside the same
-wasmtime sandbox under the same fuel/epoch/memory limits as any verb, and reaches the same host
-interfaces through the globals below, subject to the script's grants and permissions.
+Upload Python source directly, without `cargo-component` or a build step.
+The host stores the source and uses a shared, trusted monty runner to
+interpret it on each call. Wasmtime enforces the same fuel, time and memory
+limits as for compiled verbs. The host checks each script's own permissions.
 
-Write a single file defining `def invoke(input)`:
+Save this action in a file called view.py. Its `def invoke(input)` increments
+a numeric counter and returns a dictionary.
 
 ```python
 def invoke(input):
@@ -721,7 +741,7 @@ def invoke(input):
     return {"count": n}                      # dict body; JSON-serialized
 ```
 
-A Python verb answers `application/json` too, so one that returns a `str` deploys with `produces=text/plain`.
+The default response type, `application/json`, fits the dictionary above. If your verb returns a `str` containing plain text, deploy it with `produces=text/plain`.
 
 The host capabilities are available (each bridges to the matching WIT import; per-verb authority is
 still gated by `allowed_calls` + the property ACLs + grants + policy):
@@ -833,7 +853,7 @@ A code replacement and a rollback keep the declaration; a profile deployment sta
 
 ### Read the request
 
-The request body is the verb's input, as for any verb. Two more reads exist:
+In addition to the usual input, an HTTP verb can read the method, declared headers and declared query parameters.
 
 - `request.method()` is the method of the request that started this frame: `GET` for a function, `POST` for an
   action, or the data-plane method (`PUT`, `PATCH`, `DELETE`) when the verb is an accessor. A frame that no
@@ -922,6 +942,10 @@ the same as `{}`, so a `handle` that only calls the setters works. A verb deploy
 
 ### JavaScript example: create a note and answer `201`
 
+Save this action in make.js. It stores each note in a child object and sends
+its URL back to the caller. An empty body returns HTTP 422 before the action
+changes the counter. Use a fresh local server for the requests below.
+
 ```js
 // make.js: an action on `demo`, declared with http=true and request_headers=accept-language.
 function handle(input) {
@@ -950,6 +974,11 @@ curl -si -X POST -H 'Accept-Language: en' --data 'buy milk' localhost:8080/act/d
 
 ### Python example: a function with a `404`
 
+This independent example looks for a text property on the bound object.
+It returns HTTP 404 if the property is missing or the caller can't read it.
+The previous action stored notes in child objects, so those notes won't
+appear in this lookup.
+
 ```python
 # lookup.py: a function on `demo`, declared with http=true and http_produces=text/plain.
 def handle(input):
@@ -960,7 +989,7 @@ def handle(input):
     return {"headers": {"content-type": "text/plain"}, "body": value}
 ```
 
-Deploy it with `lang=text/x-python`, `kind=function` and the same parameters.
+Deploy lookup.py on its own route with `lang=text/x-python` and `kind=function`. Enable HTTP handling and declare plain text as an allowed response type, as in the JavaScript example.
 
 ### Rust: the SDK `http` feature
 
@@ -1057,9 +1086,10 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
 
 ## Language-agnostic uploads
 
-WASM is the substrate, but the upload declares the source language (its `Content-Type`, or `?lang=` on `POST /act/modules`) and the host
-decides how to store and run it: either compiling the source to a component, or storing it and
-interpreting it through a host-provided runtime component:
+Check which languages the host accepts before uploading. Specify the language
+in `Content-Type`, or use `?lang=` on `POST /act/modules` to override that header.
+restactd runs WebAssembly components directly and uses a runner component for
+each supported scripting language.
 
 - `application/wasm` runs directly.
 - `text/javascript` is stored as source and interpreted by the embedded QuickJS runner
@@ -1084,8 +1114,8 @@ which source languages a host accepts; an unsupported one returns `415`.
   also decides which [query parameters](http-api.md#query-parameters-on-an-object-path) such a request may carry:
   declare `pageSize,pageToken` on a `:list` that pages. An accessor is not a
   read boundary: its `execute` policy governs only the method it serves, and every other read of the
-  object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
-  answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)). Every deploy under one of these names, with accessor dispatch on, also says so in the `warnings` of its answer and in an `accessor-name` member of that header.
+  object stays under its `$policy`. When you deploy a `get` or `list` accessor whose `execute` is narrower
+  than that read policy, the server can send a `Restact-Warning` header if you manage the resources the check reads ([HTTP API](http-api.md#deploy-a-verb)). Every deploy under one of these names, with accessor dispatch on, also says so in the `warnings` of its answer and in an `accessor-name` member of that header.
 - Delete a `{id}` verb with `DELETE /act/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
   survive.
 

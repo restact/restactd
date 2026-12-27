@@ -13,11 +13,8 @@ export const SITE_DESCRIPTION =
 export const REPO_URL = 'https://github.com/restact/restactd';
 /* The default ref for source links (blob, tree; the docs build can name a release tag instead), and the branch every edit link points at. */
 export const REPO_BRANCH = 'main';
-export const SPEC_URL = 'https://github.com/restact/restact';
-/* The project site; the header's REST:ACT wordmark and its "restact.org" link go to it. */
-export const SITE_HOME_URL = 'https://restact.org';
 
-/* localStorage key holding the chosen theme: "light" or "dark". Absent means light; dark is opt-in.
-   It is restact-site's key (THEME_KEY in its src/site.config.ts): under restact.org/docs the docs
-   and the site share an origin, so one choice holds on both. On another origin it is just local. */
-export const THEME_KEY = 'restact-theme';
+// Keep navigation on the current site for the copy served at /docs/, including previews.
+export function projectHome(base) {
+  return base.replace(/\/$/, '') === '/docs' ? '/' : 'https://restact.org/';
+}

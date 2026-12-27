@@ -1,14 +1,13 @@
 ---
-/* Header links: the project site, the specification repo, and the restactd repo.
-   Starlight renders this slot in the header's right-hand group, beside search and the theme
-   toggle, and again in the mobile menu footer. The text links hide below 50rem; the sidebar and GitHub icon remain on small screens. */
 import { Icon } from '@astrojs/starlight/components';
-import { REPO_URL, SITE_HOME_URL, SPEC_URL } from '../../site.config.mjs';
+import { projectHome, REPO_URL } from '../../site.config.mjs';
+
+const home = projectHome(import.meta.env.BASE_URL);
 ---
 
 <nav class="header-links" aria-label="Project links">
-  <a class="text-link" href={SITE_HOME_URL}>restact.org</a>
-  <a class="text-link" href={SPEC_URL}>Specification</a>
+  <a class="text-link" href={home}>restact.org</a>
+  <a class="text-link" href={`${home}spec/`}>Specification</a>
   <a class="icon-link" href={REPO_URL} aria-label="restactd on GitHub">
     <Icon name="github" size="1.25rem" />
   </a>
@@ -21,29 +20,29 @@ import { REPO_URL, SITE_HOME_URL, SPEC_URL } from '../../site.config.mjs';
     gap: 1.1rem;
   }
   a {
-    color: var(--sl-color-gray-2);
-    text-decoration: none;
-    font-size: var(--sl-text-sm);
     display: inline-flex;
     align-items: center;
-  }
-  a:hover {
-    color: var(--sl-color-white);
-  }
-  /* On the header band; the mobile menu footer keeps the colours above. */
-  :global(header.header) a {
-    color: var(--on-brand);
+    color: var(--ink);
+    font-size: 0.955rem;
+    font-weight: 550;
+    text-decoration: none;
     text-underline-offset: 0.35em;
   }
-  :global(header.header) a:hover {
-    color: var(--on-brand);
+  a:hover {
+    color: var(--signal);
     text-decoration: underline;
     text-decoration-thickness: 1px;
   }
   .icon-link {
     padding: 0.25rem;
   }
-  @media (max-width: 49.99rem) {
+  /* Starlight also renders these links in the mobile menu footer. */
+  @media (max-width: 1100px) {
+    .text-link:first-child {
+      display: none;
+    }
+  }
+  @media (max-width: 940px) {
     .text-link {
       display: none;
     }

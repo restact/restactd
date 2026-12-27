@@ -1,15 +1,22 @@
 # The restact command line
 
-`restact` is the client for any REST:ACT server. It reads the server's discovery document, builds the URL for you, and turns the server's answer into an exit code. It never expands braces in a route, so `items/{id}:get` needs no `curl -g`. The server side is `restactd`, which has its own commands (see [Configuration](configuration.md) and [Operate](operate/production.md)).
+Use `restact` to deploy verbs, call them and manage objects on any REST:ACT
+server. The client reads the server’s discovery document, builds the request
+URL and reports the result as an exit code. It sends braces literally, so
+`items/{id}:get` needs no `curl -g`.
 
-Build it from source:
+To run or configure the server, use `restactd`. See
+[Configuration](configuration.md) and [Operate](operate/production.md).
+
+To build the client from source, run these commands from the repository root.
 
 ```sh
 cargo build -p restact          # target/debug/restact
 cargo run -p restact -- --help  # or run it in place
 ```
 
-The examples below use a host on the default address, `http://127.0.0.1:8080`.
+The examples assume the client is on your PATH and the server is listening
+at the default address, `http://127.0.0.1:8080`.
 
 ## Commands
 
@@ -58,7 +65,17 @@ These work on every command.
 
 ### Grants
 
-A grant lets an agent act for you with less authority than you have. `restact grant create` makes a read-only grant on the server, signs `restact` in as the grant's client actor, and writes a context named `AGENT` for the agent to run on. It needs your own credential (a stored context token, `RESTACT_TOKEN` or `--token-stdin`) and a server that advertises `delegated-client-actors`; otherwise it exits 3 and creates nothing.
+A grant lets an agent act on your behalf with fewer permissions. Run
+`restact grant create` yourself. It creates a read-only grant by default,
+signs `restact` in as the grant’s client actor and saves a context named
+`AGENT` for the agent.
+
+Use your own credential (a stored context token, `RESTACT_TOKEN` or
+`--token-stdin`). If the server doesn’t advertise `delegated-client-actors`,
+the command exits 3 without creating a grant.
+
+This example first lists verbs using the agent’s context. The last two
+commands grant write access for two hours and then revoke the grant.
 
 ```sh
 restact grant create agent --ttl 8h --label "docs agent"
@@ -107,7 +124,52 @@ The language comes from the file extension: `.wasm` is a compiled component, `.j
 | `--update` | Replace the code of an existing verb. Where the verb is only inherited, this [creates your own definition](http-api.md#overriding-an-inherited-verb), and the command says so. |
 | `--create-only` | Fail with `412` if the verb already exists. The server must advertise `verb-conditional-requests`. |
 
-A deploy without `--update` to a route that already holds a verb re-declares the descriptor: every option it leaves out goes back to the server's default. A replacement by the owner keeps the policy (`--exec` overrides only the execute grant), the data-property declarations, a webhook `verify` gate and each capability grant that no `--allow` or `--deny` names. Before such a deploy (not with `--update` or `--create-only`), and once every local check has passed, the command reads the verb's descriptor (`GET .../meta`) and prints one `warning:` line on stderr naming, by flag, each option the verb has set that this deploy leaves out, then deploys as before. Under `--json` the warning is an object in `warnings`, `{"code": "redeploy-clears-options", "verb": "<ROUTE:NAME as given>", "options": ["--calls", ...]}`, ahead of the other warning objects. A read that fails, a route nobody holds, or a verb the caller may not read gives no warning. `--produces` is not named when the verb is a JavaScript or Python script that shows exactly `application/json` and the new file is a script too: the server shows a script's default type like a declared one, and the script's answers stay the same. A type you had declared as `application/json` is then no longer stored as declared. That shows only for a component: one that later replaces the script, or is saved as an override at a child path, answers `application/octet-stream`, and with `--http` it must declare JSON to set it. Repeat `--produces application/json` to keep it. A `.wasm` file over such a script does get the warning, because a component's default is `application/octet-stream`. The grant flags are never named: a redeploy that omits `--allow` or `--deny` for a capability keeps the grant the verb has. The server's own deploy warnings, printed one per line, name each capability the verb declares that was withheld because its flag was left out. A verb with a webhook `verify` gate keeps its whole `http` declaration when the deploy gives no `--http`, so the `--http` flags are not named for it; a deploy that gives `--http` replaces the declaration and keeps only the gate. The warning is given only when the reply's route is the route being deployed (compared with `{name}` read as `{id}`), since `/meta` also answers with an ancestor's verb. `--fuel`, `--mem-mb` and `--wall-ms` are named only when the stored limit differs from the server's `defaultCapabilities`, and a server that advertises none leaves the limits out (a server whose operator ceiling is below the default stores the ceiling, so those three are always named there). To change only the code, use `--update`.
+Use `--update` to replace only the code. A full redeploy replaces the
+descriptor and resets omitted options to the server’s defaults, with some
+exceptions. When the owner redeploys, the policy stays in place (`--exec`
+overrides only the execute grant). The server also keeps data-property
+declarations, a webhook `verify` gate and any capability grants you don’t
+mention with `--allow` or `--deny`.
+
+Before a full redeploy (without `--update` or `--create-only`), the client
+runs local checks and reads the descriptor with `GET .../meta`. It prints one
+`warning:` line on stderr naming the flags for options you omitted, then
+continues with the deployment. With `--json`, this warning appears first in
+`warnings` as `{"code": "redeploy-clears-options", "verb": "<ROUTE:NAME as given>", "options": ["--calls", ...]}`.
+You won’t see the warning if the read fails, the route is unused or you
+lack permission to read the verb.
+
+When you replace a JavaScript or Python script with another script, the
+warning omits `--produces` if the previous response type was exactly
+`application/json`. Discovery shows the same type whether you chose JSON
+explicitly or accepted the default. The new script still returns JSON, but
+the server no longer stores `application/json` as an explicit declaration.
+
+This matters if a compiled component later replaces the script or overrides
+it at a child path. The component defaults to `application/octet-stream`,
+and with `--http` it must declare JSON to use it. Repeat
+`--produces application/json` to keep the explicit declaration. Uploading a
+`.wasm` file over the script does trigger a warning because the component
+defaults to `application/octet-stream`.
+
+If you omit both `--allow` and `--deny` for a capability, the server keeps
+its current grant. The client therefore skips grant flags in this warning.
+The server has separate warnings, one per line, for capabilities a verb
+declares but doesn’t receive because you omitted the flag.
+
+A webhook `verify` gate also preserves the entire `http` declaration when
+you omit `--http`. The warning then skips the `--http` options. If you do
+pass `--http`, the server replaces the declaration and keeps only the gate.
+
+The client warns only when the returned route matches the one you’re
+deploying. It treats `{name}` as `{id}` when comparing them because `/meta`
+can also return an ancestor’s verb.
+
+The warning lists `--fuel`, `--mem-mb` and `--wall-ms` only for stored limits
+that differ from `defaultCapabilities`. If the server advertises no defaults,
+the client omits the limits. If the operator sets ceilings below the defaults,
+the server stores the lower values, so those limits always appear in the
+warning. Use `--update` to keep all settings.
 
 `--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses the descriptor options (`--kind` through `--redirects`) with exit 2. `--lib` still applies. A route with `{id}` is passed as written. A deploy that returns `warnings` prints each as a `warning:` line on stderr (not with `--json`, whose `result` carries them).
 
@@ -122,15 +184,86 @@ restact call notes/todo:save --input '{"text":"call Sam"}'
 restact call greeter:hello -o greeting.txt
 ```
 
-The method comes from the server's discovery document, matched against the route the way a client would. A host lists a verb in discovery only to a caller who may read or invoke it, so a route missing from the listing may still be deployed. For such a route the command sends a credential-free `OPTIONS` and reads `Allow`: `GET` means a function and `POST` an action, and the call then goes out with your token, so a caller who may not use the verb gets the host's own 401 or 403 (exit 4). A 404 to the probe is a not-found failure (exit 1). When the probe gives no single kind (a 405, 501 or an `Allow` naming both) or discovery lists the route with conflicting kinds, the command stops with exit 2 and asks for `--get` or `--post`; either flag skips the probe. The input is `--input TEXT`, `--input-file FILE`, or `-` for stdin. A function (a `GET`) takes `--input TEXT` as the `input` query parameter, URL-encoded for you (a request target over 64 KiB, the host address counted, is exit 2 pointing at `--input-file`), and `--input-file` or `-` as the GET request body, typed as a POST body is; the body form is the host's way to carry input past the request-target limit. An explicit `--query input=...` beside any of the three is exit 2 naming both, since the host refuses a request that gives input twice; other parameters still go with `--query K=V`, which is checked like `--header`: `access_token`, a name that starts with `_` and `input` on an action are always refused, and, whenever discovery lists the verb, a name outside the verb's `httpVerb.requestQuery` (unless it lists `*`; a verb with no `httpVerb` takes only `input`) is refused with exit 2 and nothing is sent. The server refuses them `400` all the same, so with a forced `--get` or `--post` and no discovery read its answer is the check. An action takes the input as the POST body. `--accept TYPE` and `--idempotency-key KEY` set the matching headers (a `--header` for either alongside its flag is refused with exit 2), and `-o FILE` writes the response body to a file. A `409` `request-in-flight` means the first call under that key is still running: run the command again with the same key, no sooner than a second later.
+The client looks up the route in discovery to choose the HTTP method.
+A deployed verb may be missing from discovery if you can neither read nor
+invoke it. In that case the client sends `OPTIONS` without credentials and
+checks `Allow`. A `GET` identifies a function and a `POST` identifies an
+action. The client then calls the verb with your token. A 401 or 403 from
+the host gives exit 4. A 404 from the probe gives exit 1.
 
-`--write-scope PATH` (repeatable, at most 16) and `--write-scope-none` bound every write the call makes, anywhere in its call tree, to the object paths given (a prefix, matched by segment: `ws/1` holds `ws/1` and `ws/1/a`, not `ws/10`) or to none. They send `Restact-Write-Scope` as an RFC 9651 List of Strings (or the Token `none`), and a write outside the scope is the host's `403` (exit 4). `put` and `rm` take them too, for an object path (not a verb or a verb property). A path is taken in the plain form like every other PATH argument (a space or non-ASCII character is fine and is percent-encoded for you; `%` is refused), concrete, with no verb, `*`, `{...}`, empty or `@` segment, leading `/` or trailing `/` (a scope is already a prefix by segment, so write `ws/1`, not `ws/1/`), and at most 1024 bytes. A bad path, more than 16, or `--write-scope` with `--write-scope-none` is exit 2 and nothing is sent. A server that does not advertise `invocation-write-scope` is refused with exit 3 naming it. A scoped answer that lacks the `Restact-Write-Scope` echo, or echoes a different scope (an `Idempotency-Key` replay of a call that ran under another one), prints a `warning:` line on stderr, because the host may not have applied the scope you asked for. With `--json`, `call`, `put` and `rm` add a `writeScope` member on success: the field value the server echoed, quotes included (`"\"ws/1\""`), or `null`. That warning is also a `{"code": "write-scope-unconfirmed", "sent": "...", "applied": "..."|null}` object in the `warnings` array. `--header Restact-Write-Scope=...` is refused: the option owns the field. `restact mcp` has no such option.
+If the probe returns 405 or 501, or `Allow` lists both methods, the client
+can’t determine the kind. Conflicting kinds in discovery have the same
+effect. The client exits 2 and asks you to choose `--get` or `--post`.
+Either flag skips the probe.
+
+Supply input as `--input TEXT`, `--input-file FILE`, or `-` for stdin.
+
+- For a function (`GET`), the client URL-encodes `--input TEXT` as the
+  `input` query parameter. A request target over 64 KiB including the host
+  address gives exit 2 and suggests `--input-file`. Use `--input-file` or
+  `-` to send large inputs in the GET body. The client determines the body
+  type the same way it does for a POST.
+- For an action, the client sends the input in the POST body.
+
+Combining `--query input=...` with any of those options supplies input twice.
+The client exits 2 and names both options. For other parameters, use
+`--query K=V`. The client checks names as it does for `--header`.
+It always rejects `access_token`, names beginning with `_` and `input` on an
+action. For a listed verb, it also rejects names outside `httpVerb.requestQuery`
+unless that list includes `*`. A verb without `httpVerb` accepts only `input`.
+These checks return exit 2 before sending the call. The server also rejects
+undeclared names with `400`, even if you force `--get` or `--post` without
+a discovery read.
+
+`--accept TYPE` and `--idempotency-key KEY` set the corresponding headers.
+Setting either header again with `--header` gives exit 2. Use `-o FILE` to
+save the response body. If you get `409` `request-in-flight`, the first call
+with that key is still running. Wait at least a second, then repeat the
+command with the same key.
+
+Use `--write-scope PATH` up to 16 times to limit writes throughout the call
+tree, or `--write-scope-none` to block all writes. Each path is a prefix
+matched by whole segments. For example, `ws/1` covers `ws/1` and `ws/1/a`
+and excludes `ws/10`. These options send `Restact-Write-Scope` as an RFC 9651 List of Strings (or the Token `none`), and a write outside the scope is the host's `403` (exit 4). `put` and `rm` take them too, for an object path (not a verb or a verb property).
+
+Supply a plain, concrete object path up to 1024 bytes long. The client
+percent-encodes spaces and non-ASCII characters for you. It rejects `%`,
+verb names, `*`, `{...}`, empty or `@` segments, a leading `/` and a trailing
+`/`. Each path already covers its descendants, so use `ws/1` and omit the
+trailing slash in `ws/1/`.
+
+An invalid path, more than 16 paths, or combining `--write-scope` with
+`--write-scope-none` gives exit 2 before the call. If the server doesn’t
+advertise `invocation-write-scope`, the client exits 3 and names the missing
+feature.
+
+Check that the server echoes the `Restact-Write-Scope` you requested. A
+missing or different scope can mean the server didn’t apply your limit. For
+example, an `Idempotency-Key` replay can return a result from a call with a
+different scope. The client prints a `warning:` on stderr in either case.
+
+With `--json`, successful `call`, `put` and `rm` responses include
+`writeScope`. It contains the echoed value including quotes (`"\"ws/1\""`),
+or `null` if missing. The client includes any scope warning as a
+`{"code": "write-scope-unconfirmed", "sent": "...", "applied": "..."|null}`
+object in the `warnings` array.
+
+Use the dedicated option. The client rejects `--header Restact-Write-Scope=...`,
+and `restact mcp` has no equivalent option.
 
 `--header NAME=VALUE` (repeatable) sends a request header. When discovery lists the verb, only the names its `httpVerb.requestHeaders` declares are accepted (any letter case); another name is refused with exit 2, naming the declared list, and nothing is sent. `--get` and `--post` do not change that. For a verb discovery does not list, the header is sent as given. `Authorization`, `Proxy-Authorization` and `Cookie` are refused locally (exit 2): the command sends its own token. So are the framing fields `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `TE`, `Upgrade`, `Expect` and `Trailer`, and a name given twice, since each field goes out once. `--header content-type=...` replaces the type the input implies; `--header accept` or `--header idempotency-key` together with `--accept` or `--idempotency-key` is exit 2 naming both.
 
 A `201`, or a `302` from a function or a `303` from an action whose discovery entry has `httpVerb` with `redirects` other than `none`, carrying a `Location`, is a success (exit 0): the `Location` goes to stderr as `Location: ...`, and `--json` adds a `location` member. The command never follows it. A `302` or `303` without a `Location`, or from any other verb, is still exit 1. The entry is read after the answer arrives, so `--get`, `--post` and `--header` change nothing about the outcome.
 
-Whose error a failed call is: the verb's own only when discovery gives the verb an `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422, and the response's media type is in `httpVerb.produces`. Then stderr reads `the verb answered NNN: <body>`, with the body cut at 1024 characters and marked `(truncated)`; in `--json` the same text is the error's `message` and there is no `problem` member. Any other failure, such as a proxy's `502` or the host's own `401`, keeps its `HTTP NNN` text.
+The CLI attributes an error to the verb only if discovery lists `httpVerb`,
+the status is 400, 403, 404, 409, 410, 415 or 422, and `httpVerb.produces`
+includes the response media type.
+
+In that case stderr reads `the verb answered NNN: <body>`. The client limits
+the body to 1024 characters and marks longer responses `(truncated)`. With
+`--json`, the error’s `message` contains the same text and the `problem`
+member is absent. Other failures, such as a proxy’s `502` or the host’s
+`401`, keep the `HTTP NNN` text.
 
 A verb that trapped or raised an error it did not catch prints its `restact_code` and fixed `detail`, and, when the host sends [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message) to your token, a second line with the verb, line, column and message:
 
@@ -158,7 +291,8 @@ restact rm notes/x --yes
 
 ## Choosing the server
 
-The target is a base URL and may carry a path prefix. It comes from the first of these that is set:
+The server’s base URL can include a path prefix. The first setting in this
+list that applies determines where the client sends the request.
 
 1. `--url`
 2. `--context`

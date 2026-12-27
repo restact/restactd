@@ -1,5 +1,5 @@
 // @ts-check
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
@@ -33,19 +33,15 @@ const manifest = JSON.parse(
   readFileSync(fileURLToPath(new URL('./content.manifest.json', import.meta.url)), 'utf8'),
 );
 
-/* The diagram palette lives in theme.css as the `--c4-*` tokens in its base `:root` block, and
-   scripts/gen-c4.mjs reads the same names for the DSL `styles`. They are never re-bound for the
-   light scheme (a diagram keeps its own plate in both), which is what makes one build-time render
-   correct in both. */
+/* The LikeC4 exporter and Mermaid share the base `--c4-*` palette in theme.css.
+   Static SVGs use the same background and foreground colors in both schemes. */
 function themeTokens() {
-  const css = readFileSync(
-    fileURLToPath(new URL('./src/styles/theme.css', import.meta.url)),
-    'utf8',
-  );
-  const rootBlock = css.slice(css.indexOf(':root {'), css.indexOf(":root[data-theme='light']"));
+  const css = ['tokens.css', 'theme.css']
+    .map(name => readFileSync(new URL('./src/styles/' + name, import.meta.url), 'utf8'))
+    .join('\n');
   /** @type {Record<string, string>} */
   const tokens = {};
-  for (const [, name, value] of rootBlock.matchAll(/(--(?:c4|font)-[\w-]+)\s*:\s*([^;]+);/g)) {
+  for (const [, name, value] of css.matchAll(/(--(?:c4|font)-[\w-]+)\s*:\s*([^;]+);/g)) {
     tokens[name] = value.replace(/\s+/g, ' ').trim();
   }
   return tokens;
@@ -53,7 +49,7 @@ function themeTokens() {
 const t = themeTokens();
 /** @type {(name: string) => string} */
 const token = (name) => {
-  if (!t[name]) throw new Error(`theme.css has no ${name} token in its base :root block`);
+  if (!t[name]) throw new Error(`Missing theme token ${name}`);
   return t[name];
 };
 const plate = token('--c4-plate');
@@ -64,21 +60,6 @@ const edgeLabel = token('--c4-edge-label');
 const sans = token('--font-sans');
 const system = token('--c4-element');
 const container = token('--c4-focus');
-
-/* The brand marks have one source, docs/images/. This copies the favicon cut into public/ (a
-   git-ignored copy, never edited by hand). The header carries no mark: it is the REST:ACT wordmark,
-   as on restact.org (src/components/SiteTitle.astro). It runs before Starlight's own setup. */
-const brandAssets = {
-  name: 'restactd:brand',
-  hooks: {
-    'astro:config:setup': () => {
-      const from = (/** @type {string} */ f) => fileURLToPath(new URL(`../docs/images/${f}`, import.meta.url));
-      const to = (/** @type {string} */ f) => fileURLToPath(new URL(f, import.meta.url));
-      mkdirSync(to('./public'), { recursive: true });
-      copyFileSync(from('restact-favicon.svg'), to('./public/favicon.svg'));
-    },
-  },
-};
 
 /* While the site is not indexable, say so twice: a robots meta on every page (in `head` below) and
    a disallow-all robots.txt in the build output. */
@@ -97,7 +78,6 @@ export default defineConfig({
   base,
   trailingSlash: 'ignore',
   integrations: [
-    brandAssets,
     diagramFiles(),
     robotsTxt,
     starlight({
@@ -154,20 +134,18 @@ export default defineConfig({
          covers the hand-written pages under docs-site/src/content/docs; the 404 opts out. */
       editLink: { baseUrl: `${REPO_URL}/edit/${REPO_BRANCH}/docs-site/` },
       customCss: [
-        '@fontsource-variable/space-grotesk',
-        // The header wordmark and its label, in restact-site's face.
         '@fontsource-variable/public-sans',
         '@fontsource-variable/jetbrains-mono',
+        './src/styles/tokens.css',
         './src/styles/theme.css',
       ],
       components: {
         // Replaces the icon-only social links with text links to the project site and the
         // specification, plus the GitHub icon.
         SocialIcons: './src/components/SocialIcons.astro',
-        // The REST:ACT wordmark (to the main site) and "restactd docs" (to the docs home), on the
-        // brand band as restact-site's masthead.
+        // The wordmark links to the main site and the product name to the docs home.
         SiteTitle: './src/components/SiteTitle.astro',
-        // Light unless the visitor chose dark, and a two-state toggle, as on restact-site.
+        // Follow the OS until the reader picks a different scheme.
         ThemeProvider: './src/components/ThemeProvider.astro',
         ThemeSelect: './src/components/ThemeSelect.astro',
         // Adds the deployment base to the hero action links (see the component).
@@ -194,9 +172,10 @@ export default defineConfig({
               securityLevel: 'strict',
               theme: 'base',
               fontFamily: sans,
-              /* These reach what the generated C4 exports leave unstyled (the outer title, edges,
-                 edge-label plate, markers) and any hand-written `graph` fence. Per-node colours
-                 come from the `styles` block gen-c4.mjs writes into the DSL. */
+              // Keep arrows from showing through the labels on the static diagrams.
+              themeCSS: '.edgeLabel rect.background { opacity: 1; }',
+              /* The LikeC4 exporter sets node colors. Mermaid styles the edges, labels,
+                 markers and clusters, and supplies defaults for hand-written diagrams. */
               themeVariables: {
                 darkMode: true,
                 background: plate,

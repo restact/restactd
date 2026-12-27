@@ -1,12 +1,24 @@
 # The wasm-runner
 
-The wasm-runner is a pair of trusted WebAssembly components that let a host with no native Wasmtime run an uploaded REST:ACT component as data. One component compiles the upload when the verb is deployed. The other runs the compiled form on every invocation, under fuel and memory limits. restactd does not load them: its own Wasm verbs run natively. They are for other hosts, such as a JavaScript host on Node or Cloudflare workerd, that embed the pair through a tool like jco.
+If your host can’t run Wasmtime natively, use the wasm-runner to execute
+uploaded REST:ACT components. A JavaScript host on Node or Cloudflare
+workerd, for example, can embed the runner with jco. The reference server
+restactd runs Wasm natively and doesn’t load this runner.
 
-The code is in `examples/wasm-runner/`, and [the architecture note](../architecture/subsystems/wasm-runner.md) says how it is put together. This page is the contract a host works against.
+The runner consists of two trusted WebAssembly components. The compiler
+processes the upload at deployment. The runtime takes the compiled artifact
+as data and runs it on each invocation under fuel and memory limits.
+
+The implementation lives in `examples/wasm-runner/`. See
+[the architecture note](../architecture/subsystems/wasm-runner.md) for its
+design. The frame format and host requirements below describe how to
+integrate it into a host.
 
 ## What ships
 
-The pair is in the `restactd-runners` tarball (see [Install](../start/install.md)), under `share/restactd/runners/wasm-runner/`. The host archives do not contain it.
+Download the separate `restactd-runners` tarball (see [Install](../start/install.md)).
+Both components are in `share/restactd/runners/wasm-runner/`. The server
+archives omit this pair.
 
 | File | What it is | When a host loads it |
 |---|---|---|
@@ -50,7 +62,8 @@ The result of a call is a list of bytes, or an error with a code and a message. 
 
 ### VALIDATE (mode 0x02, compiler build)
 
-The script is the uploaded component. The input must be empty. The answer is one buffer, the envelope:
+Send the uploaded component in the script field and leave the input empty.
+On success, the compiler returns one buffer called the envelope.
 
 ```text
 0x02                         envelope version
@@ -97,7 +110,10 @@ The JavaScript runner's option bit `0x80` is not a wasm-runner mode bit: `0x81` 
 
 ### The two frames share nothing
 
-The envelope holds the hash, the import list, the function list and the artifact together. The run header holds everything a RUN needs. VALIDATE and RUN share no isolate, instance, process or cache, so a host may compile in one place and run in another, or store an envelope and run it days later. Nothing in either frame assumes otherwise.
+You can compile on one worker and run on another, or store the result for
+days before invoking the verb. The envelope keeps the hash, import list,
+function list and artifact together. The run header supplies the settings for
+each invocation. VALIDATE and RUN share no isolate, instance, process or cache.
 
 ### The runtime build's imports
 
@@ -219,7 +235,10 @@ A host that runs the wasm-runner follows these rules. MUST and SHOULD carry thei
 
 ## Sharing fuel across a composition tree
 
-A verb that composes runs its callees inside the same budget. The runner cannot track that: every RUN is a fresh instance, so a parent and its child never share memory, and they may run in different workers. The host keeps the count, next to the tree's deadline and call stack, and the runner only meters its own frame and reports it through `fuel`.
+The host tracks the shared fuel budget alongside the call stack and deadline.
+Each RUN uses a fresh instance, so a parent and child have separate memories
+and may even run in different workers. Each runner meters only its own frame
+and reports usage through `fuel`.
 
 The ledger holds a pool, `pool`, and for each frame F the fuel it holds, `held(F)`. A frame holds fuel from its grant until it lends it or settles. The tree runs one frame at a time, because a caller makes no progress while its callee runs. A host follows these steps:
 
@@ -247,7 +266,13 @@ For example, with B = 1000 and 1000 as both verbs' fuel:
 | `back` is `min(500, 700)` = 500 | 0 | 500 | |
 | Root burns 100 and settles 400 | 400 | 0 | |
 
-The tree consumed 600: 300, 200 and 100. The root resumed with the 700 it lent minus the 200 its child used. The same tree with B = 1.5K, where the root burns K, composes a child that burns K, and then burns K again, runs out of fuel: the child's grant is 0.5K, and whichever frame reaches the end of the pool answers `cpu-budget`, so the call answers `429`.
+The root spent 300 before calling the child. Of the 700 it lent, the child
+spent 200 and returned 500. The root spent another 100, leaving 400. The
+whole tree consumed 600.
+
+Now suppose the root starts with 1.5K and needs K before and after calling
+a child that also needs K. The child can receive only 0.5K. Whichever frame
+exhausts the pool returns `cpu-budget`, and the call returns `429`.
 
 If a verb passes a child's `cpu-budget` up as its own reply, the runner notes it as handed by a forwarded import, so it is not rewritten to `invalid-input` (see [Errors](#errors)).
 
@@ -275,7 +300,14 @@ So the `maxComputeUnits` a deployed verb advertises stays true when a native fra
 
 The inner engine is Pulley, Wasmtime's portable interpreter. Wasmtime classes Pulley as a Tier-2 feature and issues security advisories only for Tier-1 bugs, so a bug in Cranelift's Pulley backend or in the interpreter gets no advisory. The runner accepts that, because the draft requires a server to execute the WebAssembly form of a verb, and waiting for Pulley to reach Tier 1 has no date. Each Wasmtime bump brings Pulley's fixes with it.
 
-The security boundary is therefore the outer component, held by H4 to H6: a fresh instance, a CPU deadline, and a bound on memory. It is not the inner sandbox. A Pulley or Cranelift bug that escapes the inner sandbox controls one runner instance, and an escaped verb can use CPU up to the host's outer limit and can forge runner codes. A host that cannot preempt an instance (an in-process driver such as Deno, Bun, or Node without a worker pool) cannot stop an escaped verb, which is why untrusted Wasm verbs belong on a host that can preempt.
+Treat the outer component as the security boundary. H4 to H6 require a fresh
+instance, a CPU deadline and a memory bound. If a bug in Pulley or Cranelift
+lets a verb escape the inner sandbox, it can control one runner instance,
+consume CPU up to the outer limit and forge runner codes.
+
+Run untrusted Wasm only on a host that can preempt an instance. An in-process
+driver such as Deno, Bun or Node without a worker pool can’t stop a verb that
+has escaped the inner sandbox.
 
 ## Memory
 
@@ -523,4 +555,11 @@ Compiling the same component with the same compiler gives the same artifact byte
 
 ## Version policy
 
-The runner's Wasmtime moves in lockstep with the host's, and a release test fails when they differ. A Wasmtime bump changes both wasm files and so invalidates every cached artifact. A consumer that re-pins recompiles from the uploaded component. The same holds when `wasm-runner.json` changes and the pin is the sha256 of `SHA256SUMS`. A change to the runtime build's imports also changes the pair's sha256s, so a host binds the changed imports before it re-pins.
+A release test checks that the runner and the host use the same Wasmtime
+version. A Wasmtime upgrade changes both wasm files, invalidating every
+cached artifact. After updating the pin, recompile from the original uploaded
+components. Changes to `wasm-runner.json` also invalidate the cache when you
+pin the SHA-256 of `SHA256SUMS`.
+
+If the runtime imports change, the pair’s hashes change too. Bind the new
+imports before updating the pin.

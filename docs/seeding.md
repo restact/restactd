@@ -1,20 +1,24 @@
 # Seed content at startup
 
-`RESTACT_SEED_DIRS` preloads verbs and objects from directories you mount, the way an init container would. The host reads each
-directory's manifest at boot and again after `POST /admin/reset`, and writes the content as the `anonymous` owner through the
-same checks an HTTP deploy and a data-plane `PUT` apply. With the variable unset or empty the host seeds nothing, in every layout.
+Set `RESTACT_SEED_DIRS` to preload verbs and objects from directories you mount. The host reads each
+directory's manifest at startup and again after `POST /admin/reset`. It writes the content as the
+`anonymous` owner, using the same checks as an HTTP deploy or a data-plane `PUT`.
+Leave the variable unset or empty to skip seeding in any layout.
 
 ```sh
 RESTACT_SEED_DIRS=/srv/seed/verbs:/srv/seed/pages restactd
 ```
 
-The variable is a `PATH`-style list (`:`). Directories are applied in the order listed, and each is its own root: a manifest
-names files relative to its own directory and cannot reach outside it. A relative directory resolves against the working
-directory each time the list is read: at boot, at every `POST /admin/reset` and in `restactd audit`. The serving process and `restactd audit` read the variable; isolation workers never do.
+Separate directories as you would in `PATH`, using `:`. The host processes them in the order listed.
+Each manifest can name only files within its own directory, using paths relative to that directory.
 
-The repository carries two bundles you can point it at: `examples/` (the demo verbs, the two document renderers and the
-JavaScript and Python sample verbs from `examples/playground/examples/`) and `docs/` (these pages as `docs/<name>` objects).
-`make run` and `make docker-run` seed both.
+The host resolves relative directory names against the working directory each time it reads the list,
+at startup, on every `POST /admin/reset` and in `restactd audit`. Only the serving process and
+`restactd audit` read the variable. Isolation workers never do.
+
+The repository includes two seed bundles. The `examples/` bundle contains the demo verbs, both
+document renderers and the JavaScript and Python sample verbs from `examples/playground/examples/`.
+The `docs/` bundle loads these pages as `docs/<name>` objects. `make run` and `make docker-run` seed both.
 
 ## The manifest
 
@@ -73,10 +77,10 @@ so everyone may read it unless its entry sets `$policy`. Seed only what you woul
    the object-binding gate admits its anchor. An object write goes through the ordinary write path as the anonymous principal, so
    the policy, the creation gate, hooks and events apply.
 
-List a container whose `$policy` covers other objects before those objects, and an accessor before the object it serves:
-during a reset, and on another server of the same store, an entry can be visible as soon as it is written. With policy
-inheritance on, the host logs a warning for an object listed before such a container, and the container's `$policy` must
-let the anonymous principal write, as `owner` does, or the objects below it are refused.
+List a container before any objects its `$policy` covers. Likewise, list an accessor before the object it serves.
+During a reset or on another server sharing the store, an entry can be visible as soon as the host writes it.
+With policy inheritance on, the host warns if an object precedes its container. The container's `$policy` must
+allow the anonymous principal to write, as `owner` does, or the host refuses the objects below it.
 
 Nothing records a deployer for a seeded verb. A seeded verb belongs to the anonymous owner and shares its pairwise namespace.
 
@@ -123,7 +127,8 @@ are never logged.
 
 ## Audit
 
-`restactd audit ancestry` builds its list of seeded state from the same plan. An exact seed, its `$policy` included, and a
-caller's instance under an exact seeded binding object are listed as `host-bootstrap` and not counted. Run the audit with the
-server's `RESTACT_SEED_DIRS` and working directory, or the seeds show as foreign claims. A plan error makes it exit 1. A bundle
-that anchors broad paths hides those collections from the audit's count. See [storage](operate/storage.md#audit-a-store-for-ancestor-claims).
+`restactd audit ancestry` uses the same plan to identify seeded state. An exact match includes the seed's
+`$policy`. The audit lists exact matches and a caller's instance under an exact seeded binding object as
+`host-bootstrap` and excludes them from the count. Use the server's `RESTACT_SEED_DIRS` and working
+directory when you run the audit, or seeds appear as foreign claims. A plan error causes the audit to exit 1.
+A bundle that anchors broad paths hides those collections from the count. See [storage](operate/storage.md#audit-a-store-for-ancestor-claims).

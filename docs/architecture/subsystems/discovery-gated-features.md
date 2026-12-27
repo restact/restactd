@@ -19,18 +19,19 @@ sources:
 
 # Discovery-gated optional features
 
-REST:ACT is a small mandatory core plus OPTIONAL features, each advertised as a token in the
-discovery document's `service.features` (`GET /.well-known/restact`). `host/src/discovery.rs`
-builds it — `service_config_json` assembles the `service` block, and the feature list is computed
-from the live configuration, so a feature whose env switch is off (events, schedules, egress, CAS
-under `atomic-invocation`, ...) is simply NOT advertised. A verb may require a feature; an
-unsupported one is a `501`.
+REST:ACT has a mandatory core. Each optional feature has a token in the discovery document's
+`service.features` list (`GET /.well-known/restact`). In `host/src/discovery.rs`,
+`service_config_json` builds the `service` block from the live configuration. The host omits
+disabled features, such as events or schedules switched off by the operator, egress when
+disabled and CAS under `atomic-invocation`. A verb that requires an unsupported feature gets
+a `501`.
 
-**Rule for every change:** a new capability is optional and advertised, never assumed. The
-normative definition is the core protocol draft ([source](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)) or, for a feature an extension defines, that extension's draft (the feature-tokens registry names which);
-the discovery document's concrete schema is
-`openapi/x-restact-extension.schema.json` (strict, `additionalProperties: false`, extended via
-new `$defs`, checked by `openapi/scripts/validate.py`).
+**Keep each new capability optional, advertise it and never assume it is available.** The core protocol draft
+([source](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md))
+defines core features. For an extension feature, the feature-tokens registry identifies
+the draft that defines it. The discovery schema in `openapi/x-restact-extension.schema.json`
+is strict (`additionalProperties: false`). Add new `$defs` and check them with
+`openapi/scripts/validate.py`.
 
 `conformance/src/main.rs` is the executable definition of "compliant": each check is gated on the
 advertised features (an unadvertised optional feature is skipped, not failed;

@@ -32,39 +32,46 @@ lists the separate settings for the `restact` client.
 
 ### Clustering / horizontal scaling (PostgreSQL)
 
-The default host is single-node — all shared state lives in-process. Setting
-`RESTACT_DATABASE_URL` (on a binary built with the `postgres` feature:
-`cargo build -p restactd --features postgres`) points N equal nodes at one PostgreSQL
-so object writes (advisory-lock-serialized — no lost updates), schedules (fire once
-cluster-wide, with failover), idempotency + async operations, quota, and SSE/events all
-span the cluster.
-When unset, the host uses the filesystem or in-memory store; PostgreSQL is
-a secondary backend, not a replacement. It is a storage/deployment choice and is **not**
-advertised in discovery.
+By default, a single node manages shared state locally and uses the filesystem or in-memory store.
+To run several nodes against the same PostgreSQL database, set `RESTACT_DATABASE_URL` on each
+node. Use a binary built with the `postgres` feature (`cargo build -p restactd --features postgres`).
+
+PostgreSQL coordinates writes across nodes. Advisory locks serialize object writes to prevent
+lost updates. Schedules fire once across the cluster, with failover. Nodes also share idempotency
+keys, async operations, quotas and SSE events. Discovery does **not** advertise the storage backend.
 
 **Connection security is fail-safe (no silent plaintext).** The DB connection defaults to
 `sslmode=require`; the downgradeable modes (`disable`/`allow`/`prefer`) are **refused**
 unless `RESTACT_PG_ALLOW_PLAINTEXT=1` (the loopback/dev opt-out — a throwaway `postgres:16`
 has no TLS). Use `sslmode=verify-full` (with a CA) for MITM protection in production.
 
-Every connection the host opens runs at `READ COMMITTED`, whatever the database or role defaults to; the per-owner operation cap and the per-owner schedule and subscription caps rely on it.
+The host sets `READ COMMITTED` on every connection, overriding database and role defaults.
+The per-owner limits on operations, schedules and subscriptions depend on this isolation level.
 
-**Clocks.** Nodes need NTP, each within 60 seconds of the database's clock. The webhook replay guard ages identities (retention, claim lapse, prune) by the database's clock; each node checks a delivery's timestamp against its own clock.
+**Clocks.** Use NTP to keep each node within 60 seconds of the database clock. Each node checks
+a delivery's timestamp against its own clock. The webhook replay guard uses the database clock
+for retention, claim expiry and pruning.
 
-**Degradation on a DB error.** The idempotency claim and the webhook replay guard **fail closed** (`503`
-`unavailable` with `Retry-After: 1`; nothing runs). A pending key older than any live request can hold it (the webhook
-lease, about 95 s, plus `RESTACT_REQUEST_TIMEOUT_MS`, or 60 s when that is `0`, plus 30 s: 185 s at the defaults, on the
-database clock) answers `409` `conflict`, so give every node the same values. The cross-node
-quota read **fails open** (logged as `restact.pg.quota read_failed fail_open=true`). The prune is
-leader-elected: one node per tick, via `pg_try_advisory_lock`.
+**Database errors.** The idempotency claim and webhook replay guard **fail closed**. The host
+returns `503` `unavailable` with `Retry-After: 1` and nothing runs.
 
-The released `-full` image and a source build with `WITH_PG=true` (`make docker-build-pg`) include the PostgreSQL backend, and `scripts/postgres-test.sh` verifies
-the backend.
+Use the same timeouts on every node so they agree on how long a request can hold a pending
+idempotency key. The host adds the webhook lease (about 95 s), the request timeout
+(`RESTACT_REQUEST_TIMEOUT_MS`, rounded up to whole seconds, or 60 s if set to `0`) and a 30 s margin.
+If the key is older than that limit (185 s by default, measured on the database clock), a retry returns
+`409` `conflict`.
 
-Postgres has no analogue of the in-memory caps. The `event_log` is bounded on every insert, in
-bytes and in rows, and a background prune (leader-elected — one node per tick) bounds the
-idempotency and operations tables; the `RESTACT_PG_*` knobs below tune them and
-the connection pools. Set the event log bounds to the same values on every node.
+A cross-node quota read **fails open** on a database error. The host logs
+`restact.pg.quota read_failed fail_open=true`. On each pruning tick, `pg_try_advisory_lock`
+selects one node to run the cleanup.
+
+The released `-full` image includes the PostgreSQL backend. To build an image from source,
+use `WITH_PG=true` (`make docker-build-pg`). Run `scripts/postgres-test.sh` to verify the backend.
+
+PostgreSQL uses different limits from the in-memory store. Each insert enforces both the byte
+and row limits on `event_log`. **Set the same event log limits on every node.** The background
+pruning job limits the size of the idempotency and operations tables. Use the `RESTACT_PG_*`
+settings below to tune those limits, pruning and the connection pools.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -291,17 +298,23 @@ A request without credentials is anonymous. An invalid credential can cause a `4
 | `RESTACT_GUEST_LOG_BURST` | `50` | Per-tenant burst. |
 | `RESTACT_GUEST_LOG_MAX_BYTES` | `4096` | Per-line cap, measured on the **whole escaped line** (the `[guest <route> log <level>] ` prefix included, not just the message). An over-cap line is dropped whole, never truncated. |
 
-A dropped line is announced on stderr at most once per window **per (tenant, route, reason)** —
-up to four lines per (tenant, route), since `reason` (`rate`/`size`) is part of the key — as
-`telemetry: guest log dropped route=… n=… reason=rate|size window=…s`, where `route` is the
-host-minted deployed route pattern, itself escaped the same way `path`/`subject` are above (a
-deployed pattern needs no control byte to carry fake `n=`/`reason=` text) — the dropped line itself
-never reaches stderr, so this marker is where the attribution lives. No subject, no principal id,
-no guest bytes. The window is a fixed **60 seconds**, not one of the four knobs above: a window
-yields at most two markers — one at the end of the invocation that first dropped (carrying the
-drops so far) and, only if more drops followed inside the window, one closing marker once the
-window has expired (carrying the carried remainder) — counts are carried forward, never discarded,
-and are announced on the next flush of **any** tenant, not only the one that dropped.
+The host counts each dropped guest log line once for its **(tenant, route, reason)**. For each tenant
+and route, the host can write up to four markers to stderr per window. Each `reason`
+(`rate`/`size`) has a separate count. Look for this line on stderr.
+
+`telemetry: guest log dropped route=… n=… reason=rate|size window=…s`
+
+The `route` field contains the deployed route pattern the host resolved. The host escapes it
+like `path`/`subject` above because a pattern can contain misleading `n=` or `reason=` text
+even without control bytes. The marker contains no subject, principal ID or guest bytes.
+The dropped line never reaches stderr.
+
+The window is fixed at **60 seconds**. None of the four settings above changes it. Each window
+produces at most two markers for each combination of tenant, route and reason.
+
+- At the end of the invocation that first dropped a line, the host reports the count so far.
+- If more lines drop in that window, the host keeps the remaining count. After the window
+  expires, the next flush by **any** tenant reports it in a closing marker.
 
 #### Filter pitfalls
 
@@ -390,9 +403,9 @@ a native verb of that name.
 ### Observability
 
 **Export is off unless the host is built with `--features otel` and an endpoint is configured.**
-With no endpoint
-set, no exporter is built and no socket is opened; a build without the `otel` feature never
-exports. With an endpoint set, such a binary says so on its first line (`telemetry: off (otel feature not compiled)`).
+Without an endpoint, the host builds no exporter and opens no export socket. If you set an
+endpoint on a build without `otel`, the host never exports. Its first startup line reads
+`telemetry: off (otel feature not compiled)`.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -445,16 +458,18 @@ instrument can be named under the `restact.guest.` prefix without being excluded
 count of dropped guest-log lines, never guest-authored content, so it is deliberately exported.
 <!-- /site:omit -->
 
-**`RESTACT_LOG` does not gate export.** `RESTACT_LOG` is attached to the
-stderr layer ONLY. The OTel trace/log layers carry their OWN fixed filter: an allowlist of the host's own targets
-plus a **fixed `INFO` level ceiling**, independent of `RESTACT_LOG` in EITHER direction.
-**Under `RESTACT_LOG=warn`**, the INFO `http.server`/`restact.auth` request spans still export, and an
-admitted log record still carries its trace/span ids and attributes exactly as at the default filter
-(`enduser.id` **raw**, since `enduser=raw` is the default); lowering stderr's verbosity narrows stderr
-only. **Under `RESTACT_LOG=debug`**, a DEBUG-level event on an admitted target reaches stderr but does
-NOT export (`restact.sse`'s subscribe marker is exactly this case, which is why it never exports);
-raising stderr's verbosity widens stderr only. The only ways to stop export of an admitted target are
-`OTEL_SDK_DISABLED=true`, `RESTACT_WORKER`, or removing the endpoint, never `RESTACT_LOG`.
+**`RESTACT_LOG` controls stderr only.** The OpenTelemetry trace and log exporters filter
+independently of `RESTACT_LOG`. They use an allowlist of the host's own targets and a **fixed
+`INFO` level ceiling**. You can see the difference at these `RESTACT_LOG` settings.
+
+- With `RESTACT_LOG=warn`, the INFO `http.server`/`restact.auth` request spans still export.
+  Exported log records keep the same trace and span IDs and attributes as with the default
+  filter, including the raw `enduser.id` by default (`enduser=raw`).
+- With `RESTACT_LOG=debug`, DEBUG events on allowed targets appear on stderr. The exporter
+  still skips them, including the `restact.sse` subscribe marker.
+
+The only ways to stop export for an allowed target are `OTEL_SDK_DISABLED=true`,
+`RESTACT_WORKER` or removing the endpoint. No `RESTACT_LOG` setting disables export.
 
 **The sampling decision is always local.** `OTEL_TRACES_SAMPLER` accepts exactly `always_on`, `always_off`, `traceidratio`, or unset
 (equivalent to `always_on`, ratio 1.0) — any other value (`parentbased_*`, `jaeger_remote`, `xray`,
@@ -515,26 +530,38 @@ continuation's link-back to its kickoff is evicted by this same age rule if the 
 never finalizes.
 <!-- /site:omit -->
 
-**The `metrics` signal exports** on the same `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`/base-URL wiring as the other two signals.
-The instruments: two semconv HTTP-layer ones (`http.server.request.duration`,
-`http.server.active_requests`); the invoke path (`restact.invoke.duration`, `restact.invoke.fuel`,
-`restact.invoke.inflight`); process-isolation spawn (`restact.worker.spawn.duration`); the store
-(`restact.store.op.duration`); events (`restact.events.subscribers`, `.published`, `.dropped`);
-schedules (`restact.schedule.fired`, counting a schedule **tick** only — never a subscription
-delivery); verb lifecycle (`restact.verb.lifecycle`); egress and LLM calls
-(`restact.egress.calls`/`.duration`/`.bytes`, `restact.llm.calls`/`.tokens` — never a connector id
-or a model name, both unbounded caller-chosen values); auth (`restact.auth.decisions`, never
-counting an anonymous request); policy (`restact.policy.decisions`, counted once at every
-authorizing decision, data-plane included); the guest-log limiter
-(`restact.guest.log.dropped`, reason only, never a route); and blob reclamation
-(`restact.store.blob.reclaimed`, `.reclaimed_bytes`, by backend and reclaim path). Three instruments — the two invoke ones
-plus `restact.verb.lifecycle` — carry a verb route label bounded by an explicit
-**cardinality limit of 500 attribute *sets*** (not 500 routes: a set is the route combined with
-every other label on that instrument, so a legitimate host can fold well under 500 distinct routes
-in ordinary traffic). Past the limit the SDK folds every further set into one synthetic point
-carrying `otel.metric.overflow=true` and no route — permanent until restart, which is why the
-**access log** (below) stays the record of last resort once that happens. Span-derived rates (the collector's `spanmetrics` connector, with an explicit `dimensions` allowlist) are sampling-dependent below ratio 1.0: they undercount by the sampling ratio, so use the metrics above for rates. No metric anywhere
-carries `enduser.id` or a concrete object path.
+The `metrics` signal uses `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or the base URL, just like
+traces and logs.
+
+- HTTP metrics follow the OpenTelemetry semantic conventions (`http.server.request.duration`,
+  `http.server.active_requests`).
+- Verb execution reports `restact.invoke.duration`, `restact.invoke.fuel` and
+  `restact.invoke.inflight`. Process isolation also reports `restact.worker.spawn.duration`.
+- `restact.store.op.duration` measures store latency.
+- Track event delivery with `restact.events.subscribers`, `.published` and `.dropped`.
+- `restact.schedule.fired` counts schedule **ticks** only. It excludes subscription deliveries.
+- `restact.verb.lifecycle` tracks verb management operations, including uploads and rollbacks.
+- Egress and LLM calls report `restact.egress.calls`/`.duration`/`.bytes` and
+  `restact.llm.calls`/`.tokens`. These metrics omit connector IDs and model names because
+  callers can supply an unlimited number of distinct values.
+- `restact.auth.decisions` excludes anonymous requests. `restact.policy.decisions` counts each
+  authorization decision, including those on the data plane.
+- `restact.guest.log.dropped` reports the reason only and never includes a route.
+- Blob reclamation reports `restact.store.blob.reclaimed` and `.reclaimed_bytes` by backend
+  and reclaim path.
+
+The three instruments that carry a verb route label are invocation duration, invocation
+fuel and `restact.verb.lifecycle`. Each instrument has a **cardinality limit of 500 attribute *sets***.
+Each distinct combination of route and other labels counts toward those 500 sets. If one route
+has several combinations, you can reach the limit with fewer than 500 routes.
+
+Once an instrument reaches the limit, the SDK groups further sets into a single point with
+`otel.metric.overflow=true` and no route. This lasts until restart. Use the **access log** with invocation
+logging enabled to keep per-route records.
+
+Use metrics for rates. If you derive rates from spans with the collector's `spanmetrics`
+connector and an explicit `dimensions` allowlist, a sampling ratio below 1.0 reduces the counts
+in proportion to the ratio. No metric includes `enduser.id` or a concrete object path.
 
 <!-- site:omit -->
 **Histogram units and buckets:** `http.server.request.duration` is `s` with the semconv boundaries (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10); `restact.invoke.duration`, `restact.worker.spawn.duration` and `restact.egress.duration` are `s` with boundaries 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60; `restact.store.op.duration` is `s` with 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60; `restact.invoke.fuel` is `{fuel}` with 1e3, 1e4, 1e5, 3e5, 1e6, 3e6, 1e7, 3e7, 1e8, 1e9, 1e10, 1e11. `restact.llm.calls` and `restact.llm.tokens` carry the `outcome` label, the registered `provider` (absent on a call refused before a provider resolved), and, on tokens, `direction`; never the model. Transport is `http/json`: an `http://` endpoint is **plaintext**, so point it at a collector on your own network, never across the internet, and an `https://` endpoint is TLS (rustls on `ring`), the collector's certificate verified against the system CA store (`SSL_CERT_FILE`/`SSL_CERT_DIR` REPLACE that store rather than add to it, so a collector with a public-CA certificate then fails unless its roots are in the file you point at; `OTEL_EXPORTER_OTLP_CERTIFICATE`, `…_CLIENT_CERTIFICATE` and `…_CLIENT_KEY` (and their per-signal forms) are not supported and refuse to boot when set; there is no skip-verify option; an `https://` endpoint with no CA store refuses to boot, so a slim container image needs `ca-certificates` for `https://` only, an `http://` endpoint needs no CA store at all; an export failure logs `network error` for a certificate failure too, so when `https://` export fails check the trust store and the collector's hostname); the
@@ -551,15 +578,17 @@ host-spawned thread (never a tokio worker) — and waits at most 2 s total for t
 hung collector cannot hold the exit. Isolation-worker children never export.
 <!-- /site:omit -->
 
-The server prints one boot line naming every signal that actually exports, e.g.
+The startup line lists every signal the host will export. This example uses one base URL for
+traces, metrics and logs.
+
 `telemetry: otlp http://otel-collector:4318 traces,metrics,logs sampler=1.0 enduser=raw export=ok`
-for a base-URL endpoint (which drives every signal it enables at once), or, with only
-`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` set, `telemetry: otlp http://collector:4318 logs …` — a
-logs-only host never prints `none`.
-`export=` is **always `ok`**: the boot-time flush runs before anything has been
-queued, so it sends nothing and says nothing about whether the collector is reachable
-(the boot line does not check reachability). The host
-boots and serves either way.
+
+If you set only `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, the line reads
+`telemetry: otlp http://collector:4318 logs …`. A logs-only host never prints `none`.
+
+**The startup line cannot tell you whether the collector is reachable.** The `export=` field
+always reads `ok` because the host flushes an empty queue at startup. It sends nothing to the
+collector during that flush and starts serving even if the collector is unreachable.
 
 See [Observability](operate/observability.md).
 
@@ -937,9 +966,9 @@ RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 RESTACT_QUOTA_WINDOW_SEC
   cargo run -p restactd --release --features postgres
 ```
 
-A two-node local demo lives in [`docker-compose.postgres.yml`](../docker-compose.postgres.yml)
-(`docker compose -f docker-compose.postgres.yml up --build` → node A on `:8080`, node B on
-`:8081`, sharing one Postgres).
+To try a two-node cluster locally, use [`docker-compose.postgres.yml`](../docker-compose.postgres.yml).
+Run `docker compose -f docker-compose.postgres.yml up --build`. Node A listens on `:8080` and
+node B on `:8081`. Both use the same PostgreSQL database.
 
 ### Container
 

@@ -1,25 +1,30 @@
 # restact mcp
 
-`restact mcp` is an MCP server that puts a REST:ACT server's verbs in front of an AI agent as tools.
-It reads the server's discovery document, so it works with restactd or with any other server that
-implements the protocol. An agent connected through it can call verbs, read and write object data,
-and, when you allow it, write a new verb, deploy it and call it in the same session.
+`restact mcp` connects an AI agent to a REST:ACT server through the Model Context
+Protocol (MCP). The bridge reads the server's discovery document and turns verbs
+into tools. It works with restactd and other REST:ACT implementations.
 
-The bridge is a plain HTTP client of the server. Its only authority is what you configure: a token
-and, optionally, a file root. Over stdio that serves the one client that started it; a listener
-shares it with every local process, so a listener refuses to start with either unless you
-acknowledge it (see [Transport](#transport)). Every request carries the bearer token you give it,
-or the one each HTTP client sends, so an agent can do exactly what that user can do. Anything the agent deploys runs inside the server's sandbox, with the same
-capability grants, metering, quotas and policy checks as a verb deployed any other way.
+By default the bridge also offers tools to write object data and deploy verbs.
+An agent can write a verb, deploy it and call it in the same session if the
+server allows it. The server checks each request against the caller's permissions.
+It runs deployed code in the same sandbox with the same capability grants,
+resource limits and policies as any other verb.
 
-restactd also has a smaller MCP endpoint built in (`RESTACT_MCP=1`), with four read and invoke
-tools and no deploy. [Use restactd from AI agents](../../../docs/guides/ai-agents.md) compares the
-two and walks through connecting Claude Code to each.
+For a single local client, start with the default standard input and output
+transport. An HTTP listener is reachable by other local processes, even on
+loopback. They can use a configured fallback token or file root, so the bridge
+requires explicit approval to share either. See [Transport](#transport).
+
+If you only need to read data and invoke verbs, restactd has a built-in MCP
+endpoint (`RESTACT_MCP=1`) with four tools and no deployment support.
+[Use restactd from AI agents](../../../docs/guides/ai-agents.md) compares the
+two options and shows how to connect Claude Code to each.
 
 ## Install
 
-The bridge is the `mcp` subcommand of the `restact` client. A release ships it as
-`restact-vVERSION-TARGET.tar.gz` (see [Install](../../../docs/start/install.md)). From a checkout:
+The `restact` client includes the `mcp` subcommand. Download the
+`restact-vVERSION-TARGET.tar.gz` archive for your platform (see
+[Install](../../../docs/start/install.md)) or build the client from a checkout.
 
 ```sh
 cargo build -p restact        # writes target/debug/restact
@@ -30,8 +35,10 @@ On Claude Code, the `restact-client` plugin registers the bridge for you as an M
 
 ## Run it
 
-By default the bridge serves MCP over standard input and output, which is what a local MCP client
-expects. Point it at a server with a `restact` context, `--url`, or the variables below:
+A local MCP client normally starts the bridge and talks to it over standard
+input and output. Choose the server with a `restact` context, `--url` or the
+environment variables below. If you run this command in a terminal, the bridge
+waits for MCP messages.
 
 ```sh
 RESTACT_MCP_HOST_URL=https://api.example.com \
@@ -39,7 +46,8 @@ RESTACT_MCP_BEARER="$TOKEN" \
 restact mcp
 ```
 
-To register it with Claude Code by hand, add it to the project's `.mcp.json`:
+To register the bridge manually in Claude Code, add this entry to the project's
+`.mcp.json`. Use the path to your client binary and keep real tokens out of version control.
 
 ```json
 {
@@ -62,15 +70,21 @@ by every user and process on the machine, loopback included.
 
 ## What the agent gets
 
-**One tool per verb.** Each verb the server lists for the caller becomes a tool. The server lists a
-verb only to a caller who may read or invoke it, so two callers can see different tools. A function is called
-with `GET /act/<object>:<verb>` and an action with `POST`. A tool's input and output schemas come
-from the schemas the verb declared at deploy, then from the server's OpenAPI document when it
-describes the route. With neither, the tool accepts any object and has no output schema. Functions are marked read-only, since the
-server refuses any write a function attempts. A problem response from the server comes back as a
-tool error carrying the problem JSON. A request whose URL is over 65,534 bytes (the server address
-counts) is not sent: a tool answers a `request too long` tool error naming the largest query field, and a
-resource request a protocol error with the same message.
+**One tool per verb.** Discovery lists verbs the caller can read or invoke, so
+two callers can see different tools. The bridge calls a function with
+`GET /act/<object>:<verb>` and an action with `POST`. It marks functions read-only
+because the server refuses writes from functions. Signed webhooks and secret
+values have additional restrictions below.
+
+The bridge takes input and output schemas from the verb's deployment, then
+looks in the server's OpenAPI document for the route. Without either source,
+the tool accepts any object and has no output schema.
+
+A problem response becomes a tool error with the server's problem JSON.
+The bridge rejects URLs longer than 65,534 bytes, including the server address,
+before sending the request. A tool reports `request too long` and names the
+largest query field. A resource request returns a protocol error with the
+same message.
 
 An HTTP-shaped verb (discovery lists `httpVerb`) answers a status, `Location` and body, so its tool's
 `outputSchema` is the envelope `{status, location?, body?}`, the verb's declared output schema types `body`,
@@ -92,23 +106,30 @@ nothing sent, `access_token`, a name that starts with `_`, `input` and a name th
 lists `*`); the host refuses them `400` too ([HTTP API](../../../docs/http-api.md#query-parameters-on-a-verb-call)). `deploy_verb`'s
 `request_query` is offered only when the host advertises `verb-http-query` and needs `http`.
 
-A verb gated by a signature (`httpVerb.verify` in discovery) is reachable only by a signed delivery: it
-is no tool, `call_function` and `call_action` refuse it, and `get_verb` and the deploy result say
-`reachable: "signed deliveries only"` with no `call_function` or `call_action` recipe. `deploy_verb` takes `verify` (a
-scheme, or `none`) and `verify_secret` (the secret reference), refused naming `webhook-verification`
-when the host lacks it. Naming a scheme on a create also sets `exec=public` and `llm=deny`, which the
-host requires: a webhook sender calls anonymously and the signature check is its authentication. It is
-the one place a call without verb admin sets `execute`; a redeploy never does. See DESIGN.md D33.
+**Signed webhooks.** When discovery lists `httpVerb.verify`, the verb accepts only
+signed deliveries. The bridge omits its tool, and `call_function` and `call_action`
+refuse it. Both `get_verb` and the deploy result show `reachable: "signed deliveries only"`
+and omit the `call_function` or `call_action` recipe.
 
-On a server with a secrets mount (feature `secrets-management`), the mount's
-[`seal` verb](../../../docs/http-api.md#the-secrets-mounts-seal-verb) is no tool, and `call_function` and `call_action`
-refuse a `seal` route before sending anything when the mount's listed entry matches it or no listed verb does: a secret
-value must not pass through a model. A host with the mount lists no other verb of that name, so every `seal` call is
-refused there. A person sets one outside the model's context, with `restact call <path>:seal -` (the input on stdin). `put_object` can write a reference's `verifiers` and `connectors`, never its value. This keeps an agent from
-sending a secret by habit; it is not a boundary against a caller with its own HTTP access.
+For webhooks, `deploy_verb` takes `verify` (a scheme or `none`) and `verify_secret`
+(the secret reference). If the server lacks `webhook-verification`, the error names
+that feature. Choosing a scheme on creation also sets `exec=public` and `llm=deny`
+as the host requires. The sender calls anonymously and the signature authenticates
+the delivery. Only this creation step can set `execute` without verb admin.
+Redeploying never does so. See DESIGN.md D33.
 
-**Built-in tools.** These are always present unless a setting or a missing server feature says
-otherwise:
+**Secrets.** On a server with `secrets-management`, the bridge omits the mount's
+[`seal` verb](../../../docs/http-api.md#the-secrets-mounts-seal-verb) from the tool list.
+Both `call_function` and `call_action` refuse a `seal` route locally if it matches the
+mount's discovery entry or no listed verb matches. A server with that mount lists
+no other verb of the same name, so this covers every `seal` call there.
+
+Keep secret values out of the model's context. Set one yourself with
+`restact call <path>:seal -`, supplying the input on stdin. The agent can use
+`put_object` to update a reference's `verifiers` and `connectors` without handling
+the value. These safeguards apply only to calls through the bridge.
+
+**Built-in tools.** The last column lists the settings and server features each tool needs.
 
 | Tool | What it does | Needs |
 |---|---|---|
@@ -254,8 +275,9 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 
 ### Tools and limits
 
-- `RESTACT_MCP_ALLOW_DEPLOY`: off hides `deploy_verb`, `delete_verb` and `rollback_verb`, leaving a
-  bridge that only reads and invokes. On by default.
+- `RESTACT_MCP_ALLOW_DEPLOY`: off hides `deploy_verb`, `delete_verb` and `rollback_verb`.
+  This setting defaults to on. Turning it off still allows data writes and action calls
+  subject to the separate controls below.
 - `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`), and refuses `get_blob`'s `overwrite: true` (`invalid_params`; `get_blob` to a new file still works).
   The read tools are not affected. On by default, and independent of `RESTACT_MCP_ALLOW_DEPLOY`.
   With deploys off, `delete_object` removes no verb. It reads discovery first and, on a server that advertises
@@ -390,8 +412,9 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   `RESTACT_MCP_HOST_URL`.
 - **The agent cannot see a verb it just deployed.** The client cached the tool list. Have the agent
   call it through `call_function` or `call_action`.
-- **A verb is deployed but has no tool.** The server does not list it for this caller's token.
-  `call_function` or `call_action` can still call it, and the server decides whether the caller may.
+- **A verb is deployed but has no tool.** Check whether the server lists it for this caller.
+  For an ordinary verb, try `call_function` or `call_action` and let the server check access.
+  The bridge deliberately excludes signed webhooks and the secrets mount's sealing verb.
 - **A tool is missing.** Check the switch for it under [Tools and limits](#tools-and-limits), then
   `host_features`: tools that need a server feature are listed only when the server advertises it.
 - **A call fails with `unexpected argument`.** A built-in tool refuses an argument its input schema

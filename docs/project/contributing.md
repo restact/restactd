@@ -1,6 +1,6 @@
 # Contributing
 
-restactd welcomes bug reports, fixes, new examples and documentation changes. This page covers how to propose a change and what a change has to satisfy before it merges.
+We welcome bug reports, fixes, new examples and documentation changes.
 
 ## Report a problem or propose a change
 
@@ -60,7 +60,7 @@ Both the smoke suite and the conformance suite must pass on both executor backen
 
 ## Comments
 
-A comment says why the code can't show, in as few lines as it takes, usually one or two. When an ADR holds the reasoning, link it instead of retelling it.
+Use comments to explain decisions a reader can't infer from the code. One or two lines usually suffice. If an architecture decision record (ADR) explains the decision, link to it.
 
 - No history. Leave out "previously", "no longer", "before this change" and the like; the comment describes the code as it is, and git has the rest.
 - No internal labels. Stage, tranche, round and review-finding tags (`C.7a`, `fix round 1`, `SEC-H1`) mean nothing to the next reader.

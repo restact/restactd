@@ -2,7 +2,9 @@
 
 One verb can call another and use its result. The call tree shares a compute budget and a deadline. Each verb inherits the current caller’s permissions by default.
 
-This guide builds a small chain, then shows how the budget, the caller's identity and failures travel through it.
+Start with a greeting that calls a second verb to turn text into uppercase.
+Then test what happens when a helper runs out of time, lacks permission to
+read an object or throws an exception.
 
 ## Prerequisites
 
@@ -37,7 +39,10 @@ This guide builds a small chain, then shows how the budget, the caller's identit
    HELLO ADA
    ```
 
-What just happened: `compose` sent `"hello ada"` to `util:shout` and returned its output as a string. The caller does not need to know which language the callee is written in. A Python verb can call that same `util:shout`:
+`compose` sent `"hello ada"` to `util:shout` and returned the uppercase result
+as a string. You can call the same JavaScript function from another language.
+If your host has the Python runner, save this action as loud.py to try calling
+`util:shout` from Python.
 
 ```python
 def invoke(input):
@@ -89,9 +94,21 @@ The kind of each edge is recorded when the caller is written (a deploy, a code r
 
 ## One budget for the whole tree
 
-Every verb in a call tree draws from the same pool of compute, so a request cannot get more compute by splitting work across verbs. A frame that traps is charged to the quota for the fuel it could have burned, up to 120 fuel per nanosecond of its own run time and never more than its grant. Wall-clock time is shared the same way: the whole tree must finish within the root verb's time limit (a tree that overruns ends with `504`), and a composed verb runs in what remains of it, within its own limit if that is smaller. Memory is different: each verb instance has its own cap. In addition, `RESTACT_REQUEST_TIMEOUT_MS` (60 seconds by default) bounds the request as a whole. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
+The verbs in a call tree share one compute budget. Splitting work across
+calls doesn’t increase it. If a frame traps, the host charges your quota for
+the fuel the frame could have burned. The charge is capped at 120 fuel per
+nanosecond of the frame’s run time and never exceeds its grant.
 
-This pair makes the point. `bud:burn` loops `input` times, and `bud:tree` calls it four times:
+The whole tree must finish within the root verb’s time limit, or the host
+returns `504`. A child gets the time remaining or its own limit, whichever
+is shorter. Each verb instance has its own memory cap.
+
+`RESTACT_REQUEST_TIMEOUT_MS` limits the entire request to 60 seconds by
+default. Discovery lists the verb defaults under `defaultCapabilities`.
+They’re 200 million compute units, 2 seconds and 32 MiB.
+
+Compare the cost of one call with four. `bud:burn` loops `input` times,
+and `bud:tree` calls it four times.
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
@@ -148,7 +165,9 @@ the route points there would lend it your authority. Once you’ve verified the
 targets, review and save the affected code with your own full credential.
 If you’re unsure which helper failed, do this for each verb you own in the chain.
 
-The example below keeps the original caller throughout. Authenticated hosts
+For this example, switch to a host with authentication enabled and mint tokens
+for Alice and Bob. Set ALICE and BOB in your shell to the respective tokens.
+The original caller’s identity stays the same throughout the chain. Authenticated hosts
 use strict binding by default, so create the parents first.
 
 ```sh
@@ -208,7 +227,12 @@ Subjects are pairwise by default. These illustrative values differ across hosts.
 
 ## What happens when a callee fails
 
-A failure inside a callee comes back to the caller as an exception (`compose` throws in JavaScript, raises `RuntimeError` in Python, returns `Err` in Rust). You can handle it, or let it propagate.
+If a helper fails, `compose` throws in JavaScript, raises `RuntimeError` in
+Python or returns `Err` in Rust. You can handle the failure or let it propagate.
+
+For the next example, return to the local server without authentication.
+Save and deploy each of the three functions separately, using the routes
+and call declarations in the comments. Deploy the division function first.
 
 ```js
 // calc:div: [a, b] -> a / b

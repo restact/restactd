@@ -1,6 +1,6 @@
 # Storage and scaling
 
-restactd keeps deployed verbs, object data, registrations and operation state in a store. You pick the store, and separately pick how verbs execute: in the host process or in a worker process per request. This page covers both choices, running several nodes against one PostgreSQL, size limits and backups.
+restactd stores deployed verbs, object data, registrations and operation state together. Choose a store based on how many nodes you need and whether data must survive a restart. You can run verbs in the host process or, with a durable store, in a separate worker process per request.
 
 ## Pick a store
 
@@ -10,9 +10,7 @@ restactd keeps deployed verbs, object data, registrations and operation state in
 | Filesystem | `RESTACT_DATA_DIR=/var/lib/restact` | Yes | 1 |
 | PostgreSQL | `RESTACT_DATABASE_URL=postgres://…` | Yes | Many |
 
-With neither variable set, everything lives in memory and is lost when the process exits. That is the right setting for development and tests, and the wrong one for anything you intend to keep.
-
-If both variables are set, PostgreSQL wins.
+Leave both variables unset for development and tests where you can discard the data. Everything stays in memory and disappears when the process exits. If you set both variables, the host uses PostgreSQL.
 
 ### Filesystem
 
@@ -24,7 +22,17 @@ The store is content-addressed: verb components and binary values are kept by ha
 
 The store's files live in `<data-dir>/store/`. Files that only the server process uses sit beside it: `locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json`, `webhook-replay.log` and `identity.key`. The list of [refused subjects](#refuse-a-subject), `refused-subjects.json`, is there too; the server reads it and `restactd subject` writes it. A data directory that holds the older layout (`format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/` at its top level) is refused at start, and nothing migrates it; see [Troubleshooting](troubleshooting.md#the-data-directory-has-the-old-layout).
 
-`POST /admin/reset` renames `store/state/` to `store/state.wiped/` before it removes the object data, so a reset that fails part-way leaves either every object or none. Objects that have been set aside are never put back: the next start or reset removes what is left. The client gets a fixed `500` and the reason is in the server log. It says `not reset:` when this reset removed no object, and `the objects are removed, but` when they are gone and a later step failed. After such a `500` object data can stay on disk in `store/state.wiped/` until that directory is removed. While it is there, `restactd checkpoint` with no server running refuses the data directory (exit 1); a checkpoint through the running server is not refused. First clear what blocks the directory, if anything (correct the permissions the start-up warning names, move away the directory it names, or unmount what is mounted there), and keep `store/state.wiped/` itself, which marks the interrupted reset. Then start the server and run the checkpoint. A start removes only the remaining object data. `POST /admin/reset` also clears verbs, schedules and grants, and it deletes everything written since the failed one. While `store/state/` cannot be made, as on a full disk, object writes fail. If the host stops before it has made a new `store/state/`, `restactd audit`, `reown` and `identity-key` also refuse the data directory until a server has been started. `store/state/` must be an ordinary directory inside the store, holding only files: a reset is refused, with nothing reset, when it is a link or a mount point, or when there is a directory inside it or inside `store/state.wiped/`. Neither a reset nor a start removes anything from a `store/state/` or `store/state.wiped/` that is on another filesystem than the store, which a btrfs subvolume at either counts as.
+`POST /admin/reset` renames `store/state/` to `store/state.wiped/` before removing the object data. If the reset fails partway through, either all objects remain or none do. The host never puts the renamed objects back. The next start or reset removes whatever is left.
+
+If the reset fails, the client gets a fixed `500` response. Check the server log for the reason. The log says `not reset:` if this reset removed no objects, or `the objects are removed, but` if it removed the objects and a later step failed.
+
+After a `500`, object data may remain on disk in `store/state.wiped/`. Until the directory is removed, offline `restactd checkpoint` refuses the data directory (exit 1). You can still take a checkpoint through the running server.
+
+To recover, correct any permissions the startup warning names, move aside the directory it identifies or unmount what is mounted there. Keep `store/state.wiped/` itself as the marker of the interrupted reset. Start the server, then run the checkpoint. Startup removes only the remaining object data. **Repeating `POST /admin/reset` also clears verbs, schedules and grants and deletes everything written since the failed reset.**
+
+If the host cannot create `store/state/`, for example on a full disk, object writes fail. If it stops before creating a new `store/state/`, `restactd audit`, `reown` and `identity-key` also refuse the data directory until a server starts.
+
+Keep `store/state/` as an ordinary directory inside the store containing only files. The host refuses a reset without changing anything if this directory is a link or mount point, or if it contains a directory or `store/state.wiped/` contains one. Neither reset nor startup removes anything from `store/state/` or `store/state.wiped/` on a different filesystem from the store. A btrfs subvolume at either path counts as a different filesystem.
 
 If the directory cannot be opened (not writable, or a corrupt `store/deployments.json`, `store/registrations.json` or `store/format.json`), the host refuses to start. It never falls back to memory, because that would lose every write at the next restart.
 
@@ -127,7 +135,9 @@ With `RESTACT_DATABASE_URL` set, you can run any number of identical nodes behin
 - Binary values are reclaimed by database triggers (migration `0014_blob_refs.sql`). The tables `blob_refs` (a reference count and a code mark per blob) and `blob_pins` (bytes written but not yet committed, per node and invocation) are kept by the database in the same transaction as the object write, so a node running an older version cannot cause a blob to be deleted while an object still names it. The reclaim counters do not count a blob freed by a trigger. A pin left by a node that died is dropped after `RESTACT_PG_RETENTION_SECS`, and the leader deletes the blobs it kept. There is no boot scan on PostgreSQL.
 - Server-sent events and subscriptions are delivered through the database. An `onDelete` row also stores the read policy its object had when it was deleted (the `pre_delete_read` column, migration `0016_event_log_pre_delete_read.sql`): matcher names and the subjects they resolve to, never object content. Every node decides who may receive the event from that column, with no store read. The leader's prune tick sets it to null after `RESTACT_PG_RETENTION_SECS`, keeping the row, and a node that drains the row after that withholds the event. A backup taken inside the window carries the recent values. The event log is bounded in bytes and rows at every insert (migration `0010_event_log_bounds.sql` adds the ledger and the per-topic trim marks). A subscriber whose cursor points at trimmed events gets a `gap` event, as does one that resumes across a `POST /admin/reset`. Set both bounds to the same values on every node, since each publish applies its own node's. Subscription delivery is claimed through one cursor per subscription (migration `0011_subscription_cursors.sql`), so that state is bounded by the number of live subscriptions and nothing prunes it. A subscription is delivered or skipped at most once per event, in order, across the cluster; once any node has decided an event, no node delivers an earlier one for that subscription. An event published before the subscription was registered is never delivered, and a node attempts only events published after it connected, so a restart delivers nothing published before it. Delivery is live-only: an event that no live node attempts is not delivered later.
 
-Every node needs the same `RESTACT_OBJECT_BINDING`. The verb critical section, the held refresh and `reown`'s anchor lock assume it, and a mixed cluster takes different locks for one write. Every node must also register the same native verbs (this matters to embedders that add their own). `POST /admin/reset` is not atomic across nodes, and a management write on another node can land between its clear and its wipe: stop the other nodes, make sure no management write is in flight, reset on one, then restart ([details](../http-api.md#operator-clean-reset-post-adminreset)).
+Use the same `RESTACT_OBJECT_BINDING` on every node. The verb critical section, the held refresh and the anchor lock for `reown` all depend on this. Nodes with different settings take different locks for the same write. Register the same native verbs on every node, including any you add as an embedder.
+
+`POST /admin/reset` is not atomic across nodes. A management write on another node can land between the clear and the wipe. Stop the other nodes, check that no management write is in flight, reset on one node, then restart the others ([details](../http-api.md#operator-clean-reset-post-adminreset)).
 
 Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel, call, object-count and storage quotas and the schedule and subscription caps are shared through the database. Only the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
 
@@ -281,7 +291,12 @@ A snapshot has the same shape as the data directory: the store's files under `st
 
 #### Copy by hand
 
-With the host stopped, copying the data directory (or the store files in it: `store/`, `webhook-replay.log` and, if there is one, `refused-subjects.json`) gives you a valid snapshot. A copy of the whole data directory also holds `identity.key` and `store/page-token.key`, and a copy of `store/` holds `store/page-token.key`; a checkpoint never carries either key and a restore never installs them. Keep such a copy as secret as the keys, or leave those two files out. Keep `store/identity.key-id`: it is what makes a restore beside a different key refuse to start. Keep `store/identity.mode` too: without it the next boot adopts whatever `RESTACT_IDENTITY_DISCLOSE_REAL` says. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
+Stop the host before copying the entire data directory or just the store files (`store/`, `webhook-replay.log` and, if there is one, `refused-subjects.json`). Either copy gives you a valid snapshot.
+
+- Protect the keys. A full copy includes `identity.key` and `store/page-token.key`. A copy of `store/` includes `store/page-token.key`. A checkpoint omits both keys, and a restore never installs them. Keep a manual copy as secret as the keys or exclude both files.
+- Keep `store/identity.key-id` so the host refuses to start after a restore beside a different key. Keep `store/identity.mode` too. Without it the next boot adopts the mode set by `RESTACT_IDENTITY_DISCLOSE_REAL`.
+
+Do not copy a running host's directory with `cp` or `rsync`. The copy races every write.
 
 A copy that misses a verb's code leaves the verb deployed but unrunnable: the host warns at startup, and invoking the verb answers `503`. See [`503` naming the verb's stored code](troubleshooting.md#503-naming-the-verbs-stored-code).
 
@@ -421,7 +436,7 @@ then set `RESTACT_IDENTITY_DISCLOSE_REAL` to match before starting. `mode` is th
 
 ## Move ownership offline
 
-`restactd reown` moves the verbs and objects that one subject owns, under one path, to another subject. It is the offline door to [`POST /admin/reown`](../http-api.md#operator-ownership-recovery-post-adminreown) and runs the same code, so the result is the same. It needs no running server, no bearer token and no `RESTACT_ADMIN_REOWN`. Use it when an owner has left and the server is down, or when no operator subject is set up.
+Use `restactd reown` to transfer one subject's verbs and objects under a path to another subject. It runs the same code as [`POST /admin/reown`](../http-api.md#operator-ownership-recovery-post-adminreown) and gives the same result. It requires no running server, bearer token or `RESTACT_ADMIN_REOWN`. Use it when an owner has left and the server is down, or when no operator subject is set up.
 
 ```sh
 restactd reown --from alice --to bob --path area/x --subtree --dry-run

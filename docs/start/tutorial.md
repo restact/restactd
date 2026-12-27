@@ -1,6 +1,9 @@
 # Tutorial: build a small app
 
-You will build a link shelf: a shared collection of bookmarks that two users add to, click through and search. Along the way you store object data, write verbs that act on it, query a collection, turn on authentication so callers cannot overwrite each other, and react to new links with a lifecycle hook. Plan on about 30 minutes.
+In about 30 minutes you'll build a shared collection of bookmarks called a link shelf.
+Alice and Bob can both add links and search by tag. You'll give Bob a way to count
+a visit to Alice's link while keeping the URL under her control. A lifecycle hook
+will record the newest link in a feed.
 
 You'll need [restactd with the JavaScript runner](install.md), `curl` and `openssl`.
 If you're coming from the [Quickstart](quickstart.md), stop its server with
@@ -19,7 +22,7 @@ echo "$SECRET"
 RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR=./shelf-data cargo run -p restactd
 ```
 
-The host refuses to start with a secret shorter than 32 bytes. The host runs in the foreground, so copy the secret printed above; step 2 needs the same value in the second terminal.
+The host requires a secret of at least 32 bytes. Leave the server running in this terminal. Copy the secret printed by the shell for step 2 and keep it private. Anyone with this secret can sign tokens for either user.
 
 With authentication on, anonymous callers can still read public data and
 invoke public verbs. They can't deploy code or write objects directly. The
@@ -99,7 +102,7 @@ www-authenticate: Bearer
 {"detail":"authentication required to mutate on this server","restact_code":"unauthorized","restact_verb":"","status":401,"title":"Unauthorized","type":"about:blank"}
 ```
 
-A property can hold any JSON value, so the click count in the next step is stored as a number.
+The title, URL and tag are strings. In the next step you'll add a numeric property for the click count.
 
 ## 4. Count clicks with an action
 
@@ -159,7 +162,7 @@ curl localhost:8080/act/links/rust-book
 
 ## 5. Search the collection
 
-A function bound to `links` can read every object under the prefix `links/` in one call with `obj.query`. It returns an ordered, filtered page of objects, limited to what the caller may read:
+Bind a search function to `links`. It fetches one page of objects under `links/` with `obj.query`, sorted by title and optionally filtered by tag. The server includes only objects the caller can read.
 
 ```sh
 cat > search.js <<'EOF'
@@ -192,7 +195,7 @@ curl localhost:8080/act/links:search
 [{"id":"rust-book","title":"The Rust Book","url":"https://doc.rust-lang.org/book/","tag":"rust","clicks":2}]
 ```
 
-`orderBy` and `predicate` run in the store. A page holds at most 1000 objects, and a longer result carries a `cursor` to pass back as `cursor` in the next call. With this many links one page is enough.
+The store applies `orderBy` and `predicate`. A page can hold up to 1000 objects, but this function asks for at most 50 and returns only the first page. For a larger collection, read the page's `cursor` and pass it as `cursor` in the next call.
 
 > [!TIP]
 > Name verbs that are not accessors with care. `get`, `list`, `set`, `create`, `update` and `delete` are reserved names that the host dispatches on plain reads and writes of an object. That is why this verb is `search`, not `list`.
@@ -317,7 +320,7 @@ curl localhost:8080/act/links/tokio
 {"addedBy":"bob","tag":"rust","title":"Tokio","url":"https://tokio.rs"}
 ```
 
-Hooks are synchronous and best-effort: if a hook fails, the write that triggered it is kept. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
+The server waits for the hook to finish. If it fails, the write that triggered it still stands. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
 
 ## What you built
 

@@ -1,13 +1,12 @@
 # Architecture
 
-This page maps the repository layout, the host's modules, and the execution and capability model.
-[Request lifecycle](architecture/request-lifecycle.md) follows a request.
+Start with the repository layout to find the code for a feature. For a walkthrough of a
+function or action call from the router to the response, see [Request lifecycle](architecture/request-lifecycle.md).
 
 ## Repository layout (components)
 
-REST:ACT is a protocol *and* a Rust reference implementation. The repo is organized so the
-protocol artifacts (spec, contract, schema, conformance) are independent of the particular server
-that implements them.
+This repository contains the Rust reference implementation of REST:ACT. The specification,
+interface contract, schema and conformance suite are independent of the server implementation.
 
 | Path | Component | Role |
 |---|---|---|
@@ -23,8 +22,8 @@ that implements them.
 
 ## The host (`host/src/`)
 
-The reference server has two planes — a **management plane** (deploy and configure verbs) and an
-**invocation plane** (run them) — layered over a small set of pluggable subsystems.
+The **management plane** deploys and configures verbs. The **invocation plane** runs them.
+Both use the same set of pluggable subsystems.
 
 ```
                        ┌─────────────────────────────────────────────┐
@@ -85,8 +84,8 @@ The table covers the core modules and the security-relevant ones. It is not an e
 
 ## Execution & capability model
 
-Every verb runs as a sandboxed WebAssembly guest. There is **no ambient authority**: a verb can
-only reach capabilities its WIT world *imports*.
+Uploaded verbs run as sandboxed WebAssembly guests. They have **no ambient authority**.
+A component can reach only the capabilities its WIT world imports.
 
 - **Substrate.** [Wasmtime](https://wasmtime.dev) (Cranelift), running WASI 0.2 Component Model
   components. Components are validated and content-addressed at upload; a cached `InstancePre` is
@@ -94,32 +93,33 @@ only reach capabilities its WIT world *imports*.
 - **The worlds (capability manifest).** A verb targets `plugin` (the `host` interface: `log` and `api-root`), `plugin-compose`
   (adds gated `compose.invoke`), `plugin-object` (adds gated `object` data access), or
   `plugin-object-compose` (both). The `identity` import comes with the object worlds; `event` and
-  `llm` have their own worlds. The host binds the superset world. The world *is* the declaration: the host links a
-  gated interface only for a verb that imports it, and Wasmtime wires only declared imports — so
-  deny-by-default falls out for free. See [`wit/`](../wit/) and
-  [Authoring Verbs](authoring-verbs.md#the-worlds).
-- **Native verbs & embedding.** Beside uploaded components, a `DeployedVerb` may be backed by a
-  **host Rust function** — a
-  TCB verb the embedding application registers through `HostBuilder`, resolved/composed/run-as-caller
-  exactly like any verb (it consumes no fuel; it's trusted). This is how a platform exposes its own
-  privileged primitives (an indexed cross-user query, a media transform) as composable verbs that
-  untrusted uploads may call but not bypass. See [Embed restactd in a Rust app](building-applications.md).
+  `llm` have their own worlds. The host binds the superset world, but Wasmtime links only
+  the imports each verb declares. A verb that omits a gated interface cannot use it.
+  See [`wit/`](../wit/) and [Authoring Verbs](authoring-verbs.md#the-worlds).
+- **Native verbs & embedding.** A `DeployedVerb` can also be a trusted Rust function
+  registered by the embedding application through `HostBuilder`. Native verbs follow the same
+  resolution, composition and caller identity rules. They run as trusted host code and consume
+  no fuel. A platform can expose a privileged operation, such as an indexed cross-user query
+  or a media transform, through a verb that untrusted uploads can call but cannot bypass.
+  See [Embed restactd in a Rust app](building-applications.md).
 - **Object-data capability.** The `object` interface (`get`/`set` on the bound object's declared
   data properties) is ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
   `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /act/<obj>`) is the same
   data viewed as the object's representation.
-- **Resource limits (the triad).** Epoch interruption (wall-clock → `504`; time a verb spends sleeping or waiting on a WASI clock counts), fuel (deterministic
-  CPU → `429`), and a `ResourceLimiter` (memory → `507`; the limit is the total across all of a verb's linear memories, and tables are capped by their total element count). These are normative regardless of which
-  executor backend runs the verb.
+- **Resource limits.** Both executors must enforce the same limits. Epoch interruption
+  enforces the wall-clock deadline (`504`), including time asleep or waiting on a WASI clock.
+  Fuel limits CPU use deterministically (`429`). A `ResourceLimiter` caps memory (`507`)
+  across all of a verb's linear memories and limits tables by their total element count.
 - **Import allow-list.** At upload the host inspects the component's imports and refuses anything
   outside the world (e.g. a verb importing `wasi:sockets` is rejected `403 disallowed-import`).
-- **Script tiers (interpreted, not compiled).** A `text/javascript` upload is stored as the
-  verb's *source* and **interpreted** at invoke time by one trusted, shared QuickJS **runner**
-  component the host ships: the
-  host frames the stored script + request input into the runner's `invoke(payload)`, and the runner
-  bridges the host capabilities (`log`, `apiRoot`, `compose`, `obj.get`/`set`/`getAt`) to JS globals — so a JS
-  verb has the same behaviors, gating, and limits as a wasm verb. There is no per-upload compilation
-  (no compiler attack surface), and no second execution path: the runner is itself a component. A `text/x-python` upload is interpreted the same way by a shared monty runner component, with `log`, `api_root`, `compose`, `publish`, `obj`, `caller` and `llm` bridged to the matching imports.
+- **Script tiers.** The host stores a `text/javascript` upload as source. At invocation, it
+  passes the stored script and request input to `invoke(payload)` on the trusted, shared QuickJS
+  runner. The runner exposes host capabilities (`log`, `apiRoot`, `compose`, `obj.get`/`set`/`getAt`)
+  as JavaScript globals. The runner is itself a component, so scripts follow the same execution
+  path, capability checks and limits as WebAssembly verbs. Interpreting scripts avoids both
+  per-upload compilation and exposure to a script compiler. A shared monty runner interprets
+  `text/x-python` uploads the same way, mapping `log`, `api_root`, `compose`, `publish`, `obj`,
+  `caller` and `llm` to their matching imports.
 
 ### Composition
 
@@ -143,20 +143,19 @@ the tree). The host mediates every edge, deny-by-default:
 
 ### Identity: runs-as-caller
 
-A verb runs with the **caller's** principal. The invariant:
+By default, a verb runs as the **caller**. Its authority depends on all three factors.
 
 > A verb's effective authority = caller's permissions ∩ the verb's declared capabilities ∩ the
 > target's policy.
 
-Cost is charged to the caller. A verb may opt into running with its **owner's** subject-only
-authority instead (setuid-style, `?runs_as=owner`) — the execute check still runs against the real
-caller, billing stays the caller's, and it's the deliberate exception for a privileged primitive a
-platform exposes.
+A platform can expose a privileged operation by deploying a verb that runs with its
+**owner's** subject alone (setuid-style, `?runs_as=owner`). The host still checks the
+real caller's permission to execute the verb and charges the caller for the work.
 
 ## Storage
 
-The `Store` trait abstracts persistence. `RESTACT_DATA_DIR` selects the durable `FsStore`;
-without it the host uses the ephemeral `MemStore`.
+The `Store` trait abstracts persistence. Unless you configure PostgreSQL, setting
+`RESTACT_DATA_DIR` selects the durable `FsStore` and leaving it unset selects the ephemeral `MemStore`.
 
 The filesystem store's files live in `<data-dir>/store/`, the only part of the data directory an
 isolation worker opens. Files only the server process uses stay at the data-directory root:
@@ -193,7 +192,7 @@ below are relative to `store/` unless they say otherwise.
   `@shared/<def-path>` keys hold `shared`-scoped properties. An `objects.log` path index backs
   the ordered listing.
 
-Two data-plane enablers sit on this store:
+The data plane uses the store for both collection queries and binary values.
 
 - **The query primitive (collections).** An ordered (by a property value), prefix-scoped,
   predicate-filtered, keyset-paginated read that backs `GET /act` object listing and the native `query`
@@ -212,19 +211,19 @@ store (verified by `scripts/checkpoint-test.sh`).
 
 ## Executor abstraction & portability
 
-The host does not hard-wire in-process Wasmtime. The `Executor` seam (`executors.rs`) lets the
-*same* component run in-process (`wasm_exec.rs`) or under per-request process isolation
-(`process_exec.rs`, `RESTACT_ISOLATION=process`), with identical observable behavior — proven by
-running the full conformance suite against both backends. A verb's declared limits are normative regardless of backend.
+The `Executor` trait (`executors.rs`) lets the same component run in process (`wasm_exec.rs`)
+or in a separate worker per request (`process_exec.rs`, `RESTACT_ISOLATION=process`).
+Both backends must enforce the verb's declared limits. The full conformance suite runs
+against both to check that clients see the same behavior.
 
 > **Worker stdout is sacred.** On the `RESTACT_WORKER` subprocess path, only the response goes to
 > stdout; all diagnostics use stderr. See [Development → Conventions](development.md#conventions--constraints).
 
 ## Conformance & optionality
 
-The protocol is a **small mandatory core + independently-advertised optional features**. A host
-advertises what it supports in `service.features` of the discovery document; a client never
-assumes an unadvertised feature, and a verb may require a feature (the host returns `501` if it
-can't satisfy it). The [conformance suite](../conformance/) gates each check on the discovery
-document — so the same suite validates a thin stateless gateway and a full transactional world
-server.
+Every server implements the mandatory core. Each host lists the optional features it supports
+in `service.features` in its discovery document. Clients must check the list before relying
+on a feature. If a verb requires a feature the host cannot provide, the host returns `501`.
+
+The [conformance suite](../conformance/) uses discovery to select the optional checks.
+The same suite can test a stateless gateway or a server with full transaction support.

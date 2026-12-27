@@ -39,14 +39,18 @@ module `host/src/http_verb/` holds the host's side of that contract.
 
 ## Switches and the ceiling
 
-Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICATION`, both default on and both
-documented in docs/configuration.md. Boot reads them and the
-lists below into `EnvValues`, and the pure `config_from_values` returns `AppState.http_verbs`, which
-is `Some` exactly when the first switch is on; its `webhooks` member is `Some` when both are on and a
-secrets mount is open (it is built without seeing the store). On the in-memory store `serve.rs` then
-clears `webhooks` with one `warning:` line when the verification switch was left unset, and refuses boot only when
-the operator set it on (ADR-0161 D1). A bad value refuses boot and names the variable. The off state is the host
-as it was: the parameters are unknown and no config exists.
+Both `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICATION` default to on.
+They accept strict boolean values (see docs/configuration.md). At startup, the host reads
+these switches and the lists below into `EnvValues`. The pure function `config_from_values`
+returns `AppState.http_verbs`, which is `Some` exactly when the first switch is on.
+Its `webhooks` member is `Some` when both switches are on and the secrets mount is open.
+This step does not inspect the store.
+
+For an in-memory store, `serve.rs` then clears `webhooks` and logs one `warning:` if the
+operator left verification unset. If the operator explicitly enabled verification, the host
+refuses to start (ADR-0161 D1). Invalid values also prevent startup and the error names the
+variable. With HTTP handlers off, the host has no HTTP verb configuration and treats the
+parameters as unknown.
 
 - **The ceiling** starts as the draft's 14 reference names (the fields a webhook receiver reads:
   `accept`, `content-type`, `x-hub-signature-256` and the GitHub, Stripe, Slack and Standard
