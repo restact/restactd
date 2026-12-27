@@ -139,7 +139,7 @@ deploy them again.
 **From a release.** Download and verify the archive, then unpack it:
 
 ```sh
-VERSION=0.1.0-rc.2
+VERSION=0.1.0-rc.3
 base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-runners-v$VERSION.tar.gz
 curl -fLO $base/checksums.txt
