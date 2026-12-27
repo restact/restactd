@@ -51,6 +51,7 @@ const KEY_NAME: &str = "vault/github";
 const OTHER_KEY_NAME: &str = "vault/github-next";
 const ROUTE: &str = "hooks/acme:recv";
 const SLOW_ROUTE: &str = "hooks/slow:recv";
+const NOBODYS_NAME: &str = "vault/nobodys";
 /// A connector that names two secrets, the second one that nobody may use.
 const PAIR: &str = "ws/1/connectors/pair";
 
@@ -477,13 +478,14 @@ fn connector_calls(host: &Host, origin_port: u16, seen: &Mutex<Vec<String>>) {
 
     // One refusal among several secrets stops the call, whatever the others gave.
     let mut pair = connector(CREDENTIAL_NAME);
-    pair["secretRefs"] = json!([CREDENTIAL_NAME, "vault/nobodys"]).to_string().into();
-    let headers = json!({"x-api-key": "${secret:vault/stripe}", "x-second": "${secret:vault/nobodys}"});
+    pair["secretRefs"] = json!([CREDENTIAL_NAME, NOBODYS_NAME]).to_string().into();
+    let slot = |name: &str| format!("${{secret:{name}}}");
+    let headers = json!({"x-api-key": slot(CREDENTIAL_NAME), "x-second": slot(NOBODYS_NAME)});
     pair["splice"] = json!({ "headers": headers }).to_string().into();
     host.put("alice", PAIR, &pair);
     assert_eq!(refused("alice", PAIR), "secret-denied");
     let asked: Vec<Value> = host.asked().iter().map(|a| a["name"].clone()).collect();
-    assert_eq!(asked, [CREDENTIAL_NAME, "vault/nobodys"]);
+    assert_eq!(asked, [CREDENTIAL_NAME, NOBODYS_NAME]);
     assert!(seen.lock().unwrap().is_empty(), "the first secret's value went nowhere");
 }
 

@@ -363,7 +363,7 @@ model {
     restactd.host.management -> restactd.host.compile_cache "uses"
     restactd.host.management -> restactd.host.discovery "uses" #Minor
     restactd.host.management -> restactd.host.executors "uses" #Minor
-    restactd.host.management -> restactd.host.http_verb "uses" #Minor
+    restactd.host.management -> restactd.host.http_verb "uses"
     restactd.host.management -> restactd.host.lib "uses" #Minor
     restactd.host.management -> restactd.host.policy "uses" #Minor
     restactd.host.management -> restactd.host.registry "uses"
@@ -745,7 +745,6 @@ views {
         exclude restactd.host.lib -> restactd.host.wasm_exec
         exclude restactd.host.llm -> restactd.host.http_verb
         exclude restactd.host.llm -> restactd.host.wasm_exec
-        exclude restactd.host.management -> restactd.host.http_verb
         exclude restactd.host.principal_inflight -> restactd.host.http_verb
         exclude restactd.host.registrations -> restactd.host.invoke
         exclude restactd.host.registry -> restactd.host.wasm_exec
@@ -817,7 +816,6 @@ views {
         exclude restactd.host.http_verb -> restactd.host.auth
         exclude restactd.host.http_verb -> restactd.host.secrets
         exclude restactd.host.management -> restactd.host.executors
-        exclude restactd.host.management -> restactd.host.http_verb
         exclude restactd.host.management -> restactd.host.policy
         exclude restactd.host.policy -> restactd.host.auth
         exclude restactd.host.policy -> restactd.host.registry
@@ -993,6 +991,7 @@ views {
         include restactd.host.keyfile
         include restactd.host.llm
         include restactd.host.main
+        include restactd.host.management
         include restactd.host.secret_lookup
         include restactd.host.store
         include restactd.host.wasm_exec
@@ -1007,6 +1006,7 @@ views {
         exclude restactd.host.invoke -> restactd.host.delegation
         exclude restactd.host.invoke -> restactd.host.failure
         exclude restactd.host.invoke -> restactd.host.http_util
+        exclude restactd.host.invoke -> restactd.host.management
         exclude restactd.host.llm -> restactd.host.wasm_exec
         exclude restactd.host.secret_lookup -> restactd.host.store
         exclude restactd.host.secret_lookup -> restactd.host.wasm_exec

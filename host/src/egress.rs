@@ -4975,7 +4975,7 @@ mod tests {
         let err = crate::wasm_exec::with_request_deadline(over, || dispatch(&st, &cfg, &alice(), &req()))
             .expect_err("the request is over");
         assert_eq!(err.code, "unavailable");
-        assert!(err.detail.contains("rule deadline"), "{}", err.detail);
+        assert!(err.detail.contains("rule deadline"), "another rule refused the call");
         assert!(listener.requests().is_empty(), "nothing was sent");
     }
 
