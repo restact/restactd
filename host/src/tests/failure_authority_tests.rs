@@ -317,7 +317,7 @@ async fn deploy_verify_gated(st: &Arc<AppState>, owner: &str, route: &str) {
     let path = format!("ws/1/secrets/{}", ns());
     let verifiers = format!(r#"[{{"route":"{route}","owner":"{owner}"}}]"#);
     put_object(st, &token(owner), &path, json!({"verifiers": verifiers})).await;
-    let (status, text) = crate::tests::test_support::seal(st, Some(&token(owner)), &path, KEY).await;
+    let (status, text) = crate::tests::test_support::put_secret(st, Some(&token(owner)), &path, KEY).await;
     assert!(status.is_success(), "setup: the value is sealed: {status} {text}");
     let extra = format!("&http=true&request_headers=x-github-event&verify=github&verify_secret={path}&llm=deny");
     deploy_js(st, &token(owner), route, &extra, "function handle(i){ return {status: 200}; }").await;

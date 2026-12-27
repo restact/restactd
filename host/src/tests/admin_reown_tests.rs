@@ -807,7 +807,7 @@ async fn reown_skips_and_counts_secret_slots() {
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
-    let st = with_secrets(Arc::new(st), "ws/{ws}/secrets/{name}", Arc::new(backend));
+    let st = with_secrets(Arc::new(st), Arc::new(backend));
     let st = with_reown_policy(st, &["sub:op"]);
 
     let put =

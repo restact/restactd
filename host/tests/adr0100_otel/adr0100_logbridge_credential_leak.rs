@@ -328,7 +328,7 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
     // The mediated write (ADR-0087 D4): rotates the CANARY into the file
     // secrets backend. Never persisted as a plain object property.
     let auth = format!("Bearer {token}");
-    let (status, body) = crate::seal::seal(&host.base, "ws/1/secrets/key", canary, &[("Authorization", &auth)]);
+    let (status, body) = crate::secret::put_secret(&host.base, "ws/1/secrets/key", canary, &[("Authorization", &auth)]);
     assert!((200..300).contains(&status), "the value write must succeed: {status} {body}");
 
     let (status, body) = host.demo_egress(&token, "ws/1/connectors/api", "/canary", "GET");

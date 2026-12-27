@@ -42,6 +42,18 @@ pub(crate) struct Vault {
 }
 
 impl Vault {
+    /// Holds each value as version `"1"`, for a test that plants the record too (see [`planted`]).
+    pub(crate) fn holding(values: &[(&str, &str)]) -> Arc<Self> {
+        let vault = Arc::new(Self::default());
+        values.iter().for_each(|(name, value)| vault.hold(name, "1", value.as_bytes()));
+        vault
+    }
+    /// Has `bytes`, UTF-8 or not, be the value kept as `version` of `name`. No call is counted.
+    pub(crate) fn hold(&self, name: &str, version: &str, bytes: &[u8]) {
+        let mut held = self.held.lock().unwrap();
+        held.retain(|(n, v, _)| (n.as_str(), v.as_str()) != (name, version));
+        held.push((name.into(), version.into(), bytes.to_vec()));
+    }
     pub(crate) fn on(&self, hook: impl Fn(&str, &str, &str) -> Act + Send + Sync + 'static) {
         *self.hook.lock().unwrap() = Some(Arc::new(hook));
     }
@@ -242,6 +254,16 @@ pub(crate) fn attrs(r: &Rig, path: &str) -> Attrs {
 
 pub(crate) fn record(r: &Rig, name: &str) -> Attrs {
     attrs(r, &record_key(name))
+}
+
+/// A secret's record as version `"1"`, owner-only, that `connectors` may use. A test that plants it puts it at
+/// [`record_key`] and gives the vault the value ([`Vault::holding`]).
+pub(crate) fn planted(owner: &str, connectors: &[&str]) -> Attrs {
+    let own = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+    [("$owner", json!(owner)), ("$policy", json!(own)), ("version", json!("1")), ("connectors", json!(connectors))]
+        .into_iter()
+        .map(|(name, v)| (name.to_string(), v))
+        .collect()
 }
 
 /// The version in service, as the record names it.

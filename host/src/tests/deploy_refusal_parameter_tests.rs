@@ -16,7 +16,7 @@ use crate::store::{MemStore, Store};
 use crate::tests::grants_tests::{token, uniq, SECRET};
 use crate::tests::link_at_deploy_tests::verb_component;
 use crate::tests::sec_principal_tests::{build, Cfg};
-use crate::tests::test_support::seal;
+use crate::tests::test_support::put_secret;
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
 /// Stands for the case's own object path, in a request and in its expected detail.
@@ -381,7 +381,7 @@ async fn set_up(st: &Arc<AppState>, label: &str, setup: Setup, route: &str) {
             let listed = json!([{"route": format!("{route}:v"), "owner": "alice"}]).to_string();
             let record = json!({ "verifiers": listed }).to_string().into_bytes();
             setup_step(st, label, "PUT", &format!("/act/{secret}"), record).await;
-            let (status, text) = seal(st, Some(&token("alice")), &secret, &"k".repeat(32)).await;
+            let (status, text) = put_secret(st, Some(&token("alice")), &secret, &"k".repeat(32)).await;
             assert!(status.is_success(), "setup: the secret is written: {status} {text}");
             let q = format!("kind=action&exec=public&http=true&verify=github&verify_secret={secret}&runs_as=owner");
             setup_step(st, label, "POST", &deploy(&q), verb_component("")).await;

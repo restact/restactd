@@ -57,7 +57,7 @@ fn put_json(base: &str, tok: &str, path: &str, body: &serde_json::Value) {
 }
 
 fn seal_value(base: &str, tok: &str, path: &str, value: &str) {
-    let (status, body) = crate::seal::seal(base, path, value, &[("Authorization", &format!("Bearer {tok}"))]);
+    let (status, body) = crate::secret::put_secret(base, path, value, &[("Authorization", &format!("Bearer {tok}"))]);
     assert!((200..300).contains(&status), "harness: value write at {path} refused ({status}): {body}");
 }
 

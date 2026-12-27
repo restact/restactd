@@ -34,7 +34,7 @@ use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::{FsStore, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{token, token_with, uniq, SECRET};
-use crate::tests::test_support::seal;
+use crate::tests::test_support::put_secret;
 use crate::wasm_exec::WasmtimeExecutor;
 use crate::webhook_replay::{ReplayCaps, ReplayConfig, SystemClock};
 
@@ -485,7 +485,7 @@ async fn write_ref(st: &Arc<AppState>, who: &str, path: &str, value: &str, verif
         let r = send(st, "PUT", &format!("/act/{path}"), Some(&token(who)), "application/json", body, &[]).await;
         assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
     }
-    let (status, text) = seal(st, Some(&token(who)), path, value).await;
+    let (status, text) = put_secret(st, Some(&token(who)), path, value).await;
     assert!(status.is_success(), "setup: the value is written: {status} {text}");
 }
 

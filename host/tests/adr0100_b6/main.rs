@@ -11,8 +11,8 @@ pub(crate) mod drained;
 pub(crate) mod kill_on_drop;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
-#[path = "../common/seal.rs"]
-pub(crate) mod seal;
+#[path = "../common/secret.rs"]
+pub(crate) mod secret;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 #[path = "../common/site_pin.rs"]

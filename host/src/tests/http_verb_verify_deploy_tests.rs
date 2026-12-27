@@ -27,7 +27,7 @@ use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::Store;
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
-use crate::tests::test_support::seal;
+use crate::tests::test_support::put_secret;
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
 const NOT_BOUND_PREFIX: &str = "secret-not-bound";
@@ -234,7 +234,7 @@ async fn put_ref(st: &Arc<AppState>, who: Option<&str>, value: &str, verifiers: 
         let r = send(st, "PUT", &format!("/act/{path}"), tok.as_deref(), "application/json", body).await;
         assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
     }
-    let (status, text) = seal(st, tok.as_deref(), &path, value).await;
+    let (status, text) = put_secret(st, tok.as_deref(), &path, value).await;
     assert!(status.is_success(), "setup: the value is written: {status} {text}");
     path
 }
@@ -657,7 +657,7 @@ async fn a_listing_the_reference_does_not_store_lists_no_route() {
         assert_eq!(set.status, StatusCode::NO_CONTENT, "[{}] setup: {}", be.name, set.text);
 
         let reference = format!("{folder}/{}", uniq("k"));
-        let (status, text) = seal(&st, Some(&tok), &reference, GOOD_VALUE).await;
+        let (status, text) = put_secret(&st, Some(&tok), &reference, GOOD_VALUE).await;
         assert!(status.is_success(), "[{}] setup: {status} {text}", be.name);
         for from in ["default", "ancestor"] {
             if from == "ancestor" {

@@ -695,7 +695,7 @@ pub(crate) fn birth_policy_refusal(raw: Option<&str>) -> Option<String> {
 /// `$update_time` system-field format (draft §Representations). Dependency-
 /// free: the host has no date/time crate in its default dependency tree (the
 /// `postgres`/`openbao` precedent — this feature must not tax a build that
-/// never configures a mount), so the calendar is `crate::civil`, not a crate for
+/// never configures a backend), so the calendar is `crate::civil`, not a crate for
 /// two output-only fields.
 ///
 /// The rendering is fixed-width: an instant past 9999-12-31T23:59:59Z (a
@@ -742,65 +742,50 @@ pub(crate) mod conformance {
         delete_then_meta_is_absent(backend);
         resolve_returns_last_put_bytes(backend);
         delete_of_absent_key_is_idempotent(backend);
+        a_value_is_kept_by_name_and_version(backend);
+        a_purge_removes_what_it_names_and_no_more(backend);
         ping_succeeds_on_a_healthy_backend(backend);
     }
 
-    fn put_meta_delete_round_trip(backend: &dyn SecretsBackend) {
-        let key = "conformance/round-trip";
-        assert!(backend.meta(key).unwrap().is_none(), "unwritten key must have no meta");
-        let put_meta = backend.put(key, b"first-value").unwrap();
-        assert_eq!(put_meta.version, 1);
-        let read_meta = backend.meta(key).unwrap().expect("meta after put");
-        assert_eq!(read_meta.version, 1);
-        assert_eq!(read_meta.created_at_unix, put_meta.created_at_unix);
-        backend.delete(key).unwrap();
-        assert!(backend.meta(key).unwrap().is_none(), "meta after delete must be absent");
-    }
-
-    fn version_monotonicity_across_rotation(backend: &dyn SecretsBackend) {
-        let key = "conformance/rotation";
-        let v1 = backend.put(key, b"v1").unwrap();
-        assert_eq!(v1.version, 1);
-        let v2 = backend.put(key, b"v2").unwrap();
-        assert_eq!(v2.version, 2, "a rotate must bump the version");
-        assert_eq!(v2.created_at_unix, v1.created_at_unix, "created_at is birth-only");
-        let v3 = backend.put(key, b"v3").unwrap();
-        assert_eq!(v3.version, 3, "version keeps monotonically increasing");
-        backend.delete(key).unwrap();
-    }
-
-    fn delete_then_meta_is_absent(backend: &dyn SecretsBackend) {
-        let key = "conformance/delete-then-meta";
-        backend.put(key, b"value").unwrap();
-        assert!(backend.meta(key).unwrap().is_some());
-        backend.delete(key).unwrap();
-        assert!(backend.meta(key).unwrap().is_none());
-    }
-
-    fn resolve_returns_last_put_bytes(backend: &dyn SecretsBackend) {
-        let key = "conformance/resolve";
-        assert!(backend.resolve(key, "1").unwrap().is_none(), "resolve of an unwritten key");
-        let first = backend.put(key, b"alpha").unwrap().version.to_string();
-        let resolved = backend.resolve(key, &first).unwrap().expect("resolve after put");
-        assert_eq!(&resolved[..], b"alpha");
-        let second = backend.put(key, b"beta").unwrap().version.to_string();
-        let resolved = backend.resolve(key, &second).unwrap().expect("resolve after rotate");
-        assert_eq!(&resolved[..], b"beta", "resolve must return the LAST put's bytes");
-        // Never the current value under a version it does not have.
-        for other in ["", "0", "3", "02", "+2", " 2", "latest"] {
-            assert!(backend.resolve(key, other).unwrap().is_none(), "no value has version {other:?}");
+    fn a_value_is_kept_by_name_and_version(backend: &dyn SecretsBackend) {
+        let key = "conformance/versions";
+        let at = |version: &str| backend.resolve(key, version).unwrap().map(|v| v.to_vec());
+        assert_eq!(at("aa"), None, "nothing is stored yet");
+        backend.put(key, "aa", b"alpha").unwrap();
+        backend.put(key, "bb", b"beta").unwrap();
+        assert_eq!((at("aa"), at("bb")), (Some(b"alpha".to_vec()), Some(b"beta".to_vec())));
+        // Never the value of another version, name or deeper name.
+        for other in ["", "0", "1", "a", "aab", "AA", " aa", "latest"] {
+            assert_eq!(at(other), None, "no value has version {other:?}");
         }
-        assert_ne!(backend.resolve(key, &first).unwrap().as_deref().map(Vec::as_slice), Some(&b"beta"[..]));
-        backend.delete(key).unwrap();
-        assert!(backend.resolve(key, &second).unwrap().is_none(), "resolve after delete");
+        for name in ["conformance", "conformance/versions/aa", "conformance/version", "conformance/versionsx"] {
+            assert!(backend.resolve(name, "aa").unwrap().is_none(), "{name:?} holds nothing");
+        }
+        backend.delete(key, "aa").unwrap();
+        assert_eq!((at("aa"), at("bb")), (None, Some(b"beta".to_vec())), "a delete takes one version");
+        backend.delete(key, "bb").unwrap();
+        assert_eq!(at("bb"), None);
+    }
+
+    fn a_purge_removes_what_it_names_and_no_more(backend: &dyn SecretsBackend) {
+        for name in ["conformance/purge/a", "conformance/purge/b"] {
+            backend.put(name, "11", b"one").unwrap();
+            backend.put(name, "22", b"two").unwrap();
+        }
+        let named = |n: &str, v: &str| (format!("conformance/purge/{n}"), v.to_string());
+        backend.purge(&[named("a", "11"), named("b", "22"), named("a", "never")]).unwrap();
+        let held = |n: &str, v: &str| backend.resolve(&named(n, v).0, v).unwrap().is_some();
+        assert_eq!([held("a", "11"), held("a", "22"), held("b", "11"), held("b", "22")], [false, true, true, false]);
+        backend.purge(&[named("a", "22"), named("b", "11")]).unwrap();
+        assert!(!held("a", "22") && !held("b", "11"));
     }
 
     fn delete_of_absent_key_is_idempotent(backend: &dyn SecretsBackend) {
         let key = "conformance/never-existed";
         // Deleting a key that was never put must succeed silently (R5: a crashed
         // half-delete can complete on retry).
-        backend.delete(key).unwrap();
-        backend.delete(key).unwrap();
+        backend.delete(key, "aa").unwrap();
+        backend.delete(key, "aa").unwrap();
     }
 
     fn ping_succeeds_on_a_healthy_backend(backend: &dyn SecretsBackend) {
@@ -887,10 +872,10 @@ mod tests {
         let (_dir, path) = scratch_path();
         {
             let backend = FileSecretsBackend::open(&path).unwrap();
-            backend.put("k", b"v1").unwrap();
+            backend.put("k", "aa", b"v1").unwrap();
         }
         let backend2 = FileSecretsBackend::open(&path).unwrap();
-        let resolved = backend2.resolve("k", "1").unwrap().unwrap();
+        let resolved = backend2.resolve("k", "aa").unwrap().unwrap();
         assert_eq!(&resolved[..], b"v1");
     }
 
@@ -901,53 +886,56 @@ mod tests {
         conformance::run(&backend);
     }
 
+    /// A file an earlier version wrote opens, its values are out of reach, and it keeps them (ADR-0087).
+    #[test]
+    fn a_file_of_an_earlier_version_opens_and_its_values_serve_nothing() {
+        let (_dir, path) = scratch_path();
+        let old = r#"{"ws/1/secrets/key":{"version":3,"created_at_unix":1,"updated_at_unix":2,"value_b64":"b2xk"}}"#;
+        write_atomic_secure(&path, old.as_bytes()).unwrap();
+        let backend = FileSecretsBackend::open(&path).unwrap();
+        backend.ping().unwrap();
+        for version in ["3", "", "1"] {
+            assert!(backend.resolve("ws/1/secrets/key", version).unwrap().is_none(), "version {version:?}");
+        }
+        backend.put("ws/1/secrets/key", "aa", b"new").unwrap();
+        backend.delete("ws/1/secrets/key", "aa").unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("b2xk"), "nothing removes the old value by itself");
+    }
+
     // --- D3 selection matrix (pure decision, no process::exit) ---
 
     #[test]
-    fn decide_is_off_when_both_env_vars_are_unset() {
-        assert_eq!(decide(None, None, false), Selection::Off);
-        assert_eq!(decide(None, None, true), Selection::Off);
-    }
-
-    #[test]
-    fn decide_is_fatal_when_exactly_one_env_var_is_set() {
-        assert_eq!(decide(Some("file:/tmp/x.json"), None, false), Selection::FatalPartialConfig);
-        assert_eq!(decide(None, Some("ws/{ws}/secrets/{name}"), false), Selection::FatalPartialConfig);
+    fn decide_is_off_without_a_url() {
+        assert_eq!((decide(None, false), decide(None, true)), (Selection::Off, Selection::Off));
     }
 
     #[test]
     fn decide_selects_the_file_backend_for_a_file_scheme_url() {
         assert_eq!(
-            decide(Some("file:/var/lib/secrets.json"), Some("ws/{ws}/secrets/{name}"), false),
+            decide(Some("file:/var/lib/secrets.json"), false),
             Selection::File("/var/lib/secrets.json".to_string())
         );
         // The two-slash form also strips cleanly.
         assert_eq!(
-            decide(Some("file:///var/lib/secrets.json"), Some("ws/{ws}/secrets/{name}"), false),
+            decide(Some("file:///var/lib/secrets.json"), false),
             Selection::File("/var/lib/secrets.json".to_string())
         );
     }
 
     #[test]
     fn decide_is_fatal_for_an_http_scheme_url_when_openbao_is_not_compiled() {
-        assert_eq!(
-            decide(Some("https://vault.internal"), Some("ws/{ws}/secrets/{name}"), false),
-            Selection::FatalOpenBaoNotCompiled
-        );
-        assert_eq!(
-            decide(Some("http://127.0.0.1:8200"), Some("ws/{ws}/secrets/{name}"), false),
-            Selection::FatalOpenBaoNotCompiled
-        );
+        assert_eq!(decide(Some("https://vault.internal"), false), Selection::FatalOpenBaoNotCompiled);
+        assert_eq!(decide(Some("http://127.0.0.1:8200"), false), Selection::FatalOpenBaoNotCompiled);
     }
 
     #[test]
     fn decide_selects_openbao_for_an_http_scheme_url_when_the_feature_is_compiled() {
         assert_eq!(
-            decide(Some("https://vault.internal/secret"), Some("ws/{ws}/secrets/{name}"), true),
+            decide(Some("https://vault.internal/secret"), true),
             Selection::OpenBao("https://vault.internal/secret".to_string())
         );
         assert_eq!(
-            decide(Some("http://127.0.0.1:8200/secret"), Some("ws/{ws}/secrets/{name}"), true),
+            decide(Some("http://127.0.0.1:8200/secret"), true),
             Selection::OpenBao("http://127.0.0.1:8200/secret".to_string())
         );
     }
@@ -955,79 +943,9 @@ mod tests {
     #[test]
     fn decide_is_fatal_for_an_unrecognized_scheme() {
         assert_eq!(
-            decide(Some("s3://bucket/key"), Some("ws/{ws}/secrets/{name}"), false),
+            decide(Some("s3://bucket/key"), false),
             Selection::FatalUnknownScheme("s3://bucket/key".to_string())
         );
-    }
-
-    // ---- ADR-0087 D4-D8 (tranche c): the mediated mount's pure/standalone pieces ----
-
-    #[test]
-    fn secrets_mount_pattern_is_both_or_neither() {
-        // Pure: no process-environment mutation (restact#1030), so it cannot race a spawned
-        // host or another test.
-        let m = "ws/{ws}/secrets/{name}";
-        assert_eq!(secrets_mount_pattern(None, None), None, "both unset");
-        assert_eq!(secrets_mount_pattern(Some("file:/tmp/x.json"), None), None, "url only (partial)");
-        assert_eq!(secrets_mount_pattern(None, Some(m)), None, "mount only (partial)");
-        assert_eq!(secrets_mount_pattern(Some("file:/tmp/x.json"), Some(m)), Some(m.to_string()), "both set");
-    }
-
-    #[test]
-    fn below_mount_is_a_proper_prefix_match() {
-        let two = "ws/{ws}/secrets/{group}/{name}";
-        for (pattern, path, want) in [
-            ("ws/{ws}/secrets/{name}", "ws/w1/secrets/one", false),
-            ("ws/{ws}/secrets/{name}", "ws/w1/secrets", false),
-            ("ws/{ws}/secrets/{name}", "ws/w1", false),
-            ("ws/{ws}/secrets/{name}", "ws", false),
-            ("ws/{ws}/secrets/{name}", "", false),
-            ("ws/{ws}/secrets/{name}", "ws/w1/secrets/one/deep", true),
-            ("ws/{ws}/secrets/{name}", "ws/w1/secrets/one/deep/er", true),
-            ("ws/{ws}/secrets/{name}", "ws/w1/Secrets/one/deep", false),
-            ("ws/{ws}/secrets/{name}", "WS/w1/secrets/one/deep", false),
-            ("ws/{ws}/secrets/{name}", "ws/w1/secret/one/deep", false),
-            (two, "ws/w1/secrets/one", false),
-            (two, "ws/w1/secrets/one/deep", false),
-            (two, "ws/w1/secrets/one/deep/er", true),
-            ("{name}", "top", false),
-            ("{name}", "a/b", true),
-            ("/", "a/b", false),
-        ] {
-            assert_eq!(below_mount(pattern, path), want, "{pattern} {path}");
-        }
-    }
-
-    #[test]
-    fn mount_matches_wildcards_one_segment_each() {
-        assert!(mount_matches("ws/{ws}/secrets/{name}", "ws/w1/secrets/stripe-key"));
-        // Segment count must match exactly — a mount names one object shape,
-        // never a subtree.
-        assert!(!mount_matches("ws/{ws}/secrets/{name}", "ws/w1/secrets"));
-        assert!(!mount_matches("ws/{ws}/secrets/{name}", "ws/w1/secrets/stripe-key/extra"));
-        // A literal segment must match literally.
-        assert!(!mount_matches("ws/{ws}/secrets/{name}", "app/w1/secrets/stripe-key"));
-        // A single-segment mount (`{name}` alone) matches a single-segment path.
-        assert!(mount_matches("{name}", "top-level-secret"));
-        assert!(!mount_matches("{name}", "a/b"));
-        // Empty/degenerate inputs never match (no segments on either side except
-        // both-empty, which — no mount pattern is ever the empty string in
-        // practice, but the function must not panic).
-        assert!(!mount_matches("ws/{ws}", ""));
-    }
-
-    #[test]
-    fn is_mount_reserved_member_gates_on_name_and_mount_match() {
-        let pat = Some("ws/{ws}/secrets/{name}");
-        assert!(is_mount_reserved_member(pat, "ws/w1/secrets/k", "value"));
-        assert!(is_mount_reserved_member(pat, "ws/w1/secrets/k", "version"));
-        // A non-reserved name is never caught, even under the mount.
-        assert!(!is_mount_reserved_member(pat, "ws/w1/secrets/k", "notes"));
-        // The mount pattern must actually match the path.
-        assert!(!is_mount_reserved_member(pat, "ws/w1/pages/k", "value"));
-        // No mount configured (`None`) → always false, byte-identical to before
-        // this ADR.
-        assert!(!is_mount_reserved_member(None, "ws/w1/secrets/k", "value"));
     }
 
     #[test]
@@ -1037,18 +955,14 @@ mod tests {
         assert_eq!(rec.read, vec!["owner".to_string()]);
         assert_eq!(rec.write, vec!["owner".to_string()]);
         assert_eq!(rec.delete, vec!["owner".to_string()]);
-        assert_eq!(
-            rec.inherit,
-            crate::store::Inherit::Off,
-            "D6.4: the stamp is UNMARKED — a reference governs only itself"
-        );
+        assert_eq!(rec.inherit, crate::store::Inherit::Off, "the policy is unmarked: a secret governs only itself");
     }
 
     #[test]
     fn birth_policy_refusal_admits_only_owner_only_records() {
         let ok = |p: &str| assert_eq!(birth_policy_refusal(Some(p)), None, "{p}");
         let no = |p: &str| assert!(birth_policy_refusal(Some(p)).is_some(), "{p}");
-        assert_eq!(birth_policy_refusal(None), None, "no own policy is the stamp's case");
+        assert_eq!(birth_policy_refusal(None), None, "no policy of its own: the record gets the birth policy");
         ok(&birth_policy_json());
         ok(r#"{"read":["owner"]}"#);
         ok(r#"{"read":["owner"],"write":["owner"]}"#);
@@ -1057,7 +971,6 @@ mod tests {
         no(r#"{"read":["owner","sub:bob"]}"#);
         no(r#"{"read":["owner","inherited"]}"#);
         no(r#"{"read":["owner"],"delete":["public"]}"#);
-        // Who may publish on the reference is not access to it.
         ok(r#"{"read":["owner"],"publish":["public"]}"#);
         ok(r#"{"read":["owner"],"list":["owner"]}"#);
         no(r#"{"read":["owner"],"list":["public"]}"#);

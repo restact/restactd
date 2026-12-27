@@ -379,7 +379,7 @@ impl HostProc {
     }
 
     fn seal(&self, path: &str, value: &str) -> (u16, String) {
-        crate::seal::seal(&self.base, path, value, &[])
+        crate::secret::put_secret(&self.base, path, value, &[])
     }
 
     fn delete(&self, path: &str) -> u16 {
@@ -1654,7 +1654,7 @@ fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_c
     // header whose value itself contains `principal=root outcome=ok` --
     // an attempt to forge a second record's tail inline in the principal
     // field.
-    let (status, _) = crate::seal::seal(
+    let (status, _) = crate::secret::put_secret(
         &host.base,
         "ws/w1/secrets/c7a-principal-key",
         "v",

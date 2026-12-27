@@ -13,7 +13,7 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::tests::ancestry_guard_tests::{state, tag, Cfg};
 use crate::tests::grants_tests::{backends, backends_own_db, token};
-use crate::tests::test_support::seal;
+use crate::tests::test_support::put_secret;
 
 async fn send(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, String) {
     let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
@@ -510,7 +510,7 @@ async fn write_rules_char_put_secrets_mount() {
             assert!(out.contains("'version' is mediation-owned"), "[{}] {out}", b.name);
         }
         assert!(absent(&st, &m).await, "[{}] the refused writes created no slot", b.name);
-        let (s, out) = seal(&st, Some(&token("alice")), &m, "s3cret").await;
+        let (s, out) = put_secret(&st, Some(&token("alice")), &m, "s3cret").await;
         assert!(s.is_success(), "[{}] {s} {out}", b.name);
         let stored = get_json(&st, &m).await;
         assert!(

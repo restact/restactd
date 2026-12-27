@@ -11,7 +11,7 @@
 use super::keys::{wrap_for_boot, KeyCache, KeyId, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
 use crate::quota::{ManualClock, QuotaClock};
 use crate::secrets::{InvalidatingBackend, SecretMeta, SecretsBackend};
-use crate::tests::test_support::seal;
+use crate::tests::test_support::put_secret;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -810,7 +810,7 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
     exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
     exec.set_secrets_backend(wired.clone());
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
-    let st = crate::tests::http_tests::with_secrets(st, MOUNT, wired);
+    let st = crate::tests::http_tests::with_secrets(st, wired);
     let tok = token("alice");
 
     let delete = || {
@@ -829,7 +829,7 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
         }
     };
 
-    let put1 = seal(&st, Some(&tok), REF, "first-key-0123456789abcdef").await.0;
+    let put1 = put_secret(&st, Some(&tok), REF, "first-key-0123456789abcdef").await.0;
     assert!(put1.is_success(), "setup: the mount accepted the write: {put1}");
     let k1 = cache.lookup(A, &id(REF)).await.expect("resolved");
     assert_eq!(bytes(&k1), b"first-key-0123456789abcdef");
@@ -837,7 +837,7 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
     let after_fill = counting.resolves.load(Ordering::SeqCst);
     assert_eq!(after_fill, 1, "the second lookup was served from the cache");
 
-    let put2 = seal(&st, Some(&tok), REF, "second-key-0123456789abcdef").await.0;
+    let put2 = put_secret(&st, Some(&tok), REF, "second-key-0123456789abcdef").await.0;
     assert!(put2.is_success(), "setup: the rotation was accepted: {put2}");
     let k2 = cache.lookup(A, &at(REF, "2")).await.expect("resolved");
     assert_eq!(counting.resolves.load(Ordering::SeqCst), 2, "the mount's value write dropped the entry");

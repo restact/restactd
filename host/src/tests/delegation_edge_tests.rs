@@ -39,7 +39,7 @@ use crate::policy::Policy;
 use crate::store::{now_unix, GrantActor, Store};
 use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{backends, call, code, create, stored, token, token_with, uniq, Resp, SECRET};
-use crate::tests::test_support::seal;
+use crate::tests::test_support::put_secret;
 use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 // ---- state ------------------------------------------------------------------
@@ -1591,7 +1591,7 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
 
         // Control first: the user's own bearer types the value; the backend is hit once.
         let own = format!("/act/ws/{}/secrets/own-key", uniq("w"));
-        let (status, text) = seal(&st, Some(&token(&alice)), &own, "typed-by-the-user").await;
+        let (status, text) = put_secret(&st, Some(&token(&alice)), &own, "typed-by-the-user").await;
         assert!(status.is_success(), "[{n}] control: {status} {text}");
         assert_eq!(sb.puts.load(Ordering::SeqCst), 1, "[{n}] control reached the backend");
         let before = sb.puts.load(Ordering::SeqCst);
@@ -1604,7 +1604,7 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
             r.text
         );
 
-        let (status, text) = seal(&st, Some(&dt), &slot, "sk_live_PLANTED").await;
+        let (status, text) = put_secret(&st, Some(&dt), &slot, "sk_live_PLANTED").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "[{n}] delegated value write: {text}");
         assert!(text.contains("\"delegation-bound\""), "[{n}] delegated value write: {text}");
         assert!(!text.contains("sk_live_PLANTED"), "[{n}] the value is never echoed");

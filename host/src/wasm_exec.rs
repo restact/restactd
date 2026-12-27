@@ -10146,7 +10146,6 @@ mod llm_call_site_tests {
 
     const CONN: &str = "ws/1/connectors/anthropic";
     const SECRET: &str = "ws/1/secrets/key";
-    const MOUNT: &str = "ws/{ws}/secrets/{name}";
     const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
     const CREDENTIAL: &str = "sk-ant-call-site-test-credential-0123456789";
 
@@ -10216,41 +10215,12 @@ mod llm_call_site_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
 
-    struct FakeSecretsBackend {
-        key: String,
-        value: Vec<u8>,
-    }
-    impl crate::secrets::SecretsBackend for FakeSecretsBackend {
-        fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-            unreachable!("these tests never write a secret")
-        }
-        fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-            Ok(None)
-        }
-        fn delete(&self, _key: &str) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn resolve(&self, key: &str, version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            if key == self.key && version == "1" {
-                Ok(Some(zeroize::Zeroizing::new(self.value.clone())))
-            } else {
-                Ok(None)
-            }
-        }
-        fn ping(&self) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn label(&self) -> &'static str {
-            "fake(wasm_exec-llm-call-site-test)"
-        }
-    }
-
     fn alice() -> Principal {
         Principal { subject: Some("alice".into()), ..Default::default() }
     }
 
     /// A REAL, fully-wired executor: a valid D2 `llm` connector + its bound
-    /// secret seeded, egress config + secrets mount/backend set — the SAME
+    /// secret seeded, egress config + secrets backend set — the SAME
     /// seams `llm.rs`'s own suite and `egress.rs`'s own suite use.
     fn executor_with(port: u16) -> Arc<WasmtimeExecutor> {
         let destination = format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#);
@@ -10267,11 +10237,6 @@ mod llm_call_site_tests {
         );
         let budget_path = "ws/1/budgets/default".to_string();
         connector.insert("budget".to_string(), serde_json::Value::from(budget_path.clone()));
-        let mut secret = BTreeMap::new();
-        secret.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-        secret.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
-        secret.insert("version".to_string(), serde_json::Value::from("1"));
-        secret.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{CONN}"]"#)));
 
         // The real `resolve_budget` reads
         // PAST presence into the named root's own `<budget>/state` — this
@@ -10289,7 +10254,8 @@ mod llm_call_site_tests {
 
         let store = Arc::new(MemStore::new());
         store.put_attrs(CONN, &connector).expect("seed connector");
-        store.put_attrs(SECRET, &secret).expect("seed secret");
+        let secret = crate::tests::secrets_rig::planted("alice", &[CONN]);
+        store.put_attrs(&secret_records::record_key(SECRET), &secret).expect("seed secret");
         store.put_attrs(&format!("{budget_path}/state"), &budget_state).expect("seed budget state");
         let mut exec = WasmtimeExecutor::new(store).expect("build executor");
         exec.set_egress_config(Arc::new(EgressConfig {
@@ -10300,11 +10266,7 @@ mod llm_call_site_tests {
             inflight: tokio::sync::Semaphore::new(8),
             force_tls_for_test: false,
         }));
-        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-        exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
-            key: SECRET.to_string(),
-            value: CREDENTIAL.as_bytes().to_vec(),
-        }));
+        exec.set_secrets_backend(crate::tests::secrets_rig::Vault::holding(&[(SECRET, CREDENTIAL)]));
         Arc::new(exec)
     }
 

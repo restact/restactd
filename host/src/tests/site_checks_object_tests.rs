@@ -731,7 +731,8 @@ async fn an_object_under_a_secrets_mount_is_judged_and_the_secret_is_in_nothing_
     let (site, vault) = with_vault(b, store.clone());
     let r = req(&site, "PUT", "/act/vault/db", &[], Some(json!({"note": "n"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-    let (status, text) = crate::tests::test_support::seal(&site.st, Some(&token("alice")), "vault/db", SEALED).await;
+    let (status, text) =
+        crate::tests::test_support::put_secret(&site.st, Some(&token("alice")), "vault/db", SEALED).await;
     assert!(status.is_success(), "seal: {status}");
     assert!(!text.to_string().contains(SEALED), "the seal answer holds the secret");
     assert!(vault.0.lock().unwrap().values().any(|v| v == SEALED.as_bytes()), "the secret is stored");
@@ -1021,7 +1022,7 @@ async fn seal_and_delete_call_no_hook() {
     let (site, _) = with_vault(b, Arc::new(MemStore::new()));
     put(&site, OBJ, members());
     assert_eq!(write_to(&site, "vault/db", &[], json!({"note": "n"})).await.status, StatusCode::CREATED);
-    let (status, _) = crate::tests::test_support::seal(&site.st, Some(&token("alice")), "vault/db", SEALED).await;
+    let (status, _) = crate::tests::test_support::put_secret(&site.st, Some(&token("alice")), "vault/db", SEALED).await;
     assert!(status.is_success(), "seal: {status}");
     let r = req(&site, "DELETE", &format!("/act/{OBJ}"), &[], None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);

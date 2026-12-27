@@ -1157,8 +1157,8 @@ fn mounted(store: Arc<dyn Store>, backend: &Arc<CountingBackend>) -> Fx {
         e.set_secrets_mount_pattern(Some(SLOT_MOUNT.to_string()));
         e.set_secrets_backend(backend.clone());
     });
-    let st = crate::tests::http_tests::with_secrets(st, SLOT_MOUNT, backend.clone());
-    let imp = crate::tests::http_tests::with_secrets(imp, SLOT_MOUNT, backend.clone());
+    let st = crate::tests::http_tests::with_secrets(st, backend.clone());
+    let imp = crate::tests::http_tests::with_secrets(imp, backend.clone());
     Fx { st, imp, exec, fault, who, root }
 }
 

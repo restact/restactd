@@ -903,25 +903,24 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_key_is_absent_for_meta_resolve_and_delete_and_sends_no_request() {
+    fn a_refused_key_is_absent_for_resolve_and_delete_and_sends_no_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let b = open_test_backend(&base);
         let key = "ws/../x";
-        assert_eq!(b.put(key, b"v").unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(b.delete(key).is_ok());
-        assert!(b.meta(key).unwrap().is_none());
-        assert!(b.resolve(key, "1").unwrap().is_none());
+        assert_eq!(b.put(key, "aa", b"v").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(b.delete(key, "aa").is_ok());
+        assert!(b.resolve(key, "aa").unwrap().is_none());
         assert!(listener.accept().is_err(), "the adapter dialled the backend for a refused key");
     }
 
     #[test]
     fn a_refused_key_on_the_mock_server_behaves_the_same() {
         let b = mock_backend();
-        assert_eq!(b.put("ws/../x", b"v").unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(b.delete("ws/../x").is_ok());
-        assert!(b.meta("ws/../x").unwrap().is_none());
+        assert_eq!(b.put("ws/../x", "aa", b"v").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(b.delete("ws/../x", "aa").is_ok());
+        assert!(b.resolve("ws/../x", "aa").unwrap().is_none());
     }
 
     #[test]
@@ -982,24 +981,18 @@ mod tests {
         assert!(backend.ping().is_err());
     }
 
+    /// A KV version number starts again after a purge, so a value written under one version must not be found by a number
+    /// the engine gave it, nor a later secret of the name by an earlier version.
     #[test]
-    fn openbao_put_meta_resolve_delete_round_trip_against_the_mock_server() {
+    fn openbao_finds_a_value_by_its_own_version_only() {
         let backend = mock_backend();
-        assert!(backend.meta("k1").unwrap().is_none());
-        let m1 = backend.put("k1", b"hello").unwrap();
-        assert_eq!(m1.version, 1);
-        let resolved = backend.resolve("k1", "1").unwrap().unwrap();
-        assert_eq!(&resolved[..], b"hello");
-        let m2 = backend.put("k1", b"world").unwrap();
-        assert_eq!(m2.version, 2);
-        assert_eq!(m2.created_at_unix, m1.created_at_unix, "birth timestamp stable across rotation");
-        let resolved = backend.resolve("k1", "2").unwrap().unwrap();
-        assert_eq!(&resolved[..], b"world", "resolve returns the LAST put's bytes");
-        backend.delete("k1").unwrap();
-        assert!(backend.meta("k1").unwrap().is_none());
-        assert!(backend.resolve("k1", "2").unwrap().is_none());
-        // Idempotent.
-        backend.delete("k1").unwrap();
+        backend.put("k1", "aa", b"hello").unwrap();
+        backend.delete("k1", "aa").unwrap();
+        backend.put("k1", "bb", b"world").unwrap();
+        assert_eq!(&backend.resolve("k1", "bb").unwrap().unwrap()[..], b"world");
+        for version in ["aa", "1", ""] {
+            assert!(backend.resolve("k1", version).unwrap().is_none(), "version {version:?}");
+        }
     }
 
     #[test]
@@ -1159,9 +1152,7 @@ mod tests {
 
     /// A loopback stub that answers each accepted connection with the next
     /// `(status_line, body)` pair in `responses`, in order, forever repeating
-    /// the LAST one once the list is exhausted (covers `put()`'s two
-    /// sequential requests -- the POST, then `meta()`'s own GET read-back --
-    /// with a single stub server). No `Location` header is sent: `.redirects(0)`
+    /// the LAST one once the list is exhausted. No `Location` header is sent: `.redirects(0)`
     /// on the agent means it is never consulted, so its absence changes
     /// nothing about what is under test here (status-code handling, not
     /// redirect-following, which round 3 already covers).
@@ -1185,57 +1176,19 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// A metadata body shaped well enough for `meta()`'s parser to succeed --
-    /// used to prove a 3xx (or any refused status) is accepted ONLY because
-    /// nothing checks the status, never because the body was unparsable.
-    const VALID_METADATA_BODY: &str =
-        r#"{"data":{"current_version":1,"versions":{"1":{"created_time":"2024-01-01T00:00:00Z"}}}}"#;
-
-    fn open_test_backend(base: &str) -> OpenBaoSecretsBackend {
-        // `open()` reads the token file's contents synchronously before
-        // returning, so `dir` can be (and is) dropped at the end of this
-        // function -- the returned backend never touches the file again.
-        let dir = tempfile::tempdir().unwrap();
-        let token_path = write_test_token(dir.path(), "s.test-token\n");
-        OpenBaoSecretsBackend::open(&format!("{base}/secret"), &token_path).unwrap()
-    }
-
     #[test]
     fn openbao_put_refuses_a_non_200_status() {
-        // The POST gets the bad status (302); the SUBSEQUENT meta() read-back
-        // gets a normal 200 with a valid body. This isolates put()'s OWN
-        // status check on the POST response: a stub that answered 302 to
-        // BOTH requests would still make this test pass even with put()'s
-        // own check deleted, because meta()'s independent check would happen
-        // to catch the second (redirected) request instead -- a mutation
-        // attack on put()'s check alone must not survive that gap.
-        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", ""), ("HTTP/1.1 200 OK", VALID_METADATA_BODY)]);
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", "")]);
         let backend = open_test_backend(&base);
-        let result = backend.put("k", b"v");
-        assert!(
-            result.is_err(),
-            "a 302 on the write itself, even though a later read-back would succeed, must be \
-             refused, never silently accepted as success: {result:?}"
-        );
-    }
-
-    #[test]
-    fn openbao_meta_refuses_a_non_200_status() {
-        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", VALID_METADATA_BODY)]);
-        let backend = open_test_backend(&base);
-        let result = backend.meta("k");
-        assert!(
-            result.is_err(),
-            "a 302 on the metadata read, even with a well-formed body, must be refused, never \
-             silently accepted as success: {result:?}"
-        );
+        let result = backend.put("k", "aa", b"v");
+        assert!(result.is_err(), "a 302 on the write must be refused, never silently accepted as success: {result:?}");
     }
 
     #[test]
     fn openbao_delete_refuses_a_non_200_status() {
         let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", "")]);
         let backend = open_test_backend(&base);
-        let result = backend.delete("k");
+        let result = backend.delete("k", "aa");
         assert!(
             result.is_err(),
             "a 302 on delete must be refused as an error, never reported as a purge that never \
@@ -1252,7 +1205,7 @@ mod tests {
         for status_line in ["HTTP/1.1 301 Moved Permanently", "HTTP/1.1 308 Permanent Redirect"] {
             let base = start_sequenced_stub(vec![(status_line, "")]);
             let backend = open_test_backend(&base);
-            let result = backend.delete("k");
+            let result = backend.delete("k", "aa");
             assert!(
                 result.is_err(),
                 "delete must refuse {status_line} with an empty body, never report a purge \
@@ -1277,19 +1230,14 @@ mod tests {
     fn openbao_delete_accepts_a_204() {
         let base = start_sequenced_stub(vec![("HTTP/1.1 204 No Content", "")]);
         let backend = open_test_backend(&base);
-        assert!(backend.delete("k").is_ok(), "a 204 on delete is OpenBao's normal success shape");
+        assert!(backend.delete("k", "aa").is_ok(), "a 204 on delete is OpenBao's normal success shape");
     }
 
     #[test]
     fn openbao_put_accepts_a_204() {
-        // put() issues two requests in sequence: the POST (204, no body --
-        // OpenBao's normal write-success shape), then meta()'s own GET
-        // read-back (200, with a real metadata body) to build the returned
-        // `SecretMeta`.
-        let base =
-            start_sequenced_stub(vec![("HTTP/1.1 204 No Content", ""), ("HTTP/1.1 200 OK", VALID_METADATA_BODY)]);
+        let base = start_sequenced_stub(vec![("HTTP/1.1 204 No Content", "")]);
         let backend = open_test_backend(&base);
-        assert!(backend.put("k", b"v").is_ok(), "a 204 on put's write is OpenBao's normal success shape");
+        assert!(backend.put("k", "aa", b"v").is_ok(), "a 204 on put's write is OpenBao's normal success shape");
     }
 
     // --- opt-in: the real proof against a live OpenBao (docker-compose.openbao.yml) --

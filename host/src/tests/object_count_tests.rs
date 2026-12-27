@@ -45,7 +45,7 @@ use crate::store::{
 use crate::tests::anchored_definitions_tests::have_runner;
 use crate::tests::grants_tests::{token, uniq, SECRET};
 use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
-use crate::tests::test_support::seal_request;
+use crate::tests::test_support::put_secret_request;
 use crate::wasm_exec::WasmtimeExecutor;
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
@@ -266,7 +266,7 @@ async fn put_blob(st: &Arc<AppState>, who: &str, path: &str) -> R {
 }
 
 async fn put_secret(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    respond(st, seal_request(Some(&token(who)), path, "s3cret")).await
+    respond(st, put_secret_request(Some(&token(who)), path, "s3cret")).await
 }
 
 async fn delete(st: &Arc<AppState>, who: &str, path: &str) -> R {

@@ -2095,7 +2095,7 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
         other => panic!("expected the feature to configure, got {other:?}"),
     };
     let st = crate::tests::http_tests::with_egress(st, cfg);
-    let st = crate::tests::http_tests::with_secrets(st, "ws/{ws}/secrets/{name}", Arc::new(backend));
+    let st = crate::tests::http_tests::with_secrets(st, Arc::new(backend));
 
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let app = egress_probe_app(st, "ws/1/connectors/api");
