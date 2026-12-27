@@ -393,14 +393,17 @@ tombstone_cases() {
   has "[$p] alice's resume after the re-creation gets the live tail" T4-after "$out"
   lacks "[$p] ...but replays nothing from before the deletion" T1-secret "$out"
 
-  say "[$p] (8) an unmarked policy leaves no tombstone and cuts nothing"
+  say "[$p] (8) deleting an unmarked policy leaves the object's own mark, which cuts nothing below it"
   u="$p/tu"; ux="$p/tu/x"
   code "[$p] $u with an unmarked policy" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$u"
   code "[$p] child $ux" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$ux"
   e0="$(pubid "$AH" "$ux" U0)"; pub "$AH" "$ux" U1-kept >/dev/null
   code "[$p] alice deletes $u" 204 -H "$AH" -X DELETE "$B/act/$u"
   pub "$AH" "$ux" U2 >/dev/null
-  on_disk "@replay-floor/$u" && bad "[$p] an unmarked policy's deletion left a tombstone" || ok "[$p] no tombstone for an unmarked policy"
+  on_disk "@replay-floor/$u" && ok "[$p] the object's own mark is left as the tombstone" || bad "[$p] the deletion lifted the object's own mark"
+  code "[$p] $p/tn, which stores no policy and so no mark" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$p/tn"
+  code "[$p] alice deletes $p/tn" 204 -H "$AH" -X DELETE "$B/act/$p/tn"
+  on_disk "@replay-floor/$p/tn" && bad "[$p] an object without a mark left a tombstone" || ok "[$p] an object without a mark leaves none"
   out="$(sse "$AH" "$ux" "$e0" hdr)"
   has "[$p] its descendant's history replays" U1-kept "$out"
   [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a gap after an unmarked policy's deletion"

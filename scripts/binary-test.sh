@@ -215,6 +215,7 @@ script_matrix() {  # script_matrix <label> <js|py> [extra env...]
 
   # Stored values (alice owns them): at the cap, one over, a private pair, a JSON object, 12 MiB.
   code "$P PUT blob at the cap"      201 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$CAP" "$B/act/media/atcap"
+  code "$P anyone may read media/atcap" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["public"]}}' "$B/act/media/atcap"
   code "$P PUT blob one byte over"   201 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$((CAP+1))" "$B/act/media/over"
   code "$P PUT 12 MiB blob"          201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-12582912" "$B/act/media/big12"
   code "$P PUT random 3000 B blob"   201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/rand.bin" "$B/act/media/rand"
