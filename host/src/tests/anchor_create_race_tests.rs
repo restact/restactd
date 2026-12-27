@@ -65,6 +65,20 @@ impl Chan {
         self.asked.lock().unwrap().clear();
         while self.rx.lock().unwrap().try_recv().is_ok() {}
     }
+    /// Read events until one satisfies `want`, or the lock request `noted` is recorded.
+    pub(crate) fn until_noted(&self, what: &str, noted: Option<&str>, want: impl Fn(&Ev) -> bool) {
+        let deadline = std::time::Instant::now() + STEP;
+        while std::time::Instant::now() < deadline {
+            if noted.is_some_and(|n| self.asked.lock().unwrap().iter().any(|a| a == n)) {
+                return;
+            }
+            if self.rx.lock().unwrap().recv_timeout(Duration::from_millis(10)).is_ok_and(|e| want(&e)) {
+                return;
+            }
+        }
+        let asked = self.asked.lock().unwrap().clone();
+        panic!("nothing reported while waiting for {what}; locks asked for: {asked:?}")
+    }
     /// Read events until one satisfies `want`.
     pub(crate) fn until(&self, what: &str, want: impl Fn(&Ev) -> bool) -> Ev {
         let rx = self.rx.lock().unwrap();
@@ -253,7 +267,7 @@ pub(crate) fn nodes(tag: &str) -> Vec<Node> {
 }
 
 /// Every path below a root that a case with two writers locks.
-const LOCKED: [&str; 28] = [
+const LOCKED: [&str; 30] = [
     "o",
     "o/x",
     "o/x/d",
@@ -269,6 +283,8 @@ const LOCKED: [&str; 28] = [
     "x/m/d",
     "x/m",
     "a",
+    "a/f",
+    "a/f/n",
     "a/kid",
     "a/n",
     "a/n/kid",
@@ -596,7 +612,15 @@ impl Fx {
         assert_eq!(r, Out::Stored, "setup PUT {path}");
     }
     fn anchor(&self, path: &str) {
-        self.must_put(path, &format!(r#"{{"k":"v","$policy":{ANCHOR}}}"#));
+        let body = format!(r#"{{"k":"v","$policy":{ANCHOR}}}"#);
+        if self.st.policy_inheritance {
+            return self.must_put(path, &body);
+        }
+        // A host without folder rules refuses the marker on a write, so it is stored as one that had them left it.
+        let mut attrs: crate::store::Attrs = serde_json::from_str(&body).expect("attrs");
+        attrs.insert("$owner".to_string(), self.owner().into());
+        attrs.insert("$policy".to_string(), ANCHOR.into());
+        self.st.store.put_attrs(path, &attrs).expect("seed the marker");
     }
     pub(crate) fn answer(&self, (status, body): (StatusCode, String)) -> Out {
         if status.is_success() {

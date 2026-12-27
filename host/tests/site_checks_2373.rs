@@ -1346,7 +1346,8 @@ fn scenario_run(dir: &Path, case: &str, scenario: Scenario, isolated: bool) {
             let r = as_user(port, "bob", "GET", "/act/top/a:f", &[], "");
             assert_eq!(r.status, 200, "{}", r.body_text());
             assert_eq!(seen(), "kid/a:f bob\ntop/a:f bob\n", "the child is judged at its own address");
-            let r = as_user(port, "bob", "PUT", "/act/hk/one", &[], "{}");
+            let open = json!({"$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}}).to_string();
+            let r = as_user(port, "bob", "PUT", "/act/hk/one", &[], &open);
             assert_eq!(r.status, 201, "{}", r.body_text());
             assert!(seen().contains("hk/one:onCreate alice\n"), "the hook's check sees the registrant: {}", seen());
             // A hook a verb's own write fires runs beside that verb, so under isolation in the worker.

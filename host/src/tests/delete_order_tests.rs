@@ -289,7 +289,9 @@ impl Fx {
     /// An object of alice's with two verbs, each declaring one of its members.
     async fn fixture(&self) -> Object {
         let path = format!("{}/o", self.root);
-        self.put(&self.who.alice, &path, content()).await;
+        let mut body = content();
+        body["$policy"] = json!({"read": ["public"], "write": ["owner"], "delete": ["owner"]});
+        self.put(&self.who.alice, &path, body).await;
         let verbs = [(format!("{path}:first"), "secret"), (format!("{path}:second"), "other")];
         for (route, member) in &verbs {
             self.verb(route, member).await;
@@ -481,7 +483,10 @@ async fn a_failed_removal_of_the_second_verb_comes_after_the_row_removal() {
 /// Another principal writes the path again. No ancestry guard runs on these nodes, so the write creates the object,
 /// and a third caller's member set follows the declarations still stored.
 async fn assert_second_creation(n: &str, fx: &Fx, o: &Object, left: &[String]) {
-    let r = send(&fx.st, "PUT", &format!("/act/{}", enc(&o.path)), &fx.who.bob, body_json(&content())).await;
+    // The third caller reads the new object, which would be private without this.
+    let mut body = content();
+    body["$policy"] = json!({"read": ["public"]});
+    let r = send(&fx.st, "PUT", &format!("/act/{}", enc(&o.path)), &fx.who.bob, body_json(&body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] second creation by another principal: {}", r.text);
     let seen = fx.members(&o.path).await.expect("the new object is read");
     assert!(seen.iter().any(|m| m == "k"), "[{n}] premise: {seen:?}");
@@ -1041,7 +1046,7 @@ async fn an_object_created_again_is_deleted_by_the_rules_for_an_existing_object(
         let (fx, path, verbs) = absent_with_anchored(&b, "").await;
         // The ancestor-creation guard, as a server with authentication and strict binding sets it.
         let (guarded, _, _) = node_with(&fx.fault, |e| {
-            e.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(true, true, true));
+            e.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(true, true));
         });
         let uri = format!("/act/{}", enc(&path));
         let r = send(&guarded, "PUT", &uri, &fx.who.bob, body_json(&json!({"k": "w"}))).await;
@@ -1049,7 +1054,8 @@ async fn an_object_created_again_is_deleted_by_the_rules_for_an_existing_object(
         assert_eq!(r.json["restact_code"], json!("ancestor-claim"), "[{n}] {}", r.text);
         assert!(!fx.exists(&path), "[{n}] a refused create stores nothing");
         // A create under implicit binding, without the guard, leaves the object and the verbs with two owners.
-        let r = send(&fx.imp, "PUT", &uri, &fx.who.bob, body_json(&json!({"k": "w"}))).await;
+        let body = json!({"k": "w", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}});
+        let r = send(&fx.imp, "PUT", &uri, &fx.who.bob, body_json(&body)).await;
         assert!(r.status.is_success(), "[{n}] setup create: {} {}", r.status, r.text);
         for (who, tok) in [("alice", &fx.who.alice), ("bob", &fx.who.bob)] {
             let r = send(&guarded, "DELETE", &uri, tok, None).await;

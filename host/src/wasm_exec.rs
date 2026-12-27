@@ -508,7 +508,7 @@ pub(crate) struct ExecCtx {
     /// An isolation worker reads the same variable.
     trusted_authors: Option<crate::policy::TrustedAuthors>,
     /// The ancestor-creation guard (restact#292): computed once by the server from
-    /// `auth && (coupled binding || policy inheritance)` and handed to every isolation worker
+    /// the authentication and binding settings and handed to every isolation worker
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
     /// the signing secret nor the resolved binding mode. `Off` by default.
     ancestry_guard: crate::ancestry_guard::AncestryGuard,
@@ -2418,6 +2418,9 @@ fn persist_object_data_checked(
             // Every name is judged and no shared value is stored yet, so a refusal above commits none of them.
             // `deleted` is set once the row is gone; it is marked and `onDelete` fires once the locks are released.
             let (path, mode) = (&d.object_path, ctx.verb_delete_mode());
+            if !ctx.admit_delete(hold, path, &checked, principal)? {
+                return Ok(());
+            }
             ctx.object_delete_checked(path, principal, mode, checked, &mut |_| Ok(()), &mut deleted)?;
         } else if let Some((anchor, missing)) = &open {
             if !commit_instance(ctx, d, principal, hold, anchor.as_deref(), missing, fresh, &mut instance_change)? {
@@ -2657,7 +2660,7 @@ fn instance_gates(
     // member's own lists and `final` are `judge_at_commit`'s.
     // An unresolvable policy is a store fault, not a narrowing: failing
     // visibly commits nothing, where a silent drop would hide the corruption.
-    let stored = (!fresh.is_empty()).then(|| ctx.effective_object_policy(&d.object_path, fresh));
+    let stored = (!fresh.is_empty()).then(|| ctx.write_policy(&d.object_path, fresh, principal));
     if let Some(s) = &stored {
         s.require_resolved()?;
     }
@@ -2725,8 +2728,12 @@ fn commit_instance(
             );
             return Ok(true);
         }
-        // A verb writes no `$policy`, so every create is newly governed (ADR-0209).
-        if ctx.newly_governed(true, None, None) && !hold.admit(&d.object_path, anchor, missing, false, principal)? {
+        // A verb writes no `$policy`, so every create falls under what is above it (ADR-0209).
+        let governor = match anchor {
+            Some(anchor) => Some(anchor.to_string()),
+            None => ctx.exposing_folder(&d.object_path, principal.label() == "anonymous")?,
+        };
+        if !hold.admit(&d.object_path, governor.as_deref(), missing, false, principal)? {
             return Ok(false);
         }
         // The ancestor-creation guard, the race backstop for the call-time check.
@@ -3237,7 +3244,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // at this point is still the pre-fold reload (`incoming` is not
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
-                let effective = ctx.effective_object_policy(op, &merged);
+                let effective = ctx.write_policy(op, &merged, principal);
                 let (mut anchor, mut missing) = (None, Vec::new());
                 if let Err(e) = ctx
                     .write_path_refusal(op, &authz)
@@ -3391,20 +3398,25 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             .filter(|(_, s)| s.created && s.effective)
             .filter_map(|(p, _)| p.object_path.map(str::to_string))
             .collect();
-        for (path, _) in checked.iter().filter(|(_, c)| c.is_anchor()) {
-            if let Err(e) = ctx.refuse_delete_of_anchor_over_creates(path, principal, &created, &departing) {
+        for (path, guard) in checked.iter().filter_map(|(p, c)| c.guard().map(|g| (p, g))) {
+            if let Err(e) = ctx.refuse_delete_over_creates(guard, path, principal, &created, &departing) {
                 delete_failed.set(true);
                 return Err(e);
             }
         }
-        // Every key is asked for at once, so one second pass holds them all (ADR-0209). A verb writes no
-        // `$policy`, so every create is newly governed and none is a marked birth. A pass that stops here has
-        // recorded no boundary or tombstone, removed no verb and stored nothing.
+        // Every key, the deletes' too, is asked for at once, so one second pass holds them all (ADR-0209). A verb
+        // writes no `$policy`, so every create falls under what is above it and none is a marked birth. A pass that
+        // stops here has recorded no boundary or tombstone, removed no verb and stored nothing.
         let mut held = true;
         for (op, anchor, missing) in &born {
-            if ctx.newly_governed(true, None, None) {
-                held &= hold.admit(op, anchor.as_deref(), missing, false, principal)?;
-            }
+            let governor = match anchor {
+                Some(anchor) => Some(anchor.clone()),
+                None => ctx.exposing_folder(op, principal.label() == "anonymous")?,
+            };
+            held &= hold.admit(op, governor.as_deref(), missing, false, principal)?;
+        }
+        for (path, c) in &checked {
+            held &= ctx.admit_delete(hold, path, c, principal)?;
         }
         if !held {
             return Ok(());
@@ -3940,22 +3952,19 @@ impl HostState {
     }
 
     /// The invocation's view of `path` when it has a `set-bytes` staged for it: the bound object's
-    /// overlay, or (at `atomic-invocation`) a foreign buffer's. A pending creator stands in as the
-    /// owner, as every buffered read of a not-yet-committed object resolves it (ADR-0112 D5).
+    /// overlay, or (at `atomic-invocation`) a foreign buffer's.
     fn staged_blob_view(&self, path: &str) -> Option<crate::store::Attrs> {
         let d = self.data.as_ref()?;
-        let (mut attrs, pending_create) = if d.object_path == path {
-            d.wrote_instance.contains("$blob").then(|| (d.instance_attrs.clone(), d.pending_create))?
+        let (attrs, pending_create) = if d.object_path == path {
+            d.wrote_instance.contains("$blob").then_some((&d.instance_attrs, d.pending_create))?
         } else if self.atomic() {
             let b = d.foreign.get(path).filter(|b| b.wrote.contains("$blob"))?;
-            (b.attrs.clone(), b.pending_create)
+            (&b.attrs, b.pending_create)
         } else {
             return None;
         };
-        if pending_create && !attrs.contains_key("$owner") {
-            attrs.insert("$owner".to_string(), self.principal.label().into());
-        }
-        Some(attrs)
+        let judged = data::as_created(attrs, pending_create.then(|| self.principal.label()));
+        Some(judged.into_owned())
     }
 
     fn compose_invoke_inner(&mut self, verb: String, input: Vec<u8>) -> std::result::Result<Vec<u8>, InvocationError> {
@@ -4120,7 +4129,8 @@ impl HostState {
         }
         {
             let Some(d) = self.data.as_ref() else { return Ok(None) };
-            if !self.ctx.bound_read_allowed(&d.object_path, &d.instance_attrs, &self.principal, &name)? {
+            let (path, attrs, creating) = (&d.object_path, &d.instance_attrs, d.pending_create);
+            if !self.ctx.bound_read_allowed(path, attrs, &self.principal, &name, creating)? {
                 return Ok(None);
             }
         }
@@ -4314,12 +4324,18 @@ impl HostState {
         {
             return self.get_at_bound(&path, name);
         }
-        self.get_at_noted(&path, &name)
+        self.get_at_noted(&path, &name, false)
     }
 
     /// `get-at` past the bound object's buffer. A value from this definition's shared record is kept for the commit
-    /// to compare, through whichever object it was read (ADR-0020).
-    fn get_at_noted(&mut self, path: &str, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+    /// to compare, through whichever object it was read (ADR-0020). `creating`: `path` is the bound one and this call
+    /// has yet to store its object, so the gates see it as the call is creating it.
+    fn get_at_noted(
+        &mut self,
+        path: &str,
+        name: &str,
+        creating: bool,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
         // the same gates over the buffered view, as does an ancestor of the path.
@@ -4327,9 +4343,12 @@ impl HostState {
         let own = self.data.as_ref().map_or("", |d| d.def_path.as_str());
         let mut seen = None;
         let mut note = |home: &str, v: Option<&serde_json::Value>| seen = (home == own).then(|| v.cloned());
-        let found = match held.foreign.get(path) {
-            Some(buf) => {
-                let (attrs, pending) = (&buf.attrs, buf.pending_create);
+        let view = match held.foreign.get(path) {
+            Some(buf) => Some((&buf.attrs, buf.pending_create)),
+            None => self.data.as_ref().filter(|_| creating).map(|d| (&d.instance_attrs, true)),
+        };
+        let found = match view {
+            Some((attrs, pending)) => {
                 self.ctx.object_get_at_in(path, name, &self.principal, attrs, pending, held, &mut note)
             }
             None => self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note),
@@ -4345,7 +4364,7 @@ impl HostState {
     /// values (ADR-0080). Until the store holds an object this call created, `get`'s existence rule
     /// decides the unwritten instance names (restact#539), so an inherited member reads as `get` does and a swap
     /// on it cannot match before the object is stored. A `shared` name is the definition's state, not the
-    /// object's, so it is always a fresh read.
+    /// object's, so it is always a fresh read, gated until then by the object as this call is creating it.
     fn get_at_bound(
         &mut self,
         path: &str,
@@ -4356,13 +4375,12 @@ impl HostState {
             return self.get_value(name);
         }
         let shared = self.ctx.registry.resolve_property(path, &name).is_some_and(|r| r.is_shared());
-        if !shared
-            && d.pending_create
-            && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty()
-        {
+        let creating =
+            d.pending_create && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty();
+        if creating && !shared {
             return self.get_value(name);
         }
-        self.get_at_noted(path, &name)
+        self.get_at_noted(path, &name, creating)
     }
 
     /// Drop everything resolved for inherited members: a write this frame made to another object may have
@@ -4835,7 +4853,7 @@ impl HostState {
             };
             ctx.admit(AUTHORITY, &mut creation).map(drop)
         } else {
-            let effective = ctx.effective_object_policy(&path, &buf.stored);
+            let effective = ctx.write_policy(&path, &buf.stored, &self.principal);
             ctx.check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
                 .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
@@ -4984,7 +5002,7 @@ impl HostState {
         // D1 step 5: the authority a `set-at` of the name needs. A non-reader is answered as at
         // a free path, which for a removal is `not-found`.
         {
-            let effective = ctx.effective_object_policy(&path, &buf.stored);
+            let effective = ctx.write_policy(&path, &buf.stored, &self.principal);
             // The creation gate `buffer_foreign_set` runs at the call (ADR-0062 rule 5/ADR-0085): an
             // object with neither `$owner` nor `$policy` under a non-admitting anchor is refused here, as
             // `set-at` answers, rather than discarding the whole write set at the commit gate.
@@ -5539,7 +5557,10 @@ impl rest_act::plugin::object::Host for HostState {
             let hidden_existing = !own_shared
                 && !d.pending_create
                 && !d.stored_instance.is_empty()
-                && !this.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&this.principal);
+                && !this
+                    .ctx
+                    .write_policy(&d.object_path, &d.stored_instance, &this.principal)
+                    .allows_read(&this.principal);
             let decided = if hidden_existing {
                 this.ctx.buffered_prop_write_decide(
                     &d.object_path,

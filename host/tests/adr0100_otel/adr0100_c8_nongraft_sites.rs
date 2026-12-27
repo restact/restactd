@@ -91,7 +91,7 @@ fn c8_non_d8_auth_sites_management_and_sub_token_ignore_inbound_traceparent() {
         "PUT",
         &format!("{}/act/c8nd8/obj", host.base),
         &[("Authorization", &auth), ("traceparent", &d8_bearer.header()), ("Content-Type", "application/json")],
-        Some(r#"{"k":"v"}"#),
+        Some(r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#),
     );
     assert!((200..300).contains(&r.status), "control PUT: {} {}", r.status, r.body);
     let r = send("GET", &format!("{}/act/c8nd8/obj", host.base), &[("traceparent", &d8_anon.header())], None);

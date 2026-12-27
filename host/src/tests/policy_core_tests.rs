@@ -129,8 +129,8 @@ fn a_valid_policy_is_stored_canonical() {
         r.route.object_put(&path, &who("alice"), policy(loose)).expect("create");
         let want = r#"{"read":["sub:alice"],"write":["owner"]}"#;
         assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(want), "[{}]", r.name);
-        r.route.object_put(&path, &who("alice"), policy(r#"{"read":["public"],"inherit":true}"#)).expect("update");
-        let want = r#"{"read":["public"],"inherit":true}"#;
+        r.route.object_put(&path, &who("alice"), policy(r#"{"read":["public"],"inherit":["read"]}"#)).expect("update");
+        let want = r#"{"read":["public"],"inherit":["read"]}"#;
         assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(want), "[{}]", r.name);
     });
 }

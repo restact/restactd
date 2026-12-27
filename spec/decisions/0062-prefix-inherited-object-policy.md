@@ -16,12 +16,11 @@ summary: >-
 
 Object policy was strictly **per-object** ([ADR-0031](0031-object-policy-inheritance-accessors.md)):
 every enforcement site reads `object_policy_from_attrs` over the object's OWN stored attrs, filling
-unset dimensions from the global defaults (`read=[public]`, `write=[owner]`, `delete=[owner]`),
-never from a parent. A runtime-created object is therefore **world-readable from birth**:
-first-writer-owns stamps `$owner`, `$policy` is unset, and the default is public-read. Verbs cannot
-set `$policy` (`set-at` rejects `$`-names); only an authenticated client's own `PUT` may. This
-blocks private, multi-user workspaces, where every runtime-created page/block/row under a "private"
-root would be world-readable.
+unset dimensions from the global defaults, never from a parent. A runtime-created object therefore
+belongs to whoever wrote it, and only that principal decides about it. Verbs cannot set `$policy`
+(`set-at` rejects `$`-names); only an authenticated client's own `PUT` may. This blocks shared
+workspaces, where the owner of the workspace decides who reads, writes and deletes every page, block
+and row.
 
 Per-property **value** inheritance (ADR-0031 §2) is separate from `$policy` and does not help.
 
@@ -37,7 +36,7 @@ advertised as `object-policy-inheritance`. `$policy` gains an OPTIONAL boolean m
 
 Resolution never turns "cannot tell" into "no restriction". An unparseable own `$policy`, and a
 store error or malformed `$policy` on any record the rule-2 ancestor walk visits, resolve to
-deny-all (empty `read`, `write`, `delete` and `publish`). They never fall back to the `read=[public]` default, nor to
+deny-all (empty `read`, `write`, `delete` and `publish`). They never fall back to the default, nor to
 the default of `publish` ([ADR-0223](0223-who-may-publish-to-a-topic.md)).
 
 The surfaces split by what a caller can still learn:
@@ -50,7 +49,8 @@ The surfaces split by what a caller can still learn:
 - Value inheritance answers `503` when an ancestor it must read cannot be read. It never treats that
   ancestor as holding no value.
 
-With the feature off there is no ancestor walk, so only the own-`$policy` half applies.
+With the feature off there is no walk for a marked anchor. The walk for a handed-down `read` list
+([ADR-0226](0226-new-objects-are-private.md)) fails closed in the same way.
 
 Operator recovery. An object whose own `$policy` is unparseable (corruption or legacy data only,
 since the data plane validates `$policy` on PUT) answers `503` to everyone, its owner included, on
@@ -74,8 +74,8 @@ For an object at `path` with own attrs `A`, the **effective** policy is:
    policy governs only its own object and is skipped (the marker means "this policy governs my
    subtree"). Stopping at the nearest stored policy regardless of marker is rejected: it would make
    every pre-existing stored policy start governing descendants the moment the feature is enabled.
-3. **Else the global default**, the only outcome when the
-   feature is off.
+3. **Else the global default, with the `read` list a folder hands down**
+   ([ADR-0226](0226-new-objects-are-private.md)). This is the only outcome when the feature is off.
 
 Resolving `owner` against the anchor is load-bearing: a block first-written by editor bob
 (`$owner=bob`) inside alice's workspace still answers to alice's `delete=[owner]` as alice.
@@ -153,15 +153,23 @@ Additivity is kept at three layers, honestly weaker at the third:
    own their top-level prefixes; `?meta=policy.source` makes governance auditable. There is no
    migration step.
 
-### Round-trip compatibility
+### The `inherit` member on a host with the feature off
 
-A host with the feature off accepts the `inherit` member, stores it and gives it no effect: governance
-stays per-object. Any other member it does not know is a `400` on write. The host stores `$policy` in one
-canonical form, in which `inherit` is left out when it is false.
+A write whose `$policy` carries `inherit: true` is refused `400` `invalid-input`, and nothing of it is
+stored: whoever marks a folder would otherwise believe that its rule protects what is below. The detail
+names `RESTACT_POLICY_INHERITANCE` and the form `["read"]` of [ADR-0226](0226-new-objects-are-private.md), which
+needs no setting. A seed entry with the marker refuses boot with the same words. `inherit: false` states the
+default and is always accepted.
+
+An object can still hold the marker from a time when the feature was on. It then governs nothing, the objects
+below have the default, and the owner can rewrite the `$policy` without it.
+
+Any other member the host does not know is a `400` on write. The host stores `$policy` in one canonical form,
+in which `inherit` is left out when it is false.
 
 ## Cost model
 
-- The ancestor walk runs only when the feature is enabled and the object's own `$policy` is unset:
+- The walk for a marked anchor runs only when the feature is enabled and the object's own `$policy` is unset:
   O(path-depth) lock-free `get_attrs` lookups per gate evaluation (workspace trees are 3-5 deep).
   The listing/query row filter is the real cost; a per-request anchor memo is a viable optimization.
 - Ancestor reads are lock-free snapshots (no store lock across the walk), preserving the

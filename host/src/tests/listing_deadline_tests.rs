@@ -25,7 +25,7 @@ struct Fx {
     root: String,
 }
 
-/// `ROWS` rows, each under its own never-stored parent, so judging one reads that parent.
+/// `ROWS` rows, each under its own never-stored parent, so judging one reads that parent. `anonymous` owns them, so anyone reads them.
 fn fx(store: Arc<dyn Store>) -> Fx {
     let fault = FaultStore::new(store);
     let dynamic: Arc<dyn Store> = fault.clone();
@@ -38,7 +38,7 @@ fn fx(store: Arc<dyn Store>) -> Fx {
     let root: String = uniq("ld").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
     for i in 0..ROWS {
         let mut a = Attrs::new();
-        a.insert("$owner".into(), json!("alice"));
+        a.insert("$owner".into(), json!("anonymous"));
         a.insert("v".into(), json!("x"));
         dynamic.put_attrs(&format!("{root}/g{i:02}/x"), &a).expect("seed");
     }

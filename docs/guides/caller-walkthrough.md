@@ -75,7 +75,7 @@ later use, see [Tokens](../cli.md#tokens).
 ## 3. Seed the library as Alice
 
 ```sh
-echo '{"name":"City Library"}' | RESTACT_TOKEN=$ALICE restact put library --content-type application/json
+echo '{"name":"City Library","$policy":{"read":["public"],"inherit":["read"]}}' | RESTACT_TOKEN=$ALICE restact put library --content-type application/json
 echo '{"title":"Dune","pages":"412","author":"frank-herbert","series":"dune"}' | RESTACT_TOKEN=$ALICE restact put library/book/1 --content-type application/json
 echo '{"title":"Dune Messiah","pages":"256","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}' | RESTACT_TOKEN=$ALICE restact put library/book/2 --content-type application/json
 echo '{"title":"Children of Dune","pages":"444","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}' | RESTACT_TOKEN=$ALICE restact put library/book/3 --content-type application/json
@@ -85,7 +85,8 @@ echo '{"title":"Foundation","pages":"255","author":"isaac-asimov","series":"foun
 These commands print nothing on success. The paths and fields match the
 demo library, which numbers its books by row. That’s why *Foundation* is book 9.
 
-Anyone can read books 1 and 9 because they have no `$policy`. Books 2 and 3
+A new object is private to its owner. `library` lets anyone read it and, with
+`inherit`, what is below it, so anyone can read books 1 and 9. Books 2 and 3
 carry `"$policy":{"read":["role:staff"]}`, so only callers with the `staff`
 role can read them.
 
@@ -210,8 +211,9 @@ RESTACT_TOKEN=$BOB restact call library:summary
 {"books":3,"pages":1111,"titles":["Dune","Children of Dune","Foundation"]}
 ```
 
-`null` removes book 3’s policy, so everyone can read it. Bob’s next call
-includes all 444 pages of *Children of Dune* without a redeploy.
+`null` removes book 3’s policy, so `library` decides again and everyone can
+read it. Bob’s next call includes all 444 pages of *Children of Dune* without
+a redeploy.
 
 ## 9. See what the verb may do
 

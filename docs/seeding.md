@@ -65,8 +65,8 @@ refused.
 | `text` | A map from member name to a UTF-8 file, read into that member. A name may not also appear in `members`. |
 | `optional` | See [failures](#failures). |
 
-A path declared twice is refused. A `text` member publishes the file's contents, which are public-read by default, so seed
-only what you would publish.
+A path declared twice is refused. A `text` member publishes the file's contents: `anonymous` owns a seeded object,
+so everyone may read it unless its entry sets `$policy`. Seed only what you would publish.
 
 ## What the host does
 

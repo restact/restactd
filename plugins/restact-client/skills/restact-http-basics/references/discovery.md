@@ -74,6 +74,7 @@ owner-only, `403` for others).
 | `delete-refuse-cascade` | `DELETE /act/<obj>?_cascade=refuse` removes no verb: `409` `object-binding` while one would go |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
+| `object-read-inheritance` | `$policy` with `"inherit": ["read"]`: its readers read objects below that have no `$policy` |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
 | `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |
 | `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy`: one name, or a list of names |

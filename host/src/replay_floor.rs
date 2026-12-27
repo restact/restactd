@@ -109,6 +109,25 @@ pub(crate) const PENDING: &str = "pending";
 /// `pending` qualified by the parent's epoch: `pending:<epoch>`.
 pub(crate) const PENDING_PREFIX: &str = "pending:";
 
+/// The epoch and seq of a mark; `None` for one that is pending or cannot be read.
+fn readable(v: &serde_json::Value) -> Option<(&str, u64)> {
+    let (epoch, seq) = v.as_str().filter(|v| !is_pending(v))?.rsplit_once(':')?;
+    Some((epoch, seq.parse().ok()?))
+}
+
+/// The mark a deletion that changes nobody's authority leaves (ADR-0158 D4): the object's, or whichever of it and
+/// the standing tombstone's withholds more. `None`, for a mark of the moment, where one is pending or cannot be
+/// read, or where their epochs differ: which of those withholds more changes with the boot.
+pub(crate) fn left_by_delete<'a>(
+    own: &'a serde_json::Value,
+    held: Option<&'a serde_json::Value>,
+) -> Option<&'a serde_json::Value> {
+    let (epoch, seq) = readable(own)?;
+    let Some(held) = held else { return Some(own) };
+    let (held_epoch, held_seq) = readable(held)?;
+    (held_epoch == epoch).then_some(if held_seq > seq { held } else { own })
+}
+
 /// Whether `v` is a worker's `pending` mark, qualified or not.
 pub(crate) fn is_pending(v: &str) -> bool {
     v == PENDING || v.starts_with(PENDING_PREFIX)
@@ -325,6 +344,23 @@ mod tests {
         let mut a = Attrs::new();
         a.insert(ATTR.to_string(), serde_json::json!(5));
         assert_eq!(mark_seq(&a, "e", 0), u64::MAX);
+    }
+
+    #[test]
+    fn a_delete_carries_only_readable_marks_of_one_epoch() {
+        let v = |s: &str| serde_json::Value::from(s);
+        let left = |own: &str, held: Option<&str>| {
+            left_by_delete(&v(own), held.map(v).as_ref()).map(|m| m.as_str().expect("text").to_string())
+        };
+        assert_eq!(left("a:b:9", None).as_deref(), Some("a:b:9"));
+        assert_eq!(left("e1:2", Some("e1:7")).as_deref(), Some("e1:7"));
+        assert_eq!(left("e1:7", Some("e1:2")).as_deref(), Some("e1:7"));
+        for bad in ["e1:x", "e1", "pending", "pending:e1", "pending:7"] {
+            assert_eq!(left(bad, None), None, "{bad}");
+            assert_eq!(left("e1:7", Some(bad)), None, "{bad}");
+        }
+        assert_eq!(left("e1:7", Some("e2:7")), None);
+        assert_eq!(left_by_delete(&serde_json::json!(5), None), None);
     }
 
     #[test]

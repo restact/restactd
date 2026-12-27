@@ -244,8 +244,8 @@ R3. **Authorization is the reference object's effective `$policy`, evaluated by 
     anywhere** (D4's rule for `seal`).
 R4. **Born governed, born private.** The mediation stamps an explicit owner-only `$policy`
     (`read`/`write`/`delete`: `["owner"]`, **unmarked** — a reference governs only itself, never
-    a subtree) into the creating write itself. This removes the ADR-0031 default-public birth on
-    any host, gate or no gate. The stamp's interaction with governed creation and
+    a subtree) into the creating write itself, so no anchor and no folder that hands reading down
+    ([ADR-0226](0226-new-objects-are-private.md)) decides about a reference, on any host, gate or no gate. The stamp's interaction with governed creation and
     manage-tightening is D6.
 R5. **Mutation-path exclusivity fails closed.** Mount configured + backend unreachable at boot →
     refuse to start (D3). Backend unreachable at runtime → `503` Problem Details on the mediated
@@ -320,8 +320,8 @@ than beside it.
    `write` grant there confers no policy-rewrite authority
    ([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md) D1). A grant of `read` alone leaves `write`
    at `["owner"]`.
-5. The stamp does not depend on the gate: on a gate-off host it still removes the
-   default-public birth. The gate and the stamp are independent protections that compose.
+5. The stamp does not depend on the gate: on a gate-off host it still keeps the reference
+   out of reach of the policies above it. The gate and the stamp are independent protections that compose.
 6. **Legacy restamp.** A `seal` of an EXISTING mount object with NO own
    `$policy` stamps the birth policy in the same write, but only when the writer IS the slot's
    `$owner`; any other writer is refused with nothing written (otherwise a planter would lock the
@@ -439,7 +439,7 @@ a stated capability difference between backends (the one D2b exception).
   (`host/src/events.rs`), env-selected fail-fast backend boot (`host/src/boot.rs`; ADR-0050), the
   native-verb kind (ADR-0052), accessor dispatch (ADR-0031, ADR-0012).
 - Interacting decisions: ADR-0085 (governed-creation gate; D6), ADR-0062/ADR-0064
-  (manage-tightening; D6), ADR-0031 (default-public baseline R4 removes at birth), ADR-0051
+  (manage-tightening; D6), ADR-0031 and ADR-0226 (the default, which R4 states at birth), ADR-0051
   (non-preclusion only), ADR-0094 (`resolve()`'s consumer), ADR-0111 (ownership fixed).
 
 ## A creating write may not widen the born policy (restactd#1850)

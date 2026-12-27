@@ -290,7 +290,14 @@ fn c9_pinb3_data_plane_policy_decisions_are_counted_in_the_facade() {
     // Owner creates the object (the FIRST write — no `$owner` yet, so the
     // object-level policy gate in `check_object_write` is skipped and mints
     // no point at all; see the doc comment above).
-    let create = call(&host, "PUT", "/act/c9b3/obj", owner, Some("application/json"), r#"{"k":"v"}"#);
+    let create = call(
+        &host,
+        "PUT",
+        "/act/c9b3/obj",
+        owner,
+        Some("application/json"),
+        r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+    );
     assert!((200..300).contains(&create), "owner create: {create}");
 
     // The owner's OWN follow-up write — now `$owner` is set, so this DOES

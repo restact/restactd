@@ -144,11 +144,18 @@ impl Fx {
         raw(&self.st, "PUT", &format!("/act/{}/code", enc(route)), &self.bob, Some("text/javascript"), src).await
     }
 
-    /// Alice creates the object at `path`.
+    /// Alice creates the object at `path`, readable by the hooks' registrant.
     async fn create(&self, path: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/act/{path}"), &self.alice, Some("application/json"), r#"{"k":"v"}"#)
-            .await
-            .status
+        raw(
+            &self.st,
+            "PUT",
+            &format!("/act/{path}"),
+            &self.alice,
+            Some("application/json"),
+            r#"{"k":"v","$policy":{"read":["public"]}}"#,
+        )
+        .await
+        .status
     }
 
     /// The marker object's text as bob (empty when nothing has fired yet).

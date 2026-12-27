@@ -677,6 +677,11 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError>;
 
+    /// Whether the lifecycle hook at `route`, owned by `owner`, is skipped for another's object at its pattern
+    /// that holds no `$policy`, for the deploy's warning. Stored state only, so `ProcessExecutor` answers it
+    /// in-process.
+    fn hook_reader_gap(&self, route: &str, owner: &str) -> bool;
+
     /// Could `principal` write the existing object `object_path` as the data plane would (its
     /// effective `$policy.write`, never a path-confined credential)? `Err` is a store fault or a
     /// governance walk that failed closed, never a denial. A pure stored-state check, answered
@@ -749,10 +754,7 @@ pub(crate) trait Executor: Send + Sync {
     /// `raw=true` returns the members the object's own `$policy` sets (an unset
     /// list is empty in the record — ADR-0034); `false` returns the EFFECTIVE policy (defaults
     /// filled — which under ADR-0062 may come from a governing anchor). The
-    /// gate is identical for both. The third tuple element is the
-    /// governance `source` (ADR-0062): `Some("self"|"default"|<anchor-path>)` when
-    /// policy inheritance is enabled, `None` when the feature is off (so the handler
-    /// omits the field and `?meta=policy` output stays byte-identical).
+    /// gate is identical for both. See [`PolicyReadback`] for the members.
     ///
     /// `Err` is a store fault on the object's own record or its governing-policy walk
     /// (`Unavailable`), never the `None` of an absent or denied object. Required, with no default.
@@ -761,7 +763,7 @@ pub(crate) trait Executor: Send + Sync {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> std::result::Result<Option<(String, ObjectPolicyRecord, Option<String>)>, InvokeError>;
+    ) -> std::result::Result<Option<PolicyReadback>, InvokeError>;
 
     /// The read-boundary advisory for a `get`/`list` accessor route: `Some` when its
     /// stored `execute` admits fewer callers than the object read it sits in front of, judged only from
@@ -963,6 +965,18 @@ pub enum AccessorVerb {
 pub enum AccessorTarget {
     Object,
     Instance,
+}
+
+/// What `GET /act/<obj>?meta=policy` answers from, all resolved in one walk.
+#[derive(Debug)]
+pub struct PolicyReadback {
+    /// The object's own owner, whoever governs it.
+    pub owner: String,
+    pub record: ObjectPolicyRecord,
+    /// `Some("self"|"default"|<anchor-path>)` under policy inheritance (ADR-0062), `None` with it off.
+    pub source: Option<String>,
+    /// The folder that hands reading down to the object (ADR-0226).
+    pub read_from: Option<String>,
 }
 
 /// What the object-level gates would decide for one principal now, before any bound the request's own

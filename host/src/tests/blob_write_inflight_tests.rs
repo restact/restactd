@@ -955,6 +955,11 @@ async fn arrange(fx: &T, wasm: &[u8], row: &Row, n: &str) {
     }
     match row.hooks {
         Hooks::OnH | Hooks::OnHBob => {
+            // Public read handed down, so a hook of bob's may read alice's objects below. Planted with no
+            // owner, so no tally or cap counts it.
+            let rule = r#"{"read":["public"],"inherit":["read"]}"#;
+            let folder: crate::store::Attrs = [("$policy".to_string(), rule.into())].into_iter().collect();
+            fx.st.store.put_attrs(&fx.p("h"), &folder).expect("plant the folder");
             let token = if row.hooks == Hooks::OnH { &fx.alice } else { &fx.bob };
             for hook in ["onCreate", "onChange"] {
                 deploy_at(fx, wasm, &format!("h/{{id}}:{hook}"), token).await;

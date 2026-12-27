@@ -377,6 +377,9 @@ impl Executor for RecordExec {
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_directly_readable_checked(p, who)
     }
+    fn hook_reader_gap(&self, route: &str, owner: &str) -> bool {
+        self.inner.hook_reader_gap(route, owner)
+    }
     fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_write_allowed_checked(p, who)
     }
@@ -394,7 +397,7 @@ impl Executor for RecordExec {
         p: &str,
         who: &crate::auth::Principal,
         raw: bool,
-    ) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+    ) -> Result<Option<crate::executors::PolicyReadback>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
     fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {

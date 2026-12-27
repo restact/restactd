@@ -170,7 +170,7 @@ docker rm -f "$C1" >/dev/null 2>&1
 C1B="$TAG-a2"
 start "$C1B" "$V1"
 if wait_healthy "$C1B"; then ok "[persist] a NEW container on the same volume is healthy"; else bad "[persist] new container not healthy"; logs "$C1B" | tail -15; fi
-body="$(curl -s "$B/act/smoke-persist/one")"
+body="$(curl -s -H "Authorization: Bearer $TOK" "$B/act/smoke-persist/one")"
 case "$body" in *yes-77*) ok "[persist] object survived container removal on the same volume" ;; *) bad "[persist] object lost after the container was replaced: $(printf '%s' "$body" | head -c 200)" ;; esac
 docker rm -f "$C1B" >/dev/null 2>&1
 

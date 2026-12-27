@@ -384,7 +384,8 @@ named_entries() {
     mark ref "$t" "[$p] the author's $id on the team's topic"; args=("$t" "$MK")
     mark adm "$k" "[$p] the author's $id on their own"; args+=("$k" "$MK")
     if [ "$id" = hook ]; then
-      dep "$OPS" "$p-oh/{id}:onCreate" "" "$(tries "$p-ores" "$id" "${args[@]}")"; plain "$MIA" "$p-oh/1"
+      dep "$OPS" "$p-oh/{id}:onCreate" "" "$(tries "$p-ores" "$id" "${args[@]}")"
+      topic "$MIA" "$p-oh/1" - # a hook runs only for an object its registrant may read
     else
       dep "$OPS" "$p-tick:go" "" "$(tries "$p-ores" "$id" "${args[@]}")"
       sid="$(curl -gs -X POST -H "$(auth "$OPS")" -H "$JA" -d "{\"target\":\"$p-tick:go\",\"intervalSeconds\":1}" "$B/act/schedules" | jq -r .id)"
@@ -537,7 +538,7 @@ answers() {
   mark ref "$p-h1" "[$p] a hidden object"
   stored="$(answer "$MIA" "$p-mia:say" "$p-h1" "$MK")"; empty="$(answer "$MIA" "$p-mia:say" "$p-h0" "$MK")"
   eq "[$p] a hidden object answers as an empty path does" "$empty" "$stored"
-  case "$stored" in "403 "*'"forbidden"'*) ok "[$p] which is forbidden, where the default lets anyone read" ;; *) bad "[$p] wanted forbidden, got ${stored:0:240}" ;; esac
+  case "$stored" in "403 "*'"forbidden"'*) ok "[$p] which is forbidden" ;; *) bad "[$p] wanted forbidden, got ${stored:0:240}" ;; esac
   admit "[$p] control: the owner's code on the hidden object" "$MIA" "$p-rooms/1:say" "$p-h1"
   trace "[$p] $p-h1" "$OPS" "$p-h1"
   topic "$OPS" "$p-ha" '["code:owner"]' '["owner"]' '"inherit":true,'; plain "$OPS" "$p-ha/x"
@@ -563,7 +564,8 @@ chat() {
   dep "$OPS" "$p-chat:open" "" 'function invoke(i){ var a = JSON.parse(i); obj.setAt(a.t, "k", "v"); publish(a.t, a.n, a.d); return "ok"; }'
   admit  "[$p] a room the application opens and speaks in" "$OPS" "$p-chat:open" "$new" "" message
   refuse "[$p] a forged message in the room made a moment before" "$MIA" "$p-mia:say" "$new" "" message
-  trace  "[$p] the new room" "$NOA" "$new" "$MIA" "$p-rooms/1:say"
+  # The room stores no policy, so only its owner reads it.
+  trace  "[$p] the new room" "$OPS" "$new" "$MIA" "$p-rooms/1:say"
   dep "$MIA" "$p-mia:js" "" "$CATCH"
   req -H "$(auth "$MIA")" -X POST -H "$PYC" --data-binary "$PYCATCH" \
     "$B/act/modules?verb=$p-mia:py&lang=text/x-python&$WALL&exec=public&kind=action&event=allow"

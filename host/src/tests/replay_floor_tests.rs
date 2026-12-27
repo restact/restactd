@@ -689,9 +689,10 @@ async fn reowning_an_object_withholds_its_earlier_events() {
 
 // ---- what must not be withheld ----------------------------------------------------------------
 
-/// A policy change on an unrelated anchor, an ancestor of an object with its own policy, and (inheritance
-/// off) the ancestor of a policy-less object are not authorization changes for the object: its earlier
-/// events are replayed and no gap is sent. It breaks if the floor reads too much.
+/// A policy change on an unrelated anchor, and on an ancestor of an object with its own policy, is not an
+/// authorization change for the object: its earlier events are replayed and no gap is sent. With folder rules
+/// off the walk still reads the nearest ancestor that stores a `$policy`, so its change cuts a policy-less
+/// object's history.
 async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
     for b in backends() {
         let n = b.name;
@@ -721,22 +722,18 @@ async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
         assert!(s.gaps().is_empty(), "[{n}] and gets no gap: {}", s.text);
         let _ = cx;
 
-        // Inheritance off: the ancestor does not govern a policy-less object, so its change is not one for it.
+        // Folder rules off: the walk reads the ancestor all the same.
         let off = Fx::on(b.store.clone(), false);
         let (oa, ox) = (off.p("a"), off.p("a/x"));
-        off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob"], true)).await;
+        off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob"], false)).await;
         off.must_put(&off.alice, &ox, r#"{"k":"v"}"#).await;
         let c = off.publish(&ox, "Y0");
-        off.publish(&ox, "Y1-kept");
-        off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob", "sub:carol"], true)).await;
+        let old = off.publish(&ox, "Y1-old");
+        off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob", "sub:carol"], false)).await;
         off.publish(&ox, "Y2");
-        let s = off.sse(&off.bob, &ox, Cur::Header(c), "Y2").await;
-        assert!(
-            s.has("Y1-kept") && s.has("Y2"),
-            "[{n}] inheritance off: only the object's own mark counts: {}",
-            s.text
-        );
-        assert!(s.gaps().is_empty(), "[{n}] {}", s.text);
+        // `ox` states no `$policy`, so its owner is the reader.
+        let s = off.sse(&off.alice, &ox, Cur::Header(c), "Y2").await;
+        assert_resume_withholds(n, &s, &["Y1-old"], "Y2", old);
     }
 }
 
@@ -910,8 +907,8 @@ fn a_store_fault_floor_event_cases() {
 
 // ---- tombstones: a deleted marked anchor (ADR-0158 D4) ----------------------------------------
 
-/// Deleting a marked anchor hands its descendants to the default `read=[public]`, so anyone could replay
-/// their history. The anchor leaves a tombstone, and the descendant's replay stops at it: a cursorless
+/// Deleting a marked anchor hands a descendant with no owner and no `$policy` to the default, which lets anyone
+/// read it. The anchor leaves a tombstone, and the descendant's replay stops at it: a cursorless
 /// subscriber (carol, who could not read before) gets none of the earlier events and no gap, a cursor
 /// resume (bob) gets one gap without `missed`.
 async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
@@ -921,7 +918,8 @@ async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
         let fx = Fx::on(raced.clone(), true);
         let (a, x) = (fx.p("a"), fx.p("a/x"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
-        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
+        // `x` has no owner and no `$policy`, so it is public once no anchor governs it.
+        fx.st.store.put_attrs(&x, &crate::store::Attrs::from([("k".to_string(), json!("v"))])).expect("plant");
         let e0 = fx.publish(&x, "T0");
         let e1 = fx.publish(&x, "T1-secret");
         assert_ne!(
@@ -997,10 +995,10 @@ async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
     }
 }
 
-/// Deleting an object whose `$policy` is NOT marked inherits to no one, so it leaves no tombstone and cuts
-/// nothing; neither does deleting a plain object. A descendant's history replays whole with no gap.
-/// The key assertion breaks if a tombstone is written for an unmarked policy.
-async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
+/// Deleting an object whose `$policy` carries no `inherit`, below no folder that hands reading down, records no
+/// new mark: its tombstone is the mark it had, and a plain object leaves nothing. A descendant's history replays
+/// whole with no gap.
+async fn deleting_an_unhanding_policy_leaves_only_its_own_mark() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), true);
@@ -1010,12 +1008,10 @@ async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
         fx.must_put(&fx.alice, &plain, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&ux, "U0");
         fx.publish(&ux, "U1-kept");
+        let own = fx.mark(&u);
         fx.delete(&fx.alice, &u).await;
         fx.delete(&fx.alice, &plain).await;
-        assert!(
-            fx.tomb(&u).is_none(),
-            "[{n}] ADR-0158 D4: an unmarked policy governs no descendant, so its deletion leaves nothing"
-        );
+        assert_eq!(fx.tomb(&u), own, "[{n}] ADR-0158 D4: the tombstone, if `u` had a mark, is `u`'s own mark");
         assert!(fx.tomb(&plain).is_none(), "[{n}] a plain object leaves nothing");
         fx.publish(&ux, "U2");
         let s = fx.sse(&fx.alice, &ux, Cur::Header(e0), "U2").await;
@@ -1029,30 +1025,30 @@ fn deleting_a_marked_anchor_unmarked_cases() {
         unpaused;
         deleting_a_marked_anchor_withholds_the_descendants_earlier_events,
         re_creating_the_anchor_does_not_lift_the_tombstone,
-        deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone,
+        deleting_an_unhanding_policy_leaves_only_its_own_mark,
     );
 }
 
-/// The tombstone is written whatever `RESTACT_POLICY_INHERITANCE` says, so turning inheritance on later
-/// finds it (D4); while it is off the walk is not consulted, so the tombstone cuts nothing.
-async fn the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it_is_off() {
+/// The tombstone is written whatever `RESTACT_POLICY_INHERITANCE` says (D4), and the floor reads it with folder
+/// rules off too.
+async fn the_tombstone_is_written_and_counts_with_folder_rules_off() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), false);
         let (a, x) = (fx.p("a"), fx.p("a/x"));
-        fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
+        // A marked write is refused with folder rules off, so the stored record is planted.
+        let marked = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+        let record =
+            crate::store::Attrs::from([("$owner".to_string(), json!("alice")), ("$policy".to_string(), json!(marked))]);
+        fx.st.store.put_attrs(&a, &record).expect("plant");
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&x, "H0");
-        fx.publish(&x, "H1-kept");
+        let old = fx.publish(&x, "H1-old");
         fx.delete(&fx.alice, &a).await;
         assert!(fx.tomb(&a).is_some(), "[{n}] ADR-0158 D4: the tombstone is written with inheritance off");
         fx.publish(&x, "H2");
-        let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "H2").await;
-        assert!(
-            s.has("H1-kept") && s.has("H2") && s.gaps().is_empty(),
-            "[{n}] inheritance off: the anchor never governed x, so nothing is cut: {}",
-            s.text
-        );
+        let s = fx.sse(&fx.alice, &x, Cur::Header(e0), "H2").await;
+        assert_resume_withholds(n, &s, &["H1-old"], "H2", old);
     }
 }
 
@@ -1133,7 +1129,7 @@ async fn a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor() {
 fn the_tombstone_written_reaches_policy_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
-        the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it_is_off,
+        the_tombstone_is_written_and_counts_with_folder_rules_off,
         a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it,
         a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor,
     );

@@ -58,6 +58,11 @@ whose `$policy` breaks this, or holds a matcher or member the host does not know
 list or the member, and nothing of it is stored. A stored record is read closed: a list that is absent or
 empty is `[owner]`, `read` included, and an unrecognized matcher is `Subject::Never`.
 
+An object without a `$policy` has the default `read=[owner]`, `write=[owner]`, `delete=[owner]`, with
+`owner` resolving against `$owner`. One with no recorded owner, or one `anonymous` owns, has
+`read=[public]`. A folder can hand its readers down to an object without a `$policy`
+([ADR-0226](0226-new-objects-are-private.md)).
+
 A `$policy` on somebody else's object names `read`, `write` and `delete`; one that leaves a list out is a
 `400` that names the list. Only a marked anchor's owner can write one
 ([ADR-0062](0062-prefix-inherited-object-policy.md)). `owner` in it is the object's own owner, often the
@@ -66,9 +71,6 @@ the owner is `anonymous`, an access nobody wrote down. Ownership is judged on th
 store: a creating write is its caller's own, and an object with no recorded owner is `anonymous`'s. The
 check runs under the object's lock, after the permission checks and the preconditions, so a caller who may
 not set the `$policy` still gets the `403` or `404` and learns nothing from it.
-
-`ObjectPolicy::default()` is `read=[public]`, `write=[owner]`, `delete=[owner]`, with `owner`
-resolving against `$owner`, so the gate is transparent until an owner sets a restrictive `$policy`.
 
 - **read** gates `GET` (and the `GET /act` listing, which is built on the same read); a denial reads as
   `404` (absent-indistinguishable — no existence oracle).
@@ -79,8 +81,7 @@ resolving against `$owner`, so the gate is transparent until an owner sets a res
   delete; the coupled-mode verb cascade, ADR-0030, is unchanged).
 
 The read gate is a **hard outer gate** (object must allow *and* the per-property ACL must allow), so
-making an object private hides every property. Reads default-expose (so you need a gate to hide),
-writes default-restrict.
+making an object private hides every property. Reads and writes both default to the owner.
 
 **Reading it back — feature `object-policy-read`.** `GET /act/<obj>?meta=policy` returns the
 **effective** policy as `{ owner, read, write, delete }` wire tokens, and `publish` while eventing is on

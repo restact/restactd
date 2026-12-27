@@ -253,7 +253,9 @@ delete_matrix() {
     iso*|pg-iso*)
       put "$A" "$p/cta" '{"k":"again","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' >/dev/null
       put "$A" "$p/cta/k1" '{"k":"again"}' >/dev/null
-      replay="$(curl -gsN -m 3 -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/$p/cta/k1" 2>/dev/null || true)"
+      # The new k1 states no `$policy`, so its owner reads it.
+      replay="$(curl -gsN -m 3 "${AH[@]}" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/$p/cta/k1" 2>/dev/null || true)"
+      has "[$p] control: the replay holds the new incarnation's onCreate" "event: onCreate" "$replay"
       hasnt "[$p] a re-creator's replay holds nothing of the deleted incarnation" "event: onDelete" "$replay"
       ;;
   esac
@@ -300,6 +302,8 @@ delete_matrix() {
   eq "[$p] served as the stored type" "image/png" "$(ctype_of "${AH[@]}" "$B/act/$p/bin")"
   eq "[$p] rmb succeeds" "ok" "$(probe "$A" "$p/bin" "rmb")"
   has "[$p] GET serves JSON again" "application/json" "$(ctype_of "${AH[@]}" "$B/act/$p/bin")"
+  # Readable by bob, so his refused write is 403.
+  put "$A" "$p/bin" "{$PUBREAD}" >/dev/null
   code "[$p] the owner is kept: bob may not write it" 403 "${BH[@]}" -X PUT -H "$JA" -d '{"z":"1"}' "$B/act/$p/bin"
   put "$A" "$p/nobin" '{"a":"1",'"$OPEN"'}' >/dev/null
   e0="$(etag_of "${AH[@]}" "$B/act/$p/nobin")"

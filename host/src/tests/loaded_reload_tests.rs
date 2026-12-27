@@ -642,13 +642,14 @@ async fn w8_a_put_firing_a_hook_registered_by_someone_else_charges_the_writer() 
     let shas = hook_shas(&seeder, &root, &["onCreate", "onChange"], 810);
     let (st, exec) = world(store, true);
     for n in 0..2 {
+        // bob's hook runs only on an object bob may read.
         let (status, text) = req(
             &st,
             "PUT",
             &format!("/act/{root}/o1"),
             Some("carol"),
             "application/json",
-            format!(r#"{{"n":{n}}}"#).into_bytes(),
+            format!(r#"{{"n":{n},"$policy":{{"read":["public"]}}}}"#).into_bytes(),
         )
         .await;
         assert!(status.is_success(), "carol's PUT {n}: {status} {text}");
@@ -663,8 +664,15 @@ async fn w8_a_delete_firing_a_hook_registered_by_someone_else_charges_the_delete
     let seeder = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).unwrap();
     let shas = hook_shas(&seeder, &root, &["onDelete"], 820);
     let (st, exec) = world(store, true);
-    let (status, text) =
-        req(&st, "PUT", &format!("/act/{root}/o1"), Some("carol"), "application/json", br#"{"n":1}"#.to_vec()).await;
+    let (status, text) = req(
+        &st,
+        "PUT",
+        &format!("/act/{root}/o1"),
+        Some("carol"),
+        "application/json",
+        br#"{"n":1,"$policy":{"read":["public"]}}"#.to_vec(),
+    )
+    .await;
     assert!(status.is_success(), "carol's PUT: {status} {text}");
     assert!(!probe::contains(&exec, &shas[0]), "setup: the onDelete hook has not run before the DELETE");
     let (status, text) =
@@ -690,6 +698,9 @@ async fn w8_a_capability_write_firing_a_hook_charges_the_root_caller() {
     let verb = chain_component(0, 1, None, true);
     seeder.deploy(&format!("{root}:run"), &verb, opts(Some("alice"))).expect("deploy the writing verb as alice");
     let shas = hook_shas(&seeder, &root, &["onCreate", "onChange"], 830);
+    // The verb creates its object under carol; planted so that bob, the hook's registrant, reads it.
+    let open = r#"{"read":["public"],"write":["public"]}"#;
+    store.put_attrs(&root, &[("$policy".to_string(), serde_json::json!(open))].into()).expect("plant the policy");
     let (st, exec) = world(store, true);
     let (status, text) =
         req(&st, "POST", &format!("/act/{root}:run"), Some("carol"), "application/octet-stream", Vec::new()).await;

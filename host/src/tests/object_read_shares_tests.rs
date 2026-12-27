@@ -100,7 +100,7 @@ impl Fx {
             &format!("/act/{OBJ}"),
             authed.then_some("alice"),
             Some("application/json"),
-            br#"{"a":1}"#.to_vec(),
+            br#"{"a":1,"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec(),
         )
         .await;
         assert!(put.status.is_success(), "seed write: {} {}", put.status, put.body);

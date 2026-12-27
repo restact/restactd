@@ -41,10 +41,9 @@ grants). In a verb policy a single matcher may be a bare string; an object
   `{"execute": ["owner", "readers:ws/1"]}`. If the host cannot read what the rule
   needs and no other matcher admits, the answer is `503` `unavailable` with
   `Retry-After`.
-  **Careful:** an object with no `$policy` of its own and no governing anchor is
-  publicly readable by default, so `readers:` pointing at it admits EVERY
-  caller, anonymous included. Point it at an object with its own `$policy` or
-  under a governing anchor.
+  **Careful:** `readers:` admits EVERY caller, anonymous included, when it points
+  at an object everyone may read (owned by `anonymous`, or shared with `public` by its
+  own `$policy` or its folder). Point it at an object whose own `$policy` names its readers.
 - A `get`/`list` accessor's `execute` is not a read boundary: it governs only that
   method, and the object's other read paths stay under its `$policy`. A narrower
   `execute` makes the host answer with a `Restact-Warning` header.
@@ -60,10 +59,13 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$policy":{"read":["public"],"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 ```
 
-- Dimensions: `read`, `write`, `delete`, `publish` (below). Default = public-read / owner-write /
-  owner-delete. A write **replaces the whole rule**, unlike `PUT :verb/policy`,
+- Dimensions: `read`, `write`, `delete`, `publish` (below). Default = owner only for `read`, `write` and
+  `delete`; an object `anonymous` owns is public-read. A write **replaces the whole rule**, unlike `PUT :verb/policy`,
   which keeps the actions you leave out. Name every list you still want, with
   `owner` in it if the owner should keep the right.
+- `"inherit": ["read"]` (feature `object-read-inheritance`): readers of this object also
+  read objects below it that have no `$policy`. The nearest object above with a
+  `$policy` decides. `"inherit": true` needs `RESTACT_POLICY_INHERITANCE`, else `400`.
 - Set only by the object's owner (the anchor's owner when governed; a nested anchor's policy is managed by the anchor above it), who needs no `write` grant; read back, by the same principal only, with
   `GET /act/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - On an object somebody else owns (below an anchor), name all three lists: one left

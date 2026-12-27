@@ -131,7 +131,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 ## Production checklist (before exposing beyond localhost)
 
 - [ ] `RESTACT_JWT_SECRET` set (or OIDC/trusted-header configured) — auth on.
-- [ ] Object-data ACLs declared on anything not meant to be world-readable/writable.
+- [ ] `$policy` checked on every object others can read: new objects are private to their owner, and `inherit:["read"]` on a folder opens what is below it.
 - [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).
 - [ ] `RESTACT_ISOLATION=process` for cross-tenant memory isolation.
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set.

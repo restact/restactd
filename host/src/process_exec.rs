@@ -2759,7 +2759,7 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+    ) -> std::result::Result<Option<crate::executors::PolicyReadback>, InvokeError> {
         self.inner.object_policy(object_path, principal, raw)
     }
     fn object_access(
@@ -2783,6 +2783,9 @@ impl Executor for ProcessExecutor {
         anonymous_only: bool,
     ) -> Option<crate::executors::AccessorAdvisory> {
         self.inner.accessor_read_advisory(route, caller, anonymous_only)
+    }
+    fn hook_reader_gap(&self, route: &str, owner: &str) -> bool {
+        self.inner.hook_reader_gap(route, owner)
     }
     fn object_delete(
         &self,
@@ -3523,7 +3526,12 @@ mod tests {
 
                     let before = pe.inner.compile_cache_stats();
                     for n in 0..2 {
-                        let attrs = std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(n))]);
+                        // bob's hooks run only on an object bob may read.
+                        let open = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+                        let attrs = std::collections::BTreeMap::from([
+                            ("n".to_string(), serde_json::json!(n)),
+                            ("$policy".to_string(), serde_json::json!(open)),
+                        ]);
                         pe.object_put(&format!("{root}/o1"), &who("carol"), attrs, None)
                             .unwrap_or_else(|e| panic!("{what} carol's put {n}: {e:?}"));
                     }

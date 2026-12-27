@@ -507,7 +507,7 @@ model {
     restactd.host.wasm_exec -> restactd.host.quota "uses" #Minor
     restactd.host.wasm_exec -> restactd.host.registry "uses"
     restactd.host.wasm_exec -> restactd.host.reown "uses" #Minor
-    restactd.host.wasm_exec -> restactd.host.replay_floor "uses" #Minor
+    restactd.host.wasm_exec -> restactd.host.replay_floor "uses"
     restactd.host.wasm_exec -> restactd.host.secrets "uses"
     restactd.host.wasm_exec -> restactd.host.site_checks "uses" #Minor
     restactd.host.wasm_exec -> restactd.host.store "uses"
@@ -679,6 +679,7 @@ views {
         include restactd.host.process_exec
         include restactd.host.registrations
         include restactd.host.registry
+        include restactd.host.replay_floor
         include restactd.host.secrets
         include restactd.host.server
         include restactd.host.shared_state
@@ -757,7 +758,6 @@ views {
         include restactd.host.write_scope
         exclude restactd.host.http_util -> restactd.host.wasm_exec
         exclude restactd.host.wasm_exec -> restactd.host.http_util
-        exclude restactd.host.wasm_exec -> restactd.host.replay_floor
         autoLayout LeftRight
     }
 
@@ -778,6 +778,7 @@ views {
         include restactd.host.process_exec
         include restactd.host.registrations
         include restactd.host.registry
+        include restactd.host.replay_floor
         include restactd.host.secrets
         include restactd.host.site_checks
         include restactd.host.store
@@ -820,6 +821,7 @@ views {
         exclude restactd.host.registrations -> restactd.host.telemetry
         exclude restactd.host.registry -> restactd.host.auth
         exclude restactd.host.registry -> restactd.host.store
+        exclude restactd.host.replay_floor -> restactd.host.store
         exclude restactd.host.secrets -> restactd.host.policy
         exclude restactd.host.secrets -> restactd.host.store
         exclude restactd.host.site_checks -> restactd.host.auth

@@ -304,7 +304,8 @@ async fn read_alone_still_does_for_the_writers_own_object() {
         let off = fx_on(b.store.clone(), false);
         let _scratch = b.scratch(&off.root);
         let folder = off.p("folder");
-        off.must_put(&off.alice, &folder, &folder_rule().to_string()).await;
+        // A host with folder rules off refuses the mark on a write, so it is stored through the one with them on.
+        fx.must_put(&fx.alice, &folder, &folder_rule().to_string()).await;
         let bobs = format!("{folder}/bobs");
         off.must_put(&off.bob, &bobs, r#"{"k":"v"}"#).await;
         let r = off.put(&off.bob, &bobs, &policy_body(&json!({ "read": ["public"] }))).await;

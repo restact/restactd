@@ -112,8 +112,8 @@ shared or unshared. `readers:<path>` names the audience instead of copying it:
 - **What it admits.** Any principal that may `read` the object at `<path>`. That is the
   object-level `read` decision a data-plane `GET /act/<path>` by the same principal and the same
   credential would reach: the object's own `$policy`, or its governing anchor (ADR-0062), or the
-  default, with a path-scoped sub-token's confinement applied (ADR-0092). This is the decision under the
-  baseline object policy (`$policy`, governing anchor, default); an accessor verb's `execute`
+  default with the readers a folder hands down (ADR-0226), with a path-scoped sub-token's confinement applied (ADR-0092). This is the decision under the
+  baseline object policy; an accessor verb's `execute`
   policy is not consulted. A principal is admitted only if that `GET` would return the object. A publicly readable object therefore admits the
   anonymous principal too.
 - **Live.** It is evaluated per request against current state, never snapshotted at deploy or at
@@ -129,7 +129,7 @@ shared or unshared. `readers:<path>` names the audience instead of copying it:
   When none admits and one could not tell, the answer is `503` with `Retry-After` in place of `401`
   or `403`; listings keep hiding the verb. This covers every store read the decision makes,
   including each record on the governing-anchor walk: an unreadable anchor never falls through to
-  the default `read=[public]`.
+  the default.
   Each time it is evaluated, a `readers:` rule costs the store reads of one read check on the named
   object, and a refusal adds none. While an ancestor cannot be read, a named object that takes its
   policy from above gives `503` and an absent one is a non-match, the limit ADR-0062 records for `GET`.

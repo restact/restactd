@@ -60,7 +60,7 @@ An object is a path with data attached. Start with the collection root `links`, 
 
 ```sh
 curl -i -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"title":"Link shelf"}' localhost:8080/act/links
+  --data '{"title":"Link shelf","$policy":{"read":["public"],"inherit":["read"]}}' localhost:8080/act/links
 
 curl -i -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   --data '{"title":"The Rust Book","url":"https://doc.rust-lang.org/book/","tag":"rust"}' \
@@ -77,8 +77,9 @@ curl -H "Authorization: Bearer $BOB" localhost:8080/act/links/rust-book
 {"tag":"rust","title":"The Rust Book","url":"https://doc.rust-lang.org/book/"}
 ```
 
-With the default permissions, anyone can read this link and only Alice, its
-first writer, can change it. Check that Bob can't overwrite Alice's link and
+A new object is private to its first writer. Here `links` says that anyone may
+read it and what is below it, so Bob can read this link, and only Alice can
+change it. Check that Bob can't overwrite Alice's link and
 an anonymous caller can't create a link with `PUT`.
 
 ```sh
@@ -287,7 +288,7 @@ A lifecycle hook is a verb with a reserved name that the host calls after a writ
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"title":"Latest link"}' localhost:8080/act/feed
+  --data '{"title":"Latest link","$policy":{"read":["public"]}}' localhost:8080/act/feed
 
 cat > oncreate.js <<'EOF'
 // links/{id}:onCreate  runs after a new link object is first written

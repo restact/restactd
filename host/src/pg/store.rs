@@ -4211,7 +4211,15 @@ mod tests {
         exec.object_put(
             &obj,
             &principal("alice"),
-            [("k".to_string(), serde_json::json!("v"))].into_iter().collect(),
+            [
+                ("k".to_string(), serde_json::json!("v")),
+                (
+                    "$policy".to_string(),
+                    serde_json::json!(r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
+                ),
+            ]
+            .into_iter()
+            .collect(),
             None,
         )
         .expect("seed on postgres");

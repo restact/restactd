@@ -97,7 +97,15 @@ impl Fx {
     }
     async fn anchor(&self, name: &str, policy: &str) -> String {
         let a = self.p(name);
-        self.must_put(&self.alice, &a, &format!(r#"{{"k":"v","$policy":{policy}}}"#)).await;
+        if self.st.policy_inheritance {
+            self.must_put(&self.alice, &a, &format!(r#"{{"k":"v","$policy":{policy}}}"#)).await;
+        } else {
+            // A host without folder rules refuses the marker on a write, so it is stored as one that had them
+            // left it.
+            let attrs = [("k", "v"), ("$owner", "alice"), ("$policy", policy)];
+            let attrs = attrs.into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+            self.st.store.put_attrs(&a, &attrs).expect("seed the marker");
+        }
         a
     }
     async fn delete(&self, who: &str, path: &str) -> Resp {

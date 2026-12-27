@@ -173,6 +173,8 @@ pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+#[cfg(test)]
+pub(crate) mod object_read_cache_tests;
 /// ADR-0108 D7: a `readers:` matcher whose store read failed.
 #[cfg(test)]
 mod readers_fault_tests;
@@ -235,6 +237,9 @@ pub(crate) mod hook_definition_tests;
 /// restact#307 (ADR-0120 D8): the hook read-gate tests.
 #[cfg(test)]
 pub(crate) mod hook_read_gate_tests;
+/// The deploy warning for a lifecycle hook its owner could not run.
+#[cfg(test)]
+mod hook_warning_tests;
 #[cfg(test)]
 pub(crate) mod idem_runtime_thread_tests;
 #[cfg(test)]
@@ -263,6 +268,9 @@ pub(crate) mod paused_hook_tests;
 /// Request content over a size cap answers `payload-too-large`.
 #[cfg(test)]
 pub(crate) mod payload_too_large_tests;
+/// A verb reads back what it is creating.
+#[cfg(test)]
+mod pending_read_back_tests;
 /// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
 #[cfg(test)]
 pub(crate) mod publish_integrity_tests;
@@ -361,6 +369,9 @@ pub(crate) mod transport_guard_tests;
 pub(crate) mod ancestry_guard_tests;
 #[cfg(test)]
 pub(crate) mod anchor_delete_tests;
+/// A delete gives no object new readers, and replay stops where the readers change (ADR-0226).
+#[cfg(test)]
+mod handed_down_delete_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
@@ -759,10 +770,16 @@ pub(crate) mod seed_apply_tests;
 #[cfg(test)]
 mod allow_head_tests;
 mod creation_allow_tests;
+/// Which forms of `$policy.inherit` a write may carry.
+#[cfg(test)]
+mod inherit_form_tests;
 /// The `@shared` state a delete clears at its object's path and at the patterns anchored there.
 #[cfg(test)]
 pub(crate) mod leftover_state_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;
+/// Who may read an object without a rule, one table over every read interface.
+#[cfg(test)]
+mod read_resolver_tests;
 mod registration_allow_tests;

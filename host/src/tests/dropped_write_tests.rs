@@ -412,7 +412,9 @@ async fn creating_commit(fx: &Fx, verb: &str, name: &str, body: &str) -> (Status
     park.release();
     let (status, _) = call.await.unwrap();
     let (e1, h1) = fx.activity(&path);
-    (status, fx.status_of(&path).await, e1 - e0, h1 - h0)
+    // Bob creates it, so bob owns it and is the one who reads it.
+    let exists = raw(&fx.st, "GET", &format!("/act/{path}"), &fx.bob, None, "").await.0;
+    (status, exists, e1 - e0, h1 - h0)
 }
 
 async fn creating_write(atomic: bool) {

@@ -98,6 +98,13 @@ fn rig(be: Be, stored: Stored) -> Rig {
     Rig::new(be, stored, quotas())
 }
 
+/// A folder at `root` that hands public read down, so a hook runs for objects its registrant did not write.
+fn open_folder(rig: &Rig, root: &str) {
+    let policy = r#"{"read":["public"],"write":["public"],"delete":["owner"],"inherit":["read"]}"#;
+    let attrs = crate::store::Attrs::from([("$policy".to_string(), serde_json::json!(policy))]);
+    rig.exec.object_put(root, &who("folder"), attrs, None).expect("plant the folder");
+}
+
 /// A parent that composes `child` and returns the code of the child's error, or the child's output when it
 /// succeeds. Its allocator never reuses memory, so the code survives the message being written after it.
 fn composing_guest(child: &str) -> Vec<u8> {
@@ -611,6 +618,7 @@ fn a_lifecycle_hook_that_traps_after_a_loop_is_charged_to_its_registrant() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let root = format!("tfh{}", NEXT.fetch_add(1, Ordering::SeqCst));
+        open_folder(&rig, &root);
         let mut o = opts(VerbKind::Action, false, false);
         o.limits = limits();
         o.policy = crate::policy::Policy::default_for("alice");
@@ -683,6 +691,7 @@ fn a_hook_run_inside_a_frame_is_not_part_of_the_frames_forfeit() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let root = format!("tfw{}", NEXT.fetch_add(1, Ordering::SeqCst));
+        open_folder(&rig, &root);
         let object = format!("{root}/o1");
         let mut o = opts(VerbKind::Action, false, false);
         o.limits = Limits { fuel: GRANT, wall_clock_ms: 1_000, ..Limits::default() };
@@ -748,6 +757,7 @@ fn a_hook_that_traps_inside_a_request_reports_nothing() {
     const GRANT: u64 = 100_000_000_000;
     let rig = rig(Be::InProc, Stored::Mem);
     let root = format!("tfr{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    open_folder(&rig, &root);
     let object = format!("{root}/o1");
     let mut o = opts(VerbKind::Action, false, false);
     o.limits = Limits { fuel: GRANT, wall_clock_ms: 1_000, ..Limits::default() };

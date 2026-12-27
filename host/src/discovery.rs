@@ -197,7 +197,7 @@ pub(crate) fn listed_descriptors(
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
 /// OIDC header when it is another one, and each configured trusted identity header.
-fn identity_vary(state: &AppState) -> String {
+pub(crate) fn identity_vary(state: &AppState) -> String {
     let mut names: Vec<String> = vec!["Authorization".to_string()];
     if let Some(o) = &state.oidc {
         let h = o.header_name();
@@ -519,6 +519,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.policy_inheritance {
         features.push("object-policy-inheritance");
     }
+    // Reading handed down by a folder's `inherit: ["read"]` (ADR-0226).
+    features.push("object-read-inheritance");
     // Governed creation (ADR-0085): a first write at a path no marked anchor
     // governs is refused unless the write itself establishes `$policy`
     // (self-anchoring). Advertised only when `RESTACT_GOVERNED_CREATION` enables

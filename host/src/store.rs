@@ -726,6 +726,50 @@ impl PropertyDefRecord {
     }
 }
 
+/// What a `$policy` hands to the objects below it (ADR-0062, ADR-0226). Written as `false`, `true` or
+/// `["read"]`; any other value does not parse, so it resolves as a malformed policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Inherit {
+    /// The policy governs its own object only.
+    #[default]
+    Off,
+    /// `true`: a governing anchor, which decides for the objects below it that have no `$policy`. Applies only
+    /// on a host with `RESTACT_POLICY_INHERITANCE`.
+    Folder,
+    /// `["read"]`: the `read` list also decides who may read the objects below it that have no `$policy`.
+    Read,
+}
+
+impl Inherit {
+    fn is_off(&self) -> bool {
+        matches!(self, Inherit::Off)
+    }
+}
+
+impl Serialize for Inherit {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Inherit::Off => s.serialize_bool(false),
+            Inherit::Folder => s.serialize_bool(true),
+            Inherit::Read => ["read"].serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Inherit {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        match &v {
+            serde_json::Value::Bool(false) => Ok(Inherit::Off),
+            serde_json::Value::Bool(true) => Ok(Inherit::Folder),
+            serde_json::Value::Array(a) if a.len() == 1 && a.first().and_then(|x| x.as_str()) == Some("read") => {
+                Ok(Inherit::Read)
+            }
+            _ => Err(serde::de::Error::custom("inherit must be false, true or [\"read\"]")),
+        }
+    }
+}
+
 /// Persisted form of an object-level policy (ADR-0031), stored as the JSON value
 /// of the reserved `$policy` attribute. Subjects are wire tokens (`public`,
 /// `owner`, `role:x`, …). A written record names `read` and holds no empty list;
@@ -745,16 +789,10 @@ pub struct ObjectPolicyRecord {
     pub write: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delete: Vec<String>,
-    /// Prefix-inheritance marker (ADR-0062). When `true`, this stored `$policy`
-    /// is a **governing anchor**: descendant objects that lack their own
-    /// `$policy` resolve their effective policy from this record (see
-    /// `wasm_exec::data`'s policy resolver). When `false`/absent — the universal
-    /// case — the policy governs only its own object, exactly as before, so the
-    /// field is inert until an owner deliberately marks an anchor AND the host
-    /// enables `RESTACT_POLICY_INHERITANCE`. Left out of the stored form when
-    /// false.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub inherit: bool,
+    /// What this policy hands to the objects below it (see `wasm_exec::data`'s policy resolver). Left out of
+    /// the stored form when `false`.
+    #[serde(default, skip_serializing_if = "Inherit::is_off")]
+    pub inherit: Inherit,
     /// Who may publish to the object's topic (ADR-0223), `None` where the policy sets no list. A stored list
     /// that does not validate, `null` included, leaves the whole record unparseable, so it denies.
     #[serde(default, deserialize_with = "present_publish_list", skip_serializing_if = "Option::is_none")]
@@ -779,17 +817,9 @@ pub fn policy_unknown_member(v: &serde_json::Value) -> Option<String> {
     Some(esc)
 }
 
-/// `#[serde(skip_serializing_if)]` predicate: omit the `inherit` marker when
-/// unset so an unmarked policy serializes byte-identically to the pre-ADR-0062
-/// shape.
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
 impl ObjectPolicyRecord {
     /// Resolve into the in-memory [`ObjectPolicy`]. An omitted or empty list admits the owner alone, `read`
-    /// included, so no stored record is read wider than it says. Only a missing `$policy` is
-    /// [`ObjectPolicy::default`].
+    /// included, so no stored record is read wider than it says.
     pub fn to_policy(&self) -> ObjectPolicy {
         let closed = |list: &[String]| if list.is_empty() { vec![Subject::Owner] } else { parse_subjects(list) };
         ObjectPolicy { read: closed(&self.read), write: closed(&self.write), delete: closed(&self.delete) }
@@ -811,8 +841,8 @@ impl ObjectPolicyRecord {
             // The effective (defaults-filled) view does not surface the anchor
             // marker; governance is reported through `?meta=policy`'s `source`
             // field (ADR-0062). The `raw=1` view reads the STORED record verbatim,
-            // so it still shows `inherit:true` on a marked anchor.
-            inherit: false,
+            // so it still shows the `inherit` member.
+            inherit: Inherit::Off,
             // Not part of [`ObjectPolicy`]: the read-back adds the governing list itself.
             publish: None,
         }
@@ -842,11 +872,16 @@ pub(crate) fn parse_object_policy(raw: &str) -> Option<ObjectPolicyRecord> {
 }
 
 /// True when the stored `$policy` string `raw` is a **marked governing anchor**
-/// (`"inherit": true`, ADR-0062) — the resolver's ancestor-walk predicate. A
+/// (`"inherit": true`, ADR-0062) — the resolver's ancestor-walk predicate. `["read"]` is not an anchor. A
 /// malformed/absent marker (or unparseable `$policy`) is not an anchor
 /// (fail-safe to non-governance, i.e. today's per-object behavior).
 pub fn object_policy_marked_inherit(raw: &str) -> bool {
-    parse_object_policy(raw).is_some_and(|r| r.inherit)
+    parse_object_policy(raw).is_some_and(|r| r.inherit == Inherit::Folder)
+}
+
+/// True when `raw` hands its `read` list to the objects below it (`"inherit": ["read"]`, ADR-0226).
+pub(crate) fn object_policy_hands_read_down(raw: &str) -> bool {
+    parse_object_policy(raw).is_some_and(|r| r.inherit == Inherit::Read)
 }
 
 /// Is a stored `$policy` value well-formed (parses as an [`ObjectPolicyRecord`])?
@@ -856,9 +891,9 @@ pub fn object_policy_parseable(raw: &str) -> bool {
     parse_object_policy(raw).is_some()
 }
 
-/// The object's effective policy from its attribute map: parse the reserved
-/// `$policy` attribute, or [`ObjectPolicy::default`] when absent. An UNPARSEABLE
-/// value also yields the default here, so object-plane callers MUST screen it with
+/// The object's own policy from its attribute map: parse the reserved `$policy`
+/// attribute, or [`ObjectPolicy::unwritten`] for its `$owner` when absent. An
+/// UNPARSEABLE value yields the owner-only default here, so object-plane callers MUST screen it with
 /// [`object_policy_parseable`] first (`effective_object_policy_from` does, and denies).
 /// Defined here so both the data plane and the
 /// executor read `$policy` identically.
@@ -867,7 +902,11 @@ pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
         Some(serde_json::Value::String(raw)) => parse_object_policy(raw).map(|r| r.to_policy()).unwrap_or_default(),
         // ADR-0136 D6: a stored non-string `$policy` is unparseable, so it denies (never public).
         Some(_) => ObjectPolicy { read: Vec::new(), write: Vec::new(), delete: Vec::new() },
-        None => ObjectPolicy::default(),
+        None => match attrs.get("$owner") {
+            None => ObjectPolicy::unwritten("anonymous"),
+            Some(serde_json::Value::String(owner)) => ObjectPolicy::unwritten(owner),
+            Some(_) => ObjectPolicy::default(),
+        },
     }
 }
 
@@ -7849,7 +7888,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     //
     // — the measured `trap` / "No such file or directory (os error 2)" 500s, and a torn
     // state file, which for a `$policy`-bearing object degrades OPEN (`get_attrs` Err →
-    // `unwrap_or_default()` → `ObjectPolicy::default()`, i.e. public read). A unique
+    // `unwrap_or_default()` → no `$owner` and no `$policy`, i.e. public read). A unique
     // name removes the whole class independently of any locking, so it also covers the
     // two-hosts case no in-host lock can reach.
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");
@@ -9816,9 +9855,17 @@ mod tests {
             let bad: ObjectPolicyRecord = serde_json::from_str(r#"{"read":["team:admins"]}"#).unwrap();
             assert!(matches!(bad.to_policy().read.as_slice(), [Subject::Never(_)]));
 
-            // object_policy_from_attrs: absent/empty → default; present → parsed.
+            // object_policy_from_attrs: absent → by owner; present → parsed.
             let mut attrs: Attrs = BTreeMap::new();
+            // Nobody owns it, or `anonymous` does: public to read, and still written only by the owner.
+            let unowned = object_policy_from_attrs(&attrs);
+            assert_eq!(unowned.read, vec![Subject::Public]);
+            assert_eq!((unowned.write, unowned.delete), (vec![Subject::Owner], vec![Subject::Owner]));
+            attrs.insert("$owner".to_string(), serde_json::Value::from("anonymous"));
+            assert_eq!(object_policy_from_attrs(&attrs).read, vec![Subject::Public]);
+            attrs.insert("$owner".to_string(), serde_json::Value::from("alice"));
             assert_eq!(object_policy_from_attrs(&attrs), ObjectPolicy::default());
+            assert_eq!(ObjectPolicy::default().read, vec![Subject::Owner]);
             attrs.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"]}"#.to_string()));
             assert_eq!(object_policy_from_attrs(&attrs).read, vec![Subject::Owner]);
             // Unparseable $policy fails safe to the default (never deny-all).
@@ -9841,7 +9888,7 @@ mod tests {
             assert!(!object_policy_parseable(r#"{"rules":[{"effect":"allow","subject":"owner","action":"read"}]}"#));
             assert!(object_policy_parseable(r#"{"inherit":true,"read":["owner"],"write":[],"delete":["owner"]}"#));
             let rec: ObjectPolicyRecord = serde_json::from_str(r#"{"inherit":true,"read":["owner"]}"#).unwrap();
-            assert!(rec.inherit);
+            assert_eq!(rec.inherit, Inherit::Folder);
             assert_eq!(rec.read, vec!["owner".to_string()]);
 
             // An UNMARKED record serializes byte-identically to the pre-ADR-0062 shape
@@ -9851,7 +9898,7 @@ mod tests {
             let json = serde_json::to_string(&unmarked).unwrap();
             assert!(!json.contains("inherit"), "unmarked policy omits the marker: {json}");
             // A marked record DOES serialize the marker (raw read-back auditability).
-            let marked = ObjectPolicyRecord { inherit: true, ..Default::default() };
+            let marked = ObjectPolicyRecord { inherit: Inherit::Folder, ..Default::default() };
             assert!(serde_json::to_string(&marked).unwrap().contains("\"inherit\":true"));
         }
         crate::tests::test_support::run_cases!(

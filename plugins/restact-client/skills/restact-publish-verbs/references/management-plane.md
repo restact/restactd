@@ -107,6 +107,10 @@ proportionally. The warning suggests increasing `?fuel=`. When the default alrea
 ceiling, reduce the source size or ask the operator to raise the ceiling. `PUT …/code` (`204`)
 carries none of these warnings.
 
+A lifecycle hook (`onCreate`/`onChange`/`onDelete`) deployed with authentication on also warns when its owner
+could not read somebody else's object at its pattern with no `$policy`: it is skipped there. Set
+`$policy.read`, or `"inherit": ["read"]` on a folder above that the owner may read.
+
 ## `…/meta` — read-only entry and members
 
 `GET …/meta` → the verb's discovery entry plus members: `route` and `verb` (kind, **effective** limits (after server clamping), declared capabilities, call graph, `httpVerb` for an HTTP verb; no data-property `default` or `acl`, read those at `…/props`), `owner`, `grants` (the gated capabilities the verb holds), `limits`, `sourceMediaType` (a verb deployed from source), `boundVia` (while stamped) and `paused: true` (while a hook is paused). The first place

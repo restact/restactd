@@ -142,8 +142,12 @@ async fn a_crossed_pair_of_hooks_fires_the_leftmost_literal_one_in_every_cell() 
                 }
             };
 
-            // Live node: creating the object fires exactly the leftmost-literal hook.
-            assert_eq!(n.put_obj("carol", &target).await, StatusCode::CREATED);
+            // Live node: creating the object fires exactly the leftmost-literal hook. bob's hooks run
+            // only on an object bob may read.
+            let body = r#"{"k":"v","$policy":{"read":["public"]}}"#;
+            let uri = format!("/act/{target}");
+            let made = raw(&n.st, "PUT", &uri, Some(n.tok("carol")), Some("application/json"), body).await;
+            assert_eq!(made.status, StatusCode::CREATED, "{}", made.text);
             let (l_ran, r_ran) = fired("bob").await;
             assert!(l_ran || r_ran, "[{}/{order}/live] control: a hook fired at all (L={l_ran} R={r_ran})", b.name);
             assert!(l_ran, "[{}/{order}/live] the leftmost-literal hook fired (R fired instead: {r_ran})", b.name);
@@ -153,7 +157,8 @@ async fn a_crossed_pair_of_hooks_fires_the_leftmost_literal_one_in_every_cell() 
             assert_eq!(n.delete_obj("carol", &target).await.status, StatusCode::NO_CONTENT);
             assert_eq!(n.delete_obj("bob", &hits).await.status, StatusCode::NO_CONTENT, "clear the hits object");
             let re = n.rebuilt();
-            assert_eq!(re.put_obj("carol", &target).await, StatusCode::CREATED);
+            let made = raw(&re.st, "PUT", &uri, Some(re.tok("carol")), Some("application/json"), body).await;
+            assert_eq!(made.status, StatusCode::CREATED, "{}", made.text);
             let (l_ran, r_ran) = fired("bob").await;
             assert!(l_ran && !r_ran, "[{}/{order}/rebuilt] hook parity after a restart: L={l_ran} R={r_ran}", b.name);
         }
