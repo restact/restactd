@@ -1982,6 +1982,8 @@ struct HostState {
     /// ADR-0126 D2: the script heap of this frame's verb when it is a source-language verb,
     /// else `None`. A script frame's `get-bytes` is capped at a quarter of it.
     script_heap: Option<usize>,
+    /// [`frame::page_divisor`] of this frame's verb.
+    page_divisor: usize,
     /// This frame's HTTP request, stored response and sticky first refusal (ADR-0161 D8, D9). The
     /// root frame carries the `invoke_http` entry, every other frame the synthetic request of its
     /// kind; `None` wherever no request-serving guest runs: a native verb's frame and the
@@ -5704,7 +5706,10 @@ impl rest_act::plugin::object::Host for HostState {
                 token,
                 &self.principal,
                 self.wall.deadline,
-                data::verb_page_bytes(self.script_heap.map_or(self.max_memory, |heap| heap.min(self.max_memory))),
+                data::verb_page_bytes(
+                    self.script_heap.map_or(self.max_memory, |heap| heap.min(self.max_memory)),
+                    self.page_divisor,
+                ),
             )
             .map_err(wasmtime::Error::new)?;
         Ok(rest_act::plugin::object::QueryPage {
@@ -7752,6 +7757,7 @@ fn invoke_core_resolved(
                 data,
                 request: request.clone(),
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
+                page_divisor: frame::page_divisor(&dv.source_media_type),
                 http: Some(http_frame),
                 property_refusal: None,
                 publisher: PublisherFacts {
@@ -8382,6 +8388,7 @@ fn invoke_native(
         data,
         request,
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
+        page_divisor: frame::page_divisor(&dv.source_media_type),
         http: None,
         property_refusal: None,
         publisher: Default::default(),
@@ -10239,6 +10246,7 @@ mod llm_call_site_tests {
             data: None,
             request: None,
             script_heap: None,
+            page_divisor: 4,
             http: None,
             property_refusal: None,
             publisher: Default::default(),
@@ -10531,6 +10539,7 @@ mod script_blob_read_tests {
             }),
             request: None,
             script_heap,
+            page_divisor: 4,
             http: None,
             property_refusal: None,
             publisher: Default::default(),

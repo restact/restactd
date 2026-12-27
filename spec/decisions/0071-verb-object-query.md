@@ -487,12 +487,14 @@ failure (`501`) is unchanged: it answers the two counts, never the bytes.
 the scan ends and returns its read permit. The native `query` capability passes no deadline.
 
 **B6. The size limit of a page.** The object listing and the native `query` capability end a page at 64 MiB. A
-verb's `query` ends it at a quarter of the memory the page has to fit in, and never above 64 MiB: the script heap
-of 24 MiB for a script verb, so 6 MiB, and the verb's memory limit for a compiled one, so 8 MiB at the default. The
-rest is for the copy that crosses into the guest, for values that take more room in a script engine than the
-estimate says, and for the verb's own data. The limit follows from the deployment, so it has no setting, and it is
-the same on both executor backends. It never makes a page empty: a page holds its first row whatever that weighs. A
-single row larger than the verb's memory still ends the verb with `memory-limit`.
+verb's `query` ends it at a share of the memory the page has to fit in, and never above 64 MiB: a quarter of the
+script heap of 24 MiB (the verb's memory limit when that is lower) for a JavaScript verb, so 6 MiB; a twelfth of it
+for a Python verb, so 2 MiB, because the Python runner holds each value in several forms at once; and a quarter of
+the memory limit for a compiled verb, so 8 MiB at the default. The rest is for the copy that crosses into the guest,
+for values that take more room in a script engine than the estimate says, and for the verb's own data. The limit
+follows from the deployment, so it has no setting, and it is the same on both executor backends. It never makes a
+page empty: a page holds its first row whatever that weighs. A single row larger than the verb's memory still ends
+the verb with `memory-limit`.
 
 ### Alternatives considered
 

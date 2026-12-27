@@ -6424,8 +6424,8 @@ impl Default for ReadLimits {
 
 /// The most a page of a verb's `query` weighs, for a verb whose data has `memory` bytes to live in (ADR-0071 B6). The
 /// rest is for the copy into the guest and for values that take more room there than the estimate says.
-pub(crate) fn verb_page_bytes(memory: usize) -> usize {
-    (memory / 4).min(PAGE_BYTES)
+pub(crate) fn verb_page_bytes(memory: usize, divisor: usize) -> usize {
+    (memory / divisor).min(PAGE_BYTES)
 }
 
 /// What a returned row weighs in its page: what the caller is given, and nothing a hidden record can move. A

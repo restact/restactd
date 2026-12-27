@@ -756,12 +756,15 @@ fn a_load_ends_before_a_row_it_cannot_read() {
 }
 
 #[test]
-fn a_verb_page_is_a_quarter_of_the_memory_and_at_most_64_mib() {
-    assert_eq!(verb_page_bytes(crate::wasm_exec::frame::SCRIPT_HEAP_BYTES), 6 << 20, "a script frame");
-    assert_eq!(verb_page_bytes(Limits::default().memory_bytes), 8 << 20, "a compiled verb at the default limit");
-    assert_eq!(verb_page_bytes(256 << 20), 64 << 20);
-    assert_eq!(verb_page_bytes(1 << 30), 64 << 20, "never above the listing's page");
-    assert_eq!(verb_page_bytes(0), 0);
+fn a_verb_page_is_its_share_of_the_memory_and_at_most_64_mib() {
+    use crate::wasm_exec::frame::{page_divisor, SCRIPT_HEAP_BYTES};
+    let page = |memory, media: &str| verb_page_bytes(memory, page_divisor(media));
+    assert_eq!(page(SCRIPT_HEAP_BYTES, "text/javascript"), 6 << 20);
+    assert_eq!(page(SCRIPT_HEAP_BYTES, "text/x-python"), 2 << 20);
+    assert_eq!(page(Limits::default().memory_bytes, "application/wasm"), 8 << 20, "at the default limit");
+    assert_eq!(page(256 << 20, "application/wasm"), 64 << 20);
+    assert_eq!(page(1 << 30, "application/wasm"), 64 << 20, "never above the listing's page");
+    assert_eq!(page(0, "text/x-python"), 0);
 }
 
 /// An array and an object of empty arrays: little text, many parsed bytes.

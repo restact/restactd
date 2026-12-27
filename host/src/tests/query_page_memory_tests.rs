@@ -48,6 +48,11 @@ fn nested() -> (&'static str, Value) {
     ("flat", Value::Array(items))
 }
 
+/// Many small values that take little room in the estimate and the most in the Python runner.
+fn booleans() -> (&'static str, Value) {
+    ("flags", Value::Array((0..4096).map(|i| json!(i % 2 == 0)).collect()))
+}
+
 #[derive(Clone, Copy)]
 enum Tier {
     Js,
@@ -57,7 +62,12 @@ enum Tier {
 
 /// A host over a file store holding `ROWS` rows of `member` under `q/`, with `q:run` deployed. `None` when
 /// an artifact is missing and not required.
-fn host(tier: Tier, process: bool, member: (&str, Value)) -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
+fn host(
+    tier: Tier,
+    process: bool,
+    member: (&str, Value),
+    memory: usize,
+) -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
     let (code, media) = match tier {
         Tier::Js => (js_runner()?, "text/javascript"),
         Tier::Py => {
@@ -103,7 +113,7 @@ fn host(tier: Tier, process: bool, member: (&str, Value)) -> Option<(Arc<dyn Exe
     let mut opts: DeployOptions = wait_opts();
     opts.grant_data = true;
     opts.policy = crate::policy::Policy::default_for("alice");
-    opts.limits = Limits { fuel: 50_000_000_000, wall_clock_ms: 30_000, ..Limits::default() };
+    opts.limits = Limits { fuel: 50_000_000_000, wall_clock_ms: 30_000, memory_bytes: memory };
     match tier {
         Tier::Compiled => {
             exec.deploy("q:run", &code, opts).expect("deploy obj-probe-sdk");
@@ -129,8 +139,12 @@ fn every_row() -> Vec<String> {
 
 /// The whole cursor walk of a script verb, one invocation a page.
 fn script_walk(tier: Tier, process: bool, member: (&str, Value), order: &str) {
+    script_walk_in(tier, process, member, order, Limits::default().memory_bytes);
+}
+
+fn script_walk_in(tier: Tier, process: bool, member: (&str, Value), order: &str, memory: usize) {
     let row_bytes = crate::strict_json::parsed_size(&member.1);
-    let Some((exec, _dir)) = host(tier, process, member) else { return };
+    let Some((exec, _dir)) = host(tier, process, member, memory) else { return };
     let (mut token, mut seen, mut pages) = (String::new(), Vec::new(), Vec::new());
     loop {
         let at = format!("page {} (rows so far a page: {pages:?}, about {row_bytes} parsed bytes a row)", pages.len());
@@ -156,7 +170,7 @@ fn script_walk(tier: Tier, process: bool, member: (&str, Value), order: &str) {
 /// The compiled probe answers one page's paths and no cursor, so the page is shown short of the data.
 fn compiled_page(process: bool, member: (&str, Value)) {
     let row_bytes = crate::strict_json::parsed_size(&member.1);
-    let Some((exec, _dir)) = host(Tier::Compiled, process, member) else { return };
+    let Some((exec, _dir)) = host(Tier::Compiled, process, member, Limits::default().memory_bytes) else { return };
     let out = invoke(&exec, "query q/".to_string(), &format!("about {row_bytes} parsed bytes a row"));
     let rows = out.split(',').filter(|p| !p.is_empty()).count();
     assert!((1..ROWS).contains(&rows), "one page of {rows} rows, about {row_bytes} parsed bytes each");
@@ -178,6 +192,10 @@ cells! {
     a_python_verbs_page_of_large_text_fits_its_heap: script_walk(Tier::Py, false, big_text(), "");
     a_python_verbs_page_of_nested_empties_fits_its_heap: script_walk(Tier::Py, false, nested(), "");
     a_python_verbs_page_ordered_by_nested_empties_fits_its_heap: script_walk(Tier::Py, false, nested(), "flat");
+    a_python_verbs_page_of_booleans_fits_its_heap: script_walk(Tier::Py, false, booleans(), "");
+    a_python_verbs_page_ordered_by_booleans_fits_its_heap: script_walk(Tier::Py, false, booleans(), "flags");
+    a_python_verbs_page_fits_a_memory_limit_under_the_heap: script_walk_in(Tier::Py, false, booleans(), "", 16 << 20);
+    a_js_verbs_page_fits_a_memory_limit_under_the_heap: script_walk_in(Tier::Js, false, booleans(), "", 16 << 20);
     a_compiled_verbs_page_of_large_text_fits_its_memory: compiled_page(false, big_text());
     a_compiled_verbs_page_of_nested_empties_fits_its_memory: compiled_page(false, nested());
     an_isolated_js_verbs_page_of_large_text_fits_its_heap: script_walk(Tier::Js, true, big_text(), "");
