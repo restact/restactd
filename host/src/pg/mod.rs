@@ -37,6 +37,7 @@ mod blob_bounded_tests;
 mod blob_gc_tests;
 mod coordinator;
 mod events;
+pub(crate) mod refused;
 #[cfg(test)]
 mod reset_lock_tests;
 #[cfg(test)]

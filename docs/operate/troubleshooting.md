@@ -129,6 +129,10 @@ fatal: refusing to boot: could not read the deployments from the store: <error>
 
 The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. When the error is `invalid deployments record`, one row of the PostgreSQL `deployments` table cannot be decoded: restore the table from a backup, or, when the error names the record's `kind`, see the next section. The same line with `objects` in place of `deployments` means that the host could not read the stored objects. Under `RESTACT_ISOLATION=process`, a worker that cannot list the deployed verbs cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` and the detail "the list of deployed verbs could not be read; retry" until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
 
+### Refuses to start: the list of refused subjects cannot be read
+
+The host does not start without the list, because that would let everyone on it back in. The message names the file, `<data-dir>/refused-subjects.json`, or the PostgreSQL table `refused_subjects`. If the file belongs to another system user, correct its owner. If it is damaged, put back the copy from the newest snapshot, or move the file away, and then [refuse](storage.md#refuse-a-subject) the missing names again before you start the server. A missing file means that nobody is refused.
+
 ### A stored verb record has an unknown `kind`
 
 ```text
@@ -337,7 +341,7 @@ If you do send a token and still get `401`, the body says why:
 {"detail":"invalid bearer token: bad signature encoding","restact_code":"unauthorized",…}
 ```
 
-Check that the token hasn't expired. If you use a shared secret, verify that the signer used the host's `RESTACT_JWT_SECRET` and that every node uses the same secret. For OIDC, check the issuer, audience and JWKS URL. Custom routes return the same `401` as `/act` for a token that fails verification. They never treat that request as anonymous.
+Check that the token hasn't expired. If you use a shared secret, verify that the signer used the host's `RESTACT_JWT_SECRET` and that every node uses the same secret. For OIDC, check the issuer, audience and JWKS URL. If all of that is right, the operator may have [refused the subject](storage.md#refuse-a-subject). The answer does not say so, but the server log does, and `restactd subject list` shows the names. Custom routes return the same `401` as `/act` for a token that fails verification. They never treat that request as anonymous.
 
 ### `403 forbidden`, "may not publish to this topic"
 

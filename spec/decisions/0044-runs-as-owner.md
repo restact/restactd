@@ -39,7 +39,8 @@ compose, accessor dispatch, and both executor backends, since the worker runs th
 2. Then the frame's principal becomes the synthesized owner principal — the same conservative
    attenuation as lifecycle hooks (`registrant_principal`, shared): the owning **subject
    only**, no roles/scopes/groups/claims; an `anonymous` owner synthesizes the anonymous
-   principal (a harmless no-op switch).
+   principal (a harmless no-op switch). When the operator refuses the owner
+   ([ADR-0225](0225-an-operator-can-refuse-a-subject.md)), the frame does not switch and the call is `503` `unavailable`.
 3. The switched principal **threads down the whole subtree**: the identity capability reports the
    owner, object-capability ACLs and the persist-time gates evaluate the owner, and descendants'
    execute policies are checked against the owner (the owner's verb acts as the owner

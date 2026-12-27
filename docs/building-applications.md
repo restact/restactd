@@ -82,7 +82,7 @@ global. Retrying after a startup failure keeps the first call's settings.
 
 The stock binary starts in `restactd::cli::main()`. It handles `--help`,
 `--version`, `healthcheck`, `checkpoint`, `restore`, `reown`, `audit ancestry`,
-`identity-key create` and `token mint` without starting a server. With no
+`identity-key create`, `subject` and `token mint` without starting a server. With no
 subcommand it calls `restactd::run_default()`. The return type of `cli::main()`
 is `anyhow::Result<ExitCode>`.
 

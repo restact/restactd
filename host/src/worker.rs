@@ -430,6 +430,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // — graft-aware via an inherited `TRACEPARENT` (pin 9), a fresh
         // local id when it was absent or malformed (pin 9b).
         let _worker_root = telemetry::enter_worker_root();
+        // The parent's names, held even when empty, so the whole tree decides as the parent would (ADR-0225 D6).
+        let _list = crate::refused_subjects::hold(crate::refused_subjects::Refused::from_names(
+            req.refused_subjects.iter().cloned(),
+        ));
         if let Some(ms) = req.deadline_unix_ms {
             wasm_exec::set_worker_deadline(ms);
         }

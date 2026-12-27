@@ -17,7 +17,9 @@
 //! artifacts under `store/` and the parent-only `webhook-replay.log` at the root. An artifact is named
 //! by its path under the data directory (`store/blobs`, `webhook-replay.log`). `store/page-token.key`
 //! moves aside in phase A but is never staged, so the next boot makes a new one. `identity.key`, beside
-//! `store/`, is never staged, copied or moved aside: the live key stays in place.
+//! `store/`, is never staged, copied or moved aside: the live key stays in place. `refused-subjects.json`, at the
+//! root too, is never replaced: the snapshot's goes in only where there is none, and a rollback leaves it
+//! (ADR-0225 D7).
 //!
 //! Every step is a rename that first checks where its artifact is, so a run cut off anywhere is
 //! finished or undone by the next run from the same marker. The marker holds only `ts` and `from`:
@@ -28,6 +30,7 @@ use std::path::{Path, PathBuf};
 use super::checkpoint::{data_dir, fail, is_store_root};
 use super::healthcheck::Failure;
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, RESTORE_MARKER};
+use crate::refused_subjects::{file, LIST_FILE};
 use crate::store::{
     copy_of_snapshot, fs_store_root, old_layout_refusal, sync_dir, sync_tree, under_store_root, verify_snapshot,
     verify_store_root, write_atomic, FORMAT_FILE, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS, STORE_SUBDIR,
@@ -66,7 +69,7 @@ type Rename<'a> = &'a mut dyn FnMut(&Path, &Path) -> std::io::Result<()>;
 
 /// Entries a data directory without a store may hold (D3 step 2), among them the identity key an operator places
 /// before a restore. `store/` itself may hold only [`ALLOWED_IN_STORE`].
-const ALLOWED_BESIDES: [&str; 4] = ["lost+found", "locks", "snapshots", crate::store::IDENTITY_KEY_FILE];
+const ALLOWED_BESIDES: [&str; 5] = ["lost+found", "locks", "snapshots", crate::store::IDENTITY_KEY_FILE, LIST_FILE];
 
 /// What a `store/` without a format stamp may hold: the lock files and the page-token key a server creates
 /// before the store has anything to stamp.
@@ -393,6 +396,16 @@ fn swap(data: &Path, staging: &Path, previous: &Path, rename: Rename) -> Result<
     flush(data)
 }
 
+/// Put the staged list in where the directory has none, so no restore replaces one.
+fn install_list(data: &Path, staging: &Path, rename: Rename) -> Result<(), String> {
+    let (staged, live) = (staging.join(LIST_FILE), data.join(LIST_FILE));
+    if !exists(&staged) || exists(&live) {
+        return Ok(());
+    }
+    move_to(&staged, &live, rename)?;
+    flush(data)
+}
+
 /// Flush a directory's entries, naming it on failure.
 fn flush(dir: &Path) -> Result<(), String> {
     sync_dir(dir).map_err(|e| format!("cannot flush {}: {e}", one_line(&dir.display().to_string())))
@@ -418,7 +431,22 @@ fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Fa
     // Step 6.
     verify_store_root(&staging.join(STORE_SUBDIR))
         .map_err(|e| abandon(format!("the snapshot failed verification: {e}")))?;
+    let listed = file::read(&staging.join(LIST_FILE))
+        .map_err(|e| abandon(format!("the snapshot failed verification: {e}")))?
+        .is_some();
     sync_tree(&staging).map_err(|e| abandon(format!("cannot flush the staged copy: {e}")))?;
+    // A `restactd subject` that began before the marker must not write between the check and the rename below.
+    let _list_lock = if listed {
+        Some(file::lock(dir, &FlockProbe, file::LOCK_WAIT).map_err(|e| {
+            let _ = remove_any(&staging);
+            match e {
+                file::LockError::Busy => fail(6, "another `restactd subject` command kept the list; try again"),
+                file::LockError::Failed(m) => fail(1, m),
+            }
+        })?)
+    } else {
+        None
+    };
 
     // Step 7: the marker, then phase A, then phase B.
     let marker_path = dir.join(RESTORE_MARKER);
@@ -428,7 +456,8 @@ fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Fa
     })?;
     let previous = marker.previous(dir);
     let mut real = |a: &Path, b: &Path| std::fs::rename(a, b);
-    if let Err(msg) = swap(dir, &staging, &previous, &mut real) {
+    let swapped = swap(dir, &staging, &previous, &mut real);
+    if let Err(msg) = swapped.and_then(|()| install_list(dir, &staging, &mut real)) {
         return Err(match roll_back(dir, &marker, &mut real) {
             Ok(()) => fail(1, format!("{msg}; the previous state was put back")),
             Err(why) => fail(

@@ -24,6 +24,7 @@ sources:
   - path: host/src/pg/store.rs
   - path: host/src/pg/coordinator.rs
   - path: host/src/pg/shared.rs
+  - path: host/src/pg/refused.rs
   - path: host/src/wasm_exec/governor_hold.rs
   - path: host/src/shared_state.rs
   - path: host/src/webhook_replay.rs
@@ -352,6 +353,13 @@ members when the registry indexes it, in the parent and in every worker; the rea
 `DeployedVerb.call_owners`, from the record's `call_owners` map, which a worker indexes the same way. The store keeps
 all of them in the record's JSON.
 No environment variable is involved.
+
+## Refused subjects under isolation
+
+The server alone reads the list of refused subjects, from the data directory's file or the PostgreSQL table
+(`refused_subjects/reader.rs`, `pg/refused.rs`). `wire_request` puts the names the call tree holds in
+`WireRequest.refused_subjects`, omitted when there are none, and `run_worker` holds them for its thread. A worker reads
+neither the file nor the table, so both backends answer alike.
 
 ## Identity under isolation (ADR-0173)
 

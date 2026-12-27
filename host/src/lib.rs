@@ -119,6 +119,7 @@ mod preconditions;
 /// restact#1026: per-principal in-flight wasm cap.
 mod principal_inflight;
 mod read_limiter;
+mod refused_subjects;
 mod seed;
 #[cfg(test)]
 mod tests;

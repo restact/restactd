@@ -239,6 +239,17 @@ pub(crate) async fn serve(
     // Handed to `run` at once, so every exit from here on (an early `?` included) leaves the
     // directory locked until the runtime is gone.
     lock_out.clone_from(&data_dir_lock);
+    // ADR-0225 D3: the refused subjects are read before anything listens or fires, and for the server's life.
+    let _refused_reader = match refused_subjects::reader::source(pg_url.as_deref(), data_dir.as_deref()) {
+        None => None,
+        Some(source) => match refused_subjects::reader::start(source).await {
+            Ok(watching) => Some(watching),
+            Err(e) => {
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+                return Err(BootError::refused(e));
+            }
+        },
+    };
     // ADR-0109 D12: `RESTACT_DELEGATION` fails closed. A bad value refuses boot;
     // `off` revokes every stored grant (in the shared store on a multi-node
     // backend) BEFORE the first request, and a revocation that cannot be

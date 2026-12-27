@@ -68,6 +68,7 @@ model {
             auth = component "auth" "Authentication: forwarded-identity / bearer-JWT → principal." "Rust module" { #HostCapabilityConfinement }
             canonical_json = component "canonical_json" "RFC 8785 (JCS) canonical JSON and the value normalizer for typed property values." "Rust module" { #HostCapabilityConfinement }
             policy = component "policy" "Authorization: the canonical-matcher policy profile." "Rust module" { #HostCapabilityConfinement }
+            refused_subjects = component "refused_subjects" "The subjects an operator refuses: the list's document and rules, and the copy this process refuses by." "Rust module" { #HostCapabilityConfinement }
             store = component "store" "Persistence: a content-addressed blob store + a verb-deployment manifest." "Rust module" { #HostCapabilityConfinement }
             boot = component "boot" "Process environment to running backends: env checks, data-dir lock, coordinator and store selection." "Rust module" { #HostExecutorBackends }
             compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" { #HostExecutorBackends }
@@ -250,6 +251,7 @@ model {
     restactd.host.cli -> restactd.host.executors "uses" #Minor
     restactd.host.cli -> restactd.host.identity "uses" #Minor
     restactd.host.cli -> restactd.host.pg "uses" #Minor
+    restactd.host.cli -> restactd.host.refused_subjects "uses" #Minor
     restactd.host.cli -> restactd.host.reown "uses" #Minor
     restactd.host.cli -> restactd.host.store "uses"
     restactd.host.cli -> restactd.host.wasm_exec "uses" #Minor
@@ -384,6 +386,7 @@ model {
     restactd.host.pg -> restactd.host.failure "uses" #Minor
     restactd.host.pg -> restactd.host.invoke "uses" #Minor
     restactd.host.pg -> restactd.host.quota "uses" #Minor
+    restactd.host.pg -> restactd.host.refused_subjects "uses" #Minor
     restactd.host.pg -> restactd.host.shared_state "uses" #Minor
     restactd.host.pg -> restactd.host.store "uses"
     restactd.host.pg -> restactd.host.sync "uses" #Minor
@@ -415,6 +418,7 @@ model {
     restactd.host.quota -> restactd.host.http_verb "uses" #Minor
     restactd.host.quota -> restactd.host.sync "uses" #Minor
     restactd.host.quota -> restactd.host.wasm_exec "uses" #Minor
+    restactd.host.refused_subjects -> restactd.host.datadir_lock "uses" #Minor
     restactd.host.registrations -> restactd.host.app_state "uses" #Minor
     restactd.host.registrations -> restactd.host.auth "uses" #Minor
     restactd.host.registrations -> restactd.host.coordinator "uses" #Minor
@@ -838,13 +842,16 @@ views {
         include restactd.host.grants
         include restactd.host.pg
         include restactd.host.policy
+        include restactd.host.refused_subjects
         include restactd.host.registry
         include restactd.host.store
         include restactd.host.telemetry
         include restactd.host.wasm_exec
         exclude restactd.host.cli -> restactd.host.pg
+        exclude restactd.host.cli -> restactd.host.refused_subjects
         exclude restactd.host.cli -> restactd.host.wasm_exec
         exclude restactd.host.grants -> restactd.host.auth
+        exclude restactd.host.pg -> restactd.host.refused_subjects
         exclude restactd.host.pg -> restactd.host.wasm_exec
         exclude restactd.host.policy -> restactd.host.registry
         exclude restactd.host.registry -> restactd.host.auth

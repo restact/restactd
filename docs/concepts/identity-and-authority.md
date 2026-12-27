@@ -39,6 +39,10 @@ Alice's book without giving Bob general write access. Review the action's inputs
 Lifecycle hooks run as the principal who deployed the hook. Schedules and subscriptions
 start calls as the principal who registered them.
 
+An operator can [refuse a principal](../operate/storage.md#refuse-a-subject). From then on
+nothing starts as that principal: its schedules, subscriptions and hooks stand still, and a
+call that reaches one of its `runs_as=owner` verbs gets `503`.
+
 ### Lent authority
 
 When Alice's `runs_as=owner` action calls a helper, the helper normally inherits

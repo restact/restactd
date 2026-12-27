@@ -191,7 +191,7 @@ truncate_all() {
   out=$(pg_sql \
     "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
      DO \$\$ DECLARE t text := 'blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors'; \
-     BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
+     BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; IF to_regclass('refused_subjects') IS NOT NULL THEN t := t || ', refused_subjects'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
      UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;") && return 0
   # A database no host has booted against has no ledger yet and nothing to empty.
   case "$out" in *'"event_log_ledger" does not exist'*) return 0 ;; esac
@@ -2714,6 +2714,17 @@ if RESTACT_LENT_PG_ONLY=1 RESTACT_REQUIRE_JS=1 RESTACT_DATABASE_URL="$RESTACT_DA
   ok "lent authority on PostgreSQL"
 else
   bad "lent authority on PostgreSQL (see its output above)"
+fi
+
+# ============================================================================
+# Refused subjects (ADR-0225): the cells the store takes part in, and two servers behind one command, in both modes.
+say "Phase: refused subjects against this database (refuse-subject-test.sh)"
+truncate_all
+stop_hosts
+if RESTACT_REFUSE_PG_ONLY=1 RESTACT_REQUIRE_JS=1 RESTACT_DATABASE_URL="$RESTACT_DATABASE_URL" RESTACT_TEST_PORT="$PORT_A" RESTACT_TEST_PORT_B="$PORT_B" ./scripts/refuse-subject-test.sh; then
+  ok "refused subjects on PostgreSQL"
+else
+  bad "refused subjects on PostgreSQL (see its output above)"
 fi
 
 # ============================================================================
