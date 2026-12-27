@@ -1968,6 +1968,10 @@ private_object_suite() {
     code "[$m] ... with status 400" 400 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$v}" "$B/act/$p/bad$n"
     code "[$m] ... and nothing stored" 404 "${AH[@]}" "$B/act/$p/bad$n"
   done
+
+  need_probe "[$m] a creation reads back its bytes" || return 0
+  code "[$m] alice deploys the probe" 201 -X POST "${AH[@]}" -H 'Content-Type: application/wasm' --data-binary @"$OBJ_PROBE" "$B/act/modules?verb=$p/%7Bid%7D:run&kind=action&exec=public&object=allow&$WALL"
+  body "[$m] a creation reads back the bytes it set" 'type=text/plain text=own' "${BH[@]}" -X POST --data-binary $'multi\nsetbytes text/plain own\nbytestext' "$B/act/$p/made:run"
 }
 
 # object_query_suite <label>: an object path takes no query parameter it did not name (ADR-0216).
