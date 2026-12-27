@@ -27,6 +27,7 @@ const JUDGING: &[&str] = &[
     "effective_object_policy",
     "effective_object_policy_checked",
     "effective_properties",
+    "lists_above",
     "nearest_marked_anchor",
     "object_read_allowed_checked",
     "object_read_gate",
@@ -37,8 +38,10 @@ const JUDGING: &[&str] = &[
     "readers_can_read",
     "replay_floor",
     "replay_floor_marked",
+    "resolve_policy",
     "resolve_property",
     "rules_if_shared_at",
+    "taken_in",
     "walk_above",
     "walk_governing_ancestors",
 ];
@@ -219,8 +222,23 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed {
         file: "wasm_exec/data.rs",
         function: "effective_object_policy_checked",
-        calls: &["walk_above"],
+        calls: &["resolve_policy"],
         why: RESOLVER,
+    },
+    Reviewed {
+        file: "wasm_exec/data.rs",
+        function: "resolve_policy",
+        calls: &["lists_above", "walk_above"],
+        why: RESOLVER,
+    },
+    Reviewed { file: "wasm_exec/data.rs", function: "lists_above", calls: &["walk_above"], why: RESOLVER },
+    Reviewed { file: "wasm_exec/data.rs", function: "taken_in", calls: &["lists_above"], why: RESOLVER },
+    Reviewed { file: "wasm_exec/data.rs", function: "anchor_lets_read", calls: &["taken_in"], why: WRITE },
+    Reviewed {
+        file: "wasm_exec/data/inherit_pass.rs",
+        function: "taken_in_or_malformed",
+        calls: &["taken_in"],
+        why: VIEW,
     },
     Reviewed {
         file: "wasm_exec/data.rs",
@@ -243,7 +261,7 @@ const REVIEWED: &[Reviewed] = &[
         why: RESOLVER,
     },
     Reviewed { file: "wasm_exec/data.rs", function: "replay_floor", calls: &["replay_floor_marked"], why: RESOLVER },
-    Reviewed { file: "wasm_exec/data.rs", function: "replay_floor_marked", calls: &["walk_above"], why: RESOLVER },
+    Reviewed { file: "wasm_exec/data.rs", function: "replay_floor_marked", calls: &["lists_above"], why: RESOLVER },
     Reviewed {
         file: "wasm_exec/data.rs",
         function: "allows_read",

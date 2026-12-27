@@ -27,6 +27,12 @@ fn marked(policy: Option<&Value>) -> bool {
     policy.and_then(Value::as_str).is_some_and(crate::store::object_policy_marked_inherit)
 }
 
+/// Whether a stored `$policy` leaves reading, or part of it, to what is above the object (ADR-0062).
+pub(super) fn takes_from_above(policy: Option<&Value>) -> bool {
+    let own = policy.and_then(Value::as_str).and_then(crate::store::parse_object_policy);
+    own.is_some_and(|r| r.to_policy().read.contains(&crate::policy::Subject::Inherited))
+}
+
 /// What one write or delete holds and needs, across the passes of [`with_governor_hold`].
 pub(super) struct GovernorHold<'a> {
     exclusive: &'a [&'a str],
@@ -176,13 +182,16 @@ impl ExecCtx {
     }
 
     /// Whether a write that takes an object's `$policy` from `before` to `after` puts it newly under
-    /// an anchor above: created or left with no policy of its own, or no longer a marked anchor,
-    /// whose descendants then pass to the one above.
+    /// an anchor above: created or left with no policy of its own, or with a `read` list that now takes the
+    /// readers from above, or no longer a marked anchor, whose descendants then pass to the one above.
     pub(super) fn newly_governed(&self, created: bool, before: Option<&Value>, after: Option<&Value>) -> bool {
         self.policy_inheritance
             && match after {
                 None => created || before.is_some(),
-                Some(_) => marked(before) && !marked(after),
+                Some(_) => {
+                    (marked(before) && !marked(after))
+                        || (takes_from_above(after) && (created || (before.is_some() && !takes_from_above(before))))
+                }
             }
     }
 

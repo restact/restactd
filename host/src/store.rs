@@ -822,7 +822,8 @@ impl ObjectPolicyRecord {
     /// included, so no stored record is read wider than it says.
     pub fn to_policy(&self) -> ObjectPolicy {
         let closed = |list: &[String]| if list.is_empty() { vec![Subject::Owner] } else { parse_subjects(list) };
-        ObjectPolicy { read: closed(&self.read), write: closed(&self.write), delete: closed(&self.delete) }
+        let read = if self.read.is_empty() { vec![Subject::Owner] } else { crate::policy::parse_read_list(&self.read) };
+        ObjectPolicy { read, write: closed(&self.write), delete: closed(&self.delete) }
     }
 
     /// Render an in-memory [`ObjectPolicy`] back to wire tokens (the inverse of

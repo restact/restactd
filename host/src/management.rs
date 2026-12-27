@@ -2355,10 +2355,11 @@ fn resolve_verify(
             &route,
             &opts.policy.owner,
             |r| {
-                exec.object_get_checked(r, who).unwrap_or_else(|e| {
+                let read = exec.object_get_for_use(r, who).unwrap_or_else(|e| {
                     fault = Some(e);
                     None
-                })
+                });
+                read.map(|(record, _)| record)
             },
             |r| backend.and_then(|b| crate::http_verb::verify_deploy::resolve_secret(b.as_ref(), r)),
         );

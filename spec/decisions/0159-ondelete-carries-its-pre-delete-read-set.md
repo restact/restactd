@@ -58,7 +58,8 @@ state the delete was decided on.
   the effective policy's owner and context attributes): `Everyone`, `Anon`, `Sub`, `Role`, `Group`,
   `Scope`, `Claim`. The `owner` matcher becomes `Sub(owner)`, or `Anon` for the anonymous owner.
   `prop:<name>` becomes `Sub(value)` when the governing record's stored value is a string, one `Sub`
-  for each text element when it is a list, and nothing otherwise. `readers:` and unparseable matchers become nothing. The set is sorted and
+  for each text element when it is a list, and nothing otherwise. `inherited` becomes the atoms of the
+  `read` list it stands for (ADR-0062), each resolved against the anchor that holds the list. `readers:` and unparseable matchers become nothing. The set is sorted and
   deduplicated, and any `Everyone` collapses it to `[Everyone]`.
 - **Admission.** A principal is admitted when some atom admits it: `Everyone` admits all; `Anon`
   admits a principal with no subject; `Sub(s)` admits subject `s`; the others test the principal's

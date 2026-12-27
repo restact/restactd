@@ -18900,7 +18900,9 @@ async fn discovery_advertises_readers_matchers_cases() {
             assert_eq!(s, StatusCode::OK);
             let v: serde_json::Value = serde_json::from_str(&body).unwrap();
             let feats = v["service"]["features"].as_array().unwrap();
-            assert!(feats.iter().any(|f| f == "readers-matchers"), "missing feature readers-matchers: {feats:?}");
+            for token in ["readers-matchers", "inherited-matcher"] {
+                assert!(feats.iter().any(|f| f == token), "missing feature {token}: {feats:?}");
+            }
         }
     }
     /// D7 — a bare string and a list are accepted in verb policy and round-trip as

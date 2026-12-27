@@ -232,6 +232,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/POLICY-REFUSED-FORMS" Core "Authorization policy";
     "AUTHZ/READ-HANDDOWN" Objects "Handing reading down";
     "AUTHZ/READ-HANDDOWN-DELETE" Objects "Handing reading down";
+    "AUTHZ/READ-INHERITED" Objects "Prefix-inherited object policy";
     "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/PY-OTHER-403" Core "Execution identity";
     "AUTHZ/READERS-COMPOSE" Core "Execution identity";

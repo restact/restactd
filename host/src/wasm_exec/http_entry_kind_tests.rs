@@ -300,16 +300,6 @@ impl Executor for RecordExec {
     ) -> std::result::Result<Option<crate::store::Attrs>, crate::wasm_exec::InvokeError> {
         self.inner.object_get_checked(p, who)
     }
-    fn object_get_withheld(
-        &self,
-        p: &str,
-        who: &crate::auth::Principal,
-    ) -> std::result::Result<
-        Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>,
-        crate::wasm_exec::InvokeError,
-    > {
-        self.inner.object_get_withheld(p, who)
-    }
     fn object_put(
         &self,
         p: &str,
@@ -399,6 +389,16 @@ impl Executor for RecordExec {
         raw: bool,
     ) -> Result<Option<crate::executors::PolicyReadback>, InvokeError> {
         self.inner.object_policy(p, who, raw)
+    }
+    fn object_get_for_use(
+        &self,
+        object_path: &str,
+        principal: &crate::Principal,
+    ) -> std::result::Result<
+        Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>,
+        crate::wasm_exec::InvokeError,
+    > {
+        self.inner.object_get_for_use(object_path, principal)
     }
     fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {
         self.inner.object_own_policy_raw(p)

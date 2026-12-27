@@ -821,6 +821,22 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
         write_ref(&rig.st, "alice", &g.reference, "short", Some(&format!("[{}]", entry(&g.route, "alice")))).await;
         answers.push(("key too short", deliver(&rig.st, &g.route, body, &github("short", body)).await));
 
+        // The verb's owner still reads the reference, but only through `inherited`.
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let set = |path: &str, policy: &str| {
+            let mut attrs = rig.st.store.get_attrs(path).expect("read");
+            attrs.insert("$owner".to_string(), "mallory".into());
+            attrs.insert("$policy".to_string(), policy.into());
+            rig.st.store.put_attrs(path, &attrs).expect("plant");
+        };
+        set("ws/1", r#"{"read":["sub:alice"],"inherit":["read"]}"#);
+        set(&g.reference, r#"{"read":["owner","inherited"]}"#);
+        let alice = crate::wasm_exec::registrant_principal("alice");
+        assert!(rig.st.exec.object_get_checked(&g.reference, &alice).expect("read").is_some(), "[{be:?}] control");
+        let before = rig.resolves();
+        answers.push(("read through a folder only", deliver(&rig.st, &g.route, body, &github(KEY, body)).await));
+        assert_eq!(rig.resolves(), before, "[{be:?}] refused with no key lookup");
+
         let first = &answers[0].1;
         assert_eq!(first.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] {}", first.text);
         assert_eq!(first.code(), "unavailable", "[{be:?}] {}", first.text);

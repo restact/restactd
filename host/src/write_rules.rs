@@ -317,7 +317,7 @@ fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String,
         return Err("'$policy' must name 'read', the list of who may read".to_string());
     }
     for (name, list) in [("read", &rec.read), ("write", &rec.write), ("delete", &rec.delete)] {
-        if let Some(fault) = v.get(name).and_then(|_| list_fault(list)) {
+        if let Some(fault) = v.get(name).and_then(|_| list_fault(list, name == "read")) {
             return Err(format!("'$policy' list '{name}' {fault}"));
         }
     }
@@ -352,8 +352,8 @@ fn mistyped_member(v: &serde_json::Value) -> Option<&'static str> {
     list.or_else(|| v.get("inherit").is_some_and(inherit).then_some("inherit"))
 }
 
-/// What is wrong with a list a `$policy` sends.
-fn list_fault(list: &[String]) -> Option<String> {
+/// What is wrong with a list a `$policy` sends. Only the `read` list may hold `inherited` (ADR-0062).
+fn list_fault(list: &[String], read: bool) -> Option<String> {
     if list.is_empty() {
         return Some("is empty; [\"owner\"] admits nobody else".to_string());
     }
@@ -363,6 +363,8 @@ fn list_fault(list: &[String]) -> Option<String> {
     list.iter().find_map(|word| {
         if word.len() > MAX_MATCHER_LEN {
             Some(format!("holds a matcher of {} bytes; the limit is {MAX_MATCHER_LEN}", word.len()))
+        } else if word.trim() == "inherited" {
+            (!read).then(|| "holds 'inherited', which only 'read' may hold".to_string())
         } else if !Subject::accepted_in_list(word) {
             Some(
                 "holds an unrecognized subject matcher, or one without its name \

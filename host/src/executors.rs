@@ -552,9 +552,10 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError>;
 
-    /// [`Self::object_get_checked`] that also names the members with a value `principal` may not read, so a host-side
-    /// reader never takes a withheld member as an absent one.
-    fn object_get_withheld(
+    /// [`Self::object_get_checked`] for a connector or secret reference a call is about to use. It also names the
+    /// members with a value `principal` may not read, so a withheld member is never taken as an absent one, and a
+    /// reader whom only `inherited` admits gets nothing (ADR-0094 D3).
+    fn object_get_for_use(
         &self,
         object_path: &str,
         principal: &Principal,

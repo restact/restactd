@@ -246,7 +246,8 @@ impl ExecCtx {
         Ok(())
     }
 
-    /// Walk the stored objects strictly below `anchor` in path order for the first that stores no `$policy`, has no
+    /// Walk the stored objects strictly below `anchor` in path order for the first that takes its readers from above
+    /// (no `$policy`, or for a rule about lists one whose `read` holds `inherited`), has no
     /// object between the two that [`stands_between`], and, for [`DeleteGuard::Everyone`], is open to all. A parent
     /// sorts before its children, so every nearer one of a row has been seen when the row is reached. A descendant
     /// whose `$policy` does not parse stores one and is not counted.
@@ -315,9 +316,13 @@ impl ExecCtx {
                             if stands_between(guard, &row.attrs) {
                                 nearer.insert(path.trim_matches('/').to_string());
                             }
-                            continue;
-                        }
-                        if guard == DeleteGuard::Everyone && !open_to_all(&row.attrs) {
+                            // With nothing left above, `inherited` admits nobody.
+                            if guard == DeleteGuard::Everyone
+                                || !super::governor_hold::takes_from_above(row.attrs.get("$policy"))
+                            {
+                                continue;
+                            }
+                        } else if guard == DeleteGuard::Everyone && !open_to_all(&row.attrs) {
                             continue;
                         }
                     }

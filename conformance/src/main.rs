@@ -10206,6 +10206,40 @@ fn private_object_checks(r: &mut Runner, ah: &str, bh: &str) {
             .map_err(|e| format!("the nearest stored policy decides, not one farther up: {e}"))
     });
 
+    // `inherited` in an object's own `read` list adds the readers from above, live, and stands in no other list.
+    r.run("AUTHZ/READ-INHERITED", Level::Optional("inherited-matcher"), |c| {
+        let base = format!("/act/confinh{}", run_uid());
+        let mark = if folder_rules { "true" } else { r#"["read"]"# };
+        let folder = |readers: &str| {
+            let rest = r#""write":["owner"],"delete":["owner"]"#;
+            format!(r#"{{"$policy":{{"read":["owner"{readers}],{rest},"inherit":{mark}}}}}"#)
+        };
+        stored(&c.send("PUT", &base, &aj, Some(folder(r#","sub:bob""#).as_bytes()))?)?;
+        let page = format!("{base}/page");
+        let rule =
+            |read: &str| format!(r#"{{"k":"v","$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#);
+        stored(&c.send("PUT", &page, &aj, Some(rule(r#"["owner"]"#).as_bytes()))?)?;
+        status(&c.send("GET", &page, &b_only, None)?, 404).map_err(|e| format!("control: without the entry: {e}"))?;
+        stored(&c.send("PUT", &page, &aj, Some(rule(r#"["owner","inherited"]"#).as_bytes()))?)?;
+        status(&c.send("GET", &page, &b_only, None)?, 200).map_err(|e| format!("a reader of the folder: {e}"))?;
+        status(&c.anonymous().send("GET", &page, &[], None)?, 404)
+            .map_err(|e| format!("a caller the folder does not name: {e}"))?;
+        status(&c.send("PUT", &page, &bj, Some(br#"{"k":"bob"}"#))?, 403)
+            .map_err(|e| format!("the entry adds a reader, not a writer: {e}"))?;
+        stored(&c.send("PUT", &base, &aj, Some(folder("").as_bytes()))?)?;
+        status(&c.send("GET", &page, &b_only, None)?, 404)
+            .map_err(|e| format!("a reader taken off the folder's list: {e}"))?;
+        for list in ["write", "delete"] {
+            let body = format!(r#"{{"$policy":{{"read":["owner"],"{list}":["owner","inherited"]}}}}"#);
+            let r = c.send("PUT", &format!("{base}/{list}"), &aj, Some(body.as_bytes()))?;
+            status(&r, 400).map_err(|e| format!("inherited in {list}: {e}"))?;
+            if problem_code(&r) != "invalid-input" {
+                return Err(format!("inherited in {list}: restact_code must be invalid-input: {}", truncate(&r.body)));
+            }
+        }
+        Ok(())
+    });
+
     // Draft §Handing reading down: a delete that would give an object below new readers is refused.
     r.run("AUTHZ/READ-HANDDOWN-DELETE", Level::Optional(TOK), |c| {
         let outer = format!("/act/confhdd{}", run_uid());

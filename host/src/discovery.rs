@@ -373,6 +373,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // the named object right now, evaluated live at every verb-policy site and
         // failing closed when the object or its governing policy cannot be read.
         "readers-matchers",
+        // `inherited` in the `read` list of an object `$policy` (ADR-0062). Always on: without marked anchors it stands
+        // for the readers a folder hands down.
+        "inherited-matcher",
         // `*:<verbName>` compose patterns in the declared call graph (ADR-0043):
         // an action may declare a dynamic edge to any object's verb of that name.
         "compose-patterns",

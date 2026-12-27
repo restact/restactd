@@ -348,7 +348,8 @@ effective read matchers at birth>, write: ["owner"], delete: ["owner"]}` stamped
 write (the [ADR-0087] R4/D6 birth idiom, so [ADR-0085]'s gate admits them by self-anchoring under any
 anchor). Whoever may read the aggregate may read its rows; nobody but the owner edits history. A row
 keeps the read list it was born with, so a later change to `state`'s `$policy` does not
-retroactively re-govern existing rows.
+retroactively re-govern existing rows. An `inherited` entry is copied as it stands and resolves from the
+row's own path.
 
 A row's lifecycle: born (open); open becomes **folded**, **reconciled** or **released**; folded
 becomes reconciled or released, or is pruned from the envelope. A row is **terminal** once it

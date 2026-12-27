@@ -2601,13 +2601,6 @@ impl Executor for ProcessExecutor {
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         self.inner.object_get_checked(object_path, principal)
     }
-    fn object_get_withheld(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>, InvokeError> {
-        self.inner.object_get_withheld(object_path, principal)
-    }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         // Data plane runs in the parent (shared store) — delegate to the in-process
         // executor for the single-read representation.
@@ -2708,6 +2701,13 @@ impl Executor for ProcessExecutor {
     }
     fn quota_debit_egress(&self, tenant: &str, bytes: u64, wall_ms: u64) {
         self.inner.quota_debit_egress(tenant, bytes, wall_ms)
+    }
+    fn object_get_for_use(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>, InvokeError> {
+        self.inner.object_get_for_use(object_path, principal)
     }
     fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         // A stored-attribute read over already-committed shared-store state, not

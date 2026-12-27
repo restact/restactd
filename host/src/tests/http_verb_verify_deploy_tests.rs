@@ -526,6 +526,24 @@ async fn an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the
         let theirs = put_ref(&st, Some("alice"), GOOD_VALUE, Some(&format!("[{}]", entry(&r, "bob")))).await;
         let unreadable = deploy(&st, "bob", &gated_q(&r, &theirs, "")).await;
         assert_secret_refusal(&unreadable, "secret-denied", &format!("[{}] unreadable though listed", be.name));
+        // Nor may he use one that only `inherited` lets him read.
+        let set = |path: &str, policy: &str| {
+            let mut attrs = be.store.get_attrs(path).expect("read");
+            attrs.insert("$owner".to_string(), "alice".into());
+            attrs.insert("$policy".to_string(), policy.into());
+            be.store.put_attrs(path, &attrs).expect("plant");
+        };
+        set("ws/1", r#"{"read":["sub:bob"],"inherit":["read"]}"#);
+        set(&theirs, r#"{"read":["owner","inherited"]}"#);
+        let bob = crate::Principal { subject: Some("bob".into()), ..Default::default() };
+        assert!(
+            st.exec.object_get_checked(&theirs, &bob).expect("read").is_some(),
+            "[{}] control: he reads it",
+            be.name
+        );
+        let only_reads = deploy(&st, "bob", &gated_q(&r, &theirs, "")).await;
+        assert_eq!(only_reads.text, unreadable.text, "[{}] answered as if he could not read it", be.name);
+        be.store.delete_attrs("ws/1").expect("clear");
         let missing_path = "ws/1/secrets/never-written";
         let missing = deploy(&st, "bob", &gated_q(&r, missing_path, "")).await;
         assert_secret_refusal(&missing, "secret-denied", &format!("[{}] absent", be.name));

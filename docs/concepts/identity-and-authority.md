@@ -135,6 +135,7 @@ Verbs, individual object properties and whole objects each carry an access polic
 | `scope:<s>` | principals whose token carries an OAuth scope |
 | `claim:<k>=<v>` | principals whose token has that claim value |
 | `prop:<name>` | each subject the named property of the object names: one name, or a list of names (object policies and property ACLs; admits no one on an object with no data) |
+| `inherited` | whoever a folder above lets read it ([only in an object policy's `read` list](#share-what-is-below-a-folder)) |
 | `readers:<path>` | whoever may read the object at `<path>`, checked live (verb policies only) |
 
 A new verb defaults to `owner` for `execute`, `read` and `write`. The deployer can share
@@ -165,6 +166,8 @@ An object below `links` that has no `$policy` can now be read by everyone `links
 
 - The nearest object above with a `$policy` decides. If `links/drafts` has a `$policy` without `inherit`, what is below `links/drafts` is private again.
 - An object with a `$policy` of its own is not affected. A person who puts something into somebody else's folder and wants to choose the readers stores a `$policy` with it.
+- To add one more reader without repeating the folder's list, name `inherited`: `{"$policy":{"read":["inherited","sub:guest"]}}` admits the guest and whoever the folder lets in, now and later. It does not admit the object's own owner unless the folder does, so add `owner` if you need it. Where nothing above names readers it admits nobody. It is refused in every other list.
+- `inherited` lets a person see a connector or a secret reference, not use it. Name whoever may use it.
 - `GET /act/<object>?meta=policy` shows its owner where the readers come from, in `readFrom`.
 - The folder's owner can open or close what is below it at any time.
 
@@ -177,7 +180,7 @@ The first principal to write an object at a path where nothing exists owns it. O
 On a host shared by several tenants this means a child path under another principal's object can be taken by whoever writes first. To keep that in your hands:
 
 - Create the top-level containers yourself, as the operator, before users arrive, and create each container before the objects that belong under it.
-- Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's `write` policy admits the writer, so an anchor with `"write": ["owner"]` lets only its owner create beneath it. Deleting an anchor needs the authority to write its `$policy`, whatever its `delete` list says, and is refused `409` (`governing-anchor`) while an object below it still takes its policy from it: delete those objects, give each a `$policy` of its own, or remove the `inherit` marker first.
+- Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's `write` policy admits the writer, so an anchor with `"write": ["owner"]` lets only its owner create beneath it. Deleting an anchor needs the authority to write its `$policy`, whatever its `delete` list says, and is refused `409` (`governing-anchor`) while an object below it still takes its policy, or the readers `inherited` stands for, from it: delete those objects, give each a `$policy` of its own without `inherited`, or remove the `inherit` marker first.
 - Turn on `RESTACT_GOVERNED_CREATION` as well. A creating write outside every anchor is then refused `403` unless it carries a `$policy` of its own, so no one can quietly take an ungoverned path. Verbs can never write `$policy`, so a verb that creates objects outside an anchor is refused too.
 - Set `RESTACT_CREATION_ALLOW` to limit which accounts may create an object where no anchor governs, for example `role:editor,sub:ops-1`. Below an anchor the anchor's `write` policy decides instead, and with `RESTACT_POLICY_INHERITANCE` off the list decides every creation. A verb that runs as its caller is judged as the caller, and a delegated agent as the person it acts for. A `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing carry only a subject, so a role, group, scope or claim entry does not admit them: list the owner with `sub:` (or use `public`). Startup seeds and the usage rows of an llm budget are exempt.
 - Use ids that cannot be guessed where a path would otherwise be predictable.
