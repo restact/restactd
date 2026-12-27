@@ -8,7 +8,9 @@ use std::time::Instant;
 use crate::wasm_exec::{ExecCtx, InvokeError};
 use crate::Principal;
 
+pub(crate) mod asking;
 pub(crate) mod judge;
+pub(crate) mod parent;
 pub(crate) mod prepare;
 pub(crate) mod registry;
 

@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{CheckFn, PrepareFn, Registered, Registration, Scope, SiteKind, Skip};
+use super::{CheckFn, Hook, PrepareFn, Registered, Registration, Scope, SiteKind, Skip};
+use crate::frames::site::{scopes_fit, CoveredScope, HookType, ScopeKind, SCOPES_HEAD_CAP};
 use crate::registry::{join_verb_alias, split_segments};
 use crate::wasm_exec::{
     is_addressable_object_path, is_verb_name, split_route, without_leading_slash, MAX_OBJECT_PATH_BYTES,
 };
 
-const MAX_REGISTRATIONS: usize = 256;
+pub(crate) const MAX_REGISTRATIONS: usize = 256;
 const MAX_REVISION_BYTES: usize = 128;
 const MAX_CHECK_TIME_MS: u32 = 30_000;
 
@@ -36,7 +37,12 @@ pub(crate) struct SiteRegistry {
     root: Node,
     /// What `HostBuilder::site_check_time_ms` gives the checks.
     extra: Duration,
+    /// An isolation worker's copy: the hooks are in the parent.
+    remote: bool,
 }
+
+/// What a worker's stand-in hook says, so that running one fails the call.
+const NOT_HERE: &str = "no site hook runs in a worker";
 
 /// What one covering rule does with a result.
 pub(super) enum Stage<'a> {
@@ -138,12 +144,72 @@ impl SiteRegistry {
         if list.is_empty() {
             return Ok(None);
         }
-        if served.process_isolation {
-            return Err("site checks do not run under RESTACT_ISOLATION=process yet; unset it, or remove the \
-                        registrations"
-                .to_string());
+        let built = Self { rules: list.to_vec(), root, extra, remote: false };
+        // A worker is handed the whole list with every call, so it is refused here and never cut.
+        if served.process_isolation && !scopes_fit(&built.scopes()) {
+            return Err(format!(
+                "the scopes of the site checks take more than {SCOPES_HEAD_CAP} bytes under \
+                 RESTACT_ISOLATION=process; register fewer or shorter scopes"
+            ));
         }
-        Ok(Some(Arc::new(Self { rules: list.to_vec(), root, extra })))
+        Ok(Some(Arc::new(built)))
+    }
+
+    /// The registry of a worker, from the list its parent told it: it knows what to ask about and holds no hook.
+    /// An empty list is refused, since a parent that checks nothing sends an ordinary request.
+    pub(crate) fn remote(scopes: &[CoveredScope], time_ms: u32) -> Result<Arc<Self>, String> {
+        let extra = check_time(time_ms)?;
+        if scopes.is_empty() {
+            return Err("the server named no site check".to_string());
+        }
+        let list: Vec<_> = scopes
+            .iter()
+            .map(|told| {
+                let scope = match told.scope {
+                    ScopeKind::Under => Scope::under(told.at.clone()),
+                    ScopeKind::Route => Scope::route(told.at.clone()),
+                };
+                let hook = match told.hook {
+                    HookType::Check => Registered::Check(Hook {
+                        check: Arc::new(|_| Err(NOT_HERE.to_string())),
+                        skips: told.skip.clone(),
+                    }),
+                    HookType::Prepare => Registered::Prepare(Arc::new(|_| Err(NOT_HERE.to_string()))),
+                };
+                Registration { scope, revision: "parent".to_string(), hook }
+            })
+            .collect();
+        let root = index(&list)?;
+        Ok(Arc::new(Self { rules: list, root, extra, remote: true }))
+    }
+
+    /// Whether the hooks are in another process, which is asked for each verdict.
+    pub(crate) fn is_remote(&self) -> bool {
+        self.remote
+    }
+
+    /// The site's extra time, as the worker is told it.
+    pub(crate) fn time_ms(&self) -> u32 {
+        u32::try_from(self.extra.as_millis()).unwrap_or(MAX_CHECK_TIME_MS)
+    }
+
+    /// The list as a worker is told it, in registration order: enough to know whether to ask about a result.
+    pub(crate) fn scopes(&self) -> Vec<CoveredScope> {
+        self.rules
+            .iter()
+            .map(|rule| CoveredScope {
+                scope: if rule.scope.subtree { ScopeKind::Under } else { ScopeKind::Route },
+                at: rule.scope.at.clone(),
+                hook: match rule.hook {
+                    Registered::Check(_) => HookType::Check,
+                    Registered::Prepare(_) => HookType::Prepare,
+                },
+                skip: match rule.hook {
+                    Registered::Check(ref check) => check.skips.clone(),
+                    Registered::Prepare(_) => Vec::new(),
+                },
+            })
+            .collect()
     }
 
     /// The rules covering a call of `route`, `None` when there are none. `bare_read` is a `GET` of the object that an
