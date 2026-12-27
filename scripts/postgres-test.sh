@@ -1475,7 +1475,7 @@ truncate_all
 start_two RESTACT_PG_EVENT_LOG_CAP=6 || exit 2
 KD="k2del$$/1"
 KJ() { curl -sf -m $REQ_MAX -X PUT -H "Authorization: Bearer $1" -H 'content-type: application/json' -d "$2" "$A/act/$KD" -o /dev/null; }
-KJ "$ALICE" '{"a":"1"}'
+KJ "$ALICE" '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' # mallory subscribes to it
 PF="$RUN_DIR/restact-pg-k2-sse.txt"
 sse_k2() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $MALLORY" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/act/$1" > "$PF" ) & wait $! 2>/dev/null; }
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/act/$KD" >/dev/null
