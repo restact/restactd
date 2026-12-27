@@ -359,7 +359,7 @@ register() { # HEADER schedules|subscriptions JSON -> RID
 field() { get "$1" "$2"; printf '%s' "$BODY" | jq -r "$3" 2>/dev/null; }  # HEADER PATH FILTER
 field_is() { get "$1" "$2"; [ "$ST" = 200 ] && [ "$(printf '%s' "$BODY" | jq -r "$3" 2>/dev/null)" = "$4" ]; }
 between() { [ -n "$1" ] && [ "$1" -ge "$2" ] 2>/dev/null && [ "$1" -le "$3" ]; }
-publish_to() { local n; n="$(date +%s%N)"; put "$1" "$2" "{\"v\":\"$n\"}"; case "$ST" in 2??) ;; *) bad "setup: publish on $2 -> $ST ${BODY:0:160}";; esac; }
+publish_to() { local n; n="$(openssl rand -hex 8)"; put "$1" "$2" "{\"v\":\"$n\"}"; case "$ST" in 2??) ;; *) bad "setup: publish on $2 -> $ST ${BODY:0:160}";; esac; }
 
 c3_registrations() {
   local p="$1" ch sh sid uid n0 m0 w0 t0 t1 n1 i
@@ -376,23 +376,24 @@ c3_registrations() {
   publish_to "$ch" "$p-topic"
   ctl "[$p] the subscription fires" prop_is "$p-recv" n 1
   ctl "[$p] and somebody else's on the same topic" prop_is "$p-wit" n 1
-  refuse "$p-ssam" signed_out "$sh"; t0="$(date +%s)"
+  refuse "$p-ssam" signed_out "$sh"; t0="$(date +%s)"  # wallclock-ok: compared with lastError.at, a time the host stored
   # A firing that had begun may still end; from here on nothing may.
   sleep 1; n0="$(prop "$p-tick" n)"; m0="$(prop "$p-recv" n)"; w0="$(prop "$p-wit" n)"
   for i in 1 2 3; do publish_to "$ch" "$p-topic"; ctl "[$p] somebody else's subscription fires for event $i" prop_is "$p-wit" n $((w0 + i)); done
   [ "$IN" = 0 ] || sleep 3   # a quiet window: three more firings are due in it
   during "[$p] the schedule did not run its target" prop_is "$p-tick" n "$n0"
   during "[$p] the subscription did not run its target" prop_is "$p-recv" n "$m0"
-  t1="$(date +%s)"
+  t1="$(mono_s)"
   allow "$p-ssam" signed_in "$sh"
   back "[$p] the subscription is still there and holds the refused firings as errors" field_is "$sh" "subscriptions/$uid" '"\(.lastOutcome) \(.consecutiveFailures)"' "error 3"
   back "[$p] with the code unavailable" field_is "$sh" "subscriptions/$uid" .lastError.code unavailable
   back "[$p] the schedule's last error has the code unavailable" field_is "$sh" "schedules/$sid" .lastError.code unavailable
+  # wallclock-ok: compared with lastError.at, a time the host stored
   back "[$p] from the time of the refusal" between "$(field "$sh" "schedules/$sid" .lastError.at)" "$t0" "$(date +%s)"
   back "[$p] the schedule fires again" above "$p-tick" "$n0"
   back "[$p] and its outcome is ok" field_is "$sh" "schedules/$sid" .lastOutcome ok
   n1="$(prop "$p-tick" n)"
-  back "[$p] the schedule's missed firings are not made up" test "${n1:-0}" -le $(( ${n0:-0} + $(date +%s) - t1 + 1 ))
+  back "[$p] the schedule's missed firings are not made up" test "${n1:-0}" -le $(( ${n0:-0} + $(mono_s) - t1 + 1 ))
   back "[$p] nor the subscription's" prop_is "$p-recv" n "$m0"
   publish_to "$ch" "$p-topic"
   back "[$p] the next event fires it once" prop_is "$p-recv" n $((m0 + 1))
