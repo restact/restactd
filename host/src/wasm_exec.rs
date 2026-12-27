@@ -10329,8 +10329,8 @@ mod llm_call_site_tests {
         fn delete(&self, _key: &str) -> std::io::Result<()> {
             Ok(())
         }
-        fn resolve(&self, key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            if key == self.key {
+        fn resolve(&self, key: &str, version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            if key == self.key && version == "1" {
                 Ok(Some(zeroize::Zeroizing::new(self.value.clone())))
             } else {
                 Ok(None)
@@ -10369,6 +10369,7 @@ mod llm_call_site_tests {
         let mut secret = BTreeMap::new();
         secret.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
         secret.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        secret.insert("version".to_string(), serde_json::Value::from("1"));
         secret.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{CONN}"]"#)));
 
         // The real `resolve_budget` reads

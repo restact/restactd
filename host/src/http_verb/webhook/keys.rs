@@ -23,6 +23,14 @@ const RESOLVE_PERMITS: usize = 4;
 /// An opaque owner identity (ADR-0161 D21); the cache only compares it.
 pub(crate) type OwnerTag = [u8; 16];
 
+/// Which value: the secret and the `version` its record named at this use. The version is part of the key, so a kept value
+/// serves neither a rotated secret nor the next secret of the same name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct KeyId {
+    pub(crate) reference: String,
+    pub(crate) version: String,
+}
+
 /// A key and the instant it was resolved. `SecretValue`'s `Debug` prints no bytes.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedKey {
@@ -98,12 +106,12 @@ enum Kind {
 
 #[derive(Default)]
 struct State {
-    entries: HashMap<String, Entry>,
-    flights: HashMap<String, Flight>,
+    entries: HashMap<KeyId, Entry>,
+    flights: HashMap<KeyId, Flight>,
     owners: HashSet<OwnerTag>,
     /// When a refresh's resolve last failed, per reference. The attempt spends the 5 s window, so a
     /// down backend plus forged deliveries still costs one backend call per reference per window.
-    refresh_failed: HashMap<String, Instant>,
+    refresh_failed: HashMap<KeyId, Instant>,
 }
 
 #[cfg(test)]
@@ -139,7 +147,7 @@ impl Inner {
     /// closure already dropped it, or none was taken), then wakes the waiters.
     fn finish(
         &self,
-        reference: &str,
+        id: &KeyId,
         owner: OwnerTag,
         kind: Kind,
         key: Option<Arc<SecretValue>>,
@@ -151,7 +159,7 @@ impl Inner {
         let verdict = {
             let mut st = self.st.lock_safe();
             let now = self.clock.now();
-            let poisoned = st.flights.remove(reference).is_some_and(|f| f.poisoned);
+            let poisoned = st.flights.remove(id).is_some_and(|f| f.poisoned);
             st.owners.remove(&owner);
             let resolved = key.map(|key| ResolvedKey { key, resolved_at: now });
             if poisoned {
@@ -159,14 +167,14 @@ impl Inner {
             } else {
                 match (&resolved, kind) {
                     (Some(r), _) => {
-                        st.refresh_failed.remove(reference);
-                        st.entries.insert(reference.to_string(), Entry::Key(r.clone()));
+                        st.refresh_failed.remove(id);
+                        st.entries.insert(id.clone(), Entry::Key(r.clone()));
                     }
                     (None, Kind::Lookup) => {
-                        st.entries.insert(reference.to_string(), Entry::Negative { at: now });
+                        st.entries.insert(id.clone(), Entry::Negative { at: now });
                     }
                     (None, Kind::Refresh) => {
-                        st.refresh_failed.insert(reference.to_string(), now);
+                        st.refresh_failed.insert(id.clone(), now);
                     }
                 }
                 resolved.map_or(Verdict::Failed, Verdict::Key)
@@ -180,35 +188,35 @@ impl Inner {
     }
 }
 
-/// Registers a flight for `reference` and starts its resolve, detached from any caller.
+/// Registers a flight for `id` and starts its resolve, detached from any caller.
 fn start_flight(
     inner: &Arc<Inner>,
     st: &mut State,
     owner: OwnerTag,
-    reference: &str,
+    id: &KeyId,
     kind: Kind,
     permit: Option<OwnedSemaphorePermit>,
 ) -> FlightRx {
     let (tx, rx) = watch::channel(None);
-    st.flights.insert(reference.to_string(), Flight { rx: rx.clone(), poisoned: false });
+    st.flights.insert(id.clone(), Flight { rx: rx.clone(), poisoned: false });
     st.owners.insert(owner);
     let inner = inner.clone();
-    let reference = reference.to_string();
+    let id = id.clone();
     tokio::spawn(async move {
         let permit = match permit {
             Some(p) => p,
             None => match inner.permits.clone().acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
-                    inner.finish(&reference, owner, kind, None, None, &tx);
+                    inner.finish(&id, owner, kind, None, None, &tx);
                     return;
                 }
             },
         };
         let worker = inner.clone();
-        let (r, t) = (reference.clone(), tx.clone());
+        let (r, t) = (id.clone(), tx.clone());
         let joined = tokio::task::spawn_blocking(move || {
-            let resolved = catch_unwind(AssertUnwindSafe(|| worker.backend.resolve(&r)));
+            let resolved = catch_unwind(AssertUnwindSafe(|| worker.backend.resolve(&r.reference, &r.version)));
             let key = match resolved {
                 Ok(Ok(Some(v))) if !v.is_empty() => Some(Arc::new(SecretValue::new(v))),
                 _ => None,
@@ -218,7 +226,7 @@ fn start_flight(
         .await;
         if joined.is_err() {
             // A panicked or cancelled closure has already dropped the permit.
-            inner.finish(&reference, owner, kind, None, None, &tx);
+            inner.finish(&id, owner, kind, None, None, &tx);
         }
     });
     rx
@@ -245,32 +253,32 @@ impl KeyCache {
         })
     }
 
-    /// The key for `reference`, from the cache or one single-flight resolve. A miss from an owner that
+    /// The key for `id`, from the cache or one single-flight resolve. A miss from an owner that
     /// already has a different resolve in flight is refused at once; a miss otherwise waits for a permit.
-    pub(crate) async fn lookup(&self, owner: OwnerTag, reference: &str) -> Result<ResolvedKey, KeyRefusal> {
+    pub(crate) async fn lookup(&self, owner: OwnerTag, id: &KeyId) -> Result<ResolvedKey, KeyRefusal> {
         loop {
             let rx = {
                 let mut st = self.inner.st.lock_safe();
                 let now = self.inner.clock.now();
-                match st.entries.get(reference) {
+                match st.entries.get(id) {
                     Some(Entry::Key(k)) if age(now, k.resolved_at) < KEY_TTL => return Ok(k.clone()),
                     Some(Entry::Negative { at }) if age(now, *at) < NEGATIVE_TTL => {
                         return Err(KeyRefusal::SecretUnavailable)
                     }
                     Some(_) => {
-                        st.entries.remove(reference);
+                        st.entries.remove(id);
                     }
                     None => {}
                 }
-                if st.refresh_failed.get(reference).is_some_and(|at| age(now, *at) < NEGATIVE_TTL) {
+                if st.refresh_failed.get(id).is_some_and(|at| age(now, *at) < NEGATIVE_TTL) {
                     return Err(KeyRefusal::SecretUnavailable);
                 }
-                if let Some(f) = st.flights.get(reference) {
+                if let Some(f) = st.flights.get(id) {
                     f.rx.clone()
                 } else if st.owners.contains(&owner) {
                     return Err(KeyRefusal::RateLimited);
                 } else {
-                    start_flight(&self.inner, &mut st, owner, reference, Kind::Lookup, None)
+                    start_flight(&self.inner, &mut st, owner, id, Kind::Lookup, None)
                 }
             };
             match wait(rx).await {
@@ -283,12 +291,12 @@ impl KeyCache {
 
     /// One forced re-resolve after a signature mismatch on the key resolved at `stale_resolved_at`.
     /// A key under 5 s old is final (no call); a refresh takes a permit without waiting.
-    pub(crate) async fn refresh(&self, owner: OwnerTag, reference: &str, stale_resolved_at: Instant) -> RefreshOutcome {
+    pub(crate) async fn refresh(&self, owner: OwnerTag, id: &KeyId, stale_resolved_at: Instant) -> RefreshOutcome {
         loop {
             let rx = {
                 let mut st = self.inner.st.lock_safe();
                 let now = self.inner.clock.now();
-                match st.entries.get(reference) {
+                match st.entries.get(id) {
                     Some(Entry::Key(k)) if k.resolved_at > stale_resolved_at && age(now, k.resolved_at) < KEY_TTL => {
                         return RefreshOutcome::Refreshed(k.clone())
                     }
@@ -298,10 +306,10 @@ impl KeyCache {
                 if age(now, stale_resolved_at) <= NEGATIVE_TTL {
                     return RefreshOutcome::Mismatch;
                 }
-                if st.refresh_failed.get(reference).is_some_and(|at| age(now, *at) < NEGATIVE_TTL) {
+                if st.refresh_failed.get(id).is_some_and(|at| age(now, *at) < NEGATIVE_TTL) {
                     return RefreshOutcome::Mismatch;
                 }
-                if let Some(f) = st.flights.get(reference) {
+                if let Some(f) = st.flights.get(id) {
                     f.rx.clone()
                 } else if st.owners.contains(&owner) {
                     return RefreshOutcome::RateLimited;
@@ -309,7 +317,7 @@ impl KeyCache {
                     let Ok(permit) = self.inner.permits.clone().try_acquire_owned() else {
                         return RefreshOutcome::RateLimited;
                     };
-                    start_flight(&self.inner, &mut st, owner, reference, Kind::Refresh, Some(permit))
+                    start_flight(&self.inner, &mut st, owner, id, Kind::Refresh, Some(permit))
                 }
             };
             match wait(rx).await {
@@ -330,12 +338,12 @@ impl KeyCache {
         st.refresh_failed.retain(|_, at| age(now, *at) < NEGATIVE_TTL);
     }
 
-    /// Forgets `reference` (a key or a remembered failure) after a write to the mount.
+    /// Forgets every version of `reference` (keys and remembered failures) after a write to the mount.
     pub(crate) fn invalidate(&self, reference: &str) {
         let mut st = self.inner.st.lock_safe();
-        st.entries.remove(reference);
-        st.refresh_failed.remove(reference);
-        if let Some(f) = st.flights.get_mut(reference) {
+        st.entries.retain(|id, _| id.reference != reference);
+        st.refresh_failed.retain(|id, _| id.reference != reference);
+        for (_, f) in st.flights.iter_mut().filter(|(id, _)| id.reference == reference) {
             f.poisoned = true;
         }
     }

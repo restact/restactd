@@ -148,7 +148,7 @@ impl crate::secrets::SecretsBackend for CountingSink {
     fn delete(&self, _key: &str) -> io::Result<()> {
         Ok(())
     }
-    fn resolve(&self, _key: &str) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, _key: &str, _version: &str) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
         Ok(None)
     }
     fn ping(&self) -> io::Result<()> {

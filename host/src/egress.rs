@@ -1645,13 +1645,14 @@ pub(crate) fn resolve_secret_refs<'a>(
     scrubber: &mut Scrubber,
 ) -> Result<std::collections::BTreeMap<&'a str, SecretValue>, EgressError> {
     let request = |name: &'a str| SecretRequest { name, principal, usage: SecretUse::Connector { path: connector } };
-    for reference in secret_refs {
-        source.check(&request(reference)).map_err(|r| secret_refused(reference, connector, r))?;
-    }
+    let granted = secret_refs
+        .iter()
+        .map(|reference| source.check(&request(reference)).map_err(|r| secret_refused(reference, connector, r)))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut values: std::collections::BTreeMap<&str, SecretValue> = std::collections::BTreeMap::new();
-    for reference in secret_refs {
+    for (reference, granted) in secret_refs.iter().zip(&granted) {
         // D4.6: every declared reference, or nothing is sent.
-        match source.value(&request(reference)) {
+        match source.value(&request(reference), granted) {
             Ok(value) => {
                 // C1 (fix round 2): a value under the scrub floor can never be
                 // protected by D7.1's backstop — redacting a run that short
@@ -4189,12 +4190,13 @@ mod tests {
         fn delete(&self, _key: &str) -> std::io::Result<()> {
             Ok(())
         }
-        fn resolve(&self, key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        fn resolve(&self, key: &str, version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
             self.resolves.fetch_add(1, Ordering::SeqCst);
             if self.fail.load(Ordering::SeqCst) {
                 return Err(std::io::Error::other("backend unreachable"));
             }
-            Ok(self.values.lock().unwrap().get(key).map(|v| zeroize::Zeroizing::new(v.clone())))
+            let value = self.values.lock().unwrap().get(key).filter(|_| version == "1").cloned();
+            Ok(value.map(zeroize::Zeroizing::new))
         }
         fn ping(&self) -> std::io::Result<()> {
             Ok(())
@@ -4624,6 +4626,15 @@ mod tests {
                 assert!(!e.detail.contains(SENTINEL), "a refusal detail never carries material: {e}");
             }
         }
+        fn only_the_value_of_the_version_the_record_names_is_spliced() {
+            // What a reset or a failed write left in the backend serves no later record of the name.
+            for (version, resolves) in [("2", 1), ("", 0)] {
+                let (st, backend) = credentialed(&[], &[("version", version)], &[(SECRET, SENTINEL)]);
+                let e = refused(&st, &alice(), &req(), SECRET_UNRESOLVABLE);
+                assert_rule(&e, "secret-unresolvable");
+                assert_eq!(backend.resolves(), resolves, "version {version:?}");
+            }
+        }
         fn a_caller_header_colliding_with_a_splice_slot_is_refused() {
             // D4.4: the caller chose a name the owner reserved.
             let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
@@ -4649,6 +4660,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             a_reference_the_caller_cannot_read_is_refused,
             an_unresolvable_reference_refuses_the_whole_call,
+            only_the_value_of_the_version_the_record_names_is_spliced,
             a_caller_header_colliding_with_a_splice_slot_is_refused,
             a_non_json_body_with_body_slots_is_refused,
         );

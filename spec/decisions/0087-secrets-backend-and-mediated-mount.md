@@ -48,7 +48,8 @@ collection listing, lifecycle events, Problem Details, and one new feature token
 **The scope fact: no guest ever holds a value.** `wit/world.wit` has no sockets and no
 filesystem by design. There is **no value-returning path anywhere**: values are consumed only
 host-side at the point of use, through `resolve()` (the ADR-0094 mediated outbound call, and webhook
-verification at a delivery and at the deploy-time check, ADR-0161).
+verification at a delivery and at the deploy-time check, ADR-0161). A server that an embedder gives its own lookup has no
+backend, and its values come from that lookup at the same points ([below](#a-lookup-an-embedder-supplies-restactd2776)).
 
 ## Decision
 
@@ -64,10 +65,10 @@ pub trait SecretsBackend: Send + Sync {
     fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta>;
     fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>>;
     fn delete(&self, key: &str) -> io::Result<()>;
-    /// Value resolution — callable ONLY from host internals (the mediated outbound
-    /// call, ADR-0094). No HTTP surface and no WIT method reaches this.
+    /// The value stored as `version`, or None: the text the reference keeps as its `version`.
+    /// Callable ONLY from host internals. No HTTP surface and no WIT method reaches this.
     /// Zeroize-on-drop the returned buffer.
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
+    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
     fn ping(&self) -> io::Result<()>;
     fn label(&self) -> &'static str;
 }
@@ -105,7 +106,7 @@ source — the two MUST NOT be conflated in docs or code comments.
 Two backends drift unless one suite holds them together. A single backend-conformance test,
 written against the trait, runs over **both** adapters (file always; OpenBao under the compose
 harness, out of CI): put/meta/delete round-trips, version monotonicity across rotation,
-delete-then-meta absence, `resolve` returning the last-put bytes, idempotent delete of an
+delete-then-meta absence, `resolve` returning the last-put bytes for their version and nothing for another, idempotent delete of an
 absent key, and `ping` semantics. A behavior either passes on both or is a bug on one — never a
 documented difference, with exactly one exception stated in D8 (the audit-device layer).
 
@@ -514,3 +515,35 @@ Without a mount nothing is reserved.
 Reach: the HTTP API and the `/mcp` facet on both executor backends and every store; `restact mcp` refuses every `seal` route of a
 host that advertises the token; the plugin skills change in text only. Conformance: `OPT/SECRETS-SEAL-OFF-MOUNT` and
 `OPT/SECRETS-SEAL-DEPLOY`, gated on `secrets-management`.
+
+## A lookup an embedder supplies (restactd#2776)
+
+What webhooks and connectors need of secrets is one question: may this principal use this secret for this purpose, and what is
+its value? A program that embeds the server and already keeps its users' secrets, with its own rules, had to copy them into a
+mount to be asked it. It can now answer the question itself.
+
+- **One trait.** `HostBuilder::secret_lookup` takes a `SecretLookup`: the name, the principal and the use in, a `SecretValue` or a
+  `SecretRefusal` out. The use is a connector's path, or a verb's route and owner. The server's own form asks the same internal
+  seam (`host/src/secret_lookup.rs`): `read` on the reference, the list it stores, the backend's value.
+- **The embedder decides.** Its code decides permission and binding, and the server checks neither again. It gets the name as the
+  connector or the deployment wrote it, without one leading `/`.
+- **Four refusals, no text.** `Denied` (a secret that does not exist included), `NotBound`, `NoValue` and `Failed`. Every error
+  type converts into `Failed` and loses its text there, because the text can quote the key. A panic counts as `Failed`. The codes
+  are those of ADR-0094 D9 and ADR-0161 D22.
+- **Asked at every use.** Neither the value nor the decision is kept, so a refusal holds at the next call. An embedder that calls
+  another service caches there, by its own rules.
+- **One source per server.** Two lookups, or one beside `RESTACT_SECRETS_URL` or `RESTACT_SECRETS_MOUNT`, refuse the boot.
+- **Discovery.** `webhook-verification`, `mediated-egress` and `llm-connector` need a source of secrets, of either form.
+  `secrets-management` is advertised only for the server's own. The `x-restact` schema no longer ties the first to the last.
+- **The server process only.** An isolation worker holds no lookup and asks for none, as it holds no backend. The value gets the
+  treatment of a built-in one: it is zeroized on drop, held to the length floor and scrubbed from an upstream's answer.
+
+**A value belongs to a version.** The server's own form uses a value only if the backend holds it under the `version` the
+reference names at that use, and the webhook key cache is keyed by name and version. A reference without a `version` has no
+value. So what a reset, a crash or a failed write leaves in the backend serves no later reference of the same name, and a cache on
+another node never serves a rotated key.
+
+**Rejected.** *An embedder's `SecretsBackend` behind the mount*: it answers only for the value, so the permission and the binding
+would still need a copy of each secret as an object. *An error type with a text*: whatever the server did with it, the text would be
+one log line away from the key. *Caching an embedder's answer*: a revoked permission would hold on for as long as the entry.
+Reach: Rust embedders. There is no environment variable and nothing new on the wire.

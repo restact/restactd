@@ -55,7 +55,7 @@ pub(crate) fn check_secret(
     }
     let request = SecretRequest { name: reference, principal: deployer, usage: SecretUse::Webhook { route, owner } };
     let granted = source.check(&request).map_err(|r| refused(reference, route, owner, r))?;
-    let stored = match source.value(&request) {
+    let stored = match source.value(&request, &granted) {
         Ok(value) => Some(value),
         Err(Refused::NoValue) => None,
         Err(r) => return Err(refused(reference, route, owner, r)),

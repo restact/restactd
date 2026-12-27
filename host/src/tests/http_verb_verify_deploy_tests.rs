@@ -56,7 +56,7 @@ impl SecretsBackend for MemSecrets {
         self.0.lock().unwrap().remove(key);
         Ok(())
     }
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, key: &str, _version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         Ok(self.0.lock().unwrap().get(key).map(|v| Zeroizing::new(v.clone())))
     }
     fn ping(&self) -> io::Result<()> {

@@ -212,7 +212,6 @@ HTTP_REFUSALS = (
     ("non-token ceiling header", _non_token_ceiling_header, "'bad name' does not match"),
     ("duplicate header name", _duplicate_header, "has non-unique elements"),
     ("scheme outside the registry grammar", _bad_scheme, "'GitHub' does not match"),
-    ("webhook-verification without secrets-management", _webhook_without_secrets, "does not contain items matching the given schema"),
     ("webhook-verification without verb-http-handler", _without_http_handler("webhook-verification"), "'webhook-verification'"),
     ("requestQuery name starting with _", _query_underscore, "'_x' does not match"),
     ("requestQuery name input", _query_input, "'input' does not match"),
@@ -226,6 +225,8 @@ HTTP_REFUSALS = (
 
 # (name, mutation) pairs the schema must accept.
 HTTP_ACCEPTS = (
+    # Verification needs a lookup for the key, which an embedder may supply without `secrets-management`.
+    ("webhook-verification without secrets-management", _webhook_without_secrets),
     # `host-api-root` does not depend on the HTTP switch; every token that does is dropped with it.
     ("host-api-root without verb-http-handler", _without_http_handler("host-api-root", keep="host-api-root")),
 )

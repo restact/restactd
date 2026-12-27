@@ -55,6 +55,11 @@ harness = false
 name = "site_checks_2373"
 harness = false
 
+# Same shape: the isolation worker is a re-exec of the test binary (tests/secret_lookup_2776.rs).
+[[test]]
+name = "secret_lookup_2776"
+harness = false
+
 [features]
 default = []
 # PostgreSQL backend for active-active scaling (ADR-0050); selected by `RESTACT_DATABASE_URL`.

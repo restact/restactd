@@ -14590,7 +14590,7 @@ mod tests {
             self.versions.lock().unwrap().remove(key);
             Ok(())
         }
-        fn resolve(&self, _key: &str) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+        fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
             Ok(None)
         }
         fn ping(&self) -> std::io::Result<()> {
@@ -15398,7 +15398,7 @@ mod tests {
                     self.0.lock().unwrap().remove(key);
                     Ok(())
                 }
-                fn resolve(&self, _k: &str) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+                fn resolve(&self, _k: &str, _version: &str) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
                     Ok(None)
                 }
                 fn ping(&self) -> std::io::Result<()> {

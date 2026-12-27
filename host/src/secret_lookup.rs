@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::auth::Principal;
 use crate::secrets::{SecretValue, SecretsBackend};
-use crate::store::Attrs;
+use crate::store::{Attrs, AttrsExt};
 use crate::wasm_exec::InvokeError;
 
 /// An embedder's own source of secret values, registered with [`crate::HostBuilder::secret_lookup`].
@@ -127,10 +127,13 @@ impl From<SecretRefusal> for Refused {
     }
 }
 
-/// What a passed check says beyond yes.
+/// What a passed check says beyond yes. An embedder's lookup fills none of it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Granted {
-    /// The record lists more than one route in `verifiers`. An embedder's lookup never says so.
+    /// The `version` the record names, the only one whose value may serve this use. `None` is a record that holds no
+    /// value.
+    pub(crate) version: Option<String>,
+    /// The record lists more than one route in `verifiers`.
     pub(crate) several_routes: bool,
 }
 
@@ -186,10 +189,10 @@ impl<'a> SecretSource<'a> {
         }
     }
 
-    /// The value. For the built-in form only after [`check`](Self::check) passed; an embedder's lookup decides here.
-    pub(crate) fn value(&self, request: &SecretRequest<'_>) -> Result<SecretValue, Refused> {
+    /// The value, for a use that [`check`](Self::check) `granted`. An embedder's lookup decides here.
+    pub(crate) fn value(&self, request: &SecretRequest<'_>, granted: &Granted) -> Result<SecretValue, Refused> {
         match self {
-            SecretSource::BuiltIn(b) => b.value(request.name),
+            SecretSource::BuiltIn(b) => b.value(request.name, granted.version.as_deref()),
             SecretSource::Embedder(l) => ask(*l, request),
         }
     }
@@ -232,13 +235,15 @@ impl BuiltIn<'_> {
         if !bound {
             return Err(Refused::NotBound(NotBound::Unlisted));
         }
-        Ok(Granted { several_routes })
+        Ok(Granted { version: record.str_of("version").map(str::to_string), several_routes })
     }
 
-    /// The backend's key is the secret's own path (ADR-0087 R7). A backend that fails gives no value, as an absent key
-    /// does: the check before it decided permission and binding. Its error text can quote what it holds, so it is dropped.
-    fn value(&self, name: &str) -> Result<SecretValue, Refused> {
-        let found = self.backend.and_then(|b| b.resolve(name).ok().flatten());
+    /// The backend's key is the secret's own path (ADR-0087 R7), and only the value of the version the record names
+    /// counts. A backend that fails gives no value, as an absent key does: the check before it decided permission and
+    /// binding. Its error text can quote what it holds, so it is dropped.
+    fn value(&self, name: &str, version: Option<&str>) -> Result<SecretValue, Refused> {
+        let (Some(backend), Some(version)) = (self.backend, version) else { return Err(Refused::NoValue) };
+        let found = backend.resolve(name, version).ok().flatten();
         found.map(SecretValue::new).ok_or(Refused::NoValue)
     }
 }

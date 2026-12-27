@@ -5,10 +5,10 @@
 //! A refusal is a [`Refused`]: the wire answer and the one audit reason. Every step-5 refusal is
 //! byte-identical on the wire, so a sender cannot tell which check failed.
 
-use super::keys::{KeyCache, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
+use super::keys::{KeyCache, KeyId, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
 use super::schemes::{self, Parsed, Reason, Scheme};
 use crate::quota::QuotaClock;
-use crate::secret_lookup::{self, SecretLookup, SecretRequest, SecretSource, SecretUse};
+use crate::secret_lookup::{self, Granted, SecretLookup, SecretRequest, SecretSource, SecretUse};
 use crate::sync::LockExt;
 use crate::webhook_replay::{FullScope, ReplayId, Retention, HOST_CAP_VAR, OWNER_CAP_VAR};
 use axum::body::Bytes;
@@ -137,16 +137,19 @@ pub(crate) fn check_accepted_by(decl: &crate::http_verb::VerifyDecl, owner: &str
 }
 
 /// Step 5 up to the key, for the server's own secrets: the owner may read the reference and its `verifiers` member lists
-/// this route and owner. A reference the owner cannot read answers as an absent one.
+/// this route and owner. A reference the owner cannot read answers as an absent one. The answer names the one value that may
+/// serve this delivery; a record without a `version` has none.
 pub(crate) fn check_reference(
     source: &SecretSource<'_>,
     decl: &crate::http_verb::VerifyDecl,
     route: &str,
     owner: &str,
-) -> Result<(), Refused> {
+) -> Result<KeyId, Refused> {
     let route = crate::registry::canonical_route(route);
     let principal = crate::wasm_exec::registrant_principal(owner);
-    source.check(&delivery_request(decl, &route, owner, &principal)).map(|_| ()).map_err(lookup_refused)
+    let granted = source.check(&delivery_request(decl, &route, owner, &principal)).map_err(lookup_refused)?;
+    let version = granted.version.ok_or_else(|| lookup_refused(secret_lookup::Refused::NoValue))?;
+    Ok(KeyId { reference: decl.secret.clone(), version })
 }
 
 /// Step 5's key from an embedder's lookup. It is asked at every delivery, so a refusal or a new key counts at once and
@@ -161,7 +164,7 @@ pub(crate) fn ask_key(
     let route = crate::registry::canonical_route(route);
     let principal = crate::wasm_exec::registrant_principal(owner);
     let value = SecretSource::Embedder(lookup)
-        .value(&delivery_request(decl, &route, owner, &principal))
+        .value(&delivery_request(decl, &route, owner, &principal), &Granted::default())
         .map_err(lookup_refused)?;
     decode(scheme, &ResolvedKey { key: Arc::new(value), resolved_at: Instant::now() })
 }
@@ -209,13 +212,8 @@ fn decode(scheme: Scheme, resolved: &ResolvedKey) -> Result<Key, Refused> {
 }
 
 /// Step 5's key: from the cache or one resolve, then the 16-byte floor.
-pub(crate) async fn resolve_key(
-    cache: &KeyCache,
-    owner: OwnerTag,
-    reference: &str,
-    scheme: Scheme,
-) -> Result<Key, Refused> {
-    let resolved = cache.lookup(owner, reference).await.map_err(|r: KeyRefusal| unavailable(r.audit_reason()))?;
+pub(crate) async fn resolve_key(cache: &KeyCache, owner: OwnerTag, id: &KeyId, scheme: Scheme) -> Result<Key, Refused> {
+    let resolved = cache.lookup(owner, id).await.map_err(|r: KeyRefusal| unavailable(r.audit_reason()))?;
     decode(scheme, &resolved)
 }
 
@@ -351,12 +349,10 @@ async fn mac_once(
 /// re-resolves the key once and checks again, so a key rotated on another node verifies at once; no
 /// MAC permit is held across the re-resolve. Without a cache the key was fetched for this delivery, so a mismatch is
 /// final. Returns the MAC the server computed.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_signature(
     gate: &MacGate,
-    cache: Option<&KeyCache>,
+    kept: Option<(&KeyCache, &KeyId)>,
     owner: OwnerTag,
-    reference: &str,
     scheme: Scheme,
     parsed: &Arc<Parsed>,
     body: &Bytes,
@@ -364,9 +360,9 @@ pub(crate) async fn check_signature(
 ) -> Result<[u8; 32], Refused> {
     let stale = key.resolved_at;
     let first = mac_once(gate, owner, key, parsed, body).await;
-    let Some(cache) = cache else { return first };
+    let Some((cache, id)) = kept else { return first };
     match first {
-        Err(first) if first.reason == "mismatch" => match cache.refresh(owner, reference, stale).await {
+        Err(first) if first.reason == "mismatch" => match cache.refresh(owner, id, stale).await {
             RefreshOutcome::Refreshed(newer) => mac_once(gate, owner, decode(scheme, &newer)?, parsed, body).await,
             RefreshOutcome::RateLimited => Err(signature_invalid("does not match", "rate-limited")),
             RefreshOutcome::Mismatch => Err(first),

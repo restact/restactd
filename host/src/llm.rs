@@ -1540,8 +1540,8 @@ mod tests {
         fn delete(&self, _key: &str) -> std::io::Result<()> {
             Ok(())
         }
-        fn resolve(&self, key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            if key == self.key {
+        fn resolve(&self, key: &str, version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            if key == self.key && version == "1" {
                 Ok(Some(zeroize::Zeroizing::new(self.value.clone())))
             } else {
                 Ok(None)
@@ -1599,6 +1599,7 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
         m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("version".to_string(), serde_json::Value::from("1"));
         m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{CONN}"]"#)));
         m
     }

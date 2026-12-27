@@ -9,6 +9,8 @@ A verb runs in a sandbox with no network access, so it cannot open a socket. Two
 - Mediated egress is a function of the Rust host API, `RouteContext::mediated_call`. An application that [embeds restactd](../building-applications.md) registers its own route and calls it. restactd adds no HTTP route for egress by itself, so there is nothing for an anonymous client to probe.
 - The `llm` capability lets a verb request one text completion from a model provider through a connector. It uses the same allowlist, secrets and scrubbing as mediated egress. It is a typed call, not general HTTP, and a verb that imports it cannot be deployed as a function.
 
+Both take the credential from the server's own secrets, as shown below. An application that embeds restactd can [supply its own](../building-applications.md#secrets-from-your-own-store) instead.
+
 This guide covers the first path. The demo embedder route `POST /demo/egress` exists to exercise it over HTTP and is the worked example below. It is switched on with `RESTACT_DEMO_NATIVE=1` and is not meant for production.
 
 ## Prerequisites

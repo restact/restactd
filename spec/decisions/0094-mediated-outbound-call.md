@@ -303,6 +303,10 @@ Splicing is governed by six rules, each refusing with its name:
    already-encoded form as the secret. The host never parses the surrounding value.
 6. **Every declared placeholder resolves, or nothing sends (`secret-unresolvable`).** Below.
 
+Rules 1 (its second half), 2 and 3 are the server's own form of the lookup. Where an embedder supplied one, its answer replaces them:
+`secret-denied`, `secret-not-bound`, or `secret-unresolvable` when it has no value or failed. The first half of rule 1 and the
+others hold for both forms.
+
 A placeholder that survives rules 1–5 is resolved through `SecretsBackend::resolve()` on the
 key derived from the reference's concrete path ([ADR-0087] R7) into a zeroize-on-drop buffer that lives exactly as long as the request is being
 serialized onto the connection. An unresolvable reference (backend unreachable, key absent —
@@ -437,7 +441,7 @@ The feature is **opt-in and absent by default**, and the interlock is deliberate
   with the [ADR-0087] mount in service and no allowlist boots **exactly as without this ADR** —
   no warning, no token, `RouteContext::mediated_call` returns `None` (an embedder's route answers
   `404 not-found`), no quota dimension registered, byte-identical.
-- `RESTACT_EGRESS_ALLOW` set **without** the mount in service, **or without
+- `RESTACT_EGRESS_ALLOW` set **without** a source of secrets (the mount, or an embedder's lookup, [ADR-0087](0087-secrets-backend-and-mediated-mount.md#a-lookup-an-embedder-supplies-restactd2776)), **or without
   `RESTACT_EGRESS_CONNECTOR_PREFIX`** → a **fatal boot error** (an `error:` line naming the
   missing variable): an allowlist with nothing to splice, or with no declared place for connectors
   to be born governed, is a misconfiguration.
@@ -532,9 +536,9 @@ value stays unusable until its owner rewrites it.
 
 - A new `host/src/egress.rs` holds the surface; the registry row, the `featureToken` enum entry
   in `openapi/x-restact-extension.schema.json` and its vendored `plugins/` copies, and the
-  discovery push accompany it. `SecretsBackend::resolve()` has three callers: this
-  call, the webhook key cache and the deploy-time check of a `verify` declaration
-  ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)). None returns a value.
+  discovery push accompany it. `SecretsBackend::resolve()` has two callers: the secret lookup
+  (`host/src/secret_lookup.rs`), which this call and the deploy-time check of a `verify` declaration ask, and the webhook key cache
+  ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)). None returns a value to a caller.
 - The D7 adversarial fixture is the acceptance gate; the D5 matrix (each blocked range, a
   partly-private name, a rebinding name, `3xx` refusal, hostname mismatch), the D4 six-rule
   matrix (both halves of the two-sided binding), the D1/D3 governance matrix (including an

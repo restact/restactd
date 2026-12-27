@@ -40,6 +40,8 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Changed
 
+- A server uses a secret's value only if the backend holds it under the `version` that the secret's reference names, so a value that a reset or a failed write left behind is never used for a later secret of the same name. A webhook key rotated through the mount counts at the next delivery on every node, where another node could accept the old key for up to 30 seconds. A key rotated directly in OpenBao is not used until it is written through the mount.
+- The `x-restact` schema accepts `webhook-verification` without `secrets-management`: a server needs a source for the key, not a way to manage secrets over HTTP.
 - **Breaking:** an object without a `$policy` is read by its owner only; one that `anonymous` owns, or that has no recorded owner, stays readable by everyone. Before, everyone could read it.
 - **Breaking:** a `$policy.inherit` the server does not apply is `400` `invalid-input`, and nothing of the request is stored: `true` without `RESTACT_POLICY_INHERITANCE`, `["read"]` below a governing anchor, and any other value. A seed with such a policy refuses to start.
 - **Breaking:** a `DELETE` of an object with a `$policy` is refused `409` `governing-anchor`, removing nothing, while it would give an object stored below it new readers.
@@ -116,6 +118,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Added
 
+- A program that embeds restactd can supply its own source of secrets with `HostBuilder::secret_lookup`. Connectors and verified webhooks then ask its `SecretLookup` at every use, with the secret's name, the principal and the use, and its code decides who may use a secret and for what. The server keeps neither the value nor the answer and drops the text of its errors. Such a server offers `webhook-verification` and `mediated-egress` without `secrets-management`; one that also sets `RESTACT_SECRETS_URL` does not start.
 - The documentation has one page on [access control](docs/concepts/access-control.md): who can be named in a rule, which list decides, and recipes for sharing with one person, sharing with a group and blocking a sender.
 - A `$policy` with `"inherit": ["read"]` (feature `object-read-inheritance`) lets its readers read the objects below it that have no `$policy`, whoever owns them. `GET /act/<obj>?meta=policy` names that folder in `readFrom`.
 - An object's `$policy` accepts `list`, who finds the object in listings, apart from `read` (feature `object-list-policy`). `{"read":["owner"],"list":["public"]}` shows everyone that the object exists, `{"read":["public"],"list":["owner"]}` keeps it out of listings, and `"inherit":["list"]` on a folder shows the names of what is below. An entry of `GET /act` for an object the caller may only list has no `properties`.
