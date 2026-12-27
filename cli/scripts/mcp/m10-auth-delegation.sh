@@ -419,7 +419,8 @@ run_write_scope_round() {
 run_delegation_round() {
   say "M10 — boundVia in get_verb, deployedVia in verb_history, and the delegation-bound wording"
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
-  req PUT "$BASE/act/vault/note" '{"s":"v"}' "$ALICE"
+  # Readable by everybody, so carol's refused write below is a 403 and not a 404.
+  req PUT "$BASE/act/vault/note" '{"s":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$ALICE"
   is_2xx || bad "seed vault/note ($RC): $BODY"
   # This host signs tokens: strict object binding by default (restact#282), so alice creates the
   # deploy target's object first (the delegated deploy below acts as alice).
@@ -742,7 +743,10 @@ PEEK='function invoke(i){ return "peeked"; }'
 seed() {
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
   # Strict object binding: a verb's object exists before the verb is deployed on it.
-  put_obj alice "$ALICE"; put_obj bob "$BOB"
+  # alice is readable by everybody, so a refused delete of it is the host's 403 and not a 404.
+  req PUT "$BASE/act/alice" '{"v":0,"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$ALICE"
+  is_2xx || bad "seed alice ($RC): $BODY"
+  put_obj bob "$BOB"
   deploy "$ALICE" "alice:poke&kind=action&exec=public&object=allow" "$POKE"
   deploy "$ALICE" "alice:ping&kind=action&exec=public&object=deny&compose=deny&event=deny" "$PING"
   deploy "$ALICE" "alice:peek&kind=function&exec=public" "$PEEK"

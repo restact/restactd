@@ -403,11 +403,13 @@ r3_hook() {
   dep "$A" "$p-h/{id}:onChange" "kind=action&calls=*:notify" "function invoke(i){ var e={}; try{e=JSON.parse(i);}catch(x){} var r; try { r = compose(String(e.object)+\":notify\",\"\"); } catch(x){ r=\"refused\"; } obj.setAt(\"$p-m\",\"r\",r); return \"ok\"; }"
   put_obj "$A" "$p-h/1"; put_obj "$A" "$p-h/1" '{"v":"2"}'
   [ "$(prop "$A" "$p-m" r)" = alice-notify ] && ok "[$p] control: the hook composes alice's class verb" || bad "[$p] hook control: $(prop "$A" "$p-m" r)"
-  put_obj "$CT" "$p-h/c"
+  # A hook does not fire for an object its owner may not read, so carol's two objects are public.
+  local open='{"seed":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  put_obj "$CT" "$p-h/c" "$open"
   dep "$CT" "$p-h/c:notify" "kind=action" "$(fn_src carol-notify)"
   put_obj "$CT" "$p-h/c" '{"v":"2"}'
   [ "$(prop "$A" "$p-m" r)" = refused ] && ok "[$p] the shadowed child is refused" || bad "[$p] the hook ran carol's shadow: $(prop "$A" "$p-m" r)"
-  put_obj "$CT" "$p-h/2"; put_obj "$CT" "$p-h/2" '{"v":"2"}'
+  put_obj "$CT" "$p-h/2" "$open"; put_obj "$CT" "$p-h/2" '{"v":"2"}'
   [ "$(prop "$A" "$p-m" r)" = alice-notify ] && ok "[$p] another instance runs the class verb" || bad "[$p] other instance: $(prop "$A" "$p-m" r)"
 }
 
