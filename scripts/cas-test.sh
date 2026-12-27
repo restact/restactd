@@ -1993,6 +1993,51 @@ private_object_suite() {
   body "[$m] a creation reads back the bytes it set" 'type=text/plain text=own' "${BH[@]}" -X POST --data-binary $'multi\nsetbytes text/plain own\nbytestext' "$B/act/$p/made:run"
 }
 
+# object_list_suite <label>: a `$policy` says who lists an object apart from who reads it (ADR-0228). Runs with
+# folder rules off.
+object_list_suite() {
+  local m="$1" AH BH CH EH p="pl" rule v n=0
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  EH=(-H "Authorization: Bearer $(mint erin)")
+  say "[$m] who may list an object is asked apart from who may read it"
+  body "[$m] discovery advertises object-list-policy" '"object-list-policy"' "$B/.well-known/restact"
+  rule='{"read":["owner","sub:bob","sub:carol"],"list":["owner","sub:bob","sub:erin"],"write":["owner"],"delete":["owner"]}'
+  code "[$m] alice creates $p/doc, read by bob and carol, listed by bob and erin" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$rule}" "$B/act/$p/doc"
+  code "[$m] bob, on both lists, reads it" 200 "${BH[@]}" "$B/act/$p/doc"
+  body "[$m] ... and finds it with its member count" "\"path\":\"$p/doc\",\"properties\":1" "${BH[@]}" "$B/act?prefix=$p/"
+  code "[$m] carol, on read alone, opens it by its path" 200 "${CH[@]}" "$B/act/$p/doc"
+  nbody "[$m] ... and does not find it" "$p/doc" "${CH[@]}" "$B/act?prefix=$p/"
+  body "[$m] erin, on list alone, finds its path and nothing else" "{\"path\":\"$p/doc\"}" "${EH[@]}" "$B/act?prefix=$p/"
+  code "[$m] ... and may not open it" 403 "${EH[@]}" "$B/act/$p/doc"
+  body "[$m] ... as forbidden" '"restact_code":"forbidden"' "${EH[@]}" "$B/act/$p/doc"
+  code "[$m] ... nor ask what she may do with it" 403 "${EH[@]}" "$B/act/$p/doc?meta=access"
+  code "[$m] a caller on neither gets 404" 404 "$B/act/$p/doc"
+  nbody "[$m] ... and does not find it" "$p/doc" "$B/act?prefix=$p/"
+  body "[$m] ?meta=policy shows the list" '"list":["owner","sub:bob","sub:erin"]' "${AH[@]}" "$B/act/$p/doc?meta=policy"
+
+  rule='{"read":["owner"],"list":["owner","sub:bob"],"write":["owner"],"delete":["owner"],"inherit":["list"]}'
+  code "[$m] alice creates a folder that hands its list down" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$rule}" "$B/act/$p/dir"
+  code "[$m] alice adds a file" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/$p/dir/a"
+  body "[$m] bob finds the file's path" "{\"path\":\"$p/dir/a\"}" "${BH[@]}" "$B/act?prefix=$p/dir/"
+  code "[$m] ... and may not open it" 403 "${BH[@]}" "$B/act/$p/dir/a"
+  code "[$m] carol gets 404" 404 "${CH[@]}" "$B/act/$p/dir/a"
+  body "[$m] ?meta=policy names the folder" "\"listFrom\":\"$p/dir\"" "${AH[@]}" "$B/act/$p/dir/a?meta=policy"
+  code "[$m] alice closes a folder inside it" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/dir/shut"
+  code "[$m] alice adds a file there" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/$p/dir/shut/b"
+  code "[$m] bob gets 404 for it" 404 "${BH[@]}" "$B/act/$p/dir/shut/b"
+  body "[$m] deleting the inner folder would let bob find the file: refused" '"restact_code":"governing-anchor"' -X DELETE "${AH[@]}" "$B/act/$p/dir/shut"
+  code "[$m] control: with the file deleted first" 204 -X DELETE "${AH[@]}" "$B/act/$p/dir/shut/b"
+  code "[$m] ... the inner folder deletes" 204 -X DELETE "${AH[@]}" "$B/act/$p/dir/shut"
+
+  for v in '{"read":["owner"],"list":[]}' '{"read":["owner"],"list":["readers:pl/doc"]}' '{"read":["owner"],"list":["inherited"]}' '{"read":["owner"],"inherit":["list","list"]}'; do
+    n=$((n+1))
+    body "[$m] 400: $v" '"restact_code":"invalid-input"' -X PUT "${AH[@]}" -H "$JA" -d "{\"\$policy\":$v}" "$B/act/$p/bad$n"
+    code "[$m] ... and nothing stored" 404 "${AH[@]}" "$B/act/$p/bad$n"
+  done
+}
+
 # object_query_suite <label>: an object path takes no query parameter it did not name (ADR-0216).
 object_query_suite() {
   local m="$1" AH BH q v a b
@@ -2177,6 +2222,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     code_write_options_matrix "inproc"
     remove_matrix "inproc"
     private_object_suite "inproc"
+    object_list_suite "inproc"
     keyed_refusal_matrix "inproc-conditional"
     hidden_cap_matrix "inproc"
     member_list_suite "inproc"
@@ -2193,6 +2239,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     code_write_options_matrix "isolation"
     remove_matrix "isolation"
     private_object_suite "isolation"
+    object_list_suite "isolation"
     keyed_refusal_matrix "isolation-conditional"
     hidden_cap_matrix "isolation"
     member_list_suite "isolation"

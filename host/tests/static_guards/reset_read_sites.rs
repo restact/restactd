@@ -10,7 +10,7 @@ use crate::rust_source::blank_source;
 const WRAPPED: &[&str] = &[
     "list_page",
     "object_access",
-    "object_directly_readable_checked",
+    "object_admits",
     "object_get_blob_capped",
     "object_get_repr",
     "object_policy",

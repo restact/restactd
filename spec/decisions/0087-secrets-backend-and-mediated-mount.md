@@ -450,8 +450,8 @@ owner-only, and nothing is created. A creating write with no `$policy` still get
 members beside `value` are still refused, and the owner can widen the policy after birth with an ordinary
 `$policy` write.
 
-Owner-only is judged by what the stored record would grant: `read`, `write` and `delete` each admit only
-`owner`. An `inherit` mark is not judged: it widens no access to the reference itself. An omitted `write`
+Owner-only is judged by what the stored record would grant: `read`, `write`, `delete` and a `list` (ADR-0228) each
+admit only `owner`. An `inherit` mark is not judged: it widens no access to the reference itself. An omitted `write`
 or `delete` is owner-only. A `$policy` without `read`, or with an empty list, is refused before this check
 ([ADR-0031](0031-object-policy-inheritance-accessors.md)). A `read` list that holds `inherited` is broader,
 whatever lies above the path. R4's own stamp stays unmarked; a caller's owner-only policy carrying an `inherit` mark stands.

@@ -102,6 +102,28 @@ impl ReadProps {
     }
 }
 
+/// Whether a stored `$policy` going from `before` to `after` can change who reads anything. One that differs only in
+/// who may list, or hands only that down, cannot (ADR-0228).
+pub(crate) fn policy_moves(before: Option<&serde_json::Value>, after: Option<&serde_json::Value>) -> bool {
+    before != after
+        && match (before.and_then(without_list), after.and_then(without_list)) {
+            (Some(before), Some(after)) => before != after,
+            _ => true,
+        }
+}
+
+fn without_list(policy: &serde_json::Value) -> Option<String> {
+    use crate::store::Inherit;
+    let mut record = crate::store::parse_object_policy(policy.as_str()?)?;
+    record.list = None;
+    record.inherit = match record.inherit {
+        Inherit::List => Inherit::Off,
+        Inherit::ReadAndList => Inherit::Read,
+        other => other,
+    };
+    serde_json::to_string(&record).ok()
+}
+
 /// What a worker's commit stores for a change the parent must date: above every retained event, since it
 /// does not parse as a mark (ADR-0158 D11).
 pub(crate) const PENDING: &str = "pending";
@@ -361,6 +383,31 @@ mod tests {
         }
         assert_eq!(left("e1:7", Some("e2:7")), None);
         assert_eq!(left_by_delete(&serde_json::json!(5), None), None);
+    }
+
+    #[test]
+    fn a_change_of_who_may_list_moves_no_floor() {
+        let v = |s: &str| serde_json::Value::from(s);
+        let moves = |b: &str, a: &str| policy_moves(Some(&v(b)), Some(&v(a)));
+        let plain = r#"{"read":["sub:a"]}"#;
+        for same in [
+            r#"{"read":["sub:a"],"list":["public"]}"#,
+            r#"{"read":["sub:a"],"inherit":["list"]}"#,
+            r#"{"read":["sub:a"],"list":["owner"],"inherit":["list"]}"#,
+        ] {
+            assert!(!moves(plain, same) && !moves(same, plain), "{same}");
+        }
+        assert!(!moves(r#"{"read":["sub:a"],"inherit":["read"]}"#, r#"{"read":["sub:a"],"inherit":["read","list"]}"#));
+        for other in [
+            r#"{"read":["sub:b"],"list":["public"]}"#,
+            r#"{"read":["sub:a"],"inherit":["read","list"]}"#,
+            r#"{"read":["sub:a"],"inherit":true}"#,
+            "not a policy",
+        ] {
+            assert!(moves(plain, other) && moves(other, plain), "{other}");
+        }
+        assert!(policy_moves(None, Some(&v(plain))) && policy_moves(Some(&v(plain)), None));
+        assert!(!policy_moves(None, None));
     }
 
     #[test]

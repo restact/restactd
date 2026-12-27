@@ -3,7 +3,7 @@ status: accepted
 summary: >-
   `GET /act` accepts `filter=<key>=<value>` (AIP-160 minimal: single-property equality on a readable property)
   and `readMask=<a>,<b>` (AIP-161: project values into a `values` map), advertised as `object-query`. Both
-  operate on the caller's ACL-filtered view, so listing stays a subset of what `GET /act/<obj>` reveals.
+  operate on the caller's ACL-filtered view, so neither shows a value that `GET /act/<obj>` would not.
 ---
 # ADR-0038 — Object collection query (`filter=` + `readMask=` on `GET /act`)
 
@@ -48,7 +48,8 @@ each object — the *same* per-property read-ACL filter the data plane (`GET /ac
   not in the readable map, so `filter` is not an oracle for values the caller cannot already read.
 - `readMask` projects only keys present in the readable map; a masked-but-denied key is silently
   omitted.
-- The invariant **listing ⊆ readable** (ADR-0028) is preserved: filter only *removes* objects and the
+- The invariant of ADR-0028 is preserved, and a row the caller may only list (ADR-0228) matches no filter and has no
+  `values`: filter only *removes* objects and the
   projection only *re-exposes* already-readable values.
 
 A malformed `filter` (no `=`, empty key) is a `400 invalid-filter` (RFC 9457 Problem Details), not a

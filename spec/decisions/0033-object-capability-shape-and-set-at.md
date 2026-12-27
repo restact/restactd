@@ -73,7 +73,7 @@ later traps; this is acceptable (each write was independently authorized for the
 **3. `shape`/`shape-at` are read-only and ACL-filtered**, reusing the same read core (`object_get`'s
 logic was likewise extracted to `ExecCtx::read_object`, so the data plane and the capability share one
 read path). `properties` are exactly the names a `get`/`GET /act/<obj>` would expose (object-level
-`$policy.read` gate + per-property read ACL + value inheritance). `children` are the direct child
+`$policy.read` gate + per-property read ACL + value inheritance). `children`, which leave out what the principal may not list (ADR-0228), are the direct child
 object paths (one segment deeper) that have stored data and pass the caller's read gate (mirroring
 `GET /act`). `verbs` are the verb names invokable on the concrete path — resolved up the path ancestry
 and `{id}` patterns (`Registry::visible_resolvable_verbs`), so an entity instance sees the verbs bound to its

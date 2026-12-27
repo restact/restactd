@@ -87,19 +87,23 @@ pub struct ObjectListResponse {
 #[derive(Debug, Deserialize)]
 pub struct ObjectSummary {
     pub path: String,
-    pub properties: u64,
+    /// Absent for an object the caller may list but not read.
+    #[serde(default)]
+    pub properties: Option<u64>,
 }
 
 /// Map one `GET /act` object summary to its MCP `Resource` entry. `uri` is the object's
 /// real URL (`build_uri`); `name` is the bare object path — human-readable, unlike an
 /// MCP tool name, since resource names don't share the tool-name alphabet constraint.
 /// `description` surfaces the caller-readable property count, the only per-object
-/// detail the collection endpoint gives without a full read.
+/// detail the collection endpoint gives without a full read; an entry without one says only what it is.
 pub fn object_to_resource(host_base: &str, entry: &ObjectSummary) -> Resource {
     let uri = build_uri(host_base, &entry.path);
-    Resource::new(uri, entry.path.clone())
-        .with_mime_type("application/json")
-        .with_description(format!("REST:ACT object ({} caller-readable properties)", entry.properties))
+    let description = match entry.properties {
+        Some(n) => format!("REST:ACT object ({n} caller-readable properties)"),
+        None => "REST:ACT object".to_string(),
+    };
+    Resource::new(uri, entry.path.clone()).with_mime_type("application/json").with_description(description)
 }
 
 /// Map a successful `GET /act/<path>` read to the MCP `ReadResourceResult` by the same media-type
@@ -219,8 +223,21 @@ mod tests {
         let parsed: ObjectListResponse = serde_json::from_value(body).unwrap();
         assert_eq!(parsed.objects.len(), 1);
         assert_eq!(parsed.objects[0].path, "docs/architecture");
-        assert_eq!(parsed.objects[0].properties, 2);
+        assert_eq!(parsed.objects[0].properties, Some(2));
         assert_eq!(parsed.next_page_token.as_deref(), Some("abc123"));
+    }
+
+    /// An object the caller may list but not read is a path alone, and the rest of the page still parses.
+    #[test]
+    fn an_entry_without_a_count_is_a_resource_that_names_none() {
+        let body = serde_json::json!({"objects": [{"path": "a"}, {"path": "b", "properties": 0}]});
+        let parsed: ObjectListResponse = serde_json::from_value(body).unwrap();
+        let said: Vec<_> = parsed
+            .objects
+            .iter()
+            .map(|o| object_to_resource("http://127.0.0.1:8080", o).description.clone().unwrap())
+            .collect();
+        assert_eq!(said, ["REST:ACT object", "REST:ACT object (0 caller-readable properties)"]);
     }
 
     #[test]
@@ -233,7 +250,7 @@ mod tests {
 
     #[test]
     fn object_to_resource_maps_uri_name_mime_and_description() {
-        let entry = ObjectSummary { path: "docs/architecture".to_string(), properties: 2 };
+        let entry = ObjectSummary { path: "docs/architecture".to_string(), properties: Some(2) };
         let resource = object_to_resource("http://127.0.0.1:8080", &entry);
         assert_eq!(resource.uri, "http://127.0.0.1:8080/act/docs/architecture");
         assert_eq!(resource.name, "docs/architecture");

@@ -10302,6 +10302,161 @@ fn private_object_checks(r: &mut Runner, ah: &str, bh: &str) {
     });
 }
 
+/// Who may list an object apart from who may read it (feature `object-list-policy`).
+fn object_list_checks(r: &mut Runner, ah: &str, bh: &str) {
+    const TOK: &str = "object-list-policy";
+    let reads_back = r.features.contains("object-policy-read");
+    let access_read = r.features.contains("object-access-read");
+    let by_prefix = r.features.contains("object-listing-prefix");
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    let bj = [("authorization", bh), ("content-type", "application/json")];
+    let (a_only, b_only) = ([("authorization", ah)], [("authorization", bh)]);
+
+    // The entry of `path` in the caller's listing.
+    let entry = |c: &Client, who: &[(&str, &str)], folder: &str, path: &str| {
+        let uri = match by_prefix {
+            true => format!("/act?pageSize=100&prefix={folder}/"),
+            false => "/act?pageSize=100".to_string(),
+        };
+        listed_object(c, &uri, who, path)
+    };
+
+    // Objects draft §A separate list permission: on `list` alone a caller finds the path and nothing else.
+    r.run("AUTHZ/LIST-ONLY", Level::Optional(TOK), |c| {
+        let folder = format!("conflist{}", run_uid());
+        let name = format!("{folder}/doc");
+        let path = format!("/act/{name}");
+        let rule = br#"{"k":"v","$policy":{"read":["owner"],"list":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &path, &aj, Some(rule))?)?;
+        let own = entry(c, &a_only, &folder, &name)?.ok_or("control: the owner, on both lists, finds it")?;
+        if own["properties"] != 1 {
+            return Err(format!("a caller on both lists gets the member count: {own}"));
+        }
+        let seen = entry(c, &b_only, &folder, &name)?.ok_or("a caller on list finds the object")?;
+        if seen != serde_json::json!({ "path": name }) {
+            return Err(format!("the entry of a caller on list alone must hold the path alone: {seen}"));
+        }
+        let got = c.send("GET", &path, &b_only, None)?;
+        status(&got, 403).map_err(|e| format!("GET on list alone: {e}"))?;
+        if problem_code(&got) != "forbidden" {
+            return Err(format!("GET on list alone: restact_code must be forbidden: {}", truncate(&got.body)));
+        }
+        if got.etag.is_some() || !got.header_values("etag").is_empty() {
+            return Err("the 403 must carry no ETag".into());
+        }
+        status(&c.send("HEAD", &path, &b_only, None)?, 403).map_err(|e| format!("HEAD on list alone: {e}"))?;
+        if access_read {
+            status(&c.send("GET", &format!("{path}?meta=access"), &b_only, None)?, 403)
+                .map_err(|e| format!("?meta=access on list alone: {e}"))?;
+        }
+        status(&c.send("PUT", &path, &bj, Some(br#"{"k":"bob"}"#))?, 404)
+            .map_err(|e| format!("a write is answered as to a caller who may not read: {e}"))?;
+        status(&c.send("DELETE", &path, &b_only, None)?, 404)
+            .map_err(|e| format!("a delete is answered as to a caller who may not read: {e}"))?;
+        if entry(&c.anonymous(), &[], &folder, &name)?.is_some() {
+            return Err("a caller on neither list finds the object".into());
+        }
+        status(&c.anonymous().send("GET", &path, &[], None)?, 404).map_err(|e| format!("on neither list: {e}"))
+    });
+
+    // On `read` alone an object opens by its path and is absent from the listing. The list is exact.
+    r.run("AUTHZ/READ-UNLISTED", Level::Optional(TOK), |c| {
+        let folder = format!("confunl{}", run_uid());
+        let name = format!("{folder}/doc");
+        let path = format!("/act/{name}");
+        let put = |list: &str| {
+            let body = format!(
+                r#"{{"k":"v","$policy":{{"read":["owner","sub:bob"]{list},"write":["owner"],"delete":["owner"]}}}}"#
+            );
+            stored(&c.send("PUT", &path, &aj, Some(body.as_bytes()))?)
+        };
+        put("")?;
+        if entry(c, &b_only, &folder, &name)?.is_none() {
+            return Err("control: with no list, whoever may read finds the object".into());
+        }
+        put(r#","list":["sub:nobody-here"]"#)?;
+        for (who, h) in [("the owner", &a_only), ("a reader", &b_only)] {
+            status(&c.send("GET", &path, h, None)?, 200).map_err(|e| format!("{who} opens it by its path: {e}"))?;
+            if entry(c, h, &folder, &name)?.is_some() {
+                return Err(format!("{who}, not on list, finds the object"));
+            }
+        }
+        if reads_back {
+            let back = c.send("GET", &format!("{path}?meta=policy"), &a_only, None)?;
+            status(&back, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&back.body).map_err(|e| e.to_string())?;
+            if v["list"] != serde_json::json!(["sub:nobody-here"]) || v.get("listFrom").is_some() {
+                return Err(format!("?meta=policy shows the stored list and no listFrom: {}", truncate(&back.body)));
+            }
+        }
+        Ok(())
+    });
+
+    // `inherit: ["list"]` hands the folder's list down to objects that store no `$policy`, and a delete that
+    // would give an object below new finders is refused.
+    if r.features.contains("object-read-inheritance") {
+        r.run("AUTHZ/LIST-HANDDOWN", Level::Optional(TOK), |c| {
+            let folder = format!("conflhd{}", run_uid());
+            let rule = br#"{"$policy":{"read":["owner"],"list":["owner","sub:bob"],"write":["owner"],"delete":["owner"],"inherit":["list"]}}"#;
+            stored(&c.send("PUT", &format!("/act/{folder}"), &aj, Some(rule))?)?;
+            let name = format!("{folder}/page");
+            let page = format!("/act/{name}");
+            stored(&c.send("PUT", &page, &aj, Some(br#"{"k":"v"}"#))?)?;
+            let seen = entry(c, &b_only, &folder, &name)?.ok_or("a caller on the folder's list finds what is below")?;
+            if seen != serde_json::json!({ "path": name }) {
+                return Err(format!("listing handed down shows the path alone: {seen}"));
+            }
+            status(&c.send("GET", &page, &b_only, None)?, 403).map_err(|e| format!("reading is not handed down: {e}"))?;
+            if reads_back {
+                let back = c.send("GET", &format!("{page}?meta=policy"), &a_only, None)?;
+                status(&back, 200)?;
+                let v: serde_json::Value = serde_json::from_str(&back.body).map_err(|e| e.to_string())?;
+                if v["listFrom"] != folder.as_str() {
+                    return Err(format!("?meta=policy must name the folder in listFrom: {}", truncate(&back.body)));
+                }
+            }
+            let shut = format!("/act/{folder}/shut");
+            let below = format!("{shut}/page");
+            let owner_only = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &shut, &aj, Some(owner_only))?)?;
+            stored(&c.send("PUT", &below, &aj, Some(br#"{"k":"v"}"#))?)?;
+            status(&c.send("GET", &below, &b_only, None)?, 404).map_err(|e| format!("the nearest policy decides: {e}"))?;
+            refused_as(&c.send("DELETE", &shut, &a_only, None)?, "governing-anchor")?;
+            status(&c.send("GET", &shut, &a_only, None)?, 200).map_err(|e| format!("the refused delete: {e}"))?;
+            status(&c.send("DELETE", &below, &a_only, None)?, 204)?;
+            status(&c.send("DELETE", &shut, &a_only, None)?, 204)
+                .map_err(|e| format!("control: with nothing below it the delete goes through: {e}"))
+        });
+    } else {
+        r.skip("AUTHZ/LIST-HANDDOWN", "object-read-inheritance is not advertised");
+    }
+
+    r.run("AUTHZ/LIST-REFUSED-FORMS", Level::Optional(TOK), |c| {
+        let base = format!("/act/conflform{}", run_uid());
+        for (n, (what, more)) in [
+            ("an empty list", r#","list":[]"#),
+            ("a readers matcher", r#","list":["readers:conflform/x"]"#),
+            ("the inherited matcher", r#","list":["owner","inherited"]"#),
+            ("list as a string", r#","list":"public""#),
+            ("inherit [list, write]", r#","inherit":["list","write"]"#),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = format!("{base}/{n}");
+            let body =
+                format!(r#"{{"k":"v","$policy":{{"read":["owner"],"write":["owner"],"delete":["owner"]{more}}}}}"#);
+            let r = c.send("PUT", &path, &aj, Some(body.as_bytes()))?;
+            status(&r, 400).map_err(|e| format!("{what}: {e}"))?;
+            if problem_code(&r) != "invalid-input" {
+                return Err(format!("{what}: restact_code must be invalid-input: {}", truncate(&r.body)));
+            }
+            status(&c.send("GET", &path, &a_only, None)?, 404).map_err(|e| format!("{what}: stored: {e}"))?;
+        }
+        Ok(())
+    });
+}
+
 /// `OPT/OBJACCESS-*`: a caller's own access to an object, answered without the side effect of trying.
 fn object_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>) {
     const TOK: &str = "object-access-read";
@@ -13091,6 +13246,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("GET", "/act/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
     });
     private_object_checks(r, &ah, &bh);
+    object_list_checks(r, &ah, &bh);
     // Writing `$policy` is the owner's alone (core draft, the `$policy` row): a caller the `write`
     // policy admits still gets `403` on an object it may read and the absent answer (`404`) on one
     // it may not, and nothing of the write is stored. Controls: that caller's ordinary write and the

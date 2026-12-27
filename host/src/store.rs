@@ -726,8 +726,8 @@ impl PropertyDefRecord {
     }
 }
 
-/// What a `$policy` hands to the objects below it (ADR-0062, ADR-0226). Written as `false`, `true` or
-/// `["read"]`; any other value does not parse, so it resolves as a malformed policy.
+/// What a `$policy` hands to the objects below it (ADR-0062, ADR-0226, ADR-0228). Written as `false`, `true` or
+/// an array that names `read`, `list` or both; any other value does not parse, so it resolves as a malformed policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Inherit {
     /// The policy governs its own object only.
@@ -738,11 +738,28 @@ pub enum Inherit {
     Folder,
     /// `["read"]`: the `read` list also decides who may read the objects below it that have no `$policy`.
     Read,
+    /// `["list"]`: the `list` list, or `read` without one, also decides who is shown those objects in a listing.
+    List,
+    /// `["read","list"]`: both.
+    ReadAndList,
 }
 
 impl Inherit {
     fn is_off(&self) -> bool {
         matches!(self, Inherit::Off)
+    }
+
+    pub(crate) fn hands_read(self) -> bool {
+        matches!(self, Inherit::Read | Inherit::ReadAndList)
+    }
+
+    pub(crate) fn hands_list(self) -> bool {
+        matches!(self, Inherit::List | Inherit::ReadAndList)
+    }
+
+    /// Hands a list to the objects below without governing them.
+    pub(crate) fn hands_down(self) -> bool {
+        self.hands_read() || self.hands_list()
     }
 }
 
@@ -752,20 +769,27 @@ impl Serialize for Inherit {
             Inherit::Off => s.serialize_bool(false),
             Inherit::Folder => s.serialize_bool(true),
             Inherit::Read => ["read"].serialize(s),
+            Inherit::List => ["list"].serialize(s),
+            Inherit::ReadAndList => ["read", "list"].serialize(s),
         }
     }
 }
 
 impl<'de> Deserialize<'de> for Inherit {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = serde_json::Value::deserialize(d)?;
-        match &v {
-            serde_json::Value::Bool(false) => Ok(Inherit::Off),
-            serde_json::Value::Bool(true) => Ok(Inherit::Folder),
-            serde_json::Value::Array(a) if a.len() == 1 && a.first().and_then(|x| x.as_str()) == Some("read") => {
-                Ok(Inherit::Read)
-            }
-            _ => Err(serde::de::Error::custom("inherit must be false, true or [\"read\"]")),
+        let named = match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Bool(false) => return Ok(Inherit::Off),
+            serde_json::Value::Bool(true) => return Ok(Inherit::Folder),
+            serde_json::Value::Array(a) => a,
+            _ => Vec::new(),
+        };
+        match named.iter().map(|x| x.as_str()).collect::<Vec<_>>().as_slice() {
+            [Some("read")] => Ok(Inherit::Read),
+            [Some("list")] => Ok(Inherit::List),
+            [Some("read"), Some("list")] | [Some("list"), Some("read")] => Ok(Inherit::ReadAndList),
+            _ => Err(serde::de::Error::custom(
+                "inherit must be false, true, or an array that names \"read\", \"list\" or both, each once",
+            )),
         }
     }
 }
@@ -797,6 +821,14 @@ pub struct ObjectPolicyRecord {
     /// that does not validate, `null` included, leaves the whole record unparseable, so it denies.
     #[serde(default, deserialize_with = "present_publish_list", skip_serializing_if = "Option::is_none")]
     pub publish: Option<PublishList>,
+    /// Who is shown the object in a listing (ADR-0228), `None` where it follows `read`.
+    #[serde(default, deserialize_with = "present_list", skip_serializing_if = "Option::is_none")]
+    pub list: Option<Vec<String>>,
+}
+
+/// As [`present_publish_list`], for `list`.
+fn present_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
 }
 
 /// An absent member is no list; a written one must be a list, so `null` is refused.
@@ -805,7 +837,7 @@ fn present_publish_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
 }
 
 /// The top-level members an [`ObjectPolicyRecord`] accepts.
-const POLICY_MEMBERS: [&str; 5] = ["read", "write", "delete", "inherit", "publish"];
+const POLICY_MEMBERS: [&str; 6] = ["read", "write", "delete", "inherit", "publish", "list"];
 
 /// The first top-level member of a `$policy` value that [`ObjectPolicyRecord`]
 /// does not know, rendered safe for an error detail (ASCII-escaped, so no control
@@ -826,6 +858,11 @@ impl ObjectPolicyRecord {
         ObjectPolicy { read, write: closed(&self.write), delete: closed(&self.delete) }
     }
 
+    /// The parsed `list`, exact: the owner is on it only when it says so. `None` where it follows `read`.
+    pub(crate) fn list_subjects(&self) -> Option<Vec<Subject>> {
+        self.list.as_deref().map(parse_subjects)
+    }
+
     /// Render an in-memory [`ObjectPolicy`] back to wire tokens (the inverse of
     /// [`to_policy`](Self::to_policy)) — used by the `?meta=policy` read-back
     /// channel (ADR-0031). `Subject::Never` is **dropped**, never emitted: it has
@@ -844,8 +881,9 @@ impl ObjectPolicyRecord {
             // field (ADR-0062). The `raw=1` view reads the STORED record verbatim,
             // so it still shows the `inherit` member.
             inherit: Inherit::Off,
-            // Not part of [`ObjectPolicy`]: the read-back adds the governing list itself.
+            // Not part of [`ObjectPolicy`]: the read-back adds the governing lists itself.
             publish: None,
+            list: None,
         }
     }
 }
@@ -880,9 +918,9 @@ pub fn object_policy_marked_inherit(raw: &str) -> bool {
     parse_object_policy(raw).is_some_and(|r| r.inherit == Inherit::Folder)
 }
 
-/// True when `raw` hands its `read` list to the objects below it (`"inherit": ["read"]`, ADR-0226).
-pub(crate) fn object_policy_hands_read_down(raw: &str) -> bool {
-    parse_object_policy(raw).is_some_and(|r| r.inherit == Inherit::Read)
+/// True when `raw` hands a list to the objects below it (an `inherit` array, ADR-0226 and ADR-0228).
+pub(crate) fn object_policy_hands_down(raw: &str) -> bool {
+    parse_object_policy(raw).is_some_and(|r| r.inherit.hands_down())
 }
 
 /// Is a stored `$policy` value well-formed (parses as an [`ObjectPolicyRecord`])?
@@ -894,8 +932,8 @@ pub fn object_policy_parseable(raw: &str) -> bool {
 
 /// The object's own policy from its attribute map: parse the reserved `$policy`
 /// attribute, or [`ObjectPolicy::unwritten`] for its `$owner` when absent. An
-/// UNPARSEABLE value yields the owner-only default here, so object-plane callers MUST screen it with
-/// [`object_policy_parseable`] first (`effective_object_policy_from` does, and denies).
+/// UNPARSEABLE value yields the owner-only default here, so an object-plane caller must deny it first, by
+/// [`object_policy_parseable`] or by its own [`parse_object_policy`] (`effective_object_policy_from` does).
 /// Defined here so both the data plane and the
 /// executor read `$policy` identically.
 pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
@@ -1054,11 +1092,12 @@ pub struct QueryObject {
     pub order_rank: u8,
 }
 
-/// One row of a listing: how many members the caller reads on the object, and the values it asked for.
+/// One row of a listing: how many members the caller reads on the object, and the values it asked for. `None` is
+/// an object the caller may list and not open: its path is all there is to show (ADR-0228).
 #[derive(Clone, Debug)]
 pub(crate) struct ListedObject {
     pub(crate) path: String,
-    pub(crate) members: usize,
+    pub(crate) members: Option<usize>,
     pub(crate) values: Attrs,
 }
 

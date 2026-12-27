@@ -524,6 +524,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     }
     // Reading handed down by a folder's `inherit: ["read"]` (ADR-0226).
     features.push("object-read-inheritance");
+    // `$policy.list`: who may see an object in a listing, apart from who may read it (ADR-0228).
+    features.push("object-list-policy");
     // Governed creation (ADR-0085): a first write at a path no marked anchor
     // governs is refused unless the write itself establishes `$policy`
     // (self-anchoring). Advertised only when `RESTACT_GOVERNED_CREATION` enables

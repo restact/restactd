@@ -41,6 +41,12 @@ const DOWN_BOB: &str = r#"{"read":["owner","sub:{bob}"],"inherit":["read"]}"#;
 const DOWN_CAROL: &str = r#"{"read":["owner","sub:carol"],"inherit":["read"]}"#;
 const DOWN_PUBLIC: &str = r#"{"read":["public"],"inherit":["read"]}"#;
 const DOWN_PUBLIC_TOO: &str = r#"{"read":["owner","public"],"inherit":["read"]}"#;
+const LIST_BOB: &str = r#"{"read":["owner"],"list":["owner","sub:{bob}"],"inherit":["list"]}"#;
+const LIST_CAROL: &str = r#"{"read":["owner"],"list":["owner","sub:carol"],"inherit":["list"]}"#;
+const LIST_PUBLIC: &str = r#"{"read":["owner"],"list":["public"],"inherit":["list"]}"#;
+const FLAT_LIST_PUBLIC: &str = r#"{"read":["owner"],"list":["public"]}"#;
+const BOTH_CAROL: &str = r#"{"read":["owner","sub:carol"],"list":["sub:carol"],"inherit":["read","list"]}"#;
+const BOTH_READ_PUBLIC: &str = r#"{"read":["public"],"list":["owner"],"inherit":["read","list"]}"#;
 const INHERITED: &str = r#"{"read":["inherited"]}"#;
 const INHERITED_BOB: &str = r#"{"read":["inherited","sub:{bob}"]}"#;
 const DOWN_BOB_DELETES: &str = r#"{"read":["owner","sub:{bob}"],"delete":["owner","sub:{bob}"],"inherit":["read"]}"#;
@@ -235,6 +241,20 @@ fn run_row(fx: &Fx, base: &str, r: &Row, deep: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether carol, bob, a visitor and the folders' owner find `path` in a listing of `base`.
+fn finders(fx: &Fx, base: &str, path: &str) -> [bool; 4] {
+    let carol = token("carol");
+    [Some(carol.as_str()), Some(fx.bob.as_str()), None, Some(fx.alice.as_str())].map(|who| {
+        let mut b = Request::builder().uri(format!("/act?prefix={base}/&pageSize=100"));
+        if let Some(t) = who {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let (s, body) = answer(fx, b.body(Body::empty()).expect("request"));
+        assert_eq!(s, StatusCode::OK, "listing {base}: {body}");
+        body.contains(&format!("\"{path}\""))
+    })
+}
+
 /// A public object every caller reads, so a later "no" is a decision and not a broken route.
 fn control_reads(fx: &Fx) -> Result<(), String> {
     let p = fx.p("open");
@@ -263,6 +283,60 @@ fn a_delete_is_refused_exactly_when_it_would_give_an_object_new_readers() {
                     if let Err(e) = run_row(&fx, &base, r, deep) {
                         failures.push(format!("[{}/rules {inherit}/deep {deep}] {}: {e}", node.name, r.name));
                     }
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
+#[rustfmt::skip]
+fn list_rows() -> Vec<Row> {
+    let (c, anon) = (Some("carol"), Some("anonymous"));
+    let (list_bob, closed) = (Some(LIST_BOB), Some(CLOSED));
+    vec![
+        // Found under the list of a folder farther up.
+        row("closed folder below one that hands its list down", list_bob, closed, c, true),
+        row("a narrow list below a wide one", Some(LIST_PUBLIC), list_bob, c, true),
+        row("a list to carol below one to bob", list_bob, Some(LIST_CAROL), c, true),
+        row("readers and finders to carol below a list to bob", list_bob, Some(BOTH_CAROL), c, true),
+        row("public readers, a narrow list, below a wider list", Some(LIST_PUBLIC), Some(BOTH_READ_PUBLIC), c, true),
+        row("readers handed down below a list to bob", list_bob, Some(DOWN_CAROL), c, true),
+        row("a public list below readers handed down", Some(DOWN_BOB), Some(LIST_PUBLIC), c, true),
+        row("the folder that hands its list down is two up", None, closed, c, true).top(LIST_BOB),
+        // Found by everyone once the folder is gone.
+        row("a list handed down, anonymous child", None, list_bob, anon, true),
+        row("a list handed down, ownerless child", None, list_bob, None, true),
+        // Nobody new.
+        row("a list handed down, nothing above, signed-in child", None, list_bob, c, false),
+        row("a public list below another list", list_bob, Some(LIST_PUBLIC), c, false),
+        row("a public list handed down, anonymous child", None, Some(LIST_PUBLIC), anon, false),
+        row("closed folder below one that keeps its list", Some(FLAT_LIST_PUBLIC), closed, c, false),
+        row("child has its own policy, a list above", list_bob, closed, c, false).kid(CLOSED),
+        row("a nearer closed folder shields from a list", list_bob, closed, c, false).mid(CLOSED),
+    ]
+}
+
+/// The refusal of a folder's delete counts who could newly find an object, as it counts new readers.
+#[test]
+fn a_delete_is_refused_exactly_when_it_would_give_an_object_new_finders() {
+    let tag = tag();
+    let mut failures = Vec::new();
+    for node in nodes(&tag) {
+        for inherit in [false, true] {
+            let fx = Fx::new(&node, Cfg { inherit, ..CFG }, &tag);
+            for (i, r) in list_rows().iter().enumerate() {
+                let base = fx.p(&format!("l{i}"));
+                let at = format!("[{}/rules {inherit}] {}", node.name, r.name);
+                let kid = tree(&base, r, false).kid;
+                plant_tree(&fx, &base, r, false);
+                let before = finders(&fx, &base, &kid);
+                if let Err(e) = run_row(&fx, &base, r, false) {
+                    failures.push(format!("{at}: {e}"));
+                }
+                let after = finders(&fx, &base, &kid);
+                if before.iter().zip(after).any(|(b, a)| !b && a) {
+                    failures.push(format!("{at}: new finders [carol, bob, visitor, owner]: {before:?} -> {after:?}"));
                 }
             }
         }
@@ -302,7 +376,10 @@ fn raw(fx: &Fx, path: &str, who: &str, if_match: Option<&str>) -> (StatusCode, S
     if let Some(m) = if_match {
         b = b.header(header::IF_MATCH, m);
     }
-    let req = b.body(Body::empty()).expect("request");
+    answer(fx, b.body(Body::empty()).expect("request"))
+}
+
+fn answer(fx: &Fx, req: Request<Body>) -> (StatusCode, String) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(async {
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.expect("response");
@@ -609,10 +686,20 @@ enum Write {
     Joins,
     /// A visitor's verb creates below a folder with nothing farther up.
     Visitor,
+    /// The folder farther up hands down its `list` alone.
+    Listed,
 }
 
-const WRITES: [Write; 7] =
-    [Write::Json, Write::Binary, Write::SetAt, Write::Clear, Write::Inherited, Write::Joins, Write::Visitor];
+const WRITES: [Write; 8] = [
+    Write::Json,
+    Write::Binary,
+    Write::SetAt,
+    Write::Clear,
+    Write::Inherited,
+    Write::Joins,
+    Write::Visitor,
+    Write::Listed,
+];
 
 /// Plants the folders of a race; returns the folder to delete and the object the write leaves.
 fn setup_race(fx: &Fx, w: Write) -> (String, String) {
@@ -621,7 +708,8 @@ fn setup_race(fx: &Fx, w: Write) -> (String, String) {
     if matches!(w, Write::Visitor) {
         plant_at(fx, &s, Some("alice"), Some(DOWN_BOB));
     } else {
-        plant_at(fx, &f, Some("alice"), Some(DOWN_BOB));
+        let above = if matches!(w, Write::Listed) { LIST_BOB } else { DOWN_BOB };
+        plant_at(fx, &f, Some("alice"), Some(above));
         plant_at(fx, &s, Some("alice"), Some(CLOSED));
     }
     if matches!(w, Write::Clear | Write::Joins) {
@@ -632,7 +720,7 @@ fn setup_race(fx: &Fx, w: Write) -> (String, String) {
 
 fn write(fx: &Fx, w: Write, kid: &str) -> Out {
     match w {
-        Write::Json => fx.put(kid, r#"{"k":"v"}"#),
+        Write::Json | Write::Listed => fx.put(kid, r#"{"k":"v"}"#),
         Write::Binary => fx.answer(fx.http("PUT", kid, Some(&fx.alice), "application/octet-stream", "bytes")),
         Write::SetAt => run_as_owner(fx, &format!("setat {kid} k v")),
         Write::Clear => fx.put(kid, r#"{"$policy":null}"#),
@@ -641,9 +729,11 @@ fn write(fx: &Fx, w: Write, kid: &str) -> Out {
     }
 }
 
+/// Whether the caller the rule farther up names reads or finds `kid`.
 fn outsider_reads(fx: &Fx, w: Write, kid: &str) -> bool {
     let who = if matches!(w, Write::Visitor) { None } else { Some(fx.bob.as_str()) };
-    fx.http("GET", kid, who, "", "").0 == StatusCode::OK
+    // Who may list the object and not read it is told so with a 403.
+    matches!(fx.http("GET", kid, who, "", "").0, StatusCode::OK | StatusCode::FORBIDDEN)
 }
 
 /// The write is parked at its store write; then the folder's delete starts.

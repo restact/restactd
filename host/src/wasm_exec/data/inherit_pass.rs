@@ -8,7 +8,6 @@
 //! signed-in owner of the object or of a holder needs no walk for it.
 
 use super::*;
-use crate::policy::ObjectPolicy;
 use serde_json::Value;
 use std::rc::Rc;
 
@@ -116,11 +115,13 @@ pub(super) struct Ask<'a> {
 }
 
 pub(super) enum Pass {
-    /// The object's gate refused; `unresolvable` when no governing policy could be established.
-    Denied { unresolvable: bool },
+    /// The object's gate refused; `unresolvable` when no governing policy could be established, `listed` when a
+    /// list names the reader all the same (ADR-0228).
+    Denied { unresolvable: bool, listed: bool },
     /// In the order the properties were asked for; one nothing supplies is absent. `hidden` names each property
-    /// whose nearest value `principal` may not read, or with no holder whose default they may not.
-    Admitted { members: Vec<Member>, hidden: Vec<Withheld> },
+    /// whose nearest value `principal` may not read, or with no holder whose default they may not. `listed` is what
+    /// the list that decides about the gated object says; `None` where listing follows reading.
+    Admitted { members: Vec<Member>, hidden: Vec<Withheld>, listed: Option<bool> },
 }
 
 pub(super) struct Member {
@@ -272,18 +273,19 @@ fn unjudged(owner: &str, principal: &Principal) -> u8 {
 }
 
 /// The read verdict of a holder's own policy over its record, of which `named` is what names the caller.
-fn judge(
-    policy: &ObjectPolicy,
-    record: &crate::store::Attrs,
-    named: &crate::store::Attrs,
-    principal: &Principal,
-) -> bool {
-    policy.allows_read_ctx(principal, record.str_of("$owner").unwrap_or("anonymous"), Some(named))
+fn judge(rule: &ParsedRule, record: &crate::store::Attrs, named: &crate::store::Attrs, principal: &Principal) -> bool {
+    rule.policy.allows_read_ctx(principal, record.str_of("$owner").unwrap_or("anonymous"), Some(named))
 }
 
-fn parse_policy(record: &crate::store::Attrs) -> Option<Rc<ObjectPolicy>> {
+/// What an anchor's own `list` says of `principal`, if it has one.
+fn anchor_lists(rule: &ParsedRule, record: &Rc<crate::store::Attrs>, principal: &Principal) -> Option<bool> {
+    let owner = record.str_of("$owner").unwrap_or("anonymous");
+    rule.list.as_deref().map(|list| super::held_list_admits(list, owner, record, principal))
+}
+
+fn parse_policy(record: &crate::store::Attrs) -> Option<Rc<ParsedRule>> {
     let raw = record.get("$policy")?.as_str()?;
-    crate::store::parse_object_policy(raw).map(|r| Rc::new(r.to_policy()))
+    crate::store::parse_object_policy(raw).map(|r| Rc::new(ParsedRule::of(&r)))
 }
 
 /// One `restact.policy` span per verdict (ADR-0100 D4).
@@ -297,13 +299,23 @@ fn verdict_span(allowed: bool) {
     }
 }
 
+/// A verdict on the gated object while the walk goes on: whether it is read, whether that cannot be told, and what
+/// the list that decides says of the reader.
+#[derive(Clone, Copy)]
+struct Verdict {
+    allowed: bool,
+    malformed: bool,
+    listed: Option<bool>,
+}
+
 /// Applies an anchor's verdict, or the object's own where no anchor decides: the refusal when it closes it.
-fn object_verdict(gate: Option<&crate::store::Attrs>, allowed: bool, malformed: bool) -> Option<Pass> {
+fn object_verdict(gate: Option<&crate::store::Attrs>, verdict: Verdict) -> Option<Pass> {
+    let Verdict { allowed, malformed, listed } = verdict;
     // ADR-0136 D6: an object whose own `$owner` is not a string has no resolvable policy.
     let unresolvable = malformed || gate.is_some_and(|a| a.get("$owner").is_some_and(|v| !v.is_string()));
     let closed = gate.is_some() && (unresolvable || !allowed);
     verdict_span(allowed && !closed);
-    closed.then_some(Pass::Denied { unresolvable })
+    closed.then_some(Pass::Denied { unresolvable, listed: !unresolvable && listed == Some(true) })
 }
 
 impl ExecCtx {
@@ -326,11 +338,14 @@ impl ExecCtx {
         } else {
             wanted
         };
+        let mut listed: Option<bool> = None;
         // An object's own `$policy`, or its owner where nothing above can matter, decides it without a walk.
         if let Some(attrs) = gate.filter(|a| a.contains_key("$policy") || self.owner_needs_no_walk(a, principal)) {
             let (allowed, effective) = self.object_read_gate(path, attrs, principal)?;
+            listed = effective.lists(principal);
             if !allowed {
-                return Ok(Pass::Denied { unresolvable: matches!(effective.source, PolicySource::Unresolvable) });
+                let unresolvable = matches!(effective.source, PolicySource::Unresolvable);
+                return Ok(Pass::Denied { unresolvable, listed: listed == Some(true) });
             }
             gate = None;
         }
@@ -341,9 +356,8 @@ impl ExecCtx {
         let possible = if self.policy_inheritance { EVERY } else { UNANCHORED };
         let mut slots: Vec<Slot> = wanted.iter().map(|_| Slot::default()).collect();
         let mut totals = Totals::default();
-        // Whether the object is read, and whether that cannot be told, if no anchor is found; `None` until the
-        // walk meets the `$policy` above it.
-        let mut gate_unanchored: Option<(bool, bool)> = None;
+        // The object's verdict if no anchor is found; `None` until the walk meets the `$policy` above it.
+        let mut gate_unanchored: Option<Verdict> = None;
         let mut floor = ancestor_memo_floor(path);
         for ancestor in ancestor_paths(path) {
             let waiting = gate.is_some() || slots.iter().any(|s| s.pending(possible));
@@ -374,11 +388,16 @@ impl ExecCtx {
                     Governance::Anchor(anchor) => {
                         let policy = found.policy.clone().or_else(|| parse_policy(anchor));
                         let owner = anchor.str_of("$owner").unwrap_or("anonymous");
+                        let gated = gate.is_some();
                         Some(match policy {
-                            None => (false, false),
-                            Some(p) => match self.taken_in_or_malformed(path, &ancestor, &p.read, principal)? {
-                                Some(more) => (more || super::anchor_admits_read(&p, owner, anchor, principal), false),
-                                None => (false, true),
+                            None => Verdict { allowed: false, malformed: false, listed: None },
+                            Some(p) => match self.taken_in_or_malformed(path, &ancestor, &p.policy.read, principal)? {
+                                Some(more) => Verdict {
+                                    allowed: more || super::anchor_admits_read(&p.policy, owner, anchor, principal),
+                                    malformed: false,
+                                    listed: gated.then(|| anchor_lists(&p, anchor, principal)).flatten(),
+                                },
+                                None => Verdict { allowed: false, malformed: true, listed: None },
                             },
                         })
                     }
@@ -387,14 +406,17 @@ impl ExecCtx {
                             "policy anchor walk failed closed for '{}': {why}",
                             crate::egress::escape_field(path)
                         ));
-                        Some((false, true))
+                        Some(Verdict { allowed: false, malformed: true, listed: None })
                     }
                 };
-                if let Some((allowed, malformed)) = verdict {
-                    if let Some(denied) = object_verdict(gate.take(), allowed, malformed) {
+                if let Some(verdict) = verdict {
+                    if gate.is_some() {
+                        listed = verdict.listed;
+                    }
+                    if let Some(denied) = object_verdict(gate.take(), verdict) {
                         return Ok(denied);
                     }
-                    let way = if allowed { ANCHOR_ADMITS } else { ANCHOR_REFUSES };
+                    let way = if verdict.allowed { ANCHOR_ADMITS } else { ANCHOR_REFUSES };
                     narrow(&mut slots, &mut totals, possible, |_| way);
                 }
             }
@@ -410,30 +432,47 @@ impl ExecCtx {
                         crate::egress::escape_field(path)
                     ));
                 }
-                // Whether the list the folder's own `inherited` stands for has the reader.
-                let mut more = false;
+                // Whether the lists the folder's own `inherited` stands for have the reader, for each list it hands
+                // down.
+                let (mut more_read, mut more_list) = (false, false);
                 if let Ok(Some(h)) = &handed {
-                    match self.taken_in_or_malformed(path, &h.path, &h.read, principal)? {
-                        Some(found) => more = found,
+                    match self.taken_in_or_malformed(path, &h.path, h.takes_in().unwrap_or_default(), principal)? {
+                        Some(found) => {
+                            let holds = |list: &Option<Vec<Subject>>| {
+                                found && list.as_ref().is_some_and(|l| l.contains(&Subject::Inherited))
+                            };
+                            (more_read, more_list) = (holds(&h.read), holds(&h.list));
+                        }
                         None => handed = Err(AnchorWalkError::Malformed("a record above the folder is malformed")),
                     }
                 }
                 if let Some(attrs) = gate.filter(|_| gate_unanchored.is_none()) {
                     let owner = attrs.str_of("$owner").unwrap_or("anonymous");
-                    let readable = more || handed.as_ref().is_ok_and(|h| unanchored_read(owner, h.as_ref(), principal));
-                    gate_unanchored = Some((readable, handed.is_err()));
+                    let readable =
+                        more_read || handed.as_ref().is_ok_and(|h| unanchored_read(owner, h.as_ref(), principal));
+                    let folder = handed.as_ref().ok().and_then(Option::as_ref);
+                    let listed = folder.and_then(|h| h.lists(owner, principal)).map(|named| named || more_list);
+                    gate_unanchored = Some(Verdict { allowed: readable, malformed: handed.is_err(), listed });
                 }
                 let way = match &handed {
-                    Ok(Some(h)) if more || h.lists(principal) => LISTED,
-                    Ok(Some(_)) => UNLISTED,
-                    Ok(None) => NOTHING_HANDED,
+                    Ok(Some(h)) if h.read.is_some() => {
+                        if more_read || h.reads(principal) {
+                            LISTED
+                        } else {
+                            UNLISTED
+                        }
+                    }
+                    Ok(_) => NOTHING_HANDED,
                     Err(_) => UNREADABLE,
                 };
                 narrow(&mut slots, &mut totals, possible, |i| if (1 << i) & UNANCHORED != 0 { way } else { i });
                 // With folder rules off no anchor can follow, so this is the object's verdict.
-                if let Some((allowed, malformed)) = gate_unanchored.filter(|_| !self.policy_inheritance) {
-                    if let Some(denied) = gate.take().and_then(|a| object_verdict(Some(a), allowed, malformed)) {
-                        return Ok(denied);
+                if let Some(verdict) = gate_unanchored.filter(|_| !self.policy_inheritance) {
+                    if let Some(attrs) = gate.take() {
+                        listed = verdict.listed;
+                        if let Some(denied) = object_verdict(Some(attrs), verdict) {
+                            return Ok(denied);
+                        }
                     }
                 }
             }
@@ -523,13 +562,22 @@ impl ExecCtx {
         // No anchor up to the root: what still waits for a `$policy` met none, so it is read as its owner's own.
         if gate.is_some() || slots.iter().any(|s| s.pending(possible)) {
             let verdict = gate.map(|attrs| {
-                gate_unanchored.unwrap_or_else(|| {
-                    (unanchored_read(attrs.str_of("$owner").unwrap_or("anonymous"), None, principal), false)
+                gate_unanchored.unwrap_or_else(|| Verdict {
+                    allowed: unanchored_read(attrs.str_of("$owner").unwrap_or("anonymous"), None, principal),
+                    malformed: false,
+                    listed: None,
                 })
             });
+            if let Some(verdict) = verdict {
+                listed = verdict.listed;
+            }
             narrow(&mut slots, &mut totals, possible, |_| NOTHING_HANDED);
-            let (allowed, malformed) = verdict.unwrap_or_else(|| (slots.iter().any(|s| !s.holders.is_empty()), false));
-            if let Some(denied) = object_verdict(gate, allowed, malformed) {
+            let verdict = verdict.unwrap_or_else(|| Verdict {
+                allowed: slots.iter().any(|s| !s.holders.is_empty()),
+                malformed: false,
+                listed: None,
+            });
+            if let Some(denied) = object_verdict(gate, verdict) {
                 return Ok(denied);
             }
         }
@@ -561,7 +609,7 @@ impl ExecCtx {
         if total.over {
             return Err(PassError::TooLarge);
         }
-        Ok(Pass::Admitted { members, hidden })
+        Ok(Pass::Admitted { members, hidden, listed })
     }
 
     /// Condition 1 for the holder at `holder` its own record judges; `None` for one with no `$policy`, which what is
@@ -573,7 +621,7 @@ impl ExecCtx {
         holder: &str,
         attrs: &crate::store::Attrs,
         named: &crate::store::Attrs,
-        parsed: Option<Rc<ObjectPolicy>>,
+        parsed: Option<Rc<ParsedRule>>,
         principal: &Principal,
     ) -> std::result::Result<Option<bool>, InvokeError> {
         let allowed = if attrs.get("$owner").is_some_and(|v| !v.is_string()) {
@@ -582,7 +630,7 @@ impl ExecCtx {
             match parsed.or_else(|| parse_policy(attrs)) {
                 None => false,
                 Some(p) => self
-                    .taken_in_or_malformed(path, holder, &p.read, principal)?
+                    .taken_in_or_malformed(path, holder, &p.policy.read, principal)?
                     .is_some_and(|more| more || judge(&p, attrs, named, principal)),
             }
         } else if self.owner_needs_no_walk(attrs, principal) {

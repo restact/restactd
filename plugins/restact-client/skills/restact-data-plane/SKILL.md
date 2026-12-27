@@ -51,7 +51,7 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 ```sh
 echo '{"title":"Hello"}' | restact put docs/page --content-type application/json  # write (MERGES fields)
 restact get docs/page                                      # read (404 if no data)
-restact ls objects                                         # list readable objects
+restact ls objects                                         # list the objects you may find
 restact rm docs/page --yes                                 # delete (policy-gated)
 ```
 
@@ -90,7 +90,7 @@ Server-capped size (`413`); HTML/SVG downloads instead of rendering
 
 ## Listing & queries
 
-`GET /act` lists the caller's readable objects (path-ordered, keyset-paginated);
+`GET /act` lists the objects the caller may find (path-ordered, keyset-paginated);
 `?filter=kind=note&readMask=title` refines (feature `object-query`);
 `?prefix=library/book/` narrows to a path prefix ending in `/` (feature
 `object-listing-prefix`; repeat it on every page). An empty

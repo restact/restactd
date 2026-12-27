@@ -1652,8 +1652,9 @@ fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     Tool::new(
         LIST_OBJECTS_TOOL_NAME,
         format!(
-            "Lists the REST:ACT objects the caller may read (GET /act: ACL-filtered, \
-             ordered by path, paginated) — the object data plane's collection view. Each \
+            "Lists the REST:ACT objects the caller may read or may list (GET /act: ACL-filtered, \
+             ordered by path, paginated); an entry with a path alone is one the caller may not \
+             open. The object data plane's collection view. Each \
              object's own field structure is documented in the server's OpenAPI document, \
              when the operator has supplied one — read the MCP resource {SPEC_URI_BASE} \
              first to learn what data collections exist and their schemas, rather than \

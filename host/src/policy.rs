@@ -1274,15 +1274,21 @@ pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate
     atoms
 }
 
-/// The read policy an object had at the instant it was deleted, as principal-independent atoms
-/// (ADR-0159 D1). It rides an `onDelete` event so every delivery gate decides without a store read.
+/// Who could read an object at the instant it was deleted, and who could list it where a `list` decided, as
+/// principal-independent atoms (ADR-0159 D1, ADR-0228). It rides an `onDelete` event so every delivery gate decides
+/// without a store read.
 #[derive(Debug, Clone)]
-pub(crate) struct PreDeleteRead(Vec<ReadAtom>, std::sync::OnceLock<String>);
+pub(crate) struct PreDeleteRead {
+    read: Vec<ReadAtom>,
+    /// `None` where listing follows reading.
+    list: Option<Vec<ReadAtom>>,
+    encoded: std::sync::OnceLock<String>,
+}
 
 // The memoized encoding is derived from the atoms, so equality ignores it.
 impl PartialEq for PreDeleteRead {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.read == other.read && self.list == other.list
     }
 }
 impl Eq for PreDeleteRead {}
@@ -1329,50 +1335,84 @@ impl From<StoredAtom> for ReadAtom {
     }
 }
 
+/// The column form of a set that holds a `list` too; one without is the bare array of its readers.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredBoth {
+    read: Vec<StoredAtom>,
+    list: Vec<StoredAtom>,
+}
+
+/// `atoms` sorted, deduplicated and collapsed to `[Everyone]` when any atom is `Everyone`.
+fn normalized(mut atoms: Vec<ReadAtom>) -> Vec<ReadAtom> {
+    if atoms.contains(&ReadAtom::Everyone) {
+        return vec![ReadAtom::Everyone];
+    }
+    atoms.sort();
+    atoms.dedup();
+    atoms
+}
+
+/// Whether some atom admits `p`; the same rules `Subject::matches_ctx` applies to the matchers the atoms came from.
+fn atoms_admit(atoms: &[ReadAtom], p: &Principal) -> bool {
+    atoms.iter().any(|a| match a {
+        ReadAtom::Everyone => true,
+        ReadAtom::Anon => p.subject.is_none(),
+        ReadAtom::Sub(s) => p.subject.as_deref() == Some(s.as_str()),
+        ReadAtom::Role(r) => p.roles.iter().any(|x| x == r),
+        ReadAtom::Group(g) => p.groups.iter().any(|x| x == g),
+        ReadAtom::Scope(s) => p.scopes.iter().any(|x| x == s),
+        ReadAtom::Claim(k, v) => p.claims.get(k).is_some_and(|x| x == v),
+    })
+}
+
 impl PreDeleteRead {
     /// The empty set: admits no one.
     pub(crate) fn deny_all() -> Self {
-        Self(Vec::new(), Default::default())
+        Self::from_atoms(Vec::new())
     }
-    /// A set over `atoms`, sorted, deduplicated and collapsed to `[Everyone]` when any atom is `Everyone`.
-    pub(crate) fn from_atoms(mut atoms: Vec<ReadAtom>) -> Self {
-        if atoms.contains(&ReadAtom::Everyone) {
-            return Self(vec![ReadAtom::Everyone], Default::default());
-        }
-        atoms.sort();
-        atoms.dedup();
-        Self(atoms, Default::default())
+    /// A set over `atoms`, normalized, with no `list`.
+    pub(crate) fn from_atoms(atoms: Vec<ReadAtom>) -> Self {
+        Self { read: normalized(atoms), list: None, encoded: Default::default() }
+    }
+    /// The set with the `list` that decided beside its readers.
+    pub(crate) fn with_list(self, list: Option<Vec<ReadAtom>>) -> Self {
+        Self { list: list.map(normalized), encoded: Default::default(), ..self }
     }
     /// The atoms, in their normalized order.
     #[cfg(test)]
     pub(crate) fn atoms(&self) -> &[ReadAtom] {
-        &self.0
+        &self.read
     }
-    /// Whether some atom admits `p`; the same rules `Subject::matches_ctx` applies to the matchers
-    /// the atoms came from.
+    /// Whether `p` could read the object.
     pub(crate) fn admits(&self, p: &Principal) -> bool {
-        self.0.iter().any(|a| match a {
-            ReadAtom::Everyone => true,
-            ReadAtom::Anon => p.subject.is_none(),
-            ReadAtom::Sub(s) => p.subject.as_deref() == Some(s.as_str()),
-            ReadAtom::Role(r) => p.roles.iter().any(|x| x == r),
-            ReadAtom::Group(g) => p.groups.iter().any(|x| x == g),
-            ReadAtom::Scope(s) => p.scopes.iter().any(|x| x == s),
-            ReadAtom::Claim(k, v) => p.claims.get(k).is_some_and(|x| x == v),
-        })
+        atoms_admit(&self.read, p)
+    }
+    /// Whether no `list` left `p` out; it says nothing of whether they could read.
+    pub(crate) fn lists(&self, p: &Principal) -> bool {
+        self.list.as_ref().is_none_or(|list| atoms_admit(list, p))
     }
     /// The strict JSON encoding stored in the PostgreSQL `event_log.pre_delete_read` column.
     /// Computed once per set: the event cap check and the PostgreSQL append both need it.
     pub(crate) fn encode(&self) -> &str {
-        self.1.get_or_init(|| {
-            let stored: Vec<StoredAtom> = self.0.iter().map(StoredAtom::from).collect();
-            serde_json::to_string(&stored).unwrap_or_else(|_| "[]".to_string())
+        self.encoded.get_or_init(|| {
+            let stored = |atoms: &[ReadAtom]| atoms.iter().map(StoredAtom::from).collect::<Vec<_>>();
+            match &self.list {
+                None => serde_json::to_string(&stored(&self.read)),
+                Some(list) => serde_json::to_string(&StoredBoth { read: stored(&self.read), list: stored(list) }),
+            }
+            .unwrap_or_else(|_| "[]".to_string())
         })
     }
     /// The inverse of [`Self::encode`]; `None` for an unknown atom kind or any malformation.
     pub(crate) fn decode(s: &str) -> Option<Self> {
-        let stored: Vec<StoredAtom> = serde_json::from_str(s).ok()?;
-        Some(Self::from_atoms(stored.into_iter().map(ReadAtom::from).collect()))
+        let atoms = |stored: Vec<StoredAtom>| stored.into_iter().map(ReadAtom::from).collect();
+        // serde would also take an array for the struct's fields by position.
+        if !s.trim_start().starts_with('{') {
+            return Some(Self::from_atoms(atoms(serde_json::from_str(s).ok()?)));
+        }
+        let both: StoredBoth = serde_json::from_str(s).ok()?;
+        Some(Self::from_atoms(atoms(both.read)).with_list(Some(atoms(both.list))))
     }
 }
 
@@ -2137,6 +2177,37 @@ mod pre_delete_read_tests {
             "[{}]",
             r#"[{"t":"bogus"}]"#,
             r#"[{"t":"bogus","v":"x"}]"#,
+        ] {
+            assert!(PreDeleteRead::decode(bad).is_none(), "{bad:?} must not decode");
+        }
+    }
+
+    /// A set with a `list` says apart who could read and who could list, and keeps both through the column.
+    #[test]
+    fn a_list_is_kept_apart_from_the_readers() {
+        let read = vec![Sub(s("bob")), Sub(s("dave"))];
+        let plain = PreDeleteRead::from_atoms(read.clone());
+        assert!(plain.encode().starts_with('['), "a set without a list is the bare array: {}", plain.encode());
+        assert!(plain.lists(&who(Some("erin"))), "with no list nobody is left out by one");
+
+        let both = plain.clone().with_list(Some(vec![Sub(s("erin")), Sub(s("bob"))]));
+        for (name, reads, lists) in [("bob", true, true), ("dave", true, false), ("erin", false, true)] {
+            let p = who(Some(name));
+            assert_eq!((both.admits(&p), both.lists(&p)), (reads, lists), "{name}");
+        }
+        assert_ne!(both, plain);
+        assert_eq!(PreDeleteRead::decode(both.encode()), Some(both.clone()), "both lists survive the column");
+        let nobody = plain.clone().with_list(Some(Vec::new()));
+        assert_eq!(PreDeleteRead::decode(nobody.encode()), Some(nobody.clone()), "an empty list is not an absent one");
+        assert!(!nobody.lists(&who(Some("bob"))));
+
+        for bad in [
+            r#"{"read":[]}"#,
+            r#"{"list":[]}"#,
+            r#"{"read":[],"list":null}"#,
+            r#"{"read":[],"list":[],"more":[]}"#,
+            r#"{"read":[],"list":[{"t":"bogus"}]}"#,
+            r#"[[],[]]"#,
         ] {
             assert!(PreDeleteRead::decode(bad).is_none(), "{bad:?} must not decode");
         }

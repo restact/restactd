@@ -55,7 +55,7 @@ ADR-0062 answers it, and the row is left out of a listing.
 
 - `true` on a host without `RESTACT_POLICY_INHERITANCE`. The detail names that variable and the form `["read"]`;
 - `["read"]` below a marked anchor, where it would have no effect;
-- anything else.
+- anything else. ADR-0228 adds the arrays with `"list"` in them.
 
 A seed entry with such a policy refuses boot. A `$policy` stored before the setting was turned off keeps its marker,
 which then governs nothing and hands nothing down.

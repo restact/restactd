@@ -2,8 +2,8 @@
 //! (AIP-160 `filter=` + AIP-161 `readMask=`, ADR-0038).
 //!
 //! Enumerates the client-addressable objects that have stored data, filtered to
-//! those the caller may read — so a listing never reveals a path that
-//! `GET /act/<obj>` would not. The object data plane (the noun itself) lives in
+//! those the caller may read, or those its `$policy.list` names where one decides (ADR-0228): an entry the
+//! caller may not open is its path alone. The object data plane (the noun itself) lives in
 //! `data_plane.rs`; this is just the collection view over it.
 //!
 //! `filter=<key>=<value>` keeps only objects whose **readable** property `<key>`
@@ -65,15 +65,15 @@ pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
 
 /// `GET /act` — list the objects that have stored data and are readable by
 /// `principal`, paginated (AIP-158). Response:
-/// `{ "objects": [ { "path": <str>, "properties": <n>, "values"?: {…} }, … ], "nextPageToken"?: <str> }`,
+/// `{ "objects": [ { "path": <str>, "properties"?: <n>, "values"?: {…} }, … ], "nextPageToken"?: <str> }`,
 /// sorted by path (`object_paths` is sorted). An optional `prefix` (a string that is empty or
 /// ends in '/', matched code point by code point, bound into the page token) narrows the
 /// candidates to the objects under it (feature `object-listing-prefix`).
 ///
 /// An object is included only when `object_get` returns a **non-empty** readable
 /// map for this caller — the same per-property read ACL the data plane enforces —
-/// so the listing is a subset of what `GET /act/<obj>` would reveal (ADR-0028 /
-/// review: listing ⊆ readable). With `filter` (ADR-0038) an object is included
+/// so the listing is a subset of what `GET /act/<obj>` would reveal (ADR-0028), unless a `list` decides for
+/// it (ADR-0228). With `filter` (ADR-0038) an object is included
 /// only when its readable value for the filter key equals the filter value; with
 /// `readMask` each entry carries a `values` map projecting the requested keys
 /// that are readable. `page_token` is an opaque, SEALED token this server issued for this
@@ -158,7 +158,9 @@ pub(crate) fn list_objects_op(
     let objects: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|mut o| {
-            let mut entry = serde_json::json!({ "path": o.path, "properties": o.members });
+            // An object the caller may list and not read: a count or a value would say something about it (ADR-0228).
+            let Some(members) = o.members else { return serde_json::json!({ "path": o.path }) };
+            let mut entry = serde_json::json!({ "path": o.path, "properties": members });
             // AIP-161 readMask: project the requested keys that are readable. Keys
             // outside the readable map (denied or absent) are simply omitted.
             if let Some(names) = &mask {

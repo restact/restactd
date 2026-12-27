@@ -509,7 +509,7 @@ fn a_listing_keeps_only_what_it_returns() {
             let bound = ReadLimits::default().path_batch + 3 * BIG;
             assert!(peak > 0 && peak <= bound, "{} mask={mask:?}: {peak} held, bound {bound}", b.name);
             rows.into_iter()
-                .map(|o| (o.path, o.members, Value::Object(o.values.into_iter().collect())))
+                .map(|o| (o.path, o.members.expect("a count"), Value::Object(o.values.into_iter().collect())))
                 .collect::<Vec<_>>()
         };
         let want = |step: usize, values: &Value| {

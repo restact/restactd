@@ -1635,7 +1635,7 @@ fn a_reference_shows_only_the_lists_it_stores(store: &dyn Fn() -> Arc<dyn Store>
             };
             let row = listed(None).expect("listed");
             let members = r.read(&leaf, &bob()).expect("read").expect("readable").len();
-            assert_eq!(row.members, members, "the count, under the mount {mount}, above {held:?}");
+            assert_eq!(row.members, Some(members), "the count, under the mount {mount}, above {held:?}");
             for name in ["connectors", "verifiers", "label"] {
                 let want = if mount && LISTS.contains(&name) { None } else { elsewhere.clone() };
                 assert_eq!(row.values.get(name), want.as_ref(), "masked {name}, under the mount {mount}");

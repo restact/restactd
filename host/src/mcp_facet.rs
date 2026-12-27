@@ -721,8 +721,9 @@ fn list_objects_tool() -> Tool {
     );
     Tool::new(
         LIST_OBJECTS_TOOL,
-        "Lists the REST:ACT objects the caller may read (ACL-filtered, ordered by path, \
-         paginated) — the object data plane's collection view (GET /act).",
+        "Lists the REST:ACT objects the caller may read or may list (ACL-filtered, ordered by path, \
+         paginated); an entry with a path alone is one the caller may not open. The object data plane's \
+         collection view (GET /act).",
         exact_schema(properties, &[]),
     )
     .with_annotations(read_only())

@@ -17,8 +17,9 @@ curl -gsS "$BASE/act?filter=kind=note&readMask=title,kind"
 - A page may be shorter than `pageSize`, even empty, and still carry `nextPageToken`.
   Go on until there is none. A listing past the request's deadline is `504` `timeout`.
 - Returns `{"objects":[{"path":…,"properties":N}, …], "nextPageToken":…}` —
-  only objects **with stored data** that the caller may read (listing ⊆
-  readable), ordered by path in byte (code-point) order.
+  only objects **with stored data** that the caller may read, or may list by the object's
+  `$policy.list` (feature `object-list-policy`), ordered by path in byte (code-point) order.
+  An entry without `properties` is one the caller may list and not read: `GET` answers `403`.
 - `prefix=<P>` keeps paths that begin with P. P is empty or ends in `/` (`ws/7/` lists
   below `ws/7`, not `ws/7` itself). A P without the trailing `/`, or one no path can
   begin with (two leading `/`, `a//`, a `.` or `..` segment, a segment starting `@`, NUL), is `400 invalid-input`.

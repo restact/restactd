@@ -457,7 +457,7 @@ impl WasmtimeExecutor {
             return None;
         }
         // What `inherited` stands for is the word of folders the caller may not manage.
-        if !eff.above.is_empty() {
+        if !eff.read_above().is_empty() {
             return None;
         }
         Some(eff.read_atoms())
@@ -539,9 +539,14 @@ impl WasmtimeExecutor {
                 // `from_policy` drops any `Subject::Never` so a corrupt stored token
                 // never surfaces as the non-round-trippable literal `"never"`.
                 let mut record = crate::store::ObjectPolicyRecord::from_policy(&eff.policy);
-                if let Some(handed) = &eff.handed {
-                    record.read = crate::policy::render_subjects(&handed.read);
+                if let Some(read) = eff.handed.as_ref().and_then(|h| h.read.as_ref()) {
+                    record.read = crate::policy::render_subjects(read);
                 }
+                let list = match &eff.handed {
+                    Some(handed) => handed.list.as_ref(),
+                    None => eff.list.as_ref(),
+                };
+                record.list = list.map(|list| crate::policy::render_subjects(list));
                 record
             };
             // The effective view names who may publish only where there is a topic (ADR-0223 D10).
@@ -564,8 +569,10 @@ impl WasmtimeExecutor {
             } else {
                 None
             };
-            let read_from = eff.handed.map(|handed| handed.path);
-            Ok(Some(crate::executors::PolicyReadback { owner, record, source, read_from }))
+            let handed = eff.handed.as_ref();
+            let read_from = handed.filter(|h| h.read.is_some()).map(|h| h.path.clone());
+            let list_from = handed.filter(|h| h.list.is_some()).map(|h| h.path.clone());
+            Ok(Some(crate::executors::PolicyReadback { owner, record, source, read_from, list_from }))
         })?
     }
 
@@ -999,32 +1006,94 @@ type AncestorVisitor<'a> = dyn FnMut(&str, &crate::store::Attrs) + 'a;
 /// A governing anchor: its path and stored attributes.
 type AnchorRecord = (String, std::rc::Rc<crate::store::Attrs>);
 
-/// A folder above an object that hands reading down to it (ADR-0226): its `owner` and `prop:` matchers resolve
-/// on the folder.
+/// A folder above an object that hands reading, listing or both down to it (ADR-0226, ADR-0228): its `owner` and
+/// `prop:` matchers resolve on the folder.
 struct HandDown {
     path: String,
     owner: String,
     attrs: std::rc::Rc<crate::store::Attrs>,
-    read: Vec<Subject>,
+    /// `None` where the folder leaves reading to the object's own default.
+    read: Option<Vec<Subject>>,
+    /// `None` where listing follows reading.
+    list: Option<Vec<Subject>>,
 }
 
 impl HandDown {
-    /// Whether the list itself admits `p`.
-    fn lists(&self, p: &Principal) -> bool {
-        held_list_admits(&self.read, &self.owner, &self.attrs, p)
+    /// Whether the folder's own `list` names `p`, the object's owner left out.
+    fn names(&self, list: &[Subject], p: &Principal) -> bool {
+        held_list_admits(list, &self.owner, &self.attrs, p)
     }
 
-    /// Whether an object below with no `$policy`, owned by `owner`, is read by `p`: its own signed-in owner
-    /// does, whatever the folder lists.
-    fn admits(&self, owner: &str, p: &Principal) -> bool {
-        p.subject.as_deref() == Some(owner) || self.lists(p)
+    /// Whether the `read` list it hands down names `p`.
+    fn reads(&self, p: &Principal) -> bool {
+        self.read.as_deref().is_some_and(|read| self.names(read, p))
     }
+
+    /// That list as atoms.
+    fn read_atoms(&self) -> Vec<crate::policy::ReadAtom> {
+        crate::policy::read_atoms(self.read.as_deref().unwrap_or_default(), &self.owner, Some(&self.attrs))
+    }
+
+    /// The list that takes in the readers from above the folder, if one does (ADR-0062).
+    fn takes_in(&self) -> Option<&[Subject]> {
+        [&self.read, &self.list].into_iter().flatten().map(Vec::as_slice).find(|l| l.contains(&Subject::Inherited))
+    }
+
+    /// Whether `list` admits `p` to an object below with no `$policy`, owned by `owner`: its own signed-in
+    /// owner always, whatever the folder lists.
+    fn admits(&self, list: &[Subject], owner: &str, p: &Principal) -> bool {
+        p.subject.as_deref() == Some(owner) || self.names(list, p)
+    }
+
+    /// Whether `p` is shown such an object in a listing; `None` where that follows reading.
+    fn lists(&self, owner: &str, p: &Principal) -> Option<bool> {
+        self.list.as_deref().map(|list| self.admits(list, owner, p))
+    }
+}
+
+/// A stored `$policy` as the gates ask it.
+struct ParsedRule {
+    policy: crate::policy::ObjectPolicy,
+    /// `None` where listing follows reading.
+    list: Option<Vec<Subject>>,
+}
+
+impl ParsedRule {
+    fn of(record: &crate::store::ObjectPolicyRecord) -> Self {
+        Self { policy: record.to_policy(), list: record.list_subjects() }
+    }
+
+    /// What a folder with this rule hands down to read and to list.
+    fn handed(&self, inherit: crate::store::Inherit) -> (Option<Vec<Subject>>, Option<Vec<Subject>>) {
+        let read = inherit.hands_read().then(|| self.policy.read.clone());
+        let list = inherit.hands_list().then(|| self.list.as_ref().unwrap_or(&self.policy.read).clone());
+        (read, list)
+    }
+}
+
+/// Whether a row its caller may read is shown where names are listed: by the list that decides, else by the rule of
+/// ADR-0028, which leaves an object with no readable member to its owner.
+fn row_is_listed(listed: Option<bool>, members: usize, owner_is_caller: bool) -> bool {
+    listed.unwrap_or(members > 0 || owner_is_caller)
+}
+
+/// Whether a caller may read an object and find it.
+#[derive(Default)]
+struct Admits {
+    reads: bool,
+    /// Never set without `reads`.
+    lists: bool,
+}
+
+/// The refusal of a read by a caller who may list the object and not open it (ADR-0228 D5). It names nothing.
+fn list_only_refusal() -> InvokeError {
+    InvokeError::Forbidden("you may list this object and not read it".to_string())
 }
 
 /// Whether `p` reads an object with no `$policy`, owned by `owner`, that no anchor governs.
 fn unanchored_read(owner: &str, handed: Option<&HandDown>, p: &Principal) -> bool {
-    match handed {
-        Some(handed) => handed.admits(owner, p),
+    match handed.and_then(|h| h.read.as_ref().map(|read| (h, read))) {
+        Some((handed, read)) => handed.admits(read, owner, p),
         None => crate::policy::ObjectPolicy::unwritten(owner).allows_read_ctx(p, owner, None),
     }
 }
@@ -1051,13 +1120,20 @@ enum Climbed {
 pub(super) enum FolderAbove {
     /// A marked anchor, which decides whatever a nearer folder holds.
     Anchor,
-    /// The nearest ancestor that stores a `$policy`, and whether it hands reading down.
+    /// The nearest ancestor that stores a `$policy`, and what it hands down.
     Folder {
         path: String,
         record: std::rc::Rc<crate::store::Attrs>,
-        hands: std::result::Result<bool, AnchorWalkError>,
+        hands: std::result::Result<Hands, AnchorWalkError>,
     },
     Nothing,
+}
+
+/// Which decisions a folder makes for the objects below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Hands {
+    pub(super) read: bool,
+    pub(super) list: bool,
 }
 
 /// What the ancestors of an object that stores no `$policy` give it.
@@ -1077,22 +1153,21 @@ enum Tombstone {
     Carried(serde_json::Value),
 }
 
-/// The reading the folder at `path`, the nearest ancestor that stores a `$policy`, hands down, if it does.
+/// What the folder at `path`, the nearest ancestor that stores a `$policy`, hands down, if anything.
 fn hand_down(path: String, found: Ancestor) -> std::result::Result<Option<HandDown>, AnchorWalkError> {
-    use crate::store::Inherit;
     const POLICY: &str = "an ancestor's stored $policy is malformed";
     let Some(record) = found.record else { return Ok(None) };
     // The governance judgement has parsed it only where folder rules are on.
-    let read = match (found.inherit, found.policy) {
-        (Some(inherit), _) if inherit != Inherit::Read => return Ok(None),
-        (Some(_), Some(policy)) => policy.read.clone(),
+    let (read, list) = match (found.inherit, found.policy) {
+        (Some(inherit), _) if !inherit.hands_down() => return Ok(None),
+        (Some(inherit), Some(rule)) => rule.handed(inherit),
         _ => {
             let stored = record.str_of("$policy").and_then(crate::store::parse_object_policy);
             let stored = stored.ok_or(AnchorWalkError::Malformed(POLICY))?;
-            if stored.inherit != Inherit::Read {
+            if !stored.inherit.hands_down() {
                 return Ok(None);
             }
-            stored.to_policy().read
+            ParsedRule::of(&stored).handed(stored.inherit)
         }
     };
     let owner = match record.get("$owner") {
@@ -1100,7 +1175,7 @@ fn hand_down(path: String, found: Ancestor) -> std::result::Result<Option<HandDo
         Some(serde_json::Value::String(owner)) => owner.clone(),
         Some(_) => return Err(AnchorWalkError::Malformed("an ancestor's stored $owner is malformed")),
     };
-    Ok(Some(HandDown { path, owner, attrs: record, read }))
+    Ok(Some(HandDown { path, owner, attrs: record, read, list }))
 }
 
 /// Why the governing-anchor walk could not resolve: the store failed (the server's fault, 503), or a
@@ -2223,12 +2298,36 @@ impl ExecCtx {
                     };
                     // A row whose walk faulted is omitted (the fault is logged); the page is a
                     // best-effort listing, unlike a single-object read.
-                    let Ok(Members::Readable(mut readable, holders, members, _)) = read else {
-                        continue;
+                    let (mut readable, holders, members, listed) = match read {
+                        Ok(Members::Readable { attrs, holders, count, listed, .. }) => (attrs, holders, count, listed),
+                        // Its path is all this caller is shown, and only by a listing: nothing it holds is judged,
+                        // so no filter matches it.
+                        Ok(Members::Denied { listed: true, .. })
+                            if matches!(plane, TokenPlane::Listing) && pred.is_none() =>
+                        {
+                            if limit > 0 && out.len() == limit {
+                                more = true;
+                                break 'fetch;
+                            }
+                            let object = crate::store::QueryObject {
+                                order_value: row.path.clone(),
+                                path: row.path,
+                                readable: crate::store::Attrs::new(),
+                                order_rank: 1,
+                            };
+                            let weight = page_weight(&object, order_by);
+                            if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
+                                more = true;
+                                reason = "bytes";
+                                break 'fetch;
+                            }
+                            page_bytes.add(weight);
+                            out.push(PageRow { object, members: None });
+                            continue;
+                        }
+                        _ => continue,
                     };
-                    // Owner-empty rule: an object with no readable property is listed only
-                    // to its owner (matches `list_objects_op`'s invariant).
-                    if members == 0 && !owner_is_caller {
+                    if !row_is_listed(listed, members, owner_is_caller) {
                         continue;
                     }
                     // The page ends before a row it has no hook time for. Only a judged row starts that time, so
@@ -2298,7 +2397,7 @@ impl ExecCtx {
                         break 'fetch;
                     }
                     page_bytes.add(weight);
-                    out.push(PageRow { object, members });
+                    out.push(PageRow { object, members: Some(members) });
                 }
             }
             if next.is_none() {
@@ -2525,7 +2624,7 @@ impl ExecCtx {
                     }
                     let has_col = row.attrs.contains_key(col);
                     let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
-                    let Ok(Members::Readable(readable, holders, members, _)) = self.read_members(
+                    let Ok(Members::Readable { attrs: readable, holders, count, listed, .. }) = self.read_members(
                         &row.path,
                         Cow::Owned(row.attrs),
                         principal,
@@ -2534,7 +2633,7 @@ impl ExecCtx {
                     ) else {
                         continue;
                     };
-                    if members == 0 && !owner_is_caller {
+                    if !row_is_listed(listed, count, owner_is_caller) {
                         continue;
                     }
                     if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
@@ -2546,7 +2645,7 @@ impl ExecCtx {
                     // read is absent.
                     let (order_rank, order_value) = crate::store::order_key(readable.get(col).filter(|_| has_col));
                     let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
-                    let row = PageRow { object, members };
+                    let row = PageRow { object, members: Some(count) };
                     let side = |of: &RowPlace| cmp(row.place(), (of.0, &of.1, &of.2));
                     if after.as_ref().is_some_and(|a| side(a) != std::cmp::Ordering::Greater)
                         || dropped.as_ref().is_some_and(|d| side(d) != std::cmp::Ordering::Less)
@@ -2671,7 +2770,7 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
-        let Members::Readable(readable, _, _, hidden) =
+        let Members::Readable { attrs: readable, hidden, .. } =
             self.read_members(object_path, Cow::Borrowed(attrs), principal, Keep::Bounded, Projection::All)?
         else {
             return Ok(None);
@@ -2785,7 +2884,9 @@ impl ExecCtx {
         }
         let Some((at, record, rule)) = found else { return Ok(Some(false)) };
         let Some(rule) = rule else { return Ok(None) };
-        if rule.inherit != Inherit::Read && !(self.policy_inheritance && rule.inherit == Inherit::Folder) {
+        if !matches!(rule.inherit, Inherit::Read | Inherit::ReadAndList)
+            && !(self.policy_inheritance && rule.inherit == Inherit::Folder)
+        {
             return Ok(Some(false));
         }
         if record.get("$owner").is_some_and(|v| !v.is_string()) {
@@ -2859,7 +2960,7 @@ impl ExecCtx {
         let unwritten = owns || owner == "anonymous";
         let Some((at, folder)) = nearest else { return Ok(unwritten) };
         let Some(record) = parsed(&folder) else { return Ok(false) };
-        if record.inherit != Inherit::Read {
+        if !matches!(record.inherit, Inherit::Read | Inherit::ReadAndList) {
             return Ok(unwritten);
         }
         let folder_owner = owner_of(&folder);
@@ -2989,7 +3090,7 @@ impl ExecCtx {
         // some ancestor/prototype declares an `inherit` default. (`object_policy`
         // and `object_delete` apply the same `attrs.is_empty()` existence test.)
         if attrs.is_empty() {
-            return Ok(Members::Denied { unresolvable: false });
+            return Ok(Members::Denied { unresolvable: false, listed: false });
         }
         // F1: the `owner` matcher in a property ACL is the OBJECT's
         // `$owner` (ownerless objects are owned by `anonymous`, ADR-0111), never the
@@ -3017,9 +3118,9 @@ impl ExecCtx {
             gate: Some(&attrs),
             defaults: Some((&named, &acl_owner)),
         };
-        let (inherited, hidden) = match self.inherit_pass(ask, &wanted)? {
-            Pass::Denied { unresolvable } => return Ok(Members::Denied { unresolvable }),
-            Pass::Admitted { members, hidden } => (members, hidden),
+        let (inherited, hidden, listed) = match self.inherit_pass(ask, &wanted)? {
+            Pass::Denied { unresolvable, listed } => return Ok(Members::Denied { unresolvable, listed }),
+            Pass::Admitted { members, hidden, listed } => (members, hidden, listed),
         };
         // Per-property read filter: each stored name is judged by its own rule, since a concrete
         // object's keys may be declared by different verbs.
@@ -3087,7 +3188,7 @@ impl ExecCtx {
         // matches the listing convention: an object you own but can read no property
         // of still exists (a `{}` representation), it is just omitted from `GET /act`
         // (which requires a non-empty readable map).
-        Ok(Members::Readable(readable, holders, count, hidden))
+        Ok(Members::Readable { attrs: readable, holders, count, hidden, listed })
     }
 
     /// Every client-addressable object path that has stored data, sorted. The
@@ -3315,11 +3416,11 @@ impl ExecCtx {
         // Below a governing anchor the anchor's policy decides, so a list handed down there would decide nothing
         // (ADR-0226). After the authority decision, so only a writer learns that an anchor is above.
         if self.policy_inheritance
-            && incoming.str_of("$policy").is_some_and(crate::store::object_policy_hands_read_down)
+            && incoming.str_of("$policy").is_some_and(crate::store::object_policy_hands_down)
             && self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))?.is_some()
         {
             return Err(InvokeError::BadRequest(
-                "'$policy' may not carry inherit [\"read\"] below a governing anchor, whose policy decides there"
+                "'$policy' may not carry an inherit array below a governing anchor, whose policy decides there"
                     .to_string(),
             ));
         }
@@ -3421,7 +3522,8 @@ impl ExecCtx {
         crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), actor, was_created);
         // ADR-0158 D1(a): any change to the stored `$policy` (set, changed, removed, or present on
         // creation) moves the object's replay floor, in the same write.
-        if fresh.get("$policy") != policy_before.as_ref() {
+        // One to who may list it moves nothing: a stream with replay asks for `read` (ADR-0228).
+        if crate::replay_floor::policy_moves(policy_before.as_ref(), fresh.get("$policy")) {
             self.stamp_replay_floor(object_path, &mut fresh)?;
         } else if read_props.changed_in(&fresh) {
             // ADR-0158 D11: so does a change to a property its own `prop:` read matcher names.
@@ -4317,7 +4419,7 @@ impl ExecCtx {
             }
             let (readable, eff) = self.object_read_gate(path, &attrs, principal)?;
             if !readable {
-                return Ok(None);
+                return if eff.lists(principal) == Some(true) { Err(list_only_refusal()) } else { Ok(None) };
             }
             // A write also meets the creation gate, for which a row with neither `$owner` nor `$policy` is
             // not yet created.
@@ -4390,11 +4492,12 @@ impl ExecCtx {
                     let members =
                         self.read_members(path, Cow::Borrowed(&attrs), principal, Keep::Bounded, Projection::All);
                     let (readable, etag) = match members {
-                        Ok(Members::Readable(readable, ..)) => self.tagged(path, &attrs, readable),
+                        Ok(Members::Readable { attrs: readable, .. }) => self.tagged(path, &attrs, readable),
                         // restact#205: a denial caused by an unresolvable governing policy (store
                         // fault on an ancestor, malformed record) is a server fault, not "absent".
-                        Ok(Members::Denied { unresolvable: true }) => return ObjectRepr::Fault,
-                        Ok(Members::Denied { unresolvable: false }) => return ObjectRepr::Absent,
+                        Ok(Members::Denied { unresolvable: true, .. }) => return ObjectRepr::Fault,
+                        Ok(Members::Denied { listed: true, .. }) => return ObjectRepr::Refused(list_only_refusal()),
+                        Ok(Members::Denied { .. }) => return ObjectRepr::Absent,
                         Err(e @ InvokeError::Refused { .. }) => return ObjectRepr::Refused(e),
                         Err(_) => return ObjectRepr::Fault,
                     };
@@ -4574,10 +4677,10 @@ impl ExecCtx {
                 wall_check(deadline)?;
                 let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
                 let attrs = Cow::Owned(row.attrs);
-                if let Members::Readable(_, holders, members, _) =
+                if let Members::Readable { holders, count, listed, .. } =
                     self.read_members(&row.path, attrs, principal, Keep::Unbounded, Projection::Names)?
                 {
-                    if members > 0 || owner_is_caller {
+                    if row_is_listed(listed, count, owner_is_caller) {
                         observe_read(&row.path);
                         // An inherited member can be all that lists the child.
                         holders.iter().for_each(|h| observe_read(h));
@@ -5761,7 +5864,8 @@ impl ExecCtx {
                 let Some(record) = record else {
                     return Err(AnchorWalkError::Store("an ancestor record is missing from the walk".to_string()));
                 };
-                let hands = hand_down(path.clone(), found).map(|h| h.is_some());
+                let hands = hand_down(path.clone(), found)
+                    .map(|h| h.map_or(Hands::default(), |h| Hands { read: h.read.is_some(), list: h.list.is_some() }));
                 FolderAbove::Folder { path, record, hands }
             }
         })
@@ -5787,9 +5891,11 @@ impl ExecCtx {
     ) -> std::result::Result<crate::executors::TopicRead, InvokeError> {
         Ok(self.registry.judged(|| {
             first();
-            let readable = reader.map_or(Ok(true), |p| self.object_directly_readable_checked(topic, p));
+            let admits = reader.map_or(Ok(Admits { reads: true, lists: true }), |p| self.object_admits(topic, p));
+            let listed = admits.as_ref().is_ok_and(|a| a.lists);
+            let readable = admits.map(|a| a.reads);
             let floor = if dated && matches!(readable, Ok(true)) { self.replay_floor(topic) } else { Ok(0) };
-            crate::executors::TopicRead { readable, floor }
+            crate::executors::TopicRead { readable, listed, floor }
         })?)
     }
 
@@ -5913,16 +6019,16 @@ impl ExecCtx {
     }
 
     /// What deleting the object with these attributes leaves at its path. A fresh mark where the delete can change
-    /// who reads what is, or will be, below it: its `$policy` carries `inherit`, or it stands below a folder that
-    /// hands reading down and has a `$policy` or a mark. Elsewhere a marked object leaves the mark that stands
-    /// ([`left_by_delete`](crate::replay_floor::left_by_delete)).
+    /// who reads what is, or will be, below it: its `$policy` governs there or hands reading down, or it stands
+    /// below a folder that hands reading down and has a `$policy` or a mark. Elsewhere a marked object leaves the
+    /// mark that stands ([`left_by_delete`](crate::replay_floor::left_by_delete)).
     fn tombstone_for(
         &self,
         object_path: &str,
         attrs: &crate::store::Attrs,
     ) -> std::result::Result<Tombstone, InvokeError> {
         let stored = attrs.str_of("$policy").and_then(crate::store::parse_object_policy);
-        if stored.is_some_and(|r| r.inherit != crate::store::Inherit::Off) {
+        if stored.is_some_and(|r| r.inherit == crate::store::Inherit::Folder || r.inherit.hands_read()) {
             return Ok(Tombstone::Fresh);
         }
         let mark = attrs.get(crate::replay_floor::ATTR);
@@ -5931,7 +6037,7 @@ impl ExecCtx {
         }
         let above = self.folder_above(object_path, None).map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
         // A folder that cannot be judged may hand down.
-        if matches!(above, FolderAbove::Folder { hands: Ok(true) | Err(_), .. }) {
+        if matches!(above, FolderAbove::Folder { hands: Ok(Hands { read: true, .. }) | Err(_), .. }) {
             return Ok(Tombstone::Fresh);
         }
         let Some(mark) = mark else { return Ok(Tombstone::Nothing) };
@@ -6028,7 +6134,7 @@ impl ExecCtx {
         }
     }
 
-    /// The policy of `object_path`, with the lists an `inherited` in the deciding `read` list stands for.
+    /// The policy of `object_path`, with the lists an `inherited` in the deciding list stands for.
     fn resolve_policy<'a>(
         &self,
         object_path: &str,
@@ -6040,13 +6146,14 @@ impl ExecCtx {
             self.walk_above(object_path, Seek::Holder, None)?
         };
         let mut effective = self.effective_object_policy_from(own_attrs, above);
-        let (list, holder) = match (&effective.source, &effective.handed) {
-            (PolicySource::SelfPolicy, _) => (&effective.policy.read, object_path),
-            (PolicySource::Inherited(anchor), _) => (&effective.policy.read, anchor.as_str()),
-            (PolicySource::Default, Some(handed)) => (&handed.read, handed.path.as_str()),
-            (PolicySource::Default, None) | (PolicySource::Unresolvable, _) => return Ok(effective),
+        let own = effective.policy.read.contains(&Subject::Inherited);
+        let holder = match (&effective.source, &effective.handed) {
+            (PolicySource::SelfPolicy, _) => own.then_some(object_path),
+            (PolicySource::Inherited(anchor), _) => own.then_some(anchor.as_str()),
+            (PolicySource::Default, Some(handed)) => handed.takes_in().map(|_| handed.path.as_str()),
+            (PolicySource::Default, None) | (PolicySource::Unresolvable, _) => None,
         };
-        if list.contains(&Subject::Inherited) {
+        if let Some(holder) = holder {
             effective.above = self.lists_above(holder, None)?;
         }
         Ok(effective)
@@ -6072,9 +6179,17 @@ impl ExecCtx {
                 Above::Anchor((path, attrs)) => HandDown {
                     path,
                     owner: attrs.str_of("$owner").unwrap_or("anonymous").to_string(),
-                    read: crate::store::object_policy_from_attrs(&attrs).read,
+                    read: Some(crate::store::object_policy_from_attrs(&attrs).read),
+                    list: None,
                     attrs,
                 },
+                Above::HandsDown(handed) if handed.read.is_none() => {
+                    // It adds no reader. Who finds what is below it can still depend on what is above it.
+                    if lists.is_empty() && visit.is_some() && handed.takes_in().is_some() {
+                        self.lists_above(&handed.path, visit)?;
+                    }
+                    return Ok(lists);
+                }
                 Above::HandsDown(handed) => {
                     // The climb passed every ancestor and met no anchor.
                     seek = Seek::NearestHolder;
@@ -6082,7 +6197,7 @@ impl ExecCtx {
                 }
                 Above::Nothing => return Ok(lists),
             };
-            let goes_on = found.read.contains(&Subject::Inherited);
+            let goes_on = found.read.as_ref().is_some_and(|read| read.contains(&Subject::Inherited));
             lists.push(found);
             if !goes_on {
                 return Ok(lists);
@@ -6097,7 +6212,7 @@ impl ExecCtx {
         list: &[Subject],
         principal: &Principal,
     ) -> std::result::Result<bool, AnchorWalkError> {
-        Ok(list.contains(&Subject::Inherited) && self.lists_above(path, None)?.iter().any(|l| l.lists(principal)))
+        Ok(list.contains(&Subject::Inherited) && self.lists_above(path, None)?.iter().any(|l| l.reads(principal)))
     }
 
     /// Whether the marked anchor at `anchor` lets `principal` read what it governs, so that a refusal may say so.
@@ -6204,12 +6319,13 @@ impl ExecCtx {
         if let Some(raw) = own_attrs.get("$policy") {
             // restact#205: an unparseable own `$policy` denies (ADR-0062, "Fail-closed
             // resolution"); it never takes a default. A non-string one is unparseable (D6).
-            if !raw.as_str().is_some_and(crate::store::object_policy_parseable) {
+            let Some(stored) = raw.as_str().and_then(crate::store::parse_object_policy) else {
                 return EffectivePolicy::unresolvable(own_attrs);
-            }
+            };
             let owner = own_attrs.str_of("$owner").unwrap_or("anonymous");
             return EffectivePolicy {
-                policy: crate::store::object_policy_from_attrs(own_attrs),
+                policy: stored.to_policy(),
+                list: stored.list_subjects(),
                 owner: std::borrow::Cow::Borrowed(owner),
                 ctx_attrs: CtxAttrs::Own(own_attrs),
                 handed: None,
@@ -6221,8 +6337,11 @@ impl ExecCtx {
         let handed = match above {
             Above::Anchor((anchor, a_attrs)) => {
                 let owner = a_attrs.str_of("$owner").map(String::from).unwrap_or_else(|| "anonymous".to_string());
+                // The walk took it for an anchor, so it parses; one that did not would admit its owner alone.
+                let stored = a_attrs.str_of("$policy").and_then(crate::store::parse_object_policy).unwrap_or_default();
                 return EffectivePolicy {
-                    policy: crate::store::object_policy_from_attrs(&a_attrs),
+                    policy: stored.to_policy(),
+                    list: stored.list_subjects(),
                     owner: std::borrow::Cow::Owned(owner),
                     ctx_attrs: CtxAttrs::Anchor(a_attrs),
                     handed: None,
@@ -6237,6 +6356,7 @@ impl ExecCtx {
         let owner = own_attrs.str_of("$owner").unwrap_or("anonymous");
         EffectivePolicy {
             policy: crate::policy::ObjectPolicy::unwritten(owner),
+            list: None,
             owner: std::borrow::Cow::Borrowed(owner),
             ctx_attrs: CtxAttrs::Own(own_attrs),
             handed,
@@ -6354,13 +6474,19 @@ impl ExecCtx {
         path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
+        self.object_admits(path, principal).map(|admits| admits.reads)
+    }
+
+    /// Whether `principal` may read `path` and, where they may, whether they may list it too, from one read and one
+    /// walk. `Err` as for [`Self::object_directly_readable_checked`].
+    fn object_admits(&self, path: &str, principal: &Principal) -> std::result::Result<Admits, InvokeError> {
         self.registry.judged(|| -> std::result::Result<_, InvokeError> {
             if !is_addressable_object_path(path) {
-                return Ok(false);
+                return Ok(Admits::default());
             }
             let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
             if attrs.is_empty() {
-                return Ok(false);
+                return Ok(Admits::default());
             }
             // One walk decides both the answer and whether it was a fault, so a one-shot ancestor
             // error cannot read as a denial. The same `restact.policy` span as object_read_allowed_checked.
@@ -6379,7 +6505,7 @@ impl ExecCtx {
             } else {
                 crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
             }
-            Ok(allowed)
+            Ok(Admits { reads: allowed, lists: allowed && eff.lists(principal) != Some(false) })
         })?
     }
 
@@ -6870,11 +6996,13 @@ struct UnreadablePolicy;
 /// record only when a policy is actually inherited.
 pub(crate) struct EffectivePolicy<'a> {
     policy: crate::policy::ObjectPolicy,
+    /// The governing record's own `list` (ADR-0228), `None` where listing follows reading.
+    list: Option<Vec<Subject>>,
     owner: std::borrow::Cow<'a, str>,
     ctx_attrs: CtxAttrs<'a>,
-    /// Reading handed down from a folder above; where set it replaces `policy.read`, never write or delete.
+    /// What a folder above hands down; its lists replace `policy.read` and `list`, never write or delete.
     handed: Option<HandDown>,
-    /// The lists an `inherited` in the deciding `read` list stands for; each adds readers, never writers.
+    /// The lists an `inherited` in the deciding list stands for; each adds readers or finders, never writers.
     above: Vec<HandDown>,
     /// Set where the walk above was not made: `read` is not known here, and asking makes the walk.
     unwalked: Option<Box<(ExecCtx, String)>>,
@@ -6902,6 +7030,7 @@ impl<'a> EffectivePolicy<'a> {
     fn unresolvable(own_attrs: &'a crate::store::Attrs) -> Self {
         Self {
             policy: crate::policy::ObjectPolicy { read: Vec::new(), write: Vec::new(), delete: Vec::new() },
+            list: None,
             owner: std::borrow::Cow::Borrowed("anonymous"),
             ctx_attrs: CtxAttrs::Own(own_attrs),
             handed: None,
@@ -6919,22 +7048,36 @@ impl EffectivePolicy<'_> {
         if self.unwalked.is_some() {
             return Vec::new();
         }
-        let atoms = |l: &HandDown| crate::policy::read_atoms(&l.read, &l.owner, Some(&l.attrs));
-        let mut all = match &self.handed {
+        let mut all = match self.handed_read() {
             None => crate::policy::read_atoms(&self.policy.read, &self.owner, Some(&self.ctx_attrs)),
-            Some(handed) => atoms(handed),
+            Some((handed, read)) => crate::policy::read_atoms(read, &handed.owner, Some(&handed.attrs)),
         };
         // The object's own signed-in owner reads it whatever the folder lists.
-        if self.handed.is_some() && self.owner != "anonymous" {
+        if self.handed_read().is_some() && self.owner != "anonymous" {
             all.push(crate::policy::ReadAtom::Sub(self.owner.to_string()));
         }
-        all.extend(self.above.iter().flat_map(atoms));
+        all.extend(self.read_above().iter().flat_map(HandDown::read_atoms));
         all
     }
 
-    /// The read list as the set an `onDelete` carries (ADR-0159 D1).
+    /// The list that decides who finds the object as atoms; `None` where listing follows reading.
+    fn list_atoms(&self) -> Option<Vec<crate::policy::ReadAtom>> {
+        let Some(handed) = &self.handed else {
+            let list = self.list.as_deref()?;
+            return Some(crate::policy::read_atoms(list, &self.owner, Some(&self.ctx_attrs)));
+        };
+        let list = handed.list.as_deref()?;
+        let mut atoms = crate::policy::read_atoms(list, &handed.owner, Some(&handed.attrs));
+        if self.owner != "anonymous" {
+            atoms.push(crate::policy::ReadAtom::Sub(self.owner.to_string()));
+        }
+        atoms.extend(self.above_for(list).iter().flat_map(HandDown::read_atoms));
+        Some(atoms)
+    }
+
+    /// The read list, and the `list` where one decides, as the set an `onDelete` carries (ADR-0159 D1, ADR-0228).
     pub(crate) fn pre_delete_read(&self) -> crate::policy::PreDeleteRead {
-        crate::policy::PreDeleteRead::from_atoms(self.read_atoms())
+        crate::policy::PreDeleteRead::from_atoms(self.read_atoms()).with_list(self.list_atoms())
     }
 
     /// restact#205: an unresolvable governing policy is a store fault, so a write
@@ -6947,13 +7090,12 @@ impl EffectivePolicy<'_> {
     }
     /// Whether a list other than those `inherited` stands for admits `p`. Denies where the walk was not made.
     fn allows_use(&self, p: &Principal) -> bool {
-        self.unwalked.is_none() && self.lists(p)
+        self.unwalked.is_none() && self.names_reader(p)
     }
-    fn lists(&self, p: &Principal) -> bool {
-        match (&self.handed, &self.ctx_attrs) {
-            (Some(handed), _) => handed.admits(&self.owner, p),
-            (None, CtxAttrs::Own(own)) => self.policy.allows_read_ctx(p, &self.owner, Some(own)),
-            (None, CtxAttrs::Anchor(anchor)) => anchor_admits_read(&self.policy, &self.owner, anchor, p),
+    fn names_reader(&self, p: &Principal) -> bool {
+        match self.handed_read() {
+            Some((handed, read)) => handed.admits(read, &self.owner, p),
+            None => self.governing_list_admits(&self.policy.read, p),
         }
     }
     pub(crate) fn allows_read(&self, p: &Principal) -> bool {
@@ -6963,7 +7105,45 @@ impl EffectivePolicy<'_> {
             // Deny where the walk cannot tell.
             return ctx.effective_object_policy(path, own).allows_read(p);
         }
-        self.lists(p) || self.above.iter().any(|l| l.lists(p))
+        self.names_reader(p) || self.read_above().iter().any(|l| l.reads(p))
+    }
+
+    /// The folder that hands reading down, and its list.
+    fn handed_read(&self) -> Option<(&HandDown, &[Subject])> {
+        let handed = self.handed.as_ref()?;
+        Some((handed, handed.read.as_deref()?))
+    }
+
+    /// The lists that `inherited` adds to the deciding `read` list.
+    fn read_above(&self) -> &[HandDown] {
+        let read = self.handed_read().map_or(self.policy.read.as_slice(), |(_, read)| read);
+        self.above_for(read)
+    }
+
+    fn above_for(&self, list: &[Subject]) -> &[HandDown] {
+        if list.contains(&Subject::Inherited) {
+            &self.above
+        } else {
+            &[]
+        }
+    }
+
+    /// What the list that decides says of `p`; `None` where listing follows reading (ADR-0228 D2), as for a
+    /// policy that does not resolve. Asked only of a policy whose walk was made.
+    pub(crate) fn lists(&self, p: &Principal) -> Option<bool> {
+        let Some(handed) = &self.handed else {
+            return self.list.as_deref().map(|list| self.governing_list_admits(list, p));
+        };
+        let list = handed.list.as_deref()?;
+        Some(handed.admits(list, &self.owner, p) || self.above_for(list).iter().any(|l| l.reads(p)))
+    }
+
+    /// Whether `list`, of the policy that governs, admits `p`.
+    fn governing_list_admits(&self, list: &[Subject], p: &Principal) -> bool {
+        match &self.ctx_attrs {
+            CtxAttrs::Own(own) => crate::policy::list_admits(list, p, &self.owner, Some(own)),
+            CtxAttrs::Anchor(anchor) => held_list_admits(list, &self.owner, anchor, p),
+        }
     }
     pub(crate) fn allows_write(&self, p: &Principal) -> bool {
         self.policy.allows_write_ctx(p, &self.owner, Some(&self.ctx_attrs))
@@ -7138,10 +7318,10 @@ fn page_weight(row: &crate::store::QueryObject, order_by: Option<&str>) -> usize
     crate::store::row_parsed_size(&row.readable).saturating_add(row.path.len()).saturating_add(order)
 }
 
-/// One row of a page, and how many members the caller reads on its object.
+/// One row of a page, and how many members the caller reads on its object: `None` where they may only list it.
 struct PageRow {
     object: crate::store::QueryObject,
-    members: usize,
+    members: Option<usize>,
 }
 
 impl PageRow {
@@ -7205,17 +7385,27 @@ pub(crate) fn withheld_for_log<'a>(
 
 /// What the read core answers for one object.
 enum Members {
-    /// The readable members as kept, the holders that supplied inherited ones, how many members are readable, and
-    /// the inherited values and defaults passed over because the reader may not read them.
-    Readable(crate::store::Attrs, Vec<String>, usize, Vec<Withheld>),
-    /// Absent, or refused by the gate; `unresolvable` when no governing policy could be established.
-    Denied { unresolvable: bool },
+    Readable {
+        /// The readable members as kept.
+        attrs: crate::store::Attrs,
+        /// The holders that supplied inherited ones.
+        holders: Vec<String>,
+        /// How many members are readable.
+        count: usize,
+        /// The inherited values and defaults passed over because the reader may not read them.
+        hidden: Vec<Withheld>,
+        /// What the list that decides says of the reader; `None` where listing follows reading (ADR-0228).
+        listed: Option<bool>,
+    },
+    /// Absent, or refused by the gate; `unresolvable` when no governing policy could be established, `listed`
+    /// when a list names the caller all the same.
+    Denied { unresolvable: bool, listed: bool },
 }
 
 impl Members {
     fn readable(self) -> Option<(crate::store::Attrs, Vec<String>)> {
         match self {
-            Members::Readable(map, holders, ..) => Some((map, holders)),
+            Members::Readable { attrs, holders, .. } => Some((attrs, holders)),
             Members::Denied { .. } => None,
         }
     }
@@ -7328,7 +7518,7 @@ impl Governance {
         };
         use crate::store::Inherit;
         let governance = match stored.inherit {
-            Inherit::Off | Inherit::Read => Governance::GovernsNothing,
+            Inherit::Off | Inherit::Read | Inherit::List | Inherit::ReadAndList => Governance::GovernsNothing,
             // ADR-0136 D6: a marked anchor's non-string `$owner` is malformed too, so every gate (data plane
             // AND bound-verb creation) answers the same 503, never "anonymous".
             Inherit::Folder if record.get("$owner").is_some_and(|v| !v.is_string()) => {
@@ -7336,11 +7526,11 @@ impl Governance {
             }
             Inherit::Folder => Governance::Anchor(record.clone()),
         };
-        (governance, Some((stored.inherit, std::rc::Rc::new(stored.to_policy()))))
+        (governance, Some((stored.inherit, std::rc::Rc::new(ParsedRule::of(&stored)))))
     }
 }
 
-type ParsedPolicy = (crate::store::Inherit, std::rc::Rc<crate::policy::ObjectPolicy>);
+type ParsedPolicy = (crate::store::Inherit, std::rc::Rc<ParsedRule>);
 
 /// One ancestor as read: what it decides for the walk, and its record.
 #[derive(Clone)]
@@ -7349,7 +7539,7 @@ struct Ancestor {
     /// `None` only in a memo entry of a governance-only scope.
     record: Option<std::rc::Rc<crate::store::Attrs>>,
     /// The record's `$policy` as the read parsed it; a memo entry keeps none.
-    policy: Option<std::rc::Rc<crate::policy::ObjectPolicy>>,
+    policy: Option<std::rc::Rc<ParsedRule>>,
     /// The `inherit` of that `$policy`, where the read parsed it.
     inherit: Option<crate::store::Inherit>,
     /// The record's parsed size, where a memo bounds what it holds.
@@ -7562,8 +7752,10 @@ fn memoised_naming(
 
 /// The members of a marked anchor a verdict reads: its policy, its owner and what its policy names.
 fn cut_to_verdict(anchor: &crate::store::Attrs) -> crate::store::Attrs {
-    let policy = crate::store::object_policy_from_attrs(anchor);
-    let named = [&policy.read, &policy.write, &policy.delete].into_iter().flatten().filter_map(|s| match s {
+    let stored = anchor.str_of("$policy").and_then(crate::store::parse_object_policy).unwrap_or_default();
+    let (policy, list) = (stored.to_policy(), stored.list_subjects().unwrap_or_default());
+    let lists = [&policy.read, &policy.write, &policy.delete, &list];
+    let named = lists.into_iter().flatten().filter_map(|s| match s {
         crate::policy::Subject::Prop(name) => Some(name.as_str()),
         _ => None,
     });

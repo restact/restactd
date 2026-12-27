@@ -862,7 +862,7 @@ async function listObjects() {
         // data- attribute + delegated listener, never an inline onclick, so a
         // path containing quotes can't break out into executable JS.
         `<tr data-path="${esc(o.path)}" title="load this object">` +
-        `<td>${esc(o.path)}</td><td class="dim">${esc(String(o.properties))}</td></tr>`).join("")
+        `<td>${esc(o.path)}</td><td class="dim">${esc(String(o.properties ?? ""))}</td></tr>`).join("")
     : `<tr><td colspan="2" class="dim">no objects stored yet</td></tr>`;
   setShown(wrap, true);
 }

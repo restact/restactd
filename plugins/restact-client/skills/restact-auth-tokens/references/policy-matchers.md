@@ -60,10 +60,14 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$policy":{"read":["public"],"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 ```
 
-- Dimensions: `read`, `write`, `delete`, `publish` (below). Default = owner only for `read`, `write` and
+- Dimensions: `read`, `write`, `delete`, `publish` (below), and optionally `list`. Default = owner only for `read`, `write` and
   `delete`; an object `anonymous` owns is public-read. A write **replaces the whole rule**, unlike `PUT :verb/policy`,
   which keeps the actions you leave out. Name every list you still want, with
   `owner` in it if the owner should keep the right.
+- `list` (feature `object-list-policy`) = who finds the object in listings; left out, whoever
+  may read it. It is exact, so name `owner`. On `list` only: path in `GET /act`, `403` from
+  `GET`. On `read` only: opens by path, absent from listings, `query` and subtree streams.
+  A folder hands it down with `"inherit": ["list"]` or `["read","list"]`.
 - `"inherit": ["read"]` (feature `object-read-inheritance`): readers of this object also
   read objects below it that have no `$policy`. The nearest object above with a
   `$policy` decides. `"inherit": true` needs `RESTACT_POLICY_INHERITANCE`, else `400`.

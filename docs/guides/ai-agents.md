@@ -60,7 +60,7 @@ curl -sS -X POST "$BASE/mcp" \
 | `call_function` | Calls a function by its concrete route with an optional `input` object, as `GET` would. |
 | `call_action` | Calls an action the same way, as `POST` would. An action can change data. |
 | `get_operation` | Reads an [asynchronous operation](../http-api.md#async-operations) you started, by its `name`, exactly `operations/<id>` with no leading `/`. |
-| `list_objects` | Lists readable objects, like `GET /act`. End a `prefix` with `/`. Keep paging while there's a `nextPageToken`, even if a page is empty. |
+| `list_objects` | Lists the objects you may find, like `GET /act`. An entry without `properties` is one you can't open. End a `prefix` with `/`. Keep paging while there's a `nextPageToken`, even if a page is empty. |
 | `get_object` | Reads one object by `path`. |
 
 Every tool but `call_action` is marked read-only, so a client can ask you before it runs an action. A call of the

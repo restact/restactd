@@ -699,6 +699,22 @@ body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/
 
 matrix "inproc"
 typed_query_matrix "inproc"
+# obj.query shows an object to a caller who may both read it and list it (ADR-0228). Runs as alice and bob.
+list_leg() { # list_leg <mode>
+  local m="$1" AL=(-H "Authorization: Bearer $(mint alice)") BO=(-H "Authorization: Bearer $(mint bob)") J=(-H 'Content-Type: application/json')
+  say "[$m] a query asks who may list as well as who may read"
+  code "[$m] alice deploys q:lst" 201 "${AL[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/act/modules?verb=q:lst&exec=public&kind=function&lang=text/javascript&$WALL"
+  code "[$m] alice seeds listed/both"   201 "${AL[@]}" "${J[@]}" -X PUT --data '{"body":"both","$policy":{"read":["owner","sub:bob"],"list":["owner","sub:bob"]}}' "$B/act/listed/both"
+  code "[$m] alice seeds listed/hidden" 201 "${AL[@]}" "${J[@]}" -X PUT --data '{"body":"hidden","$policy":{"read":["owner","sub:bob"],"list":["owner"]}}' "$B/act/listed/hidden"
+  code "[$m] alice seeds listed/named"  201 "${AL[@]}" "${J[@]}" -X PUT --data '{"body":"named","$policy":{"read":["owner"],"list":["owner","sub:bob"]}}' "$B/act/listed/named"
+  qbody  "[$m] control: alice, on every list, gets listed/hidden" '"path":"listed/hidden"' q:lst '{"prefix":"listed/","limit":50}' "${AL[@]}"
+  qbody  "[$m] control: ... and listed/named" '"path":"listed/named"' q:lst '{"prefix":"listed/","limit":50}' "${AL[@]}"
+  qbody  "[$m] bob gets the object he may read and list" '"path":"listed/both"' q:lst '{"prefix":"listed/","limit":50}' "${BO[@]}"
+  qnbody "[$m] ... not the one he may only read" 'listed/hidden' q:lst '{"prefix":"listed/","limit":50}' "${BO[@]}"
+  qnbody "[$m] ... nor the one he may only list" 'listed/named' q:lst '{"prefix":"listed/","limit":50}' "${BO[@]}"
+  code   "[$m] the one he may only read opens by its path" 200 "${BO[@]}" "$B/act/listed/hidden"
+}
+
 query_names_leg "inproc"
 cap_leg
 wide_rows_leg "inproc"
@@ -767,6 +783,7 @@ if command -v openssl >/dev/null 2>&1; then
 
   order_scope_leg "inproc"
   row_dependent_leg "inproc"
+  list_leg "inproc"
 fi
 
 say "Under process isolation (the capability runs in the worker over the same store)"
@@ -800,6 +817,7 @@ if command -v openssl >/dev/null 2>&1; then
   start_host RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" || exit 1
   order_scope_leg "isolation"
   row_dependent_leg "isolation"
+  list_leg "isolation"
 
   # Last, because seeding the rows costs the most: seeded once under atomic-invocation, then checked by a
   # default-consistency host and by an isolating host over the same data directory.

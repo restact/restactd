@@ -105,7 +105,8 @@ No new event name. Under the token:
   to the topic's **own** events accordingly.
 - **Unreadable writes are SUPPRESSED, never coarsened.** The draft already mandates that a client
   that could not `GET` an object MUST NOT receive its events. A topic grant can be broader than
-  per-object grants under it, so the host applies the read gate **per delivered object, against the
+  per-object grants under it, so the host applies the read gate, and the object's `list` where its
+  policy has one ([ADR-0228](0228-a-separate-list-permission.md)), **per delivered object, against the
   subscribing principal**, checked against the *written* path and never the anchor; a suppressed
   event renders no frame. A coarsened stand-in would be a new channel leaking write timing and rate
   for unreadable objects. A delivery decided after an authorization change that followed the event's

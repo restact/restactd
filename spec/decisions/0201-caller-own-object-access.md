@@ -62,7 +62,7 @@ sub-token is refused `403`, as for every `?meta=` facet.
 ### D3 — A non-reader gets the 404 a GET gives
 
 A caller who may not read the object, a missing object, and a caller who may write it but not read it all get exactly
-the `404` a `GET` of the path gives (same status, problem type and detail). A store fault or a governing policy that
+the answer a `GET` of the path gives: the `403` of ADR-0228 for a caller who may only list it, else `404` (same status, problem type and detail). A store fault or a governing policy that
 cannot be resolved is `503`, as for `?meta=policy` (ADR-0062 fails closed). The facet is therefore no existence or
 authorization oracle beyond a `GET`, and a reader learns nothing it could not learn by trying: a refused probe of a
 reader is an honest `403`. A write-only caller does not get its `write` bit; answering it would disclose existence
