@@ -94,7 +94,7 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    run an unverified binary.
 3. A no-release-yet tag, an unsupported platform, or a failed download
    falls back to
-   `cargo install --locked --rev 9060bd7904ddda0e6a4ae8ef7e69197a5e731b60 --git https://github.com/restact/restactd restact`, so the build
+   `cargo install --locked --rev 7772fcbc6270488e9027d54161032af0af3d9e8b --git https://github.com/restact/restactd restact`, so the build
    uses the committed `Cargo.lock` rather than resolving dependencies afresh. It builds the
    commit the release tag points at (`RESTACT_MCP_RELEASE_REV`), else the
    tag, else `HEAD` when no release is pinned, into
@@ -119,7 +119,7 @@ connect:
 
 ```sh
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
-cargo install --locked --rev 9060bd7904ddda0e6a4ae8ef7e69197a5e731b60 --git https://github.com/restact/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/9060bd7904ddda0e6a4ae8ef7e69197a5e731b60 restact
+cargo install --locked --rev 7772fcbc6270488e9027d54161032af0af3d9e8b --git https://github.com/restact/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/7772fcbc6270488e9027d54161032af0af3d9e8b restact
 ```
 
 The release ritual keeps that commit and cache directory equal to the pins, so
