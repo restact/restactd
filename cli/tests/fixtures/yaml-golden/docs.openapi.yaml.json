@@ -371,7 +371,7 @@
                 "schema": {
                   "properties": {
                     "nextPageToken": {
-                      "description": "Present only when more readable objects remain; pass it as pageToken to fetch the next page. Absent on the final page (never a silent truncation).",
+                      "description": "Present only when more objects remain; pass it as pageToken to fetch the next page. Absent on the final page (never a silent truncation).",
                       "type": "string"
                     },
                     "objects": {
@@ -382,14 +382,13 @@
                             "type": "string"
                           },
                           "properties": {
-                            "description": "Count of caller-readable properties on the object. Always at least one — an object with no caller-readable members is omitted from the listing.",
-                            "minimum": 1,
+                            "description": "Count of caller-readable properties on the object. Absent for an object the caller may list but not read.",
+                            "minimum": 0,
                             "type": "integer"
                           }
                         },
                         "required": [
-                          "path",
-                          "properties"
+                          "path"
                         ],
                         "type": "object"
                       },
@@ -403,10 +402,10 @@
                 }
               }
             },
-            "description": "The readable object collection (a page of it)."
+            "description": "The object collection the caller may list (a page of it)."
           }
         },
-        "summary": "List the objects that have stored data and are readable by the caller."
+        "summary": "List the objects that have stored data and that the caller may list."
       }
     },
     "/act/docs/{id}": {
