@@ -29,6 +29,8 @@ mod kill_on_drop;
 mod native_driver;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use kill_on_drop::{KillOnDrop, SpawnOwned};
 
@@ -1403,7 +1405,6 @@ fn command(dir: &Path, case: &str, bind: &str, isolated: bool, env: &[(&str, &st
         .env(MARK_DIR, dir)
         .env("RESTACT_BIND", bind)
         .env("RESTACT_DATA_DIR", dir.join("data"))
-        .env("RESTACT_COMPILE_CACHE_DIR", dir.join("cc"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1411,18 +1412,34 @@ fn command(dir: &Path, case: &str, bind: &str, isolated: bool, env: &[(&str, &st
         // Off, so the worker may write the marker outside its data directory.
         cmd.env("RESTACT_ISOLATION", "process").env("RESTACT_WORKER_CONFINEMENT", "off");
     }
+    // What names the compile cache this host shares with the other suites'.
+    for key in ["RESTACT_COMPILE_CACHE_DIR", "XDG_CACHE_HOME", "HOME"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
     cmd
 }
 
+/// Spawn the host of `cmd` under the first-compile lock, which the caller holds until the host serves or exits.
+fn spawn_host(mut cmd: Command) -> (KillOnDrop, shared_compile_cache::FirstCompile) {
+    // Only what the command itself sets: the host does not see this process's runner variables.
+    let runner = cmd.get_envs().find(|(k, _)| *k == "RESTACT_JS_RUNNER_WASM").and_then(|(_, v)| v);
+    let runners: Vec<_> = runner.map(|p| ("javascript", p.into())).into_iter().collect();
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &runners);
+    (cmd.spawn_owned().expect("spawn the host"), warm)
+}
+
 /// Start the host and wait for it to serve.
 fn serving(dir: &Path, case: &str, isolated: bool, env: &[(&str, &str)]) -> (KillOnDrop, u16) {
-    let mut child = command(dir, case, "127.0.0.1:0", isolated, env).spawn_owned().expect("spawn the host");
+    let (mut child, warm) = spawn_host(command(dir, case, "127.0.0.1:0", isolated, env));
     let (out, _t1) = bound_port::spawn_reader(child.stdout.take().unwrap());
     let (err, _t2) = bound_port::spawn_reader(child.stderr.take().unwrap());
     let port = bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));
+    warm.warmed(&String::from_utf8_lossy(&out.lock().unwrap()));
     (child, port)
 }
 
@@ -1431,7 +1448,7 @@ fn serving(dir: &Path, case: &str, isolated: bool, env: &[(&str, &str)]) -> (Kil
 fn exits(dir: &Path, case: &str, isolated: bool, env: &[(&str, &str)]) -> (ExitStatus, String) {
     let held = TcpListener::bind("127.0.0.1:0").expect("hold a port");
     let bind = held.local_addr().unwrap().to_string();
-    let mut child = command(dir, case, &bind, isolated, env).spawn_owned().expect("spawn the host");
+    let (mut child, warm) = spawn_host(command(dir, case, &bind, isolated, env));
     let (out, t1) = bound_port::spawn_reader(child.stdout.take().unwrap());
     let (err, t2) = bound_port::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -1442,6 +1459,7 @@ fn exits(dir: &Path, case: &str, isolated: bool, env: &[(&str, &str)]) -> (ExitS
         assert!(Instant::now() < deadline, "the host neither served nor exited");
         std::thread::sleep(Duration::from_millis(20));
     };
+    drop(warm);
     t1.join().unwrap();
     t2.join().unwrap();
     let text = |b: &std::sync::Mutex<Vec<u8>>| String::from_utf8_lossy(&b.lock().unwrap()).into_owned();
