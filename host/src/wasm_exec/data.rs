@@ -1037,8 +1037,8 @@ enum Tombstone {
     Nothing,
     /// A mark of the moment of the delete.
     Fresh,
-    /// The object's own mark, which withholds what it already did.
-    Own(serde_json::Value),
+    /// A mark already recorded, which withholds what it already did.
+    Carried(serde_json::Value),
 }
 
 /// The reading the folder at `path`, the nearest ancestor that stores a `$policy`, hands down, if it does.
@@ -1694,8 +1694,8 @@ impl ExecCtx {
         })
     }
 
-    /// The first effects of a delete the checks admitted: the `onDelete` boundary (restact#983), the tombstone of a
-    /// marked anchor (ADR-0158 D4) and the caller's `pre_step`, all before anything is removed. A fault here
+    /// The first effects of a delete the checks admitted: the `onDelete` boundary (restact#983), the tombstone
+    /// (ADR-0158 D4) and the caller's `pre_step`, all before anything is removed. A fault here
     /// refuses a delete that has removed nothing; a boundary or tombstone left by a later failure only withholds
     /// more history.
     pub(crate) fn delete_prepare_locked(
@@ -5758,7 +5758,8 @@ impl ExecCtx {
 
     /// What deleting the object with these attributes leaves at its path. A fresh mark where the delete can change
     /// who reads what is, or will be, below it: its `$policy` carries `inherit`, or it stands below a folder that
-    /// hands reading down and has a `$policy` or a mark. Elsewhere a marked object leaves its own mark.
+    /// hands reading down and has a `$policy` or a mark. Elsewhere a marked object leaves the mark that stands
+    /// ([`left_by_delete`](crate::replay_floor::left_by_delete)).
     fn tombstone_for(
         &self,
         object_path: &str,
@@ -5780,10 +5781,10 @@ impl ExecCtx {
         let Some(mark) = mark else { return Ok(Tombstone::Nothing) };
         let key = crate::replay_floor::tombstone_key(object_path);
         let held = self.store.get_attrs(&key).map_err(|e| store_fault(object_path, "read", &e))?;
-        // Carried only where it replaces no tombstone and reads as a seq of this epoch: else the carried value
-        // could withhold less than what stands.
-        let dated = self.event_bus.mark_epoch().is_some_and(|epoch| crate::replay_floor::dated_in(mark, &epoch));
-        Ok(if held.is_empty() && dated { Tombstone::Own(mark.clone()) } else { Tombstone::Fresh })
+        // A stored record without a mark is one that cannot be read.
+        let held = (!held.is_empty()).then(|| held.get(crate::replay_floor::ATTR).unwrap_or(&serde_json::Value::Null));
+        Ok(crate::replay_floor::left_by_delete(mark, held)
+            .map_or(Tombstone::Fresh, |mark| Tombstone::Carried(mark.clone())))
     }
 
     /// Leave the tombstone of an object about to be deleted (ADR-0158 D4): its path may be re-created, and what was
@@ -5793,7 +5794,7 @@ impl ExecCtx {
         let mut t = crate::store::Attrs::new();
         match self.tombstone_for(object_path, attrs)? {
             Tombstone::Nothing => return Ok(()),
-            Tombstone::Own(mark) => {
+            Tombstone::Carried(mark) => {
                 t.insert(crate::replay_floor::ATTR.to_string(), mark);
             }
             // A worker's bus cannot read the counter, so its fresh mark is `pending` and the parent dates it
