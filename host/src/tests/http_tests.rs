@@ -13658,7 +13658,9 @@ async fn object_binding_delete_owner_enforced_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         // Alice creates object `ob`, deploys on it and opens the verb to world-write.
-        assert_eq!(put_json_as(&st, "/act/ob", &alice, br#"{}"#).await, StatusCode::CREATED);
+        // Bob reads `ob`; to a caller who may not, a verb write there answers as on an absent object.
+        let body = br#"{"$policy":{"read":["owner","sub:bob"]}}"#;
+        assert_eq!(put_json_as(&st, "/act/ob", &alice, body).await, StatusCode::CREATED);
         assert_eq!(upload_as(&st, "verb=ob:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
         let open = Request::builder()
             .method("PUT")
@@ -22721,7 +22723,8 @@ async fn c1_foreign_set_cases() {
     /// delivery. One carrying no read set (every `onDelete` on a store that cannot carry one, and a forged
     /// one) is withheld, so a reader revoked before the deletion never learns of it.
     async fn an_ondelete_without_a_read_set_is_not_delivered_to_an_exact_topic_stream() {
-        let st = auth_state();
+        // The `$policy` dates a floor mark in the executor's sequence, so the stream must number by it too.
+        let st = shared_bus_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         let body = br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#;

@@ -123,7 +123,7 @@ fn assert_off_runtime(reads: &[bool], what: &str) {
 }
 
 fn public_doc() -> std::collections::BTreeMap<String, serde_json::Value> {
-    [("k".to_string(), "v".into()), ("$policy".to_string(), serde_json::json!({"read": ["public"]}))].into()
+    [("k".to_string(), "v".into()), ("$policy".to_string(), r#"{"read":["public"]}"#.into())].into()
 }
 
 // ---- thread placement --------------------------------------------------------------------------

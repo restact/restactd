@@ -59,6 +59,9 @@ fn base_cmd() -> Command {
 
 type Log = drained::Log;
 
+/// A boot's name, its environment and how often the line is printed.
+type BootLine<'a> = (&'a str, Vec<(&'a str, &'a str)>, usize);
+
 fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
 }
@@ -601,7 +604,7 @@ const READ_DEFAULT_LINE: &str = "objects: a new object is readable by its owner 
 /// With sign-in configured one stdout line states who reads a new object; without it, none.
 fn boot_states_who_reads_a_new_object() {
     let auth = ("RESTACT_JWT_SECRET", SECRET);
-    let cases: [(&str, Vec<(&str, &str)>, usize); 5] = [
+    let cases: [BootLine; 5] = [
         ("no sign-in", vec![], 0),
         ("strict binding", vec![auth], 1),
         ("implicit binding", vec![auth, ("RESTACT_OBJECT_BINDING", "implicit")], 1),

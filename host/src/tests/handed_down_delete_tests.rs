@@ -716,7 +716,9 @@ fn race_cfgs(w: Write) -> Vec<Cfg> {
     cfgs
 }
 
-fn race_matrix(case: fn(&Arc<Fx>, &Arc<Fx>, Write) -> Result<(), String>) {
+type RaceCase = fn(&Arc<Fx>, &Arc<Fx>, Write) -> Result<(), String>;
+
+fn race_matrix(case: RaceCase) {
     let tag = tag();
     let mut failures = Vec::new();
     for node in nodes(&tag) {
@@ -830,10 +832,16 @@ fn two_deletes(fx: &Arc<Fx>, door: Door, inner_first: bool) -> Result<(), String
     fx.chan.drain();
     let path = two.clone();
     let second = spawn("second", fx, move |fx| delete_by(fx, door, &path));
-    fx.chan.until("the second delete's request for the folder, or its end", |e| match e {
-        Ev::Asked(k) => held && k.contains(&f),
-        Ev::Done(who) => *who == "second",
-    });
+    // An atomic `delete-at` or `delete` of the folder waits at its snapshot lock, before it asks for any other.
+    let snapshot = format!("snapshot {f}");
+    fx.chan.until_noted(
+        "the second delete's request for the folder, or its end",
+        held.then_some(snapshot.as_str()),
+        |e| match e {
+            Ev::Asked(k) => held && k.contains(&f),
+            Ev::Done(who) => *who == "second",
+        },
+    );
     park.release();
     let (first, second) = (first.join().expect("first"), second.join().expect("second"));
     let opened = fx.http("GET", &kid, Some(&fx.bob), "", "").0 == StatusCode::OK;

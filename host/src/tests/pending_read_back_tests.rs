@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 
 use crate::policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
-use crate::store::{Attrs, Store};
+use crate::store::Attrs;
 use crate::tests::grants_tests::{backends, call, token, uniq, SECRET};
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;

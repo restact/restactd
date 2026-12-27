@@ -151,7 +151,6 @@ struct Holder {
     admits: u8,
     /// `None` once no total that counts it still fits.
     value: Option<Value>,
-    size: usize,
 }
 
 #[derive(Default)]
@@ -466,7 +465,8 @@ impl ExecCtx {
                     Some(verdict) => verdict,
                     None => {
                         let parsed = found.policy.clone().filter(|_| buffered.is_none());
-                        *own.insert(self.holder_verdict(path, &ancestor, attrs, parsed, principal)?)
+                        let judged = as_created(attrs, creator);
+                        *own.insert(self.holder_verdict(path, &ancestor, &judged, parsed, principal)?)
                     }
                 };
                 let admits = match verdict {
@@ -484,12 +484,12 @@ impl ExecCtx {
                 }
                 let size = size_of(value);
                 let value = totals.add(wins, size, bound).then(|| kept(rule.name(), value));
-                slot.holders.push(Holder { path: ancestor.clone(), admits, value, size });
+                slot.holders.push(Holder { path: ancestor.clone(), admits, value });
             }
             prune(&mut slots, totals.fitting());
             #[cfg(test)]
             inherit_test_hooks::note_kept(
-                slots.iter().flat_map(|s| &s.holders).filter(|h| h.value.is_some()).map(|h| h.size).sum(),
+                slots.iter().flat_map(|s| &s.holders).filter_map(|h| h.value.as_ref()).map(size_of).sum(),
             );
             // No verdict still fits, so none can change the answer. While the object's own gate is open the walk
             // goes on: a refused caller is answered as for an absent object.

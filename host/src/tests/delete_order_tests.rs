@@ -483,7 +483,10 @@ async fn a_failed_removal_of_the_second_verb_comes_after_the_row_removal() {
 /// Another principal writes the path again. No ancestry guard runs on these nodes, so the write creates the object,
 /// and a third caller's member set follows the declarations still stored.
 async fn assert_second_creation(n: &str, fx: &Fx, o: &Object, left: &[String]) {
-    let r = send(&fx.st, "PUT", &format!("/act/{}", enc(&o.path)), &fx.who.bob, body_json(&content())).await;
+    // The third caller reads the new object, which would be private without this.
+    let mut body = content();
+    body["$policy"] = json!({"read": ["public"]});
+    let r = send(&fx.st, "PUT", &format!("/act/{}", enc(&o.path)), &fx.who.bob, body_json(&body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] second creation by another principal: {}", r.text);
     let seen = fx.members(&o.path).await.expect("the new object is read");
     assert!(seen.iter().any(|m| m == "k"), "[{n}] premise: {seen:?}");

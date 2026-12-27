@@ -45,7 +45,7 @@ pub(crate) fn built(
     for p in ["acl", "doc"] {
         let attrs = std::collections::BTreeMap::from([
             ("k".to_string(), Value::from("v")),
-            ("$policy".to_string(), serde_json::json!({"read": ["public"]})),
+            ("$policy".to_string(), Value::from(r#"{"read":["public"]}"#)),
         ]);
         exec.object_put(p, &alice, attrs, None).expect("seed object");
     }
@@ -76,8 +76,11 @@ pub(crate) fn built(
         stamp: Default::default(),
     };
     exec.deploy("gate:run", &crate::tests::link_at_deploy_tests::verb_component(""), opts).expect("deploy gate:run");
+    // A floor mark is dated in the executor's sequence, so streams number by it too, as a server wires it.
+    let bus = exec.event_bus();
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), authed.then(|| SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.event_bus = bus;
     st.mcp_enabled = true;
     st.read_limiter = Arc::new(ReadLimiter::new(Some(limit), share, wait));
     (Arc::new(st), store)
@@ -528,6 +531,10 @@ impl crate::events::EventTransport for HeadProbe {
     }
     fn replay_mark(&self) -> Option<(String, u64)> {
         None
+    }
+    // A transport names its epoch, as the shared log does, so the floor of a marked object can be read.
+    fn epoch(&self) -> Option<String> {
+        Some("probe".to_string())
     }
 }
 

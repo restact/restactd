@@ -834,46 +834,48 @@ fn is_guest(line: &str) -> bool {
     ["SetAtIf ", "SetBytes ", "SetBytesAt "].iter().any(|c| line.starts_with(c))
 }
 
+// A creation with no `$policy` asks for the folder above once more in each locked pass, to hold the one its
+// delete would then meet (ADR-0226 D5).
 const READS: &str = "\
-Put atomic=false create: counts=1 walks=1 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+Put atomic=false create: counts=1 walks=1 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 Put atomic=false update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}]\n\
-BinPut atomic=false create: counts=1 walks=1 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
+BinPut atomic=false create: counts=1 walks=1 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
 BinPut atomic=false update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}]\n\
-BoundSet atomic=false create: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
+BoundSet atomic=false create: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
 BoundSet atomic=false update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-BoundSet atomic=false twice: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-BoundSet atomic=true create: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+BoundSet atomic=false twice: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+BoundSet atomic=true create: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 BoundSet atomic=true update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-BoundSet atomic=true twice: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
-SetAt atomic=false create: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+BoundSet atomic=true twice: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
+SetAt atomic=false create: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetAt atomic=false update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}]\n\
-SetAt atomic=false twice: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetAt atomic=true create: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+SetAt atomic=false twice: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
+SetAt atomic=true create: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetAt atomic=true update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetAt atomic=true twice: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
-SetAtIf atomic=false create: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
+SetAt atomic=true twice: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
+SetAtIf atomic=false create: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetAtIf atomic=false update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
-SetBytes atomic=false create: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
+SetBytes atomic=false create: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
 SetBytes atomic=false update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetBytes atomic=false twice: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetBytes atomic=true create: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+SetBytes atomic=false twice: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+SetBytes atomic=true create: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetBytes atomic=true update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetBytes atomic=true twice: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
-SetBytesAt atomic=false create: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
+SetBytes atomic=true twice: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
+SetBytesAt atomic=false create: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
 SetBytesAt atomic=false update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}]\n\
-SetBytesAt atomic=false twice: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetBytesAt atomic=true create: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+SetBytesAt atomic=false twice: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
+SetBytesAt atomic=true create: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetBytesAt atomic=true update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetBytesAt atomic=true twice: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+SetBytesAt atomic=true twice: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 Seal atomic=false create: counts=1 walks=1 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 Seal atomic=false update: counts=0 walks=0 [get_attrs {p}]\n\
-SetSubject atomic=false create: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
+SetSubject atomic=false create: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
 SetSubject atomic=false update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetSubject atomic=true create: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+SetSubject atomic=true create: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetSubject atomic=true update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
-SetSubjectAt atomic=false create: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+SetSubjectAt atomic=false create: counts=1 walks=1 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetSubjectAt atomic=false update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}]\n\
-SetSubjectAt atomic=true create: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
+SetSubjectAt atomic=true create: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetSubjectAt atomic=true update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
 ";
 

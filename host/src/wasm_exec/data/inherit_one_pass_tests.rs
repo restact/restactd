@@ -2026,6 +2026,30 @@ fn class(e: InvokeError) -> (u16, String) {
     (status, code)
 }
 
+/// A buffered creation has no `$owner` yet: its creator is its owner, so with folder rules off it supplies its
+/// value to the creator whatever cannot be read above it.
+#[test]
+fn a_buffered_creation_supplies_its_creator_without_a_walk() {
+    let mut r = rig(Arc::new(MemStore::new()), Subject::Public);
+    Arc::get_mut(&mut r.exec).expect("unshared").set_policy_inheritance(false);
+    let (above, holder, leaf) = (r.at(1), r.at(2), r.at(3));
+    r.put(&above, &[("$policy", "not json")]);
+    r.put_owned(&leaf, &[("note", "n")]);
+    let attrs = BTreeMap::from([("p".to_string(), Value::from("held"))]);
+    let wrote = attrs.keys().cloned().collect();
+    let buf = ForeignBuf {
+        attrs,
+        stored: BTreeMap::new(),
+        wrote,
+        pending_create: true,
+        ancestry_checked: None,
+        deleted: false,
+    };
+    let buffered = ForeignBufs::from([(holder, buf)]);
+    let held = Held { foreign: &buffered, deleted_bound: None };
+    assert_eq!(r.get_at(&leaf, "p", held).expect("get-at"), Some(Value::from("held")));
+}
+
 /// One seeded chain: the pass (whole GET, bound snapshot, `get-at` over frame buffers) against the walk.
 fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two: bool, folders: bool) {
     let rng = &mut Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -2161,6 +2185,8 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
         let bob_reads = ctx.reference_reads(&leaf, &own, &bob());
         let got = r.get_at(&leaf, name, held);
         match (bob_reads, want, got) {
+            // Answered before anything is judged.
+            (_, _, Ok(got)) if slot => assert_eq!(got, None, "seed {seed}: get-at {name} of a slot member"),
             (Ok(true), Ok(want), Ok(got)) => assert_eq!(got, want, "seed {seed}: get-at {name}"),
             (Ok(false), _, Ok(got)) => assert_eq!(got, None, "seed {seed}: get-at {name} of a refused object"),
             // The reference reads every property, so it can meet the fault where one property does not.
