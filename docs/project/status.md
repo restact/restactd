@@ -1,16 +1,22 @@
 # Status and roadmap
 
-restactd is pre-1.0 software. The WIT contract that compiled verbs depend on freezes at outside adoption, the first release that is not a release candidate or earlier if a maintainer declares it; until then it changes rarely and only with a maintainer's approval. The HTTP surface and the optional features are still moving.
+restactd is pre-1.0. Its HTTP API and optional features can still change.
+If you ship compiled verbs, check the WIT package version and digest in the
+release notes before upgrading.
 
 ## What freezes at release
 
-- The WIT package `rest-act:plugin@0.1.0`. After the freeze (the first release that is not a release candidate, or earlier if a maintainer declares it) its declarations do not change, and new capabilities are added beside it, so a verb compiled then keeps linking. Before that, a change needs a maintainer's approval. See [WIT interfaces](../reference/wit.md#stability).
+The WIT package `rest-act:plugin@0.1.0` freezes at the first release that
+isn't a release candidate, or earlier if a maintainer declares it. Until then
+changes are rare and require a maintainer's approval. After the freeze, new
+capabilities can be added alongside existing declarations. Those declarations
+stay fixed so verbs built against them keep linking. See [WIT interfaces](../reference/wit.md#stability).
 
 See also [Stability and versioning](stability.md), [Limits, and when not to use restactd](limits.md) and the [Glossary](../reference/glossary.md).
 
 ## What is checked
 
-The HTTP core follows the core draft and is checked by the conformance suite: the `/act/<object>:<verb>` addressing grammar, the function and action methods (`GET` and `POST`), the data plane for objects, problem-document errors, and the discovery document at `/.well-known/restact`. No release before 1.0 promises it.
+The HTTP core follows the core draft and is checked by the conformance suite: the `/act/<object>:<verb>` addressing grammar, the function and action methods (`GET` and `POST`), the data plane for objects, problem-document errors, and the discovery document at `/.well-known/restact`. Before 1.0, passing those tests carries no promise that the API will stay the same.
 
 ## What can still change
 

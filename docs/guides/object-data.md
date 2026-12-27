@@ -1,13 +1,17 @@
 # Store and query object data
 
-Every path under `/act` can hold data: a flat set of named properties, each holding a JSON value. You read and write it with plain HTTP, list it with a paginated collection endpoint, and let verbs act on it through the `object` capability.
+An object under `/act` can hold named JSON properties and a binary value.
+Read and write them over HTTP or use the `object` capability inside a verb.
 
-This guide covers the HTTP side first, then the verb side: reads and writes, queries, the object's own path, and atomic invocations.
+Start by editing a note over HTTP. Then list notes a page at a time, query
+open tasks from a verb and try a transfer that updates two accounts together.
 
 ## Prerequisites
 
 - A running restactd on `localhost:8080`. Object data needs the `data-plane` feature, which the reference host advertises.
-- The JavaScript tier for the verb examples. Rust and Python equivalents are noted where they exist.
+- The JavaScript tier for the verb examples, with Rust and Python equivalents
+  where available. The commands use curl, the accessor example also uses the
+  restact client, and the task pagination example uses jq.
 
 ## Write, read and delete an object
 
@@ -18,7 +22,8 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
      --data '{"title":"Hello","kind":"note"}' localhost:8080/act/notes/n1
    ```
 
-   The response is `201 Created`; a later `PUT` that replaces the object answers `204`. Creating the object needs no earlier step.
+   The first write creates the object and returns `201 Created`. A later
+   `PUT` merges changes into the existing object and returns `204`.
 
 2. Read it.
 
@@ -107,7 +112,23 @@ etag: "10410a90…"
 
 The body is byte-identical to what you stored. The `ETag` is opaque (it also covers the stored type, owner and policy), and `If-None-Match` gives `304`. Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace` and any `+xml`) are served as downloads instead of rendering inline. A store error while reading the value is `503`, and a stored reference whose bytes are missing or corrupt is `500`; neither is a `404`. A value over `RESTACT_MAX_BLOB_BYTES` (8 MiB by default) is `413`; see [Configuration](../configuration.md).
 
-A binary value and JSON properties sit side by side on one object. A binary `PUT` replaces the binary value and leaves the properties alone, and a JSON `PUT` changes the properties and leaves the binary value alone. A JSON content type (`application/json`, `text/json`, or any type ending in `+json`) is the property form. A `GET` of an object that holds a binary value returns those bytes, not the properties; a verb reads the properties with `get`. A compiled Rust verb can read the bytes with `restact_sdk::object::get_bytes()`, which suits read-time transforms such as resizing an image. A JavaScript or Python verb reads one with `obj.getBytes()` or `obj.get_bytes()`, up to 6 MiB (a quarter of the script heap); a larger value raises `memory-limit`, so read it from a compiled verb. A compiled verb can also write a binary value with `set-bytes` and `set-bytes-at`. The SDK's `object` module does not wrap them, so an SDK verb calls the generated binding, `restact_sdk::bindings::rest_act::plugin::object::set_bytes(content_type, &data)`; see [Acting on object data](../authoring-verbs.md#acting-on-object-data).
+An object can hold both a binary value and JSON properties. A binary `PUT`
+replaces only the bytes. A JSON `PUT` updates only the properties. Use
+`application/json`, `text/json`, or any type ending in `+json` for properties.
+When the object has both, `GET` returns the bytes. A verb can still read the
+properties with `get`.
+
+For a transform such as resizing an image, a compiled Rust verb can read the
+bytes with `restact_sdk::object::get_bytes()`. JavaScript and Python verbs can
+read up to 6 MiB (a quarter of the script heap) with `obj.getBytes()` or
+`obj.get_bytes()`. Larger values raise `memory-limit`, so use a compiled verb
+for those.
+
+Compiled verbs can write binary data with `set-bytes` and `set-bytes-at`.
+The Rust SDK’s `object` module wraps both operations. You can also use the
+generated binding directly, as in
+`restact_sdk::bindings::rest_act::plugin::object::set_bytes(content_type, &data)`.
+See [Acting on object data](../authoring-verbs.md#acting-on-object-data).
 
 A binary write is a write like any other, whether it comes from a `PUT` or a verb's `set-bytes`: it publishes `onCreate` or `onChange` and runs the object's hooks, with the same payload as a JSON write ([Lifecycle hooks](lifecycle-hooks.md)). The payload never carries the bytes, and a refused write does neither.
 
@@ -130,7 +151,9 @@ What is stored is correct, and a later request reads it. A `GET`, a listing, a q
 
 ## List objects and page through them
 
-`GET /act` lists the objects with stored data that the caller may read, ordered by path in byte order. Seed five notes, then list the first two that are notes:
+`GET /act` lists objects with stored data that the caller can read, sorted
+by path in byte order. Create three notes and two todos. The filter below
+selects notes, and the first page holds two.
 
 ```sh
 for i in 1 2 3 4 5; do
@@ -176,7 +199,10 @@ If the accessor's `execute` is narrower than the read it fronts, the deploy prin
 
 ## Let a verb act on its object
 
-An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `pages/home:view` acts on `pages/home`. The `object` capability is how it reads and writes that data. Everything is checked against the caller's permissions: a verb never reads or writes what its caller could not.
+The URL selects the object for an entity verb. For example, if you deploy
+`pages/{id}:view`, calling `pages/home:view` acts on `pages/home`. The
+`object` capability lets the verb read and write that data. The host checks
+each operation against the identity the verb runs as, usually the caller.
 
 | Operation | JavaScript | Python | Rust (`restact_sdk::object`) |
 |---|---|---|---|
@@ -348,7 +374,14 @@ By default, a verb's writes to its own object are held until it returns and drop
 
 The level does not check that a value the verb read is still current when its writes commit, except for a [`shared` property](#count-in-a-shared-property). If two overlapping calls read the same property of an object and each writes a new value based on what it read, both can answer `200` and one of the updates is lost. With a verb that only reads two balances and writes two new ones, the balances would no longer add up.
 
-This transfer verb guards against that with a numbered marker object for each account. Each call deletes the current marker and creates the next one. If two calls claim the same turn of an account, at most one of them commits, and the other stores nothing. The verb writes the source account before it checks for enough funds, to show that a failed call keeps none of its writes:
+Before trying the transfer, start a local host at the atomic invocation level
+described above. Use test accounts and a single trusted caller.
+
+This example uses a numbered marker object for each account. Each transfer
+deletes the current marker and creates the next one. If two transfers claim
+the same turn, at most one commits. The other stores nothing. The verb debits
+the source account before checking for sufficient funds so you can see what
+happens to that write when the check fails.
 
 ```js
 // transfer.js

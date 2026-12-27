@@ -1,15 +1,20 @@
 # Write verbs in JavaScript
 
-Upload a JavaScript file and call it over HTTP. There is no toolchain and no build step: the host stores your source and runs it in a shared QuickJS runner inside the same sandbox, with the same limits and capability checks as a compiled verb.
+Upload a JavaScript file and call it over HTTP without a local build step.
+The host stores your source and runs it in a shared QuickJS runner with the
+same sandbox, limits and capability checks as a compiled verb.
 
-This guide takes you from a one-line function to an action that reads and writes object data, reads its caller, and calls another verb. For the full list of globals and the reasoning behind them, see the [authoring reference](../authoring-verbs.md).
+Start with a greeting, then count page views, check who called your verb and
+call another verb. See the [authoring reference](../authoring-verbs.md) for
+the full list of globals and how they work.
 
 ## Prerequisites
 
 - A running restactd with the JavaScript tier enabled. [Install](../start/install.md) shows how to build the runner; a host without it answers `415` to a JavaScript upload.
 - `curl`, and a shell. Commands use `localhost:8080`; the `-g` flag stops curl from treating `{id}` as a glob.
 
-Check that the host accepts JavaScript:
+Check discovery for the JavaScript media type, text/javascript. The other
+languages listed depend on which runners the host has installed.
 
 ```sh
 curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":\[[^]]*\]'
@@ -41,7 +46,9 @@ A verb is a function or an action. A function has no side effects, is called wit
      'localhost:8080/act/modules?verb=greet:hello&kind=function&lang=text/javascript&produces=text/plain'
    ```
 
-   `produces=text/plain` declares that the response is text. A script verb answers `application/json` unless it declares another type, so a verb that returns text sets `produces=text/plain`.
+   Set `produces=text/plain` because this verb returns a string. The default
+   for scripts is `application/json`. Without `produces=text/plain`, a client
+   might try to parse the greeting as JSON.
 
    The host parses the script before it answers. The `201` body lists the imports the verb ended up with and its content hash.
 
@@ -67,13 +74,18 @@ A verb is a function or an action. A function has no side effects, is called wit
    {"detail":"verb is a Function; invoke it with GET","restact_code":"method-not-allowed","restact_verb":":hello","status":405,"title":"Method Not Allowed","type":"about:blank"}
    ```
 
-What just happened: `greet:hello` is a route with no object in front of it (a collection verb). The script's return value became the response body. `log` wrote a structured record to the host's log, where it appears as `[guest greet:hello log info] greeting Ada`.
+`greet:hello` is a collection verb. You can call it without specifying an
+individual object. The script’s return value becomes the response body.
+Look in the host’s log for the structured record from `log`, which appears as
+`[guest greet:hello log info] greeting Ada`.
 
 ## Return structured data
 
 A string passes through unchanged, so it needs `produces=text/plain`. An object, array, number or boolean is serialized with `JSON.stringify` and answers `application/json`, the default for a script verb. `null` and `undefined` give an empty body, and so does a function or a symbol returned on its own. A BigInt or a value with a cycle fails the call `422` `script-error`. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). To accept binary input, use a [Rust verb](rust.md).
 
-Replace the source. A `PUT …/code` keeps the verb's declared `produces`, so this change deploys again with `POST` and no `produces`, which puts the script default, `application/json`, back:
+Replace the source with the version below. A `PUT …/code` would keep the old
+`produces` type. Deploy again with `POST` and omit `produces` to restore the
+default, `application/json`.
 
 ```js
 // hello.js
@@ -136,7 +148,7 @@ The deploy URL spells `{id}` as `%7Bid%7D` so the query string stays valid. The 
 
 Property values are typed. `obj.get` returns `undefined` when the property is absent or the caller may not read it. If you declare `kind=function`, the host refuses the write: functions may read object data but not change it (`403`, `forbidden-side-effect`).
 
-**Typed values.** A property holds a string or a JSON value, and the runner maps them at the boundary:
+The runner stores each property as text or JSON.
 
 | JavaScript | Stored as | Read back as |
 |---|---|---|
@@ -173,9 +185,18 @@ function invoke(input) {
 
 ### What a read sees after a write
 
-`obj.get` and `obj.getAt` see what this call has already written. `obj.query`, `obj.shape` and `obj.shapeAt` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, an object your write would create has no row, and an object whose delete is still held keeps its row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
+`obj.get` and `obj.getAt` see writes from the current call. `obj.query`,
+`obj.shape` and `obj.shapeAt` see only committed data. Until a write commits,
+a query still filters and sorts on the old value. New objects don’t appear
+yet, and objects marked for deletion still do. This keeps page order and
+cursors independent of pending writes. Use `get` to read back a pending change.
 
-On the bound object, `set`, `remove`, `delete` and `removeBytes` are held until the call succeeds. `setAt`, `removeAt`, `deleteAt` and `removeBytesAt` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
+On the bound object, the host holds `set`, `remove`, `delete` and `removeBytes`
+until the call succeeds. On another object, `setAt`, `removeAt`, `deleteAt` and
+`removeBytesAt` normally commit immediately, so a later `query` can see them.
+With `atomic-invocation` or an HTTP verb, the host holds those writes too.
+
+Save this action as finish.js to see how the two reads differ.
 
 ```js
 function invoke(input) {
@@ -214,7 +235,16 @@ curl -X POST localhost:8080/act/chores/2:finish
 
 ## Read the caller
 
-`caller` describes who made the request. It grants no authority; it reports the identity the verb already runs under. By default `caller.subject()` is an opaque pairwise identifier (stable per user per verb owner), `caller.claim()` returns `undefined` except for operator-listed names, and `caller.subjectKind()` tells you which form you have (`"pairwise"` or `"real"`). To record the real subject, call `obj.setSubject(name)`; the caller's token needs the `identity:disclose` scope. An older runner lacks `subjectKind`, `setSubject` and `setSubjectAt`; rebuild it with `scripts/build-js-runner.sh`.
+`caller` reports the identity the verb runs under. It grants no authority.
+By default, `caller.subject()` is an opaque pairwise identifier, stable for
+one user across verbs with the same owner. `caller.claim()` returns `undefined`
+except for names the operator lists. `caller.subjectKind()` tells you which
+form you have (`"pairwise"` or `"real"`).
+
+To record the real subject, call `obj.setSubject(name)`. On a pairwise host,
+callers outside the verb owner’s chain need the `identity:disclose` scope.
+If your runner lacks `subjectKind`, `setSubject` or `setSubjectAt`, rebuild
+it with `scripts/build-js-runner.sh`.
 
 ```js
 function invoke(input) {
@@ -229,7 +259,12 @@ function invoke(input) {
 }
 ```
 
-On a host with no authentication configured, every caller is anonymous and the answer is `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`. Absent values are `undefined`, so `JSON.stringify` leaves them out. With a bearer token for `alice` that carries `roles: ["editor"]`:
+Deploy the function above as util:whoami before calling it. Without
+authentication, every caller is anonymous. Look for these fields in the result,
+`{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`, along with the
+host’s identity mode in the kind field. The missing subject is
+`undefined`, so `JSON.stringify` leaves it out. On an authenticated host,
+try a bearer token for `alice` with `roles: ["editor"]`.
 
 ```sh
 curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/act/util:whoami
@@ -239,7 +274,9 @@ curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/act/util:whoami
 {"subject":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","anonymous":false,"roles":["editor"],"scopes":[],"groups":[],"kind":"pairwise"}
 ```
 
-[Add authentication](authentication.md) shows how to configure tokens. [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
+[Add authentication](authentication.md) shows how to configure tokens.
+[Identity and authority](../concepts/identity-and-authority.md) explains when
+a verb runs as the caller and when it runs as the owner.
 
 ## Call another verb
 
@@ -286,11 +323,13 @@ function hostCode(e) {
 }
 ```
 
-One refusal ends the call even when you catch it: a write that a [declared property's](../authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call) `acl` or `final` refuses. The caller gets that refusal, and the writes the call still held are dropped.
+If a [declared property’s](../authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call) `acl` or `final` rule blocks a write, catching the exception won’t save the call. The host returns the refusal and discards any pending writes.
 
 If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place keeps the code only if its message carries the tag, and otherwise gives a generic `script-error`. A tag you write yourself cannot claim a code only the host may raise, such as `quota` or `unauthorized`: that is answered `422` `invalid-input`, unless the host itself raised that code earlier in the same request. A tag you write with `script-error`, the code of an uncaught exception, is answered `422` `invalid-input` too. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
-As a worked example, here is a counter that retries when another request wins the race. It uses `setAtIf`, which writes only if the stored value is still the one you read:
+Include the helper above in the same file as this counter. The counter uses
+`setAtIf` to write only if the stored value still matches the value it read.
+If another request wins the race, the counter tries again, up to five attempts.
 
 ```js
 function invoke(input) {

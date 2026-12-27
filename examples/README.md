@@ -1,16 +1,25 @@
 # Example verbs
 
-Sample ACT verb components. Built with `cargo component build --release` (excluded from the root
-Cargo workspace — different target + build tool). See [`sdk/`](../sdk/) for the authoring guide.
+Start with the word count function to see how a Rust verb receives input and
+returns a result. The summarizer shows how one verb calls another. Both examples
+have versions that use the Rust SDK and versions that use generated bindings
+directly. See [`sdk/`](../sdk/) for the authoring guide.
 
-**`<example>/src/bindings.rs` is generated AND tracked.** cargo-component rewrites it from
-[`../wit`](../wit) on every build, and the result is committed. That makes it a hand-maintained
-copy of the standard: **a `wit/` change must be followed by a regen + commit of every affected
-file, in the same change.** `make check-bindings` (`scripts/check-bindings.sh`, run in CI's
-`static` job) regenerates each one into a throwaway tree and fails with a named diff if it
-drifted — it exists because five of these files silently lagged `wit/` by five weeks.
-`./scripts/build-examples.sh` regenerates them as a side effect of building; `cargo component
-bindings` does it without compiling.
+The examples build separately from the root Cargo workspace because they target
+WebAssembly. For examples that use generated bindings directly, run
+`cargo component build --release` in the example's directory.
+
+For examples with checked-in bindings, cargo-component regenerates
+`<example>/src/bindings.rs` from [`../wit`](../wit) on every build. Git tracks
+these files. When `wit/` changes, regenerate and commit every affected file
+in the same change.
+
+Run `make check-bindings` (`scripts/check-bindings.sh`) to regenerate the files
+in a temporary tree and see any differences. CI runs this in the `static` job.
+Five files once fell five weeks behind `wit/`, which prompted the check.
+Running `./scripts/build-examples.sh` updates the files as it builds.
+Use `cargo component
+bindings` to regenerate without compiling.
 
 ## Clean per-verb examples
 

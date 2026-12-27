@@ -1,6 +1,6 @@
 # Discovery and optional features
 
-A client asks the server what it supports instead of assuming. The answer is a JSON document at `/.well-known/restact`, and a generated OpenAPI description at `/openapi.json`.
+Fetch `/.well-known/restact` to see which features the server supports and which verbs you can see. The server also publishes an OpenAPI description at `/openapi.json`.
 
 ```sh
 curl localhost:8080/.well-known/restact
@@ -29,7 +29,18 @@ The example omits some fields. See the [HTTP API](../http-api.md#discovery) for 
 
 ## The base URL
 
-The URL a client is given is a base URL: a scheme, an authority and, for a server mounted under a path, a prefix, as in `https://h.example/restact`. restactd has no prefix. A client appends every path to the base as text, so discovery is at `<base>/.well-known/restact`, and it does not derive the base from another URL or ask the origin's root. A `Location` (the one on a `202` too), `service.openapi`, `$links` or `$verbs` value is a reference: resolve it against the URL of the request that returned it. Object paths and routes (a discovery `route`, a `$name`, an event topic) never carry the prefix.
+Start with the base URL supplied to your client. It includes the scheme and
+authority, plus any path prefix where the server is mounted. For example,
+`https://h.example/restact` includes a prefix. restactd itself has none.
+
+Append paths as text so discovery stays at `<base>/.well-known/restact`.
+Going straight to the origin's root would drop the prefix. Don't infer the
+base URL from another URL.
+
+Resolve a `Location` header (including one on a `202` response), `service.openapi`,
+`$links` and `$verbs` against the URL of the request that returned them.
+Object paths and routes such as a discovery `route`, a `$name` or an event
+topic never include the prefix.
 
 ## What `service` tells you
 

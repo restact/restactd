@@ -1,6 +1,6 @@
 # Security model
 
-restactd runs code that strangers upload. The design assumes from the first request that an upload may be malicious, and each layer below limits what such a verb can do. This page describes what the server enforces and where.
+restactd treats every upload as potentially malicious. The host limits what uploaded code can do at each stage, from deployment through execution.
 
 ## Threat model
 
@@ -30,7 +30,7 @@ has no directories. The host rejects disallowed component imports at upload with
 
 ### Metering
 
-Fuel, a wall-clock deadline and a memory cap bound every invocation, on both executor backends. Operators set ceilings that uploader-requested limits are clamped to, and per-tenant quotas on fuel, calls and storage. A composition tree draws on one shared budget, with bounded depth and fan-out and cycle detection. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering).
+Both executors limit fuel, wall-clock time and memory for every invocation. The host caps the limits an uploader requests at the operator's ceilings. Operators also set per-tenant quotas on fuel, calls and storage. Composed calls share one budget across the entire call tree. The host limits depth and fan-out and checks for cycles. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering).
 
 ### Run as the caller
 
@@ -55,7 +55,9 @@ by a different owner cannot introduce a new owner into the chain. Native verbs a
 exempt. A helper that runs as its own owner switches authority and starts a new chain.
 See [Lent authority](../concepts/identity-and-authority.md#lent-authority).
 
-A caller can also narrow what one call writes. A request that sends `Restact-Write-Scope` (feature `invocation-write-scope`) is refused `403` for any write its call tree makes as the caller outside the listed path prefixes, including through composed verbs and asynchronous operations, and for entering another owner's `runs_as=owner` verb or calling a connector the caller does not own. It is the answer to a confused deputy: calling a stranger's verb no longer lets it write to a place the caller did not name. It is deny-only, does not limit reads, and does not bound writes inside the prefixes. See [Write scope](../http-api.md#write-scope-invocation-write-scope).
+To restrict where a verb can write on your behalf, send `Restact-Write-Scope` (feature `invocation-write-scope`). The host returns `403` for any write the call tree makes as the caller outside the listed path prefixes, including through composed verbs and asynchronous operations. It also refuses to enter another owner's `runs_as=owner` verb or call a connector the caller doesn't own.
+
+This prevents a confused deputy from using the caller's permissions to write elsewhere. The scope never grants access. It places no additional limits on reads or on writes within the listed prefixes. See [Write scope](../http-api.md#write-scope-invocation-write-scope).
 
 An operator can limit whose code runs with a signed-in caller's authority. With `RESTACT_TRUSTED_AUTHORS` set, a verb that holds `object`, `compose`, `event` or `llm` runs as such a caller only if the caller or a listed author owns it and saved its current code. The check runs for every verb in a call, on both executors. It does not protect the input a caller sends to a verb, and it trusts all code of a listed author. See [Trusted authors](../concepts/identity-and-authority.md#trusted-authors).
 
@@ -132,7 +134,7 @@ By default, invoking a verb on someone else's object runs code the object's owne
 - On a host with authentication, the default `strict` binding mode refuses a verb deployed on an object the deployer does not own, or may not write. Under `implicit` binding, which is the default only without authentication, any caller can define a verb at a route nothing is registered at, including under another principal's objects.
 - A read-only delegated grant admits only function invocations, so a shadow it reaches can return false output but cannot change state. A path-scoped sub-token runs no verb and no accessor: it reads the stored representation of an object directly.
 
-What remains is left to the people on each side. The server does not stop an object's owner from shadowing a verb that the collection's owner deployed, and there is no way to seal a definition against shadowing. Clients should treat the output of a verb on an object they do not own as untrusted. Operators decide who may own the objects that shared verbs run against, which is the same decision as who may define verbs where.
+An object's owner can shadow a verb the collection's owner deployed. The server offers no way to seal a definition against shadowing. Clients should treat verb output as untrusted when they don't own the object. Operators decide who may own the objects that shared verbs run against and, in doing so, who may define verbs there.
 
 ### Uploaded code is not scanned
 
@@ -160,7 +162,7 @@ The server cannot enforce these for you:
 - Decide who may deploy verbs, and seed collection roots before users arrive. Object ownership is first-writer-owns.
 - Set quotas and request ceilings that fit your load, and use a durable store.
 - Protect the secrets mount, the JWT secret and the compile cache key.
-- Run the production checklist in [Production checklist](../operate/production.md).
+- Work through the [Production checklist](../operate/production.md).
 
 ## Reporting a vulnerability
 

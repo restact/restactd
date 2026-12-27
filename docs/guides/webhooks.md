@@ -1,6 +1,12 @@
 # Receive signed webhooks
 
-A webhook sender such as GitHub, Stripe or Slack calls a URL without credentials and signs the request body with a key it shares with you. restactd can check that signature before your verb runs, so the verb never holds the key and no other entry point can skip the check. This guide builds a receiver for GitHub events that queues work, drains the queue on a schedule, and then covers the signing recipes for the other schemes, what a sender sees when it retries, and the limits you will meet.
+GitHub, Stripe and Slack can sign webhook deliveries with a key they share
+with you. restactd checks the signature before your verb runs. The verb
+never sees the key, and other entry points can’t bypass verification.
+
+Start with a GitHub receiver that queues events for a scheduled action.
+Then check how retries work, compare signing schemes and set limits on
+what a sender can consume.
 
 The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-http-verbs-00.md).
 
@@ -10,7 +16,13 @@ A signature covers the body and not the URL, so a receiver declares no query par
 
 - A restactd with the JavaScript tier, a secrets mount and a durable store, `curl` and `openssl`. HTTP verbs and webhook verification are on by default; `RESTACT_VERB_HTTP_HANDLERS=off` and `RESTACT_WEBHOOK_VERIFICATION=off` turn them off. Verification is offered only with the secrets mount open and a durable store (`RESTACT_DATA_DIR` or PostgreSQL), so the replay guard survives a restart. Without a mount the host starts without the feature and logs nothing, so check discovery for `webhook-verification` and `service.httpVerbs.webhookSchemes`. With a mount and an in-memory store, the host starts without the feature and logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. If you set `RESTACT_WEBHOOK_VERIFICATION=on` yourself with an in-memory store, the host refuses to start with `fatal: RESTACT_WEBHOOK_VERIFICATION needs a durable store to keep accepted deliveries across restarts: set RESTACT_WEBHOOK_VERIFICATION=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. With the switch on and no mount, it logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered`.
 
-A minimal start, with an empty secrets file the host can use (the egress guide's [section 2](egress.md#2-understand-what-the-host-refuses-to-start-with) explains the mount). Run `restactd` from the release bundle, or `cargo run -p restactd` from a source checkout:
+Use a fresh working directory for this demo. The setup overwrites the secrets
+file. See [section 2](egress.md#2-understand-what-the-host-refuses-to-start-with)
+of the egress guide for how the mount works. Run `restactd` from the release
+bundle or `cargo run -p restactd` from a clean source checkout.
+
+Pause after the first three commands so you can copy the test signing secret
+to a second terminal before starting the server. Keep both terminals open.
 
 ```sh
 mkdir -p secrets && chmod 700 secrets
@@ -176,7 +188,14 @@ The claim uses `setAtIf`, which needs the `object-cas` feature. A host that runs
 
 Use a schedule and not a hook or a subscription. A hook runs inside the delivery's path and its cost is the owner's, at the sender's rate. A subscription is best effort and drops a firing that arrives inside its minimum gap, after the sender has already had its `2xx`.
 
-What this leaves is small. A retry that the sender signs again is a new delivery, so the receiver sees the same work item key and leaves the first item alone. A drain that crashes after its claim leaves the item in `claimed`, and the query above never picks it up again. Have the drain also take items stuck in `claimed` past a deadline, and write the work to be safe to repeat, since that retry can run it twice.
+If the sender signs a retry again with a different signature, the host treats
+it as a new delivery. The receiver finds the existing work item by its key
+and leaves it alone.
+
+If the drain crashes after claiming an item, the item stays in `claimed`.
+The example query never picks it up again. For production, record a deadline
+and have the drain reclaim items stuck in `claimed` past that deadline.
+Make the work safe to repeat because a retry can run it twice.
 
 ## Signing recipes
 
@@ -276,7 +295,12 @@ Answer `2xx` for every event you do not use, and never a `3xx`. A released `gith
 
 ## Replay protection, not deduplication
 
-The guard answers one question: has this exact signed request been accepted before? A delivery's identity is the route, the secret reference and the signature the host computed. It is not the event the delivery carries. A sender that signs a retry again produces a different signature, and some senders send the same event more than once by design. A verb that must act once per event keeps its own record, keyed by the event identifier inside the signed content, as the receiver above does with its work item path.
+The guard checks whether the host already accepted this exact signed request.
+It tracks the route, secret reference and signature the host computed. A retry
+with a fresh signature can pass that check, and some senders deliberately
+deliver an event more than once. To process an event only once, keep a record
+keyed by an identifier inside the signed content, as the receiver does with
+its work item path.
 
 How long an identity is kept depends on the scheme.
 

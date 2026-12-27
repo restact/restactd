@@ -1,48 +1,63 @@
 # Playground
 
-A static page for trying a REST:ACT host from a browser: it lists what the host advertises (the discovery
-view and a conformance self-check), deploys a JavaScript or Python verb from four starter examples (hello, who am I, a per-object counter and a shared
-counter, each in both languages), invokes it,
-and edits its policy, data properties and objects over plain HTTP. There is no build step and no script is
-loaded from the host.
+Use the playground to deploy a verb and call it from your browser. Try a
+greeting, inspect the caller’s identity or compare two counters. One keeps a
+separate count for each object. The other shares a count across all objects
+that match the route. All four examples are available in JavaScript and Python.
 
-The page does not hold a credential, so it works against an open host (no authentication configured), which
-`make run` starts.
+The page also shows discovery results, runs a conformance self-check and lets
+you edit policies, data properties and objects over HTTP. The static page needs
+no build step and loads no scripts from the REST:ACT host.
+
+The playground sends no credentials. Use the open local host that `make run`
+starts. Anyone who can reach it can change code and data.
 
 ## Run it
 
-Start a host and serve the page, in two terminals:
+Build the host and the runner for your chosen language first. From the
+repository root, run the first command in one terminal and the second in
+another. Leave both running.
 
 ```sh
 make run          # the host on 127.0.0.1:8080, with the example content and the page's origin admitted
 make playground   # the page on 127.0.0.1:9160 (PLAYGROUND_PORT overrides it)
 ```
 
-Then browse `http://127.0.0.1:9160`. `scripts/demo.sh` starts both and opens the page.
+Open `http://127.0.0.1:9160`. To start both servers and open the page with
+one script, use `scripts/demo.sh` instead of the two commands above.
+
+Choose a language, select **Hello (function)**, then click **Deploy** and
+**Invoke**. The sample input Ada should give you the greeting "Hello, Ada!"
+Change the input and click **Invoke** again without redeploying.
 
 ## Pointing it at another host
 
-The page calls `http://127.0.0.1:8080` unless `?host=` names another base, and it shows the base it uses. Every call uses
-that shown base; editing the base field takes effect on Refresh or Enter.
+The page sends every request to the displayed base URL, initially
+`http://127.0.0.1:8080`. To switch hosts, edit the base field and press
+Enter or click **Refresh**. You can also open the page with `?host=` as in
+this example.
 
 ```
 http://127.0.0.1:9160/?host=http://127.0.0.1:9181
 ```
 
-Only `http:` and `https:` are accepted; any other value falls back to the default. The page is on a
-different origin from the host, so the host must admit it (below).
+Only `http:` and `https:` are accepted. Any other scheme selects the
+default host. Since the page and host use different origins, the host must
+allow requests from the page’s origin.
 
 ## CORS
 
-`make run` and `make docker-run` set
+`make run` and `make docker-run` allow both loopback names on port 9160
+with this setting.
 
 ```
 RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160
 ```
 
-which admits the page at either loopback spelling of port 9160 and nothing else. If you override `PLAYGROUND_PORT`, set
-`RESTACT_CORS_ALLOW_ORIGIN` to the matching origins yourself (`make run` still presets 9160). Browse the origin you listed. For a host started
-another way, set the variable to the origin the page is served from (see `docs/configuration.md`).
+Only those two origins are allowed. If you change `PLAYGROUND_PORT`, set
+`RESTACT_CORS_ALLOW_ORIGIN` to match the new port yourself. The preset for
+`make run` stays at 9160. If you start the host another way, set the variable
+to the origin you open in your browser (see `docs/configuration.md`).
 
 `scripts/verb-contract-test.sh` pins this preset: a preflight, a deploy and an invoke from the page's origin
 succeed, and an unlisted origin is refused.
@@ -56,4 +71,5 @@ succeed, and an unlisted origin is refused.
   same files at host start.
 - `play.test.mjs`: node tests for the output encoding and the page's behaviour (`make js-test`).
 
-Only the bundle lives in this directory, since `make playground` serves it whole.
+Keep unrelated files out of this directory. `make playground` serves everything
+in it.

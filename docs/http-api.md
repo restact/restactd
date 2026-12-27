@@ -16,15 +16,15 @@ The data and verb API is under `/act`. The host also serves `/healthz`, `/readyz
 document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MCP=1`, and the
 operator routes under `/admin` when their variables are set. It serves no website. Unrouted paths return `404`.
 
-> **Base URL.** Every path in this reference is relative to the server's base URL, which may carry a path prefix (restactd's is empty). Append a path to the base as text, and resolve `Location` (the one on a `202` too) and `service.openapi` against the URL of the request that returned them.
+> **Base URL.** Append each path in this reference to the server's base URL as text. This preserves any path prefix (restactd's prefix is empty). Resolve `Location` (including on a `202` response) and `service.openapi` against the URL of the request that returned them.
 
 > **`curl` + `{id}` patterns.** When a route contains literal braces (bound-verb patterns), pass
 > `-g` (globoff) or URL-encode them as `%7Bid%7D`, or curl mangles the path.
 
 ## Addressing
 
-REST:ACT defines exactly three addressing forms (the grammar is recursive — a verb is itself an
-object with properties):
+You can address an object, a verb on that object, or a property of the verb.
+The same rule applies recursively because a verb is itself an object with properties.
 
 ```text
 /act/<obj>                     the object's data (the "noun")
@@ -42,8 +42,9 @@ A verb's binding determines what `<obj>` looks like:
 
 `/act/docs/:wordCount` is the same route as `/act/docs:wordCount`; the host rewrites it to the second form first, on a request, a deployment's `verb=` and a `calls=` entry alike.
 
-Invocation **resolves up the path hierarchy**: `:ping` on `docs/42` searches `docs/42`, then
-`docs`, then the root, and runs the first match — bound to the original target.
+When you invoke `:ping` on `docs/42`, the host looks for the verb on `docs/42`, then on
+`docs`, then at the root. It runs the first match. The original object remains the target
+even when the host finds the verb on a parent.
 
 **A leading `/` in a name.** A route or an object path written into a message is a name, not a URL, and is written
 with no leading `/`. Given one that begins with `/`, the host reads it as the same name without that `/`, before
@@ -76,10 +77,10 @@ the code of one with `PUT` on its `/code`.
 GET /act/<obj>:<fn>
 ```
 
-Input may come from the request body or the `?input=` query string. A request carrying both is
-refused `400 invalid-input` before the verb runs, whatever the `input` value (even an empty one), so a
-body-derived response never sits under a URL keyed by `?input=`. The same holds for an accessor
-`GET` (`:get`, `:list`) on an object path:
+Send input in the request body or in the `?input=` query string. If you send both, the host
+returns `400 invalid-input` before running the verb, even if `input` is empty. This keeps a cache
+from storing a response based on the body under a URL keyed by `?input=`. The same rule applies
+to an accessor `GET` (`:get`, `:list`) on an object path.
 
 ```sh
 curl -X GET --data-binary 'count a b c'        localhost:8080/act/text:wc      # body
@@ -157,11 +158,14 @@ POST /act/<obj>:<action>
 curl -X POST --data-binary 'echo hello' localhost:8080/act/demo:run
 ```
 
-The response body is the verb's output payload (`200`). Send `Prefer: respond-async` on an action
-`POST` and the host answers `202` with `Location: /operations/{id}` instead (see
-[Async operations](#async-operations); an anonymous caller on a host with authentication configured
-is the exception and gets the synchronous result). A caller can bound what the action writes with
-[`Restact-Write-Scope`](#write-scope-invocation-write-scope), which a function accepts too.
+By default, the host waits for the action to finish and returns the verb's output in the response body (`200`).
+To check the result later, send `Prefer: respond-async` on the action `POST`. The host returns
+`202` with `Location: /operations/{id}`. Follow that URL as described in
+[Async operations](#async-operations). If the host has authentication configured, anonymous callers
+always get the synchronous result.
+
+You can limit what an action or function writes with
+[`Restact-Write-Scope`](#write-scope-invocation-write-scope).
 
 ### HTTP verbs
 
@@ -230,7 +234,7 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
 
 ## Data plane (the noun)
 
-Besides verbs, an object has **data** — its representation. With the `data-plane` feature, a bare object path (no `:verb`) is that representation:
+With the `data-plane` feature, use the object path without a `:verb` suffix to read or write the object's data.
 
 ```sh
 PUT /act/docs/architecture        # store a JSON object of properties; a null member removes one
@@ -555,9 +559,9 @@ neither lists nor calls a `seal` at the mount, and `restact mcp` offers no tool 
 
 ### Object collection (`GET /act`) and queries
 
-`GET /act` lists the **client-addressable objects with stored data** the caller may read — the object
-collection (feature `object-listing`).
-Listing is always ⊆ what the caller could read (ACL-filtered), ordered by path in byte (code-point) order, and paginated:
+`GET /act` lists **client-addressable objects with stored data** (feature `object-listing`).
+The host includes only objects you can read. It sorts them by path in byte (code-point) order
+and returns one page at a time.
 
 ```sh
 GET /act                                  # -> {"objects":[{"path":"docs/architecture","properties":2}, …], "nextPageToken":"…"}
@@ -567,17 +571,17 @@ GET /act?filter=kind=note                 # only objects whose readable `kind` p
 GET /act?readMask=title,kind              # add a "values" map of just these readable properties to each entry
 ```
 
-`nextPageToken` is an opaque, sealed token the server issued for this listing and caller. It is
-bound to the filter and the caller, so pass it back unchanged on the same
-request shape. A `pageToken` the server did not issue for that listing and caller (built by hand,
-altered, from another filter or another subject) answers `400 invalid-input`. An empty `pageToken`
-means the first page. `pageSize` may change between pages.
+To fetch the next page, copy the sealed `nextPageToken` value unchanged into the next request's
+`pageToken`. Keep the same caller, filter and path prefix. If you make up a token, change it, or reuse one from
+another filter or subject, the host returns `400 invalid-input`. An empty `pageToken` selects
+the first page. You can change `pageSize` between pages.
 
-A page may hold fewer objects than `pageSize`, or none, and still carry a `nextPageToken`. Go on until
-a response has no `nextPageToken`; a short page does not mean the listing has ended. A page ends at
-`pageSize`, when the values it returns reach 64 MiB, or when the server has examined 10,000 objects or
-made about 20,000 ancestor reads for it, and when the time a page has for
-[site checks](building-applications.md#site-checks), 2,000 ms plus the site's extra time, runs out. A listing still running past the request's deadline
+A page can contain fewer objects than `pageSize`, or even be empty, and still include a `nextPageToken`.
+**Stop only when the response omits `nextPageToken`.**
+
+A page ends when it reaches `pageSize` or 64 MiB of returned values, or when the server examines
+10,000 objects or makes about 20,000 ancestor reads. A page also ends when it runs out of time for
+[site checks](building-applications.md#site-checks) (2,000 ms plus the site's extra time). A listing still running past the request's deadline
 (`RESTACT_REQUEST_TIMEOUT_MS`) answers `504` `timeout` and returns no partial page.
 
 `prefix` (feature `object-listing-prefix`) keeps only the objects whose path starts with the given
@@ -860,7 +864,9 @@ Python source over 65,536 bytes with no `fuel` says so in its `warnings`; those 
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries. Absent, a script verb (`lang=text/javascript` or `text/x-python`) answers `application/json`, the type its runner returns for an object or array, and a wasm component answers `application/octet-stream`. A verb that returns text sets `produces=text/plain`. A redeploy that leaves it out goes back to the default. A code replacement or a rollback keeps a declared type, and an undeclared one follows the language of the new code. It must be exactly one ASCII media type of at most 256 bytes, parameters included
-(optional parameters allowed, no comma list): anything else is `400 invalid-input`. **Capability grants.** A verb holds a gated capability when its code declares it and its deployment
+(optional parameters allowed, no comma list): anything else is `400 invalid-input`.
+
+**Capability grants.** A verb holds a gated capability when its code declares it and its deployment
 grants it. A component declares a capability by importing its interface; a JavaScript or Python verb
 declares every capability the shared runner imports. The grant flags `object`, `compose`, `event`,
 `llm` and `webhook` each take exactly `allow` or `deny`; any other value is `400 invalid-input`
@@ -1123,6 +1129,9 @@ value that is not visible ASCII is `400`, never ignored.
 Without the token,
 only `PUT …/code` honours `If-Match`.
 
+Choose the example you need. **The DELETE command removes the verb.** The policy examples
+after it assume the verb is still deployed.
+
 ```sh
 curl localhost:8080/act/docs:summarize/meta
 curl -i -X OPTIONS localhost:8080/act/docs:summarize/code     # the Allow set for this property
@@ -1267,7 +1276,7 @@ learn it from `OPTIONS` (the `Allow` header) and the discovery manifest, never b
 
 ## Discovery
 
-Clients never assume a feature; they ask.
+Check the discovery manifest for supported features. Send an OPTIONS request to a verb or property to see which methods it accepts.
 
 ```sh
 GET /.well-known/restact          # the discovery manifest
@@ -1417,7 +1426,18 @@ Some frames run with authority that the request that reached them did not bring:
 
 The details are fixed sentences that name no route or principal, and the answer is the same for every caller, the owner included. A composed verb may catch the refusal; a request that passes it up gets the host's status. The owner ends a refusal by writing the code again with their own credential: a new `POST /act/modules`, `PUT :verb/code` with the same bytes (`GET :verb/code` returns them), or a rollback. A policy or props write, a delegated write and an operator reown do not. A call made directly, as its caller, is not affected, so a write-share holder's replacement still runs for the callers who choose it.
 
-The detail says which condition applies and how long it lasts, not which verb it is. To find the verb, look at the verbs the request reaches. A verb the owner owns that shows `ownedByCaller` `false` in discovery is one sign that the owner did not write all of its latest save; discovery has no owner filter, and `false` also shows on other principals' verbs. `GET <route>/history` shows `deployedBy` and `deployedVia` for each save. Neither sign is complete: a verb reowned to its writer, and an agent that saves unchanged bytes again, show neither. So when in doubt, the owner saves again, with their own credential, each verb they own that the request reaches. Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it the owner's authority.
+The error detail explains the condition and how long it lasts. To identify the affected verb,
+check each verb the request reaches. If you own a verb and discovery shows `ownedByCaller` as
+`false`, someone else may have written part of its current definition. Discovery has no owner filter,
+so you also see `false` for other principals' verbs. `GET <route>/history` shows `deployedBy` and
+`deployedVia` for each save. Both checks can miss a verb transferred to its writer or an agent
+saving unchanged bytes again.
+
+**Before saving, check who owns the verb at each exact route.** Saving records the owner the route
+reaches now. If another principal deployed a verb at a more specific route, that verb shadows the one
+you intended to call. Saving would lend it your authority. If you find a shadow, correct the route first.
+If you're still unsure who last saved the code after those checks, save each verb you own in the
+call chain again with your own credential.
 
 A lent frame also starts such a verb only when it reaches an owner the lender chose. The verb's owner must be the principal whose authority is lent, or the owner that the calling verb recorded for the exact call when its own owner last wrote its code or declarations. Saving a verb records, for each exact route in its `calls`, the owner of the definition that route reaches at that moment; a `*:<verb>` pattern, a route that reaches nothing yet, and any call a native verb makes record none. A schedule or subscription records the owner of its target the same way when it is created. So a pattern that lands on another principal's verb, or an object's owner who defines a more specific verb at a route the caller declared, is refused with `503` `unavailable`, no `Retry-After` and a fixed detail that names no route or principal. A verb that runs as its owner is not refused, since it runs with its own owner's authority and carries nothing of the lender's. The calling verb's owner ends the refusal at an exact route by choosing the verb it reaches, which is writing the calling verb again (a new `POST /act/modules`, `PUT :verb/code` or a rollback) after checking who owns that verb, or by changing the route so that it stops reaching it; a write records whatever owner the route reaches then; a policy, props or reown write keeps what was recorded. A verb saved by an older host records nothing, so it refuses other principals' verbs until it is written again. A registration is deleted and created again. The calling verb's owner first finds who owns the verb the route reaches. If it is a verb another principal deployed at a more specific route (a shadow), naming it in the declared `calls` would lend it the owner's authority, so the fix is the route, not the calls. Only when the owner chose that other principal's verb is the fix to save the calling verb again with the callee named exactly in its `calls`, since a `*:<verb>` pattern records no owner. The refusal is checked after `execute`, so a caller who may not run the verb learns nothing from it.
 
@@ -1596,15 +1616,23 @@ need the `verb-conditional-requests` feature (see [Verb properties](#verb-proper
 
 ### Idempotency
 
-For retry-safe actions, send an `Idempotency-Key` header of at most 255 bytes made only of printable ASCII
-and sent once; any other one (longer, with another character, or repeated) is `400` `invalid-input` naming the header, for every caller (an anonymous one
-included) and with `Prefer: respond-async` too, and nothing is claimed, started or run. A repeat by the same authenticated caller on
-the same route replays the first result with its Content-Type, whatever the body. Both modes share the key: a result settled
-synchronously replays to a `respond-async` request and the stored `202` replays to a synchronous one. While the first request is still running,
-a repeat answers `409` `request-in-flight` with `Retry-After: 1`. Only the host raises that code (a verb cannot return it), so it is safe to repeat the
-request with the same key, no sooner than `Retry-After`. A `409` `conflict` for a key is
-another condition: do not simply repeat the request, but first find out what happened to the earlier one. On PostgreSQL a
-key whose first request recorded no outcome (the node stopped, a database write that settles or releases the key failed,
+To avoid running an action twice if a connection drops, authenticate and send one
+`Idempotency-Key` header with the first request and each retry. Use the same key each time, at most 255 bytes
+of printable ASCII. A longer value, any other character or a repeated header causes `400` `invalid-input`
+naming the header. The host checks this even for anonymous callers and requests with `Prefer: respond-async`.
+If validation fails, it claims no key and starts no work.
+
+When the same authenticated caller reuses the key on the same route, the host replays the stored
+result with its Content-Type, **even if the request body changed**. Both modes share the key.
+A `respond-async` request can replay a synchronous result, and a synchronous request can replay a stored `202`.
+
+If the host refuses a retry because of the key, check the error code before trying again.
+
+- `409` `request-in-flight` with `Retry-After: 1` means the first request may still be running. Only the host can
+  return this code. You can safely retry with the same key after waiting at least as long as `Retry-After` specifies.
+- `409` `conflict` means you need to find out what happened to the earlier request before retrying.
+
+On PostgreSQL a key whose first request recorded no outcome (the node stopped, a database write that settles or releases the key failed,
 or the reply to the claim was lost) answers `request-in-flight` only while a live request could still hold it. After
 that, about three minutes at the default settings, it answers `409` `conflict` with no `Retry-After`, saying that the
 first request recorded no outcome and may still be running, and the action is not run again under that key until
@@ -1857,10 +1885,8 @@ wipes or a reconcile reads the store.
 
 ### Operator ownership recovery (`POST /admin/reown`)
 
-Ownership is fixed, so
-nothing an owner has can change hands by an ordinary write. If an owner leaves, their verbs and
-roots would freeze; this route recovers them. It moves the verbs and objects that one subject
-owns, under one path, to another subject.
+If an owner leaves, use this route to transfer their verbs and objects under a given path to another
+subject. Ordinary writes cannot transfer ownership.
 
 **OFF by default.** Enable with `RESTACT_ADMIN_REOWN=<sub:…,sub:…>`: `sub:` matchers only, none of
 them `sub:anonymous`, and authentication must be configured. Anything else leaves the route off and

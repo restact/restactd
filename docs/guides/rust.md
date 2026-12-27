@@ -2,17 +2,20 @@
 
 Build a verb as a WebAssembly component with the `restact-sdk` crate, upload the `.wasm` file, and call it over HTTP. Compiled verbs run without an interpreter, accept and return binary payloads, and can read binary object values.
 
-This guide builds two verbs: a function that turns text into a URL slug, and an action that counts hits on an object. It then shows composition.
+Start by turning text into a URL slug. Then build an action that counts hits
+on an object and try calling one verb from another.
 
 ## Prerequisites
 
 - A [restactd checkout](https://github.com/restact/restactd). The examples use its `sdk/rust` directory as a local Cargo dependency. Replace `/path/to/restactd` with your checkout’s path.
 - Rust 1.88 or newer with the `wasm32-wasip2` target: `rustup target add wasm32-wasip2`. The repository's [Install](../start/install.md) page covers the pinned toolchain.
-- A running restactd (`localhost:8080` below).
+- A running restactd (`localhost:8080` below) and curl. The examples assume a
+  local server without authentication.
 
 ## A function: slugify text
 
-1. Create a library crate. The verb is a `cdylib`, and the SDK is the only dependency.
+1. In a new directory, create the Cargo.toml file below and a src directory.
+   The verb is a `cdylib`, and the SDK is its only dependency.
 
    ```toml
    # Cargo.toml
@@ -62,7 +65,9 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
 
    `Payload` is a `Vec<u8>`. The input and output are raw bytes, so a verb can handle any media type; this one treats them as UTF-8 text.
 
-3. Build with plain cargo. The `wasm32-wasip2` target produces a component directly, so `cargo-component` is not needed.
+3. From the directory containing the new manifest, build with Cargo.
+   The `wasm32-wasip2` target produces a component directly, so you can
+   skip `cargo-component`.
 
    ```sh
    cargo build --release --target wasm32-wasip2
@@ -100,7 +105,13 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
    {"detail":"send some text to slugify","restact_code":"invalid-input","restact_verb":":slug","status":422,"title":"Unprocessable Entity","type":"about:blank"}
    ```
 
-What just happened: the SDK exported your `Verb` as the `rest-act:plugin` component interface. The host read the component's imports at upload and granted exactly those capabilities, nothing more. `Error::not_found(...)` maps to `404`. Reserved codes keep their statuses (`forbidden` is `403`, `conflict` is `409`), and any other code you pass to `Error::new(code, message)` surfaces as `422`.
+The SDK exports your `Verb` through the `rest-act:plugin` component interface.
+At upload, the host reads the component’s imports to determine which
+capabilities it can use.
+
+The host maps `Error::not_found(...)` to `404`. Reserved codes keep their
+statuses (`forbidden` is `403`, `conflict` is `409`). Other codes passed to
+`Error::new(code, message)` return `422`.
 
 ## Choose capabilities with Cargo features
 
@@ -120,12 +131,17 @@ Keep the verb crate a leaf in its dependency graph. Cargo unifies features acros
 
 ## An action with object data
 
-Enable the `object` feature and bind the verb to an object route:
+Create a second library crate using the manifest from step 1. Change the
+package name to "hits" so the build produces hits.wasm. Replace the
+dependencies section with the one below to enable the `object` feature.
 
 ```toml
 [dependencies]
 restact-sdk = { path = "/path/to/restactd/sdk/rust", features = ["object"] }
 ```
+
+Save the following code as src/lib.rs in the new crate. Repeat the build
+command from step 3 there before uploading the component.
 
 <!-- verb-crate: object -->
 ```rust
@@ -167,11 +183,37 @@ pages/about: 2 hits, last by anonymous
 {"hits":2,"last":"anonymous"}
 ```
 
-With authentication configured, `last` holds the caller's subject as a verb reads it: an opaque pairwise identifier by default (`caller::subject_kind()` returns `caller::SubjectForm::Pairwise`, or `Real` on a host that discloses). To store the caller's real subject, call `object::set_subject(name)` or `object::set_subject_at(path, name)`; an anonymous caller is refused, and so is a caller whose credential lacks the `identity:disclose` scope on a host with pairwise subjects. Both need a host that advertises `object-set-subject`, and `caller::subject_kind` needs `identity-subject-kind`; a verb built against an older SDK has no way to call them. The `object` module also has `get_at`, `set_at`, `set_at_if`, `remove`, `remove_at`, `delete` and `delete_at` (host feature `object-delete`), `shape`, `shape_at`, `query` and `path`, `get_bytes` for binary values, `set_bytes` and `set_bytes_at` to write them, and `remove_bytes` and `remove_bytes_at` to remove them (they need the host feature `object-binary-write`); see [Store and query object data](object-data.md). Reads and writes are checked against the caller's permissions, and `object::set` fails with `forbidden` where the caller could not write.
+With authentication, `last` holds the subject the verb sees. By default this
+is an opaque pairwise identifier. `caller::subject_kind()` returns
+`caller::SubjectForm::Pairwise`, or `Real` on hosts that disclose identities.
+
+To store the caller’s real subject, use `object::set_subject(name)` or
+`object::set_subject_at(path, name)`. Anonymous callers can’t do this. On a
+pairwise host, a caller outside the verb owner’s chain needs the
+`identity:disclose` scope. Both methods require `object-set-subject`, and
+`caller::subject_kind` requires `identity-subject-kind`. Upgrade older SDKs
+to use these methods.
+
+The `object` module also supports these operations.
+
+- Read and update other objects with `get_at`, `set_at` and `set_at_if`.
+- Remove properties with `remove` or `remove_at`, or delete objects with
+  `delete` or `delete_at` (host feature `object-delete`).
+- Inspect objects with `shape`, `shape_at`, `query` and `path`.
+- Read binary data with `get_bytes`. Write it with `set_bytes` or
+  `set_bytes_at`, and remove it with `remove_bytes` or `remove_bytes_at`.
+  Binary writes and removals require `object-binary-write`.
+
+See [Store and query object data](object-data.md). In this example, the host
+checks reads and writes against the caller’s permissions. `object::set` fails
+with `forbidden` if the caller can’t write the property.
 
 ## Compose another verb
 
-With the `compose` feature, `restact_sdk::compose(route, input)` runs another verb. The repository ships a pair you can deploy as-is: `examples/word-count-sdk` (a function) and `examples/summarize-sdk` (an action that calls it).
+With the `compose` feature, `restact_sdk::compose(route, input)` runs another
+verb. The repository includes `examples/word-count-sdk` (a function) and
+`examples/summarize-sdk` (the action below, which calls it). Run the shell
+commands from the root of the restactd checkout.
 
 <!-- verb-crate: compose -->
 ```rust

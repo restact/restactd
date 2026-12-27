@@ -1,20 +1,17 @@
 # REST:ACT — visual identity
 
-This is the identity for restact.org and the protocol's own surfaces: the README, the docs and the
-draft's site. The SVG assets are in [`docs/images/`](../images/). This page records the rules, the
-reasons for them, and the numbers.
+Use this guide for restact.org, the protocol README, the documentation and the draft site.
+The SVG files are in [`docs/images/`](../images/). Section 8 lists which asset to use for each background and size.
 
 ## 1. The name
 
-- Written **REST:ACT**: capitals, one colon, no spaces. Not `REST/ACT` (the previous spelling),
-  `/REST:ACT`, `Rest:Act` or `RestAct`.
-- **The colon is the protocol.** It is the one character REST:ACT adds to a URL — draft §5.1,
-  `segment = name [ ":" verb ]` — so the name reads the way a request does: the noun, the joint,
-  the verb.
-- **A name, not a path.** There is no leading slash. A leading slash weighed the name to the left,
-  read as a chat slash-command at the start of a sentence, and would have claimed to be a path in
-  which `ACT` is not a legal verb (§5.1: a verb starts a–z). Without it the name makes no grammar
-  claim, and it is spelled the same in the logo and in prose.
+- Write **REST:ACT** in capitals with one colon and no spaces. Avoid `REST/ACT` (the previous
+  spelling), `/REST:ACT`, `Rest:Act` and `RestAct`.
+- **The colon separates the noun from the verb.** The name follows the same pattern as a
+  request in draft §5.1, `segment = name [ ":" verb ]`.
+- **Omit the leading slash** in both the logo and prose. It makes the logo look heavier on the
+  left and can look like a chat command at the start of a sentence. It would also suggest a URL
+  path where `ACT` is invalid because a verb must start with a lowercase letter from a to z (§5.1).
 - **One name.** Presentation verbs are an optional extension of REST:ACT and carry no name of
   their own: they are "REST:ACT presentation verbs", never `REST:VIEW`.
 - **Machine names carry no punctuation:** `restact`, `restact.org`, `draft-byrd-restact-protocol`.
@@ -23,8 +20,8 @@ reasons for them, and the numbers.
 
 ## 2. The mark
 
-**A plane of four tiles. The two on the vertical axis have risen into a colon, lit; their places
-stay on the plane as dashed outlines.**
+Start with four tiles on a plane. Raise the two on the vertical axis and light them to form a
+colon. Dashed outlines show their original positions.
 
 - The plane is REST: objects with addresses and data. The lit colon is ACT: verbs rising out of the
   data. The data never moves; its place is held while the verb runs.
@@ -44,9 +41,9 @@ stay on the plane as dashed outlines.**
 **Light scheme:** tiles `#ffffff` with a `#b3bfc8` hairline, places `#8a97a1`, slab top
 `#2fb3a6`, walls `#138a7f` / `#0c6d64`.
 
-**Sizes.** The full mark is used from 40 px up (at 40 px the dashes take a heavier stroke). Below
-40 px use the **favicon cut**: a slate ground tile, no hairlines and no dashed places, with the
-colon opened to 15u/11u so the gap survives at 16 px.
+Use the full mark at 40 px and above. At 40 px, give the dashes a heavier stroke. Below 40 px,
+use the **favicon cut** on a slate tile. Omit the hairlines and dashed outlines. The wider colon
+spacing (15u/11u) keeps the gap visible at 16 px.
 
 **Never:** a lit plane tile; more than two risen tiles; a second colour on the tiles; the colon
 moved off the vertical axis or tilted; sharp corners; dashed places on the favicon.
@@ -103,7 +100,7 @@ on the light ground, under the 4.5 : 1 floor for body text.
 
 ## 6. Motion
 
-One movement, and no others.
+The tiles rising to form the colon are the only animated part of the identity.
 
 - **The rise.** When a verb is invoked or deployed, the back tile rises from its place first and
   the front tile follows 60 ms later: 420 ms, `cubic-bezier(0.2, 0.8, 0.2, 1)`, then both settle.
@@ -112,8 +109,8 @@ One movement, and no others.
 
 ## 7. Voice
 
-Plain and exact. Use the protocol's own nouns (verb, function, action, object), say what the
-system does, and assume the reader is an engineer.
+Write for engineers. Say what the system does and use the same terms as the protocol (verb,
+function, action, object).
 
 | Say | Don't |
 |---|---|

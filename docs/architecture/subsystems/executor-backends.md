@@ -40,8 +40,8 @@ sources:
 
 # Executor and store backends
 
-`host/src/executors.rs` defines the `Executor` trait — the seam between the HTTP planes and
-execution. Two implementations exist, and **every observable behavior must hold on both**:
+In `host/src/executors.rs`, the `Executor` trait connects HTTP handlers to verb execution. Both
+implementations must give clients the same observable behavior.
 
 - **In-process** — `WasmtimeExecutor` (see `restact-execution-engine`).
 - **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.
@@ -215,17 +215,23 @@ implementations, so it has the same bound.
 
 ## Blob reference counting and reclamation (ADR-0151)
 
-Binary object values are deleted when nothing references them. The `Store` trait carries the pieces:
-`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores, and replaces stored bytes that fail their hash check; `put_blob` stays the
-code path and marks the blob as code), `repair_code_blob(sha, bytes)` (replaces stored bytes that fail their hash check, on a
-redeploy of the same code and when a runner is registered; `put_blob` never checks what is stored), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
-and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
-on Mem and PostgreSQL) and `discard_writer_temp(pid)` (the Fs removal of a dead worker's half-written
-files). A pin is `(scope, tree)`: the process scope, or in an isolation
-worker the `WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree
-pinned anything. After it reaps the worker the parent releases the worker's whole scope on every exit class,
-because a killed worker cannot report what it wrote, and removes the worker's temp files after an exit
-that could have cut a write short (a kill, a signal death or a failed exit).
+The store deletes binary object values when nothing references them. The `Store` trait
+separates writes, repairs and cleanup.
+
+- `put_data_blob(sha, bytes, pin)` pins the blob before writing and replaces stored bytes that
+  fail their hash check. For code, `put_blob` marks the blob as code.
+- `repair_code_blob(sha, bytes)` replaces stored bytes that fail their hash check when the same
+  code is redeployed or a runner is registered. The ordinary `put_blob` never checks the stored bytes.
+- `release_blob_pins(scope, tree)` releases pins. The repair and test method `recount_blob_refs()`
+  has no production caller.
+- `reclaim_unreferenced_blobs()` runs at filesystem startup and does nothing on Mem or PostgreSQL.
+- `discard_writer_temp(pid)` removes a dead worker's half-written files on the filesystem store.
+
+A pin identifies a `(scope, tree)` pair. The scope belongs to the process or, for an isolated
+worker, comes from the parent's `WireRequest.blob_scope`. If the tree pinned anything,
+`run_tree` releases its pins on drop. A killed worker cannot report what it wrote, so the parent
+releases the worker's entire scope after reaping it, regardless of how it exited. If a kill,
+signal or failed exit could have interrupted a write, the parent also removes the temporary files.
 
 - **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
   both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims
@@ -248,7 +254,7 @@ that could have cut a write short (a kill, a signal death or a failed exit).
   unpinned blob nothing visits again.
 - **Mem:** a `blob_meta` map under its mutex.
 
-Every `Store` wrapper must forward the five methods; the trait has no defaults for them.
+Every `Store` wrapper must forward the five methods that lack trait defaults.
 
 **Children listing.** `Store::object_children(parent, after, limit)` lists one object's direct children in byte
 order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; PostgreSQL uses the partial index

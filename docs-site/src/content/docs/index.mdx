@@ -3,46 +3,67 @@ title: restactd documentation
 description: Let people and their agents add features to a running site. Learn to write verbs, control access and operate the Rust reference server for REST:ACT.
 hero:
   title: restactd
-  tagline: Let people and their agents add features to your site while it runs.
+  tagline: The Rust server for REST:ACT. Let people add features to your site while it’s running.
   actions:
     - text: Quickstart
       link: /start/quickstart/
       icon: right-arrow
-    - text: Read the concepts
+    - text: How it works
       link: /concepts/overview/
       variant: minimal
 ---
 
 import { Card, CardGrid } from '@astrojs/starlight/components';
 
-Which books in the club’s library have 300 pages or fewer? A member can write
-a filter or ask an AI agent to draft it. Save it as a **verb**, a small program
-on the library, and anyone with access can bookmark
-`/act/library:shortlist?input=300`. The link keeps working as the collection grows.
+restactd is the reference server for REST:ACT, an open HTTP protocol.
+You choose who can upload a program, called a **verb**, and what it can do.
+The server runs uploaded code in a WebAssembly sandbox with limits on compute,
+time and memory. It’s [pre-1.0](/project/status/). The [introduction](/start/introduction/)
+explains when to use it.
 
-restactd is the main reference implementation of REST:ACT. This Rust server runs
-uploaded code in a WebAssembly sandbox with limits on compute, time and memory.
-It’s [pre-1.0](/project/status/). Read the [introduction](/start/introduction/)
-to decide whether it fits your project.
+## Try a verb
+
+Your book club has two weeks until the next meeting. Which books have 300 pages
+or fewer? Write a filter or ask an agent to draft one. Once you save it on
+the library, anyone with access can open `/act/library:shortlist?input=300`.
+The same link picks up new books and changes to the filter.
 
 <CardGrid>
-  <Card title="Build the shortlist" icon="rocket">
-    [Install restactd](/start/install/) and [try the book club example](/start/quickstart/). Already have the filter? [Save the club’s pick](/start/quickstart/#save-the-clubs-pick).
+  <Card title="Start the book club example" icon="rocket">
+    [Install restactd](/start/install/) and [build the shortlist](/start/quickstart/).
+    If you’ve finished the README, keep the server running and [save the club’s pick](/start/quickstart/#save-the-clubs-pick).
   </Card>
+  <Card title="Use the same filter elsewhere" icon="open-book">
+    [Call a verb from a browser](/guides/browser-apps/) or [let an agent use it](/guides/agent-walkthrough/).
+    See [why two readers can get different results](/guides/caller-walkthrough/).
+  </Card>
+</CardGrid>
+
+## Build and run an app
+
+<CardGrid>
   <Card title="Write a verb" icon="pencil">
-    [Read and update objects](/guides/object-data/) in [JavaScript](/guides/javascript/), [Python](/guides/python/) or [Rust](/guides/rust/). [Coming from Express, FastAPI or Workers?](/start/coming-from-frameworks/)
-  </Card>
-  <Card title="Share a feature" icon="open-book">
-    [Call a verb from a browser app](/guides/browser-apps/), [give an agent a tool](/guides/agent-walkthrough/) or [see two readers get different answers](/guides/caller-walkthrough/).
+    Choose [JavaScript](/guides/javascript/), [Python](/guides/python/) or [Rust](/guides/rust/).
+    Learn to [read and update objects](/guides/object-data/) or [compare verbs with request handlers](/start/coming-from-frameworks/).
   </Card>
   <Card title="Run a server" icon="setting">
-    [Run with Docker](/operate/docker/) and [choose a store](/operate/storage/). Review the [security model](/architecture/security-model/), [limits](/project/limits/) and [production checklist](/operate/production/).
+    [Start with Docker](/operate/docker/) and [choose a store](/operate/storage/).
+    Before accepting uploads, review the [security model](/architecture/security-model/),
+    [limits](/project/limits/) and [production checklist](/operate/production/).
   </Card>
+</CardGrid>
+
+## Reference and development
+
+<CardGrid>
   <Card title="Look up a detail" icon="list-format">
-    Find an [HTTP route](/reference/http-api/), [CLI flag](/reference/cli/), [server setting](/reference/configuration/) or [error code](/reference/errors/).
-    Check [feature flags](/reference/features/), the [WIT contract](/reference/wit/) and [conformance tests](/reference/conformance/).
+    Find an [HTTP route](/reference/http-api/), [CLI flag](/reference/cli/),
+    [server setting](/reference/configuration/) or [error code](/reference/errors/).
+    Check [feature flags](/reference/features/), [WIT interfaces](/reference/wit/) and [conformance tests](/reference/conformance/).
   </Card>
   <Card title="Explore the implementation" icon="puzzle">
-    [Follow a request](/architecture/request-lifecycle/), [browse the architecture](/architecture/overview/), [contribute](/project/contributing/) or [report a vulnerability](/architecture/security-model/#reporting-a-vulnerability).
+    [Follow a request](/architecture/request-lifecycle/) through the server or
+    [browse the architecture](/architecture/overview/). Learn how to
+    [contribute](/project/contributing/) or [report a vulnerability](/architecture/security-model/#reporting-a-vulnerability).
   </Card>
 </CardGrid>

@@ -1,12 +1,12 @@
 # Stability and versioning
 
-restactd is pre-1.0. This page says which parts you can build on and which can still change. [Status and roadmap](status.md) gives the short version.
+restactd is pre-1.0. Before upgrading, check compatibility for your compiled verbs and back up your data. See [Status and roadmap](status.md) for the release plan.
 
 ## What does not break
 
 ### Compiled verbs
 
-The WIT package `rest-act:plugin@0.1.0` freezes at outside adoption: the first release that is not a release candidate (a tag with no `-rc`), or earlier if a maintainer declares it. A public release candidate does not freeze it, and its release notes say the interface may still change. From the freeze on, an existing declaration is never removed or changed. A new capability arrives as an addition in the same package, and the host binds the superset of every world, so a verb compiled today keeps linking on a later host. The guarantee runs one way. A verb that imports a newer interface will not link on an older host, so check the feature token first. The rules are on the [WIT interfaces](../reference/wit.md#stability) page.
+The WIT package `rest-act:plugin@0.1.0` freezes at outside adoption: the first release that is not a release candidate (a tag with no `-rc`), or earlier if a maintainer declares it. A public release candidate does not freeze it, and its release notes say the interface may still change. From the freeze on, an existing declaration is never removed or changed. A new capability arrives as an addition in the same package, and the host binds the superset of every world, so a verb compiled against the frozen package keeps linking on a later host. The guarantee runs one way. A verb that imports a newer interface will not link on an older host, so check the feature token first. The rules are on the [WIT interfaces](../reference/wit.md#stability) page.
 
 ### Discovery
 

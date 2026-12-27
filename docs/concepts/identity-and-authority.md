@@ -95,11 +95,11 @@ A verb that runs as its caller can use the caller's permissions. On a host where
 - it is a seeded verb and `seeded` is on the list; or
 - it holds none of `object`, `compose`, `event` and `llm`.
 
-Otherwise the host answers `403` and runs nothing of it, also when another verb calls it. Discovery leaves such a verb out for Alice. Native verbs, verbs that run as their owner, the root of a lifecycle hook and calls without a credential are not affected. Below a verb that runs as its owner, a hook or a firing, the author must be the person whose authority is lent or on the list, and the [lent authority](#lent-authority) checks apply too.
+If none of these conditions holds, the host returns `403` before the verb starts, even when another verb calls it. Alice won't see that verb in discovery. Native verbs, verbs that run as their owner, the root of a lifecycle hook and calls without a credential are not affected. Below a verb that runs as its owner, a hook or a firing, the author must be the person whose authority is lent or on the list, and the [lent authority](#lent-authority) checks apply too.
 
 When someone else edits a trusted author's verb, or an operator moves it to a new owner, its owner saves the code again to make it available to others.
 
-The setting limits permissions, not data that callers hand over. A verb from an author you do not trust still receives the input you send it, so do not send it secrets. All code of a listed account is trusted.
+The server trusts all code from a listed account. A verb from an untrusted author that passes these checks still receives the input you supply. Keep secrets out of that input.
 
 ### What a verb can learn
 
@@ -160,7 +160,7 @@ On a host shared by several tenants this means a child path under another princi
 - Set `RESTACT_CREATION_ALLOW` to limit which accounts may create an object where no anchor governs, for example `role:editor,sub:ops-1`. Below an anchor the anchor's `write` policy decides instead, and with `RESTACT_POLICY_INHERITANCE` off the list decides every creation. A verb that runs as its caller is judged as the caller, and a delegated agent as the person it acts for. A `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing carry only a subject, so a role, group, scope or claim entry does not admit them: list the owner with `sub:` (or use `public`). Startup seeds and the usage rows of an llm budget are exempt.
 - Use ids that cannot be guessed where a path would otherwise be predictable.
 
-A dedicated permission to create beneath an object, granted by the object's owner, is planned. Until it exists, the steps above are the way to control who may create where. See [Configuration](../configuration.md) for both variables.
+The project plans to let object owners grant a separate permission to create child objects. Until then, use the settings above to control who can create objects at each path. See [Configuration](../configuration.md) for details.
 
 ## Anonymous callers
 

@@ -4,9 +4,10 @@ An agent can use the same function you call with curl. The [`restact mcp` bridge
 reads the server's discovery document and offers verbs as tools through the
 Model Context Protocol (MCP).
 
-Try the [book club's shortlist](#ask-an-agent-for-the-shortlist) if you have it
-running. For a standalone example, [build a counter](#1-deploy-a-verb-bound-to-objects)
-and let an agent change it.
+If you finished the quickstart, try the [book club's shortlist](#ask-an-agent-for-the-shortlist).
+You can make the call from a terminal without installing an MCP client.
+To have an agent change an object, [build a counter](#1-deploy-a-verb-bound-to-objects).
+The counter works on a fresh server too.
 
 ## Before you start
 
@@ -86,7 +87,8 @@ deployed counters/{id}:bump
 
 ## 2. See it as a tool
 
-Send the bridge a `tools/list` request and look for the counter in the response.
+Send the bridge a `tools/list` request. The last command filters the response
+so you can see the tool name your agent will use.
 
 ```sh
 printf '%s\n' \
@@ -132,7 +134,8 @@ Ask your agent to use the tools.
 
 > Call the counters bump verb on counters/a twice, then read counters/a.
 
-Starting with a fresh counter, expect these results.
+A fresh counter starts at zero. If you repeat the prompt, the agent adds two
+to the stored value each time.
 
 ```text
 counters_-id-__bump   {"__path":"counters/a"}    →  {"n":1}
@@ -176,4 +179,5 @@ On this open local server the calls are anonymous. With a bearer token the
 bridge also [limits writes by other people's actions](ai-agents.md#2-use-the-restact-mcp-bridge).
 Read [Add authentication](authentication.md) before sharing a server.
 
-When you're done, Ctrl-C in the server terminal clears the in-memory store.
+When you're done, press Ctrl-C in the server terminal. Stopping the server
+clears the in-memory store, including any books from the quickstart.

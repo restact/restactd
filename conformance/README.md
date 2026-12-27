@@ -1,17 +1,22 @@
 # Conformance suite
 
-`restact-conformance` — a black-box runner that drives *any* REST:ACT server over HTTP and asserts
-spec behavior. It is the executable definition of "compliant" and doubles as the reference host's
-integration tests.
+Use `restact-conformance` to check how a REST:ACT server responds to HTTP requests.
+It works with any implementation and also runs as the reference host's integration
+suite. Each result identifies the rule it tests.
+
+**Use a test server.** The suite deploys verbs, writes objects and leaves some of
+them behind. The Run section covers both a local checkout and a server you already
+have running.
 
 ## How it works
 
-1. Fetches the server's `/.well-known/restact` discovery document.
-2. Asserts the **mandatory core** (every conformant server), then each **optional feature the server
-   advertises** — unadvertised features are SKIPPED, not failed. This is the draft's "small core +
-   advertised optional features" model ([ADR-0015](https://github.com/restact/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
-3. Reports per-check `PASS`/`FAIL`/`WARN` (a `SHOULD`)/`SKIP` with a label naming the specification
-   document and section that define the behavior, and exits non-zero on any failure.
+1. The runner reads the server's `/.well-known/restact` discovery document.
+2. It checks the mandatory core and the optional features the server advertises.
+   By default, it skips checks for unadvertised features
+   ([ADR-0015](https://github.com/restact/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
+3. It reports `PASS`, `FAIL`, `WARN` (a `SHOULD` recommendation) or `SKIP` for each check.
+   Any failure gives the run a nonzero exit code. Read the reason for each skip.
+   Even an advertised feature can go untested if a fixture or token is missing.
 
 Each check has an id and a label of the form `<document> §<section>`. The document is one of `core`,
 `objects`, `events`, `delegation`, `connectors`, `presentation`, `http-verbs` or `mcp` (the split drafts,
@@ -28,23 +33,28 @@ extension and carry `OPT/` include `OPT/EVENT-PURE-PUBLISH`, `OPT/OBJBIND-TOKEN`
 
 ## Base URL with a path prefix
 
-When `RESTACT_BASE_URL` has a non-empty path (a server mounted under a prefix such as `/restact`), four core
-checks run: `CORE/BASE-01` (discovery at the base is a discovery document), `CORE/BASE-02` (the `Location` of an async 202, `service.openapi`, and the `$links` and `$verbs` of an object the run writes each resolve, per RFC 3986, to a URL with the base's origin and path prefix),
-`CORE/BASE-03` (no discovery `route` carries the prefix) and `CORE/BASE-04` (verb output carries a strict
-Content-Security-Policy). At a root base URL they are not recorded, so the report is unchanged.
+If `RESTACT_BASE_URL` includes a path such as `/restact`, the runner adds four
+checks. It omits them from the report when the server runs at the root.
+
+- `CORE/BASE-01` checks that discovery works at the base URL.
+- `CORE/BASE-02` resolves the `Location` of an async 202, `service.openapi` and the
+  `$links` and `$verbs` of an object the runner writes. Under RFC 3986, each URL
+  must keep the base's origin and path prefix.
+- `CORE/BASE-03` checks that no discovery `route` includes the prefix.
+- `CORE/BASE-04` checks for a strict Content-Security-Policy on verb output.
 
 ## Profiles
 
-`restact-conformance --profile core` runs only the checks whose defining document is `core`, which
-is the definition of passing the core. The profile differs from a full run in these ways:
+Use `restact-conformance --profile core` to run just the checks defined by `core`.
 
-- Checks defined by an extension document (`objects`, `events`, `delegation`, ...) are not run and
-  not listed.
-- Each core token (`query-input`, the "Core tokens" table of the feature-tokens registry) must be
-  advertised. A server that omits one fails the run, and a check gated on a core token runs even
-  when the token is missing, so it fails instead of skipping.
-- Every other token still gates its checks as before.
-- A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
+- The runner omits extension checks (`objects`, `events`, `delegation` and others)
+  from both the run and the report.
+- The server must advertise every core token (`query-input` in the registry's
+  "Core tokens" table). A missing core token fails the run. The runner still
+  exercises the checks that depend on it.
+- Other tokens still control which checks run.
+- A `restactd §<token>` label marks reference host behavior that no draft defines yet.
+  The core profile excludes those checks.
 
 Two core checks (`CORE/RESERVED-READSET-01`, `CORE/RESERVED-DELEG-AUD-01`) assert the reserved names:
 a server that does not advertise `targeted-invalidation` emits neither `Restact-Read-Set` header, and
@@ -61,20 +71,22 @@ format or flag is a usage error: the runner exits 2, naming the text, before it 
 
 ## Output
 
-The default output is a table, one line per check, then a summary line. It is coloured only when
-stdout is a terminal and `NO_COLOR` is unset or empty.
+The default table has one row per check and a summary. The runner uses color
+only when stdout is a terminal and `NO_COLOR` is unset or empty.
 
-`--format json` prints one JSON object per line for each check, and nothing else on stdout:
+For machine-readable output, use `--format json`. The runner writes one JSON
+object per check and nothing else to stdout.
 
 ```json
 {"id":"CORE/DISC-03","result":"PASS","detail":null}
 {"id":"OPT/VND-01","result":"SKIP","detail":"feature 'verb-not-deployed' not advertised"}
 ```
 
-`result` is `PASS`, `FAIL`, `WARN` or `SKIP`; `detail` is the reason, or `null` for a `PASS`,
-unless the check adds a note: which of several allowed outcomes the server gave, or a leg it did
-not run. The exit code and stderr are the same in both formats. `RESTACT_CONFORMANCE_TIMING`
-applies only to the table.
+Each `result` is `PASS`, `FAIL`, `WARN` or `SKIP`. Look in `detail` for the reason.
+On success it is usually `null`. A `PASS` can include a note about which allowed
+outcome the server returned or which part of a check the runner skipped.
+Both formats use the same exit codes and stderr. Only the table supports
+`RESTACT_CONFORMANCE_TIMING`.
 
 ## Coverage
 
@@ -156,38 +168,59 @@ applies only to the table.
 
 ## Run
 
+**Test the reference host.** From the repository root, run the following command.
+
 ```sh
 ./scripts/conformance-test.sh
 ```
 
-builds the host + runner + fixtures and runs the suite against **both** Executor backends — the
-in-process executor and the process-isolation worker ([ADR-0019](https://github.com/restact/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md))
-— proving identical observable behavior.
+The script builds the host, runner and fixtures. It runs the suite against both
+the in-process executor and the process-isolation worker
+([ADR-0019](https://github.com/restact/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md)).
 
-A server can be tested again without a reset. A run leaves its objects and verbs behind, and a check that
-needs a new one puts an id for the run in its name. The schedules and subscriptions its registration checks create, and the
-grants of `AUTHZ/DELEG-GRANT-NOT-YOURS` and `AUTHZ/DELEG-PREFIXES-REFUSED`, are deleted afterwards as far as
-the server allows. A deploy that replaces a verb from an earlier run may answer `200` or `201`; one to a new
-route answers `201`. The script's `inproc` leg runs the full suite a second time on the same host, and so does its `iso` leg with
-`RESTACT_CONFORMANCE_REPEAT_ISO=1`.
+**Test another server.** Run the conformance binary with these settings.
 
-Against an arbitrary server: set `RESTACT_BASE_URL` (it may carry a path prefix, such as `https://h.example/restact`; the runner joins its own paths to it as text and resolves `Location` and `service.openapi` as RFC 3986 references, so a prefixed server must write those with the prefix), optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),
-and either let the runner deploy fixtures via the management plane or pre-deploy the `conf:*` verbs
-and pass `RESTACT_CONFORMANCE_NO_SETUP=1`. `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns a
-skipped feature into a failure when the server does not advertise it. The authorization checks need
-the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (the delegation checks need
-their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` for the re-own
-checks and the root-scope replace check (which skips unless its subject is a `sub:` entry of the server's `RESTACT_ADMIN_RESET`), `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
-with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
-checks); without them they SKIP. A grant creation or change refused `429` is sent again after its `Retry-After`
-(at most 75 s, three times). `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
-`CORE/RESERVED-DELEG-AUD-01`.
-`RESTACT_CONFORMANCE_CORS_ORIGIN` names an origin the server is configured to allow; `CORE/CORS-01` then checks the
-preflight answers and the allowed and exposed header fields for it, and a missing `Access-Control-Allow-Origin` fails.
-Unset, the check SKIPs, since a server need allow no origin.
-With no `RESTACT_CONFORMANCE_TOKEN`, ASYNC-01..03 skip when the server declines
-`Prefer: respond-async` for the anonymous principal, and `REC/IDEM-01` skips when the server ignores the
-anonymous caller's `Idempotency-Key`.
+- Set `RESTACT_BASE_URL` to the server address. A prefix such as `https://h.example/restact`
+  works. The runner appends its own paths to the base and resolves `Location` and
+  `service.openapi` as RFC 3986 references. The server must preserve the prefix in those URLs.
+- Set `RESTACT_CONFORMANCE_TOKEN` to a bearer token if the server requires one.
+  The runner deploys its fixtures by default. If you already deployed the `conf:*`
+  fixtures, set `RESTACT_CONFORMANCE_NO_SETUP=1` to skip initial setup. Individual
+  checks can still deploy verbs and write or delete data.
+- Set `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` to fail the run if the server
+  omits any listed feature from discovery.
+
+**Repeat a run.** You can reuse the server without resetting it. Checks that need
+fresh objects or verbs include a run ID in their names. The runner tries to remove
+the schedules and subscriptions it registered and the grants it created for
+`AUTHZ/DELEG-GRANT-NOT-YOURS` and `AUTHZ/DELEG-PREFIXES-REFUSED`. A replacement
+deploy may return `200` or `201`. A new route must return `201`. The script runs
+the full suite twice on the same host for `inproc`. To repeat the `iso` run too,
+set `RESTACT_CONFORMANCE_REPEAT_ISO=1`.
+
+**Authorization checks.** The runner skips checks that lack the necessary tokens.
+
+| Token | When to supply it |
+|---|---|
+| `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` | Use two distinct subjects for authorization tests. Delegation requires the literal subjects `alice` and `bob`. |
+| `RESTACT_TOKEN_OPERATOR` | Enables re-own checks. The root-scope replace check also requires the subject to appear as a `sub:` entry in the server's `RESTACT_ADMIN_RESET`. |
+| `RESTACT_TOKEN_GROUPS` | Group, delegation and subscription checks need subject `gina` with a `groups` claim containing `builders`. |
+| `RESTACT_TOKEN_CLIENT` | Enables delegated client-actor checks. |
+| `RESTACT_TOKEN_DELEGATED_AUD` | Use alice with `aud: ["restact-delegated"]` for `CORE/RESERVED-DELEG-AUD-01`. |
+
+If a grant creation or change returns `429`, the runner retries up to three times,
+waiting for `Retry-After` (at most 75 s). Without `RESTACT_CONFORMANCE_TOKEN`,
+ASYNC-01..03 skip when the server declines `Prefer: respond-async` for the anonymous
+principal. `REC/IDEM-01` skips when the server ignores an anonymous caller's
+`Idempotency-Key`.
+
+**CORS.** Set `RESTACT_CONFORMANCE_CORS_ORIGIN` to an origin the server allows.
+`CORE/CORS-01` checks the preflight response and the allowed and exposed headers.
+A missing `Access-Control-Allow-Origin` fails the check. If you leave the variable
+unset, the runner skips it.
+
+**Fixtures.**
+
 Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back to its file in
 `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable
 that is set always wins.
@@ -203,13 +236,18 @@ variable, and the run continues. `RESTACT_FIX_OBJPROBE` (the write-scope probe, 
 with `set` and `set-at` named in the detail. That leg also needs `caller-identity`, `application/wasm` in
 `service.acceptedSourceLanguages` and `RESTACT_FIX_OBJPROBE`, or the check notes it as not checked. It runs
 without a JavaScript tier.
-`RESTACT_CONFORMANCE_TIMING=1` (or `true`) appends ` [N ms]` to every check line and prints the ten slowest
+
+**Timing.** `RESTACT_CONFORMANCE_TIMING=1` (or `true`) appends ` [N ms]` to every check line and prints the ten slowest
 checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run
 shows 0 ms. The output is unchanged when the variable is unset or has any other value.
-Dot-segment checks (`CORE/ADDR-03` to `-05`) send `.` and `..` segments, literal and percent-encoded, unnormalized, and expect `400 invalid-input`. Set `RESTACT_CONFORMANCE_NORMALIZED_PATHS=1` for a server whose platform normalizes the path first: `ADDR-03` and `-04` then probe the deployed `conf:wc` (they SKIP when it is not deployed or does not answer 2xx) and pass when each dotted path answers what the clean path answers, or `400 invalid-input`. `ADDR-05` sends a dot name that remains, literal or percent-encoded (`..:noise`, `%2E%2E:noise`, `%2e:noise`), and needs `400 invalid-input` in both modes.
-The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size every quiet window as that interval plus 6 s. A stock host (floor 10 s) therefore sees 10 s schedules and 16 s windows; `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. There is no variable for it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
-Against a server whose discovery document reports `objectBinding` `strict`, the runner creates the object a verb route hangs from (its literal prefix before the first `{id}` segment) before each deploy, as the deploying principal: it reads the object and, on a `404`, creates it with a create-only `PUT` of `{}` (`If-None-Match: *`), so a check measures its own behaviour and not the `409 object-binding` of an absent object. The checks that assert the binding refusals (`OPT/OBJBIND-*`, `OPT/DELETE-REFUSE-*`, `AUTHZ/FRESHKEY-*`, `AUTHZ/WRITE-AUTHORITY-*`, `AUTHZ/CASCADE-*`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`) are exempt, since the absent object is what they measure. Under `strict`, `AUTHZ/REDEPLOY-GRANTEE`, `AUTHZ/REDEPLOY-MANAGE-403` and `OPT/VERB-OWNED-04` run a coupled variant, because a non-owner cannot deploy onto another principal's object: alice shares the object with bob through its `$policy`, and bob's write to her verb is a rollback. All three need `RESTACT_TOKEN_ALICE`, `RESTACT_TOKEN_BOB`, `code-management` and `object-policy`; `AUTHZ/REDEPLOY-GRANTEE` and `OPT/VERB-OWNED-04` also need `verb-history` (and the latter `verb-owned-by-caller`), and a missing token skips the check. The runner asks the verb's properties by `OPTIONS` first: a server whose `history`, `rollback` or `code` (`PUT`) property is missing also skips those two, a missing `policy` (`GET`, `PUT`) skips all three, and a missing `code` `DELETE` skips `AUTHZ/REDEPLOY-MANAGE-403`. Without `verb-history` or one of those properties, `AUTHZ/REDEPLOY-MANAGE-403` still runs and notes that its control did not. Two others run a coupled variant, since the object gate refuses a non-owner's deploy before the rule they measure: `AUTHZ/HOOK-CODE-OWNER-ONLY` compares bob's rollback of the hook (`403`, rollback being exempt from the object gate) with his rollback of a plain verb (`204`), and skips where the server has no rollback (under either binding it also skips where `OPTIONS` shows no `PUT` on the hook's `policy` or `code`), and `AUTHZ/DELEG-ROLLBACK-RESTAMP` makes the groups principal the owner of the anchor and the verb, with bob as its delegate, and checks the stamp on the delegate's own rollback; the stamp re-applied after another principal's rollback is checked only under `implicit`. A leading-wildcard route has no anchor to create. Under `implicit`, or with no `objectBinding`, nothing is created.
-`RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
+
+**Path normalization.** Dot-segment checks (`CORE/ADDR-03` to `-05`) send `.` and `..` segments, literal and percent-encoded, unnormalized, and expect `400 invalid-input`. Set `RESTACT_CONFORMANCE_NORMALIZED_PATHS=1` for a server whose platform normalizes the path first: `ADDR-03` and `-04` then probe the deployed `conf:wc` (they SKIP when it is not deployed or does not answer 2xx) and pass when each dotted path answers what the clean path answers, or `400 invalid-input`. `ADDR-05` sends a dot name that remains, literal or percent-encoded (`..:noise`, `%2E%2E:noise`, `%2e:noise`), and needs `400 invalid-input` in both modes.
+
+**Schedules.** The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size every quiet window as that interval plus 6 s. A stock host (floor 10 s) therefore sees 10 s schedules and 16 s windows; `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. There is no variable for it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
+
+**Object binding.** Against a server whose discovery document reports `objectBinding` `strict`, the runner creates the object a verb route hangs from (its literal prefix before the first `{id}` segment) before each deploy, as the deploying principal: it reads the object and, on a `404`, creates it with a create-only `PUT` of `{}` (`If-None-Match: *`), so a check measures its own behaviour and not the `409 object-binding` of an absent object. The checks that assert the binding refusals (`OPT/OBJBIND-*`, `OPT/DELETE-REFUSE-*`, `AUTHZ/FRESHKEY-*`, `AUTHZ/WRITE-AUTHORITY-*`, `AUTHZ/CASCADE-*`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`) are exempt, since the absent object is what they measure. Under `strict`, `AUTHZ/REDEPLOY-GRANTEE`, `AUTHZ/REDEPLOY-MANAGE-403` and `OPT/VERB-OWNED-04` run a coupled variant, because a non-owner cannot deploy onto another principal's object: alice shares the object with bob through its `$policy`, and bob's write to her verb is a rollback. All three need `RESTACT_TOKEN_ALICE`, `RESTACT_TOKEN_BOB`, `code-management` and `object-policy`; `AUTHZ/REDEPLOY-GRANTEE` and `OPT/VERB-OWNED-04` also need `verb-history` (and the latter `verb-owned-by-caller`), and a missing token skips the check. The runner asks the verb's properties by `OPTIONS` first: a server whose `history`, `rollback` or `code` (`PUT`) property is missing also skips those two, a missing `policy` (`GET`, `PUT`) skips all three, and a missing `code` `DELETE` skips `AUTHZ/REDEPLOY-MANAGE-403`. Without `verb-history` or one of those properties, `AUTHZ/REDEPLOY-MANAGE-403` still runs and notes that its control did not. Two others run a coupled variant, since the object gate refuses a non-owner's deploy before the rule they measure: `AUTHZ/HOOK-CODE-OWNER-ONLY` compares bob's rollback of the hook (`403`, rollback being exempt from the object gate) with his rollback of a plain verb (`204`), and skips where the server has no rollback (under either binding it also skips where `OPTIONS` shows no `PUT` on the hook's `policy` or `code`), and `AUTHZ/DELEG-ROLLBACK-RESTAMP` makes the groups principal the owner of the anchor and the verb, with bob as its delegate, and checks the stamp on the delegate's own rollback; the stamp re-applied after another principal's rollback is checked only under `implicit`. A leading-wildcard route has no anchor to create. Under `implicit`, or with no `objectBinding`, nothing is created.
+
+**Select checks.** `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `OPT/DELETE-REFUSE-CASCADE`, `AUTHZ/FRESHKEY-*`,
 `AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/CASCADE-PARITY`, `AUTHZ/CASCADE-REFUSE-PARITY`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
