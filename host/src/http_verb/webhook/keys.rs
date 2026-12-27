@@ -22,8 +22,8 @@ const RESOLVE_PERMITS: usize = 4;
 /// An opaque owner identity (ADR-0161 D21); the cache only compares it.
 pub(crate) type OwnerTag = [u8; 16];
 
-/// Which value: the secret and the `version` its record named at this use. The version is part of the key, so a kept value
-/// serves neither a rotated secret nor the next secret of the same name.
+/// Which value: the secret and the `version` its record named at this use. No version is given twice, so a kept value serves
+/// neither a rotated secret nor the next secret of the same name, whichever node wrote it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct KeyId {
     pub(crate) reference: String,

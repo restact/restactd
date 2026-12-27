@@ -30,7 +30,7 @@ use crate::store::{FsStore, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{token, token_with, uniq, SECRET};
 use crate::tests::secrets_rig::Vault;
-use crate::wasm_exec::secret_records::record_key;
+use crate::wasm_exec::secret_records::{record_key, SecretWrite};
 use crate::wasm_exec::WasmtimeExecutor;
 use crate::webhook_replay::{ReplayCaps, ReplayConfig, SystemClock};
 
@@ -848,6 +848,42 @@ async fn a_kept_key_serves_only_the_version_the_record_names() {
     }
 }
 
+/// The secret is deleted and created again on another node, which tells this node's key cache nothing: the deleted key is
+/// refused at once.
+async fn a_key_deleted_and_created_again_on_another_node_stops_serving_here_at_once() {
+    const NEW: &str = "another-key-0123456789abcdef";
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let send = |n: u8, key: &'static str| {
+            let body = format!(r#"{{"d":{n}}}"#).into_bytes();
+            let (st, route) = (rig.st.clone(), g.route.clone());
+            async move { deliver(&st, &route, &body, &github(key, &body)).await }
+        };
+        let kept = send(1, KEY).await;
+        assert_eq!(kept.status, StatusCode::OK, "[{be:?}] setup: the key is kept: {}", kept.text);
+
+        // Its own executor on the same store and backend, without this node's cache.
+        let mut other = WasmtimeExecutor::new(rig.st.store.clone()).expect("executor");
+        other.set_secrets_backend(rig.backend.clone());
+        let (alice, always) = (crate::tests::secrets_rig::who("alice"), crate::Preconditions::default());
+        other.secrets().secret_delete(&g.reference, &alice, &always).expect("deleted there");
+        let verifiers: Value = serde_json::from_str(&format!("[{}]", entry(&g.route, "alice"))).unwrap();
+        let again = SecretWrite {
+            value: Some(zeroize::Zeroizing::new(NEW.as_bytes().to_vec())),
+            verifiers: Some(verifiers),
+            ..Default::default()
+        };
+        let origin = crate::ancestry_guard::CreateOrigin::REQUEST;
+        other.secrets().secret_put(&g.reference, &alice, &again, &always, origin).expect("created there");
+
+        let old = send(2, KEY).await;
+        assert_eq!(old.status, StatusCode::FORBIDDEN, "[{be:?}] the deleted key: {}", old.text);
+        let new = send(3, NEW).await;
+        assert_eq!(new.status, StatusCode::OK, "[{be:?}] the new key: {}", new.text);
+    }
+}
+
 /// A delivery is refused, with no key lookup, once the reference stores no `verifiers`, whatever a declared
 /// default lists.
 async fn a_listing_the_reference_does_not_store_accepts_no_delivery() {
@@ -947,6 +983,7 @@ async fn each_step_reason_reaches_failure_verb_cases() {
         a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden,
         every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_any_lookup,
         a_kept_key_serves_only_the_version_the_record_names,
+        a_key_deleted_and_created_again_on_another_node_stops_serving_here_at_once,
         a_listing_the_reference_does_not_store_accepts_no_delivery,
         a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs,
     );

@@ -532,6 +532,10 @@ mount to be asked it. It can now answer the question itself.
   are those of ADR-0094 D9 and ADR-0161 D22.
 - **Asked at every use.** Neither the value nor the decision is kept, so a refusal holds at the next call. An embedder that calls
   another service caches there, by its own rules.
+- **A deployment asks before it takes a lock.** The lookup can be as slow as the service it asks, and the deployment's lock covers
+  the object the verb hangs from and, on PostgreSQL, a pooled connection. Under the lock the answer counts only if the secret, scheme,
+  route and owner are still the ones asked about; otherwise the deployment is `503` and can be repeated. Each delivery asks again.
+- **A call nobody waits for is not sent.** Where the lookup outlasts the request, the connector call is refused before the send.
 - **One source per server.** Two lookups, or one beside `RESTACT_SECRETS_URL` or `RESTACT_SECRETS_MOUNT`, refuse the boot.
 - **Discovery.** `webhook-verification`, `mediated-egress` and `llm-connector` need a source of secrets, of either form.
   `secrets-management` is advertised only for the server's own. The `x-restact` schema no longer ties the first to the last.
@@ -540,8 +544,10 @@ mount to be asked it. It can now answer the question itself.
 
 **A value belongs to a version.** The server's own form uses a value only if the backend holds it under the `version` the
 reference names at that use, and the webhook key cache is keyed by name and version. A reference without a `version` has no
-value. So what a reset, a crash or a failed write leaves in the backend serves no later reference of the same name, and a cache on
-another node never serves a rotated key.
+value. So what a reset, a crash or a failed write leaves in the backend serves no reference that names another version, and a cache
+on another node never serves a rotated key. Both backends number a name from 1 again after a delete, though, so for up to 30 seconds
+another node can still accept the key of a deleted secret whose name was created again. Versions that never repeat close that
+(restactd#2777).
 
 **Rejected.** *An embedder's `SecretsBackend` behind the mount*: it answers only for the value, so the permission and the binding
 would still need a copy of each secret as an object. *An error type with a text*: whatever the server did with it, the text would be

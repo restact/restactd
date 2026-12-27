@@ -758,6 +758,11 @@ fn dispatch(
             ],
             body: zeroize::Zeroizing::new(body),
         };
+        if let Err(e) = egress::still_wanted(deadline) {
+            let _ =
+                budget::release(ctx, &budget_ref, &reservation, wall_budget, budget::system_now_ms(), fold_after_ms);
+            return Err(e);
+        }
         // I5: `plane_out` is set HERE, immediately before the send —
         // everything above this line (reserve, secret resolution, request
         // build) that could still fail released the reservation itself
@@ -2660,6 +2665,23 @@ mod tests {
             assert_eq!(r.as_ref().err().map(|e| e.code), refusal, "{what}: {r:?}");
             assert_eq!(listener.requests().len(), usize::from(refusal.is_none()), "{what}");
         }
+    }
+
+    /// The calling frame's time ran out while its secret was looked up: nothing is sent, and the reservation is given back.
+    #[test]
+    fn a_model_call_past_its_deadline_is_not_sent() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "500")]);
+        let who = alice();
+        let account = CostAccount::principal("alice");
+        let over = Some(std::time::Instant::now());
+        let err = complete_for(exec.ctx(), &who, &who, &account, TEST_VERB, req(one_message()), over, None)
+            .expect_err("the frame's time is over");
+        assert_eq!(err.code, "unavailable");
+        assert!(err.detail.contains("rule deadline"), "{}", err.detail);
+        assert!(listener.requests().is_empty(), "nothing was sent");
+        let totals = budget_totals(&exec);
+        assert_eq!(totals.get("spentUsdMicros").and_then(Value::as_str).unwrap_or("0"), "0", "{totals:?}");
     }
 
     /// An embedder's lookup stands in for the server's own secrets (ADR-0087): it gets the connector as the use, and each

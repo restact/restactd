@@ -74,6 +74,52 @@ pub(crate) fn check_secret(
     Ok(warnings)
 }
 
+/// An embedder's answer for a deployment, with the question it was asked. The lookup can take as long as the service it
+/// asks, so it is asked before the deployment takes a lock (ADR-0087).
+pub(crate) struct Asked {
+    verify: VerifyDecl,
+    route: String,
+    owner: String,
+    answer: Result<Vec<String>, Refusal>,
+}
+
+impl Asked {
+    pub(crate) fn ask(
+        source: &SecretSource<'_>,
+        verify: VerifyDecl,
+        route: String,
+        owner: String,
+        deployer: &Principal,
+    ) -> Self {
+        let answer = check_secret(source, &verify, &route, &owner, deployer);
+        Asked { verify, route, owner, answer }
+    }
+
+    /// The answer, if the deployment still asks the same question now that it holds its locks.
+    pub(crate) fn answer(
+        asked: Option<Self>,
+        v: &VerifyDecl,
+        route: &str,
+        owner: &str,
+    ) -> Result<Vec<String>, Refusal> {
+        match asked {
+            Some(a)
+                if (&a.verify.secret, &a.verify.scheme) == (&v.secret, &v.scheme)
+                    && (a.route.as_str(), a.owner.as_str()) == (route, owner) =>
+            {
+                a.answer
+            }
+            _ => Err(Refusal {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "unavailable",
+                detail: "the verb changed while its secret was being checked, so nothing was deployed; try again"
+                    .into(),
+                cause: ParamCause::NONE,
+            }),
+        }
+    }
+}
+
 /// A refused lookup in a deployer's words.
 fn refused(reference: &str, route: &str, owner: &str, refused: Refused) -> Refusal {
     let shown = shown(reference);

@@ -390,7 +390,7 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
     if webhook && v.webhook.is_some() && !v.secrets_in_service {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: {ENV_WEBHOOK} is on but no secrets are configured, so webhook verification is not offered"
+            "warning: {ENV_WEBHOOK} is on but there is neither a RESTACT_SECRETS_URL nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered"
         );
     }
     Ok(Some(HttpVerbsConfig {

@@ -455,7 +455,8 @@ Several of the draft's rules meet the engine as it stands:
       sender that the reference checks passed.
     - **A mismatch.** When step 6 fails with a key resolved more than 5 seconds earlier and a resolve
       permit is free, the host resolves once more and checks again, which covers
-      a version number that a deleted and re-created key used before. Without a free permit the delivery is refused as a mismatch, audited
+      a version number that a deleted and re-created key used before. The old key of such a name still verifies
+      on another node until its entry expires; versions that never repeat close that (restactd#2777). Without a free permit the delivery is refused as a mismatch, audited
       `rate-limited`. A mismatch with a key resolved in the last 5 seconds is final, audited
       `mismatch`. A flood of forgeries costs the backend at most one call per reference every 5
       seconds.

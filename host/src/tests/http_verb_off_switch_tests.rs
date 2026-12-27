@@ -827,7 +827,7 @@ fn webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered(
         .expect("not an error")
     });
     assert!(cfg.expect("on").webhooks.is_none(), "the token is not offered");
-    let want = "warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered";
+    let want = "warning: RESTACT_WEBHOOK_VERIFICATION is on but there is neither a RESTACT_SECRETS_URL nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered";
     assert!(has_warning(&lines, want), "{lines:?}");
 
     // A mount configured, or the switch off, is silent about it.
@@ -839,7 +839,7 @@ fn webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered(
             ..Default::default()
         })
     });
-    assert!(!lines.iter().any(|(_, m)| m.contains("no secrets mount")), "{lines:?}");
+    assert!(!lines.iter().any(|(_, m)| m.contains("there is neither")), "{lines:?}");
     let (_, lines) = logged(|| {
         config_from_values(&EnvValues {
             handlers: Some("1"),
@@ -848,7 +848,7 @@ fn webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered(
             ..Default::default()
         })
     });
-    assert!(!lines.iter().any(|(_, m)| m.contains("no secrets mount")), "{lines:?}");
+    assert!(!lines.iter().any(|(_, m)| m.contains("there is neither")), "{lines:?}");
 }
 
 fn a_default_ceiling_name_that_carries_identity_leaves_the_ceiling_with_the_exact_warning() {
