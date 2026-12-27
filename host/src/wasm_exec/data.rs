@@ -10605,8 +10605,9 @@ mod tests {
             let anchor = policy_json(true, &["prop:m"], &["owner"], &["owner"]);
             let read = || {
                 let record = std::rc::Rc::new(listing_bob(true, Some(anchor.clone())));
-                let (governance, policy) = Governance::of(&record, true);
-                Ancestor { governance, record: Some(record), policy, bytes: 0 }
+                let (governance, parsed) = Governance::of(&record, true);
+                let (inherit, policy) = parsed.unzip();
+                Ancestor { governance, record: Some(record), policy, inherit, bytes: 0 }
             };
             let mut memo = AncestorMemo { bound: Some(1 << 20), ..Default::default() };
             memo.keep("ws/h", read());
@@ -10646,9 +10647,10 @@ mod tests {
         }
         fn a_member_list_is_read_once_for_all_properties_of_one_object() {
             let reads = || crate::policy::LIST_READS.with(std::cell::Cell::get);
+            let open = policy_json(false, &["public"], &["owner"], &["owner"]);
             for (inherit, stored) in [(false, true), (true, false)] {
                 let exec = thirty_by_member(inherit, true);
-                exec.ctx.store.put_attrs("ws/o", &listing_bob(stored, None)).expect("seed");
+                exec.ctx.store.put_attrs("ws/o", &listing_bob(stored, Some(open.clone()))).expect("seed");
                 for (who, shown) in [(bob(), 31), (carol(), 1)] {
                     let start = reads();
                     let got = exec.ctx.read_object_checked("ws/o", &who).expect("no fault").expect("readable");
@@ -10681,11 +10683,12 @@ mod tests {
         fn a_member_list_of_a_holder_is_read_once_for_all_inherited_properties() {
             let exec = thirty_by_member(true, false);
             let reads = || crate::policy::LIST_READS.with(std::cell::Cell::get);
-            let mut holder = listing_bob(true, None);
+            let open_read = policy_json(false, &["public"], &["owner"], &["owner"]);
+            let mut holder = listing_bob(true, Some(open_read.clone()));
             holder.extend(["s0", "s1"].map(|n| (n.to_string(), serde_json::json!(["dave"]))));
             exec.ctx.store.put_attrs("ws/h", &holder).expect("seed");
             for row in ["ws/h/a", "ws/h/b"] {
-                seed(&exec, row, "alice", &[("note", "n")]);
+                seed(&exec, row, "alice", &[("note", "n"), ("$policy", &open_read)]);
             }
             let own = policy_json(false, &["prop:m"], &["owner"], &["owner"]);
             for (who, shown, own) in
