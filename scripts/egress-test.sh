@@ -7,31 +7,30 @@
 # RESTACT_DEMO_NATIVE (host/src/lib.rs), which is also the worked example of what
 # such a route looks like.
 #
-# Runs the host with an HS256 secret, a durable data dir, a file secrets mount
+# Runs the host with an HS256 secret, a durable data dir, a file secrets backend
 # (ADR-0087), and the egress feature configured against a loopback origin stub,
 # on BOTH executor backends (in-process and RESTACT_ISOLATION=process, ADR-0019):
 #   (1) discovery advertises `mediated-egress` only when RESTACT_EGRESS_ALLOW is
-#       configured — and the mount alone advertises nothing (the D8 asymmetry);
+#       configured — and the secrets backend alone advertises no egress (the D8 asymmetry);
 #       and POST /demo/egress is itself ABSENT without RESTACT_DEMO_NATIVE (M6);
-#   (2) the D8 interlock: RESTACT_EGRESS_ALLOW without a secrets mount, and
+#   (2) the D8 interlock: RESTACT_EGRESS_ALLOW without a secrets backend, and
 #       without RESTACT_EGRESS_CONNECTOR_PREFIX, each REFUSE to boot (bounded by
 #       `timeout`, since a broken interlock BOOTS and blocks forever, I3);
 #   (3) the creating-write rule (ADR-0094 D1 rule 1): a create under the declared
 #       connector prefix without an owner-only `$policy` is refused 422, with
 #       one is admitted, and an update is untouched;
-#   (4) a full credentialed round trip: a governed connector + a mount-resident
-#       reference bound back to it, spliced host-side into the origin's
+#   (4) a full credentialed round trip: a governed connector + a bound
+#       secret bound back to it, spliced host-side into the origin's
 #       Authorization header — the origin stub proves it RECEIVED the value while
 #       the caller's response and the host's own log never contain it (D7); AND
 #       an ECHOING origin's laundering attempt is caught live by the D7.1 scrub
 #       (I2) — the positive-control pair, `$MARKER` absent + `[redacted:secret]`
 #       present, so the assertion dies with the mechanism;
 #   (4b) a verb's own writes meet the same rules inside a worker: a create under the connector prefix is
-#       refused born-governed and the secrets mount's `value` is refused, on both backends (the parent
-#       hands a worker the resolved prefix and mount pattern, never the settings);
-#   (4c) a reference's own `write` grant seals it and sets its members without `read`, under a marked anchor
-#       too, by HTTP and by a verb's `set-at`/`set-at-if`/`remove-at`; no grant answers as an absent one, and
-#       so does an inherited grant alone, for a verb's held writes too;
+#       refused born-governed, on both backends (the parent hands a worker the resolved prefix, never the
+#       setting), and nothing a verb writes or reads reaches a secret;
+#   (4c) a secret's own `write` grant lets a caller store a value and a list without `read`, under a marked anchor
+#       too; no grant, and an anchor's inherited grant alone, answer as at a name nobody uses;
 #   (5) refusals by name: a caller-planted `${secret:` placeholder, a redirect
 #       the origin itself answers with (reachable, under `pathPrefixes`, M1), a
 #       path outside `pathPrefixes`, an unreadable connector;
@@ -164,7 +163,7 @@ start_host() { # $1 = extra env assignments (as a string), $2 = isolation
   HOST_LOG="$HDIR/host.log"
   env RESTACT_BIND="127.0.0.1:$PORT" RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
       RESTACT_DEMO_NATIVE=1 RESTACT_POLICY_INHERITANCE=1 RESTACT_JS_RUNNER_WASM="$JS_RUNNER" \
-      RESTACT_SECRETS_URL="file:$SECRETS" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+      RESTACT_SECRETS_URL="file:$SECRETS" \
       $1 ${2:+RESTACT_ISOLATION=process} \
       "$HOST_BIN" >"$HOST_LOG" 2>&1 &
   HOST_PID=$!
@@ -192,130 +191,41 @@ IPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p
 [ -n "${RESTACT_TEST_PORT:-}" ] && IPORT=$((RESTACT_TEST_PORT + 1))
 out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
       RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' "$HOST_BIN" 2>&1); rc=$?
-chk "interlock: allowlist without a secrets mount refuses to boot" "$rc" "1"
-has "interlock: and names the mount" "$out" "RESTACT_SECRETS_MOUNT"
+chk "interlock: allowlist without a secrets backend refuses to boot" "$rc" "1"
+has "interlock: and names the setting" "$out" "RESTACT_SECRETS_URL"
 SEC2="$(mktemp -d "$RUN_DIR/sec2.XXXXXX")/s.json"; mkdir -p "$(dirname "$SEC2")"; chmod 700 "$(dirname "$SEC2")"
 printf '{}' > "$SEC2"; chmod 600 "$SEC2"
 out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
-      RESTACT_SECRETS_URL="file:$SEC2" \
-      RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' "$HOST_BIN" 2>&1); rc=$?
+      RESTACT_SECRETS_URL="file:$SEC2" "$HOST_BIN" 2>&1); rc=$?
 chk "interlock: allowlist without a connector prefix refuses to boot" "$rc" "1"
 has "interlock: and names the prefix" "$out" "RESTACT_EGRESS_CONNECTOR_PREFIX"
 out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="127.0.0.1:9" \
       RESTACT_SECRETS_URL="file:$SEC2" \
-      RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
       RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' "$HOST_BIN" 2>&1); rc=$?
 chk "interlock: a loopback entry without the acknowledgement refuses to boot" "$rc" "1"
 has "interlock: and names the acknowledgement" "$out" "RESTACT_EGRESS_ALLOW_LOOPBACK"
 
 put() { curl -s -w ' HTTP:%{http_code}' -X PUT "http://$B/act/$1" -H "$JA" -H "Authorization: Bearer $2" -d "$3"; }
-seal() { curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/act/$1:seal" -H "$JA" -H "Authorization: Bearer $2" -d "{\"value\":\"$3\"}"; }
+# secret NAME BEARER [JSON]: a PUT with the body, else a GET.
+secret() {
+  if [ $# -ge 3 ]; then curl -s -w ' HTTP:%{http_code}' -X PUT "http://$B/secrets/$1" -H "$JA" -H "Authorization: Bearer $2" -d "$3"
+  else curl -s -w ' HTTP:%{http_code}' "http://$B/secrets/$1" -H "Authorization: Bearer $2"; fi
+}
+deploy() { # ROUTE JS-STATEMENTS
+  local r; r=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/modules?verb=$1&kind=action&exec=public&lang=text/javascript&wall_ms=30000" \
+    -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ $2; return 'ok'; }")
+  case "$r" in *HTTP:201) ;; *) bad "$LABEL: deploy of $1: $r" ;; esac
+}
 
 for ISO in "" "process"; do
   LABEL="in-process"; [ -n "$ISO" ] && LABEL="process-isolation"
   echo "--- $LABEL ---"
 
-  # ---- a path that held an object before the mount covered it --------------
-  # Such a reference has no `$policy` of its own, so an inherited `write` without `read` is answered as at an
-  # absent path. The object is written while the mount is elsewhere, then the mount is moved over it.
-  keep=$(mktemp -d "$RUN_DIR/keep.XXXXXX")
-  start_host "RESTACT_DATA_DIR=$keep RESTACT_SECRETS_MOUNT=elsewhere/{x}/secrets/{name}" "$ISO" \
-    || { bad "$LABEL: host with the mount elsewhere failed to start"; continue; }
-  put ws/7 "$ALICE" '{"$policy":{"inherit":true,"read":["owner"],"write":["owner","sub:dave"],"delete":["owner"]}}' >/dev/null
-  has "$LABEL: an object is written before the mount covers its path" "$(put ws/7/secrets/ref-pre "$ALICE" '{"note":"plain","once":"set"}')" "HTTP:201"
-  stop_host
-  start_host "RESTACT_DATA_DIR=$keep" "$ISO" || { bad "$LABEL: host with the mount moved failed to start"; continue; }
-  before=$(curl -s "http://$B/act/ws/7/secrets/ref-pre" -H "Authorization: Bearer $ALICE")
-  for call in seal member empty; do
-    case "$call" in
-      seal)   stored=$(seal ws/7/secrets/ref-pre "$DAVE" sk-test-x); free=$(seal ws/7/secrets/ref-abs "$DAVE" sk-test-x) ;;
-      member) stored=$(put ws/7/secrets/ref-pre "$DAVE" '{"note":"x"}'); free=$(put ws/7/secrets/ref-abs "$DAVE" '{"note":"x"}') ;;
-      empty)  stored=$(put ws/7/secrets/ref-pre "$DAVE" '{}'); free=$(put ws/7/secrets/ref-abs "$DAVE" '{}') ;;
-    esac
-    has "$LABEL: an inherited write grant alone: $call is refused" "$stored" "\"restact_code\""
-    chk "$LABEL: ... as at an absent path ($call)" "$stored" "${free//ref-abs/ref-pre}"
-  done
-  chk "$LABEL: ... and the object is unchanged" "$(curl -s "http://$B/act/ws/7/secrets/ref-pre" -H "Authorization: Bearer $ALICE")" "$before"
-
-  # A verb's held writes (bound set/remove, and set-at/remove-at under atomic-invocation) meet the same rule:
-  # nothing on the object dave only inherits `write` on, stored on the reference whose own \$policy names him.
-  if [ -f "$JS_RUNNER" ]; then
-    deploy() { r=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/modules?verb=$1&kind=action&exec=public&lang=text/javascript&wall_ms=30000" \
-      -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ $2; return 'ok'; }")
-      case "$r" in *HTTP:201) ;; *) bad "$LABEL: deploy of $1: $r" ;; esac; }
-    run() { curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/$1" -H "Authorization: Bearer $DAVE"; }
-    seen() { curl -s "http://$B/act/$1" -H "Authorization: Bearer $ALICE"; }
-    put ws/9 "$ALICE" '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' >/dev/null
-    seal ws/9/secrets/held "$ALICE" sk-test-v1 >/dev/null
-    put ws/9/secrets/held "$ALICE" '{"$policy":{"read":["owner"],"write":["owner","sub:dave"],"delete":["owner"]}}' >/dev/null
-    put ws/8/vp "$ALICE" '{"k":"v"}' >/dev/null
-    for w in 7 9; do
-      put "ws/$w/secrets" "$ALICE" '{"k":"v"}' >/dev/null  # strict binding: the verbs' parent must exist
-      deploy "ws/$w/secrets/{id}:hset" 'obj.set("note","held")'
-      deploy "ws/$w/secrets/{id}:hremove" 'obj.remove("note")'
-      deploy "ws/$w/secrets/{id}:hsetOnce" 'obj.set("once","held")'
-      deploy "ws/$w/secrets/{id}:hremoveOnce" 'obj.remove("once")'
-      chk "$LABEL: ws/$w declares a write-once member" "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/$w/secrets/{id}:hsetOnce/props" \
-        -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"dataProperties":[{"name":"once","final":true,"acl":{"read":["owner"],"write":["owner","sub:dave"]}}]}')" "204"
-    done
-    put ws/9/secrets/held "$ALICE" '{"once":"set"}' >/dev/null
-    for t in pre:ws/7/secrets/ref-pre abs:ws/7/secrets/ref-abs own:ws/9/secrets/held; do
-      deploy "ws/8/vp:${t%%:*}Set" "obj.setAt('${t#*:}','note','held')"
-      deploy "ws/8/vp:${t%%:*}Remove" "obj.removeAt('${t#*:}','note')"
-      deploy "ws/8/vp:${t%%:*}SetOnce" "obj.setAt('${t#*:}','once','held')"
-      deploy "ws/8/vp:${t%%:*}RemoveOnce" "obj.removeAt('${t#*:}','once')"
-    done
-    stop_host
-    for CONS in per-object atomic-invocation; do
-      extra=""; [ "$CONS" = atomic-invocation ] && extra="RESTACT_CONSISTENCY=$CONS"
-      start_host "RESTACT_DATA_DIR=$keep $extra" "$ISO" || { bad "$LABEL: $CONS host failed to start"; continue; }
-      for t in set:403:Set remove:404:Remove; do
-        IFS=: read -r op st cap <<<"$t"
-        stored=$(run "ws/7/secrets/ref-pre:h$op"); free=$(run "ws/7/secrets/ref-abs:h$op")
-        has "$LABEL: $CONS: inherited write alone: bound $op is refused" "$stored" "HTTP:$st"
-        chk "$LABEL: ... as at an absent path" "$stored" "${free//ref-abs/ref-pre}"
-        stored=$(run "ws/8/vp:pre$cap"); free=$(run "ws/8/vp:abs$cap"); free=${free//ref-abs/ref-pre}
-        has "$LABEL: $CONS: inherited write alone: $op-at is refused" "$stored" "HTTP:$st"
-        chk "$LABEL: ... as at an absent path" "$stored" "${free//:abs/:pre}"
-      done
-      chk "$LABEL: $CONS: ... and the object is unchanged" "$(seen ws/7/secrets/ref-pre)" "$before"
-      for at in ws/9/secrets/held:hset:hremove ws/8/vp:ownSet:ownRemove; do
-        IFS=: read -r obj setv removev <<<"$at"
-        has "$LABEL: $CONS: the slot's own grant: $setv writes" "$(run "$obj:$setv")" "HTTP:200"
-        has "$LABEL: ... and it is stored" "$(seen ws/9/secrets/held)" '"note":"held"'
-        has "$LABEL: ... $removev removes" "$(run "$obj:$removev")" "HTTP:200"
-        hasnt "$LABEL: ... and it is gone" "$(seen ws/9/secrets/held)" '"note"'
-      done
-      # A set write-once member: the inherited writer still gets the absent-path answer, the grantee is told it is final.
-      for t in set:403:Set remove:404:Remove; do
-        IFS=: read -r op st cap <<<"$t"
-        stored=$(run "ws/7/secrets/ref-pre:h${op}Once"); free=$(run "ws/7/secrets/ref-abs:h${op}Once")
-        has "$LABEL: $CONS: inherited write alone: bound $op of a set final member is refused" "$stored" "HTTP:$st"
-        chk "$LABEL: ... as at an absent path" "$stored" "${free//ref-abs/ref-pre}"
-        stored=$(run "ws/8/vp:pre${cap}Once"); free=$(run "ws/8/vp:abs${cap}Once"); free=${free//ref-abs/ref-pre}
-        has "$LABEL: $CONS: inherited write alone: $op-at of a set final member is refused" "$stored" "HTTP:$st"
-        chk "$LABEL: ... as at an absent path" "$stored" "${free//:abs/:pre}"
-      done
-      for at in ws/9/secrets/held:hsetOnce ws/8/vp:ownSetOnce; do
-        resp=$(run "$at")
-        has "$LABEL: $CONS: the slot's own grant: ${at##*:} of a set final member is 409" "$resp" "HTTP:409"
-        has "$LABEL: ... answering property-final" "$resp" '"restact_code":"property-final"'
-      done
-      stop_host
-    done
-  elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
-    bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
-    stop_host
-  else
-    echo "  (skip) $LABEL: the JavaScript runner is not built"
-    stop_host
-  fi
-
-  # ---- (1) the D8 asymmetry: the mount alone advertises nothing ------------
-  start_host "" "$ISO" || { bad "$LABEL: host with the mount only failed to start"; continue; }
+  # ---- (1) the D8 asymmetry: a secrets backend alone advertises no egress --
+  start_host "" "$ISO" || { bad "$LABEL: host with a secrets backend only failed to start"; continue; }
   disc=$(curl -s "http://$B/.well-known/restact")
-  hasnt "$LABEL: the mount alone advertises no mediated-egress" "$disc" '"mediated-egress"'
-  has   "$LABEL: ... while the mount itself is advertised" "$disc" '"secrets-management"'
+  hasnt "$LABEL: the secrets backend alone advertises no mediated-egress" "$disc" '"mediated-egress"'
+  has   "$LABEL: ... while secrets-management is advertised" "$disc" '"secrets-management"'
   # With the egress feature off the demo route is one the server does not serve, so it answers the
   # core's 404 `not-found`; `mediated-egress-unavailable` is not a code any host mints.
   # The handler's own 404 equals the unrouted-path 404, so the positive control is a request the
@@ -361,60 +271,40 @@ for ISO in "" "process"; do
     -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}')
   chk "$LABEL: the same create OUTSIDE the prefix is ordinary" "$code" "201"
 
-  # ---- a creating write at the mount may not carry a policy broader than owner-only ----
-  # With or without `value`, over HTTP: 400 invalid-input and the reference is never created. The controls
-  # (an owner-only policy, then no policy) are created, and a broader policy outside the mount is ordinary.
+  # ---- a creating write of a secret may not carry a policy broader than owner-only ----
+  # 400 invalid-input and the secret is never created. The controls (an owner-only policy, then no policy) are
+  # created, and a broader policy on an object is ordinary.
   i=0
   for pol in '{"read":["public"],"write":["owner"],"delete":["owner"]}' \
              '{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}' \
              '{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}'; do
     i=$((i+1))
-    p="ws/1/secrets/bp-$i"; body="{\"\$policy\":$pol}"
-    resp=$(curl -s -w ' HTTP:%{http_code}' -X PUT "http://$B/act/$p" -H "$JA" -H "Authorization: Bearer $ALICE" -d "$body")
+    resp=$(secret "ws/1/bp-$i" "$ALICE" "{\"\$policy\":$pol}")
     has "$LABEL: a broader \$policy on a creating write ($i) is 400" "$resp" "HTTP:400"
     has "$LABEL: ... invalid-input ($i)" "$resp" "invalid-input"
-    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/$p" -H "Authorization: Bearer $ALICE")
-    chk "$LABEL: ... and creates nothing ($i)" "$code" "404"
+    has "$LABEL: ... and creates nothing ($i)" "$(secret "ws/1/bp-$i" "$ALICE")" "HTTP:404"
   done
-  # `seal` takes no policy, so the reference it creates is owner-only too.
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/act/ws/1/secrets/bp-sealed:seal" -H "$JA" \
-    -H "Authorization: Bearer $ALICE" -d '{"value":"sk-test-birth-probe"}')
-  chk "$LABEL: a seal creates a reference" "$code" "200"
-  code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/secrets/bp-sealed" -H "Authorization: Bearer $BOB")
-  chk "$LABEL: ... born owner-only" "$code" "404"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-ctl-owner" -H "$JA" \
-    -H "Authorization: Bearer $ALICE" -d '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}')
-  chk "$LABEL: control: an owner-only policy on a creating write stands" "$code" "201"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-ctl-none" -H "$JA" \
-    -H "Authorization: Bearer $ALICE" -d '{"label":"x"}')
-  chk "$LABEL: control: a create with no policy is admitted" "$code" "201"
-  code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/secrets/bp-ctl-none" -H "Authorization: Bearer $BOB")
-  chk "$LABEL: ... and is born owner-only" "$code" "404"
-  # A caller who may not read a stored reference gets the answer an empty path gives: the same 400 for a
-  # broader policy, and 404 for an owner-only one, so the refusal does not tell which names exist.
   BRD='{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
   OWN='{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-ctl-none" -H "$JA" -H "Authorization: Bearer $BOB" -d "$BRD")
-  chk "$LABEL: a non-reader's broader policy at a stored reference is 400" "$code" "400"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-oracle-absent" -H "$JA" -H "Authorization: Bearer $BOB" -d "$BRD")
-  chk "$LABEL: ... the same as at an absent path" "$code" "400"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-ctl-none" -H "$JA" -H "Authorization: Bearer $BOB" -d "$OWN")
-  chk "$LABEL: a non-reader's owner-only policy at a stored reference is 404" "$code" "404"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/plain/bp-open" -H "$JA" \
-    -H "Authorization: Bearer $ALICE" -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}')
-  chk "$LABEL: control: the same broader policy outside the mount is ordinary" "$code" "201"
+  has "$LABEL: a value alone creates a secret" "$(secret ws/1/bp-value "$ALICE" '{"value":"sk-test-birth-probe"}')" "HTTP:201"
+  has "$LABEL: ... born owner-only" "$(secret ws/1/bp-value "$BOB")" "HTTP:404"
+  has "$LABEL: control: an owner-only policy on a creating write stands" "$(secret ws/1/bp-ctl-owner "$ALICE" "$OWN")" "HTTP:201"
+  has "$LABEL: control: a create with neither value nor policy is admitted" "$(secret ws/1/bp-ctl-none "$ALICE" '{"connectors":[]}')" "HTTP:201"
+  has "$LABEL: ... and is born owner-only" "$(secret ws/1/bp-ctl-none "$BOB")" "HTTP:404"
+  # A caller who may not read a stored secret gets the answer a free name gives: the same 400 for a
+  # broader policy, and 404 for an owner-only one, so the refusal does not tell which names exist.
+  has "$LABEL: a non-reader's broader policy at a stored secret is 400" "$(secret ws/1/bp-ctl-none "$BOB" "$BRD")" "HTTP:400"
+  has "$LABEL: ... the same as at a free name" "$(secret ws/1/bp-oracle-absent "$BOB" "$BRD")" "HTTP:400"
+  has "$LABEL: a non-reader's owner-only policy at a stored secret is 404" "$(secret ws/1/bp-ctl-none "$BOB" "$OWN")" "HTTP:404"
+  has "$LABEL: control: the same broader policy on an object is ordinary" "$(put ws/1/plain/bp-open "$ALICE" "$BRD")" "HTTP:201"
 
-  # ---- the fixture: a governed connector + a bound, mount-resident secret ---
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/act/ws/1/secrets/key:seal" -H "$JA" \
-    -H "Authorization: Bearer $ALICE" -d "{\"value\":\"$MARKER\"}")
-  chk "$LABEL: the fixture secret is sealed" "$code" "200"
-  curl -s -o /dev/null -X PUT "http://$B/act/ws/1/secrets/key" -H "$JA" \
-    -H "Authorization: Bearer $ALICE" -d '{"connectors":"[\"ws/1/connectors/api\"]"}'
+  # ---- the fixture: a governed connector + a bound secret ------------------
+  has "$LABEL: the fixture secret is stored" "$(secret ws/1/key "$ALICE" "{\"value\":\"$MARKER\",\"connectors\":[\"ws/1/connectors/api\"]}")" "HTTP:201"
   conn=$(cat <<JSON
 {"\$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},
  "destination":"{\"host\":\"localhost\",\"port\":\"$ORIGIN_PORT\",\"tls\":\"required\"}",
- "secretRefs":"[\"ws/1/secrets/key\"]",
- "splice":"{\"headers\":{\"authorization\":\"Bearer \${secret:ws/1/secrets/key}\"}}",
+ "secretRefs":"[\"ws/1/key\"]",
+ "splice":"{\"headers\":{\"authorization\":\"Bearer \${secret:ws/1/key}\"}}",
  "pathPrefixes":"[\"/v1\"]"}
 JSON
 )
@@ -423,101 +313,71 @@ JSON
   chk "$LABEL: a born-governed connector is created" "$code" "201"
 
   # ---- (4b) a verb's writes under the same rules, in a worker too -----------
-  # The worker has neither RESTACT_EGRESS_* nor RESTACT_SECRETS_*: it is handed the resolved connector prefix
-  # and mount pattern, so a verb's create under the prefix is still refused and the mount's value stays
-  # unwritable. A hand-over that is dropped makes both writes succeed on the isolation leg only.
+  # The worker has neither RESTACT_EGRESS_* nor RESTACT_SECRETS_*: it is handed the resolved connector prefix, so a
+  # verb's create under the prefix is still refused. A hand-over that is dropped makes that write succeed on the
+  # isolation leg only. An object at a secret's name is another thing, and the record's own key is out of reach.
   if [ -f "$JS_RUNNER" ]; then
-    curl -s -o /dev/null -X PUT "http://$B/act/ws/1/vp" -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}'
-    for v in birth:'obj.setAt("ws/1/connectors/evil","k","v")' mount:'obj.setAt("ws/1/secrets/key","value","planted")' \
-             policy:'obj.setAt("ws/1/secrets/vp-born","$policy","{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]}")'; do
-      code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST "http://$B/act/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
-        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }")
-      chk "$LABEL: setup: deploy ws/1/vp:${v%%:*}" "$code" "201"
-    done
-    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:birth" -H "Authorization: Bearer $ALICE")
+    put ws/1/vp "$ALICE" '{"k":"v"}' >/dev/null
+    deploy ws/1/vp:birth 'obj.setAt("ws/1/connectors/evil","k","v")'
+    deploy ws/1/vp:twin 'obj.setAt("ws/1/key","value","planted")'
+    deploy ws/1/vp:record 'obj.setAt("@secrets/ws/1/key","version","planted")'
+    deploy ws/1/vp:peek 'return "seen=" + JSON.stringify([obj.getAt("@secrets/ws/1/key","version") ?? null, obj.query({prefix:"@secrets/"}).objects])'
+    vp() { curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:$1" -H "Authorization: Bearer $ALICE"; }
+    before=$(secret ws/1/key "$ALICE")
+    resp=$(vp birth)
     has "$LABEL: a verb's create under the connector prefix is refused born-governed" "$resp" "connector-birth-ungoverned"
     has "$LABEL: ... with status 422" "$resp" "HTTP:422"
     code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/connectors/evil" -H "Authorization: Bearer $ALICE")
     chk "$LABEL: ... and the object stays absent" "$code" "404"
-    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:mount" -H "Authorization: Bearer $ALICE")
-    has "$LABEL: a verb's write of the mount's value is refused" "$resp" "HTTP:403"
-    has "$LABEL: ... naming the secrets mount" "$resp" "reserved on the secrets mount"
-    resp=$(curl -s "http://$B/act/ws/1/secrets/key" -H "Authorization: Bearer $ALICE")
-    hasnt "$LABEL: ... and the planted value is not stored" "$resp" "planted"
-    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:policy" -H "Authorization: Bearer $ALICE")
-    has "$LABEL: a verb's creating write of a \$policy on the mount is refused" "$resp" "HTTP:403"
-    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/secrets/vp-born" -H "Authorization: Bearer $ALICE")
-    chk "$LABEL: ... and the reference is never created" "$code" "404"
+    has "$LABEL: a verb's write to the object at the secret's name is ordinary" "$(vp twin)" "HTTP:200"
+    has "$LABEL: a verb's write to the secret's record is refused" "$(vp record)" '"restact_code"'
+    resp=$(vp peek)
+    has "$LABEL: a verb's read and query of the record do not reach it" "$resp" '"restact_code"'
+    hasnt "$LABEL: ... and show no version" "$resp" "seen="
+    chk "$LABEL: ... and the secret is unchanged" "$(secret ws/1/key "$ALICE")" "$before"
   elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
     bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
   else
     echo "  (skip) $LABEL: the JavaScript runner is not built"
   fi
 
-  # ---- (4c) a reference's own `write` grant --------------------------------
-  # The anchor admits bob only; the slot lets bob and dave write and carol read and write.
-  ref=ws/9/secrets/s1
+  # ---- (4c) a secret's own `write` grant ----------------------------------
+  # The anchor's policy hands bob `read` and `write` on what lies below it. That gives nothing on a secret: its own policy lets
+  # carol read and write, and dave write.
   put ws/9 "$ALICE" '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' >/dev/null
-  seal "$ref" "$ALICE" sk-test-v1 >/dev/null
-  put "$ref" "$ALICE" '{"$policy":{"read":["owner","sub:carol"],"write":["owner","sub:bob","sub:carol","sub:dave"],"delete":["owner"]}}' >/dev/null
-  v=1
-  for who in bob:$BOB carol:$CAROL dave:$DAVE; do
-    n=${who%%:*}; t=${who#*:}; v=$((v+1))
-    chk "$LABEL: $n seals the reference" "$(seal "$ref" "$t" "sk-test-$n")" "{\"version\":\"$v\"} HTTP:200"
-    has "$LABEL: ... sets a member" "$(put "$ref" "$t" "{\"note\":\"$n\"}")" "HTTP:204"
-    has "$LABEL: ... sends an empty PUT" "$(put "$ref" "$t" '{}')" "HTTP:204"
-    has "$LABEL: ... and the member is stored" "$(curl -s "http://$B/act/$ref" -H "Authorization: Bearer $ALICE")" "\"note\":\"$n\""
-    case "$n" in carol) want=200 ;; *) want=404 ;; esac
-    chk "$LABEL: ... and the grant does not widen read" \
-      "$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/$ref" -H "Authorization: Bearer $t")" "$want"
-    case "$n" in dave) st=404; code=not-found ;; *) st=403; code=forbidden ;; esac
-    resp=$(put "$ref" "$t" '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}')
+  secret ws/9/s1 "$ALICE" '{"value":"sk-test-v1"}' >/dev/null
+  has "$LABEL: the owner shares a secret with a later PUT" \
+    "$(secret ws/9/s1 "$ALICE" '{"$policy":{"read":["owner","sub:carol"],"write":["owner","sub:carol","sub:dave"],"delete":["owner"]}}')" "HTTP:200"
+  for who in carol:$CAROL dave:$DAVE; do
+    n=${who%%:*}; t=${who#*:}
+    resp=$(secret ws/9/s1 "$t" "{\"value\":\"sk-test-$n\"}")
+    reHas "$LABEL: $n stores a value" "$resp" '"version":"[^"]+".* HTTP:200$'
+    hasnt "$LABEL: ... and the answer does not repeat it" "$resp" "sk-test-$n"
+    case "$n" in
+      carol) has "$LABEL: ... a reader gets the members" "$resp" '"connectors":[]' ;;
+      *)     reHas "$LABEL: ... a non-reader gets the version alone" "$resp" '^\{"version":"[^"]+"\} HTTP:200$' ;;
+    esac
+    has "$LABEL: ... sets a list" "$(secret ws/9/s1 "$t" "{\"connectors\":[\"ws/9/connectors/$n\"]}")" "HTTP:200"
+    has "$LABEL: ... sends an empty PUT" "$(secret ws/9/s1 "$t" '{}')" "HTTP:200"
+    has "$LABEL: ... and the list is stored" "$(secret ws/9/s1 "$ALICE")" "\"connectors\":[\"ws/9/connectors/$n\"]"
+    case "$n" in carol) want=200; st=403; code=forbidden ;; *) want=404; st=404; code=not-found ;; esac
+    has "$LABEL: ... and the grant does not widen read" "$(secret ws/9/s1 "$t")" "HTTP:$want"
+    resp=$(secret ws/9/s1 "$t" "$OWN")
     has "$LABEL: ... and may not set \$policy" "$resp" "HTTP:$st"
     has "$LABEL: ... answering $code" "$resp" "\"restact_code\":\"$code\""
   done
-  # A caller with no grant: the stored reference answers as an absent one does.
-  stored=$(seal "$ref" "$MALLORY" sk-test-x); free=$(seal ws/9/secrets/s2 "$MALLORY" sk-test-x)
-  has "$LABEL: no grant: seal is refused" "$stored" "\"restact_code\""
-  chk "$LABEL: ... as at an absent path" "$stored" "${free//s2/s1}"
-  stored=$(put "$ref" "$MALLORY" '{"note":"x"}'); free=$(put ws/9/secrets/s2 "$MALLORY" '{"note":"x"}')
-  has "$LABEL: no grant: a member PUT is refused" "$stored" "\"restact_code\""
-  chk "$LABEL: ... as at an absent path" "$stored" "${free//s2/s1}"
-
-  # The same grant through a verb bound outside the anchor, so the write runs in a worker under isolation.
-  if [ -f "$JS_RUNNER" ]; then
-    put ws/8/vp "$ALICE" '{"k":"v"}' >/dev/null
-    for v in set:'obj.setAt("ws/9/secrets/s1","tag","by-verb")' setgone:'obj.setAt("ws/9/secrets/s2","tag","by-verb")' \
-             cas:'obj.setAtIf("ws/9/secrets/s1","tag","new","by-verb")' drop:'obj.removeAt("ws/9/secrets/s1","tag")'; do
-      code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST "http://$B/act/modules?verb=ws/8/vp:${v%%:*}&kind=action&exec=public&lang=text/javascript&wall_ms=30000" \
-        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }")
-      chk "$LABEL: setup: deploy ws/8/vp:${v%%:*}" "$code" "201"
+  # No grant, and the anchor's grant alone: a stored secret answers as a free name does, and stays as it is.
+  before=$(secret ws/9/s1 "$ALICE")
+  for who in mallory:$MALLORY bob:$BOB; do
+    n=${who%%:*}; t=${who#*:}
+    for body in '{"value":"sk-test-x"}' '{"connectors":["ws/9/connectors/x"]}' '{}'; do
+      stored=$(secret ws/9/s1 "$t" "$body"); free=$(secret ws/9/s2 "$t" "$body")
+      has "$LABEL: $n: a PUT of $body is refused" "$stored" "\"restact_code\""
+      chk "$LABEL: ... as at a free name" "$stored" "${free//s2/s1}"
     done
-    run() { curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/8/vp:$1" -H "Authorization: Bearer $2"; }
-    member() { curl -s "http://$B/act/$ref" -H "Authorization: Bearer $ALICE"; }
-    for who in bob:$BOB dave:$DAVE; do
-      n=${who%%:*}; t=${who#*:}
-      has "$LABEL: $n's set-at writes the member" "$(run set "$t")" "HTTP:200"
-      has "$LABEL: ... and it is stored" "$(member)" '"tag":"by-verb"'
-      has "$LABEL: ... set-at-if with the right expectation is still 412 to a non-reader" "$(run cas "$t")" "HTTP:412"
-      has "$LABEL: ... and changes nothing" "$(member)" '"tag":"by-verb"'
-      has "$LABEL: ... remove-at removes it" "$(run drop "$t")" "HTTP:200"
-      hasnt "$LABEL: ... and it is gone" "$(member)" '"tag"'
-    done
-    has "$LABEL: a reader-writer's set-at writes" "$(run set "$CAROL")" "HTTP:200"
-    has "$LABEL: ... and its set-at-if compares" "$(run cas "$CAROL")" "HTTP:200"
-    has "$LABEL: ... storing the new value" "$(member)" '"tag":"new"'
-    stored=$(run set "$MALLORY"); free=$(run setgone "$MALLORY")
-    has "$LABEL: no grant: a verb's set-at is refused" "$stored" "\"restact_code\""
-    hasnt "$LABEL: ... and nothing is stored" "$(member)" '"tag":"by-verb"'
-    has "$LABEL: ... remove-at is refused" "$(run drop "$MALLORY")" "\"restact_code\""
-    has "$LABEL: ... and the member stays" "$(member)" '"tag":"new"'
-    a=${stored//set/X}; a=${a//s1/N}; b=${free//setgone/X}; b=${b//s2/N}
-    chk "$LABEL: ... set-at answers as at an absent path" "$a" "$b"
-  elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
-    bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
-  else
-    echo "  (skip) $LABEL: the JavaScript runner is not built"
-  fi
+    chk "$LABEL: $n: a GET answers as at a free name" "$(secret ws/9/s1 "$t")" "$(secret ws/9/s2 "$t" | sed 's/s2/s1/g')"
+  done
+  chk "$LABEL: ... and the secret is unchanged" "$(secret ws/9/s1 "$ALICE")" "$before"
 
   # ---- (4) the credentialed round trip -------------------------------------
   : > "$ORIGIN_LOG"
@@ -531,7 +391,7 @@ JSON
   hostlog=$(cat "$HOST_LOG")
   hasnt "$LABEL: D7 — the host's own stdout+stderr never carry the value" "$hostlog" "$MARKER"
   has   "$LABEL: D9 — the call is audited" "$hostlog" "egress-audit:"
-  has   "$LABEL: ... naming the reference PATH" "$hostlog" "secrets=ws/1/secrets/key"
+  has   "$LABEL: ... naming the secret" "$hostlog" "secrets=ws/1/key"
   # B-2: the BYTE-LEVEL grammar, line-anchored, column 0,
   # single spaces between fields, exact field order — masking only the
   # runtime-dependent numeric fields (the origin's ephemeral port,
@@ -545,7 +405,7 @@ JSON
   # return-value-level).
   reHas "$LABEL: D9 — the egress-audit: line matches the pinned grammar byte-for-byte" \
     "$hostlog" \
-    '^egress-audit: connector=ws/1/connectors/api principal=alice method=GET target=localhost:[0-9]+/v1/things secrets=ws/1/secrets/key outcome=ok status=200 bytes_in=[0-9]+ bytes_out=[0-9]+ wall_ms=[0-9]+ ts=[0-9]+$'
+    '^egress-audit: connector=ws/1/connectors/api principal=alice method=GET target=localhost:[0-9]+/v1/things secrets=ws/1/key outcome=ok status=200 bytes_in=[0-9]+ bytes_out=[0-9]+ wall_ms=[0-9]+ ts=[0-9]+$'
   stored=$(grep -rl "$MARKER" "$DATA" 2>/dev/null | head -1)
   chk "$LABEL: D7 — no stored object contains the value" "${stored:-none}" "none"
 
@@ -563,7 +423,7 @@ JSON
 
   # ---- (5) refusals by name -------------------------------------------------
   resp=$(curl -s -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings&method=POST" \
-    -H "Authorization: Bearer $ALICE" --data-binary '{"k":"${secret:ws/1/secrets/key}"}')
+    -H "Authorization: Bearer $ALICE" --data-binary '{"k":"${secret:ws/1/key}"}')
   has "$LABEL: a caller-planted placeholder is refused" "$resp" "placeholder-in-caller-data"
   # M1 (fix round 2): the redirect assertion now actually REACHES the origin's
   # redirect branch — `/v1/redirect` is under the connector's own
@@ -658,29 +518,26 @@ JSON
       has   "$LABEL: control: the owner still calls" "$(bare "$ALICE")" '"status":200'
     done
 
-    # A secret reference's list counts only when the reference itself stores it.
-    put ws/12/secrets "$ALICE" '{"k":"v"}' >/dev/null
-    deploy "ws/12/secrets/{id}:mark" "1"
-    code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/12/secrets/{id}:mark/props" -H "$JA" -H "Authorization: Bearer $ALICE" \
+    # A secret's list counts only when the secret itself stores it: neither a default that a verb declares for the object at
+    # the same path nor the member of an object above it stands in.
+    put ws/12 "$ALICE" '{"k":"v"}' >/dev/null
+    put ws/12/key "$ALICE" '{"k":"v"}' >/dev/null
+    deploy "ws/12/{id}:mark" "1"
+    code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/12/{id}:mark/props" -H "$JA" -H "Authorization: Bearer $ALICE" \
       -d '{"dataProperties":[{"name":"connectors","inherit":true,"default":"[\"ws/12/connectors/api\"]","acl":{"read":["public"],"write":["owner"]}}]}')
     chk "$LABEL: a verb declares a default connectors list" "$code" "204"
-    has "$LABEL: a reference with no list is sealed" "$(seal ws/12/secrets/key "$ALICE" "$MARKER")" "HTTP:200"
+    has "$LABEL: a secret with no list is stored" "$(secret ws/12/key "$ALICE" "{\"value\":\"$MARKER\"}")" "HTTP:201"
     has "$LABEL: its connector is created" "$(put ws/12/connectors/api "$ALICE" "${conn//ws\/1\//ws/12/}")" "HTTP:201"
     keyed() { curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F12%2Fconnectors%2Fapi&target=%2Fv1%2Fthings" -H "Authorization: Bearer $ALICE"; }
-    put lists12 "$ALICE" '{"k":"v"}' >/dev/null
-    deploy "lists12:see" "return 'list=' + String(obj.getAt('ws/12/secrets/key', 'connectors') ?? 'none')"
-    listed() { curl -s -X POST "http://$B/act/lists12:see" -H "Authorization: Bearer $ALICE"; }
     for from in default ancestor; do
-      if [ "$from" = ancestor ]; then put ws/12/secrets "$ALICE" '{"connectors":"[\"ws/12/connectors/api\"]"}' >/dev/null; fi
+      if [ "$from" = ancestor ]; then put ws/12 "$ALICE" '{"connectors":"[\"ws/12/connectors/api\"]"}' >/dev/null; fi
       : > "$ORIGIN_LOG"
       has   "$LABEL: a list from the $from does not count" "$(keyed)" '"restact_code":"secret-not-bound"'
       chk   "$LABEL: ... before the origin hears of it" "$(wc -c < "$ORIGIN_LOG" | tr -d ' ')" "0"
-      has   "$LABEL: ... and a verb's getAt finds none" "$(listed)" "list=none"
-      hasnt "$LABEL: ... and a GET of the reference shows none" "$(curl -s "http://$B/act/ws/12/secrets/key" -H "Authorization: Bearer $ALICE")" "connectors"
+      has   "$LABEL: ... and a GET of the secret shows an empty one" "$(secret ws/12/key "$ALICE")" '"connectors":[]'
     done
-    put ws/12/secrets/key "$ALICE" '{"connectors":"[\"ws/12/connectors/api\"]"}' >/dev/null
-    has "$LABEL: control: the same list stored on the reference counts" "$(keyed)" '"status":200'
-    has "$LABEL: control: ... and a verb's getAt finds it" "$(listed)" "ws/12/connectors/api"
+    secret ws/12/key "$ALICE" '{"connectors":["ws/12/connectors/api"]}' >/dev/null
+    has "$LABEL: control: the same list stored on the secret counts" "$(keyed)" '"status":200'
   elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
     bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
   else
