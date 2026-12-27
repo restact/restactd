@@ -1918,11 +1918,11 @@ fn random_record(rng: &mut Rng, level: usize, leaf: bool) -> crate::store::Attrs
         attrs.insert("$owner".to_string(), owner);
     }
     let hands_down = |read: &str| json!({ "read": [read], "inherit": ["read"] }).to_string();
-    let policy = match rng.below(17) {
+    let policy = match rng.below(22) {
         0 => Some(Value::from("{not json")),
         1 => Some(Value::from(policy_json(true, "public"))),
         2 => Some(Value::from(policy_json(true, "owner"))),
-        3 | 11..=13 => Some(Value::from(policy_json(false, "public"))),
+        3 | 11..=16 => Some(Value::from(policy_json(false, "public"))),
         4 => Some(Value::from(policy_json(false, "owner"))),
         5 | 6 => Some(Value::from(hands_down("public"))),
         7 => Some(Value::from(hands_down("owner"))),
