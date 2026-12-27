@@ -53,6 +53,8 @@ pub use shared::{PgQuotaStore, PgSharedState};
 #[cfg(test)]
 pub(crate) use store::take_statement_sizes;
 pub use store::PgStore;
+#[cfg(test)]
+pub(crate) use store::PATH_LOCK_CLASS;
 
 use std::future::Future;
 use std::io;

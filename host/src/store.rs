@@ -2668,6 +2668,24 @@ pub trait Store: Send + Sync {
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;
 
+    /// [`put_attrs`](Self::put_attrs) while the row is still `read`, what the caller read before (empty: there was no row).
+    /// `false`: it is not, and nothing was written. The owner and the bytes charged to it may not change. The caller holds
+    /// the path's lock; the condition is for what the lock cannot stop, a write whose answer was lost and that lands later.
+    /// The default suits a store where no write lands after its error.
+    fn put_attrs_if(&self, object_path: &str, attrs: &Attrs, read: &Attrs) -> io::Result<bool> {
+        if self.get_attrs(object_path)? != *read {
+            return Ok(false);
+        }
+        self.put_attrs(object_path, attrs).map(|()| true)
+    }
+    /// [`delete_attrs`](Self::delete_attrs) while the row is still `read`, as in [`put_attrs_if`](Self::put_attrs_if).
+    fn delete_attrs_if(&self, object_path: &str, read: &Attrs) -> io::Result<bool> {
+        if self.get_attrs(object_path)? != *read {
+            return Ok(false);
+        }
+        self.delete_attrs(object_path).map(|()| true)
+    }
+
     /// Persist a SET of object writes as ONE unit (ADR-0050, ADR-0184): the set is all or nothing
     /// on any error the call returns, and a concurrent reader on ANOTHER node never observes a torn
     /// subset (key 1 new, key 2 old). It is atomic across a crash only where the backend says so

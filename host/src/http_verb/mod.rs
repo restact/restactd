@@ -676,7 +676,7 @@ pub(crate) fn parse_verify(verify: Option<&str>, secret: Option<&str>) -> Result
                     scheme: scheme.to_string(),
                     secret: crate::wasm_exec::without_leading_slash(s).to_string(),
                 }),
-                _ => at("verify", "verify needs verify_secret, the path of the secret reference holding the key"),
+                _ => at("verify", "verify needs verify_secret, the name of the secret holding the key"),
             }
         }
     }
