@@ -81,13 +81,14 @@ pub(crate) fn to_io<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::E
 }
 
 /// Whether the server itself answered that the statement failed, which undoes it. A `FATAL` ends the connection and can
-/// follow a commit, so it says nothing.
+/// follow a commit, and the connection errors (class 08) and `40003` say that the outcome is not known.
 pub(crate) fn refused_by_the_database(e: &io::Error) -> bool {
     use sqlx::postgres::{PgDatabaseError, PgSeverity};
     let said =
         e.get_ref().and_then(|inner| inner.downcast_ref::<sqlx::Error>()).and_then(sqlx::Error::as_database_error);
-    said.and_then(|d| d.try_downcast_ref::<PgDatabaseError>())
-        .is_some_and(|d| matches!(d.severity(), PgSeverity::Error))
+    said.and_then(|d| d.try_downcast_ref::<PgDatabaseError>()).is_some_and(|d| {
+        matches!(d.severity(), PgSeverity::Error) && !d.code().starts_with("08") && d.code() != "40003"
+    })
 }
 
 /// The shared connection pools + dedicated runtime that every PG backend object
