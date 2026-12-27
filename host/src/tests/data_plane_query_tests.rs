@@ -7,7 +7,6 @@
 //! One filter selects the file: `cargo test -p restactd --lib data_plane_query`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;

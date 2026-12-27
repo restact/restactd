@@ -15,7 +15,8 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 
 use crate::secret_lookup::{Refused, SecretParts, SecretRequest, SecretUse};
-use crate::store::{Attrs, MemStore, Store};
+use crate::events::EventTransport;
+use crate::store::{Attrs, AttrsExt, MemStore};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, uniq};
 use crate::tests::secrets_rig::*;

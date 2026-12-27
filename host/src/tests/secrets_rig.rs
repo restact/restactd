@@ -13,7 +13,7 @@ use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::policy::{Policy, Subject};
 use crate::secrets::SecretsBackend;
-use crate::store::{Attrs, MemStore, Store};
+use crate::store::{Attrs, AttrsExt, MemStore, Store};
 use crate::tests::grants_tests::{token, SECRET};
 use crate::wasm_exec::secret_records::{record_key, SecretWrite, SecretWritten};
 use crate::wasm_exec::{InvokeError, WasmtimeExecutor};

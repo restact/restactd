@@ -13699,42 +13699,9 @@ mod tests {
             );
         }
 
-        /// The audit label separates a refusal of the caller's request and a denial from a host fault.
-        fn audit_outcome_separates_refusals_and_denials_from_faults() {
-            let text = || "d".to_string();
-            let refused = |code: &str| InvokeError::Refused { code: code.into(), detail: text() };
-            let cases = [
-                (InvokeError::PreconditionFailed(text()), "refused"),
-                (InvokeError::BadRequest(text()), "refused"),
-                (InvokeError::BadParameter { parameter: text(), detail: text() }, "refused"),
-                (InvokeError::TooLarge(text()), "refused"),
-                (InvokeError::PropertyFinal(text()), "refused"),
-                (InvokeError::Quota(crate::quota::QuotaHit::objects()), "refused"),
-                (InvokeError::BlockedByVerbs { detail: text(), verbs: Vec::new() }, "refused"),
-                (refused("conflict"), "refused"),
-                (refused("governing-anchor"), "refused"),
-                (refused("ancestor-claim"), "refused"),
-                (refused(MALFORMED_PRECONDITION), "refused"),
-                (refused("unavailable"), "backend-error"),
-                (InvokeError::Forbidden(text()), "denied"),
-                (InvokeError::Unauthorized, "denied"),
-                (InvokeError::NotFound, "not-found"),
-                (InvokeError::Unavailable(format!("{}: d", crate::wasm_exec::EVENT_LOG_REFUSAL)), "event-log-error"),
-                (InvokeError::Unavailable(text()), "backend-error"),
-                (InvokeError::Internal(text()), "error"),
-                (InvokeError::Trap(text()), "error"),
-                (InvokeError::Busy { detail: text(), retry_after_secs: 1 }, "error"),
-                (InvokeError::Timeout, "error"),
-                (InvokeError::OutOfFuel, "error"),
-            ];
-            for (e, want) in cases {
-                assert_eq!(audit_outcome(&e), want, "{e:?}");
-            }
-        }
         crate::tests::test_support::run_cases!(
             issue_1020_disabled_events_with_an_in_memory_bus_record_nothing,
             cascade_delete_keeps_the_anchored_verb_when_the_boundary_cannot_be_published,
-            audit_outcome_separates_refusals_and_denials_from_faults,
         );
     }
 

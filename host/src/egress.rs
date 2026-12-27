@@ -3174,9 +3174,9 @@ mod tests {
     use crate::auth::SubScope;
     use crate::store::{MemStore, Store};
     use crate::tests::fault_store_tests::FaultStore;
+    use crate::tests::secrets_rig::Vault;
     use crate::tests::test_support::TlsListener;
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Every refusal test asserts the outbound seam was NOT reached: `send` is
     // the ONLY place an outbound request could ever originate, and it bumps

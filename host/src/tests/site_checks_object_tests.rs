@@ -26,7 +26,7 @@ use crate::tests::grants_tests::{token, Resp};
 use crate::tests::sec_principal_tests::stock;
 use crate::tests::secrets_rig::Vault;
 use crate::tests::site_checks_support::*;
-use crate::wasm_exec::{VerbKind, WasmtimeExecutor};
+use crate::wasm_exec::VerbKind;
 use crate::{HostBuilder, Principal, PropAcl, PropScope, PropertyDef};
 
 const MARKER: &str = "kumquat";

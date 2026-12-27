@@ -11,7 +11,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::ancestry_guard::{AncestryGuard, CreateOrigin};
+use crate::ancestry_guard::AncestryGuard;
 use crate::coordinator::{Coordinator, FileLockCoordinator};
 use crate::policy::Policy;
 use crate::store::{FsStore, Store};

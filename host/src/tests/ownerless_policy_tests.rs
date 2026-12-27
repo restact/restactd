@@ -11,11 +11,11 @@ use tower::ServiceExt;
 
 use crate::store::{Attrs, Store};
 use crate::tests::grants_tests::{backends, token, uniq};
-use crate::tests::member_list_tests::{deploy_remove, interpreter, native, none_failed, outcome_of, Mid, Nat};
+use crate::tests::member_list_tests::{deploy_remove, native, none_failed, outcome_of, Nat};
 use crate::tests::secrets_rig::{record, rig_with, secret_req, send, Opts, Req, CANARY};
 use crate::tests::set_subject_tests as guest;
 use crate::wasm_exec::secret_records::record_key;
-use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
+use crate::wasm_exec::WasmtimeExecutor;
 
 /// The writes of an object, each as one request or one verb command. The deletes are controls: an object's own
 /// `$policy` decides them whether or not it has an owner.
