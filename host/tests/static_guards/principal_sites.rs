@@ -35,6 +35,7 @@ const UNASKED: &[&str] = &[
     "is_verified_delegated",
     "principal_from_claims",
     "principal_from_trusted_headers",
+    "registrant",
     "registrant_principal",
     "sub_token_principal",
     "verified_delegated_claims",
@@ -43,6 +44,7 @@ const UNASKED: &[&str] = &[
     "verify_hs256",
     "verify_with",
     "verify_with_jwk",
+    "who",
 ];
 
 /// Functions that return a principal and are, or end in, a place that must ask. Their uses are not scanned.
@@ -83,6 +85,8 @@ const BUDGET: &str =
     "reads or writes an `llm` budget row as the budget's owner: no code runs and the owner gets nothing";
 const BINDS: &str = "a live grant takes rights from its actor here, so a refused one still counts";
 const OWN_GRANTS: &str = "finds the signed-in caller's own grants, to list or revoke them";
+const SITE_CHECK: &str =
+    "tells the server's own checks who a worker's call runs as; `fire_hook` starts a hook, and asks";
 const STORED: &str = "a store write or count: it returns no principal, and its callers decide who may ask for it";
 
 const PLACES: &[Place] = &[
@@ -414,6 +418,34 @@ const PLACES: &[Place] = &[
         holds: &[("registrant_principal", 1)],
         class: NoAuthority,
         why: BUDGET,
+    },
+    Place {
+        file: "site_checks/parent.rs",
+        function: "registrant",
+        holds: &[("registrant_principal", 1)],
+        class: NoAuthority,
+        why: SITE_CHECK,
+    },
+    Place {
+        file: "site_checks/parent.rs",
+        function: "who",
+        holds: &[("registrant", 1)],
+        class: NoAuthority,
+        why: SITE_CHECK,
+    },
+    Place {
+        file: "site_checks/parent.rs",
+        function: "judge",
+        holds: &[("who", 1)],
+        class: NoAuthority,
+        why: SITE_CHECK,
+    },
+    Place {
+        file: "site_checks/parent.rs",
+        function: "prepare",
+        holds: &[("who", 1)],
+        class: NoAuthority,
+        why: SITE_CHECK,
     },
     // ---- nobody
     Place {
