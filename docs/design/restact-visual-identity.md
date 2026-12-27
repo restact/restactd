@@ -1,6 +1,9 @@
 # REST:ACT — visual identity
 
-Use this guide for restact.org, the protocol README, the documentation and the draft site.
+This guide describes the original artwork used in the repository and protocol README.
+The website and its documentation use the blue wordmark and Public Sans from
+restact-site. See [Keep the docs theme in sync](../../docs-site/README.md#keep-the-docs-theme-in-sync)
+to update the web theme.
 The SVG files are in [`docs/images/`](../images/). Section 8 lists which asset to use for each background and size.
 
 ## 1. The name
@@ -93,8 +96,7 @@ on the light ground, under the 4.5 : 1 floor for body text.
 
 ## 5. Typography
 
-1. **Space Grotesk** (brand voice): 700 for the wordmark and headlines, 400/500 for body copy on
-   restact.org.
+1. **Space Grotesk** at weight 700 for the original wordmark and headlines.
 2. **JetBrains Mono** (the wire): routes, verbs, methods, status codes, counts, code, and the
    spec's normative keywords (`MUST`).
 

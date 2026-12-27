@@ -27,9 +27,6 @@ importers:
       '@fontsource-variable/public-sans':
         specifier: ^5.3.1
         version: 5.3.1
-      '@fontsource-variable/space-grotesk':
-        specifier: ^5.3.1
-        version: 5.3.1
       astro:
         specifier: 7.5.3
         version: 7.5.3(@astrojs/markdown-remark@7.4.0(supports-color@10.2.2))(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
@@ -557,9 +554,6 @@ packages:
 
   '@fontsource-variable/public-sans@5.3.1':
     resolution: {integrity: sha512-CqFfKAccDwwTjSB+8xcAyiCbOcd9V35/Jm/X01OjmAkzTX5+MO78vw09oNfX9qxYcdEf+/wTc0X0SjcEIkMXEQ==}
-
-  '@fontsource-variable/space-grotesk@5.3.1':
-    resolution: {integrity: sha512-GhwnT6YFaclGwj/9pICM7l1TIXxlV1SH4m2hc0dFkkrmonervA/Hl88sMblYVYMFxfDVLaUQ7Hr4xw8lqM4+Dg==}
 
   '@fortawesome/fontawesome-free@6.7.2':
     resolution: {integrity: sha512-JUOtgFW6k9u4Y+xeIaEiLr3+cjoUPiAuLXoyKOJSia6Duzb7pq+A76P9ZdPDoAoxHdHzq6gE9/jKBGXlZT8FbA==}
@@ -3494,8 +3488,6 @@ snapshots:
   '@fontsource-variable/jetbrains-mono@5.3.1': {}
 
   '@fontsource-variable/public-sans@5.3.1': {}
-
-  '@fontsource-variable/space-grotesk@5.3.1': {}
 
   '@fortawesome/fontawesome-free@6.7.2': {}
 

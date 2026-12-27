@@ -43,6 +43,27 @@ wraps each in a figure. The links work without browser JavaScript.
   links work too. `astro preview` serves `dist/` on loopback at `DOCS_SITE_PORT`
   (default 9191).
 
+## Keep the docs theme in sync
+
+The docs follow the operating system until a reader chooses a different theme.
+Switching back to the system theme resumes automatic updates. On restact.org,
+the docs and the main site share the `restact-theme` preference. The GitHub
+Pages mirror remembers its own choice.
+
+To pick up design changes, run this from `docs-site/` with a trusted checkout
+of [restact-site](https://github.com/restact/restact-site).
+
+```sh
+node scripts/sync-theme.mjs ../../restact-site
+cd ..
+make docs-site-check
+```
+
+Review and commit the updated tokens, wordmark, favicon, toggle and theme script.
+They live in this repository so GitHub Pages can build on its own. Edit
+`src/styles/theme.css` for Starlight layout and diagram styles. The code
+highlighter reads its colors from the shared tokens.
+
 ## Source links
 
 Source links point to `main` by default. Use `DOCS_REF=<tag or branch>` or pass

@@ -8,10 +8,7 @@
  * stale, and a stale number hides a regression. This regenerates every ratio from the tokens, so a
  * token edit moves the measurement with it.
  *
- * WHAT IT READS. `src/styles/theme.css`, and nothing else: the base `:root` blocks are the dark
- * scheme, `:root[data-theme='light']` is what the light scheme rebinds over it. Pairs are named by
- * TOKEN, never by hex, so a token edit moves the measurement with it and cannot silently leave a
- * stale ratio behind.
+ * The color reader combines the shared site tokens with the docs diagram colors.
  *
  * WHAT IT CANNOT SEE. Only the pairs listed in PAIRS below, and only flat colours — no alpha
  * compositing, no gradients, and nothing about what actually paints on the built page. A colour
@@ -20,27 +17,10 @@
  * boundaries of a UI component.
  */
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { colors } from '../src/lib/theme-colors.mjs';
 import { palette as ec } from '../src/lib/ec-themes.mjs';
 
-const CSS = fileURLToPath(new URL('../src/styles/theme.css', import.meta.url));
-
-/** Plain-hex custom properties per rule, split by selector: rules naming the light scheme rebind the
- *  base tokens, every other `:root` rule is the base (the dark scheme and the scheme-invariant blocks). */
-function schemes(css) {
-  const base = {};
-  const lightOnly = {};
-  for (const [, selector, body] of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (!/:root/.test(selector) || /:not\(/.test(selector)) continue;
-    const target = /data-theme=['"]light['"]/.test(selector) ? lightOnly : base;
-    for (const [, name, value] of body.matchAll(/(--[\w-]+)\s*:\s*(#[0-9a-fA-F]{3,6})\s*;/g)) target[name] = value.trim();
-  }
-  return { dark: base, light: { ...base, ...lightOnly } };
-}
-
-const css = readFileSync(CSS, 'utf8');
-const { dark, light } = schemes(css);
+const { dark, light } = colors;
 
 /** #rgb / #rrggbb → [r, g, b], 0-255. Anything else is a hard error: a silent 0 would read as
  *  black and inflate every ratio it appears in. */
@@ -71,13 +51,12 @@ export function ratio(fg, bg) {
  * of a UI component. */
 const PAIRS = [
   ['body text', '--ink', '--ground', 4.5],
-  ['header text on the brand band', '--on-brand', '--brand', 4.5],
   ['body text on a panel', '--ink', '--surface', 4.5],
   ['secondary text', '--ink-2', '--ground', 4.5],
   ['tertiary text, on its worst ground', '--ink-3', '--surface-2', 4.5],
   ['link and accent as text', '--signal', '--ground', 4.5],
   ['link hover', '--signal-hover', '--ground', 4.5],
-  ['label on the primary fill', '--on-signal', '--signal', 4.5],
+  ['label on the primary fill', '--on-brand', '--brand', 4.5],
   ['action colour as text', '--action', '--ground', 4.5],
   ['good', '--good', '--surface-2', 3],
   ['warn', '--warn', '--surface-2', 3],
@@ -96,9 +75,7 @@ const PAIRS = [
   ['person border on the plate', '--c4-person-line', '--c4-plate', 3],
   ['external border on the plate', '--c4-external-line', '--c4-plate', 3],
   ['element border on its fill', '--c4-element-line', '--c4-element', 3],
-  // The current nav item: --signal in the dark scheme, --signal-hover in the light one.
-  ['current nav item', '--signal', '--surface-2', 4.5, 'dark'],
-  ['current nav item', '--signal-hover', '--surface-2', 4.5, 'light'],
+  ['current nav item', '--signal', '--surface-2', 4.5],
   // Expressive Code syntax colours (src/lib/ec-themes.mjs, literal hex per scheme) on the grounds the
   // site renders them on: codeBackground and terminalBackground are --sunk, the title bars --sunk-head.
   ...['dark', 'light'].flatMap((scheme) => [

@@ -30,6 +30,15 @@ test('embargo: every issue and PR reference is refused, in every form, word-boun
   }
 });
 
+test('embargo: Expressive Code color pairs are markup, but the same digits in prose are an issue', () => {
+  const span = '<span style="--0:#A3AEC6;--1:#596375">';
+  assert.deepEqual(hits(span + 'comment</span>'), []);
+  assert.deepEqual(hits('<span style="--0:#123456;--1:#abcdef">x</span>'), []);
+  for (const text of ['#596375', 'see #596375.', '--1:#596375', 'title="#596375"', span + '#596375</span>']) {
+    assert.deepEqual(hits(text).map(h => h.match), ['#596375'], text);
+  }
+});
+
 test('embargo: a design-record id and its decision path are refused', () => {
   for (const t of ['ADR-0042', 'see ADR-0043 for', 'spec/decisions/0042-foo.md']) assert.ok(hits(t).length > 0, t);
   for (const t of ['ADR-00420', '10042-x', '0041-x.md', '0043-bar.md']) assert.deepEqual(hits(t), [], t);
