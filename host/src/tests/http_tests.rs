@@ -23076,18 +23076,14 @@ async fn inherited_value_walk_fault_cases() {
         fs.heal();
         assert_eq!(get_as(&st, "/act/inh/g1/o1", &alice).await.0, StatusCode::OK, "healed");
     }
-    /// A subscribe needs only "exists and readable", so a fault on a nearer ancestor of an object that
-    /// declares an inherited property does not touch it, and a one-shot fault on the topic's own record is
-    /// a 503 (not a 404 from a second, healthy read).
-    async fn sse_open_ignores_an_inherited_walk_fault_and_503s_a_one_shot_own_record_fault() {
+    /// A subscribe reads the replay floor above an object with no `$policy`, so a fault on a nearer ancestor is
+    /// a 503, as is a one-shot fault on the topic's own record (not a 404 from a second, healthy read).
+    async fn sse_open_503s_an_unreadable_floor_above_and_a_one_shot_own_record_fault() {
         let (st, fs, alice) = inherited_walk_state().await;
         assert_eq!(sse_open_status(&st, "/act/inh/g1/o1", &alice).await, StatusCode::OK, "control");
         fs.fail_get_attrs("inh/g1");
-        assert_eq!(
-            sse_open_status(&st, "/act/inh/g1/o1", &alice).await,
-            StatusCode::OK,
-            "the inherited walk is not run"
-        );
+        // A floor that cannot be read refuses (ADR-0158 D5), for the owner too.
+        assert_eq!(sse_open_status(&st, "/act/inh/g1/o1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
         fs.heal();
         let before = fs.injected();
         fs.fail_get_attrs_nth("inh/g1/o1", 1);
@@ -23119,7 +23115,7 @@ async fn inherited_value_walk_fault_cases() {
     }
     crate::tests::test_support::run_async_cases!(
         inherited_value_walk_fault_on_a_nearer_ancestor_answers_503_not_the_farther_holders_value,
-        sse_open_ignores_an_inherited_walk_fault_and_503s_a_one_shot_own_record_fault,
+        sse_open_503s_an_unreadable_floor_above_and_a_one_shot_own_record_fault,
         sse_open_under_a_one_shot_anchor_fault_is_503,
         sub_token_mint_under_a_store_fault_is_503_not_403,
     );

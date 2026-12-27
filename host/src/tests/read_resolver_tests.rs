@@ -386,7 +386,16 @@ impl World {
         response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string)
     }
 
-    /// Every interface's yes or no for `who` reading `x`, hooks apart. `tag` is an `ETag` of `x`, asked with
+    /// What a subscribe to `x` answers `who`, and what the live gate answers for an event of it.
+    async fn streams(&self, who: &str, x: &str) -> (StatusCode, bool) {
+        let accept = [("accept", "text/event-stream")];
+        let (s, _) = self.send("GET", &format!("/act/{x}"), who, &accept, "").await;
+        let ev = self.st.event_bus.publish(x, "note", "{}");
+        let gate = crate::registrations::event_read_gate(&*self.st.exec, &ev, &principal(who));
+        (s, gate.is_ok())
+    }
+
+    /// Every interface's yes or no for `who` reading `x`, hooks and streams apart. `tag` is an `ETag` of `x`, asked with
     /// where `who` is answered none of their own; `look` is a verb that whoever reads `x` may run.
     async fn ask(&self, who: &str, root: &str, x: &str, tag: &str, look: Option<&str>) -> Vec<(&'static str, bool)> {
         let marker = format!("mark-{root}");
@@ -422,14 +431,6 @@ impl World {
             .and_then(|v| v["objects"].as_array().map(|a| a.iter().any(|o| o["path"] == x)));
         out.push(("listing", s == StatusCode::OK && listed == Some(true)));
 
-        let accept = [("accept", "text/event-stream")];
-        let (s, _) = self.send("GET", &format!("/act/{x}"), who, &accept, "").await;
-        out.push(("SSE subscribe", s == StatusCode::OK));
-
-        let ev = self.st.event_bus.publish(x, "note", "{}");
-        let gate = crate::registrations::event_read_gate(&*self.st.exec, &ev, &principal(who));
-        out.push(("SSE event gate", gate.is_ok()));
-
         if self.verbs {
             let (s, b) = self.verb(who, "get", x).await;
             out.push(("get-at", s == StatusCode::OK && b.contains(&marker)));
@@ -447,6 +448,9 @@ impl World {
 }
 
 /// The interfaces other than hooks, for one row and one caller.
+///
+/// A replay floor that cannot be read refuses (ADR-0158 D5), so the owner's streams answer `503` under a folder
+/// that cannot be read, while every other interface serves the owner without asking it.
 async fn ask_direct(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec<String>) {
     let who = CALLERS[caller];
     let root = w.root();
@@ -478,6 +482,8 @@ async fn ask_direct(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec
         let want = !(unsure && face == "meta=access");
         assert_eq!(yes, want, "{at} / {who} / {face}: control, x is public");
     }
+    let streams = w.streams(who, &x).await;
+    assert_eq!(streams, (StatusCode::OK, true), "{at} / {who} / streams: control, x is public");
     w.store.put_attrs(&x, &stored).expect("restore x");
     w.store.put_attrs(&b, &stored_b).expect("restore b");
 
@@ -492,8 +498,20 @@ async fn ask_direct(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec
             wrong.push(format!("{at} / {who} / {face}: expected {}, got {}", yn(want), yn(got)));
         }
     }
-    if r.broken != Broken::Nothing && want {
-        if w.store.injected() != injected {
+    // Counted before the streams, whose floor does read the folder.
+    let asked = w.store.injected();
+    let (status, live) = w.streams(who, &x).await;
+    let floor_unread = r.broken != Broken::Nothing && want;
+    let expected = match (floor_unread, want) {
+        (true, _) => status == StatusCode::SERVICE_UNAVAILABLE && !live,
+        (false, true) => status == StatusCode::OK && live,
+        (false, false) => status != StatusCode::OK && !live,
+    };
+    if !expected {
+        wrong.push(format!("{at} / {who} / streams: subscribe answered {status}, live gate {}", yn(live)));
+    }
+    if floor_unread {
+        if asked != injected {
             wrong.push(format!("{at} / {who}: a folder was read for the owner of x"));
         }
     } else if r.broken != Broken::Nothing {
