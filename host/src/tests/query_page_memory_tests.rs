@@ -164,7 +164,7 @@ fn script_walk_in(tier: Tier, process: bool, member: (&str, Value), order: &str,
         }
     }
     let share = if matches!(tier, Tier::Py) { 12 } else { 4 };
-    let limit = memory.min(crate::wasm_exec::frame::SCRIPT_HEAP_BYTES) / share;
+    let limit = memory.min(24 << 20) / share;
     let most = limit / row_bytes + 1;
     assert!(pages.iter().all(|&rows| rows <= most), "at most {most} rows fit a page of {limit} bytes: {pages:?}");
     seen.sort();
