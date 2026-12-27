@@ -749,7 +749,8 @@ at most the `version` it made. `Idempotency-Key` and `Prefer: respond-async` hav
 
 **When the backend or the store fails** the answer is `503` `unavailable`. After a `503` to a `PUT` with a `value` you cannot tell whether
 the new value is in service. The `version` shows only the state at that moment, because the earlier write can still land. Send the `PUT`
-again: once it succeeds, its value is the one in service. After a failed `DELETE` the secret is still listed and may have lost its
+again: once it succeeds, its value is the one in service. A `PUT` or `DELETE` that the earlier write overtakes is `503` too: send it
+again. After a failed `DELETE` the secret is still listed and may have lost its
 value, so a use of it can be refused. Repeat the `DELETE` to complete it, or `PUT` a new `value` to put the secret back in service.
 Changes of one secret run one after the other.
 
