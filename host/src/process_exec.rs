@@ -136,6 +136,9 @@ pub struct WireRequest {
     /// anything else, and refuses a request that carries no decision.
     #[serde(default)]
     pub confinement: crate::confine::WireConfinement,
+    /// The parent's refused names, as this call's tree holds them (ADR-0225 D6). The worker reads no list of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_subjects: Vec<String>,
 }
 
 fn default_loaded_bound() -> u64 {
@@ -1354,6 +1357,7 @@ impl ProcessExecutor {
             http_entry: http.map(|r| r.wire.clone()),
             parent_pid: std::process::id(),
             confinement: self.confinement.clone(),
+            refused_subjects: crate::refused_subjects::of_tree().names().map(str::to_string).collect(),
         }
     }
 
@@ -3086,6 +3090,7 @@ mod tests {
                 http_entry: None,
                 parent_pid: 0,
                 confinement: Default::default(),
+                refused_subjects: vec!["sam".to_string()],
             };
             let json = serde_json::to_string(&req).unwrap();
             let back: WireRequest = serde_json::from_str(&json).unwrap();
@@ -3782,6 +3787,53 @@ mod tests {
             b64_round_trips_and_unb64_tolerates_garbage,
             host_err_is_a_500_remote,
         );
+    }
+
+    /// ADR-0225 D6: the worker is handed the names the call's tree holds, and an empty list costs nothing on the wire.
+    #[test]
+    fn the_worker_request_carries_the_refused_names_of_the_tree() {
+        use crate::refused_subjects::{hold, Refused};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let wire = || pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "");
+        {
+            let _held = hold(Refused::from_names(["sam".to_string()]));
+            assert_eq!(wire().refused_subjects, ["sam"]);
+        }
+        let _held = hold(Refused::default());
+        let bare = serde_json::to_value(wire()).unwrap();
+        assert!(bare.get("refused_subjects").is_none(), "an empty list names no member");
+    }
+
+    /// ADR-0225 D5 and D6: the worker decides from its parent's names, so both executors answer a refused owner alike.
+    #[test]
+    fn a_refused_owner_is_refused_by_both_executors_alike() {
+        use crate::refused_subjects::{hold, Refused};
+        let Some(demo) = demo_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let Some((pe, _dir)) = process_executor_with_host() else { return };
+        let owned = DeployOptions { policy: Policy::default_for("sam"), runs_as_owner: true, ..opts() };
+        pe.deploy("rs:echo", &demo, owned).expect("deploy");
+        let anon = Principal::anonymous();
+        let isolated = || pe.invoke("rs:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec());
+        {
+            let _held = hold(Refused::default());
+            isolated().expect("the worker runs it while nobody is refused");
+        }
+        let _held = hold(Refused::from_names(["sam".to_string()]));
+        let in_process = pe.inner.invoke("rs:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec());
+        let Err(InvokeError::Refused { code, detail }) = in_process else {
+            unreachable!("expected a refusal in process, got {in_process:?}")
+        };
+        assert_eq!(code, "unavailable");
+        match isolated() {
+            Err(InvokeError::Remote { status: 503, code: c, detail: d, .. }) => assert_eq!((c, d), (code, detail)),
+            other => unreachable!("expected the worker's 503, got {other:?}"),
+        }
     }
 
     /// Build a process executor over a durable temp store. Returns `None` (skip)
