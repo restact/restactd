@@ -247,13 +247,13 @@ for _old in "GET|/v1" "GET|/v1/modules" "GET|/v1/anything" "POST|/v1/x:y" "GET|/
 done
 
 say "Upload pipeline (untrusted code)"
-check_code "upload demo -> text:wc" 201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=text:wc&kind=action&$WALL"
+check_code "upload demo -> text:wc" 201    -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=text:wc&kind=action&$WALL"
 check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d e' "$B/act/text:wc"
 # ADR-0060 regression guard: on an anonymous-open host, re-deploying an already
 # registered route as the SAME (anonymous) caller stays unchanged — anonymous
 # matches the existing registration's owner, so redeploy succeeds and `exec=`
 # is honored exactly as a fresh deploy.
-check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=text:wc&kind=action&exec=owner&$WALL"
+check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=text:wc&kind=action&exec=owner&$WALL"
 check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/act/text:wc"
 # restactd#577: the registration routes (ADR-0045) take Allow from one list: OPTIONS answers 204, a
 # method-mismatch 405 carries the same string, and HEAD behaves as GET (200 empty / 404).
@@ -321,27 +321,27 @@ for _E in "/act::GET, HEAD, OPTIONS" "/act/modules::POST, OPTIONS" "/operations:
 done
 # ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
 # unobservable on this anonymous-open host (D6), so only the observable parts.
-check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:bogus&kind=action&exec=bogus&$WALL"
-check_code "empty exec refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:empty&kind=action&exec=&$WALL"
-check_code "exec=public upload (ADR-0108 D2)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&exec=public&$WALL"
+check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:bogus&kind=action&exec=bogus&$WALL"
+check_code "empty exec refused (ADR-0108 D2)" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:empty&kind=action&exec=&$WALL"
+check_code "exec=public upload (ADR-0108 D2)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&exec=public&$WALL"
 check_body "exec=public verb runs (anonymous-open)" "5" -X POST --data-binary 'count a b c d e' "$B/act/bp:pub"
-check_code "fresh upload without exec (ADR-0108 D1)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bp:fresh&kind=action&$WALL"
+check_code "fresh upload without exec (ADR-0108 D1)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:fresh&kind=action&$WALL"
 check_body "born-private verb still runs on an anonymous-open host (D6)" "5" -X POST --data-binary 'count a b c d e' "$B/act/bp:fresh"
 check_body "discovery advertises verb-private-default" "verb-private-default" "$B/.well-known/restact"
 check_body "discovery advertises verb-reference-deployment" "verb-reference-deployment" "$B/.well-known/restact"
-check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
-check_code "other precondition on POST /act/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
+check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
+check_code "other precondition on POST /act/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
 # restact#1153: an unrecognised deploy parameter is refused 400 invalid-input naming it, and nothing is deployed.
-UNK_BODY="$(curl -gs -X POST --data-binary @"$DEMO" -w '\n%{http_code}' "$B/act/modules?verb=sp1153:unk&kind=action&frobnicate=1&$WALL")"
+UNK_BODY="$(curl -gs -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" -w '\n%{http_code}' "$B/act/modules?verb=sp1153:unk&kind=action&frobnicate=1&$WALL")"
 case "$UNK_BODY" in *$'\n'400) ok "unknown deploy parameter -> 400 (restact#1153)";; *) bad "unknown deploy parameter wanted 400, got: $UNK_BODY";; esac
 case "$UNK_BODY" in *invalid-input*) ok "unknown deploy parameter problem type is invalid-input";; *) bad "unknown deploy parameter wanted invalid-input, got: $UNK_BODY";; esac
 case "$UNK_BODY" in *frobnicate*) ok "unknown deploy parameter detail names it";; *) bad "unknown deploy parameter detail must name frobnicate, got: $UNK_BODY";; esac
 case "$UNK_BODY" in *'"parameter":"frobnicate"'*) ok "unknown deploy parameter is named in errors[].source.parameter";; *) bad "unknown deploy parameter wanted errors[].source.parameter frobnicate, got: $UNK_BODY";; esac
 check_code "the refused deploy left nothing deployed" 404 "$B/act/sp1153:unk/meta"
-check_code "a misspelt known deploy parameter (run_as) -> 400 (restact#1153)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:typo&kind=action&run_as=owner&$WALL"
+check_code "a misspelt known deploy parameter (run_as) -> 400 (restact#1153)" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:typo&kind=action&run_as=owner&$WALL"
 check_code "the misspelt-parameter deploy left nothing deployed" 404 "$B/act/sp1153:typo/meta"
-check_body "a misspelt kind is refused, naming the parameter" '"parameter":"kind"' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:kind&kind=functoin&$WALL"
-check_code "a misspelt kind -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:kind&kind=functoin&$WALL"
+check_body "a misspelt kind is refused, naming the parameter" '"parameter":"kind"' -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:kind&kind=functoin&$WALL"
+check_code "a misspelt kind -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:kind&kind=functoin&$WALL"
 check_code "the misspelt-kind deploy left nothing deployed" 404 "$B/act/sp1153:kind/meta"
 # ADR-0108 D8-D12 (Task 7c): conditional verb management.
 check_body "discovery advertises verb-conditional-requests (ADR-0108 D12)" "verb-conditional-requests" "$B/.well-known/restact"
@@ -357,10 +357,10 @@ HEAD_SHA="$(curl -gs -o /dev/null -D - "$B/act/bp:pub/code" | awk 'tolower($1)==
 check_code "stale If-Match on rollback -> 412 (ADR-0108 D9)" 412 -X POST -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data "{\"sha256\":\"$HEAD_SHA\"}" "$B/act/bp:pub/rollback"
 check_code "stale If-Match on DELETE code -> 412 (ADR-0108 D9)" 412 -X DELETE -H 'If-Match: "stale"' "$B/act/bp:pub/code"
 check_code "verb survives a refused conditional DELETE" 200 "$B/act/bp:pub/code"
-check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&kind=action&$WALL"
-check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&kind=action&$WALL"
-check_code "other If-None-Match on POST /act/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&kind=action&$WALL"
-check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/act/modules?verb=evil:net&kind=action&$WALL"
+check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H 'If-None-Match: *' -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&kind=action&$WALL"
+check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&kind=action&$WALL"
+check_code "other If-None-Match on POST /act/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:once&kind=action&$WALL"
+check_code "wasi:sockets rejected"  403    -X POST -H 'Content-Type: application/wasm' --data-binary @"$NET"  "$B/act/modules?verb=evil:net&kind=action&$WALL"
 # ADR-0082: the accepted wasm proposal surface is PINNED: a component whose core module uses
 # the gc proposal (default-on in wasmtime 47+) is refused as invalid-component, like any
 # malformed upload. The probe is a complete verb (it exports `invoke`) whose only fault is an
@@ -369,28 +369,28 @@ check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/ac
 # missing export, a vacuous pass. Wat-compiled, embedded base64 so the check needs no toolchain.
 GC_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 printf '%s' "AGFzbQ0AAQABDwBhc20BAAAAAQUBXwF/AAFaAGFzbQEAAAABDwJgBH9/f38Bf2ACf38BfwMDAgABBQMBAAEHHQMGbWVtb3J5AgAHcmVhbGxvYwAABmludm9rZQABCgsCBABBAAsEAEEACwAJBG5hbWUAAgFtAgQBAAEABxIBcgIEY29kZXMHbWVzc2FnZXMLFgEAEGludm9jYXRpb24tZXJyb3IDAAAHFQRwfXB9agEDAQFAAQVpbnB1dAIABAYjAwAAAQAGaW52b2tlAAIBAAZtZW1vcnkAAAEAB3JlYWxsb2MICgEAAAACAwAEAQULDAEABmludm9rZQEAAAAxDmNvbXBvbmVudC1uYW1lAQYAEQEBAW0BBgASAQABaQEQAwMABGVycjABA2VycgUBZg==" | base64 -d > "$GC_PROBE"
-check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&kind=action&$WALL"
-check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&kind=action&$WALL"
+check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&kind=action&$WALL"
+check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST -H 'Content-Type: application/wasm' --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&kind=action&$WALL"
 # The engine names the feature it refused, which a missing `invoke` export never does.
-check_body "gc-proposal rejection names the gc feature" "without the gc feature" -X POST --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&kind=action&$WALL"
+check_body "gc-proposal rejection names the gc feature" "without the gc feature" -X POST -H 'Content-Type: application/wasm' --data-binary @"$GC_PROBE" "$B/act/modules?verb=evil:gc&kind=action&$WALL"
 # GC reference types are a surface of their own beside the gc proposal: a core module using
 # `externref` is refused too. The probe is a complete verb (it exports `invoke`) whose only
 # fault is an extra core module with `(func (result externref) unreachable)`; without `invoke`
 # it would be refused for the missing export, a vacuous pass. Wat-compiled, embedded base64.
 EXTERNREF_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbwMCAQAKBQEDAAALAVoAYXNtAQAAAAEPAmAEf39/fwF/YAJ/fwF/AwMCAAEFAwEAAQcdAwZtZW1vcnkCAAdyZWFsbG9jAAAGaW52b2tlAAEKCwIEAEEACwQAQQALAAkEbmFtZQACAW0CBAEAAQAHEgFyAgRjb2RlcwdtZXNzYWdlcwsWAQAQaW52b2NhdGlvbi1lcnJvcgMAAAcVBHB9cH1qAQMBAUABBWlucHV0AgAEBiMDAAABAAZpbnZva2UAAgEABm1lbW9yeQAAAQAHcmVhbGxvYwgKAQAAAAIDAAQBBQsMAQAGaW52b2tlAQAAADEOY29tcG9uZW50LW5hbWUBBgARAQEBbQEGABIBAAFpARADAwAEZXJyMAEDZXJyBQFm" | base64 -d > "$EXTERNREF_PROBE"
-check_code "externref upload rejected (ADR-0082)" 400 -X POST --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&kind=action&$WALL"
-check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&kind=action&$WALL"
-check_body "externref rejection names the gc-types check" "gc types are disallowed" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&kind=action&$WALL"
+check_code "externref upload rejected (ADR-0082)" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&kind=action&$WALL"
+check_body "externref rejection is invalid-component" "invalid-component" -X POST -H 'Content-Type: application/wasm' --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&kind=action&$WALL"
+check_body "externref rejection names the gc-types check" "gc types are disallowed" -X POST -H 'Content-Type: application/wasm' --data-binary @"$EXTERNREF_PROBE" "$B/act/modules?verb=evil:externref&kind=action&$WALL"
 # GC reference types are pinned off too: `externref` needs no proposal beyond them and would bring
 # a GC heap into reach. The probe is the demo verb with one extra core module appended (a module
 # section holding `(table 1 externref)`), so it is a deployable verb apart from the type and a refusal
 # cannot be the missing verb export.
 EXTREF_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 { cat "$DEMO"; printf '\x01\x0e\x00asm\x01\x00\x00\x00\x04\x04\x01\x6f\x00\x01'; } > "$EXTREF_PROBE"
-check_code "externref (gc types) upload rejected" 400 -X POST --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&kind=action&$WALL"
-check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&kind=action&$WALL"
-check_body "externref rejection names gc types" "gc types are disallowed" -X POST --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&kind=action&$WALL"
+check_code "externref (gc types) upload rejected" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&kind=action&$WALL"
+check_body "externref rejection is invalid-component" "invalid-component" -X POST -H 'Content-Type: application/wasm' --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&kind=action&$WALL"
+check_body "externref rejection names gc types" "gc types are disallowed" -X POST -H 'Content-Type: application/wasm' --data-binary @"$EXTREF_PROBE" "$B/act/modules?verb=evil:extref&kind=action&$WALL"
 rm -f "$EXTREF_PROBE"
 # A component's import name is attacker text and reaches the refusal detail: no extern name form admits
 # these characters, so the parse refuses it, and the detail a client decodes must hold no control,
@@ -400,7 +400,7 @@ rm -f "$EXTREF_PROBE"
 # embedded base64 so the check needs no toolchain at run time.
 HOSTILE_WASM="$(mktemp "${TMPDIR:-/tmp}/spike-smoke-hostile.XXXXXX")"
 printf '%s' "AGFzbQ0AAQAHAwFCAAoYAQATdXJsPTwbWzMxbeKArkVWSUwKPgUA" | base64 -d > "$HOSTILE_WASM"
-HOSTILE_RESP="$(curl -gs -X POST --data-binary @"$HOSTILE_WASM" -w '\n%{http_code}' "$B/act/modules?verb=evil:ansi&kind=action&$WALL")"
+HOSTILE_RESP="$(curl -gs -X POST -H 'Content-Type: application/wasm' --data-binary @"$HOSTILE_WASM" -w '\n%{http_code}' "$B/act/modules?verb=evil:ansi&kind=action&$WALL")"
 HOSTILE_CODE="${HOSTILE_RESP##*$'\n'}"
 HOSTILE_BODY="${HOSTILE_RESP%$'\n'*}"
 if [ "$HOSTILE_CODE" = 400 ]; then ok "hostile import name -> 400"; else bad "hostile import name: wanted 400, got $HOSTILE_CODE ($HOSTILE_BODY)"; fi
@@ -420,7 +420,7 @@ if 'EVIL' not in detail:
 rm -f "$HOSTILE_WASM"
 
 say "Routing & method taxonomy (function=GET, action=POST)"
-check_code "upload text:wc2 (function)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=text:wc2&kind=function&$WALL"
+check_code "upload text:wc2 (function)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=text:wc2&kind=function&$WALL"
 check_body "GET a function works"    "3"    -X GET  --data-binary 'count a b c' "$B/act/text:wc2"
 # GET functions are cacheable: carry an ETag, and a matching If-None-Match -> 304 (M-perf3).
 check_header "GET function carries ETag" "etag" -X GET --data-binary 'count a b c' "$B/act/text:wc2"
@@ -436,28 +436,28 @@ check_body "?input= plus a body is invalid-input" "invalid-input" -X GET --data-
 # Hook names (#1092): `on` + an ASCII uppercase letter names a hook, and a verb under such a name is
 # accepted only as an ACTION (`onCreate`/`onChange`/`onDelete` are the defined hooks; `onFoo` is a hook
 # name this server defines no behaviour for). `on`, `online`, `onboardUser` are ordinary names.
-check_code "hook name onFoo as a function -> 400"      400 -X POST --data-binary @"$WC" "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
-check_body "onFoo function refusal says action"        "action" -X POST --data-binary @"$WC" "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
-check_code "hook name onCreate as a function -> 400"   400 -X POST --data-binary @"$WC" "$B/act/modules?verb=hk1092:onCreate&kind=function&$WALL"
-check_code "hook name onFoo as an action -> 201"       201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:onFoo&kind=action&$WALL"
-check_code "online as a function -> 201"               201 -X POST --data-binary @"$WC" "$B/act/modules?verb=hk1092:online&kind=function&$WALL"
-check_code "onboardUser as a function -> 201"          201 -X POST --data-binary @"$WC" "$B/act/modules?verb=hk1092:onboardUser&kind=function&$WALL"
-check_code "on as a function -> 201"                   201 -X POST --data-binary @"$WC" "$B/act/modules?verb=hk1092:on&kind=function&$WALL"
+check_code "hook name onFoo as a function -> 400"      400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
+check_body "onFoo function refusal says action"        "action" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
+check_code "hook name onCreate as a function -> 400"   400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=hk1092:onCreate&kind=function&$WALL"
+check_code "hook name onFoo as an action -> 201"       201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:onFoo&kind=action&$WALL"
+check_code "online as a function -> 201"               201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=hk1092:online&kind=function&$WALL"
+check_code "onboardUser as a function -> 201"          201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=hk1092:onboardUser&kind=function&$WALL"
+check_code "on as a function -> 201"                   201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=hk1092:on&kind=function&$WALL"
 # Bound-verb {id} pattern matching: docs/{id}:wc matches docs/42:wc.
-check_code "upload docs/{id}:wc (fn)" 201   -X POST --data-binary @"$DEMO" "$B/act/modules?verb=docs/{id}:wc&kind=function&$WALL"
+check_code "upload docs/{id}:wc (fn)" 201   -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=docs/{id}:wc&kind=function&$WALL"
 check_body "bound-verb {id} match"   "bound-ok" -X GET --data-binary 'echo bound-ok' "$B/act/docs/42:wc"
 # Ancestor resolution: ping defined on `docs`, invoked on `docs/42`.
-check_code "upload docs:ping (fn)"   201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=docs:ping&kind=function&$WALL"
+check_code "upload docs:ping (fn)"   201    -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=docs:ping&kind=function&$WALL"
 check_body "ancestor resolution"     "ok"   -X GET  --data-binary 'echo ok' "$B/act/docs/42:ping"
 # Unbound verb at the service root (/:verb).
-check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=:bulkPing&kind=action&$WALL"
+check_code "upload :bulkPing"        201    -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=:bulkPing&kind=action&$WALL"
 check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/act/:bulkPing"
 # `/a/:x` is the route `/a:x` (restactd#1482): the same verb, bound or {id}-bound, and a second `:verb` is 501.
 check_body "alias /a/:x invokes a:x"          "ok"        -X GET  --data-binary 'echo ok' "$B/act/docs/:ping"
 check_body "alias on an {id}-bound route"     "bound-ok"  -X GET  --data-binary 'echo bound-ok' "$B/act/docs/42/:wc"
 check_code "alias /a/:x/meta = a:x/meta"      200         -X GET  "$B/act/docs/:ping/meta"
 # The same alias where the object's items have a route of their own.
-check_code "upload schedules:ping (fn)"       201         -X POST --data-binary @"$DEMO" "$B/act/modules?verb=schedules:ping&kind=function&$WALL"
+check_code "upload schedules:ping (fn)"       201         -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=schedules:ping&kind=function&$WALL"
 check_body "alias at an item route"           "ok"        -X GET  --data-binary 'echo ok' "$B/act/schedules/:ping"
 check_code "a plain id stays the item's"      404         -X GET  "$B/act/schedules/ping"
 check_code "second :verb after a verb -> 501"       501 -X GET  "$B/act/docs:ping/:y"
@@ -472,7 +472,7 @@ say "ADR-0108 D7: readers:<path> verb-policy matcher (live, fails closed)"
 # (200); once the object's read policy no longer admits it the SAME verb refuses
 # (401 for an anonymous caller, 403 for an authenticated one), with no redeploy.
 check_code "PUT readers object (public read)" 201 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/rdr/ws"
-check_code "upload rdr:run" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rdr:run&kind=action&exec=owner&$WALL"
+check_code "upload rdr:run" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=rdr:run&kind=action&exec=owner&$WALL"
 check_code "PUT policy execute readers:rdr/ws" 204 -X PUT -H "$JA" --data-binary '{"execute":["readers:rdr/ws"]}' "$B/act/rdr:run/policy"
 check_code "granted reader invokes readers: verb" 200 -X POST --data-binary 'echo hi' "$B/act/rdr:run"
 check_code "PUT readers object (read revoked)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["sub:nobody"],"write":["owner"],"delete":["owner"]}}' "$B/act/rdr/ws"
@@ -495,7 +495,7 @@ check_code "GET of a URL path holding %00 -> 400" 400 "$B/act/nul863/a%00b"
 check_code "control: U+0001 and the text backslash-u0000 are accepted -> 201" 201 -X PUT -H "$JA" --data-binary '{"k":"a\u0001b","t":"\\u0000"}' "$B/act/nul863/ctl"
 
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
-check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=mgmt:op&kind=function&exec=public&$WALL"
+check_code "upload mgmt:op (function)"   201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=mgmt:op&kind=function&exec=public&$WALL"
 check_code "GET :verb/code -> 200"       200 -X GET "$B/act/mgmt:op/code"
 check_code "conditional GET (If-None-Match *) -> 304" 304 -X GET -H 'If-None-Match: *' "$B/act/mgmt:op/code"
 check_body "GET :verb/meta kind=function" "function" -X GET "$B/act/mgmt:op/meta"
@@ -529,7 +529,7 @@ check_code "DELETE code -> 204"          204 -X DELETE "$B/act/mgmt:op/code"
 check_code "GET deleted verb code -> 404" 404 -X GET "$B/act/mgmt:op/code"
 
 say "Saving code at a path: create the definition, edit it, or 404"
-check_code "upload ovs/{id}:op"                              201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ovs/{id}:op&kind=action&exec=public&$WALL"
+check_code "upload ovs/{id}:op"                              201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=ovs/{id}:op&kind=action&exec=public&$WALL"
 check_code "PUT code at an inherited path -> 201"            201 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:op/code"
 check_code "PUT code there again: an edit -> 204"            204 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:op/code"
 check_code "PUT code where nothing is inherited -> 404"      404 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:none/code"
@@ -537,19 +537,19 @@ check_body "... naming the way to create one" "POST /act/modules" -X PUT -H 'Con
 
 say "#862: the deployed route is at most 1024 bytes"
 LONG_OBJ=$(printf 'x%.0s' $(seq 1 1022))
-check_code "upload a 1024-byte route -> 201" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=${LONG_OBJ}:v&kind=action&$WALL"
-check_code "upload a 1025-byte route -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=${LONG_OBJ}x:v&kind=action&$WALL"
+check_code "upload a 1024-byte route -> 201" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=${LONG_OBJ}:v&kind=action&$WALL"
+check_code "upload a 1025-byte route -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=${LONG_OBJ}x:v&kind=action&$WALL"
 check_code "DELETE :code on the 1024-byte verb -> 204 (a stored verb is removable; DELETE is not length-checked)" 204 -X DELETE "$B/act/${LONG_OBJ}:v/code"
 CALLS257=$(for i in $(seq 1 257); do printf 'c%s:v,' "$i"; done)
-check_code "upload with 257 calls entries -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bound:calls&kind=action&$WALL&calls=${CALLS257%,}"
+check_code "upload with 257 calls entries -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bound:calls&kind=action&$WALL&calls=${CALLS257%,}"
 PROD257="text/plain;x=$(printf 'a%.0s' $(seq 1 244))"
-check_code "upload with a 257-byte produces -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bound:prod&kind=action&$WALL&produces=$PROD257"
+check_code "upload with a 257-byte produces -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bound:prod&kind=action&$WALL&produces=$PROD257"
 
 say "Deploy and path strictness: a URL in calls, bytes that are not UTF-8"
-check_code "upload with calls=https://... -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=strict:scheme&kind=action&calls=https://other.example/act/a:b&$WALL"
-check_body "... and names invalid-input" "invalid-input" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=strict:scheme&kind=action&calls=https://other.example/act/a:b&$WALL"
+check_code "upload with calls=https://... -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=strict:scheme&kind=action&calls=https://other.example/act/a:b&$WALL"
+check_body "... and names invalid-input" "invalid-input" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=strict:scheme&kind=action&calls=https://other.example/act/a:b&$WALL"
 check_nbody "... and the refused verb is not in discovery" "strict:scheme" "$B/.well-known/restact"
-check_code "upload with verb=a%FF:x&kind=action -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=strictu8%FF:x&kind=action&$WALL"
+check_code "upload with verb=a%FF:x&kind=action -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=strictu8%FF:x&kind=action&$WALL"
 check_nbody "... and nothing named strictu8 is in discovery" "strictu8" "$B/.well-known/restact"
 check_code "GET /act/a%FF -> 400" 400 -X GET "$B/act/strictu8%FF"
 check_body "... with an invalid-input problem body" '"restact_code":"invalid-input"' -X GET "$B/act/strictu8%FF"
@@ -559,12 +559,12 @@ check_code "GET /operations/a%FF -> 400" 400 -X GET "$B/operations/strictu8%FF"
 check_body "... with an invalid-input problem body (operation id)" '"restact_code":"invalid-input"' -X GET "$B/operations/strictu8%FF"
 
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
-check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&kind=action&description=Counts%20the%20words.&$WALL"
+check_code "upload desc:hasText (with description)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&kind=action&description=Counts%20the%20words.&$WALL"
 check_body "description reaches discovery" '"description":"Counts the words."' "$B/.well-known/restact"
 check_body "description reaches :meta"     '"description":"Counts the words."' -X GET "$B/act/desc:hasText/meta"
 # A POST replacement WITHOUT the parameter re-declares every deploy-time
 # profile field (exactly like `produces`) — the description clears.
-check_code "redeploy desc:hasText (no description)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&kind=action&$WALL"
+check_code "redeploy desc:hasText (no description)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&kind=action&$WALL"
 check_json "description gone from discovery after redeploy" \
   "'description' not in next(v['verb'] for v in d['verbs'] if v['route'] == 'desc:hasText')" \
   "$B/.well-known/restact"
@@ -573,40 +573,40 @@ check_json "description gone from :meta after redeploy" \
   "$B/act/desc:hasText/meta"
 
 say "Clean examples: word-count (function) + summarize (action composes it)"
-check_code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=docs:wordCount&kind=function&$WALL"
+check_code "upload docs:wordCount (function)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=docs:wordCount&kind=function&$WALL"
 check_body "wordCount counts 5"      "5"    -X GET --data-binary 'the quick brown fox jumps' "$B/act/docs:wordCount"
-check_code "upload docs:summarize (action, composes)" 201 -X POST --data-binary @"$SUM" "$B/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&$WALL"
+check_code "upload docs:summarize (action, composes)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$SUM" "$B/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&$WALL"
 check_body "summarize composes wordCount" "summary (5 words)" -X POST --data-binary 'the quick brown fox jumps' "$B/act/docs:summarize"
 
 say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
-check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=slow:op&kind=action&fuel=50000000000&wall_ms=500"
+check_code "upload slow:op"         201    -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=slow:op&kind=action&fuel=50000000000&wall_ms=500"
 check_code "epoch deadline kills loop" 504 -X POST --data-binary 'loop'    "$B/act/slow:op"
 # A verb that returns its own error: any body makes it wait past its wall first, so the error comes back late.
 # The WAT is in host/src/tests/late_guest_error_tests.rs.
 # The in-time case has its own route with a wall it cannot miss under load.
-check_code "upload slow:errintime"  201    -X POST --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:errintime&kind=action&wall_ms=30000"
+check_code "upload slow:errintime"  201    -X POST -H 'Content-Type: application/wasm' --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:errintime&kind=action&wall_ms=30000"
 check_code "its error inside the wall keeps its code" 422 -X POST "$B/act/slow:errintime"
-check_code "upload slow:err"        201    -X POST --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:err&kind=action&wall_ms=500"
+check_code "upload slow:err"        201    -X POST -H 'Content-Type: application/wasm' --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:err&kind=action&wall_ms=500"
 check_code "its error past the wall -> 504"           504 -X POST --data-binary 'wait' "$B/act/slow:err"
 check_body "its error past the wall is a timeout" '"restact_code":"timeout"' -X POST --data-binary 'wait' "$B/act/slow:err"
 
 say "Composition"
 check_body "1-level compose"        "via demo:other: hi"   -X POST --data-binary 'call demo:other echo hi' "$B/act/demo:run"
-check_code "upload wrap:a"          201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=wrap:a&kind=action&calls=demo:run&$WALL"
+check_code "upload wrap:a"          201    -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=wrap:a&kind=action&calls=demo:run&$WALL"
 check_body "2-level compose"        "via demo:run: via demo:other: deep" -X POST --data-binary 'call demo:run call demo:other echo deep' "$B/act/wrap:a"
 # Composition errors must surface with the FROZEN restact_code + HTTP status
 # (draft §Errors), even though they originate in a sub-invocation that
 # round-trips through the guest: not-declared->403, cycle->508, sub-cpu->429.
 check_body "undeclared call denied" "not-declared"         -X POST --data-binary 'call demo:run x' "$B/act/demo:other"
 check_code "undeclared -> 403"      403    -X POST --data-binary 'call demo:run x' "$B/act/demo:other"
-check_code "upload loopy:a"         201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=loopy:a&kind=action&calls=loopy:a&$WALL"
+check_code "upload loopy:a"         201    -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=loopy:a&kind=action&calls=loopy:a&$WALL"
 check_body "cycle code"             "composition-cycle"    -X POST --data-binary 'call loopy:a echo hi' "$B/act/loopy:a"
 check_code "cycle -> 508"           508    -X POST --data-binary 'call loopy:a echo hi' "$B/act/loopy:a"
 check_body "sub-verb CPU limit"     "cpu-budget"           -X POST --data-binary 'call demo:other loop' "$B/act/demo:run"
 check_code "sub-verb cpu -> 429"    429    -X POST --data-binary 'call demo:other loop' "$B/act/demo:run"
 # E-3 attenuation: a verb whose code imports compose but is GRANTED no compose
 # (compose=deny) cannot compose, even though the call edge is declared.
-check_code "upload noco:run (compose denied)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=noco:run&kind=action&calls=demo:other&compose=deny&$WALL"
+check_code "upload noco:run (compose denied)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=noco:run&kind=action&calls=demo:other&compose=deny&$WALL"
 check_body "attenuated: compose not granted" "forbidden" -X POST --data-binary 'call demo:other echo hi' "$B/act/noco:run"
 check_code "attenuated -> 403"      403    -X POST --data-binary 'call demo:other echo hi' "$B/act/noco:run"
 
@@ -1059,8 +1059,8 @@ done
 check_code "control: GET /act?prefix=dots750ok/.../ -> 200" 200 -X GET "$B/act?prefix=dots750ok/.../"
 # A verb deployed at a dot-segment or `@` object route is refused, and nothing is deployed (#750, #766).
 for V in "dots750dep/..:go" "dots750dep/.:go" "dots750dep/../{id}:go" "@shared:put" "@shared/dots750dep/{id}:put"; do
-  check_code "deploy $V -> 400" 400 --path-as-is -X POST --data-binary @"$WC" "$B/act/modules?verb=$V&kind=action&$WALL"
-  check_body "deploy $V is invalid-input" "invalid-input" --path-as-is -X POST --data-binary @"$WC" "$B/act/modules?verb=$V&kind=action&$WALL"
+  check_code "deploy $V -> 400" 400 --path-as-is -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=$V&kind=action&$WALL"
+  check_body "deploy $V is invalid-input" "invalid-input" --path-as-is -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=$V&kind=action&$WALL"
 done
 check_code "management GET /act/dots750dep/..:go/code -> 400" 400 --path-as-is "$B/act/dots750dep/..:go/code"
 check_code "invoke on an @ object path -> 400" 400 -X POST "$B/act/dots750dep/@x:go"
@@ -1080,7 +1080,7 @@ check_code "control: DELETE a 1024-byte path -> 204" 204 -X DELETE "$B/act/$PC_A
 
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
-check_code "deploy op/{id}:probe (object+compose)" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=op/{id}:probe&kind=action&$WALL"
+check_code "deploy op/{id}:probe (object+compose)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=op/{id}:probe&kind=action&$WALL"
 check_body "component set this -> ok"       "ok"     -X POST --data-binary 'set greeting hello' "$B/act/op/1:probe"
 check_body "component get this (persists)"  "hello"  -X POST --data-binary 'get greeting' "$B/act/op/1:probe"
 check_body "instance isolation (op/2)"      "<none>" -X POST --data-binary 'get greeting' "$B/act/op/2:probe"
@@ -1111,22 +1111,22 @@ check_code "C1 reopen op/1 \$policy read=public -> 204" 204 -gX PUT -H "$JA" -d 
 check_body "C1 bound get readable again"                "hello" -X POST --data-binary 'get greeting' "$B/act/op/1:probe"
 # Review C2: function purity — a function (GET) verb may neither mutate observable
 # state nor invoke an action, so a GET stays safe/cacheable. Reads still work.
-check_code "C2 deploy fpr/{id}:probe (function)"   201 -X POST --data-binary @"$OP" "$B/act/modules?verb=fpr/{id}:probe&kind=function&$WALL"
+check_code "C2 deploy fpr/{id}:probe (function)"   201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=fpr/{id}:probe&kind=function&$WALL"
 check_body "C2 function read ok -> <none>"         "<none>" -X GET "$B/act/fpr/1:probe?input=get%20greeting"
 check_code "C2 function write -> 403"              403 -X GET "$B/act/fpr/1:probe?input=set%20greeting%20x"
 check_body "C2 write is forbidden-side-effect"     "forbidden-side-effect" -X GET "$B/act/fpr/1:probe?input=set%20greeting%20x"
 # A function may not declare a call to an action — refused at deploy (400), so the
 # function's advertised call graph stays function-only (the x-restact schema rule).
-check_code "C2 deploy fca:act (action callee)"     201 -X POST --data-binary @"$OP" "$B/act/modules?verb=fca:act&kind=action&$WALL"
-check_code "C2 function->action deploy -> 400"     400 -X POST --data-binary @"$OP" "$B/act/modules?verb=fca:fn&kind=function&calls=fca:act&$WALL"
-check_body "C2 deploy code invalid-call-graph"     "invalid-call-graph" -X POST --data-binary @"$OP" "$B/act/modules?verb=fca:fn&kind=function&calls=fca:act&$WALL"
+check_code "C2 deploy fca:act (action callee)"     201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=fca:act&kind=action&$WALL"
+check_code "C2 function->action deploy -> 400"     400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=fca:fn&kind=function&calls=fca:act&$WALL"
+check_body "C2 deploy code invalid-call-graph"     "invalid-call-graph" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=fca:fn&kind=function&calls=fca:act&$WALL"
 # A function MAY declare + compose another function.
-check_code "C2 deploy ffn:callee (function)"       201 -X POST --data-binary @"$OP" "$B/act/modules?verb=ffn:callee&kind=function&$WALL"
-check_code "C2 deploy ffn:caller (fn, calls fn)"   201 -X POST --data-binary @"$OP" "$B/act/modules?verb=ffn:caller&kind=function&calls=ffn:callee&$WALL"
+check_code "C2 deploy ffn:callee (function)"       201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ffn:callee&kind=function&$WALL"
+check_code "C2 deploy ffn:caller (fn, calls fn)"   201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=ffn:caller&kind=function&calls=ffn:callee&$WALL"
 check_body "C2 function->function compose ok"      "<none>" -X GET "$B/act/ffn:caller?input=call%20ffn:callee%20get%20x"
 # Review H-sec1: a shared-scoped property may not be written via the data plane,
 # but a VERB may write it (object::set) and it is visible across instances.
-check_code "deploy sh/{id}:probe"           201 -X POST --data-binary @"$OP" "$B/act/modules?verb=sh/{id}:probe&kind=action&$WALL"
+check_code "deploy sh/{id}:probe"           201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=sh/{id}:probe&kind=action&$WALL"
 check_code "declare shared prop glob -> 204" 204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"glob","scope":"shared"}]}' "$B/act/sh/{id}:probe/props"
 check_code "data-plane PUT shared prop -> 403" 403 -gX PUT -H "$JA" -d '{"glob":"x"}' "$B/act/sh/1"
 check_body "verb writes shared glob -> ok"   "ok" -gX POST --data-binary 'set glob G' "$B/act/sh/1:probe"
@@ -1144,28 +1144,28 @@ CAPMOD="$RUN_DIR/capmod-$RESTACT_TEST_PORT.bin"; CAPBODY="$RUN_DIR/capbody-$REST
 head -c $((10 * 1024 * 1024 + 1)) /dev/zero > "$CAPMOD"
 head -c $((12 * 1024 * 1024 + 1)) /dev/zero > "$CAPBODY"
 head -c $((10 * 1024 * 1024)) /dev/zero > "$CAPMOD.at"
-check_code   "module over the module cap -> 413"            413 -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
-check_body   "module over the cap is payload-too-large"     '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
-check_nbody  "module-too-large is retired"                  'module-too-large' -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
-check_header "module over the cap is a problem document"    'application/problem+json' -X POST --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
-check_code   "upload over the body ceiling -> 413"          413 -X POST --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&kind=action&$WALL"
-check_body   "upload over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&kind=action&$WALL"
-check_header "upload over the ceiling is a problem document" 'application/problem+json' -X POST --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&kind=action&$WALL"
+check_code   "module over the module cap -> 413"            413 -X POST -H 'Content-Type: application/wasm' --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
+check_body   "module over the cap is payload-too-large"     '"restact_code":"payload-too-large"' -X POST -H 'Content-Type: application/wasm' --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
+check_nbody  "module-too-large is retired"                  'module-too-large' -X POST -H 'Content-Type: application/wasm' --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
+check_header "module over the cap is a problem document"    'application/problem+json' -X POST -H 'Content-Type: application/wasm' --data-binary @"$CAPMOD" "$B/act/modules?verb=cap:mod&kind=action&$WALL"
+check_code   "upload over the body ceiling -> 413"          413 -X POST -H 'Content-Type: application/wasm' --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&kind=action&$WALL"
+check_body   "upload over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -X POST -H 'Content-Type: application/wasm' --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&kind=action&$WALL"
+check_header "upload over the ceiling is a problem document" 'application/problem+json' -X POST -H 'Content-Type: application/wasm' --data-binary @"$CAPBODY" "$B/act/modules?verb=cap:body&kind=action&$WALL"
 check_code   "data-plane PUT over the body ceiling -> 413"  413 -gX PUT -H "$JA" --data-binary @"$CAPBODY" "$B/act/things/capbody"
 check_body   "data-plane PUT over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -gX PUT -H "$JA" --data-binary @"$CAPBODY" "$B/act/things/capbody"
-check_code   "control: a module at the cap is not refused for size" 400 -X POST --data-binary @"$CAPMOD.at" "$B/act/modules?verb=cap:at&kind=action&$WALL"
+check_code   "control: a module at the cap is not refused for size" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$CAPMOD.at" "$B/act/modules?verb=cap:at&kind=action&$WALL"
 rm -f "$CAPMOD" "$CAPBODY" "$CAPMOD.at"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
-check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
+check_code "deploy noobj:probe (object denied)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
 check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/act/noobj:probe"
 # A grant parameter takes only allow or deny: any other value is refused, never read as a grant.
-check_code "object=no is refused, not a grant"       400 -X POST --data-binary @"$OP" "$B/act/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
-check_body "the refusal names the parameter"         "object must be 'allow' or 'deny'" -X POST --data-binary @"$OP" "$B/act/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
-check_code "object=allow is accepted"                201 -X POST --data-binary @"$OP" "$B/act/modules?verb=strictgrant:yes&kind=action&object=allow&$WALL"
+check_code "object=no is refused, not a grant"       400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
+check_body "the refusal names the parameter"         "object must be 'allow' or 'deny'" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
+check_code "object=allow is accepted"                201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=strictgrant:yes&kind=action&object=allow&$WALL"
 # Review M-sec1: a property name declared by one verb cannot be re-declared by a
 # different verb on the same object (deterministic ACL resolution).
-check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=confl:a&kind=action&$WALL"
-check_code "deploy confl:b"                 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=confl:b&kind=action&$WALL"
+check_code "deploy confl:a"                 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=confl:a&kind=action&$WALL"
+check_code "deploy confl:b"                 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=confl:b&kind=action&$WALL"
 check_code "declare tag on confl:a -> 204"  204 -gX PUT -H "$JA" -d '{"dataProperties":[{"name":"tag"}]}' "$B/act/confl:a/props"
 check_code "conflicting tag on confl:b -> 409" 409 -gX PUT -H "$JA" -d '{"dataProperties":[{"name":"tag"}]}' "$B/act/confl:b/props"
 # Review M-sec2: reserved $-prefixed names are not client-writable, EXCEPT the two
@@ -1191,15 +1191,15 @@ check_code 'create xfer/1 (anonymous owns)'        201 -gX PUT -H "$JA" -d '{"k"
 check_code 'data-plane PUT $owner (give-away) -> 403' 403 -gX PUT -H "$JA" -d '{"$owner":"newowner"}' "$B/act/xfer/1"
 check_code 'data-plane PUT $owner (restate owner) -> 204' 204 -gX PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/act/xfer/1"
 # compose + data must not deadlock: dlk:a composes dlk:b; both write object "dlk".
-check_code "deploy dlk:a (calls dlk:b)"     201 -X POST --data-binary @"$OP" "$B/act/modules?verb=dlk:a&kind=action&calls=dlk:b&$WALL"
-check_code "deploy dlk:b"                   201 -X POST --data-binary @"$OP" "$B/act/modules?verb=dlk:b&kind=action&$WALL"
+check_code "deploy dlk:a (calls dlk:b)"     201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=dlk:a&kind=action&calls=dlk:b&$WALL"
+check_code "deploy dlk:b"                   201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=dlk:b&kind=action&$WALL"
 check_body "compose+data: no deadlock"      "ok"  --max-time 15 -X POST --data-binary 'call dlk:b set x 1' "$B/act/dlk:a"
 check_body "nested write persisted"         "1"   --max-time 15 -X POST --data-binary 'get x' "$B/act/dlk:a"
 check_body "discovery advertises object-data" "object-data-access" "$B/.well-known/restact"
 
 say "restact-sdk object + event worlds (obj-probe-sdk: plugin-object-event; ADR-0036, restact#233)"
 OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm
-check_code "deploy ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/act/modules?verb=ops/{id}:probe&kind=action&event=allow&$WALL"
+check_code "deploy ops/{id}:probe (SDK, object+event)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OPS" "$B/act/modules?verb=ops/{id}:probe&kind=action&event=allow&$WALL"
 check_body "SDK world is plugin-object-event"  'plugin-object-event' -X GET "$B/act/ops/{id}:probe/meta"
 check_body "SDK set this -> ok"                'ok'      -X POST --data-binary 'set greeting hello' "$B/act/ops/1:probe"
 check_body "SDK get this"                      'hello'   -X POST --data-binary 'get greeting' "$B/act/ops/1:probe"
@@ -1235,7 +1235,7 @@ check_code "DELETE dg/1 denied -> 403"          403 -X DELETE "$B/act/dg/1"
 # --- Property value inheritance (ADR-0031): inheritance ENRICHES an existing
 #     object's unset declared properties; it must NOT make a never-created path
 #     readable (existence == has its own stored data, consistent with GET /act) ----
-check_code "deploy cfg:init (action)"           201 -X POST --data-binary @"$OP" "$B/act/modules?verb=cfg:init&kind=action&$WALL"
+check_code "deploy cfg:init (action)"           201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=cfg:init&kind=action&$WALL"
 check_code "declare inherit props on cfg -> 204" 204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"},{"name":"plain"}]}' "$B/act/cfg:init/props"
 check_body "verb sets theme on cfg -> ok"       "ok"   -X POST --data-binary 'set theme blue' "$B/act/cfg:init"
 check_body "verb sets plain on cfg -> ok"       "ok"   -X POST --data-binary 'set plain P' "$B/act/cfg:init"
@@ -1251,25 +1251,25 @@ check_code "PUT cfg/2 local theme=red -> 201"   201 -X PUT -H "$JA" -d '{"theme"
 check_body "child cfg/2 local override wins"    'red'  -X GET "$B/act/cfg/2"
 check_code "PUT cfg/9 local data -> 201"        201 -X PUT -H "$JA" -d '{"own":"y"}' "$B/act/cfg/9"
 check_body "sibling cfg/9 still inherits blue"  'blue' -X GET "$B/act/cfg/9"
-check_code "deploy sh2:p (shared+inherit clash)" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=sh2:p&kind=action&$WALL"
+check_code "deploy sh2:p (shared+inherit clash)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=sh2:p&kind=action&$WALL"
 check_code "inherit on shared scope -> 400"     400 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"g","scope":"shared","inherit":true}]}' "$B/act/sh2:p/props"
 # --- Accessor dispatch (on by default): GET->get, POST->create ----------------
 check_code "GET acc/1 (no accessor, no data) -> 404" 404 -X GET "$B/act/acc/1"
 check_code "POST acc/1 (no create accessor) -> 405"  405 -X POST -d 'x' "$B/act/acc/1"
-check_code "deploy acc/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/act/modules?verb=acc/{id}:get&kind=function&$WALL"
+check_code "deploy acc/{id}:get (function)"     201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=acc/{id}:get&kind=function&$WALL"
 check_body "GET acc/1 dispatches to :get"       '3' -X GET "$B/act/acc/1?input=a%20b%20c"
-check_code "deploy acc/{id}:create (action)"    201 -X POST --data-binary @"$OP" "$B/act/modules?verb=acc/{id}:create&kind=action&$WALL"
+check_code "deploy acc/{id}:create (action)"    201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=acc/{id}:create&kind=action&$WALL"
 check_body "POST acc/1 dispatches to :create"   'ok' -X POST --data-binary 'set k v' "$B/act/acc/1"
 check_header "OPTIONS acc/1 Allow includes POST" "POST" -X OPTIONS "$B/act/acc/1"
 # Accessor's execute policy OVERRIDES the baseline $policy read gate (layering).
 check_code "PUT ovr/1 data -> 201"              201 -X PUT -H "$JA" -d '{"x":"1"}' "$B/act/ovr/1"
 check_code 'ovr/1 $policy read=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/act/ovr/1"
 check_code "GET ovr/1 stored read gated -> 404" 404 -X GET "$B/act/ovr/1"
-check_code "deploy ovr/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/act/modules?verb=ovr/{id}:get&kind=function&$WALL"
+check_code "deploy ovr/{id}:get (function)"     201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=ovr/{id}:get&kind=function&$WALL"
 check_body "GET ovr/1 accessor overrides gate"  '2' -X GET "$B/act/ovr/1?input=a%20b"
 # --- Deploy-time accessor name/kind validation --------------------------------
-check_code "deploy x:get as action -> 400"      400 -X POST --data-binary @"$OP" "$B/act/modules?verb=x:get&kind=action&$WALL"
-check_code "deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/act/modules?verb=x:create&kind=function&$WALL"
+check_code "deploy x:get as action -> 400"      400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=x:get&kind=action&$WALL"
+check_code "deploy x:create as function -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=x:create&kind=function&$WALL"
 # --- Discovery advertises the new features ------------------------------------
 check_body "discovery advertises object-policy"        '"object-policy"' "$B/.well-known/restact"
 check_body "discovery advertises property-inheritance" '"property-inheritance"' "$B/.well-known/restact"
@@ -1279,7 +1279,7 @@ check_json "discovery advertises idempotency-key" "'idempotency-key' in d['servi
 
 say "Caller identity (ambient; ADR-0027) — anonymous on this host"
 IDP=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
-check_code "deploy who:me (plugin-identity)"  201 -X POST --data-binary @"$IDP" "$B/act/modules?verb=who:me&kind=action&$WALL"
+check_code "deploy who:me (plugin-identity)"  201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$IDP" "$B/act/modules?verb=who:me&kind=action&$WALL"
 check_body "anonymous subject -> anonymous"   "anonymous" -X POST --data-binary 'whoami' "$B/act/who:me"
 check_body "anonymous is-anonymous -> true"   "true"      -X POST --data-binary 'anon'   "$B/act/who:me"
 # MIN-14: scope the world check to the who:me ENTRY (a whole-document substring
@@ -1298,17 +1298,17 @@ check_nbody "discovery does not advertise identity-real by default" '"identity-r
 check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/restact"
 # Presentation verbs (ADR-0056): the token, and a UI-producing function tagged role "view".
 check_body "discovery advertises presentation-verbs" "presentation-verbs" "$B/.well-known/restact"
-check_code "deploy pv:homeView (ui+json function)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+check_code "deploy pv:homeView (ui+json function)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
 # restact#279: only a function may answer with the UI type, compared by type and subtype.
-check_code "deploy pv:actView (ui+json action) -> 400" 400 -X POST --data-binary @"$WC" "$B/act/modules?verb=pv:actView&kind=action&produces=Application%2FVnd.Restact.UI%2BJSON%3B%20charset%3Dutf-8&$WALL"
-check_body "the ui+json action refusal names produces" '"detail":"produces names' -X POST --data-binary @"$WC" "$B/act/modules?verb=pv:actView&kind=action&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+check_code "deploy pv:actView (ui+json action) -> 400" 400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=pv:actView&kind=action&produces=Application%2FVnd.Restact.UI%2BJSON%3B%20charset%3Dutf-8&$WALL"
+check_body "the ui+json action refusal names produces" '"detail":"produces names' -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=pv:actView&kind=action&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
 check_code "the refused pv:actView is not deployed" 404 -X POST --data-binary x "$B/act/pv:actView"
 # #977: the strict CSP covers EVERY verb output type; a script-capable non-HTML type is also forced to
 # download; text/html in any case stays inline. Same word-count component, different `produces`.
 CSP977="default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox"
 csp977_cell() { # <route-suffix> <produces (url-encoded)> <want-attachment: yes|no> <label>
   local r="csp977:$1" q="$2" att="$3" label="$4" hdrs
-  check_code "deploy $r ($label) -> 201" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=$r&kind=function&produces=$q&$WALL"
+  check_code "deploy $r ($label) -> 201" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=$r&kind=function&produces=$q&$WALL"
   hdrs="$(curl -gs -o /dev/null -D - "$B/act/$r" | tr -d '\r' | tr 'A-Z' 'a-z')"
   case "$hdrs" in *"x-content-type-options: nosniff"*) ok "$label has nosniff" ;; *) bad "$label lacked nosniff" ;; esac
   case "$hdrs" in *"content-security-policy: $CSP977"*) ok "$label has the strict CSP" ;; *) bad "$label lacked the strict CSP (#977)" ;; esac
@@ -1376,14 +1376,14 @@ check_body "openapi paths list a deployed verb"      '"/act/text:wc2"'          
 check_body "openapi operation carries x-restact-verb" '"x-restact-verb"'         "$B/openapi.json"
 # Verb schemas (ADR-0137, restact#808): token, declare -> discovery -> /openapi.json, malformed -> 400.
 check_body "discovery advertises verb-schemas"       '"verb-schemas"'            "$B/.well-known/restact"
-check_code "deploy with input_schema"                201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=schemasmoke:v&kind=function&$WALL&input_schema=%7B%22type%22%3A%22object%22%2C%22properties%22%3A%7B%22n%22%3A%7B%22type%22%3A%22integer%22%7D%7D%7D"
+check_code "deploy with input_schema"                201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=schemasmoke:v&kind=function&$WALL&input_schema=%7B%22type%22%3A%22object%22%2C%22properties%22%3A%7B%22n%22%3A%7B%22type%22%3A%22integer%22%7D%7D%7D"
 check_json "discovery entry inputSchema equals the declared value" \
   "next(v['verb'] for v in d['verbs'] if v['route'] == 'schemasmoke:v').get('inputSchema') == {'type':'object','properties':{'n':{'type':'integer'}}}" \
   "$B/.well-known/restact"
 check_json "openapi operation body schema \$refs the declared schema (properties.n integer)" \
   "d['components']['schemas'][d['paths']['/act/schemasmoke:v']['get']['requestBody']['content']['application/json']['schema']['\$ref'].rsplit('/',1)[-1]]['properties']['n'] == {'type':'integer'}" \
   "$B/openapi.json"
-check_code "malformed input_schema -> 400"           400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=schemasmokebad:v&kind=function&$WALL&input_schema=%7B"
+check_code "malformed input_schema -> 400"           400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=schemasmokebad:v&kind=function&$WALL&input_schema=%7B"
 OAPI_ETAG="$(curl -gs -o /dev/null -D - "$B/openapi.json" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
 check_code "openapi.json If-None-Match match -> 304" 304 -X GET -H "If-None-Match: $OAPI_ETAG" "$B/openapi.json"
 # Operator-supplied OpenAPI base merge (ADR-0055): the host was started with
@@ -1478,7 +1478,7 @@ else
     # not its name, a second caller reads another one, and the same caller reads the same one again.
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H "Content-Type: application/json" --data-binary "{}" "$DB/act/pwspike"   # the default binding mode deploys onto an existing object
     check_code "deploy who:me for the authenticated identity probe" 201 -X POST -H "Authorization: Bearer $DA" \
-      --data-binary @"$IDP" "$DB/act/modules?verb=pwspike:me&kind=action&exec=public&$WALL"
+      -H 'Content-Type: application/wasm' --data-binary @"$IDP" "$DB/act/modules?verb=pwspike:me&kind=action&exec=public&$WALL"
     PW_A="$(curl -gs -X POST -H "Authorization: Bearer $DA" --data-binary whoami "$DB/act/pwspike:me")"
     PW_B="$(curl -gs -X POST -H "Authorization: Bearer $DBOB" --data-binary whoami "$DB/act/pwspike:me")"
     printf '%s' "$PW_A" | grep -Eq '^[A-Za-z0-9_-]{43}$' && ok "authenticated subject is 43 characters of base64url" \

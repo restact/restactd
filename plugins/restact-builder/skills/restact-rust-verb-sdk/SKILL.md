@@ -106,7 +106,7 @@ Upload the component with `Content-Type: application/wasm`:
 
 ```sh
 # As a new route (declares kind; add &calls=<callee> for a composing verb):
-curl -X POST --data-binary @target/wasm32-wasip2/release/my_verb.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip2/release/my_verb.wasm \
   'localhost:8080/act/modules?verb=docs:wordCount&kind=function&exec=public'  # -> 201
 
 # Or replace an existing verb's code in place:

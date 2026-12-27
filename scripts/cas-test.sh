@@ -1080,7 +1080,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   local cas_ok=1; case "$p" in */atomic-invocation) cas_ok=0 ;; esac
   say "[$p] (4)-(5b) typed property values, U+0000 refusal, document ceiling"
   if need_probe "[$p] obj-probe cells"; then
-    code "[$p] deploy tp/{id}:probe" 201 "${AH[@]}" -X POST --data-binary @"$OBJ_PROBE" "$B/act/modules?verb=tp/{id}:probe&kind=action&exec=public&$WALL"
+    code "[$p] deploy tp/{id}:probe" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OBJ_PROBE" "$B/act/modules?verb=tp/{id}:probe&kind=action&exec=public&$WALL"
     code "[$p] alice seeds tp/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"5","o":{"z":1,"a":2}}' "$B/act/tp/1"
     pr() { curl -gs "${AH[@]}" -X POST --data-binary "$1" "$B/act/tp/1:probe"; }
     prcode() { code "$1" "$2" "${AH[@]}" -X POST --data-binary "$3" "$B/act/tp/1:probe"; }

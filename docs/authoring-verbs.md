@@ -155,7 +155,7 @@ return one declares itself an HTTP verb and answers `400` or `422` with a JSON b
 cargo component build --release
 # component lands in target/wasm32-wasip1/release/<crate>.wasm
 
-curl -X POST --data-binary @target/wasm32-wasip1/release/word_count.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip1/release/word_count.wasm \
   'localhost:8080/act/modules?verb=docs:wordCount&kind=function'        # -> 201
 ```
 
@@ -483,7 +483,7 @@ let counted = call_verb("docs:wordCount", text.as_bytes())
 
 ```sh
 # declare the call graph with ?calls=
-curl -X POST --data-binary @summarize.wasm \
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @summarize.wasm \
   'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount'
 ```
 
@@ -509,6 +509,8 @@ A `runs_as=owner` verb lends its owner's authority to every verb it composes. So
 The verb does not start, nothing of it is charged, and the answer is the same whoever sent the request. The error text names no route, so to find the verb, look at the verbs the call reaches. `ownedByCaller` `false` in discovery on a verb you own is one sign that you did not write all of it (discovery has no owner filter, and it shows `false` on other principals' verbs too), and `GET <route>/history` shows `deployedBy` and `deployedVia` for each save. Neither is complete, since a verb reowned to its writer and an agent that saves unchanged bytes again show neither, so when in doubt save again, with your own credential, each verb you own that the call reaches. Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it your authority. Your own `runs_as=owner` verb composing your own helpers works as long as you wrote the helpers' code yourself; after anyone else replaces a helper, or an agent working under your grant writes one, save the code again with your own credential (`GET :verb/code`, then `PUT :verb/code` with the same bytes, or deploy it again). A policy or props write does not end it. A helper another owner shares as a library runs when that owner wrote it. Native verbs are exempt; a verb that itself runs as its owner starts its own lending for what it composes. A call made directly, as its caller, is not affected.
 
 The verb must also belong to an owner the lender chose. In such a tree a composed verb that does not run as its owner starts only when its owner is you (the principal whose authority is lent) or the owner that the calling verb recorded for that exact call when you last wrote it. Writing a verb records, for each route in its `calls` that has no `*`, the owner of the definition the route reaches at that moment. A `*:name` pattern records nothing, so it reaches only your own verbs, and a shared library you reach that way is held to the same rule: its own `*:name` calls reach only your verbs, not its owner's. Another principal's verb, whether a pattern found it or the owner of an object defined a more specific one at a route you declared, is refused with `503` `unavailable`. To reach another principal's helper, declare its exact route and write the calling verb after the helper exists, or have the helper run as its owner. Writing the calling verb again records the owners its routes reach then, so first check who owns the verb each route reaches: if another principal deployed a verb at a more specific route (a shadow), naming it would lend it your authority, so change the route instead, which also ends the refusal. A policy or props write keeps the old record, and a verb written before this rule records nothing until it is written again. A schedule or subscription records its target's owner when it is created.
+
+An operator can limit whose code runs with a caller's authority (`RESTACT_TRUSTED_AUTHORS`). If you are not on the list, signed-in callers other than you get `403` from your verb, and your deploy answers with a warning that says so. The verb runs for everyone its policy admits when you deploy it with `runs_as=owner`, or without `object`, `compose`, `event` and `llm`. With `runs_as=owner` it acts with your permissions, so check its inputs and its `execute` policy first.
 
 ## JavaScript (server-side, no toolchain)
 
@@ -565,9 +567,8 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 
 The JavaScript runner also provides `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto.getRandomValues`, `crypto.randomUUID`, `self`, `navigator.userAgent` and `reportError`, which bridge to nothing and need no grant; [Write verbs in JavaScript](guides/javascript.md#web-platform-globals) has their limits and the names left out (`fetch`, timers, `Buffer`, `crypto.subtle`, streams).
 
-Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
-declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
-the `Content-Type` selects it:
+Deploy the source the same way as a component. The `Content-Type` declares the
+language. On `POST /act/modules` a `lang` query parameter, when sent, decides instead:
 
 ```sh
 # As a new route (POST /act/modules), declaring the source language:
@@ -760,9 +761,8 @@ it must be a string, and `None` is not a string: unlike `set_at_if` and `query`,
 object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
 also throws on a missing or non-string argument.
 
-Deploy the source the same way as a component. On `POST /act/modules` the `lang` query parameter
-declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
-the `Content-Type` selects it:
+Deploy the source the same way as a component. The `Content-Type` declares the
+language. On `POST /act/modules` a `lang` query parameter, when sent, decides instead:
 
 ```sh
 # As a new route (POST /act/modules), declaring the source language:
@@ -1022,7 +1022,7 @@ must be `none`). A status of `400` or more discards the commit, so the object st
   `Vary: Authorization` followed by the header names you declared. A verb's own directive is never proof that its
   response does not depend on the caller.
 - A function's `ETag` is sent only for a `200`, and `If-None-Match` and `If-Match` are evaluated only then: the tag covers
-  the content type, language, disposition and body.
+  the content type, language, disposition and body. It is weak, so `If-Match` passes only with `*`.
 - An action answers `Cache-Control: no-store`. With an `Idempotency-Key` the stored response is replayed whole
   (status, header fields, content type and body), but only a response below `400` is stored; an error releases the
   key, except an unknown outcome (a worker lost without a reply under process isolation, a store fault at the commit, when the host can't tell what was written, or on PostgreSQL a claim left with no outcome), whose retry answers `409` `conflict`. A retry while the first call still runs answers `409` `request-in-flight`. See [Idempotency](http-api.md#idempotency).
@@ -1057,7 +1057,7 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
 
 ## Language-agnostic uploads
 
-WASM is the substrate, but the upload declares the source language (`?lang=` on `POST /act/modules`, `Content-Type` on a `PUT …/code`) and the host
+WASM is the substrate, but the upload declares the source language (its `Content-Type`, or `?lang=` on `POST /act/modules`) and the host
 decides how to store and run it: either compiling the source to a component, or storing it and
 interpreting it through a host-provided runtime component:
 

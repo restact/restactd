@@ -2395,7 +2395,7 @@ tprobe() { # <node> <verb> <body> -> response body
 if [ -n "$TOP" ]; then
   for o in t4 t5 t6; do
     code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/act/gct/$o" >/dev/null
-    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/act/modules?verb=gct/$o:probe&kind=action&exec=public&$WALL")
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/wasm' --data-binary @"$TOP" "$A/act/modules?verb=gct/$o:probe&kind=action&exec=public&$WALL")
     [ "$c" = 201 ] && ok "V: deploy gct/$o:probe" || bad "V: deploy gct/$o:probe: HTTP $c"
   done
   # V4: two set-bytes in one invocation keep the last.
@@ -2445,9 +2445,9 @@ if [ -n "$TOP" ]; then
   for o in t7 t7s; do
     code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/act/gct/$o" >/dev/null
   done
-  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/act/modules?verb=gct/t7:probe&kind=action&exec=public&$WALL")
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/wasm' --data-binary @"$TOP" "$A/act/modules?verb=gct/t7:probe&kind=action&exec=public&$WALL")
   [ "$c" = 201 ] && ok "V7: deploy gct/t7:probe" || bad "V7: deploy: HTTP $c"
-  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/act/modules?verb=gct/t7s:probe&kind=action&exec=public&wall_ms=120000&fuel=100000000000000")
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/wasm' --data-binary @"$TOP" "$A/act/modules?verb=gct/t7s:probe&kind=action&exec=public&wall_ms=120000&fuel=100000000000000")
   [ "$c" = 201 ] && ok "V7: deploy gct/t7s:probe" || bad "V7: deploy: HTTP $c"
   one="t7-one-$VTAG"; two="t7-two-$VTAG"
   r=$(tprobe "$A" "gct/t7:probe" $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two")

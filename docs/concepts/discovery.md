@@ -39,7 +39,7 @@ The URL a client is given is a base URL: a scheme, an authority and, for a serve
 | `consistency` | The guarantee for object writes: `conditional` (per-object, with `ETag` and `If-Match`) or `atomic-invocation` (a verb's whole write set commits or none of it does). |
 | `objectBinding` | How deploying a verb relates to its object: `implicit` or `strict`. |
 | `accessorDispatch`, `lifecycleHooks` | Whether accessor verbs and lifecycle hooks are active. |
-| `acceptedSourceLanguages` | The source media types an upload may name, in `?lang=` on `POST /act/modules`: always `application/wasm`, plus `text/javascript` and `text/x-python` when their runner is loaded. |
+| `acceptedSourceLanguages` | The source media types an upload may name, in `Content-Type` or in `?lang=` on `POST /act/modules`: always `application/wasm`, plus `text/javascript` and `text/x-python` when their runner is loaded. |
 | `defaultCapabilities` | The baseline world and limits for a verb. |
 | `httpVerbs` | With `verb-http-handler`, `requestHeaders` lists the fields an HTTP verb may declare. With `webhook-verification`, `webhookSchemes` lists the supported signature schemes. |
 | `subTokenTtl` | With `path-scoped-tokens`, the default and maximum lifetime in seconds for a read-only token. |

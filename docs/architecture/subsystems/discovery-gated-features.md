@@ -14,6 +14,7 @@ sources:
   - path: openapi/scripts/validate.py
   - path: spec/decisions/0054-discovery-advertised-openapi.md
   - path: spec/decisions/0173-pairwise-caller-identity.md
+  - path: spec/decisions/0227-an-operator-decides-whose-code-runs-with-a-callers-authority.md
 ---
 
 # Discovery-gated optional features
@@ -37,6 +38,8 @@ advertised features (an unadvertised optional feature is skipped, not failed;
 serves `GET /openapi.json` (ADR-0054) from the one verb descriptor renderer in `discovery.rs` (it never emits a data property's `default` or `acl`), so it
 never reveals more than discovery shows the same caller. `verb_meta_json`, beside `verb_entry_json`, builds a verb's `meta` body from the same `VerbInfo` (ADR-0206). Both list only the verbs the caller may read, invoke or manage, and answer `401` to a bad credential. Downstream, the `restact` client core (`cli/src/discovery.rs`) and the bridge on top of
 it treat unadvertised features as absent too.
+
+With `RESTACT_TRUSTED_AUTHORS` set, the lists also leave out a verb the call would refuse to this caller, except for its owner and for a verb that checks a webhook signature (ADR-0227 D6). `listed_to` and `Registry::visible_resolvable_verbs` ask `trusted_author_lists`, which shares its rule with the call, so discovery, `/openapi.json`, `list_verbs` and an object's shape agree with it.
 
 Each entry of the discovery `verbs` array is built by one function, `verb_entry_json`, which both discovery and the `/mcp`
 facet's `list_verbs` call. It adds `ownedByCaller` (feature `verb-owned-by-caller`, ADR-0191) beside `route` and

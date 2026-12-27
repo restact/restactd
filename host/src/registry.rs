@@ -276,6 +276,22 @@ pub struct DeployedVerb {
 }
 
 impl DeployedVerb {
+    /// What the trusted-authors rule reads (ADR-0227).
+    pub(crate) fn author_facts(&self) -> crate::policy::AuthorFacts<'_> {
+        crate::policy::AuthorFacts {
+            owner: &self.policy.owner,
+            code_writer: self.code_writer,
+            anonymous_code: self.anonymous_code,
+            compose: self.granted_compose,
+            data: self.granted_data,
+            event: self.granted_event,
+            llm: self.granted_llm,
+            runs_as_owner: self.runs_as_owner,
+            native: self.native.is_some(),
+            verifies: self.http.as_ref().is_some_and(|h| h.verify.is_some()),
+        }
+    }
+
     /// The output media type a response carries when the verb sets none.
     pub(crate) fn effective_produces(&self) -> Option<String> {
         crate::write_rules::effective_produces(self.produces.as_deref(), &self.source_media_type)
@@ -365,6 +381,36 @@ pub struct VerbInfo {
     pub owner_authored: bool,
     /// A lifecycle hook paused by an operator reown (ADR-0111 D4); `meta` shows it, the descriptor never does.
     pub paused: bool,
+    /// Who wrote the current code, `anonymous`'s code that nobody replaced, and a host-implemented verb: what the
+    /// trusted-authors rule reads beside the fields above (ADR-0227).
+    pub code_writer: CodeWriter,
+    pub anonymous_code: bool,
+    pub native: bool,
+}
+
+impl VerbInfo {
+    /// Is this verb refused to signed-in callers other than its owner (ADR-0227 D7)? A hook's root and a delivery to a
+    /// verifying verb never are.
+    pub(crate) fn refused_to_others(&self, trusted: &crate::policy::TrustedAuthors) -> bool {
+        let facts = self.author_facts();
+        !(facts.verifies || crate::wasm_exec::is_lifecycle_hook(&self.name) || trusted.runs_for_others(&facts))
+    }
+
+    /// What the trusted-authors rule reads (ADR-0227).
+    pub(crate) fn author_facts(&self) -> crate::policy::AuthorFacts<'_> {
+        crate::policy::AuthorFacts {
+            owner: &self.policy.owner,
+            code_writer: self.code_writer,
+            anonymous_code: self.anonymous_code,
+            compose: self.granted_compose,
+            data: self.granted_data,
+            event: self.granted_event,
+            llm: self.granted_llm,
+            runs_as_owner: self.runs_as_owner,
+            native: self.native,
+            verifies: self.http.as_ref().is_some_and(|h| h.verify.is_some()),
+        }
+    }
 }
 
 /// How a definition write collides with a native verb (ADR-0052 sub-decision 2).
@@ -1333,16 +1379,22 @@ impl Registry {
 
     /// [`resolvable_verbs`](Self::resolvable_verbs), keeping a name only when the verb that
     /// resolves for it at `object_path` (the most specific, as invocation picks) is visible to
-    /// `principal` (ADR-0139 D4).
+    /// `principal` (ADR-0139 D4) and, under `trusted`, is one the principal is told of (ADR-0227 D6).
     pub fn visible_resolvable_verbs(
         &self,
         object_path: &str,
         principal: &crate::auth::Principal,
         readers: &dyn crate::policy::ReadersResolver,
+        trusted: Option<&crate::policy::TrustedAuthors>,
     ) -> Vec<String> {
         self.resolvable_verbs(object_path)
             .into_iter()
-            .filter(|name| self.resolve(object_path, name).is_some_and(|dv| dv.policy.visible_to(principal, readers)))
+            .filter(|name| {
+                self.resolve(object_path, name).is_some_and(|dv| {
+                    dv.policy.visible_to(principal, readers)
+                        && crate::policy::trusted_author_lists(trusted, principal, &dv.author_facts())
+                })
+            })
             .collect()
     }
 
@@ -1483,6 +1535,9 @@ fn verb_info_of(e: &Entry) -> VerbInfo {
         policy: e.dv.policy.clone(),
         owner_authored: e.dv.owner_authored,
         paused: e.dv.paused,
+        code_writer: e.dv.code_writer,
+        anonymous_code: e.dv.anonymous_code,
+        native: e.dv.native.is_some(),
     }
 }
 
