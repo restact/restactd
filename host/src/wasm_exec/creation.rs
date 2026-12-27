@@ -172,7 +172,7 @@ impl ExecCtx {
                 }
                 CreationRule::Resolved => {
                     if c.incoming.is_some() {
-                        effective.insert(self.effective_object_policy(c.path, NO_ATTRS)).require_resolved()?;
+                        effective.insert(self.write_policy(c.path, NO_ATTRS, c.principal)).require_resolved()?;
                     }
                 }
                 CreationRule::PolicyAuthority => {
@@ -188,7 +188,7 @@ impl ExecCtx {
                             c.principal,
                             NO_ATTRS,
                             incoming,
-                            effective.get_or_insert_with(|| self.effective_object_policy(c.path, NO_ATTRS)),
+                            effective.get_or_insert_with(|| self.write_policy(c.path, NO_ATTRS, c.principal)),
                             WriteFlags { policy_write_authorized, pending_create: false },
                         )?;
                     }

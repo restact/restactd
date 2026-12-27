@@ -5,7 +5,7 @@
 //!
 //! Over HTTP (the router), every behaviour test loops `grants_tests::backends()` (Mem, Fs, and
 //! PostgreSQL under `--features postgres` with `RESTACT_DATABASE_URL`). alice owns, bob reads
-//! (the default policy reads public and writes owner-only, so bob is not a manager).
+//! where a `$policy` names him or the public, and is not a manager.
 //!
 //! Cells 11, 12 (the executor and budget tests) live beside the code they rewrite, in
 //! `wasm_exec/data.rs` and `budget.rs`; cell 5 is in `admin_reown_tests.rs`; cell 13 is the
@@ -250,7 +250,8 @@ async fn adr0148_c6_a_reader_sees_the_tag_change_and_nothing_else() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), false);
         let o = fx.p("c6");
-        fx.must_put(&fx.alice, &o, r#"{"a":"1"}"#).await;
+        let named = r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+        fx.must_put(&fx.alice, &o, &format!(r#"{{"a":"1","$policy":{named}}}"#)).await;
         let g0 = fx.get(&fx.bob, &o).await;
         assert_eq!(g0.status, StatusCode::OK, "[{n}] bob reads");
         fx.must_put(&fx.alice, &o, &format!(r#"{{"$policy":{PUBLIC_READ}}}"#)).await;
@@ -566,7 +567,8 @@ async fn adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag
         let n = b.name;
         let fx = Fx::on(b.store.clone(), false);
         let o = fx.p("neg");
-        fx.must_put(&fx.alice, &o, r#"{"a":"1"}"#).await;
+        let named = r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+        fx.must_put(&fx.alice, &o, &format!(r#"{{"a":"1","$policy":{named}}}"#)).await;
         let stale = fx.tag(&fx.bob, &o).await;
         fx.must_put(&fx.alice, &o, &format!(r#"{{"$policy":{PUBLIC_READ}}}"#)).await;
         let current = fx.tag(&fx.bob, &o).await;

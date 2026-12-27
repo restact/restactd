@@ -368,7 +368,7 @@ function invoke(input) {
 }
 JS
     seed() { printf '%s\n' "$2" | as "$ALICE" restact put "$1" --content-type application/json >/dev/null; }
-    seed library '{"name":"City Library"}'; chk $? "restact put library as alice exits 0"
+    seed library '{"name":"City Library","$policy":{"read":["public"],"inherit":["read"]}}'; chk $? "restact put library as alice exits 0"
     seed library/book/1 '{"title":"Dune","pages":"412","author":"frank-herbert","series":"dune"}'; chk $? "restact put library/book/1 as alice exits 0"
     seed library/book/2 '{"title":"Dune Messiah","pages":"256","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}'; chk $? "restact put library/book/2 (staff-only) as alice exits 0"
     seed library/book/3 '{"title":"Children of Dune","pages":"444","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}'; chk $? "restact put library/book/3 (staff-only) as alice exits 0"

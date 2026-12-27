@@ -41,9 +41,11 @@ auth: HS256 bearer tokens
 …
 object binding: strict
 …
+objects: a new object is readable by its owner only; $policy.read shares it, and inherit ["read"] on a folder shares what is below it
+…
 ```
 
-Once any authentication is configured two things change. Anonymous callers can still read, but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And `RESTACT_OBJECT_BINDING` now defaults to `strict`: deploying a verb onto an object that does not exist answers `409`, so create the object first, and deploying onto an existing object requires owning it and being allowed to write it (`403` otherwise). [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) has the full rules.
+Once any authentication is configured two things change. Anonymous callers can still read what is shared with them (a new object is then readable by its creator only), but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And `RESTACT_OBJECT_BINDING` now defaults to `strict`: deploying a verb onto an object that does not exist answers `409`, so create the object first, and deploying onto an existing object requires owning it and being allowed to write it (`403` otherwise). [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) has the full rules.
 
 ```sh
 curl -i -X PUT -H 'Content-Type: application/json' -d '{}' http://localhost:8080/act/x
@@ -150,15 +152,23 @@ curl -H "Authorization: Bearer $BOB" 'http://localhost:8080/act/me:whoami'
 
 Carol has a token with no roles (mint one with `CAROL=$(cargo run -q -p restactd -- token mint --sub carol)`), so she still gets `403`. To open a verb to everyone, deploy it with `exec=public` or use `{"execute":"public"}`.
 
-Objects carry the same kind of policy. Alice creates a note only she can read:
+A new object is private to whoever creates it. Alice creates a note:
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  -d '{"title":"private","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' \
+  -d '{"title":"private"}' \
   http://localhost:8080/act/notes/a1
 ```
 
-When Bob reads `/act/notes/a1` he gets `404`, the same answer as for an object that does not exist.
+When Bob reads `/act/notes/a1` he gets `404`, the same answer as for an object that does not exist. To share the note with him, Alice stores a policy that names him:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"$policy":{"read":["owner","sub:bob"]}}' \
+  http://localhost:8080/act/notes/a1
+```
+
+Bob can now read it and still not change it. One object can also [share everything below it](../concepts/identity-and-authority.md#share-what-is-below-a-folder).
 
 ## What a verb sees of the caller
 

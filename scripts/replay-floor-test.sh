@@ -353,6 +353,7 @@ lost_worker_mark_case() {
   has "[$p] the object's events are served again" K1-after "$out"
 }
 
+# A path under a marked anchor states no `$policy` here, so once the anchor is deleted its owner alone reads it.
 tombstone_cases() {
   local p="$1" a x g e0 u ux out k
   say "[$p] (8) deleting a marked anchor leaves a tombstone"
@@ -372,14 +373,14 @@ tombstone_cases() {
   on_disk "@replay-floor/$a" && ok "[$p] the deletion stored a tombstone" || bad "[$p] no @replay-floor/$a key in the data dir after deleting a marked anchor"
   code "[$p] alice creates $x below the deleted anchor" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x"
   pub "$AH" "$x" T3-after >/dev/null
-  out="$(sse "$CH" "$x" - hdr)"
-  has "[$p] carol (public now) gets the live tail" T3-after "$out"
+  out="$(sse "$AH" "$x" - hdr)"
+  has "[$p] alice (its owner) gets the live tail" T3-after "$out"
   lacks "[$p] ...but nothing published before the deletion" T1-secret "$out"
   lacks "[$p] ...nor the older history" T0 "$out"
   [ "$(gaps "$out")" = 0 ] && ok "[$p] ...and no gap" || bad "[$p] a cursorless subscribe got a gap"
   for k in hdr after; do
-    out="$(sse "$BH" "$x" "$e0" "$k")"
-    has "[$p] bob's resume ($k) gets the live tail" T3-after "$out"
+    out="$(sse "$AH" "$x" "$e0" "$k")"
+    has "[$p] alice's resume ($k) gets the live tail" T3-after "$out"
     lacks "[$p] ...but not the event published under the deleted anchor" T1-secret "$out"
     gap_has_missed "$out" && bad "[$p] a gap names no count (withheld events must not be counted)" || ok "[$p] ...and no gap carries missed"
   done
@@ -499,12 +500,12 @@ tombstone_durable_cases() {
   on_disk "@replay-floor/$a" && ok "[$p] ...and still keeps the logged epoch's" || bad "[$p] the sweep removed the logged epoch's tombstone"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   pub "$AH" "$x" X4-after >/dev/null
-  out="$(sse "$CH" "$x" - hdr)"
-  has "[$p] a third, durable boot: carol's fresh subscribe gets the live tail" X4-after "$out"
+  out="$(sse "$AH" "$x" - hdr)"
+  has "[$p] a third, durable boot: alice's fresh subscribe gets the live tail" X4-after "$out"
   lacks "[$p] ...and nothing the deleted anchor withheld (X1)" X1-secret "$out"
   lacks "[$p] ...nor the earlier X0" X0 "$out"
-  resume "[$p] bob's resume on the third boot" "$(sse "$BH" "$x" "$e0" hdr)" X4-after X1-secret
-  resume "[$p] bob's resume on the third boot (?after=)" "$(sse "$BH" "$x" "$e0" after)" X4-after X1-secret
+  resume "[$p] alice's resume on the third boot" "$(sse "$AH" "$x" "$e0" hdr)" X4-after X1-secret
+  resume "[$p] alice's resume on the third boot (?after=)" "$(sse "$AH" "$x" "$e0" after)" X4-after X1-secret
   code "[$p] alice re-creates $a with no policy" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$a"
   pub "$AH" "$x" X5-after >/dev/null
   resume "[$p] re-creating the anchor's path does not lift the tombstone" "$(sse "$AH" "$x" "$e0" hdr)" X5-after X1-secret
@@ -538,8 +539,8 @@ tombstone_budget_cases() {
   on_disk "@replay-floor/$a" && ok "[$p] the small-budget boot keeps the tombstone" || bad "[$p] the sweep read only the rings and removed a tombstone the log still needs"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   pub "$AH" "$x" B3-after >/dev/null
-  out="$(sse "$CH" "$x" - hdr)"
-  has "[$p] a default-budget boot: carol's fresh subscribe gets the live tail" B3-after "$out"
+  out="$(sse "$AH" "$x" - hdr)"
+  has "[$p] a default-budget boot: alice's fresh subscribe gets the live tail" B3-after "$out"
   lacks "[$p] ...and nothing the deleted anchor withheld" B1-secret "$out"
 }
 
@@ -569,11 +570,11 @@ tombstone_nondurable_cases() {
   on_disk "@replay-floor/$a" && ok "[$p] a second boot without the log keeps it (the log holds events under the path)" || bad "[$p] the boot sweep removed a tombstone whose subtree the durable log still holds"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   pub "$AH" "$x" N3-after >/dev/null
-  out="$(sse "$CH" "$x" - hdr)"
-  has "[$p] the durable boot: carol's fresh subscribe gets the live tail" N3-after "$out"
+  out="$(sse "$AH" "$x" - hdr)"
+  has "[$p] the durable boot: alice's fresh subscribe gets the live tail" N3-after "$out"
   lacks "[$p] ...and nothing the deleted anchor withheld (N1)" N1-secret "$out"
   lacks "[$p] ...nor the earlier N0" N0 "$out"
-  resume "[$p] bob's resume on the durable boot" "$(sse "$BH" "$x" "$e0" hdr)" N3-after N1-secret
+  resume "[$p] alice's resume on the durable boot" "$(sse "$AH" "$x" "$e0" hdr)" N3-after N1-secret
 }
 
 # With events off nothing is published, so a delete's tombstone has no event to withhold and the next sweep

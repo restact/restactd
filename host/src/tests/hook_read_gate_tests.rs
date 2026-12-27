@@ -199,6 +199,8 @@ macro_rules! each_backend {
 }
 
 const READ_ALICE: &str = r#"["sub:alice"]"#;
+/// A body whose object every hook registrant here may read.
+const OPEN: &str = r#"{"k":"v0","$policy":{"read":["public"]}}"#;
 
 // 13
 /// `onChange`: object `$policy` read `["sub:alice"]`, hook owner bob. The hook does not run, and
@@ -210,7 +212,7 @@ async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
         gx.hook(&route, "chg").await;
         // Control: an open object fires the hook (the intercept is live).
         let open = format!("{}/0", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
+        assert_eq!(gx.put(&gx.alice, &open, OPEN).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v1"}"#).await, StatusCode::NO_CONTENT);
         assert!(
             gx.fired("chg", &open).await,
@@ -247,14 +249,22 @@ async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
 }
 
 // 14
-/// `onCreate` with the same policy is skipped; with no `$policy` it fires.
+/// `onCreate` with the same policy is skipped, as with no `$policy` (the owner alone reads); it
+/// fires on a public object.
 async fn oncreate_hook_is_skipped_when_its_registrant_cannot_read() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onCreate", gx.root());
         gx.hook(&route, "cre").await;
         let open = format!("{}/0", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v"}"#).await, StatusCode::CREATED);
-        assert!(gx.fired("cre", &open).await, "no $policy: the hook fires: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert_eq!(gx.put(&gx.alice, &open, OPEN).await, StatusCode::CREATED);
+        assert!(
+            gx.fired("cre", &open).await,
+            "a public object: the hook fires: {}",
+            gx.hits_of(&gx.bob, &gx.tag).await
+        );
+        let bare = format!("{}/2", gx.root());
+        assert_eq!(gx.put(&gx.alice, &bare, r#"{"k":"v"}"#).await, StatusCode::CREATED);
+        assert!(!gx.fired("cre", &bare).await, "no $policy: skipped: {}", gx.hits_of(&gx.bob, &gx.tag).await);
         let obj = format!("{}/1", gx.root());
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         assert!(!gx.fired("cre", &obj).await, "the create hook must not run: {}", gx.hits_of(&gx.bob, &gx.tag).await);
@@ -385,7 +395,7 @@ async fn a_runs_as_owner_writer_does_not_stand_in_for_the_registrant() {
         assert_eq!(r.status, StatusCode::CREATED, "deploy the writer verb: {}", r.text);
         // Control: on an open object the verb's write fires the hook.
         let open = format!("{}/0", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
+        assert_eq!(gx.put(&gx.alice, &open, OPEN).await, StatusCode::CREATED);
         let r0 = deploy_poke(&gx, "wo", &open).await;
         assert_eq!(r0.status, StatusCode::OK, "{}", r0.text);
         assert!(
@@ -461,7 +471,7 @@ async fn write_path_is_gated(atomic: bool, bound: bool) {
         gx.hook(&route, "chg").await;
         let open = format!("{}/0", gx.root());
         let closed = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
+        assert_eq!(gx.put(&gx.alice, &open, OPEN).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         let poke = |target: &str| {
             if bound {
@@ -523,7 +533,7 @@ async fn gate_covers_an_accessor_mediated_write() {
         gx.hook(&route, "chg").await;
         let open = format!("{}/0", gx.root());
         let closed = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
+        assert_eq!(gx.put(&gx.alice, &open, OPEN).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         // Deployed after seeding: from here a write to the object dispatches to the accessor.
         let acc = format!("{}/{{id}}:update", gx.root());
@@ -566,7 +576,7 @@ async fn a_skipped_hook_debits_no_quota() {
         assert!(!gx.exec.ctx().quotas().is_exceeded("bob"), "a skipped hook must not debit the registrant");
         // Control: a firing hook DOES debit (its fuel reaches the cap of one).
         let open = format!("{}/0", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
+        assert_eq!(gx.put(&gx.alice, &open, OPEN).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v1"}"#).await, StatusCode::NO_CONTENT);
         assert!(gx.exec.ctx().quotas().is_exceeded("bob"), "control: a fired hook debits bob's quota");
     }

@@ -20,11 +20,11 @@ A write that makes an object newly governed holds the anchor, so it and the anch
 
 A marked anchor (`$policy` with `inherit: true`, ADR-0062) supplies the whole effective policy of every descendant
 that stores no `$policy` and has no nearer anchor. `object_delete` checked the effective `delete` list and never
-looked below the object. After the delete, each such descendant resolved to the next anchor above or to the default,
-`read: [public]`.
+looked below the object. After the delete, each such descendant resolved to the next anchor above or to none, so that
+its own owner decided about it.
 
-- A principal on the anchor's `delete` list who is not its owner could make a private subtree world-readable with
-  one `DELETE`. Writing the anchor's `$policy`, which has the same effect, is reserved to its owner (ADR-0062 Q3,
+- A principal on the anchor's `delete` list who is not its owner could take a subtree out of the control of the
+  anchor's owner with one `DELETE`. Writing the anchor's `$policy`, which has the same effect, is reserved to its owner (ADR-0062 Q3,
   ADR-0064).
 - An owner could do it by accident and got an ordinary `204`.
 - The delete left objects at paths that governed creation (ADR-0085) would not let anyone create: no anchor above
@@ -65,8 +65,11 @@ On a host with `RESTACT_POLICY_INHERITANCE` on, for an object whose stored `$pol
   descendant were stored. An atomic write set that would be discarded silently answers `409 conflict` when it held a
   delete (ADR-0208 D5). Operator clean-reset
   and offline restore replace the whole store and are not deletes of an object.
-- **D7. With inheritance off** nothing is an anchor, and the rule does not apply. The tombstone of ADR-0158 D4 is
+- **D7. With inheritance off** nothing is an anchor, and D1 and D2 do not apply. The tombstone of ADR-0158 D4 is
   still written for a marked policy.
+- **D8. A folder that hands reading down, or shields what is below it.** Where the delete would give an object below new
+  readers, it is refused with the same status, code, order and bound, with inheritance on or off
+  ([ADR-0226](0226-new-objects-are-private.md) D5). The `delete` list alone is the authority there.
 
 ## Effect on ADR-0158 D4
 

@@ -799,7 +799,9 @@ async fn sb2_the_stored_reference_equals_a_binary_puts() {
                 (psha.clone(), pct_.clone(), psize.clone()),
                 "[{n}] {path}: the reference equals a binary PUT's"
             );
-            let r = fx.get("alice", path).await;
+            // Each is read by its owner: bob owns what his call created.
+            let reader = if path == &created { "bob" } else { "alice" };
+            let r = fx.get(reader, path).await;
             assert_eq!(r.status, StatusCode::OK, "[{n}]");
             assert_eq!(r.body, text.as_bytes(), "[{n}] {path}: the GET serves the bytes");
             assert_eq!(
@@ -816,8 +818,9 @@ async fn sb2_the_stored_reference_equals_a_binary_puts() {
                 2,
                 "[{n}] {path}: control PUT"
             );
+            let reader = if path == &created { "bob" } else { "alice" };
             assert_eq!(
-                fx.get("alice", path).await.headers.get(header::ETAG),
+                fx.get(reader, path).await.headers.get(header::ETAG),
                 Some(&verb_tag),
                 "[{n}] {path}: the verb's write and a PUT of the same bytes and type leave one tag"
             );
@@ -836,7 +839,7 @@ async fn sb2_the_stored_reference_equals_a_binary_puts() {
         );
         assert_eq!(fx.attrs(&created).get("$owner"), Some(&json!("bob")), "[{n}] a create stamps the writer as owner");
         // Provenance is stamped on a create.
-        let prov = fx.get("alice", &format!("{created}?meta=provenance")).await;
+        let prov = fx.get("bob", &format!("{created}?meta=provenance")).await;
         assert_eq!(prov.status, StatusCode::OK, "[{n}]");
         let prov: Value = serde_json::from_slice(&prov.body).expect("provenance json");
         assert!(!prov["updated"].is_null(), "[{n}] provenance is stamped: {prov}");

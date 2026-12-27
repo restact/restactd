@@ -1031,7 +1031,7 @@ fn birth_row(
         read: budget.row_read_matchers.clone(),
         write: vec!["owner".to_string()],
         delete: vec!["owner".to_string()],
-        inherit: false,
+        inherit: crate::store::Inherit::Off,
         publish: None,
     };
     let policy_json = serde_json::to_string(&policy)
@@ -1514,7 +1514,8 @@ mod tests {
             assert_eq!(refused_code(&err), BUDGET_UNCONFIGURED);
         }
         fn resolve_budget_admits_owner_equality_regardless_of_anchor_shape() {
-            let e = exec();
+            let mut e = exec();
+            e.set_policy_inheritance(true);
             // Layout 1: the budget root is itself a marked (`inherit:true`) anchor.
             let p = owner_p("alice");
             let anchor_policy = json!({"read": ["public"], "write": ["owner"], "delete": ["owner"], "inherit": true});
@@ -2939,6 +2940,7 @@ mod tests {
             // The ledger prefix is itself a marked anchor whose write policy
             // excludes the budget's own owner.
             let admin = owner_p("root");
+            e.set_policy_inheritance(true);
             let ledger_anchor_policy =
                 json!({"read": ["public"], "write": ["role:nope"], "delete": ["role:nope"], "inherit": true});
             let mut anchor_attrs = BTreeMap::new();
@@ -2951,7 +2953,6 @@ mod tests {
                 "alice",
                 BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
             );
-            e.set_policy_inheritance(true);
             e.set_governed_creation(true);
 
             let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");

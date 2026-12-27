@@ -390,7 +390,7 @@ For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`)
 
 ### Recovering from `governing-anchor`
 
-A `DELETE` of an object whose `$policy` carries `inherit: true` answers `409` with this code while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects below it. Deleting the anchor would leave those objects on the default policy, which anyone may read. The refusal is not retryable and names no object; the operator log names the first one (`governing-anchor: refused delete of …`). The anchor's owner picks one: delete the objects below it first; give each a `$policy` of its own; or rewrite the anchor's `$policy` without `inherit` and then delete it, which does move those objects to the default policy.
+A `DELETE` of an object whose `$policy` carries `inherit: true` answers `409` with this code while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects below it. Deleting the anchor would take those objects out of its owner's control. An object with any `$policy` answers the same when its deletion would give an object below it new readers: a folder farther up hands reading down, or `anonymous` owns the object below and the deleted object handed reading down. The refusal is not retryable and names no object; the operator log names the first one (`governing-anchor: refused delete of …`). The anchor's owner picks one: delete the objects below it first; give each a `$policy` of its own; or rewrite the anchor's `$policy` without `inherit` and then delete it, which does move those objects to the default policy.
 
 ### A `409 conflict` below a governing anchor
 
@@ -400,7 +400,7 @@ A creation also gets this `409`, with the same detail, when a parent path change
 
 Two causes of `409` `conflict` involve no anchor or parent: a verb's write to a path it already deleted in the same invocation, and an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes, in which case nothing in the set was stored and the object remains. A write that a declared property's `final` or `acl` refuses at commit answers `property-final` (`409`) or `forbidden` (`403`) instead.
 
-Before sending the write again, check that the anchor is still there and still marked. A plain `GET` does not show the mark: `GET /act/<anchor>?meta=policy&raw=1` shows `inherit: true` to whoever may set the anchor's `$policy`, and anyone else gets `404` there and should ask that owner. With no marked anchor above the object, the same write stores it with no inherited policy, readable by anyone, unless `RESTACT_GOVERNED_CREATION` refuses it. The operator log names the object, the anchor and the caller (`governing anchor or parent changed: refused write of …`).
+Before sending the write again, check that the anchor is still there and still marked. A plain `GET` does not show the mark: `GET /act/<anchor>?meta=policy&raw=1` shows `inherit: true` to whoever may set the anchor's `$policy`, and anyone else gets `404` there and should ask that owner. With no marked anchor above the object, the same write stores it with no inherited policy, so it is read by its owner only, unless `RESTACT_GOVERNED_CREATION` refuses it. The operator log names the object, the anchor and the caller (`governing anchor or parent changed: refused write of …`).
 
 ### Recovering from `ancestor-claim`
 

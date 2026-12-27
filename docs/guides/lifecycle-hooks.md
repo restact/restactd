@@ -91,10 +91,11 @@ The discovery document advertises the behaviour as `service.lifecycleHooks: true
 
 A hook runs with its owner’s subject and quota. It receives none of the owner’s roles, scopes, groups or token claims. The writer’s `subject` in the event is information only. This lets a hook write to a place the triggering user cannot.
 
-To see it, start a host with authentication ([Add authentication](authentication.md)); it uses strict binding by default, so create the parents first. As Alice, create `notes`, and create `audit` so that only its owner may write it:
+To see it, start a host with authentication ([Add authentication](authentication.md)); it uses strict binding by default, so create the parents first. As Alice, create `notes` so that she may read what others add below it, and create `audit` so that only its owner may write it:
 
 ```sh
-curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' http://localhost:8080/act/notes
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  --data '{"$policy":{"read":["owner"],"inherit":["read"]}}' http://localhost:8080/act/notes
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   --data '{"$policy":{"read":["public"],"write":["owner"]}}' http://localhost:8080/act/audit
 ```
@@ -121,7 +122,9 @@ A hook runs the definition its authority was checked against. The host looks the
 
 ## Objects the hook's owner cannot read
 
-A hook fires only if its owner could read the object it fired for. If the object's `$policy` leaves the owner out, the hook is skipped: it does not run, no ancestor's hook runs in its place, and nothing is charged to the owner's quota. The check uses the owner's own identity, not the writer's, and not any role, group or scope the owner's token happens to carry. For `onDelete` it uses the object's policy as it stood just before the delete. The server logs one line naming the hook's route, not the object, with `reason=not-readable`. A subscription skips an event published before its topic's last deletion with `reason=pre-delete`, whatever the owner can read.
+A hook fires only if its owner could read the object it fired for. If the object is private to somebody else, or its `$policy` leaves the hook's owner out, the hook is skipped: it does not run, no ancestor's hook runs in its place, and nothing is charged to the owner's quota. The check uses the owner's own identity, not the writer's, and not any role, group or scope the owner's token happens to carry. For `onDelete` it uses the object's policy as it stood just before the delete. The server logs one line naming the hook's route, not the object, with `reason=not-readable`. A subscription skips an event published before its topic's last deletion with `reason=pre-delete`, whatever the owner can read.
+
+The deploy tells you. On a server with authentication, a hook whose owner could not read somebody else's object at its pattern with no `$policy` answers `201` with an entry in [`warnings`](../http-api.md#deploy-a-verb). Name the owner in the object's `$policy.read`, or store `"inherit": ["read"]` on a folder above that the owner may read.
 
 ## Failure behaviour
 

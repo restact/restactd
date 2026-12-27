@@ -875,7 +875,7 @@ pub(crate) fn birth_policy_json() -> String {
         read: vec!["owner".to_string()],
         write: vec!["owner".to_string()],
         delete: vec!["owner".to_string()],
-        inherit: false,
+        inherit: crate::store::Inherit::Off,
         publish: None,
     };
     serde_json::to_string(&rec).unwrap_or_default()
@@ -1276,7 +1276,11 @@ mod tests {
         assert_eq!(rec.read, vec!["owner".to_string()]);
         assert_eq!(rec.write, vec!["owner".to_string()]);
         assert_eq!(rec.delete, vec!["owner".to_string()]);
-        assert!(!rec.inherit, "D6.4: the stamp is UNMARKED — a reference governs only itself");
+        assert_eq!(
+            rec.inherit,
+            crate::store::Inherit::Off,
+            "D6.4: the stamp is UNMARKED — a reference governs only itself"
+        );
     }
 
     #[test]

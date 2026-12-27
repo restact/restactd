@@ -36,7 +36,7 @@ attributes on the event and having every gate re-resolve the policy from them ha
    `onDelete` (restact#308) would give a reader revoked after open its topic's deletion.
 2. **The gate would walk the anchor live.** For an object that inherits its policy (ADR-0062), the gate
    would resolve the governing anchor from the store at delivery, not at deletion. If the anchor is
-   deleted or widened in between, the walk reaches a wider policy, up to the `read=[public]` default,
+   deleted or widened in between, the walk reaches a wider policy, up to one that names `public`,
    and the `onDelete` would reach a principal who could not read the object an instant before it went.
    Subscription and subtree deliveries run on other tasks after the lock is released, so the window is
    real on Mem and Fs too.
@@ -49,7 +49,7 @@ attributes on the event and having every gate re-resolve the policy from them ha
 ### D1. An `onDelete` carries its pre-delete read set
 
 `object_delete_locked` already computes the object's `EffectivePolicy` (own `$policy`, else the
-nearest marked anchor's, else the default) to decide the delete, inside the critical section. After
+nearest marked anchor's, else the default with the readers a folder hands down) to decide the delete, inside the critical section. After
 every refusal a client can cause and before `publish_delete_boundary`, it turns that same value's
 `read` list into the **pre-delete read set**. This adds no store read, and the set comes from the same
 state the delete was decided on.
@@ -70,8 +70,8 @@ state the delete was decided on.
   table test pins the rule. `read_atoms` matches every `Subject` variant with no wildcard arm, so a new
   matcher kind cannot compile until it is placed.
 - **Contents.** Matcher names and the subjects they resolve to. No object content, no `write` or
-  `delete` list, and no `$owner` unless the read policy names `owner`. The default policy stores
-  `[Everyone]`, which names no one.
+  `delete` list, and no `$owner` unless the read policy names `owner`. The default policy names
+  the owner, or `[Everyone]` where `anonymous` owns the object.
 - **Cap.** The encoded set plus the event's data may not exceed `RESTACT_EVENT_MAX_DATA_BYTES`, the
   largest event a verb may publish, so the log's byte bound and its boot check do not move. A set over
   the cap is replaced by the empty set, which admits no one. One `warn` line names the escaped object

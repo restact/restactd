@@ -124,8 +124,10 @@ fn policy_json(marked: bool, read: &str) -> String {
     rec.to_string()
 }
 
+/// A record with no `$policy` is `anonymous`'s, so anyone reads it: these cells are about the walk for values.
 fn record(extra: &[(&str, &str)]) -> crate::store::Attrs {
-    let mut attrs = BTreeMap::from([("$owner".to_string(), Value::from("alice"))]);
+    let owner = if extra.iter().any(|(k, _)| *k == "$policy") { "alice" } else { "anonymous" };
+    let mut attrs = BTreeMap::from([("$owner".to_string(), Value::from(owner))]);
     attrs.extend(extra.iter().map(|(k, v)| (k.to_string(), Value::from(*v))));
     attrs
 }
@@ -149,6 +151,12 @@ impl Rig {
 
     fn put(&self, path: &str, extra: &[(&str, &str)]) {
         self.exec.ctx.store.put_attrs(path, &record(extra)).expect("seed");
+    }
+
+    /// A record alice owns, so she may write it, that anyone reads.
+    fn put_owned(&self, path: &str, extra: &[(&str, &str)]) {
+        let public = policy_json(false, "public");
+        self.put(path, &[extra, &[("$policy", public.as_str())]].concat());
     }
 
     fn attrs(&self, path: &str) -> crate::store::Attrs {
@@ -353,10 +361,10 @@ fn three_holders(store: Arc<dyn Store>, bytes: usize) -> (Rig, String) {
     let r = rig(store, Subject::Public);
     let v = part(bytes);
     for (i, name) in NAMES.iter().enumerate() {
-        r.put(&r.at(i + 1), &[(name, &v)]);
+        r.put_owned(&r.at(i + 1), &[(name, &v)]);
     }
     let leaf = r.at(4);
-    r.put(&leaf, &[("note", "n")]);
+    r.put_owned(&leaf, &[("note", "n")]);
     (r, leaf)
 }
 
@@ -1037,7 +1045,80 @@ fn the_nearer_fallback_wins(store: &dyn Fn() -> Arc<dyn Store>) {
     assert_eq!(read_values(&r, &leaf).get("p"), Some(&Value::from("nearer")));
 }
 
+/// Values on holders the reader is refused take none of the room of a farther value they may read.
+fn refused_holders_leave_room_for_a_farther_value(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let v = part(6_000);
+    let (mut r, leaf) = seeded(
+        store(),
+        &[&[("q", &v)], &[("$owner", "carol"), ("r", &v)], &[("$owner", "carol"), ("p", &v)], &[("note", "n")]],
+    );
+    Arc::get_mut(&mut r.exec).expect("sole owner").set_policy_inheritance(false);
+    let got = read_values(&r, &leaf);
+    assert_eq!(got.get("q"), Some(&Value::from(v.as_str())), "the value anyone reads");
+    assert!(!got.contains_key("p") && !got.contains_key("r"), "carol's values are not shown");
+}
+
+/// A read whose values fit is served when one comes from the nearest holder and one from a farther holder.
+fn a_near_value_beside_a_farther_one_is_served(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let own = policy_json(false, "public");
+    let (big, small) = (part(9_900), part(200));
+    let (r, leaf) = seeded(
+        store(),
+        &[
+            &[("$policy", &own), ("p", &small), ("q", &big)],
+            &[("$owner", "carol"), ("p", &big)],
+            &[("$owner", "bob"), ("q", &small)],
+            &[("$policy", &own)],
+        ],
+    );
+    let got = read_values(&r, &leaf);
+    assert_eq!(got.get("p"), Some(&Value::from(small.as_str())), "the farther value");
+    assert_eq!(got.get("q"), Some(&Value::from(small.as_str())), "the nearest value");
+}
+
+/// What a read holds of farther holders while nearer ones are undecided stays within a few times the bound.
+fn values_of_farther_holders_are_held_within_the_bound(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let names: Vec<String> = (0..29).map(|i| format!("n{i:02}")).collect();
+    let props = names.iter().map(|n| prop(n, Subject::Public, None)).collect();
+    let r = rig_with(store(), props, false);
+    let v = part(6_000);
+    for (i, name) in names.iter().enumerate() {
+        r.put(&r.at(i + 1), &[("$owner", "bob"), (name, &v)]);
+    }
+    let mut near = vec![("$owner", "carol")];
+    near.extend(names.iter().map(|n| (n.as_str(), "x")));
+    r.put(&r.at(30), &near);
+    let leaf = r.at(31);
+    r.put(&leaf, &[("$policy", &policy_json(false, "public"))]);
+    hooks::reset();
+    assert_too_large("farther values", r.read(&leaf, &bob()));
+    let kept = hooks::kept_peak();
+    // One bound for each way the pending verdict can go.
+    assert!(kept > 0 && kept <= 6 * SMALL_BOUND, "{kept} bytes held at once");
+}
+
+#[test]
+fn refused_holders_leave_room_for_a_farther_value_mem() {
+    refused_holders_leave_room_for_a_farther_value(&mem);
+}
+
+#[test]
+fn a_near_value_beside_a_farther_one_is_served_mem() {
+    a_near_value_beside_a_farther_one_is_served(&mem);
+}
+
+#[test]
+fn values_of_farther_holders_are_held_within_the_bound_mem() {
+    values_of_farther_holders_are_held_within_the_bound(&mem);
+}
+
 fn verdict_totals(store: &dyn Fn() -> Arc<dyn Store>) {
+    refused_holders_leave_room_for_a_farther_value(store);
+    a_near_value_beside_a_farther_one_is_served(store);
+    values_of_farther_holders_are_held_within_the_bound(store);
     a_settled_value_counts_beside_a_fallback(store);
     an_admitted_region_counts_under_a_refused_one(store);
     a_dropped_fallback_is_not_counted(store);
@@ -1056,10 +1137,10 @@ fn shape_and_listings_are_never_too_large(store: &dyn Fn() -> Arc<dyn Store>) {
         let r = rig(store(), read);
         let v = part(PART);
         for (i, name) in NAMES.iter().enumerate() {
-            r.put(&r.at(i + 1), &[(name, &v)]);
+            r.put_owned(&r.at(i + 1), &[(name, &v)]);
         }
         let leaf = r.at(4);
-        r.put(&leaf, &[("note", "n")]);
+        r.put_owned(&leaf, &[("note", "n")]);
         assert_too_large("control: the object itself", r.read(&leaf, &caller));
 
         let shape = r.exec.ctx.object_shape_checked(&leaf, &caller).expect("shape");
@@ -1140,7 +1221,7 @@ fn named_holders(store: Arc<dyn Store>) -> (Rig, String) {
         r.put(&r.at(i + 1), &[(name, &named(name))]);
     }
     let leaf = r.at(4);
-    r.put(&leaf, &[("note", "n")]);
+    r.put_owned(&leaf, &[("note", "n")]);
     (r, leaf)
 }
 
@@ -1194,7 +1275,7 @@ fn an_owner_switched_verb_answers_alike_at_any_size(store: &dyn Fn() -> Arc<dyn 
     let props = vec![prop("p", Subject::Owner, None), prop("q", Subject::Public, None)];
     let r = rig_with(store(), props, false);
     let leaf = r.at(3);
-    r.put(&leaf, &[("note", "n")]);
+    r.put_owned(&leaf, &[("note", "n")]);
     let read = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = read.clone();
     let route = format!("{leaf}:probe");
@@ -1208,8 +1289,8 @@ fn an_owner_switched_verb_answers_alike_at_any_size(store: &dyn Fn() -> Arc<dyn 
     });
     for size in SIZES {
         for (owned, written) in [(size, OTHER), (OTHER, size)] {
-            r.put(&r.at(1), &[("p", &part(owned))]);
-            r.put(&r.at(2), &[("$owner", "bob"), ("q", &part(written))]);
+            r.put_owned(&r.at(1), &[("p", &part(owned))]);
+            r.put_owned(&r.at(2), &[("$owner", "bob"), ("q", &part(written))]);
             let hidden = r.get_at(&r.at(1), "p", Held::NOTHING).expect("no fault");
             assert!(hidden.is_none(), "control: the caller may not read the owner's value");
             let got = answer(&r, &route, "bob");
@@ -1236,9 +1317,9 @@ fn a_value_past_the_bound_alone_is_returned_to_a_bound_verb(store: &dyn Fn() -> 
     let big = part(SMALL_BOUND + 1);
     for (runs_as_owner, read) in [(false, Subject::Public), (true, Subject::Owner)] {
         let r = rig(store(), read);
-        r.put(&r.at(1), &[("p", &big)]);
+        r.put_owned(&r.at(1), &[("p", &big)]);
         let leaf = r.at(3);
-        r.put(&leaf, &[("note", "n")]);
+        r.put_owned(&leaf, &[("note", "n")]);
         let route = format!("{leaf}:probe");
         register(&r, &route, VerbKind::Function, runs_as_owner, |c| match c.get_value("p") {
             Ok(v) => summary(v),
@@ -1742,6 +1823,59 @@ fn a_references_lists_over_the_filesystem_store() {
     reference_list_cells(&move || fs.clone());
 }
 
+// ---- what a read's walk costs with folder rules off ----
+
+/// How often each folder above `leaf` (at `depth`) was read since `from`, the nearest first.
+fn folder_reads(r: &Rig, from: usize, depth: usize) -> Vec<usize> {
+    (1..depth).rev().map(|i| r.reads_of(from, &r.at(i))).collect()
+}
+
+/// The owner's read reads no folder. Another reader's reads one record per folder, up to the nearest `$policy`
+/// and not past it, and a listing page reads each once.
+#[test]
+fn a_read_with_folder_rules_off_reads_no_more_folders_than_it_needs() {
+    let mut r = rig_with(mem(), Vec::new(), false);
+    Arc::get_mut(&mut r.exec).expect("sole owner").set_policy_inheritance(false);
+    let hands_down = json!({ "read": ["public"], "inherit": ["read"] }).to_string();
+    let alice = [("$owner", "alice"), ("note", "n")];
+    for depth in [1, 4] {
+        r.put(&r.at(depth), &[("$owner", "alice"), ("$policy", &hands_down)]);
+    }
+    let leaf = r.at(10);
+    r.put(&leaf, &alice);
+    // The deepest path, under a top folder of its own with no `$policy` above it.
+    let other = format!("{}far", r.root);
+    let above_far = |segments: usize| format!("{other}{}", "/s".repeat(segments - 1));
+    let far = above_far(32);
+    r.put(&far, &alice);
+
+    for path in [&leaf, &far] {
+        let from = r.fs.get_attrs_log().len();
+        assert!(r.read(path, &who("alice")).expect("no fault").is_some());
+        let others = r.fs.get_attrs_log()[from..].iter().filter(|p| *p != path).count();
+        assert_eq!(others, 0, "the owner's read of {path}");
+    }
+
+    let from = r.fs.get_attrs_log().len();
+    assert!(r.read(&leaf, &bob()).expect("no fault").is_some());
+    assert_eq!(folder_reads(&r, from, 10), [1, 1, 1, 1, 1, 1, 0, 0, 0], "up to the folder at depth 4");
+
+    let from = r.fs.get_attrs_log().len();
+    assert!(r.read(&far, &bob()).expect("no fault").is_none());
+    let reads: Vec<usize> = (1..32).map(|i| r.reads_of(from, &above_far(i))).collect();
+    assert_eq!(reads, [1; 31], "one record for each folder above the deepest path");
+
+    let prefix = format!("{}/", r.at(9));
+    let listed: Vec<String> = (0..3).map(|i| format!("{prefix}x{i}")).collect();
+    for path in &listed {
+        r.put(path, &alice);
+    }
+    let from = r.fs.get_attrs_log().len();
+    let page = r.exec.ctx.list_page(&prefix, None, &BTreeSet::new(), 10, None, &bob(), None).expect("listing");
+    assert_eq!(page.0.len(), 4, "the leaf and the three beside it");
+    assert_eq!(folder_reads(&r, from, 10), [1, 1, 1, 1, 1, 1, 0, 0, 0], "a page reads each folder once");
+}
+
 // ---- differential against the per-property walk ----
 
 struct Rng(u64);
@@ -1774,17 +1908,24 @@ fn diff_props() -> Vec<PropertyDef> {
 fn random_record(rng: &mut Rng, level: usize, leaf: bool) -> crate::store::Attrs {
     let mut attrs = BTreeMap::new();
     let owner = match rng.below(12) {
-        0 => Value::from(7),
-        1 | 2 => Value::from("bob"),
-        _ => Value::from("alice"),
+        0 => Some(Value::from(7)),
+        1 | 2 => Some(Value::from("bob")),
+        3 => Some(Value::from("anonymous")),
+        4 => None,
+        _ => Some(Value::from("alice")),
     };
-    attrs.insert("$owner".to_string(), owner);
+    if let Some(owner) = owner {
+        attrs.insert("$owner".to_string(), owner);
+    }
+    let hands_down = |read: &str| json!({ "read": [read], "inherit": ["read"] }).to_string();
     let policy = match rng.below(10) {
         0 => Some(Value::from("{not json")),
         1 => Some(Value::from(policy_json(true, "public"))),
         2 => Some(Value::from(policy_json(true, "owner"))),
         3 => Some(Value::from(policy_json(false, "public"))),
         4 => Some(Value::from(policy_json(false, "owner"))),
+        5 | 6 => Some(Value::from(hands_down("public"))),
+        7 => Some(Value::from(hands_down("owner"))),
         _ => None,
     };
     if let Some(p) = policy {
@@ -1881,13 +2022,38 @@ fn class(e: InvokeError) -> (u16, String) {
     (status, code)
 }
 
+/// A buffered creation has no `$owner` yet: its creator is its owner, so with folder rules off it supplies its
+/// value to the creator whatever cannot be read above it.
+#[test]
+fn a_buffered_creation_supplies_its_creator_without_a_walk() {
+    let mut r = rig(Arc::new(MemStore::new()), Subject::Public);
+    Arc::get_mut(&mut r.exec).expect("unshared").set_policy_inheritance(false);
+    let (above, holder, leaf) = (r.at(1), r.at(2), r.at(3));
+    r.put(&above, &[("$policy", "not json")]);
+    r.put_owned(&leaf, &[("note", "n")]);
+    let attrs = BTreeMap::from([("p".to_string(), Value::from("held"))]);
+    let wrote = attrs.keys().cloned().collect();
+    let buf = ForeignBuf {
+        attrs,
+        stored: BTreeMap::new(),
+        wrote,
+        pending_create: true,
+        ancestry_checked: None,
+        deleted: false,
+    };
+    let buffered = ForeignBufs::from([(holder, buf)]);
+    let held = Held { foreign: &buffered, deleted_bound: None };
+    assert_eq!(r.get_at(&leaf, "p", held).expect("get-at"), Some(Value::from("held")));
+}
+
 /// One seeded chain: the pass (whole GET, bound snapshot, `get-at` over frame buffers) against the walk.
-fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two: bool) {
+fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two: bool, folders: bool) {
     let rng = &mut Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut r = rig_with(store, diff_props(), true);
     if two {
         r.declare_wider(wider_props());
     }
+    Arc::get_mut(&mut r.exec).expect("sole owner").set_policy_inheritance(folders);
     let depth = if layered { 6 } else { 2 + rng.below(5) as usize };
     let generate = if layered { layered_record } else { random_record };
     let random_record = |rng: &mut Rng, level: usize, leaf: bool| {
@@ -1913,12 +2079,21 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
     let principal = who(rng.pick(&["bob", "bob", "alice"]));
 
     let buffer_at = r.at(1 + rng.below(depth as u64 - 1) as usize);
+    // A creation: nothing is stored there, and its buffer has no `$owner` or `$policy` yet.
+    let creating = rng.below(4) == 0;
+    if creating {
+        r.exec.ctx.store.put_attrs(&buffer_at, &BTreeMap::new()).expect("unseed");
+        above.retain(|(path, _)| *path != buffer_at);
+    }
     let stored = r.attrs(&buffer_at);
-    let deleted = rng.below(3) == 0;
-    let attrs = if deleted { BTreeMap::new() } else { random_record(rng, 90, false) };
-    let buffered = if rng.below(2) == 0 {
+    let deleted = !creating && rng.below(3) == 0;
+    let mut attrs = if deleted { BTreeMap::new() } else { random_record(rng, 90, false) };
+    if creating {
+        attrs.retain(|name, _| !name.starts_with('$'));
+    }
+    let buffered = if creating || rng.below(2) == 0 {
         let wrote = attrs.keys().cloned().collect();
-        let buf = ForeignBuf { attrs, stored, wrote, pending_create: false, ancestry_checked: None, deleted };
+        let buf = ForeignBuf { attrs, stored, wrote, pending_create: creating, ancestry_checked: None, deleted };
         ForeignBufs::from([(buffer_at, buf)])
     } else {
         ForeignBufs::new()
@@ -1932,7 +2107,7 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
     }
     let ctx = &r.exec.ctx;
     let own = r.attrs(&leaf);
-    let gate = ctx.object_read_allowed_checked(&leaf, &own, &principal);
+    let gate = ctx.reference_reads(&leaf, &own, &principal);
 
     // The whole GET: values, holders and error class.
     let want = match &gate {
@@ -2003,9 +2178,11 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
         // A mount slot's own secret member is never read through `get-at`.
         let slot = crate::secrets::is_mount_value_member(Some(&format!("{}/{{id}}", r.root)), &leaf, name);
         let want = reference(&r, &leaf, &bob(), held).map(|m| m.get(*name).filter(|_| !slot).map(|w| w.1.clone()));
-        let bob_reads = ctx.object_read_allowed_checked(&leaf, &own, &bob());
+        let bob_reads = ctx.reference_reads(&leaf, &own, &bob());
         let got = r.get_at(&leaf, name, held);
         match (bob_reads, want, got) {
+            // Answered before anything is judged.
+            (_, _, Ok(got)) if slot => assert_eq!(got, None, "seed {seed}: get-at {name} of a slot member"),
             (Ok(true), Ok(want), Ok(got)) => assert_eq!(got, want, "seed {seed}: get-at {name}"),
             (Ok(false), _, Ok(got)) => assert_eq!(got, None, "seed {seed}: get-at {name} of a refused object"),
             // The reference reads every property, so it can meet the fault where one property does not.
@@ -2018,9 +2195,11 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
 
 fn differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>, two: bool) {
     let mut seen = Seen::default();
-    let n = (seeds.end - seeds.start) as usize;
+    let n = 2 * (seeds.end - seeds.start) as usize;
     for seed in seeds {
-        compare(store(), seed, &mut seen, false, two);
+        for folders in [true, false] {
+            compare(store(), seed, &mut seen, false, two, folders);
+        }
     }
     // The generator must keep reaching every outcome, or the comparison is vacuous.
     assert!(seen.hidden > n / 4 && seen.hidden_defaults > n / 40, "{seen:?} over {n} chains");
@@ -2042,9 +2221,11 @@ fn the_pass_answers_as_the_walk_does_with_two_declarations_of_each_name() {
 
 fn layered_differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>, two: bool) {
     let mut seen = Seen::default();
-    let n = (seeds.end - seeds.start) as usize;
+    let n = 2 * (seeds.end - seeds.start) as usize;
     for seed in seeds {
-        compare(store(), seed, &mut seen, true, two);
+        for folders in [true, false] {
+            compare(store(), seed, &mut seen, true, two, folders);
+        }
     }
     assert!(seen.inherited > n / 2 && seen.hidden > n / 4, "{seen:?} over {n} chains");
 }
@@ -2300,9 +2481,9 @@ mod lent_frames {
     ) -> String {
         let r = lent_rig(store, atomic, Subject::Public);
         let (holder, leaf) = (r.at(1), r.at(3));
-        r.put(&holder, &[("q", "old")]);
+        r.put_owned(&holder, &[("q", "old")]);
         r.put(&r.at(2), &[("p", &part(beside))]);
-        r.put(&leaf, &[("note", "n")]);
+        r.put_owned(&leaf, &[("note", "n")]);
         let child = format!("{leaf}:change");
         let at = holder.clone();
         native(&r, &child, false, false, &[], move |c| {
@@ -2415,8 +2596,8 @@ mod lent_frames {
         for atomic in [false, true] {
             let r = lent_rig(store(), atomic, Subject::Public);
             let (holder, leaf) = (r.at(1), r.at(3));
-            r.put(&holder, &[("q", "old")]);
-            r.put(&leaf, &[("note", "n")]);
+            r.put_owned(&holder, &[("q", "old")]);
+            r.put_owned(&leaf, &[("note", "n")]);
             let route = format!("{leaf}:write");
             let (other, at) = (r.exec.ctx.store.clone(), holder.clone());
             native(&r, &route, true, true, &[], move |c| {
@@ -2437,13 +2618,13 @@ mod lent_frames {
             let r = lent_rig(store(), atomic, Subject::Public);
             let (holder, leaf) = (r.at(2), r.at(3));
             r.put(&r.at(1), &[("note", "n")]);
-            r.put(&holder, &[("q", "old")]);
-            r.put(&leaf, &[("note", "n")]);
+            r.put_owned(&holder, &[("q", "old")]);
+            r.put_owned(&leaf, &[("note", "n")]);
             // Bound beside the holder: an object with verbs under it cannot be deleted by a verb.
             let bound = format!("{}/beside", r.at(1));
             let target = format!("{}/s", holder);
-            r.put(&target, &[("note", "n")]);
-            r.put(&bound, &[("note", "n")]);
+            r.put_owned(&target, &[("note", "n")]);
+            r.put_owned(&bound, &[("note", "n")]);
             let route = format!("{target}:drop");
             let at = holder.clone();
             native(&r, &route, true, true, &[], move |c| {
@@ -2460,8 +2641,8 @@ mod lent_frames {
             for declared in [true, false] {
                 let r = lent_rig(store(), atomic, Subject::Owner);
                 let leaf = r.at(3);
-                r.put(&r.at(1), &[("q", "old")]);
-                r.put(&leaf, &[("note", "n")]);
+                r.put_owned(&r.at(1), &[("q", "old")]);
+                r.put_owned(&leaf, &[("note", "n")]);
                 let route = format!("{leaf}:one");
                 native(&r, &route, true, declared, &[], |c| Ok(q(c)));
                 assert_eq!(answer(&r, &route, "bob"), Ok("old".into()), "atomic={atomic} declared={declared}");
@@ -2495,7 +2676,7 @@ mod lent_frames {
             let r = lent_rig(store(), atomic, Subject::Public);
             let leaf = r.at(4);
             r.put(&r.at(1), &[("p", "held"), ("q", "held"), ("r", "held")]);
-            r.put(&leaf, &[("note", "n")]);
+            r.put_owned(&leaf, &[("note", "n")]);
             let [declaring, plain] = [true, false].map(|declared| {
                 let route = format!("{leaf}:idle{declared}");
                 native(&r, &route, true, declared, &[], |_| Ok("ran".into()));

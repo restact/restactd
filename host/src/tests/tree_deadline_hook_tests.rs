@@ -132,12 +132,20 @@ async fn finished(st: &Arc<AppState>, mark: &str) -> bool {
     s.is_success()
 }
 
+/// An object, planted in the store, that hands public read down, so bob's hook runs for what alice
+/// creates below it.
+fn open_folder(st: &Arc<AppState>, path: &str) {
+    let open = serde_json::json!(r#"{"read":["public"],"write":["public"],"delete":["owner"],"inherit":["read"]}"#);
+    st.store.put_attrs(path, &[("$policy".to_string(), open)].into()).expect("plant the folder");
+}
+
 /// Control: a plain data-plane PUT (no enclosing tree) fires the slow hook, which finishes on its
 /// own wall. Without it the cells below could pass on a hook that never ran, never wrote, or ran
 /// out of fuel before its 2 s.
 async fn assert_data_plane_hook_finishes(st: &Arc<AppState>, leg: &str) {
     let (alice, bob) = (token("alice"), token("bob"));
     let (ctl, mark) = (format!("hc{}", tag()), format!("mc{}", tag()));
+    open_folder(st, &ctl);
     deploy(st, &bob, &format!("{ctl}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
     let (s, _, _) = timed(st, "PUT", &format!("/act/{ctl}/1"), &alice, r#"{"k":"v"}"#).await;
     assert!(s.is_success(), "{leg}: control PUT: {s}");
@@ -172,6 +180,7 @@ async fn a_hook_fired_by_a_foreign_write_in_the_tree_is_bounded_by_the_trees_dea
         let (alice, bob) = (token("alice"), token("bob"));
         let (t, mark) = (tag(), format!("mk{}", tag()));
         let obj = format!("hk{t}");
+        open_folder(&st, &obj);
         let root_src = format!(r#"function invoke(i){{ obj.setAt("{obj}/x1", "k", "v"); return "wrote"; }}"#);
         deploy(&st, &bob, &format!("{obj}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
         deploy(&st, &alice, &format!("rt{t}:go"), 1_000, &root_src).await;
@@ -192,6 +201,7 @@ async fn a_hook_fired_by_a_bound_write_at_commit_is_bounded_by_the_trees_deadlin
         let src = r#"function invoke(i){ obj.set("k", "v"); return "wrote"; }"#;
 
         let (ctl, mark) = (format!("bc{}", tag()), format!("mb{}", tag()));
+        open_folder(&st, &ctl);
         deploy(&st, &bob, &format!("{ctl}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
         deploy(&st, &alice, &format!("{ctl}/{{id}}:go"), 30_000, src).await;
         let (s, body, _) = timed(&st, "POST", &format!("/act/{ctl}/1:go"), &alice, "").await;
@@ -202,6 +212,7 @@ async fn a_hook_fired_by_a_bound_write_at_commit_is_bounded_by_the_trees_deadlin
         );
 
         let (obj, mark) = (format!("hb{}", tag()), format!("mk{}", tag()));
+        open_folder(&st, &obj);
         deploy(&st, &bob, &format!("{obj}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
         deploy(&st, &alice, &format!("{obj}/{{id}}:go"), 1_000, src).await;
         let (s, body, took) = timed(&st, "POST", &format!("/act/{obj}/1:go"), &alice, "").await;

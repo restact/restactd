@@ -56,7 +56,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
    {"kind":"note","title":"Hello"}
    ```
 
-   A `null` for a property that is not set changes nothing. Removing needs the same authority as setting: the object's write policy and the property's write ACL decide, and a `final` property that is set answers `409` with code `property-final`. A `null` for `$policy` removes the object's own policy, so the object falls back to its governing anchor's policy or the default. It needs the authority to rewrite the policy, and it is refused on a secrets-mount slot (`422`), under the connector prefix (`422`) and, with governed creation on, at a path no anchor governs (`403`). A `null` for `$owner`, any other `$` attribute or an `@` name is `400`, and so is any other value that is not a string. A `PUT` with several members is one write, so a refused member refuses all of it. A property that has been removed reads as one that was never set, so an `inherit` property falls back to its ancestor's value or its default. Writing an empty string is not a removal, because the property stays present. Removing the last property leaves the object in place (`GET` answers `{}`) and fires `onChange`; `DELETE` deletes it.
+   A `null` for a property that is not set changes nothing. Removing needs the same authority as setting: the object's write policy and the property's write ACL decide, and a `final` property that is set answers `409` with code `property-final`. A `null` for `$policy` removes the object's own policy, so the object falls back to its governing anchor's policy, or to the default with the readers its folder [hands down](../concepts/identity-and-authority.md#share-what-is-below-a-folder). It needs the authority to rewrite the policy, and it is refused on a secrets-mount slot (`422`), under the connector prefix (`422`) and, with governed creation on, at a path no anchor governs (`403`). A `null` for `$owner`, any other `$` attribute or an `@` name is `400`, and so is any other value that is not a string. A `PUT` with several members is one write, so a refused member refuses all of it. A property that has been removed reads as one that was never set, so an `inherit` property falls back to its ancestor's value or its default. Writing an empty string is not a removal, because the property stays present. Removing the last property leaves the object in place (`GET` answers `{}`) and fires `onChange`; `DELETE` deletes it.
 
 5. Delete the object.
 
@@ -163,14 +163,14 @@ To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). 
 
 ### Accessor verbs and privacy
 
-A `get` or `list` accessor changes what `GET /act/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /act` listing, event subscriptions and `?meta=` still read under the object's effective `$policy` and property ACLs, and an object with no `$policy` of its own and no anchor above it is readable by everyone. To keep every note private, start the host with [`RESTACT_POLICY_INHERITANCE=1`](../configuration.md) and mark the parent as an anchor with `"inherit": true`, then deploy the accessor:
+A `get` or `list` accessor changes what `GET /act/<object>` returns; it does not change who may read the object. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /act` listing, event subscriptions and `?meta=` still read under the object's effective `$policy` and property ACLs, and an object with no `$policy` of its own and no anchor above it is read by its owner only, so each note is private to whoever created it. To have one owner govern every note, start the host with [`RESTACT_POLICY_INHERITANCE=1`](../configuration.md) and mark the parent as an anchor with `"inherit": true`, then deploy the accessor:
 
 ```sh
 echo '{"$policy":{"read":["owner"],"write":["owner"],"inherit":true}}' | restact put notes --content-type application/json
 restact deploy get.js --verb 'notes/{id}:get' --kind function
 ```
 
-Here `owner` is the owner of `notes`, for every note below it that has no `$policy` of its own. Without the variable or the marker, the policy covers only `notes` itself and `notes/1` stays readable by everyone, unless each note carries a `$policy` of its own that restricts `read`.
+Here `owner` is the owner of `notes`, for every note below it that has no `$policy` of its own. Without the variable the write is `400` `invalid-input`. Without the marker the policy covers only `notes` itself, and `notes/1` is read by its own owner, unless it carries a `$policy` that names other readers.
 
 If the accessor's `execute` is narrower than the read it fronts, the deploy prints a `warning:` line. See [HTTP API](../http-api.md#deploy-a-verb).
 

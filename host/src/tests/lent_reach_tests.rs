@@ -413,7 +413,9 @@ async fn hooks(w: &W) {
     let put = |tok: String, n: &'static str| {
         let h = h.clone();
         async move {
-            let rs = w.req("PUT", &format!("/act/{h}/{n}"), Some(&tok), Some(json!({"v": "1"}))).await;
+            // Public read, so alice's hook runs for carol's instances too.
+            let body = json!({"v": "1", "$policy": {"read": ["public"]}});
+            let rs = w.req("PUT", &format!("/act/{h}/{n}"), Some(&tok), Some(body)).await;
             assert!(rs.status.is_success(), "write {h}/{n}: {} {}", rs.status, rs.text);
         }
     };

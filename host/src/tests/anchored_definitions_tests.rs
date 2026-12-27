@@ -516,6 +516,11 @@ async fn recreating_a_deleted_anchor_inherits_no_definitions() {
 async fn plain_reown_moves_the_definitions_anchored_at_the_path() {
     each_backend!(ObjectBinding::Strict, n, {
         seed(&n).await;
+        // Public read, so bob's refusal after the move is for the definition, not for a hidden object.
+        let shown = r#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        let (url, bob) = (format!("/act/{}", n.p("zz")), Some(n.tok("bob")));
+        let r = raw(&n.st, "PUT", &url, bob, Some("application/json"), shown).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
         // A definition anchored at zz that is carol's, not bob's: a reown from bob never touches it.
         n.deploy_ok("bob", &n.p("zz/{id}:cv"), "carol").await;
         let cv = n.p("zz/{id}:cv");

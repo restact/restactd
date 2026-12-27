@@ -543,11 +543,9 @@ async fn core_hooks_and_events(fx: &Fx, n: &str) {
     let now = fx.mark(&fresh).await;
     assert_eq!(fx.event_names(&fresh).split_at(m.0).1, ["onCreate"], "[{n}] a creation publishes onCreate");
     assert_eq!((now.1 .0 - m.1 .0, now.1 .1 - m.1 .1), (1, 0), "[{n}] and fires the onCreate hook once");
-    assert_eq!(
-        fx.for_of(&fresh).await.unwrap_or_default(),
-        fx.bob_s,
-        "[{n}] the created object holds the real subject"
-    );
+    // bob created it, so bob owns it and is the one who reads it.
+    let made: Value = serde_json::from_str(&fx.get(&fx.bob, &fresh).await.text).unwrap_or(Value::Null);
+    assert_eq!(made["for"].as_str(), Some(fx.bob_s.as_str()), "[{n}] the created object holds the real subject");
 
     // A foreign change.
     assert_eq!(fx.run(Some(&fx.bob), "run", &home, &format!("setat {fresh} for zzz")).await, ["ok"], "[{n}] setup");

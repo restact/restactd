@@ -2,18 +2,15 @@
 //! X is refused `409` with `restact_code` `ancestor-claim` when anything strictly below X is
 //! owned by someone other than P (an ownerless or anonymous-owned object is foreign to every
 //! writer), or, under a coupled binding mode, when a non-native definition anchored at X or
-//! below it is. It applies when authentication is configured and the binding mode is coupled
-//! or policy inheritance is on.
+//! below it is. It applies when authentication is configured.
 //!
 //! Each test loops `grants_tests::backends` (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL). The verb-tier tests need the js-runner artifact: they
 //! skip with a note when it is absent and panic under `RESTACT_REQUIRE_JS=1`. The process-isolation
 //! run and the log lines live in `scripts/object-binding-test.sh`.
 //!
-//! IMPLEMENTER: the switch is wired for these tests in exactly two places, `arm_exec` and
-//! `arm_state` below. Both are empty today. Fill them from the configuration (never a hard-coded
-//! `true`): the flag must come out `auth && (coupled || inheritance)`, the same value `serve()`
-//! computes, so the "off" cells keep their meaning.
+//! The switch is wired for these tests in `arm_exec` and `arm_state` below, from the configuration, as
+//! `serve()` computes it.
 
 use crate::store::AttrsExt;
 use std::collections::BTreeMap;
@@ -58,11 +55,11 @@ impl Cfg {
         Cfg { atomic: on, ..self }
     }
     fn guard_expected(&self) -> bool {
-        self.auth && (self.binding.is_coupled() || self.inheritance)
+        self.auth
     }
 }
 
-/// The guard-on configurations: the two ways the switch comes on.
+/// Implicit binding and folder rules on or off both guard; so does strict binding.
 const ON: [Cfg; 2] = [Cfg::INHERIT, Cfg::STRICT];
 
 struct Sink;
@@ -89,16 +86,12 @@ impl crate::secrets::SecretsBackend for Sink {
 
 /// Arm the executor's copy of the switch, as `serve()` does.
 fn arm_exec(exec: &mut WasmtimeExecutor, cfg: &Cfg) {
-    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(
-        cfg.auth,
-        cfg.binding.is_coupled(),
-        cfg.inheritance,
-    ));
+    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled()));
 }
 
 /// Arm the state's copy of the switch, as `serve()` does.
 fn arm_state(st: &mut AppState, cfg: &Cfg) {
-    st.ancestry_guard = cfg.auth && (cfg.binding.is_coupled() || cfg.inheritance);
+    st.ancestry_guard = crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled()).is_on();
 }
 
 /// A deployment may name only bytes the store holds (PostgreSQL enforces it with a trigger), so a
@@ -273,7 +266,7 @@ async fn discovery_advertises_the_guard_token_exactly_when_the_switch_is_on() {
     let cases = [
         (Cfg::INHERIT, true),
         (Cfg::STRICT, true),
-        (Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, false),
+        (Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, true),
         (Cfg { binding: ObjectBinding::Strict, inheritance: false, atomic: false, auth: false }, false),
         (Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: false }, false),
     ];
@@ -378,13 +371,12 @@ fn discovery_advertises_guard_create_anonymous_cases() {
     );
 }
 
-async fn the_guard_is_off_when_its_premise_is_gone() {
-    // Implicit binding with inheritance off: anyone may already deploy anywhere, so nothing is closed.
-    let off = Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true };
+async fn the_guard_follows_authentication_alone() {
+    // Implicit binding with folder rules off: an object without a rule is its owner's, so a claim above it is refused.
+    let flat = Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true };
     // No authentication: every writer is the same principal.
     let anon = Cfg { binding: ObjectBinding::Strict, inheritance: true, atomic: false, auth: false };
-    for cfg in [off, anon] {
-        assert!(!cfg.guard_expected());
+    for (cfg, want) in [(flat, StatusCode::CONFLICT), (anon, StatusCode::CREATED)] {
         for b in backends() {
             let n = b.name;
             let st = state(b.store.clone(), cfg, None);
@@ -395,7 +387,7 @@ async fn the_guard_is_off_when_its_premise_is_gone() {
             } else {
                 raw(&st, "PUT", &format!("/act/{t}/a"), None, Some("application/json"), r#"{"k":"v"}"#).await
             };
-            assert_eq!(r.status, StatusCode::CREATED, "[{n}] guard off (auth {}): {}", cfg.auth, r.text);
+            assert_eq!(r.status, want, "[{n}] auth {}: {}", cfg.auth, r.text);
         }
     }
 }
@@ -442,7 +434,7 @@ async fn a_secret_mount_create_above_a_foreign_descendant_is_refused() {
 fn the_guard_premise_create_mount_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
-        the_guard_is_off_when_its_premise_is_gone,
+        the_guard_follows_authentication_alone,
         a_blob_create_above_a_foreign_descendant_is_refused,
         a_secret_mount_create_above_a_foreign_descendant_is_refused,
     );
@@ -1295,8 +1287,9 @@ async fn a_hook_fired_by_an_exempt_create_is_not_itself_exempt() {
         // The operator's own create is exempt (alice owns something below it).
         let x = format!("{t}/x");
         seed(&st, &format!("{x}/c"), Some("alice"));
-        let r = call(&st, "PUT", &format!("/act/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#)
-            .await;
+        // Public read, because carol's hook runs only for an object she may read.
+        let body = r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        let r = call(&st, "PUT", &format!("/act/{x}"), Some("op"), &[SIGNAL], Some("application/json"), body).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] the exempt create: {}", r.text);
         let mut seen = String::new();
         for _ in 0..100 {

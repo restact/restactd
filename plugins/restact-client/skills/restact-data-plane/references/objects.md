@@ -22,10 +22,11 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
 
 ## Ownership: first-writer-owns
 
-The first writer of an object becomes its `$owner`. By default anyone can read
-the object and only its owner can write or delete it. Undeclared properties
-follow the effective object policy. A declared ACL can narrow access further.
-Create private objects with a restrictive `$policy.read` from the first write.
+The first writer of an object becomes its `$owner`. By default only the
+owner can read, write or delete it (an object `anonymous` owns is public-read).
+Undeclared properties follow the effective object policy. A declared ACL can narrow access
+further. To share, name readers in `$policy.read`; to share everything below an object too,
+add `"inherit": ["read"]`: `{"$policy":{"read":["public"],"inherit":["read"]}}`.
 
 An operator may limit who creates (`RESTACT_CREATION_ALLOW`): where no governing anchor reaches the path, an
 unlisted caller's create gets `403` `forbidden` (from a verb, an object error `forbidden`),
@@ -136,8 +137,9 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
   use `put_object` for properties. The object `path`
   must be plain ASCII with no `?`, `#`, `:`, `%`, whitespace or dot segment.
 - Responses are **privately cacheable**: `Cache-Control: private, max-age=3600` +
-  `Vary: Authorization` (per-bearer browser caching; the ETag
-  revalidates via `304`, which refreshes both headers).
+  `Vary` over the identity headers the host reads (per-caller browser caching; the ETag
+  revalidates via `304`, which refreshes both headers). A JSON object read
+  carries `Cache-Control: no-cache` (`private, no-cache` for a signed-in caller).
 - Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, `*+xml`) are served
   `Content-Disposition: attachment` (they download, not render) — a stored HTML
   value can't run same-origin script.
@@ -155,7 +157,7 @@ The same `409`, while objects are stored below the path, covers a verb with a da
 
 To delete data and no code, check that discovery lists `delete-refuse-cascade`, then send `DELETE /act/<obj>?_cascade=refuse`: it is `409` `object-binding`, removing nothing, while any verb would go (all listed, at most 16). Without the token do not send it: the server may ignore it and delete the verbs. On a verb property (`DELETE /act/<obj>:<verb>/code`) it is `400`, whatever its value.
 
-Under policy inheritance, deleting a marked anchor (`$policy.inherit: true`) needs the authority that sets its `$policy` (`403`, or `404` if you cannot read it), and is `409` `governing-anchor` while a stored object below it takes its policy from it (not retryable as is). Exits: delete those descendants, give each its own `$policy`, or un-mark the anchor and then delete it. A write that creates an object with no `$policy` below an anchor, removes a `$policy` there or un-marks a nested anchor is `409` `conflict`, storing nothing, if the anchor changed during the write (with governed creation on and no anchor left, a creation or a `$policy` removal gets that rule's `403` instead): before sending the write again, confirm that the anchor is still there and marked (`?meta=policy&raw=1`, answered to whoever may set its `$policy`; a plain `GET` does not show the mark), since with no marked anchor above, the object is stored with no inherited policy. With authentication configured, a creation can also be `409` `conflict` when a parent path changed while it was in progress; send it again.
+Under policy inheritance, deleting a marked anchor (`$policy.inherit: true`) needs the authority that sets its `$policy` (`403`, or `404` if you cannot read it), and is `409` `governing-anchor` while a stored object below it takes its policy from it (not retryable as is). Exits: delete those descendants, give each its own `$policy`, or un-mark the anchor and then delete it. The delete of any object with a `$policy` answers the same while it would give an object below it new readers. A write that creates an object with no `$policy` below an anchor, removes a `$policy` there or un-marks a nested anchor is `409` `conflict`, storing nothing, if the anchor changed during the write (with governed creation on and no anchor left, a creation or a `$policy` removal gets that rule's `403` instead): before sending the write again, confirm that the anchor is still there and marked (`?meta=policy&raw=1`, answered to whoever may set its `$policy`; a plain `GET` does not show the mark), since with no marked anchor above, the object is stored with no inherited policy. With authentication configured, a creation can also be `409` `conflict` when a parent path changed while it was in progress; send it again.
 
 ## Accessor dispatch (check `service.accessorDispatch`)
 

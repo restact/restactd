@@ -1,9 +1,11 @@
 //! The one walk over an object's ancestors that resolves what a read inherits (ADR-0031, ADR-0112 A1) under the
 //! policy inherited from them (ADR-0062): nearest first, each ancestor read and parsed once, one record held.
 //!
-//! A holder with no `$policy` of its own is judged by the nearest marked anchor above it, which the walk reaches
-//! later. Meanwhile the pass keeps that value beside the nearest one already admitted below the anchor, and
-//! counts the two outcomes apart, so a value the verdict hides never causes a refusal.
+//! A holder with no `$policy` of its own is judged by what is above it, which the walk reaches later: the nearest
+//! marked anchor, or with none what the nearest ancestor that stores a `$policy` hands down (ADR-0226), like the
+//! object read. The pass counts each way that can still turn out apart and keeps a value only while some way
+//! that returns it fits, so a value the reader is not shown never causes a refusal. With folder rules off, the
+//! signed-in owner of the object or of a holder needs no walk for it.
 
 use super::*;
 use crate::policy::ObjectPolicy;
@@ -128,34 +130,59 @@ pub(super) struct Member {
     pub(super) holder: Option<String>,
 }
 
-struct Found {
-    holder: String,
+/// The ways a read can still turn out for what the walk has met with nothing decided above it: a marked anchor
+/// admits or refuses, or none does and the folder that hands reading down lists the reader or not, there is no
+/// such folder, or it cannot be read.
+const ANCHOR_ADMITS: usize = 0;
+const ANCHOR_REFUSES: usize = 1;
+const LISTED: usize = 2;
+const UNLISTED: usize = 3;
+const NOTHING_HANDED: usize = 4;
+const UNREADABLE: usize = 5;
+const VERDICTS: usize = 6;
+/// A set of those ways has one bit for each.
+const EVERY: u8 = (1 << VERDICTS) - 1;
+const UNANCHORED: u8 = EVERY & !(1 << ANCHOR_ADMITS | 1 << ANCHOR_REFUSES);
+
+/// A holder that supplies its slot's value under some verdicts.
+struct Holder {
+    path: String,
+    /// The verdicts under which the reader may read it.
+    admits: u8,
     /// `None` once no total that counts it still fits.
     value: Option<Value>,
 }
 
 #[derive(Default)]
 struct Slot {
-    settled: Option<Found>,
-    /// The nearest holder still waiting for an anchor above it.
-    undecided: Option<Found>,
-    /// The nearest holder farther than `undecided` admitted by its own `$policy`, for when that one is refused.
-    fallback: Option<Found>,
+    /// Nearest first; each is admitted under a verdict no nearer one is.
+    holders: Vec<Holder>,
     /// The nearest holder refused to the reader, unless a nearer one supplies the value.
     hidden: Option<String>,
 }
 
 impl Slot {
-    /// Notes a refused holder. One beyond an undecided holder does not matter: that one is nearer, whichever way
-    /// its verdict goes.
-    fn hide(&mut self, holder: &str) {
-        if self.undecided.is_none() && self.hidden.is_none() {
-            self.hidden = Some(holder.to_string());
-        }
+    /// The verdicts under which some holder supplies the value.
+    fn covered(&self) -> u8 {
+        self.holders.iter().fold(0, |covered, h| covered | h.admits)
     }
 
-    fn wants_holder(&self) -> bool {
-        self.settled.is_none() && self.fallback.is_none()
+    /// Whether which holder supplies the value still depends on the verdict.
+    fn pending(&self, possible: u8) -> bool {
+        self.holders.first().is_some_and(|h| h.admits != possible)
+    }
+
+    /// Whether a holder still waits for the `$policy` above it.
+    fn awaits_policy(&self) -> bool {
+        self.holders.iter().any(|h| !matches!(h.admits & UNANCHORED, 0 | UNANCHORED))
+    }
+
+    /// Notes a refused holder. One beyond a holder that waits does not matter: that one is nearer, whichever way
+    /// its verdict goes.
+    fn hide(&mut self, holder: &str) {
+        if self.holders.is_empty() && self.hidden.is_none() {
+            self.hidden = Some(holder.to_string());
+        }
     }
 }
 
@@ -176,13 +203,72 @@ impl Total {
     }
 }
 
-/// One total for each way the pending verdict can go; with none pending they are equal.
+/// For each way the read can turn out, the total of the values it would then return.
 #[derive(Default)]
-struct Totals {
-    /// Settled and undecided values.
-    admitted: Total,
-    /// Settled and fallback values.
-    refused: Total,
+struct Totals([Total; VERDICTS]);
+
+impl Totals {
+    /// Counts `size` under each of `verdicts`, and says whether any of those totals still holds it.
+    fn add(&mut self, verdicts: u8, size: usize, bound: usize) -> bool {
+        let mut fits = false;
+        for (i, total) in self.0.iter_mut().enumerate() {
+            if verdicts & (1 << i) != 0 {
+                fits |= total.add(size, bound);
+            }
+        }
+        fits
+    }
+
+    /// The verdicts whose total is within the bound.
+    fn fitting(&self) -> u8 {
+        self.0.iter().enumerate().filter(|(_, t)| !t.over).fold(0, |set, (i, _)| set | 1 << i)
+    }
+}
+
+/// Applies what the walk learned: every verdict `i` now turns out as `source(i)` did.
+fn narrow(slots: &mut [Slot], totals: &mut Totals, possible: u8, source: impl Fn(usize) -> usize) {
+    let before = totals.0;
+    for (i, total) in totals.0.iter_mut().enumerate() {
+        *total = before[source(i)];
+    }
+    for Slot { holders, hidden } in slots {
+        let mut covered = 0;
+        holders.retain_mut(|h| {
+            let admits = (0..VERDICTS).filter(|&i| h.admits & (1 << source(i)) != 0).fold(0u8, |set, i| set | 1 << i);
+            h.admits = admits & possible;
+            if h.admits == 0 && covered == 0 && hidden.is_none() {
+                *hidden = Some(h.path.clone());
+            }
+            let wins = h.admits & !covered != 0;
+            covered |= h.admits;
+            wins
+        });
+    }
+}
+
+/// Drops each value that no verdict still within the bound would return.
+fn prune(slots: &mut [Slot], fitting: u8) {
+    for slot in slots {
+        let mut covered = 0;
+        for h in &mut slot.holders {
+            if h.admits & !covered & fitting == 0 {
+                h.value = None;
+            }
+            covered |= h.admits;
+        }
+    }
+}
+
+/// The verdicts under which `principal` reads a holder with no `$policy`, owned by `owner`.
+fn unjudged(owner: &str, principal: &Principal) -> u8 {
+    let mut admits = 1 << ANCHOR_ADMITS | 1 << LISTED;
+    if principal.subject.as_deref() == Some(owner) {
+        admits |= 1 << UNLISTED;
+    }
+    if unanchored_read(owner, None, principal) {
+        admits |= 1 << NOTHING_HANDED;
+    }
+    admits
 }
 
 /// The read verdict of a holder's own policy over its record, of which `named` is what names the caller.
@@ -200,6 +286,29 @@ fn parse_policy(record: &crate::store::Attrs) -> Option<Rc<ObjectPolicy>> {
     crate::store::parse_object_policy(raw).map(|r| Rc::new(r.to_policy()))
 }
 
+/// Condition 1 for a holder its own record judges; `None` for one with no `$policy`, which what is above it
+/// judges, unless `owned` says its owner is reading. `named` is what of `attrs` names `principal`, and `parsed`
+/// the record's `$policy` when the read already parsed it.
+fn holder_verdict(
+    attrs: &crate::store::Attrs,
+    named: &crate::store::Attrs,
+    parsed: Option<Rc<ObjectPolicy>>,
+    principal: &Principal,
+    owned: bool,
+) -> Option<bool> {
+    let allowed = if attrs.get("$owner").is_some_and(|v| !v.is_string()) {
+        false
+    } else if attrs.contains_key("$policy") {
+        parsed.or_else(|| parse_policy(attrs)).is_some_and(|p| judge(&p, attrs, named, principal))
+    } else if owned {
+        true
+    } else {
+        return None;
+    };
+    verdict_span(allowed);
+    Some(allowed)
+}
+
 /// One `restact.policy` span per verdict (ADR-0100 D4).
 fn verdict_span(allowed: bool) {
     let span = crate::telemetry::facade::policy_span();
@@ -211,39 +320,13 @@ fn verdict_span(allowed: bool) {
     }
 }
 
-/// Applies the verdict an anchor, or the root's default, gives the object and every undecided holder below it.
-/// Returns the refusal when it closes the object.
-fn shared_verdict(
-    gate: Option<&crate::store::Attrs>,
-    allowed: bool,
-    malformed: bool,
-    slots: &mut [Slot],
-    totals: &mut Totals,
-) -> Option<Pass> {
+/// Applies an anchor's verdict, or the object's own where no anchor decides: the refusal when it closes it.
+fn object_verdict(gate: Option<&crate::store::Attrs>, allowed: bool, malformed: bool) -> Option<Pass> {
     // ADR-0136 D6: an object whose own `$owner` is not a string has no resolvable policy.
     let unresolvable = malformed || gate.is_some_and(|a| a.get("$owner").is_some_and(|v| !v.is_string()));
     let closed = gate.is_some() && (unresolvable || !allowed);
     verdict_span(allowed && !closed);
-    if closed {
-        return Some(Pass::Denied { unresolvable });
-    }
-    for slot in slots {
-        if let Some(found) = slot.undecided.take() {
-            if allowed {
-                slot.settled = Some(found);
-            } else {
-                slot.hide(&found.holder);
-                slot.settled = slot.fallback.take();
-            }
-            slot.fallback = None;
-        }
-    }
-    if allowed {
-        totals.refused = totals.admitted;
-    } else {
-        totals.admitted = totals.refused;
-    }
-    None
+    closed.then_some(Pass::Denied { unresolvable })
 }
 
 impl ExecCtx {
@@ -266,8 +349,8 @@ impl ExecCtx {
         } else {
             wanted
         };
-        // An object's own `$policy`, or inheritance off, decides it without a walk.
-        if let Some(attrs) = gate.filter(|a| !self.policy_inheritance || a.contains_key("$policy")) {
+        // An object's own `$policy`, or its owner where nothing above can matter, decides it without a walk.
+        if let Some(attrs) = gate.filter(|a| a.contains_key("$policy") || self.owner_needs_no_walk(a, principal)) {
             let (allowed, effective) = self.object_read_gate(path, attrs, principal)?;
             if !allowed {
                 return Ok(Pass::Denied { unresolvable: matches!(effective.source, PolicySource::Unresolvable) });
@@ -278,18 +361,25 @@ impl ExecCtx {
         let size_of = |v: &Value| if keep == Keep::Bounded { crate::strict_json::parsed_size(v) } else { 0 };
         // A member the answer does not list keeps its name and holder, never its value.
         let kept = |name: &str, v: &Value| if project.lists(name) { project.keep_value(v) } else { Value::Null };
+        let possible = if self.policy_inheritance { EVERY } else { UNANCHORED };
         let mut slots: Vec<Slot> = wanted.iter().map(|_| Slot::default()).collect();
         let mut totals = Totals::default();
+        // Whether the object is read, and whether that cannot be told, if no anchor is found; `None` until the
+        // walk meets the `$policy` above it.
+        let mut gate_unanchored: Option<(bool, bool)> = None;
         let mut floor = ancestor_memo_floor(path);
         for ancestor in ancestor_paths(path) {
-            let waiting = gate.is_some() || slots.iter().any(|s| s.undecided.is_some());
-            if !waiting && !slots.iter().any(Slot::wants_holder) {
+            let waiting = gate.is_some() || slots.iter().any(|s| s.pending(possible));
+            if !waiting && slots.iter().all(|s| s.covered() == possible) {
                 break;
             }
             // The stored record is read even where the frame holds a buffer or a deletion: it still governs
             // (ADR-0208 D6), and a fault on it fails the read.
-            let names: Vec<&str> =
-                wanted.iter().zip(&slots).filter(|(_, s)| s.wants_holder()).map(|(r, _)| r.name()).collect();
+            let open = wanted.iter().zip(&slots).filter(|(_, s)| s.covered() != possible);
+            let mut names: Vec<&str> = open.map(|(r, _)| r.name()).collect();
+            if (gate.is_some() && gate_unanchored.is_none()) || slots.iter().any(Slot::awaits_policy) {
+                names.push("$policy");
+            }
             let found = self.ancestor(&ancestor, &mut floor, Need::Holder(&names)).map_err(|e| {
                 if !waiting {
                     return store_fault(&ancestor, "read", &e);
@@ -319,7 +409,40 @@ impl ExecCtx {
                     }
                 };
                 if let Some((allowed, malformed)) = verdict {
-                    if let Some(denied) = shared_verdict(gate.take(), allowed, malformed, &mut slots, &mut totals) {
+                    if let Some(denied) = object_verdict(gate.take(), allowed, malformed) {
+                        return Ok(denied);
+                    }
+                    let way = if allowed { ANCHOR_ADMITS } else { ANCHOR_REFUSES };
+                    narrow(&mut slots, &mut totals, possible, |_| way);
+                }
+            }
+
+            // The record as the nearest `$policy` above what still waits for one.
+            if ((gate.is_some() && gate_unanchored.is_none()) || slots.iter().any(Slot::awaits_policy))
+                && found.record.as_deref().is_some_and(|r| r.contains_key("$policy"))
+            {
+                let handed = hand_down(ancestor.clone(), found.clone());
+                if let Err(why) = &handed {
+                    emit_fault_record(format!(
+                        "policy anchor walk failed closed for '{}': {why}",
+                        crate::egress::escape_field(path)
+                    ));
+                }
+                if let Some(attrs) = gate.filter(|_| gate_unanchored.is_none()) {
+                    let owner = attrs.str_of("$owner").unwrap_or("anonymous");
+                    let readable = handed.as_ref().is_ok_and(|h| unanchored_read(owner, h.as_ref(), principal));
+                    gate_unanchored = Some((readable, handed.is_err()));
+                }
+                let way = match &handed {
+                    Ok(Some(h)) if super::held_list_admits(&h.read, &h.owner, &h.attrs, principal) => LISTED,
+                    Ok(Some(_)) => UNLISTED,
+                    Ok(None) => NOTHING_HANDED,
+                    Err(_) => UNREADABLE,
+                };
+                narrow(&mut slots, &mut totals, possible, |i| if (1 << i) & UNANCHORED != 0 { way } else { i });
+                // With folder rules off no anchor can follow, so this is the object's verdict.
+                if let Some((allowed, malformed)) = gate_unanchored.filter(|_| !self.policy_inheritance) {
+                    if let Some(denied) = gate.take().and_then(|a| object_verdict(Some(a), allowed, malformed)) {
                         return Ok(denied);
                     }
                 }
@@ -347,7 +470,7 @@ impl ExecCtx {
             let mut own: Option<Option<bool>> = None;
             for (rule, slot) in wanted.iter().zip(&mut slots) {
                 // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
-                if !slot.wants_holder()
+                if slot.covered() == possible
                     || crate::secrets::is_mount_value_member(
                         self.secrets_mount_pattern.as_deref(),
                         &ancestor,
@@ -366,41 +489,53 @@ impl ExecCtx {
                 // Condition 1, once per record.
                 let verdict = *own.get_or_insert_with(|| {
                     let parsed = found.policy.clone().filter(|_| buffered.is_none());
-                    self.holder_verdict(attrs, named.get_or_init(name_all), parsed, principal)
+                    let judged = as_created(attrs, creator);
+                    let owned = self.owner_needs_no_walk(&judged, principal);
+                    holder_verdict(&judged, named.get_or_init(name_all), parsed, principal, owned)
                 });
-                let (fits, place) = match verdict {
-                    Some(false) => {
-                        slot.hide(&ancestor);
-                        continue;
-                    }
-                    Some(true) if slot.undecided.is_some() => {
-                        (totals.refused.add(size_of(value), bound), &mut slot.fallback)
-                    }
-                    Some(true) => {
-                        let size = size_of(value);
-                        let (a, r) = (totals.admitted.add(size, bound), totals.refused.add(size, bound));
-                        (a || r, &mut slot.settled)
-                    }
-                    // The nearer undecided value waits for the same anchor.
-                    None if slot.undecided.is_some() => continue,
-                    None => (totals.admitted.add(size_of(value), bound), &mut slot.undecided),
+                let admits = match verdict {
+                    Some(true) => possible,
+                    Some(false) => 0,
+                    None => unjudged(&acl_owner_of(attrs, creator), principal) & possible,
                 };
-                *place = Some(Found { holder: ancestor.clone(), value: fits.then(|| kept(rule.name(), value)) });
+                if admits == 0 {
+                    slot.hide(&ancestor);
+                    continue;
+                }
+                let wins = admits & !slot.covered();
+                if wins == 0 {
+                    continue;
+                }
+                let size = size_of(value);
+                let value = totals.add(wins, size, bound).then(|| kept(rule.name(), value));
+                slot.holders.push(Holder { path: ancestor.clone(), admits, value });
             }
-            // Both outcomes are past the bound, so no verdict can change the answer. While the object's own gate
-            // is open the walk goes on: a refused caller is answered as for an absent object.
-            if gate.is_none() && totals.admitted.over && totals.refused.over {
+            prune(&mut slots, totals.fitting());
+            #[cfg(test)]
+            inherit_test_hooks::note_kept(
+                slots.iter().flat_map(|s| &s.holders).filter_map(|h| h.value.as_ref()).map(size_of).sum(),
+            );
+            // No verdict still fits, so none can change the answer. While the object's own gate is open the walk
+            // goes on: a refused caller is answered as for an absent object.
+            if gate.is_none() && totals.fitting() & possible == 0 {
                 return Err(PassError::TooLarge);
             }
         }
-        // No anchor up to the root: the default policy decides what is still waiting.
-        if gate.is_some() || slots.iter().any(|s| s.undecided.is_some()) {
-            let allowed = ObjectPolicy::default().allows_read_ctx(principal, "anonymous", None);
-            if let Some(denied) = shared_verdict(gate, allowed, false, &mut slots, &mut totals) {
+        // No anchor up to the root: what still waits for a `$policy` met none, so it is read as its owner's own.
+        if gate.is_some() || slots.iter().any(|s| s.pending(possible)) {
+            let verdict = gate.map(|attrs| {
+                gate_unanchored.unwrap_or_else(|| {
+                    (unanchored_read(attrs.str_of("$owner").unwrap_or("anonymous"), None, principal), false)
+                })
+            });
+            narrow(&mut slots, &mut totals, possible, |_| NOTHING_HANDED);
+            let (allowed, malformed) = verdict.unwrap_or_else(|| (slots.iter().any(|s| !s.holders.is_empty()), false));
+            if let Some(denied) = object_verdict(gate, allowed, malformed) {
                 return Ok(denied);
             }
         }
-        let mut total = totals.admitted;
+        // With nothing left to tell, every total is the same.
+        let mut total = totals.0[NOTHING_HANDED];
         let (mut members, mut hidden) = (Vec::new(), Vec::new());
         for (rule, slot) in wanted.iter().zip(slots) {
             let name = rule.name().to_string();
@@ -408,7 +543,7 @@ impl ExecCtx {
             if let Some(holder) = slot.hidden {
                 hidden.push(Withheld { name: name.clone(), place: Place::Ancestor(holder) });
             }
-            if let Some(Found { holder, value }) = slot.settled {
+            if let Some(Holder { path: holder, value, .. }) = slot.holders.into_iter().next() {
                 // A value not kept has put the total past the bound.
                 if let Some(value) = value {
                     members.push(Member { name, value, holder: Some(holder) });
@@ -452,28 +587,6 @@ impl ExecCtx {
         }
         rule.admits_read(principal, owner, &ctx)
             && self.member_read_permitted(holder, named, owner, rule.name(), principal)
-    }
-
-    /// Condition 1 for a holder its own record judges; `None` while an anchor above it must. `parsed` is the
-    /// record's `$policy` when the read already parsed it.
-    fn holder_verdict(
-        &self,
-        attrs: &crate::store::Attrs,
-        named: &crate::store::Attrs,
-        parsed: Option<Rc<ObjectPolicy>>,
-        principal: &Principal,
-    ) -> Option<bool> {
-        let allowed = if attrs.get("$owner").is_some_and(|v| !v.is_string()) {
-            false
-        } else if attrs.contains_key("$policy") {
-            parsed.or_else(|| parse_policy(attrs)).is_some_and(|p| judge(&p, attrs, named, principal))
-        } else if self.policy_inheritance {
-            return None;
-        } else {
-            judge(&ObjectPolicy::default(), attrs, named, principal)
-        };
-        verdict_span(allowed);
-        Some(allowed)
     }
 
     /// Whether any ancestor supplies `rule`'s property to `principal`.

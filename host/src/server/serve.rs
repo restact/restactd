@@ -376,11 +376,7 @@ pub(crate) async fn serve(
     let (object_binding, binding_reason) = policy::resolve_object_binding(raw_binding.as_deref(), auth_configured);
     // The ancestor-creation guard (restact#292): computed once, here, and handed to the
     // executor (and, through it, to every isolation worker).
-    let ancestry_guard = ancestry_guard::AncestryGuard::from_config(
-        auth_configured,
-        object_binding.is_coupled(),
-        wasm_exec::policy_inheritance_from_env(),
-    );
+    let ancestry_guard = ancestry_guard::AncestryGuard::from_config(auth_configured, object_binding.is_coupled());
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(
         store.clone(),
         coordinator.clone(),
@@ -686,7 +682,7 @@ pub(crate) async fn serve(
             // Stderr via tracing (worker stdout is sacred; this block is server-only).
             tracing::warn!(
                 target: telemetry::facade::TARGET_BOOT,
-                "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own; unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE"
+                "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own; unset it to use the default strict. Under implicit binding the ancestor-creation guard does not check verb definitions"
             );
         }
         policy::BindingReason::UnrecognizedAnonymous | policy::BindingReason::UnrecognizedAuthenticated => {
@@ -773,6 +769,10 @@ pub(crate) async fn serve(
             "creation list: policy inheritance is off, so RESTACT_CREATION_ALLOW decides every creation"
         );
     }
+    // Ahead of the guard line, so whoever has read that line has this one.
+    if auth_configured {
+        println!("objects: a new object is readable by its owner only; $policy.read shares it, and inherit [\"read\"] on a folder shares what is below it");
+    }
     // The ancestor-creation guard's posture (restact#292), one line beside the binding and reown ones.
     if ancestry_guard.is_on() {
         let exemption = match &reown_policy {
@@ -780,14 +780,12 @@ pub(crate) async fn serve(
             None => "none (RESTACT_ADMIN_REOWN unset)".to_string(),
         };
         println!(
-            "ancestor-creation guard: on ({} binding, policy inheritance {}); operator exemption: {exemption}",
+            "ancestor-creation guard: on ({} binding{}); operator exemption: {exemption}",
             object_binding.as_str(),
-            if wasm_exec::policy_inheritance_from_env() { "on" } else { "off" },
+            if object_binding.is_coupled() { "" } else { ", objects only" },
         );
-    } else if !auth_configured {
-        println!("ancestor-creation guard: off (no authentication configured)");
     } else {
-        println!("ancestor-creation guard: off ({} binding, policy inheritance off)", object_binding.as_str());
+        println!("ancestor-creation guard: off (no authentication configured)");
     }
     // Durable checkpoints (ADR-0048): the manual endpoint is gated like reset
     // (same matcher vocabulary, fail-closed); snapshots default to

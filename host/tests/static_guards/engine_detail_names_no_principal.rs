@@ -25,7 +25,10 @@ use std::path::{Path, PathBuf};
 const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     ("wasm_exec.rs", "", "created.then(|| principal.label())", 1, "$owner stamp on create"),
     ("wasm_exec.rs", "", ".or_insert_with(|| principal.label().to_string().into())", 2, "$owner stamp on create"),
-    ("wasm_exec.rs", "", "insert(\"$owner\".to_string(), self.principal.label().into())", 3, "$owner stamp on create"),
+    ("wasm_exec.rs", "", "insert(\"$owner\".to_string(), self.principal.label().into())", 2, "$owner stamp on create"),
+    ("wasm_exec.rs", "", "pending_create.then(|| self.principal.label())", 1, "read gate owner input"),
+    ("wasm_exec.rs", "", "principal.label() == \"anonymous\"", 2, "comparison"),
+    ("wasm_exec/anchor_delete.rs", "", "principal.label() != \"anonymous\"", 1, "comparison"),
     ("wasm_exec.rs", "", "entry.map_or_else(|| CostAccount::principal(principal.label())", 1, "quota/cost account key"),
     ("wasm_exec.rs", "", "CostAccount::principal(invoker.label())", 1, "quota/cost account key"),
     ("wasm_exec.rs", "", "filter(|(owner, _)| owner == principal.label())", 1, "ownership comparison"),
@@ -120,16 +123,23 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     (
         "wasm_exec/data.rs",
         "",
-        "acl_owner_of(attrs, pending_create.then(|| principal.label()))",
+        "let creator = pending_create.then(|| principal.label());",
         1,
         "ACL owner resolution input",
     ),
     (
         "wasm_exec/data.rs",
         "",
-        "acl_owner_of(attrs, buf.is_some_and(|b| b.pending_create).then(|| principal.label()))",
+        "let creator = buf.is_some_and(|b| b.pending_create).then(|| principal.label());",
         1,
         "ACL owner resolution input",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "as_created(instance_attrs, pending_create.then(|| principal.label()))",
+        1,
+        "read gate owner input for an object this frame creates",
     ),
     (
         "wasm_exec/data.rs",

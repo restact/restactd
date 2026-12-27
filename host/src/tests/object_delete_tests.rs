@@ -1951,7 +1951,8 @@ async fn od_anchor_authority_non_owner_forbidden() {
     }
 }
 
-/// Deleting a marked anchor leaves the ADR-0158 tombstone, as the data plane does; an unmarked object leaves none.
+/// Deleting a marked anchor leaves the ADR-0158 tombstone, as the data plane does; an unmarked object leaves at most
+/// the mark it had.
 async fn od_marked_anchor_delete_writes_tombstone() {
     for b in backends() {
         let n = b.name;
@@ -1959,17 +1960,13 @@ async fn od_marked_anchor_delete_writes_tombstone() {
         let (a, plain) = (fx.p("mt-anchor"), fx.p("mt-plain"));
         fx.seed_with_policy(&a, json!({"k":"v"}), ANCHOR).await;
         fx.seed_with_policy(&plain, json!({"k":"v"}), PUBLIC_READ).await;
-        let tomb = |p: &str| {
-            fx.st
-                .store
-                .get_attrs(&crate::replay_floor::tombstone_key(p))
-                .expect("read")
-                .contains_key(crate::replay_floor::ATTR)
-        };
+        let mark = |key: &str| fx.st.store.get_attrs(key).expect("read").get(crate::replay_floor::ATTR).cloned();
+        let tomb = |p: &str| mark(&crate::replay_floor::tombstone_key(p));
+        let own = mark(&plain);
         assert_eq!(fx.run("alice", "run", &fx.home(), &format!("delat {a}\ndelat {plain}")), ["ok", "ok"], "[{n}]");
         assert!(!fx.exists(&a), "[{n}] deleted");
-        assert!(tomb(&a), "[{n}] ADR-0158 D4: deleting a marked anchor stores @replay-floor/<path>");
-        assert!(!tomb(&plain), "[{n}] control: an unmarked object leaves no tombstone");
+        assert!(tomb(&a).is_some(), "[{n}] ADR-0158 D4: deleting a marked anchor stores @replay-floor/<path>");
+        assert_eq!(tomb(&plain), own, "[{n}] control: an unmarked object leaves only its own mark");
     }
 }
 

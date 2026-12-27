@@ -497,7 +497,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses" "" "Minor"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
-        r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
+        r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses"
         r_wasm_exec_secrets = restactd.host.wasm_exec -> restactd.host.secrets "uses"
         r_wasm_exec_site_checks = restactd.host.wasm_exec -> restactd.host.site_checks "uses" "" "Minor"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
@@ -660,6 +660,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.process_exec
             include restactd.host.registrations
             include restactd.host.registry
+            include restactd.host.replay_floor
             include restactd.host.secrets
             include restactd.host.server
             include restactd.host.shared_state
@@ -729,7 +730,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.write_scope
             exclude r_http_util_wasm_exec
             exclude r_wasm_exec_http_util
-            exclude r_wasm_exec_replay_floor
             autoLayout tb
         }
         component restactd.host "HostExecutionEngine" {
@@ -747,6 +747,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.process_exec
             include restactd.host.registrations
             include restactd.host.registry
+            include restactd.host.replay_floor
             include restactd.host.secrets
             include restactd.host.site_checks
             include restactd.host.store
@@ -789,6 +790,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_telemetry
             exclude r_registry_auth
             exclude r_registry_store
+            exclude r_replay_floor_store
             exclude r_secrets_policy
             exclude r_secrets_store
             exclude r_site_checks_auth

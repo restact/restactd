@@ -1112,8 +1112,8 @@ fn collect_names(v: &Value, out: &mut Vec<String>) {
 /// sibling's representation, and `GET .../props` lists no `$`-named declaration.
 async fn assert_redeploy_inert(st: &Arc<AppState>, lp: &str, tag: &str, verb_route: &str) {
     assert_dollar_declarations_inert(st, lp, tag).await;
-    let bob = token("bob");
-    let r = call(st, "GET", &format!("/act/{lp}/2"), Some(&bob), None).await;
+    let alice = token("alice");
+    let r = call(st, "GET", &format!("/act/{lp}/2"), Some(&alice), None).await;
     assert_eq!(r.status, StatusCode::OK, "[{tag}] {}", r.text);
     assert!(
         r.json.get("$policy").is_none(),
@@ -1470,9 +1470,9 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
             deploy_js(&st, &format!("verb={ih}:decl&kind=action&exec=public"), &alice, NOOP_JS).await;
             let r = call(&st, "PUT", &format!("/act/{ih}:decl/props"), Some(&alice), Some(props.clone())).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] props: {}", r.text);
-            let r =
-                call(&st, "PUT", &format!("/act/{ih}"), Some(&alice), Some(json!({"sec": "S3CRET", "pub": "OPEN"})))
-                    .await;
+            // bob may read the holder, so only the property rule keeps `sec` from him.
+            let body = json!({"sec": "S3CRET", "pub": "OPEN", "$policy": {"read": ["public"]}});
+            let r = call(&st, "PUT", &format!("/act/{ih}"), Some(&alice), Some(body)).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{tag}] holder: {}", r.text);
             deploy_js(
                 &st,

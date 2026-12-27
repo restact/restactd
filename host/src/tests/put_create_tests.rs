@@ -175,11 +175,9 @@ async fn a_refused_put_is_never_201() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         let uri = format!("/act/{t}/mine");
-        assert_eq!(
-            put(&st, "alice", &uri, "application/json", r#"{"k":"v"}"#, &[]).await.0,
-            StatusCode::CREATED,
-            "[{n}] seed"
-        );
+        // Public read, so bob's refused write is answered 403 and not as an empty path.
+        let seed = r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put(&st, "alice", &uri, "application/json", seed, &[]).await.0, StatusCode::CREATED, "[{n}] seed");
         let (s, body) = put(&st, "bob", &uri, "application/json", r#"{"k":"theft"}"#, &[]).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "[{n}] a non-owner's overwrite is refused, not 201/204: {body}");
         let stored = get(&st, "alice", &uri).await;

@@ -2,7 +2,7 @@
 status: accepted
 amends: [29, 30, 31, 62, 79, 111, 113]
 summary: >-
-  Under a coupled binding mode or policy inheritance, a create above another principal's stored
+  With authentication configured, a create above another principal's stored
   objects is refused 409 ancestor-claim: once an object exists, only its owner, or the operator on
   a direct request, can create above it (restact#292). An owner may shadow inherited verbs on its
   own object (restact#213).
@@ -143,19 +143,19 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   no longer grants (D6). Creating an object under an existing ancestor accepts that ancestor's
   owner as a class owner, the class/instance model of ADR-0029 and ADR-0079.
 
-- **D2 — Scope.** The guard applies when the resolved binding mode is coupled (`strict`) or when policy inheritance
-  (`object-policy-inheritance`) is on, because only then does
-  owning an ancestor carry authority over descendants. Under `implicit` with inheritance off, anyone
-  may already deploy anywhere, so the guard would close nothing.
-  - **The switch.** The server computes `ancestry_guard = auth_configured && (binding coupled ||
-    inheritance on)` once, stores it on `AppState`, and passes it to every isolation worker
-    explicitly, as `RESTACT_DELEGATION` is passed. A worker never derives either half. With no
+- **D2 — Scope.** The guard applies whenever authentication is configured, because owning an ancestor carries
+  authority over descendants in every mode: its `$policy` can hand reading down
+  ([ADR-0226](0226-new-objects-are-private.md)). The check for verb definitions applies under a coupled mode only,
+  since under `implicit` anyone may deploy anywhere.
+  - **The switch.** The server computes `ancestry_guard = auth_configured` once, stores it on `AppState`,
+    and passes it to every isolation worker
+    explicitly, as `RESTACT_DELEGATION` is passed. A worker never derives it. With no
     authentication configured, every writer is the same principal, so the rule is vacuous and the guard is skipped.
-    - The worker is spawned without `RESTACT_JWT_SECRET` (`process_exec.rs:297`). If it re-derived
-      ADR-0113's default, it would resolve `implicit` and switch the guard off. The flag is passed
+    - The worker is spawned without `RESTACT_JWT_SECRET` (`process_exec.rs:297`). If it derived
+      the switch itself, it would find no authentication and switch the guard off. The flag is passed
       like `RESTACT_DELEGATION` (`:302`).
-    - The two halves are the resolved mode and the flag (`object_binding.is_coupled() ||
-      policy_inheritance`), never the advertised `object-binding` token.
+    - Whether definitions are checked follows the resolved mode (`object_binding.is_coupled()`), never the
+      advertised `object-binding` token.
     - Test cells on an HS256-only host with the binding mode unset, under
       `RESTACT_ISOLATION=process`: a verb-tier `set-at` and a bound `set` above a foreign object
       each return 409, at both consistency levels.
@@ -315,7 +315,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   not advertised where the guard is skipped, which includes a host with no authentication. The
   draft makes it REQUIRED, on a server with authentication configured, whenever the advertised
   object-binding mode is `strict` or the server advertises
-  `object-policy-inheritance` (the ADR-0110 `verb-subscriptions-read-gate` precedent).
+  `object-policy-inheritance` or `object-read-inheritance` (the ADR-0110 `verb-subscriptions-read-gate` precedent).
   - **The `object-binding` advertisement.** The reference host advertises `object-binding`
     only while a coupled mode (`strict`) is in force, as the token's registry row says.
   - **Older servers.** A client that needs the guarantee from a server that does not advertise
@@ -331,14 +331,14 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     leg.
   - **Worker switch.** A process-isolation worker refuses to start without `RESTACT_ANCESTRY_GUARD`.
   - **Boot posture line.** One line beside `object binding:` (`server/serve.rs`), in one of these forms:
-    - `ancestor-creation guard: on (strict binding, policy inheritance on); operator exemption: [sub:ops-1] (RESTACT_ADMIN_REOWN)`
+    - `ancestor-creation guard: on (strict binding); operator exemption: [sub:ops-1] (RESTACT_ADMIN_REOWN)`
     - `…; operator exemption: none (RESTACT_ADMIN_REOWN unset)`
+    - `ancestor-creation guard: on (implicit binding, objects only); …`
     - `ancestor-creation guard: off (no authentication configured)`
-    - `ancestor-creation guard: off (implicit binding, policy inheritance off)`
 
     The REOWN boot line (`server/serve.rs`) and its `docs/configuration.md` row say that REOWN also
     carries this ADR's direct-create exemption. ADR-0113's `implicit` warning adds that the guard
-    is off.
+    does not check verb definitions.
 
 - **D6 — Dispatch needs no consent check.** Accessor, inherited-verb and hook dispatch from an
   ancestor stay as they are. They do not have to be owned by, or consented to by, the
@@ -363,9 +363,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     backends, in-process and under `RESTACT_ISOLATION=process`, plus D3's two definition cells.
 
 - **D7 — Off-switch.** No dedicated environment variable. The guard is off exactly when its
-  premise is gone (D2): no authentication configured, or an explicit
-  `RESTACT_OBJECT_BINDING=implicit` with inheritance off, which already boots with ADR-0113's
-  warning. To create an ancestor above other principals' objects on purpose, use the operator
+  premise is gone (D2): no authentication configured. To create an ancestor above other principals' objects on purpose, use the operator
   (D1). If `RESTACT_ADMIN_REOWN` is unset, there is no operator and only the descendants' owner can
   create above them.
 
@@ -488,7 +486,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     (a mix, the same second, a missing stamp). A pair is listed when the replaced rule (literal count, ties left to
     registry order) does not fix the D8 winner; the route-order winner is the later route in the sorted manifest.
     Claims and orphans are in scope only when the audit's own environment turns the guard on (D2: authentication
-    configured, and a coupled binding mode or `RESTACT_POLICY_INHERITANCE`, computed with the server's own parsing);
+    configured, computed with the server's own parsing);
     orphans only under a coupled mode (D3); with the guard off one `ancestry-audit:` note says so and neither is
     listed or counted. Precedence changes are always listed and counted. State that this host's startup seeding writes
     (the `RESTACT_SEED_DIRS` plan, byte for byte, read with the server's variable, ADR-0193) is listed as class

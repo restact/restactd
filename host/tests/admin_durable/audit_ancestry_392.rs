@@ -1,15 +1,14 @@
 //! restact#392 / ADR-0118 D11 / ADR-0124: `restactd audit ancestry`. Black-box: every case runs the
 //! real `restactd` binary, as the one-shot command or (to seed a store) as a host.
 //!
-//! How a finding is seeded. The guard (ADR-0118 D1) refuses to create an ancestor above another
-//! principal's object, so a claim can only be written by a host that predates the guard or runs
-//! with it off. The guard is on exactly when authentication is configured and either a coupled
-//! binding mode or `RESTACT_POLICY_INHERITANCE` is on (D2), so these tests boot a real host with
-//! HS256 auth and `RESTACT_OBJECT_BINDING=implicit` (inheritance unset): the guard is off, bob
-//! writes a descendant, alice writes the ancestor above it, and the store is the one an upgrade
-//! from a pre-guard host would leave. Orphans seed the same way (implicit binding lets bob deploy
-//! a verb on alice's object, or on an absent one). Precedence flips seed on an open host: two
-//! same-level patterns, `px/{id}:v` and `{id}/leaf:v`, deployed in both orders.
+//! How a finding is seeded. The guard (ADR-0118 D1) is on wherever authentication is configured
+//! and refuses to create an ancestor above another principal's object. These tests boot a real host
+//! with HS256 auth and `RESTACT_OBJECT_BINDING=implicit`: bob writes a descendant, then alice, a
+//! `RESTACT_ADMIN_REOWN` subject, writes the ancestor above it with the operator exemption. The
+//! audit's own environment names no operator, so her ancestor is counted. Orphans seed on the same
+//! host (implicit binding lets bob deploy a verb on alice's object, or on an absent one). Precedence
+//! flips seed on an open host: two same-level patterns, `px/{id}:v` and `{id}/leaf:v`, deployed in
+//! both orders.
 //!
 //! Every refusal case first runs a passing control (`audit ancestry` on a clean store exits 0), so
 //! a refusal here is a refusal of the input and not of an unknown subcommand (which also exits 2),
@@ -38,8 +37,10 @@ const SECRET: &str = "audit-392-test-secret-0123456789abcdef-xyz";
 const PROCESS: &[(&str, &str)] = &[("RESTACT_ISOLATION", "process")];
 const INPROC: &[(&str, &str)] = &[];
 const BACKENDS: [(&str, &[(&str, &str)]); 2] = [("in-process", INPROC), ("process", PROCESS)];
-/// Auth on, binding implicit, inheritance unset: the ancestor-creation guard is off (ADR-0118 D2).
-const GUARD_OFF: &[(&str, &str)] = &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "implicit")];
+/// Auth on, binding implicit: the guard counts stored objects and not definitions (ADR-0118 D3).
+const IMPLICIT: &[(&str, &str)] = &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "implicit")];
+/// Lets alice create above another principal's object, with the request's exemption header.
+const OPERATOR: (&str, &str) = ("RESTACT_ADMIN_REOWN", "sub:alice");
 const DONE_CLEAN: &str = "ancestry-audit: done (0 claimed ancestors, 0 precedence changes, 0 orphan definitions)";
 const JS_HELLO: &str = r#"function invoke(i){ return "hello"; }"#;
 
@@ -250,6 +251,18 @@ impl Host {
     fn put(&self, token: Option<&str>, path: &str) -> u16 {
         self.call(token, "PUT", path, "application/json", br#"{"k":"v"}"#)
     }
+    /// A `put` that carries the operator exemption from the ancestor-creation guard.
+    fn put_exempt(&self, token: &str, path: &str) -> u16 {
+        let r = ureq::http::Request::builder()
+            .method("PUT")
+            .uri(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("x-restact-operator-exempt", "ancestor-claim")
+            .header("Content-Type", "application/json")
+            .body(&br#"{"k":"v"}"#[..])
+            .unwrap();
+        agent().run(r).expect("request").status().as_u16()
+    }
     /// Deploy a JS verb; `verb` is URL-encoded here (`{id}` needs it).
     fn deploy(&self, token: Option<&str>, verb: &str) -> u16 {
         let v = verb.replace('{', "%7B").replace('}', "%7D");
@@ -338,7 +351,7 @@ fn sleep_past_a_second() {
 /// write below `area/x`, then alice writes `area/x` itself. `solo` is alice's alone (no claim).
 /// The host is stopped before returning.
 fn seed_claim_after(dir: &Path, backend: &[(&str, &str)], with_verb: bool) {
-    let env: Vec<(&str, &str)> = GUARD_OFF.iter().chain(backend.iter()).copied().collect();
+    let env: Vec<(&str, &str)> = IMPLICIT.iter().chain(backend.iter()).copied().chain([OPERATOR]).collect();
     let h = boot(dir, &env);
     let (alice, bob, carol) = (mint("alice"), mint("bob"), mint("carol"));
     for p in ["/act/area/x/leaf", "/act/area/x/other"] {
@@ -346,7 +359,8 @@ fn seed_claim_after(dir: &Path, backend: &[(&str, &str)], with_verb: bool) {
     }
     assert_eq!(h.put(Some(&carol), "/act/area/x/deep/c") / 100, 2, "carol writes below area/x");
     sleep_past_a_second();
-    assert_eq!(h.put(Some(&alice), "/act/area/x") / 100, 2, "alice writes the ancestor (the guard is off)");
+    assert_eq!(h.put(Some(&alice), "/act/area/x"), 409, "control: the guard refuses the ancestor without the header");
+    assert_eq!(h.put_exempt(&alice, "/act/area/x") / 100, 2, "alice writes the ancestor under the exemption");
     assert_eq!(h.put(Some(&alice), "/act/solo") / 100, 2);
     assert_eq!(h.put(Some(&alice), "/act/solo/a") / 100, 2, "alice below her own object is no claim");
     if with_verb {
@@ -357,7 +371,7 @@ fn seed_claim_after(dir: &Path, backend: &[(&str, &str)], with_verb: bool) {
 
 /// The mirror: the ancestor exists first, bob writes below it afterwards (class `before`).
 fn seed_claim_before(dir: &Path) {
-    let h = boot(dir, GUARD_OFF);
+    let h = boot(dir, IMPLICIT);
     let (alice, bob) = (mint("alice"), mint("bob"));
     assert_eq!(h.put(Some(&alice), "/act/early/x") / 100, 2);
     sleep_past_a_second();
@@ -368,7 +382,7 @@ fn seed_claim_before(dir: &Path) {
 /// Two orphan definitions and one sound one: `ghost:hello` (anchor object absent), `held:evil` (bob's
 /// verb on alice's object) and `mine:hello` (alice's verb on alice's object). Needs the JS runner.
 fn seed_orphans(dir: &Path, backend: &[(&str, &str)]) {
-    let env: Vec<(&str, &str)> = GUARD_OFF.iter().chain(backend.iter()).copied().collect();
+    let env: Vec<(&str, &str)> = IMPLICIT.iter().chain(backend.iter()).copied().collect();
     let h = boot(dir, &env);
     let (alice, bob) = (mint("alice"), mint("bob"));
     assert_eq!(h.put(Some(&alice), "/act/held") / 100, 2);
@@ -408,7 +422,7 @@ fn seed_uncrossed(dir: &Path) {
 
 /// A clean store with several principals' objects and no ancestor above a foreign object.
 fn seed_clean(dir: &Path) {
-    let h = boot(dir, GUARD_OFF);
+    let h = boot(dir, IMPLICIT);
     let (alice, bob) = (mint("alice"), mint("bob"));
     for (t, p) in [(&alice, "/act/a1"), (&alice, "/act/a1/b"), (&bob, "/act/b1"), (&bob, "/act/b2/leaf")] {
         assert_eq!(h.put(Some(t), p) / 100, 2, "write {p}");
@@ -777,7 +791,7 @@ fn the_audit_writes_nothing_to_the_store_even_with_findings() {
         seed_claim_after(d.path(), backend, false);
         // Add orphans to the same store so every finding class is present.
         {
-            let env: Vec<(&str, &str)> = GUARD_OFF.iter().chain(backend.iter()).copied().collect();
+            let env: Vec<(&str, &str)> = IMPLICIT.iter().chain(backend.iter()).copied().collect();
             let h = boot(d.path(), &env);
             assert_eq!(h.deploy(Some(&mint("alice")), "ghost:hello"), 201);
             h.stop();
@@ -793,7 +807,7 @@ fn the_audit_writes_nothing_to_the_store_even_with_findings() {
 fn the_audit_runs_beside_a_live_server_and_leaves_it_serving() {
     let d = private_tempdir::private_tempdir();
     seed_claim_after(d.path(), INPROC, false);
-    let h = boot(d.path(), GUARD_OFF);
+    let h = boot(d.path(), IMPLICIT);
     assert!(h.healthy());
     let lock_before = tree(&d.path().join("locks"));
     assert!(!lock_before.is_empty(), "control: the live host holds a lock file");
@@ -806,7 +820,7 @@ fn the_audit_runs_beside_a_live_server_and_leaves_it_serving() {
     // And a clean audit beside a live server exits 0.
     let c = private_tempdir::private_tempdir();
     seed_clean(c.path());
-    let h2 = boot(c.path(), GUARD_OFF);
+    let h2 = boot(c.path(), IMPLICIT);
     let o = audit(c.path(), INPROC);
     assert_eq!(o.code, 0, "{}", o.dump());
     assert_eq!(o.last(), DONE_CLEAN, "{}", o.dump());
@@ -822,10 +836,10 @@ fn audit_lines(o: &Out) -> Vec<&str> {
     o.lines().into_iter().filter(|l| l.starts_with("ancestry-audit:")).collect()
 }
 
-/// Claims plus an orphan definition in one store (written by a guard-off host). Needs the JS runner.
+/// Claims plus an orphan definition in one store (written by an implicit-binding host). Needs the JS runner.
 fn seed_claim_and_orphan(dir: &Path) {
     seed_claim_after(dir, INPROC, false);
-    let h = boot(dir, GUARD_OFF);
+    let h = boot(dir, IMPLICIT);
     assert_eq!(
         h.deploy(Some(&mint("alice")), "ghost:hello"),
         201,
@@ -847,12 +861,15 @@ fn assert_guard_off_clean(what: &str, o: &Out) {
 
 // R1: the audit applies ADR-0118 D2's switch from its own environment.
 
-fn guard_off_by_implicit_binding_lists_and_counts_no_claim_or_orphan_and_says_so() {
+fn guard_on_by_authentication_alone_counts_claims_but_not_orphans() {
     require_js!();
     let d = private_tempdir::private_tempdir();
     seed_claim_and_orphan(d.path());
-    // Auth on, implicit binding, inheritance unset: the host that wrote the store ran the guard off.
-    assert_guard_off_clean("auth + implicit", &audit(d.path(), GUARD_OFF));
+    let o = audit(d.path(), IMPLICIT);
+    assert_eq!(o.code, 3, "{}", o.dump());
+    assert!(o.finding("area/x").is_some(), "authentication turns the guard on\n{}", o.dump());
+    assert!(o.finding("ghost").is_none(), "an orphan counts only under a coupled binding mode (D3)\n{}", o.dump());
+    assert_eq!(audit_lines(&o).len(), 2, "no guard note when the guard applies: {:?}", audit_lines(&o));
 }
 
 fn guard_off_without_auth_lists_and_counts_no_claim_or_orphan_and_says_so() {
@@ -863,11 +880,12 @@ fn guard_off_without_auth_lists_and_counts_no_claim_or_orphan_and_says_so() {
     assert_guard_off_clean("open", &audit(d.path(), INPROC));
 }
 
-fn guard_off_still_lists_and_counts_precedence_changes() {
+fn precedence_changes_are_listed_and_counted_with_the_guard_off_or_on() {
     require_js!();
     let d = private_tempdir::private_tempdir();
     seed_crossed_pair(d.path(), true);
-    for (what, env) in [("open", INPROC), ("auth + implicit", GUARD_OFF)] {
+    // Only the open audit has the guard off, so only it prints the note.
+    for (what, env, lines) in [("open", INPROC, 3), ("auth + implicit", IMPLICIT, 2)] {
         let o = audit(d.path(), env);
         assert_eq!(o.code, 3, "[{what}] D8 applies in every mode: {}", o.dump());
         assert_eq!(
@@ -877,7 +895,12 @@ fn guard_off_still_lists_and_counts_precedence_changes() {
             o.dump()
         );
         assert!(o.finding("deploy-order").is_some(), "[{what}] the pair is listed\n{}", o.dump());
-        assert_eq!(audit_lines(&o).len(), 3, "[{what}] the guard note, the pair, the done line: {:?}", audit_lines(&o));
+        assert_eq!(
+            audit_lines(&o).len(),
+            lines,
+            "[{what}] a note with the guard off, the pair, the done line: {:?}",
+            audit_lines(&o)
+        );
     }
 }
 
@@ -885,7 +908,7 @@ fn guard_on_by_inheritance_under_implicit_binding_counts_claims_but_not_orphans(
     require_js!();
     let d = private_tempdir::private_tempdir();
     seed_claim_and_orphan(d.path());
-    let mut env: Vec<(&str, &str)> = GUARD_OFF.to_vec();
+    let mut env: Vec<(&str, &str)> = IMPLICIT.to_vec();
     env.push(("RESTACT_POLICY_INHERITANCE", "1"));
     let o = audit(d.path(), &env);
     assert_eq!(o.code, 3, "{}", o.dump());
@@ -1548,7 +1571,7 @@ fn audit_ancestry_392_batch_04() {
         usage_errors_are_exit_two_with_nothing_on_stdout,
         the_audit_writes_nothing_to_the_store_even_with_findings,
         the_audit_runs_beside_a_live_server_and_leaves_it_serving,
-        guard_off_by_implicit_binding_lists_and_counts_no_claim_or_orphan_and_says_so,
+        guard_on_by_authentication_alone_counts_claims_but_not_orphans,
     );
 }
 
@@ -1556,7 +1579,7 @@ fn audit_ancestry_392_batch_04() {
 fn audit_ancestry_392_batch_05() {
     batch!(
         guard_off_without_auth_lists_and_counts_no_claim_or_orphan_and_says_so,
-        guard_off_still_lists_and_counts_precedence_changes,
+        precedence_changes_are_listed_and_counted_with_the_guard_off_or_on,
         guard_on_by_inheritance_under_implicit_binding_counts_claims_but_not_orphans,
         guard_on_by_strict_binding_prints_no_note,
     );

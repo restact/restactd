@@ -1503,6 +1503,26 @@ async fn rp_a_composed_change_of_a_shared_value() {
     none(&bad);
 }
 
+/// A `get-at` of the bound path before its object is stored reads the shared value, which the commit compares.
+async fn rp_a_shared_value_read_while_creating_is_compared() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (x, rec) = (fx.p("x"), fx.shared_record());
+            poke(&fx.st.store, &rec, "sh", "1");
+            let (store, key) = (fx.st.store.clone(), rec.clone());
+            fx.mid(move || poke(&store, &key, "sh", "2"));
+            let r = fx.run(&x, "run", &format!("getat {x} sh\nmid\nset sh 9")).await;
+            let what = format!("[{} atomic={atomic}] {} {}", b.name, r.status, r.body);
+            check(&mut bad, r.is(409, "conflict"), || what.clone());
+            let got = fx.members(&rec);
+            check(&mut bad, got == json!({ "sh": "2" }), || format!("{what}: stored {got}"));
+        }
+    }
+    none(&bad);
+}
+
 /// A caller who may not read a shared value is not told by a refusal that it changed.
 async fn rp_a_hidden_shared_value_refuses_nothing() {
     let mut bad = Vec::new();
@@ -1601,6 +1621,7 @@ cases! {
     shared_update_two_callers => rp_overlapping_calls_do_not_both_count,
     shared_update_changed_value => rp_a_changed_shared_value_refuses_the_write,
     shared_update_composed => rp_a_composed_change_of_a_shared_value,
+    shared_update_creating => rp_a_shared_value_read_while_creating_is_compared,
     shared_update_hidden_value => rp_a_hidden_shared_value_refuses_nothing,
     shared_update_order_and_key => rp_a_shared_conflict_order_and_key,
     shared_update_counter => rp_a_shared_counter_never_repeats_a_number,

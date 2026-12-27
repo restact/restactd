@@ -485,7 +485,7 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+    ) -> std::result::Result<Option<crate::executors::PolicyReadback>, InvokeError> {
         WasmtimeExecutor::object_policy(self, object_path, principal, raw)
     }
     fn object_access(
@@ -509,6 +509,9 @@ impl Executor for WasmtimeExecutor {
         anonymous_only: bool,
     ) -> Option<crate::executors::AccessorAdvisory> {
         WasmtimeExecutor::accessor_read_advisory(self, route, caller, anonymous_only)
+    }
+    fn hook_reader_gap(&self, route: &str, owner: &str) -> bool {
+        self.ctx.hook_reader_gap(route, owner)
     }
     fn object_delete(
         &self,

@@ -71,7 +71,7 @@ fn a_read_of_many_declared_fields_visits_each_entry_at_most_twice() {
 
     // The read the data plane's GET makes, on this thread, where the counter is.
     work::reset();
-    let repr = exec.object_get_repr(OBJECT, &crate::auth::Principal::anonymous());
+    let repr = exec.object_get_repr(OBJECT, &crate::wasm_exec::registrant_principal(OWN));
     let visits = work::entry_visit();
 
     let ObjectRepr::Json(members, _) = repr else { panic!("control: the object was not read as JSON") };

@@ -91,7 +91,8 @@ A caller holding a route or anchor that a later entry names makes the entry fail
 acts within the anonymous principal's authority: it owns the accessors and hooks below the anchors it owns, and under `strict`
 binding it cannot bind to another owner's anchor. It cannot deploy at root scope, run as owner, take an invoker grant, declare an
 HTTP verb, name an owner, enter the `@` namespace, touch the secrets mount, or read outside its directory, and it has only the
-grants it lists. Confinement is a security property: a `text` member publishes a file's contents, public-read by default.
+grants it lists. Confinement is a security property: a `text` member publishes a file's contents: `anonymous` owns
+what is seeded, so everyone may read it unless the entry sets `$policy`.
 
 ## Alternatives considered
 - **Keep `RESTACT_EXAMPLES` and rename its paths.** Rejected: demo code stays in the host.

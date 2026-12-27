@@ -494,6 +494,9 @@ impl Executor for SpyExec {
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_directly_readable_checked(p, who)
     }
+    fn hook_reader_gap(&self, route: &str, owner: &str) -> bool {
+        self.inner.hook_reader_gap(route, owner)
+    }
     fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_write_allowed_checked(p, who)
     }
@@ -511,7 +514,7 @@ impl Executor for SpyExec {
         p: &str,
         who: &crate::auth::Principal,
         raw: bool,
-    ) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+    ) -> Result<Option<crate::executors::PolicyReadback>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
     fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {
@@ -1238,7 +1241,10 @@ fn order_lines(layer: &CaptureLayer) -> Vec<String> {
 
 fn warned(r: &Rig, dirs: &[&tempfile::TempDir], inherits: bool) -> Vec<String> {
     let roots: Vec<_> = dirs.iter().map(|d| d.path().to_path_buf()).collect();
-    let plan = seed::plan(&WriteRules::from_state(&r.st), &roots).expect("the bundles plan");
+    // The rules that admit the mark; the warning's own switch is `inherits`.
+    let mut rules = WriteRules::from_state(&r.st);
+    rules.folder_rules = true;
+    let plan = seed::plan(&rules, &roots).expect("the bundles plan");
     let (layer, _guard) = capture();
     seed::warn_order(&plan, inherits);
     order_lines(&layer)
@@ -1297,7 +1303,7 @@ fn an_order_that_leaves_no_object_uncovered_is_not_warned_about() {
 
 #[test]
 fn a_warned_order_is_applied_as_listed() {
-    let r = rig(ObjectBinding::Implicit);
+    let r = inheriting_rig(false);
     let wrong = bundle(vec![object_entry("box/a", None), object_entry("box", covering())], &[]);
     let plan = plan_for(&r, &wrong);
     seed::warn_order(&plan, true);
@@ -1332,7 +1338,13 @@ fn seed_order_child() {
         let mut r = rig(ObjectBinding::Implicit);
         Arc::get_mut(&mut r.st).expect("sole owner").policy_inheritance = inherits;
         let (layer, _guard) = capture();
-        seed::plan_from_env(&r.st).expect("the bundle plans").expect("a directory is named");
+        let planned = seed::plan_from_env(&r.st);
+        if inherits {
+            planned.expect("the bundle plans").expect("a directory is named");
+        } else {
+            let refused = planned.err().expect("the mark is refused").to_string();
+            assert!(refused.contains("RESTACT_POLICY_INHERITANCE"), "{refused}");
+        }
         let wanted = if inherits { vec![order_warning("box/a", "box")] } else { Vec::new() };
         assert_eq!(order_lines(&layer), wanted, "inheritance {inherits}");
     }
@@ -1371,7 +1383,10 @@ fn a_container_listed_first_admits_the_objects_below_it_only_where_the_seed_may_
         assert!(r.store.get_attrs("box/a").expect("read").is_empty(), "governed {governed}");
         assert!(!r.store.get_attrs("box").expect("read").is_empty(), "the container was written");
     }
-    // With inheritance off a container's `$policy` covers itself only.
+    // With inheritance off the mark is refused, so nothing is planned.
     let r = rig(ObjectBinding::Implicit);
-    apply(&r, &plan_for(&r, &container_first("role:x"))).expect("both are written");
+    let d = container_first("role:x");
+    let refused = seed::plan(&WriteRules::from_state(&r.st), &[d.path().to_path_buf()]).err();
+    let refused = refused.expect("the mark is refused").to_string();
+    assert!(refused.contains("RESTACT_POLICY_INHERITANCE"), "{refused}");
 }

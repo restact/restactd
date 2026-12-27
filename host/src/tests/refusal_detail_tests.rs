@@ -189,6 +189,11 @@ struct Mods {
     py: bool,
 }
 
+/// An object the stranger may read, so a refused call answers `forbidden` and not as an empty path.
+async fn readable(w: &W, tok: &str, name: &str) {
+    put_open(w, tok, name, json!({"seed": "1", "$policy": {"read": ["public"]}})).await;
+}
+
 /// The object, the verbs of every tier on it, and the cause's own arrangement.
 async fn setup(w: &W, c: &Cause, m: &Mods) -> Fx {
     let alice = uniq("alice");
@@ -201,12 +206,12 @@ async fn setup(w: &W, c: &Cause, m: &Mods) -> Fx {
 
     match c.name {
         "no-grant" => {
-            w.obj(&fx.at, &bound).await;
+            readable(w, &fx.at, &bound).await;
             fx.path = uniq("rdfor");
-            w.obj(&fx.at, &fx.path).await;
+            readable(w, &fx.at, &fx.path).await;
         }
         "reserved-path" => {
-            w.obj(&fx.at, &bound).await;
+            readable(w, &fx.at, &bound).await;
             fx.path = "tokens/grants/rdzz".to_string();
         }
         "property-acl" => {
@@ -222,14 +227,14 @@ async fn setup(w: &W, c: &Cause, m: &Mods) -> Fx {
         "governed-prefix" => {
             let anchor = uniq("rdgov");
             put_open(w, &fx.at, &anchor, json!({"seed": "1", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"], "inherit": true}})).await;
-            w.obj(&fx.at, &bound).await;
+            readable(w, &fx.at, &bound).await;
             fx.path = anchor;
         }
         "execute" | "child-write" => {
-            w.obj(&fx.at, &bound).await;
+            readable(w, &fx.at, &bound).await;
             // The child lives on its own object so its route is its own.
             let co = uniq("rdchild");
-            w.obj(&fx.at, &co).await;
+            readable(w, &fx.at, &co).await;
             fx.child = format!("{co}:c");
             if c.name == "execute" {
                 deploy_script(
@@ -402,7 +407,10 @@ fn governed_world(store: Arc<dyn Store>) -> Option<W> {
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_policy_inheritance(true);
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
-    Some(W::from(finish(st, &store), store, None))
+    // The data plane accepts a folder marker only where its own state has folder rules on.
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.policy_inheritance = true;
+    Some(W::from(finish(Arc::new(st), &store), store, None))
 }
 
 #[tokio::test(flavor = "multi_thread")]

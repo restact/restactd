@@ -17,10 +17,10 @@ Anyone who can reach that server can replace the example’s code and data.
 With [authentication](../guides/authentication.md) on and the default
 [strict binding](../concepts/verbs-and-objects.md#binding-modes), you need
 to own the object and have write access to attach a verb to it. New verbs
-are private by default. An object’s undeclared properties are publicly
-readable and writable only by its owner by default. Set an
+are private by default. A new object can be read and changed only by its
+owner. Set an
 [object policy](../concepts/identity-and-authority.md#policies-and-matchers)
-to protect private data.
+to share it.
 
 ## If I share a verb, do I share my permissions?
 

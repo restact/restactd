@@ -18,7 +18,8 @@ ADR-0062, ADR-0072, ADR-0077, ADR-0085, ADR-0118, ADR-0185. No `wit/`, x-restact
 
 ADR-0199 refuses the `DELETE` of a marked anchor (`$policy` with `inherit: true`) while a stored descendant takes its
 policy from it. The delete walks the descendants and removes the anchor under the anchor's write lock. Without
-a lock on the anchor and a fresh index, two things let an object end up below a deleted anchor, with no policy, readable by anyone.
+a lock on the anchor and a fresh index, two things let an object end up below a deleted anchor, with no policy, outside
+the control its owner had set.
 
 - **The locks do not meet.** A creating write holds the new object's lock and not the anchor's. A creation that passed
   the anchor's `write` policy before the walk can store its object after the removal. Clearing a descendant's
@@ -33,7 +34,9 @@ loses to the delete gets.
 
 ## Decisions
 
-These apply on a host with `RESTACT_POLICY_INHERITANCE` on. With it off, nothing changes.
+D1 to D6 apply on a host with `RESTACT_POLICY_INHERITANCE` on. With it off, one case remains: a write that leaves an
+object below a folder whose deletion would then be refused by [ADR-0226](0226-new-objects-are-private.md) D5 holds that
+folder in the same way, with the same two passes and the same `409` `conflict`.
 
 **D1. Which writes hold the anchor.** A write is newly governed when, comparing the stored attributes before and after
 it, either the object ends without a `$policy` and was absent or had one before, or the object was a marked anchor before
@@ -120,7 +123,7 @@ the index file on the filesystem store (two for a buffered verb delete) and noth
   lock pool's connections.
 - **Check the anchor again just before storing, under the object's lock.** The delete can still fall between the check
   and the write.
-- **Store, verify, undo.** The object is public in between and its event has gone out.
+- **Store, verify, undo.** The object is outside the anchor's rule in between and its event has gone out.
 - **Make the check part of the store's write.** The delete's walk would have to join the same transaction, on three
   stores, two of which have none.
 - **Read the object before locking, then take both locks at once.** It adds a read to every update to save a pass on some
@@ -141,7 +144,7 @@ the index file on the filesystem store (two for a buffered verb delete) and noth
   below any page of the same workspace.
 - **A cap on the keys of one acquisition.** A refusal at commit, after the verb has run, that depends on what is stored.
 - **Store the object ungoverned when its anchor is gone,** as a request sent after the delete would. The order is
-  legitimate, but the caller asked to create inside a private tree and would get a public object.
+  legitimate, but the caller asked to create under the anchor's rule and would get an object outside it.
 - **Answer `503` `unavailable`.** Nothing failed, and the code invites a blind retry, which would then store the object
   ungoverned.
 - **Retry against the new anchor.** Unbounded while anchors change, and it stores the object under a policy the caller

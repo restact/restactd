@@ -271,7 +271,9 @@ async fn core_hook(w: &W, n: &str) {
     w.obj(&at, &mark).await;
     let src = probe_mark(&mark);
     w.must_deploy(&at, &format!("{c}/{{id}}:onCreate"), "kind=action", &src).await;
-    let r = w.req("PUT", &format!("/act/{c}/x"), Some(&ct), Some(json!({"v": "1"}))).await;
+    // Public read, so the hook runs for carol's write under alice's authority.
+    let body = json!({"v": "1", "$policy": {"read": ["public"]}});
+    let r = w.req("PUT", &format!("/act/{c}/x"), Some(&ct), Some(body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
     let seen = j(&w.text(&at, &mark, "seen").await);
     let st = w.store.as_ref();
