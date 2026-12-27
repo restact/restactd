@@ -93,6 +93,8 @@ pub(crate) struct FaultStore {
     fail_put_deployment: std::sync::atomic::AtomicBool,
     fail_put_attrs: Mutex<HashSet<String>>,
     lose_put_attrs: Mutex<Option<String>>,
+    refuse_put_attrs: Mutex<Option<String>>,
+    late_put_attrs: Mutex<Option<(String, Option<crate::store::Attrs>)>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
     fail_blob: Mutex<HashSet<String>>,
     fail_put_blob: Mutex<HashSet<String>>,
@@ -179,6 +181,8 @@ impl FaultStore {
             fail_put_deployment: std::sync::atomic::AtomicBool::new(false),
             fail_put_attrs: Mutex::new(HashSet::new()),
             lose_put_attrs: Mutex::new(None),
+            refuse_put_attrs: Mutex::new(None),
+            late_put_attrs: Mutex::new(None),
             force_probe_bound: std::sync::atomic::AtomicBool::new(false),
             fail_blob: Mutex::new(HashSet::new()),
             fail_put_blob: Mutex::new(HashSet::new()),
@@ -344,6 +348,20 @@ impl FaultStore {
     /// Arm: the NEXT `put_attrs(path)` is stored and still returns `Err`, as a write whose answer was lost does.
     pub(crate) fn lose_next_put_attrs(&self, path: &str) {
         *self.lose_put_attrs.lock().unwrap() = Some(path.to_string());
+    }
+    /// Arm: the store refuses the NEXT `put_attrs(path)` for its owner's quota.
+    pub(crate) fn refuse_next_put_attrs(&self, path: &str) {
+        *self.refuse_put_attrs.lock().unwrap() = Some(path.to_string());
+    }
+    /// Arm: the NEXT `put_attrs(path)` returns `Err` and lands only at [`land_late_put_attrs`](Self::land_late_put_attrs), as a
+    /// statement that outlives its connection does.
+    pub(crate) fn delay_next_put_attrs(&self, path: &str) {
+        *self.late_put_attrs.lock().unwrap() = Some((path.to_string(), None));
+    }
+    pub(crate) fn land_late_put_attrs(&self) {
+        let late = self.late_put_attrs.lock().unwrap().take();
+        let Some((path, Some(attrs))) = late else { panic!("no late write to land") };
+        self.inner.put_attrs(&path, &attrs).expect("the late write lands");
     }
     /// Arm: `probe_foreign_descendant` now answers `BoundReached` (the check limit).
     pub(crate) fn force_probe_bound(&self) {
@@ -794,6 +812,15 @@ impl Store for FaultStore {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
             return Err(io::Error::other("injected put_attrs failure"));
+        }
+        if self.refuse_put_attrs.lock().unwrap().take_if(|path| path == p).is_some() {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(crate::store::object_quota_error("the injected owner"));
+        }
+        if let Some((_, late @ None)) = self.late_put_attrs.lock().unwrap().as_mut().filter(|(path, _)| path == p) {
+            *late = Some(a.clone());
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected late put_attrs"));
         }
         Self::park_if(&self.park_put_attrs, |path| path == p);
         let lost = self.lose_put_attrs.lock().unwrap().take_if(|path| path == p).is_some();

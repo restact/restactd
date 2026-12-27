@@ -2066,6 +2066,16 @@ pub fn object_quota_refusal(e: &io::Error) -> Option<&ObjectQuotaRefusal> {
     e.get_ref().and_then(|inner| inner.downcast_ref::<ObjectQuotaRefusal>())
 }
 
+/// Whether a failed write certainly changed nothing and never will. After any other error it may still commit: the
+/// answer can be lost, and a statement goes on when its caller has stopped waiting.
+pub(crate) fn definitely_refused(e: &io::Error) -> bool {
+    #[cfg(feature = "postgres")]
+    if crate::pg::refused_by_the_database(e) {
+        return true;
+    }
+    object_quota_refusal(e).is_some()
+}
+
 pub(crate) fn object_quota_error(owner: &str) -> io::Error {
     io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: QuotaDimension::Objects })
 }

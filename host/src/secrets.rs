@@ -149,6 +149,10 @@ struct StoredSecret {
     value_b64: String,
 }
 
+/// The longest `value` a secret takes, in bytes. An answer of OpenBao is read up to 64 KiB and holds the value in base64, and
+/// the file backend reads every value for each use.
+pub(crate) const MAX_VALUE_BYTES: usize = 32 * 1024;
+
 /// The map's key for one version of a secret. A name never holds a `:`, so no two pairs share a key.
 fn map_key(key: &str, version: &str) -> String {
     format!("{key}:{version}")
@@ -169,8 +173,8 @@ fn zeroize_map(map: &mut SecretsMap) {
 /// The file backend (ADR-0087 D2): the default, and what dev + every CI leg use.
 /// Deterministic, credential-free, no daemon — every operation re-reads the whole
 /// map, mutates, and rewrites it atomically. A `Mutex` serializes read-modify-write
-/// cycles against in-process callers (the file itself has a single writer by
-/// design: one host process holds this backend).
+/// cycles against in-process callers, and a lock on a file beside it against other
+/// servers that share the file: without it each would write back what the other changed.
 #[derive(Debug)]
 pub struct FileSecretsBackend {
     path: PathBuf,
@@ -186,13 +190,55 @@ impl FileSecretsBackend {
     /// local user replace a correctly-permissioned 0600 file out from under it.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if !path.exists() {
-            let empty = SecretsMap::new();
-            let bytes = serde_json::to_vec(&empty).map_err(io::Error::other)?;
-            write_atomic_secure(&path, &bytes)?;
+        let backend = Self { path, lock: Mutex::new(()) };
+        if !backend.path.exists() {
+            let _lock = backend.lock_file()?;
+            // Another server may have made it, and stored in it, by the time the lock is held.
+            if !backend.path.exists() {
+                backend.write_map(&SecretsMap::new())?;
+            }
         }
-        check_secure_permissions(&path)?;
-        Ok(Self { path, lock: Mutex::new(()) })
+        check_secure_permissions(&backend.path)?;
+        Ok(backend)
+    }
+
+    /// Holds out every other server that shares the file until it is dropped. A file of its own, since the secrets file is
+    /// replaced by each write. A read takes no lock: the replacement is one rename.
+    fn lock_file(&self) -> io::Result<fs::File> {
+        let mut path = self.path.clone().into_os_string();
+        path.push(".lock");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// One change of the file: `change` says whether there is something to write back.
+    fn rewrite(&self, change: impl FnOnce(&mut SecretsMap) -> bool) -> io::Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.lock_file()?;
+        let mut map = self.read_map()?;
+        let result = if change(&mut map) { self.write_map(&map) } else { Ok(()) };
+        zeroize_map(&mut map);
+        result
+    }
+
+    /// Refuses a file that holds entries of an earlier version, whose keys name no version. No secret can use them, a write
+    /// would keep them for good, and the host that wrote them could not read the file after it.
+    fn refuse_earlier_entries(&self) -> io::Result<()> {
+        let mut map = self.read_map()?;
+        let earlier = map.keys().filter(|key| !key.contains(':')).count();
+        zeroize_map(&mut map);
+        if earlier == 0 {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "it holds {earlier} entries of an earlier version of restactd, which no secret can use now. Keep the file for a \
+             rollback, set RESTACT_SECRETS_URL to a new file, and create each secret again with PUT /secrets/<name>"
+        )))
     }
 
     fn read_map(&self) -> io::Result<SecretsMap> {
@@ -228,12 +274,10 @@ impl FileSecretsBackend {
 
 impl SecretsBackend for FileSecretsBackend {
     fn put(&self, key: &str, version: &str, value: &[u8]) -> io::Result<()> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = self.read_map()?;
-        map.insert(map_key(key, version), StoredSecret { value_b64: base64_encode(value) });
-        let result = self.write_map(&map);
-        zeroize_map(&mut map);
-        result
+        self.rewrite(|map| {
+            map.insert(map_key(key, version), StoredSecret { value_b64: base64_encode(value) });
+            true
+        })
     }
 
     fn delete(&self, key: &str, version: &str) -> io::Result<()> {
@@ -242,17 +286,15 @@ impl SecretsBackend for FileSecretsBackend {
 
     /// One rewrite of the file for all of them.
     fn purge(&self, values: &[(String, String)]) -> io::Result<()> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = self.read_map()?;
-        let before = map.len();
-        for (key, version) in values {
-            if let Some(mut gone) = map.remove(&map_key(key, version)) {
-                gone.value_b64.zeroize();
+        self.rewrite(|map| {
+            let before = map.len();
+            for (key, version) in values {
+                if let Some(mut gone) = map.remove(&map_key(key, version)) {
+                    gone.value_b64.zeroize();
+                }
             }
-        }
-        let result = if map.len() == before { Ok(()) } else { self.write_map(&map) };
-        zeroize_map(&mut map);
-        result
+            map.len() != before
+        })
     }
 
     fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -446,8 +488,12 @@ pub(crate) fn built_in_configured() -> bool {
 /// The variable of an earlier version, which made object paths into secrets. Ignored, it would leave those paths ordinary
 /// objects, where a value written the old way would be stored and shown.
 const RETIRED_MOUNT: &str =
-    "RESTACT_SECRETS_MOUNT is no longer used: secrets are at /secrets/<name> wherever RESTACT_SECRETS_URL \
-                             is set. Unset it, and create each secret again with PUT /secrets/<name>";
+    "RESTACT_SECRETS_MOUNT is no longer used, so unset it. The server's own secrets, kept where RESTACT_SECRETS_URL is \
+     set, are at /secrets/<name>: create each one again with PUT /secrets/<name>";
+
+const FILE_ON_POSTGRES: &str =
+    "warning: RESTACT_SECRETS_URL names a file and RESTACT_DATABASE_URL is set: a secret stored through one server is \
+     found by another only if both use the same file. Use OpenBao for more than one server";
 
 /// Select + boot-verify the secrets backend from `RESTACT_SECRETS_URL` (ADR-0087 D3). `None` means the feature does not
 /// exist. Every other outcome either returns a backend that has already passed its fail-fast `ping()`, or is FATAL: emits
@@ -472,12 +518,15 @@ pub(crate) fn open_secrets_backend_from_env() -> Result<Option<Arc<dyn SecretsBa
                     return Err(BootError::refused(format!("cannot open RESTACT_SECRETS_URL={path}: {e}")));
                 }
             };
-            if let Err(e) = backend.ping() {
+            if let Err(e) = backend.ping().and_then(|()| backend.refuse_earlier_entries()) {
                 tracing::error!(
                     target: crate::telemetry::facade::TARGET_SECRETS,
                     "fatal: RESTACT_SECRETS_URL secrets file failed its boot check: {e}"
                 );
                 return Err(BootError::refused(format!("RESTACT_SECRETS_URL secrets file failed its boot check: {e}")));
+            }
+            if env_opt("RESTACT_DATABASE_URL").is_some() {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_SECRETS, "{FILE_ON_POSTGRES}");
             }
             println!("secrets: file backend at {path}");
             Ok(Some(Arc::new(backend)))
@@ -737,14 +786,33 @@ pub(crate) mod conformance {
     /// unique key so they can all run against ONE shared, stateful backend
     /// instance without interfering with each other.
     pub(crate) fn run(backend: &dyn SecretsBackend) {
-        put_meta_delete_round_trip(backend);
-        version_monotonicity_across_rotation(backend);
-        delete_then_meta_is_absent(backend);
-        resolve_returns_last_put_bytes(backend);
+        any_bytes_up_to_the_largest_value_come_back(backend);
+        a_repeated_put_of_a_version_keeps_the_last_bytes(backend);
         delete_of_absent_key_is_idempotent(backend);
         a_value_is_kept_by_name_and_version(backend);
         a_purge_removes_what_it_names_and_no_more(backend);
         ping_succeeds_on_a_healthy_backend(backend);
+    }
+
+    fn any_bytes_up_to_the_largest_value_come_back(backend: &dyn SecretsBackend) {
+        let key = "conformance/bytes";
+        let largest = vec![0xff; crate::secrets::MAX_VALUE_BYTES];
+        for (version, value) in [("aa", &b""[..]), ("bb", "a\0é\n\"".as_bytes()), ("cc", &largest)] {
+            backend.put(key, version, value).unwrap();
+            let kept = backend.resolve(key, version).unwrap().expect("the value was just stored");
+            assert!(kept[..] == *value, "{} bytes went in and {} came back", value.len(), kept.len());
+            backend.delete(key, version).unwrap();
+            assert!(backend.resolve(key, version).unwrap().is_none(), "version {version} is deleted");
+        }
+    }
+
+    fn a_repeated_put_of_a_version_keeps_the_last_bytes(backend: &dyn SecretsBackend) {
+        let key = "conformance/repeated";
+        for value in [&b"first"[..], b"second"] {
+            backend.put(key, "aa", value).unwrap();
+        }
+        assert_eq!(&backend.resolve(key, "aa").unwrap().unwrap()[..], b"second");
+        backend.delete(key, "aa").unwrap();
     }
 
     fn a_value_is_kept_by_name_and_version(backend: &dyn SecretsBackend) {
@@ -886,20 +954,43 @@ mod tests {
         conformance::run(&backend);
     }
 
-    /// A file an earlier version wrote opens, its values are out of reach, and it keeps them (ADR-0087).
+    /// The boot refuses a file of an earlier version with the count of its entries and nothing they hold, and leaves it as it
+    /// was. A missing file, and one without entries, start.
     #[test]
-    fn a_file_of_an_earlier_version_opens_and_its_values_serve_nothing() {
+    fn a_file_of_an_earlier_version_is_refused_and_left_as_it_was() {
         let (_dir, path) = scratch_path();
-        let old = r#"{"ws/1/secrets/key":{"version":3,"created_at_unix":1,"updated_at_unix":2,"value_b64":"b2xk"}}"#;
+        FileSecretsBackend::open(&path).unwrap().refuse_earlier_entries().expect("a missing file is created");
+        FileSecretsBackend::open(&path).unwrap().refuse_earlier_entries().expect("a file without entries");
+        let entry = |version: u32| serde_json::json!({"version": version, "created_at_unix": 1, "updated_at_unix": 2, "value_b64": "b2xk"});
+        let old = serde_json::json!({"ws/1/secrets/key": entry(3), "ws/1/secrets/other": entry(1)}).to_string();
         write_atomic_secure(&path, old.as_bytes()).unwrap();
-        let backend = FileSecretsBackend::open(&path).unwrap();
-        backend.ping().unwrap();
-        for version in ["3", "", "1"] {
-            assert!(backend.resolve("ws/1/secrets/key", version).unwrap().is_none(), "version {version:?}");
+        let said = FileSecretsBackend::open(&path).unwrap().refuse_earlier_entries().unwrap_err().to_string();
+        assert!(said.contains("holds 2 entries") && said.contains("to a new file"), "{said}");
+        assert!(!said.contains("ws/1") && !said.contains("b2xk"), "{said}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), old, "the refused start changed the file");
+    }
+
+    /// Two servers that share one file lose no write and bring no deleted value back. Each backend has a `Mutex` of its own, as
+    /// two processes do.
+    #[test]
+    fn servers_that_share_the_file_do_not_undo_each_other() {
+        let (_dir, path) = scratch_path();
+        let writer = |name: &'static str| {
+            let backend = FileSecretsBackend::open(&path).unwrap();
+            std::thread::spawn(move || {
+                for n in 0..40 {
+                    backend.put(name, &format!("{n}"), b"v").unwrap();
+                    if n > 0 {
+                        backend.delete(name, &format!("{}", n - 1)).unwrap();
+                    }
+                }
+            })
+        };
+        for running in [writer("a"), writer("b")] {
+            running.join().unwrap();
         }
-        backend.put("ws/1/secrets/key", "aa", b"new").unwrap();
-        backend.delete("ws/1/secrets/key", "aa").unwrap();
-        assert!(fs::read_to_string(&path).unwrap().contains("b2xk"), "nothing removes the old value by itself");
+        let held: Vec<String> = FileSecretsBackend::open(&path).unwrap().read_map().unwrap().into_keys().collect();
+        assert_eq!(held, ["a:39", "b:39"]);
     }
 
     // --- D3 selection matrix (pure decision, no process::exit) ---
