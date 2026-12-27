@@ -1102,17 +1102,17 @@ S((info[4][0], port), H).serve_forever()
   ORIGIN_PID=$!
   sleep 0.5
   start_ws RESTACT_EGRESS_ALLOW="localhost:$port" RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
-    RESTACT_SECRETS_URL="file:$sec/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || { kill "$ORIGIN_PID" 2>/dev/null; ORIGIN_PID=; rm -rf "$sec"; return; }
+    RESTACT_SECRETS_URL="file:$sec/secrets.json" || { kill "$ORIGIN_PID" 2>/dev/null; ORIGIN_PID=; rm -rf "$sec"; return; }
   local who ah n
   for who in alice:1 bob:2; do
     ah="Authorization: Bearer $(mint "${who%%:*}")"; n="${who##*:}"
     put_obj "$ah" "ws/$n/budget/state" '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]},"totals":"{\"periodStart\":\"0\",\"nextLedgerSeq\":\"1\"}"}'
     # Both connectors use alice's one secret: a secret another owner cannot read would refuse the call before the scope gate is reached.
     if [ "$n" = 1 ]; then
-      curl -gs -o /dev/null -H "$ah" -X POST -H "$JA" -d '{"value":"sk-test-0123456789-abcdef"}' "$B/act/ws/1/secrets/key:seal"
-      curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"connectors":"[\"ws/1/connectors/llm\",\"ws/2/connectors/llm\"]"}' "$B/act/ws/1/secrets/key"
+      req -H "$ah" -X PUT -H "$JA" -d '{"value":"sk-test-0123456789-abcdef","connectors":["ws/1/connectors/llm","ws/2/connectors/llm"]}' "$B/secrets/ws/1/key"
+      [ "$ST" = 201 ] || bad "[$p] setup: PUT /secrets/ws/1/key: $ST $BODY"
     fi
-    req -H "$ah" -X PUT -H "$JA" -d "{\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]},\"kind\":\"llm\",\"provider\":\"anthropic-messages/v1\",\"destination\":\"{\\\"host\\\":\\\"localhost\\\",\\\"port\\\":\\\"$port\\\",\\\"tls\\\":\\\"required\\\"}\",\"secretRefs\":\"[\\\"ws/1/secrets/key\\\"]\",\"models\":\"{\\\"default\\\":\\\"m\\\",\\\"allowed\\\":[\\\"m\\\"]}\",\"budget\":\"ws/$n/budget\"}" "$B/act/ws/$n/connectors/llm"
+    req -H "$ah" -X PUT -H "$JA" -d "{\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]},\"kind\":\"llm\",\"provider\":\"anthropic-messages/v1\",\"destination\":\"{\\\"host\\\":\\\"localhost\\\",\\\"port\\\":\\\"$port\\\",\\\"tls\\\":\\\"required\\\"}\",\"secretRefs\":\"[\\\"ws/1/key\\\"]\",\"models\":\"{\\\"default\\\":\\\"m\\\",\\\"allowed\\\":[\\\"m\\\"]}\",\"budget\":\"ws/$n/budget\"}" "$B/act/ws/$n/connectors/llm"
     case "$ST" in 20?) ok "[$p] the connector ws/$n/connectors/llm exists" ;; *) bad "[$p] connector ws/$n/connectors/llm: $ST $BODY" ;; esac
   done
   dep js "$BH" "$P-llm:act" action 'function invoke(i){ var r = llm.complete({connector: i, messages: [{role: "user", content: "hi"}]}); return String(r.text); }' '&llm=allow'
@@ -1366,157 +1366,88 @@ PY
   nbody "[$p] ... and is hidden from discovery" "\"$run\"" "$B/.well-known/restact"
 }
 
-# ---- the server's seal verb under composition -------------------------------------------------------
-# No composed frame may execute it, whatever the declaration or the authority it runs with (ADR-0087).
-# seal_cell <label> <name> <declared call> <extra deploy query> <composer input>
-seal_cell() {
-  dep js "$AH" "seal$2$1:act" action "$COMPOSER" "&calls=$3$4"
-  act "$AH" "seal$2$1:act" "$5"; want_forbidden "[$1] a composed seal ($2)"
-}
-seal_cells() { # <label> [KEY=VAL...]
-  local p="$1"; shift
-  if [ "$HAVE_JS" != 1 ]; then echo "  (skip) [$p] composed seal cells need $JS_RUNNER"; return; fi
-  local sec="$RUN_DIR/seal-$p.json" leaf="sm/1/secrets/key:seal" input before
-  printf '{}' >"$sec"; chmod 600 "$sec"
-  start_ws RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}' "$@" || return 1
-  dep js "$AH" "sealok$p:act" action 'function invoke(i){ return "leaf-ran"; }'
-  dep js "$AH" "sealctl$p:act" action "$COMPOSER" "&calls=sealok$p:act"
-  act "$AH" "sealctl$p:act" "sealok$p:act x"; want_status "[$p] control: a composed call runs" 200
-  seal_req "$AH" "sm/1/secrets/key" '{"value":"sk-test-0123456789-abcdef"}'; want_status "[$p] control: the reference is sealed" 200
-  before="$(cat "$sec")"
-  input="$leaf {\"value\":\"sk-composed-0123456789\"}"
-  seal_cell "$p" exact "$leaf" "" "$input"
-  seal_cell "$p" star '*:seal' "" "$input"
-  seal_cell "$p" owner "$leaf" '&runs_as=owner' "$input"
-  seal_cell "$p" starowner '*:seal' '&runs_as=owner' "$input"
-  [ "$(cat "$sec")" = "$before" ] && ok "[$p] no composed seal reached the secrets backend" || bad "[$p] a composed seal changed the secrets backend"
-}
-
-# ---- the server's seal verb over HTTP ----------------------------------------------------------------
-# seal_req <auth-header> <object path> <JSON body> [curl args...]
-seal_req() { local ah="$1" path="$2" input="$3"; shift 3; req -H "$ah" "$@" -X POST -H "$JA" -d "$input" "$B/act/$path:seal"; }
-sealed_version() { printf '%s' "$BODY" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'; }
+# ---- secrets over HTTP (ADR-0087) -------------------------------------------------------------------
+# secret_put <auth-header> <name> <JSON body> [curl args...]
+secret_put() { local ah="$1" name="$2" input="$3"; shift 3; req -H "$ah" "$@" -X PUT -H "$JA" -d "$input" "$B/secrets/$name"; }
+version_of() { printf '%s' "$BODY" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'; }
+etag_of() { tr -d '\r' <"$HDR" | sed -n 's/^[Ee][Tt][Aa][Gg]: *//p'; }
 want_412() {
   case "$ST:$BODY" in 412:*'"restact_code":"precondition-failed"'*) ok "$1 -> 412 precondition-failed" ;; *) bad "$1: wanted 412 precondition-failed, got $ST $BODY" ;; esac
 }
 # in_files <needle> <file or dir...>: the fixed string occurs, raw or base64 (how a backend or store may hold bytes).
 in_files() { local needle="$1"; shift; grep -rqF -e "$needle" -e "$(printf '%s' "$needle" | openssl base64 -A)" "$@" 2>/dev/null; }
-secret_seal_cells() { # <label> [KEY=VAL...]
+# audits <op> <name> <outcome>: how many audit lines of the log say so.
+audits() { grep -cE "^secrets-audit: op=$1 path=$2 principal=alice outcome=$3 ts=[0-9]+$" "$LOG"; }
+secret_cells() { # <label> [KEY=VAL...]
   local p="$1"; shift
-  local sec="$RUN_DIR/seal-http-$p.json" obj="sm/1/secrets/s" v1 v2 v3 before i k="sk-test-canary-$p"
+  local sec="$RUN_DIR/secrets-$p.json" name="sm/1/s" v1 v2 v3 e1 e2 before i k="sk-test-canary-$p"
   printf '{}' >"$sec"; chmod 600 "$sec"
-  start_ws RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}' RESTACT_LOG=trace RESTACT_ACCESS_LOG=1 "$@" || return 1
-  seal_req "$AH" "$obj" "{\"value\":\"$k-1\"}"; want_status "[$p] seal creates" 200; v1="$(sealed_version)"
-  seal_req "$AH" "$obj" "{\"value\":\"$k-2\"}"; want_status "[$p] seal rotates" 200; v2="$(sealed_version)"
-  [ -n "$v1" ] && [ -n "$v2" ] && [ "$v1" != "$v2" ] && ok "[$p] each seal answers a new version ($v1, $v2)" || bad "[$p] versions: '$v1' then '$v2'"
+  start_ws RESTACT_SECRETS_URL="file:$sec" RESTACT_LOG=trace RESTACT_ACCESS_LOG=1 "$@" || return 1
+  secret_put "$AH" "$name" "{\"value\":\"$k-1\"}"; want_status "[$p] a PUT creates a secret" 201; v1="$(version_of)"; e1="$(etag_of)"
+  secret_put "$AH" "$name" "{\"value\":\"$k-2\"}"; want_status "[$p] a PUT of a value rotates it" 200; v2="$(version_of)"; e2="$(etag_of)"
+  [ -n "$v1" ] && [ -n "$v2" ] && [ "$v1" != "$v2" ] && ok "[$p] each value gets a new version ($v1, $v2)" || bad "[$p] versions: '$v1' then '$v2'"
+  [ -n "$e1" ] && [ -n "$e2" ] && [ "$e1" != "$e2" ] && ok "[$p] ...and a new ETag" || bad "[$p] ETags: '$e1' then '$e2'"
   before="$(cat "$sec")"
-  seal_req "$AH" "$obj" "{\"value\":\"$k-3\",\"ifVersion\":\"$v1\"}"; want_412 "[$p] a stale ifVersion"
-  seal_req "$AH" "$obj" "{\"value\":\"$k-3\",\"ifVersion\":\"0\"}"; want_412 "[$p] ifVersion 0 on a set value"
-  [ "$(cat "$sec")" = "$before" ] && ok "[$p] a mismatch forwards nothing" || bad "[$p] a mismatched seal changed the backend"
-  seal_req "$AH" "$obj" "{\"value\":\"$k-4\",\"ifVersion\":\"$v2\"}"; want_status "[$p] a matching ifVersion" 200; v3="$(sealed_version)"
-  seal_req "$AH" "sm/1/secrets/zero" "{\"value\":\"$k-5\",\"ifVersion\":\"0\"}"; want_status "[$p] ifVersion 0 on an absent path" 200
+  secret_put "$AH" "$name" "{\"value\":\"$k-3\"}" -H "If-Match: $e1"; want_412 "[$p] a stale If-Match"
+  secret_put "$AH" "$name" "{\"value\":\"$k-3\"}" -H 'If-None-Match: *'; want_412 "[$p] If-None-Match: * on a stored secret"
+  [ "$(cat "$sec")" = "$before" ] && ok "[$p] a failed precondition sends nothing to the backend" || bad "[$p] a refused PUT changed the backend"
+  secret_put "$AH" "$name" "{\"value\":\"$k-4\"}" -H "If-Match: $e2"; want_status "[$p] a matching If-Match" 200; v3="$(version_of)"
+  secret_put "$AH" "sm/1/zero" "{\"value\":\"$k-5\"}" -H 'If-None-Match: *'; want_status "[$p] If-None-Match: * at a free name" 201
 
   before="$(cat "$sec")"
   i="{\"value\":\"$k-6\"}"
-  seal_req "$AH" "$obj" "$i" -H 'Idempotency-Key: seal-1'; want_400 "[$p] seal with Idempotency-Key"
-  seal_req "$AH" "$obj" "$i" -H 'Prefer: respond-async'; want_400 "[$p] seal asking for an asynchronous answer"
-  seal_req "$AH" "$obj" "$i" -H 'If-Match: *'; want_400 "[$p] seal with If-Match"
-  seal_req "$AH" "$obj" "$i" -H 'If-None-Match: *'; want_400 "[$p] seal with If-None-Match"
-  req -H "$AH" -X POST -H "$JA" -d "$i" "$B/act/$obj:seal?ifVersion=$v3"; want_400 "[$p] seal with a query parameter"
-  req -H "$AH" -X PUT -H "$JA" -d "{\"value\":\"$k-7\"}" "$B/act/$obj"; want_400 "[$p] PUT of value"
-  case "$BODY" in *':seal'*) ok "[$p] ...the refusal names the seal verb" ;; *) bad "[$p] the PUT refusal does not name :seal: $BODY" ;; esac
-  req -H "$AH" -X PUT -H "$JA" -d '{"value":null}' "$B/act/$obj"; want_400 "[$p] PUT of a null value"
+  secret_put "$AH" "$name" "$i" -H "$FIELD: none"; want_400 "[$p] a PUT with $FIELD"
+  req -H "$AH" -X PUT -H "$JA" -d "$i" "$B/secrets/$name?version=$v3"; want_400 "[$p] a PUT with a query parameter"
+  secret_put "$AH" "$name" "{\"value\":\"$k-6\",\"ifVersion\":\"$v3\"}"; want_400 "[$p] an unknown member"
+  secret_put "$AH" "$name" '{"value":null}'; want_400 "[$p] a null value"
+  secret_put "$AH" "$name:seal" "$i"; want_400 "[$p] a verb name after a secret"
+  req -H "$AH" -X PUT -H 'Content-Type: application/octet-stream' -d "$k-6" "$B/secrets/$name"; want_status "[$p] a PUT of bytes" 415
+  req -H "$AH" -X POST -H "$JA" -d "$i" "$B/secrets/$name"; want_status "[$p] a POST" 405
   [ "$(cat "$sec")" = "$before" ] && ok "[$p] no refused request reached the backend" || bad "[$p] a refused request changed the backend"
-  req -H "$AH" -X PUT -H "$JA" -d '{"label":"x"}' "$B/act/$obj"; want_2xx "[$p] control: a metadata PUT on the mount"
-  seal_req "$AH" "$obj" "{\"value\":\"$k-8\",\"ifVersion\":\"$v3\"}"; want_status "[$p] refused requests and a metadata PUT leave the version" 200
-  get_lacks "[$p] GET shows no value" "$AH" "$obj" "$k"
+  secret_put "$AH" "$name" '{"connectors":["sm/1/connectors/c"]}'; want_status "[$p] control: a PUT of a list" 200
+  [ "$(version_of)" = "$v3" ] && ok "[$p] refused requests and a PUT of a list leave the version" || bad "[$p] the version was $v3, now $BODY"
+  # The two fields have no effect here: each PUT runs, in the request, and a repeat runs again.
+  secret_put "$AH" "$name" "{\"value\":\"$k-7\"}" -H 'Idempotency-Key: put-1' -H 'Prefer: respond-async'; want_status "[$p] a PUT with Idempotency-Key and Prefer" 200; v1="$(version_of)"
+  secret_put "$AH" "$name" "{\"value\":\"$k-8\"}" -H 'Idempotency-Key: put-1' -H 'Prefer: respond-async'; want_status "[$p] ...and another with the same key" 200; v2="$(version_of)"
+  [ -n "$v2" ] && [ "$v1" != "$v2" ] && ok "[$p] ...ran as well" || bad "[$p] the second PUT did not run: '$v1' then '$v2'"
+  req -H "$AH" "$B/secrets/$name"; want_status "[$p] a GET" 200
+  case "$BODY" in *"$k"*|*'"value"'*) bad "[$p] the GET shows a value: $BODY" ;; *) ok "[$p] the GET shows no value" ;; esac
+  [ "$(audits create "$name" ok)" = 1 ] && [ "$(audits rotate "$name" ok)" = 4 ] && [ "$(audits update "$name" ok)" = 1 ] && [ "$(audits get "$name" ok)" = 1 ] \
+    && ok "[$p] each request wrote one audit line" || bad "[$p] audit lines: $(grep '^secrets-audit:' "$LOG")"
+
+  # Names are paths, and a secret, a longer name and an object at either path are four different things.
+  put_obj "$AH" "$name" '{"note":"twin"}'; put_obj "$AH" "$name/deep" '{"note":"twin-deep"}'
+  secret_put "$AH" "$name/deep" "{\"value\":\"$k-9\"}"; want_status "[$p] a secret below another's name" 201
+  req -H "$AH" -X DELETE "$B/secrets/$name"; want_status "[$p] a DELETE" 204
+  req -H "$AH" "$B/secrets/$name"; want_status "[$p] ...and the secret is gone" 404
+  req -H "$AH" "$B/secrets/$name/deep"; want_status "[$p] ...the one below it stays" 200
+  get_has "[$p] ...and so does the object at its path" "$AH" "$name" '"note":"twin"'
+  in_files "$k-8" "$sec" && bad "[$p] the deleted secret's value is still in the backend file" || ok "[$p] the deleted secret's value left the backend file"
 
   # The controls show the search can find a canary where the value would leak; an empty log or store fails them.
   curl -gs -o /dev/null -H "$AH" "$B/act/sm/1/log-control-$p"
   put_obj "$AH" "sm/1/plain/control" "{\"note\":\"data-control-$p\"}"
   in_files "log-control-$p" "$LOG" && ok "[$p] control: the search finds a request in the log" || bad "[$p] control: the log does not show a request, so it proves nothing"
   in_files "data-control-$p" "$DATA" && ok "[$p] control: the search finds a stored value in the data directory" || bad "[$p] control: the data directory search found nothing"
-  in_files "$k-8" "$sec" && ok "[$p] control: the search finds the sealed value in the backend file" || bad "[$p] control: the backend file does not hold the sealed value"
-  for i in 1 2 3 4 5 6 7 8; do
+  in_files "$k-9" "$sec" && ok "[$p] control: the search finds the stored value in the backend file" || bad "[$p] control: the backend file does not hold the value"
+  for i in 1 2 3 4 5 6 7 8 9; do
     in_files "$k-$i" "$LOG" && bad "[$p] canary $i is in the host log" || ok "[$p] canary $i is not in the host log"
     in_files "$k-$i" "$DATA" && bad "[$p] canary $i is in the data directory" || ok "[$p] canary $i is not in the data directory"
   done
 }
 
-# ---- the seal name off the mount ----------------------------------------------------------------------
-# While a mount is set `seal` is reserved at every path (ADR-0087): off the mount it is 404, whatever is stored.
-want_not_found() {
-  case "$ST:$BODY" in 404:*'"restact_code":"not-found"'*) ok "$1 -> 404 not-found" ;; *) bad "$1: wanted 404 not-found, got $ST $BODY" ;; esac
-}
-seal_off_mount_cells() { # <label> [KEY=VAL...]
+# `seal` is an ordinary verb name, called and composed, also where secrets are in service.
+seal_name_cells() { # <label> [KEY=VAL...]
   local p="$1"; shift
-  if [ "$HAVE_JS" != 1 ]; then echo "  (skip) [$p] seal off the mount cells need $JS_RUNNER"; return; fi
-  local sec="$RUN_DIR/seal-off-$p.json" k="sk-test-offmount-$p" path what n=0
-  local stored="sm/1/notes/stored" none="sm/1/none/x"
+  if [ "$HAVE_JS" != 1 ]; then echo "  (skip) [$p] the seal name cells need $JS_RUNNER"; return; fi
+  local sec="$RUN_DIR/seal-name-$p.json" stored="sm/1/notes/stored"
   printf '{}' >"$sec"; chmod 600 "$sec"
-  start_ws "$@" || return 1
+  start_ws RESTACT_SECRETS_URL="file:$sec" "$@" || return 1
   dep js "$AH" "$stored:seal" action 'function invoke(i){ return "stored-ran"; }'
-  act "$AH" "$stored:seal" x; want_status "[$p] control: with no mount the stored seal runs" 200
-  boot_same "${WS_ENV[@]}" RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}' RESTACT_LOG=trace "$@" || return 1
-  for path in "$stored" "$none"; do
-    n=$((n + 1)); what=stored; [ "$path" = "$none" ] && what="nothing stored"
-    seal_req "$AH" "$path" "{\"value\":\"$k-$n\"}" -H "Idempotency-Key: \"off-$p-$n\"" -H 'Prefer: respond-async'
-    want_not_found "[$p] a call off the mount with both fields ($what)"
-    req -H "$AH" "$B/act/$path:seal?value=$k-$n"; want_not_found "[$p] GET off the mount ($what)"
-    in_files "$k-$n" "$LOG" && bad "[$p] the off-mount value is in the host log ($what)" || ok "[$p] the off-mount value is not in the host log ($what)"
-    in_files "$k-$n" "$DATA" && bad "[$p] the off-mount value is in the data directory ($what)" || ok "[$p] the off-mount value is not in the data directory ($what)"
-    dep js "$AH" "sealoff$p$n:act" action "$COMPOSER" "&calls=$path:seal"
-    act "$AH" "sealoff$p$n:act" "$path:seal x"; want_not_found "[$p] a composed call off the mount ($what)"
-  done
-  [ "$(cat "$sec")" = '{}' ] && ok "[$p] nothing off the mount reached the secrets backend" || bad "[$p] the secrets backend changed"
-}
-
-# ---- nothing is written below a secrets mount path ----------------------------------------------------
-BELOW_TEXT="an object cannot be written below a secrets mount path; a secret's name has no '/', and its value is sent to the 'seal' verb"
-want_below() { # <label> [status]: 400 from the data plane; a verb that does not handle the refusal answers 422
-  if [ "${2:-400}" = 400 ]; then want_400 "$1"; else
-    case "$ST:$BODY" in "$2":*'"restact_code":"invalid-input"'*) ok "$1 -> $2 invalid-input" ;; *) bad "$1: wanted $2 invalid-input, got $ST $BODY" ;; esac
-  fi
-  case "$BODY" in *"$BELOW_TEXT"*) ok "$1: the refusal says why" ;; *) bad "$1: not the refusal: $BODY" ;; esac
-}
-below_slot_cells() { # <label> [KEY=VAL...]
-  local p="$1"; shift
-  local sec="$RUN_DIR/below-$p.json" deep="sm/1/secrets/s/deep" k="sk-test-below-$p"
-  local mount=(RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}')
-  printf '{}' >"$sec"; chmod 600 "$sec"
-  # Stored before the mount is configured, so the second boot is one over data already below a slot.
-  start_ws "$@" || return 1
-  put_obj "$AH" "$deep" '{"note":"already-here","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
-  boot_same "${WS_ENV[@]}" "${mount[@]}" RESTACT_LOG=trace RESTACT_ACCESS_LOG=1 "$@" || return 1
-  get_has "[$p] an object already below a slot is read" "$AH" "$deep" "already-here"
-
-  req -H "$AH" -X PUT -H "$JA" -d "{\"value\":\"$k-1\"}" "$B/act/$deep"; want_below "[$p] PUT of value below a slot"
-  req -H "$AH" -X PUT -H "$JA" -d "{\"token\":\"$k-2\"}" "$B/act/sm/1/secrets/s/new"; want_below "[$p] PUT of another member at an absent path"
-  req -H "$AH" -X PUT -H 'Content-Type: application/octet-stream' -d "$k-3" "$B/act/$deep"; want_below "[$p] binary PUT below a slot"
-  req -H "$AH" -X PUT -H "$JA" -d "{\"token\":\"$k-4\"}" "$B/act/sm/1/secrets/s%2Fenc"; want_below "[$p] an encoded slash in the name"
-  # The values go in as call input: a verb's source is stored, so one written into it would always be found.
-  if [ "$HAVE_JS" = 1 ]; then
-    dep js "$AH" "below$p/{id}:at" action "function invoke(i){ obj.setAt('sm/1/secrets/s/verb', 'token', i); return 'wrote'; }"
-    act "$AH" "below$p/1:at" "$k-5"; want_below "[$p] a verb's set-at below a slot" 422
-    dep js "$AH" "sm/1/secrets/s/{id}:own" action "function invoke(i){ obj.set('token', i); return 'wrote'; }"
-    act "$AH" "$deep:own" "$k-6"; want_below "[$p] a verb's bound set below a slot" 422
-    get_lacks "[$p] neither verb changed the object" "$AH" "$deep" '"token"'
-  else
-    echo "  (skip) [$p] the verb cells need $JS_RUNNER"
-  fi
-  req -H "$AH" -X PUT -H "$JA" -d '{"label":"x"}' "$B/act/sm/1/secrets/s"; want_2xx "[$p] control: a slot's own members are written"
-
-  put_obj "$AH" "sm/1/plain/below" "{\"note\":\"data-control-$p\"}"
-  curl -gs -o /dev/null -H "$AH" "$B/act/sm/1/log-control-$p"
-  in_files "log-control-$p" "$LOG" && ok "[$p] control: the search finds a request in the log" || bad "[$p] control: the log does not show a request"
-  in_files "data-control-$p" "$DATA" && ok "[$p] control: the search finds a stored value" || bad "[$p] control: the data directory search found nothing"
-  for i in 1 2 3 4 5 6; do
-    in_files "$k-$i" "$LOG" && bad "[$p] refused value $i is in the host log" || ok "[$p] refused value $i is not in the host log"
-    in_files "$k-$i" "$DATA" && bad "[$p] refused value $i is in the data directory" || ok "[$p] refused value $i is not in the data directory"
-  done
-
-  code "[$p] an object already below a slot is deleted" 204 -X DELETE -H "$AH" "$B/act/$deep"
-  code "[$p] ...and is gone" 404 -H "$AH" "$B/act/$deep"
+  act "$AH" "$stored:seal" x; want_status "[$p] a deployed verb named seal runs" 200
+  dep js "$AH" "sealname$p:act" action "$COMPOSER" "&calls=$stored:seal"
+  act "$AH" "sealname$p:act" "$stored:seal x"; want_status "[$p] ...and composed" 200
+  act "$AH" "sm/1/none/x:seal" x; want_status "[$p] where nobody deployed one it is absent" 404
 }
 
 # ---- PUT <verb>/code --------------------------------------------------------------------------------
@@ -1635,20 +1566,13 @@ start_ws RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process && ws_f
 say "Write scope, typed connector refused before anything is sent"
 ws_connector_cells inproc
 
-say "The seal verb over HTTP"
-secret_seal_cells inproc
-secret_seal_cells isolation RESTACT_ISOLATION=process
+say "Secrets over HTTP"
+secret_cells inproc
+secret_cells isolation RESTACT_ISOLATION=process
 
-below_slot_cells inproc
-below_slot_cells isolation RESTACT_ISOLATION=process
-
-say "Composed seal is refused"
-seal_cells inproc
-seal_cells isolation RESTACT_ISOLATION=process
-
-say "The seal name off the mount"
-seal_off_mount_cells inproc
-seal_off_mount_cells isolation RESTACT_ISOLATION=process
+say "The verb name seal"
+seal_name_cells inproc
+seal_name_cells isolation RESTACT_ISOLATION=process
 
 policy_graph_cells inproc
 policy_graph_cells isolation RESTACT_ISOLATION=process
