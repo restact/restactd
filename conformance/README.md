@@ -130,8 +130,8 @@ Both formats use the same exit codes and stderr. Only the table supports
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
   server that holds it for more than 10 seconds fails. Both hold a run open with a JavaScript verb and skip
   without that tier. With no `RESTACT_CONFORMANCE_TOKEN`, `OPT/IDEM-IN-FLIGHT` skips when the server ignores
-  the anonymous caller's key. The webhook check also needs `RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH` and
-  `RESTACT_CONFORMANCE_WEBHOOK_OWNER`.
+  the anonymous caller's key. The webhook check also needs `secrets-management`, to store
+  its key, and `RESTACT_CONFORMANCE_WEBHOOK_OWNER`.
 - **`SHOULD`:** a compute limit in a deterministic
   unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no per-verb compute
   limit answers the setup's `fuel` declaration with `501`, and the setup deploys that fixture
@@ -150,8 +150,8 @@ Both formats use the same exit codes and stderr. Only the table supports
   discovery-advertised OpenAPI document (`service.openapi` + `GET /openapi.json`, `openapi-document`).
   Four rules of their own: `PUT`, `PATCH` and `DELETE` at a verb's address are refused and run nothing
   (`CORE/METH-09`); a prefix longer than a server's path limit lists and queries nothing without a refusal
-  (`OPT/OBJLIST-PREFIX-02`, `OPT/OBJQUERY-PREFIX-02`); a secret reference's `connectors` and `verifiers` come
-  only from what it stores (`OPT/SECRETS-LISTS-*`, with `RESTACT_CONFORMANCE_SECRETS_PATH`); and an MCP result of
+  (`OPT/OBJLIST-PREFIX-02`, `OPT/OBJQUERY-PREFIX-02`); a secret's `connectors` and `verifiers` come
+  only from what it stores (`OPT/SECRETS-LISTS-*`); and an MCP result of
   a verb that declares no media type is text, not structured content (`OPT/MCP-RESULT-UNDECLARED`).
   Also covered: delegated tokens and client actors (`AUTHZ/DELEG-*`); verb subscriptions
   (`AUTHZ/SUBREG-*`, `AUTHZ/SUBDELIVER-*`); the admin plane (`OPT/ADMIN-*`: re-own, reset, checkpoint);
@@ -251,8 +251,8 @@ shows 0 ms. The output is unchanged when the variable is unset or has any other 
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `OPT/DELETE-REFUSE-CASCADE`, `AUTHZ/FRESHKEY-*`,
 `AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/CASCADE-PARITY`, `AUTHZ/CASCADE-REFUSE-PARITY`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
-description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip), `OPT/VERB-SCHEMAS-02` (refusals) and `OPT/VERB-SCHEMAS-03` (the portable floor), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
-secrets mount for the delegated `seal` checks (`AUTHZ/DELEG-SECRET-*`) and the `OPT/SECRETS-*` checks (the `seal` verb, the `PUT` refusal and the owner-only birth policy).
+description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip), `OPT/VERB-SCHEMAS-02` (refusals) and `OPT/VERB-SCHEMAS-03` (the portable floor), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. The secrets items are `OPT/SECRETS-*` and
+`AUTHZ/DELEG-SECRET-VALUE`, gated on `secrets-management`; `OPT/SECRETS-ABSENT` runs on a server without it.
 
 ## Status
 

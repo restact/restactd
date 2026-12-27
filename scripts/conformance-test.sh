@@ -407,10 +407,11 @@ if [ -n "$ALICE" ] && leg strict; then
   strict_leg "process-isolation worker" 1 ""
 fi
 
-# Webhook verification (HTTP Verbs extension) and the secrets mount. The other legs boot no secrets mount, so these
-# checks cannot run there. This leg boots one, on each backend, runs only them and the discovery check that lists the schemes,
+# Webhook verification (HTTP Verbs extension) and the secrets at /secrets. The other legs boot no secrets backend, so these
+# checks cannot run there: those legs check that nothing is at /secrets (OPT/SECRETS-ABSENT). This leg boots one, on each
+# executor, runs only them and the discovery check that lists the schemes,
 # and REQUIRES the token: a host that does not advertise `webhook-verification` fails the leg instead of skipping,
-# and so does a check that skips for want of the mount. Needs the tokens (openssl) and the http-probe fixture.
+# and so does a check that skips for want of the backend. Needs the tokens (openssl) and the http-probe fixture.
 webhook_leg() {
   local label="$1" iso="$2" out sec data
   say "Webhook verification ($label)"
@@ -420,22 +421,25 @@ webhook_leg() {
   start_host "webhook $label" \
     env RESTACT_MCP=1 RESTACT_VERB_HTTP_HANDLERS=on RESTACT_WEBHOOK_VERIFICATION=on RESTACT_OBJECT_BINDING=implicit \
     RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DATA_DIR="$data/store" ${iso:+RESTACT_ISOLATION=process} \
-    RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_SECRETS_URL="file:$sec" RESTACT_POLICY_INHERITANCE=1 \
     ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
   RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS,AUTHZ/DELEG-SECRET' RESTACT_CONFORMANCE_NO_SETUP=1 \
-    RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH=ws/1/secrets RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
-    RESTACT_CONFORMANCE_SECRETS_PATH=ws/1/secrets/conf-birth \
-    CONF_REQUIRE=webhook-verification conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
+    RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
+    CONF_REQUIRE=webhook-verification,secrets-management,object-policy-inheritance,ancestor-creation-guard,inherited-matcher conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
-  for id in OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-SEAL OPT/SECRETS-SEAL-IFVERSION OPT/SECRETS-SEAL-REFUSALS \
-      OPT/SECRETS-SEAL-DISCOVERY OPT/SECRETS-SEAL-OFF-MOUNT OPT/SECRETS-SEAL-DEPLOY OPT/SECRETS-PUT-VALUE \
-      OPT/SECRETS-SEAL-FACET OPT/SECRETS-SEAL-COMPOSE OPT/SECRETS-SEAL-QUERY OPT/SECRETS-SEAL-REGISTRATION \
-      OPT/SECRETS-LISTS-CONNECTORS OPT/SECRETS-LISTS-VERIFIERS \
-      AUTHZ/DELEG-SECRET-VALUE AUTHZ/DELEG-SECRET-FACET AUTHZ/DELEG-SECRET-COMPOSE; do
+  for id in OPT/SECRETS-CRUD OPT/SECRETS-MERGE OPT/SECRETS-REFUSED-BODY OPT/SECRETS-NAMES OPT/SECRETS-METHODS \
+      OPT/SECRETS-QUERY OPT/SECRETS-WSCOPE OPT/SECRETS-SYNC OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-POLICY-FORMS \
+      OPT/SECRETS-CREATE-AUTHORITY OPT/SECRETS-LATER-ANCHOR OPT/SECRETS-OBJECT-APART OPT/SECRETS-PRECONDITION \
+      OPT/SECRETS-PRECONDITION-NONREADER OPT/SECRETS-HIDDEN OPT/SECRETS-CREDENTIALS OPT/SECRETS-SUBTOKEN \
+      OPT/SECRETS-LIST OPT/SECRETS-UNLISTED OPT/SECRETS-FACET OPT/SECRETS-CODE OPT/SECRETS-NO-HOOK \
+      OPT/SECRETS-LISTS-CONNECTORS OPT/SECRETS-LISTS-VERIFIERS OPT/SECRETS-BIND-WEBHOOK OPT/SECRETS-INHERITED-USE \
+      OPT/SECRETS-VALUE-HIDDEN \
+      AUTHZ/DELEG-SECRET-VALUE; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
   done
+  if grep -E '^ +PASS (OPT/SECRETS|AUTHZ/DELEG-SECRET)[^ ]* .*not advertised' "$out"; then echo "FAIL ($label webhook): a secrets check left a part out for want of a feature"; RC=1; fi
   if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 6 ]; then echo "FAIL ($label webhook): all six OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
   grep -E '^(fatal|error)' "$out" || true
   rm -f "$out"
