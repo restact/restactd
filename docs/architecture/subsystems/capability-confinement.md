@@ -21,6 +21,7 @@ sources:
   - path: spec/decisions/0044-runs-as-owner.md
   - path: spec/decisions/0196-lent-authority-runs-only-owner-written-code.md
   - path: spec/decisions/0197-lent-authority-reaches-only-owners-its-lender-chose.md
+  - path: spec/decisions/0227-an-operator-decides-whose-code-runs-with-a-callers-authority.md
   - path: spec/decisions/0046-atomic-invocation-consistency.md
   - path: scripts/spike-smoke.sh
   - path: scripts/auth-test.sh
@@ -36,6 +37,8 @@ The threat model is **untrusted, possibly malicious uploads** (ADR-0003). A verb
 capabilities and the object/verb policy. The one deliberate exception is `?runs_as=owner`
 (ADR-0044), which switches to the owner's subject-only principal (`registrant_principal` in
 `host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller. That narrows C1 for what the switched frame composes: a frame whose authority is lent (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription firing) runs a verb that does not switch itself only when `DeployedVerb.code_writer` shows its owner wrote the current code with a full-authority credential (ADR-0196; the check is in `invoke_core_resolved`, before the switch). Before that writer check, a lent frame refuses a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`CallerCtx.pinned_owner`, read from `DeploymentRecord.call_owners` when the calling verb was written, or from `RegistrationRecord.target_owner` for a firing's root), so a `*:` pattern or a shadowing definition never runs a stranger's code on lent authority (ADR-0197).
+
+`RESTACT_TRUSTED_AUTHORS` (ADR-0227) limits, for every frame, whose code may run with the principal's authority. After the two lent-authority checks and before the switch, `invoke_core_resolved` asks `trusted_author_admits` (`host/src/policy.rs`), which reads only the principal and the verb's `AuthorFacts` (owner, code writer, grants, `runs_as=owner`, native). A refusal is `403 forbidden` with one fixed detail; a hook's root is exempt. Unset, every verb is admitted. An isolation worker reads the same variable, and a value it cannot use trusts nobody (`trusted_authors_or_nobody`).
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
 `get-at`/`remove-at` resolve through `ExecCtx::bound_read_allowed` (the object's gate, asked before `get` searches for an inherited value), `buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
@@ -78,6 +81,10 @@ property ACLs and `$policy`. Verb policy also has `readers:<path>`, so a verb-po
 admits, refuses or could not tell (`policy::Decision`): the last is a store read that failed, is never an
 admission, and is answered `503` when no other matcher admits. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
+
+**A verb changes no member list (ADR-0042).** A `prop:` property may hold a list of names. Where the object's own
+`$policy` names it, `host/src/wasm_exec/member_list.rs` refuses every verb-tier write or removal, at the call and again
+under the object's lock at commit; the data plane, seeds and the host's own rows do not meet the check.
 
 **The publish list (ADR-0223).** The `event` grant does not say on which topics a verb may publish. The `publish`
 list of the `$policy` that governs the topic's object does, and `RESTACT_EVENT_PUBLISH_DEFAULT` where it has none.

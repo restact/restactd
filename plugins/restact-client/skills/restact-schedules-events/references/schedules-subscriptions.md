@@ -59,7 +59,8 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   absent and unreadable; create the object first). A topic you can read but your subject-only
   registrant cannot (readable only via a role/group/scope/claim matcher) is `403`. Every delivery
   re-checks read access; a refused delivery is skipped, never retried, and not visible to you.
-  An `onDelete` is checked against the read policy the object had when it was deleted.
+  An `onDelete` is checked against the read policy the object had when it was deleted. Where that policy names a
+  `prop:` list of more than about 1,000 names, nobody receives the `onDelete`.
   A busy host can answer the create `503` + `Retry-After: 1`; nothing was
   registered, so retry. Without `Retry-After` the outcome is unknown: list your subscriptions first, after the same wait.
 - Servers enforce a minimum gap between two firings of one subscription — a

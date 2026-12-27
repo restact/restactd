@@ -650,6 +650,125 @@ fn the_missing_kind_check_skips_without_the_reference_profile() {
     assert_skip_names(&run(&srv, KIND), KIND, "verb-reference-deployment");
 }
 
+// ---- OPT/DEPLOY-LANGUAGE -----------------------------------------------------------------------
+
+const LANGUAGE: &str = "OPT/DEPLOY-LANGUAGE";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Untyped {
+    Compliant,
+    /// Reads `lang` alone and takes its absence as a component.
+    IgnoresContentType,
+    DefaultsToWasm,
+    DeploysThenRefuses,
+    WrongStatus,
+    WrongCode,
+}
+
+fn language_server(mode: Untyped, languages: &'static [&'static str], log: Log) -> stub::Stub {
+    let verbs: Mutex<BTreeMap<String, String>> = Mutex::default();
+    serve(move |req: &Req| {
+        note(&log, req);
+        let mut verbs = verbs.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            let mut doc = features_doc(DEPLOY_FEATURES, verbs.keys().map(|r| entry(r, "function")).collect());
+            doc["service"]["acceptedSourceLanguages"] = json!(languages);
+            return Reply::json(200, doc);
+        }
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            let route = req.query("verb").unwrap_or_default();
+            let typed = req.header("content-type").map(String::from).filter(|_| mode != Untyped::IgnoresContentType);
+            let wasm = || {
+                matches!(mode, Untyped::IgnoresContentType | Untyped::DefaultsToWasm).then(|| "application/wasm".into())
+            };
+            let Some(lang) = req.query("lang").or(typed).or_else(wasm) else {
+                if mode == Untyped::DeploysThenRefuses {
+                    verbs.insert(route, "application/wasm".into());
+                }
+                let status = if mode == Untyped::WrongStatus { 400 } else { 415 };
+                let code = if mode == Untyped::WrongCode { "invalid-input" } else { "unsupported-language" };
+                return problem(status, code, "the upload names no source language");
+            };
+            if !languages.contains(&lang.as_str()) {
+                return problem(415, "unsupported-language", "no runtime for this language");
+            }
+            if lang == "application/wasm" && req.body.starts_with(b"function") {
+                return problem(400, "invalid-component", "not a component");
+            }
+            verbs.insert(route, lang);
+            return Reply::empty(201);
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        if let ("DELETE", Some(route)) = (req.method.as_str(), path.strip_suffix("/code")) {
+            return if verbs.remove(route).is_some() { Reply::empty(204) } else { not_found() };
+        }
+        match verbs.get(&path).map(String::as_str) {
+            Some("text/javascript") => Reply::json(200, json!("typed")),
+            Some(_) => Reply::json(200, json!(2)),
+            None => not_found(),
+        }
+    })
+}
+
+const WASM_AND_JS: &[&str] = &["application/wasm", "text/javascript"];
+
+#[test]
+fn language_stubs_differ_only_in_the_fault() {
+    let (wasm, js) = (&[("content-type", "application/wasm")][..], &[("content-type", "text/javascript")][..]);
+    let steps: &[Step] = &[
+        ("POST", "/act/modules?verb=a:wasm&kind=function", wasm, "bytes"),
+        ("GET", "/act/a:wasm", &[], ""),
+        ("POST", "/act/modules?verb=a:js&kind=function", js, "function invoke(i){}"),
+        ("GET", "/act/a:js", &[], ""),
+        ("POST", "/act/modules?verb=a:none&kind=function", &[], "bytes"),
+        ("GET", "/act/a:none", &[], ""),
+    ];
+    for (mode, want) in [
+        (Untyped::Compliant, vec![]),
+        (Untyped::IgnoresContentType, vec![2, 3, 4, 5]),
+        (Untyped::DefaultsToWasm, vec![4, 5]),
+        (Untyped::DeploysThenRefuses, vec![5]),
+        (Untyped::WrongStatus, vec![4]),
+        (Untyped::WrongCode, vec![4]),
+    ] {
+        let good = language_server(Untyped::Compliant, WASM_AND_JS, Log::default());
+        let other = language_server(mode, WASM_AND_JS, Log::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn an_upload_whose_content_type_names_the_language_passes() {
+    for (languages, script) in [(WASM_AND_JS, true), (&WASM_AND_JS[..1], false)] {
+        let log = Log::default();
+        let srv = language_server(Untyped::Compliant, languages, log.clone());
+        let rep = run(&srv, LANGUAGE);
+        assert_eq!(rep.tag(LANGUAGE), "PASS", "{}", rep.dump());
+        assert_eq!(logged(&log, "POST", ":js&kind="), script, "{languages:?}: {:?}", log.lock().unwrap());
+        assert!(!logged(&log, "POST", "lang="), "the check sends no lang: {:?}", log.lock().unwrap());
+    }
+}
+
+#[test]
+fn a_server_that_mishandles_a_missing_lang_fails_and_is_cleaned_up() {
+    for (mode, words) in [
+        (Untyped::IgnoresContentType, &["text/javascript without lang"][..]),
+        (Untyped::DefaultsToWasm, &["neither lang nor"]),
+        (Untyped::DeploysThenRefuses, &["still deployed"]),
+        (Untyped::WrongStatus, &["400"]),
+        (Untyped::WrongCode, &["invalid-input"]),
+    ] {
+        let log = Log::default();
+        let srv = language_server(mode, WASM_AND_JS, log.clone());
+        assert_fail_naming(&run(&srv, LANGUAGE), LANGUAGE, words, &format!("{mode:?}"));
+        let lines = log.lock().unwrap();
+        for leg in [":wasm/code", ":js/code", ":none/code"] {
+            let removed = lines.iter().any(|l| l.starts_with("DELETE /act/conflang") && l.ends_with(leg));
+            assert!(removed, "{mode:?}: no cleanup of {leg}: {lines:?}");
+        }
+    }
+}
+
 // ---- OPT/PROPDEF-01: the non-inherit member ----------------------------------------------------
 
 const PROPDEF: &str = "OPT/PROPDEF-01";

@@ -2074,6 +2074,9 @@ impl Executor for ConflictExec {
     fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> {
         self.inner.advertised_features()
     }
+    fn trusted_authors(&self) -> Option<&crate::policy::TrustedAuthors> {
+        self.inner.trusted_authors()
+    }
     fn replace_code(
         &self,
         route: &str,

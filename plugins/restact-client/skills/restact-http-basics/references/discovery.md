@@ -27,7 +27,8 @@ advertises.
 }
 ```
 
-Discovery lists only the verbs the caller may read or invoke (or owns), so two
+Discovery lists only the verbs the caller may read or invoke (or owns), without
+those the operator's `RESTACT_TRUSTED_AUTHORS` would refuse to them, so two
 callers can see different lists; a bad credential gets `401`. Responses vary on
 the identity headers. With `verb-owned-by-caller`, each entry carries `ownedByCaller`
 (beside `route` and `verb`, never inside `verb`): `true` when the caller owns the
@@ -75,7 +76,7 @@ owner-only, `403` for others).
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
 | `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |
-| `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy` |
+| `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy`: one name, or a list of names |
 | `readers-matchers` | `readers:<path>` in verb policy — whoever may read that object, checked live (ADR-0108) |
 | `compose-patterns` | wildcard `*:<verb>` entries in `?calls=` |
 | `verb-not-deployed` | a route that resolves to no verb answers `404 verb-not-deployed`; a verb that ran never passes that code up (its caller gets `not-found`) |

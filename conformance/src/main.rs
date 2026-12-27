@@ -5612,7 +5612,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let fpath = "/act/modules?verb=confrmfn/%7Bid%7D:rm&kind=function&lang=text/javascript&wall_ms=30000";
             deploy_replaced(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(src))?)?;
             stored(&c.send("PUT", "/act/confrmfn/1", j, Some(br#"{"a":"1","b":"2"}"#))?)?;
-            let f = c.send_get_content("/act/confrmfn/1:rm", &[], b"rm b")?;
+            let f = c.send("GET", &qin("/act/confrmfn/1:rm", "rm b"), &[], None)?;
             status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
             let keep = c.send("GET", "/act/confrmfn/1", &[], None)?;
             status(&keep, 200)?;
@@ -5724,8 +5724,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let j = &[("content-type", "application/json")];
             stored(&c.send("PUT", "/act/confdelfn/1", j, Some(br#"{"a":"1"}"#))?)?;
             stored(&c.send("PUT", "/act/confdelfn/2", j, Some(br#"{"a":"1"}"#))?)?;
-            for body in ["del", "at confdelfn/2"] {
-                let f = c.send_get_content("/act/confdelfn/1:del", &[], body.as_bytes())?;
+            for input in ["del", "at confdelfn/2"] {
+                let f = c.send("GET", &qin("/act/confdelfn/1:del", input), &[], None)?;
                 status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
             }
             for o in ["1", "2"] {
@@ -10367,6 +10367,47 @@ fn deploy_kind_required(c: &Client, ns: &str) -> Result<(), String> {
     Ok(())
 }
 
+const NO_LANGUAGE: &str = "When both are absent, the server MUST refuse the upload with `415` (`unsupported-language`)";
+
+/// Core "The reference upload": without `lang` the `Content-Type` declares the source language, and an upload with
+/// neither deploys nothing.
+fn deploy_language_check(c: &Client) -> Result<(), String> {
+    let ns = format!("conflang{}", run_uid());
+    let outcome = deploy_language(c, &ns);
+    // `none` is held only by a server that wrongly accepted the deploy.
+    let made = ["wasm", "js", "none"].map(|v| format!("/act/{ns}:{v}/code"));
+    remove_fixtures(c, &[], &made.each_ref().map(String::as_str));
+    outcome
+}
+
+fn deploy_language(c: &Client, ns: &str) -> Result<(), String> {
+    let wc = fixture("RESTACT_FIX_WC")?;
+    let upload = |verb: &str, headers: &[(&str, &str)], body: &[u8]| {
+        c.send("POST", &format!("/act/modules?verb={ns}:{verb}&kind=function&wall_ms=30000"), headers, Some(body))
+    };
+    let call = |verb: &str| c.send("GET", &qin(&format!("/act/{ns}:{verb}"), "one two"), &[], None);
+
+    let wasm = upload("wasm", &[("content-type", "application/wasm")], &wc)?;
+    deploy_replaced(&wasm).map_err(|e| format!("a component sent as application/wasm without lang: {e}"))?;
+
+    let discovery = c.send("GET", "/.well-known/restact", &[], None)?;
+    let languages = json_of(&discovery)["service"]["acceptedSourceLanguages"].clone();
+    if languages.as_array().is_some_and(|a| a.iter().any(|l| l == "text/javascript")) {
+        let source = br#"function invoke(i){ return "typed"; }"#;
+        let js = upload("js", &[("content-type", "text/javascript")], source)?;
+        deploy_replaced(&js).map_err(|e| format!("a script sent as text/javascript without lang: {e}"))?;
+        let got = call("js")?;
+        status(&got, 200)
+            .and_then(|_| contains(&got.body, "typed"))
+            .map_err(|e| format!("the script deployed by its Content-Type does not run: {e}"))?;
+    }
+
+    let none = upload("none", &[], &wc)?;
+    vnd_problem(&none, 415, "unsupported-language")
+        .map_err(|e| format!("an upload with neither lang nor a Content-Type: \"{NO_LANGUAGE}\"; {e}"))?;
+    status(&call("none")?, 404).map_err(|e| format!("an upload refused for its language still deployed the verb: {e}"))
+}
+
 /// Core "Grammar": on the verb-property plane `%7Bid%7D` names a definition pattern's wildcard. Only a write tells
 /// the two readings apart, since an object named `{id}` resolves through the wildcard under either.
 fn wildcard_property_write_check(c: &Client) -> Result<(), String> {
@@ -10947,6 +10988,7 @@ fn draft_rule_checks(r: &mut Runner) {
     use Level::{Must, Optional};
     r.run("OPT/DEPLOY-UNKNOWN-PARAM", Optional("verb-reference-deployment"), unknown_deploy_parameter_check);
     r.run("OPT/DEPLOY-KIND-REQUIRED", Optional("verb-reference-deployment"), deploy_kind_required_check);
+    r.run("OPT/DEPLOY-LANGUAGE", Optional("verb-reference-deployment"), deploy_language_check);
     if gate(r, "OPT/WILDCARD-PROP-01", "code-management")
         && gate(r, "OPT/WILDCARD-PROP-01", "verb-reference-deployment")
     {
@@ -13467,6 +13509,48 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // Again with `for` declared: a declared name is no more a verb-policy matcher than an unknown one.
         policy_refused()
     });
+
+    // A `prop:` property may hold a list of subjects, which a verb cannot change (ADR-0042). The verb
+    // leg needs a JavaScript tier and the object capability.
+    if gate(r, "ACL/PROP-MATCHER-LIST", "object-policy") {
+        let verb_leg = r.features.contains("source-languages") && r.features.contains("object-data-access");
+        r.run("ACL/PROP-MATCHER-LIST", Level::Optional("prop-matchers"), |c| {
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let (ag, bg) = ([("authorization", ah.as_str())], [("authorization", bh.as_str())]);
+            let path = format!("/act/confml/{}", run_uid());
+            let seed = br#"{"members":["bob",7],"note":"listed-note","$policy":{"read":["owner","prop:members"],"write":["owner","prop:members"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &path, &aj, Some(seed))?)?;
+            let listed = c.send("GET", &path, &bg, None)?;
+            status(&listed, 200).and_then(|_| contains(&listed.body, "listed-note"))?;
+            stored(&c.send("PUT", &path, &bj, Some(br#"{"members":["bob",7],"note":"listed-note","by":"bob"}"#))?)?;
+            if verb_leg {
+                let src: &[u8] = br#"function invoke(i){ try { obj.set("members", ["mallory"]); return "wrote"; } catch(e) { return String(e && e.message); } }"#;
+                let ht = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+                deploy_replaced(&c.send(
+                    "POST",
+                    "/act/modules?verb=confml/%7Bid%7D:edit&kind=action&lang=text/javascript&wall_ms=30000",
+                    &ht,
+                    Some(src),
+                )?)?;
+                // The refusal reaches the script, or ends the call.
+                let got = c.send("POST", &format!("{path}:edit"), &ag, Some(b"x"))?;
+                contains(&got.body, "forbidden")?;
+                let after = c.send("GET", &path, &ag, None)?;
+                status(&after, 200)?;
+                let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+                if v["members"] != serde_json::json!(["bob", 7]) {
+                    return Err(format!("a verb changed a member list: {}", after.body));
+                }
+            }
+            stored(&c.send("PUT", &path, &aj, Some(br#"{"members":["carol"]}"#))?)?;
+            let removed = c.send("GET", &path, &bg, None)?;
+            if removed.status == 200 {
+                return Err("a name removed from the list still reads".to_string());
+            }
+            Ok(())
+        });
+    }
 
     let has_js = r.features.contains("source-languages");
 
@@ -18134,7 +18218,7 @@ fn chk_set_subject(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -
     let froute = format!("{of}/%7Bid%7D:claim");
     ident_deploy(c, ah, &froute, "function", "&exec=public&object=allow", py, src)?;
     put(&of, "1")?;
-    let f = c.anonymous().send_get_content(&format!("/act/{of}/1:claim"), &[("authorization", bh)], b"sv")?;
+    let f = c.anonymous().send("GET", &qin(&format!("/act/{of}/1:claim"), "sv"), &[("authorization", bh)], None)?;
     status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
     if get(ah, &of, "1")?.contains("\"for\"") {
         return Err("a function's refused set-subject must write nothing".into());
@@ -18612,8 +18696,10 @@ mod tests {
         assert!(e.contains("GET with content"), "{e}");
         let ok = c.send("GET", "/act/x:f", &[], Some(b"")).err().unwrap_or_default();
         assert!(!ok.contains("GET with content"), "{ok}");
-        let allowed = c.send_get_content("/act/x:f", &[], b"in").err().unwrap_or_default();
-        assert!(allowed.starts_with("transport"), "{allowed}");
+        let alone = c.send_get_content("/act/x:f", &[], b"in").err().unwrap_or_default();
+        assert!(alone.contains("content alone"), "{alone}");
+        let both = c.send_get_content("/act/x:f?input=a", &[], b"in").err().unwrap_or_default();
+        assert!(both.starts_with("transport"), "{both}");
 
         assert_eq!(quiet_window_secs(10), 16);
         assert_eq!(quiet_window_secs(2), 8);

@@ -483,19 +483,31 @@ fn execute_refusal(state: &AppState, target: &str, registrant: &Principal, noun:
     if decision == crate::policy::Decision::Unknown {
         return Err(crate::http_util::invoke_error_to_problem(noun, crate::wasm_exec::undecided_error()));
     }
-    match policy.filter(|_| decision.admits()) {
-        Some(p) => Ok(p.owner),
-        None => Err(problem(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            format!(
-                "the registrant's attenuated authority (subject only) may not execute \
-                 '{target}'; each firing runs with that authority, so this registration \
-                 would never fire"
-            ),
-            noun,
-        )),
+    let owner = match policy.filter(|_| decision.admits()) {
+        Some(p) => p.owner,
+        None => {
+            return Err(problem(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                format!(
+                    "the registrant's attenuated authority (subject only) may not execute \
+                     '{target}'; each firing runs with that authority, so this registration \
+                     would never fire"
+                ),
+                noun,
+            ))
+        }
+    };
+    // A firing meets the trusted-authors rule too (ADR-0227), so a target it refuses is refused here.
+    let runs = state.exec.verb_info(target).is_none_or(|vi| {
+        crate::policy::trusted_author_admits(state.exec.trusted_authors(), registrant, &vi.author_facts())
+    });
+    if !runs {
+        let detail = "the target's code was saved neither by you nor by an author this server trusts, so this \
+                      registration would never fire";
+        return Err(problem(StatusCode::FORBIDDEN, "forbidden", detail.to_string(), noun));
     }
+    Ok(owner)
 }
 
 impl RegState {

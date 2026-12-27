@@ -49,7 +49,7 @@ sequenceDiagram
 8. Policy. `invoke_core` checks the verb's execute policy (`policy.rs`) for the principal. Anonymous callers who fail get `401`, named callers `403`. A verb deployed to run as its owner switches principal after this check.
 9. Instantiation. The verb's component, compiled once and cached by `compile_cache.rs`, is instantiated with a fresh store carrying fuel, an epoch deadline and a memory limiter. Script verbs instantiate the shared runner and pass it the stored source with the input.
 10. Capabilities. While the verb runs, each host call goes through the linked interfaces. `object.get` consults `store.rs` through the same read rules as the data plane. `compose.invoke` re-enters `invoke_core` for the callee with the shared budget. A function's attempt to write returns `403`.
-11. Response. Output bytes return to `invoke_op`. For a function it computes an `ETag`, honours `If-None-Match` with `304`, and adds `Cache-Control: private, no-cache` and `Vary: Authorization`. Errors are mapped to RFC 9457 problem documents by `http_util.rs`.
+11. Response. Output bytes return to `invoke_op`. For a function it computes a weak `ETag`, honours `If-None-Match` with `304`, and adds `Cache-Control: private, no-cache` and `Vary: Authorization`. Errors are mapped to RFC 9457 problem documents by `http_util.rs`.
 
 ## An action call, step by step
 

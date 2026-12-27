@@ -52,9 +52,7 @@ pub(crate) struct UploadParams {
     fuel: Option<u64>,
     mem_mb: Option<usize>,
     wall_ms: Option<u64>,
-    /// Source language the verb was authored in (MIME; ADR-0010). The compiled
-    /// wasm is uploaded either way; this records provenance (e.g.
-    /// `text/javascript` for a JS source verb). Default `application/wasm`.
+    /// The body's source language, a media type (ADR-0010). Absent, the `Content-Type` declares it.
     lang: Option<String>,
     /// Execution authority (ADR-0044): `caller` (default — runs-as-caller) or
     /// `owner` (setuid-style: the verb executes with its OWNER's authority; the
@@ -1593,7 +1591,13 @@ async fn upload_module_inner(
             return r.into_upload_response();
         }
     }
-    let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
+    let content_type = content_media(&headers);
+    let Some(source_media_type) = p.lang.as_deref().or(content_type.as_deref()) else {
+        let detail = "the upload names no source language: send its Content-Type (application/wasm for a component) \
+                      or the lang parameter"
+            .to_string();
+        return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported-language", detail, &p.verb);
+    };
     // Runs-as-owner (ADR-0044): an explicit setuid-style opt-in by the uploader
     // (who IS the owner at deploy). Only the two canonical tokens are accepted.
     let runs_as_owner = match p.runs_as.as_deref() {
@@ -2059,13 +2063,15 @@ async fn upload_module_inner(
     };
     match result {
         Ok((info, advisory, extras)) => {
+            let mut warnings = extras.warnings;
+            warnings.extend(untrusted_author_warning(&state, &p.verb));
             let created = CreatedVerb {
                 verb: &p.verb,
                 kind,
                 info,
                 grants: extras.grants,
                 http: extras.http,
-                warnings: extras.warnings,
+                warnings,
                 stated_grants,
                 overriding: false,
                 llm_offered,
@@ -2112,6 +2118,24 @@ struct CreatedVerb<'a> {
     source_len: usize,
     stated_fuel: Option<u64>,
     effective_fuel: u64,
+}
+
+/// The `warnings` entry for a stored verb that this server refuses to run as a signed-in caller other than its owner,
+/// or as any, when somebody else saved the code (ADR-0227 D7).
+fn untrusted_author_warning(state: &AppState, route: &str) -> Option<String> {
+    let trusted = state.exec.trusted_authors()?;
+    let verb = state.exec.verb_info(route)?;
+    if !verb.refused_to_others(trusted) {
+        return None;
+    }
+    let text = if verb.code_writer == crate::registry::CodeWriter::NotOwner {
+        "this verb runs with its caller's authority, and this server refuses that for every signed-in caller, the \
+         verb's owner included, because its owner did not save this code; its owner must save it again"
+    } else {
+        "this verb runs with its caller's authority, and this server refuses that for signed-in callers other than you; \
+         deploy it with runs_as=owner, or without object, compose, event and llm"
+    };
+    Some(text.to_string())
 }
 
 /// The `201` for a created definition: its body, `Location` and `Restact-Warning`.
@@ -2689,10 +2713,14 @@ fn code_write_target(state: &AppState, route: &str) -> Result<CodeTarget, Respon
 }
 
 /// The source language a `PUT :verb/code` body is in; `None` for a component (ADR-0010).
-fn code_source_media(headers: &HeaderMap) -> Option<&str> {
-    let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
-    let media = ct.split(';').next().unwrap_or(ct).trim();
-    (!(media.is_empty() || media == "application/wasm")).then_some(media)
+fn code_source_media(headers: &HeaderMap) -> Option<String> {
+    content_media(headers).filter(|media| media != "application/wasm")
+}
+
+/// The base media type of a request's `Content-Type`; `None` when absent or blank.
+fn content_media(headers: &HeaderMap) -> Option<String> {
+    let media = crate::http_util::media_base(header_str(headers, CONTENT_TYPE)?);
+    (!media.is_empty()).then_some(media)
 }
 
 /// What an override takes from its caller.
@@ -2784,7 +2812,7 @@ fn save_override(
         },
     }
     let media = code_source_media(headers);
-    let copy = override_write(state, principal, media, via);
+    let copy = override_write(state, principal, media.as_deref(), via);
     let saved = {
         let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
         state.exec.commit_override(from, &copy, body, hint)
@@ -2800,13 +2828,13 @@ fn save_override(
         info: saved.info,
         grants: saved.grants,
         http: saved.http,
-        warnings: Vec::new(),
+        warnings: untrusted_author_warning(state, route).into_iter().collect(),
         stated_grants: Default::default(),
         overriding: true,
         llm_offered: WriteRules::from_state(state).llm_offered(),
         runs_as_owner: false,
         produces: saved.produces.as_deref(),
-        language: media,
+        language: media.as_deref(),
         source_len: body.len(),
         stated_fuel: None,
         effective_fuel: saved.fuel,
@@ -3026,9 +3054,9 @@ fn replace_hint(
         let media = code_source_media(headers);
         return match code_write_gate(state, route, principal, headers)? {
             CodeTarget::Override(from) => {
-                state.exec.prepare_override(&from, &override_write(state, principal, media, None), body)
+                state.exec.prepare_override(&from, &override_write(state, principal, media.as_deref(), None), body)
             }
-            _ => state.exec.prepare_replace(route, body, media),
+            _ => state.exec.prepare_replace(route, body, media.as_deref()),
         };
     }
     let policy = state.exec.verb_policy(route)?;
@@ -3342,7 +3370,7 @@ fn property_op_locked(
             // (`server/dispatch.rs`, taken before the verb lock like POST /act/modules).
             let put_result = {
                 let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
-                match media {
+                match media.as_deref() {
                     None => state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint),
                     Some(media) => {
                         state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
