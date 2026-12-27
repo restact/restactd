@@ -1634,7 +1634,8 @@ async fn webhook_pipeline(
         let (state, decl, route, owner) = (state.clone(), decl.clone(), route.to_string(), owner.to_string());
         run_blocking_read(read_permit, move || {
             v::check_reference(state.secrets_mount.as_deref(), &decl, &route, &owner, |r| {
-                state.exec.object_get_for_use(r, &crate::wasm_exec::registrant_principal(&owner))
+                let read = state.exec.object_get_for_use(r, &crate::wasm_exec::registrant_principal(&owner))?;
+                Ok::<_, InvokeError>(read.map(|(record, _)| record))
             })
         })
         .await

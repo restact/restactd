@@ -550,16 +550,13 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError>;
 
-    /// [`Self::object_get_checked`] for a secret reference a call is about to use: a reader whom only `inherited`
-    /// admits gets nothing (ADR-0062).
+    /// [`Self::object_get_withheld`] for a connector or secret reference a call is about to use: a reader whom only
+    /// `inherited` admits gets nothing (ADR-0094 D3).
     fn object_get_for_use(
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
-        let record = self.object_get_checked(object_path, principal)?;
-        Ok(if record.is_some() && self.object_read_grants_use(object_path, principal)? { record } else { None })
-    }
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>, InvokeError>;
 
     /// [`Self::object_get_checked`] that also names the members with a value `principal` may not read, so a host-side
     /// reader never takes a withheld member as an absent one.
@@ -821,15 +818,6 @@ pub(crate) trait Executor: Send + Sync {
     /// executor answers it in-process (the `object_directly_readable_checked`
     /// precedent).
     fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
-
-    /// Whether `principal`, who reads the connector or secret reference at `object_path`, may use it: not when only
-    /// `inherited` in its `read` list admits them (ADR-0094 D3). Host-internal, like
-    /// [`Self::object_own_policy_raw`].
-    fn object_read_grants_use(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> std::result::Result<bool, InvokeError>;
 
     /// Delete a bare object's stored data (`DELETE /act/<obj>`; ADR-0028/0030). When
     /// `cascade` (a coupled object-binding mode), also remove the verbs bound

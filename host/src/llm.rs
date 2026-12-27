@@ -527,7 +527,7 @@ fn dispatch(
         )
     };
     let (record, withheld) = ctx
-        .read_object_withheld(&req.connector, principal)
+        .read_object_for_use(&req.connector, principal)
         .map_err(|_| {
             EgressError::new(
                 "unavailable",
@@ -537,11 +537,6 @@ fn dispatch(
         .ok_or_else(unread)?;
     // D1 rules 1 + 3 (reused verbatim by D2).
     let own_policy = ctx.object_own_policy_raw(&req.connector).map_err(|_| egress::connector_unreadable())?;
-    if own_policy.as_deref().is_some_and(egress::holds_inherited)
-        && !ctx.read_grants_use(&req.connector, principal).map_err(|_| egress::connector_unreadable())?
-    {
-        return Err(unread());
-    }
     let policy = egress::connector_policy(own_policy, &req.connector)?;
     if policy.read.is_empty() {
         return Err(EgressError::new(
@@ -704,10 +699,7 @@ fn dispatch(
         let values = match egress::resolve_secret_refs(
             ctx.secrets_mount_pattern(),
             ctx.secrets_backend(),
-            |path, princ| match ctx.read_object_checked(path, princ)? {
-                Some(record) if ctx.read_grants_use(path, princ)? => Ok(Some(record)),
-                _ => Ok(None),
-            },
+            |path, princ| Ok(ctx.read_object_for_use(path, princ)?.map(|(record, _)| record)),
             &req.connector,
             std::slice::from_ref(&parsed.secret_ref),
             principal,

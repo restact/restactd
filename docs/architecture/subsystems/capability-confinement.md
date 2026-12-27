@@ -47,7 +47,8 @@ property's ACL registry-wide against the object's `$owner` — identical to the 
 An object with no `$policy` is its owner's alone, and public-read when `anonymous` owns it or nobody does (ADR-0226).
 `walk_above` in `data.rs` is the one walk for what the ancestors give such an object: a marked anchor anywhere
 above, else the `read` list that the nearest ancestor with a `$policy` hands down with `inherit: ["read"]`. The read
-gate and the replay floor share it, and `wasm_exec/anchor_delete.rs` refuses a delete that would give a stored object
+gate and the replay floor share it, `inherited` in a `read` list stands for what it finds (`lists_above`; it admits a
+reader, never the use of a connector or secret, `read_object_for_use`), and `wasm_exec/anchor_delete.rs` refuses a delete that would give a stored object
 below new readers. The write-authorization core is factored once:
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
@@ -80,7 +81,7 @@ state: `object.set`/`set-at`/`remove`/`remove-at`/`delete`/`delete-at`/`remove-b
 
 The subject-matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`,
 plus the instance-only `prop:<name>`) lives in `host/src/policy.rs` and is shared by verb policy,
-property ACLs and `$policy`. Verb policy also has `readers:<path>`, so a verb-policy check answers one of
+property ACLs and `$policy`; `inherited` is a word of an object's `read` list only. Verb policy also has `readers:<path>`, so a verb-policy check answers one of
 admits, refuses or could not tell (`policy::Decision`): the last is a store read that failed, is never an
 admission, and is answered `503` when no other matcher admits. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.

@@ -1294,6 +1294,7 @@ mod tests {
         no(r#"{"write":["owner"]}"#); // no write may omit read
         no(r#"{"read":[],"write":["owner"],"delete":["owner"]}"#);
         no(r#"{"read":["owner","sub:bob"]}"#);
+        no(r#"{"read":["owner","inherited"]}"#);
         no(r#"{"read":["owner"],"delete":["public"]}"#);
         // Who may publish on the reference is not access to it.
         ok(r#"{"read":["owner"],"publish":["public"]}"#);

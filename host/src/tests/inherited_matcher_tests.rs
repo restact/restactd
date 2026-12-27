@@ -433,3 +433,66 @@ fn a_write_that_starts_to_read_through_an_anchor_holds_it() {
     }
     report(failures);
 }
+
+/// The use of a connector or secret is decided on the record that was read: a policy narrowed while the folder above
+/// is looked up is not used through what it said before.
+#[test]
+fn a_use_is_decided_on_the_record_that_was_read() {
+    let tag = tag();
+    let mut failures = Vec::new();
+    for node in nodes(&tag) {
+        for (own, used) in [(INHERITED, false), (r#"{"read":["inherited","sub:{bob}"]}"#, true)] {
+            let fx = Fx::new(&node, CFG, &tag);
+            let (top, x) = (fx.p("t"), fx.p("t/x"));
+            plant(&fx, &top, "alice", Some(DOWN_BOB), "");
+            plant(&fx, &x, "alice", Some(own), "");
+            let park = fx.fault.park_next_get_attrs(&top);
+            let path = x.clone();
+            let using = spawn("use", &fx, move |fx| {
+                let bob = crate::auth::Principal { subject: Some(format!("bo{}", fx.root)), ..Default::default() };
+                match fx.exec.ctx().read_object_for_use(&path, &bob).expect("no fault") {
+                    Some(_) => Out::Stored,
+                    None => Out::Refused { code: "unread".to_string(), detail: String::new() },
+                }
+            });
+            assert!(park.wait_reached(STEP), "the look-up never reached the folder");
+            plant(&fx, &x, "alice", Some(CLOSED), "");
+            park.release();
+            let got = using.join().expect("reader");
+            if (got == Out::Stored) != used {
+                failures.push(format!("[{}] {own}: {got:?}", node.name));
+            }
+        }
+    }
+    report(failures);
+}
+
+/// A caller whom the anchor's `inherited` admits is told that the anchor refuses them, and which one it is; a
+/// stranger is told neither.
+#[test]
+fn a_refusal_below_an_anchor_that_says_inherited_is_told_to_its_readers() {
+    let tag = tag();
+    let mut failures = Vec::new();
+    let carol = token("carol");
+    for node in nodes(&tag) {
+        let fx = Fx::new(&node, CFG, &tag);
+        let (top, near) = (fx.p("t"), fx.p("t/m"));
+        plant(&fx, &top, "alice", Some(MARKED_BOB), "");
+        plant(&fx, &near, "alice", Some(MARKED_INHERITED), "");
+        for (who, reader) in [(&fx.bob, true), (&carol, false)] {
+            let new = fx.p("t/m/new");
+            let (status, _) = fx.http("PUT", &new, Some(who), "application/json", r#"{"k":"v"}"#);
+            let want = if reader { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND };
+            // `public` on the object itself, so that both may read it and only the anchor differs.
+            let x = fx.p(if reader { "t/m/x" } else { "t/m/y" });
+            plant(&fx, &x, "alice", Some(r#"{"read":["public"]}"#), "");
+            let body = r#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+            let (set, text) = fx.http("PUT", &x, Some(who), "application/json", body);
+            let named = text.contains(&format!("'{near}'"));
+            if status != want || fx.exists(&new) || set != StatusCode::FORBIDDEN || named != reader {
+                failures.push(format!("[{}] reader {reader}: create {status}, policy write {set} {text}", node.name));
+            }
+        }
+    }
+    report(failures);
+}

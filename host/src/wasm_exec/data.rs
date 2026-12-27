@@ -456,6 +456,10 @@ impl WasmtimeExecutor {
         if matches!(eff.source, PolicySource::Unresolvable) || !eff.allows_write(caller) {
             return None;
         }
+        // What `inherited` stands for is the word of folders the caller may not manage.
+        if !eff.above.is_empty() {
+            return None;
+        }
         Some(eff.read_atoms())
     }
 
@@ -2606,6 +2610,33 @@ impl ExecCtx {
                 return Ok(None);
             }
             let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            self.read_withheld_from(object_path, &attrs, principal)
+        })?
+    }
+
+    /// [`read_object_withheld`](Self::read_object_withheld) for a connector or secret reference a call is about to
+    /// use. A reader whom only `inherited` admits gets nothing (ADR-0094). Both decisions are made on one stored
+    /// record, so a policy narrowed meanwhile is never used through what it said before.
+    pub(crate) fn read_object_for_use(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
+        self.registry.judged(|| -> std::result::Result<_, InvokeError> {
+            if !is_addressable_object_path(object_path) {
+                return Ok(None);
+            }
+            let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            if attrs.is_empty() {
+                return Ok(None);
+            }
+            // The resolver has logged the fault.
+            let policy = self
+                .policy_for_checked(object_path, &attrs, principal)
+                .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
+            if !policy.allows_use(principal) {
+                return Ok(None);
+            }
             self.read_withheld_from(object_path, &attrs, principal)
         })?
     }
@@ -6000,15 +6031,21 @@ impl ExecCtx {
         Ok(list.contains(&Subject::Inherited) && self.lists_above(path, None)?.iter().any(|l| l.lists(principal)))
     }
 
-    /// Whether `principal` may use the connector or secret reference at `path`, once they read it: a principal
-    /// whom only `inherited` admits may not (ADR-0094).
-    pub(crate) fn read_grants_use(&self, path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
-        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
-        if !takes_from_above(attrs.get("$policy")) {
+    /// Whether the marked anchor at `anchor` lets `principal` read what it governs, so that a refusal may say so.
+    fn anchor_admits_read(
+        &self,
+        object_path: &str,
+        anchor: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        // ADR-0136 D6: a non-string anchor `$owner` matches no caller (never "anonymous").
+        let owner = acl_owner_of(attrs, None);
+        let policy = crate::store::object_policy_from_attrs(attrs);
+        if policy.allows_read_ctx(principal, &owner, Some(attrs)) {
             return Ok(true);
         }
-        let owner = attrs.str_of("$owner").unwrap_or("anonymous");
-        Ok(crate::store::object_policy_from_attrs(&attrs).allows_read_ctx(principal, owner, Some(&attrs)))
+        self.taken_in(anchor, &policy.read, principal).map_err(|e| self.anchor_walk_refusal(object_path, &e))
     }
 
     /// What the ancestors of `object_path` give an object that stores no `$policy`: a marked anchor anywhere above,
@@ -6576,7 +6613,7 @@ impl ExecCtx {
         // Denied. Mirror the read gate's oracle-avoidance: if the writer also may
         // not READ under the anchor, return NotFound (indistinguishable from an
         // empty namespace); otherwise a truthful Forbidden.
-        if policy.allows_read_ctx(principal, &owner, Some(&a_attrs)) {
+        if self.anchor_admits_read(object_path, &anchor, &a_attrs, principal)? {
             Err(InvokeError::Forbidden(format!("may not create objects under governed prefix '{anchor}'")))
         } else {
             Err(InvokeError::NotFound)
@@ -6617,10 +6654,7 @@ impl ExecCtx {
             // The anchor is named only to a caller its read admits (as check_creation_gate does), so the
             // refusal never names an anchor the caller cannot see.
             Ok(Some((anchor, a_attrs))) => {
-                let owner = acl_owner_of(&a_attrs, None);
-                let readable =
-                    crate::store::object_policy_from_attrs(&a_attrs).allows_read_ctx(principal, &owner, Some(&a_attrs));
-                if readable {
+                if self.anchor_admits_read(object_path, &anchor, &a_attrs, principal)? {
                     format!("writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'")
                 } else {
                     format!("writing '$policy' on '{object_path}' requires the owner of its governing anchor")
@@ -6843,6 +6877,16 @@ impl EffectivePolicy<'_> {
         }
         Ok(())
     }
+    /// Whether a list other than those `inherited` stands for admits `p`. Denies where the walk was not made.
+    fn allows_use(&self, p: &Principal) -> bool {
+        self.unwalked.is_none() && self.lists(p)
+    }
+    fn lists(&self, p: &Principal) -> bool {
+        match &self.handed {
+            None => self.policy.allows_read_ctx(p, &self.owner, Some(&self.ctx_attrs)),
+            Some(handed) => handed.admits(&self.owner, p),
+        }
+    }
     pub(crate) fn allows_read(&self, p: &Principal) -> bool {
         if let Some(unwalked) = &self.unwalked {
             let (ctx, path) = &**unwalked;
@@ -6850,11 +6894,7 @@ impl EffectivePolicy<'_> {
             // Deny where the walk cannot tell.
             return ctx.effective_object_policy(path, own).allows_read(p);
         }
-        let listed = match &self.handed {
-            None => self.policy.allows_read_ctx(p, &self.owner, Some(&self.ctx_attrs)),
-            Some(handed) => handed.admits(&self.owner, p),
-        };
-        listed || self.above.iter().any(|l| l.lists(p))
+        self.lists(p) || self.above.iter().any(|l| l.lists(p))
     }
     pub(crate) fn allows_write(&self, p: &Principal) -> bool {
         self.policy.allows_write_ctx(p, &self.owner, Some(&self.ctx_attrs))

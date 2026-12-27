@@ -471,12 +471,13 @@ impl Executor for WasmtimeExecutor {
     fn quota_debit_egress(&self, tenant: &str, bytes: u64, wall_ms: u64) {
         WasmtimeExecutor::quota_debit_egress(self, tenant, bytes, wall_ms)
     }
-    fn object_read_grants_use(
+    fn object_get_for_use(
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.read_grants_use(object_path, principal)
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>, InvokeError> {
+        self.refuse_unknown_registry()?;
+        self.ctx.read_object_for_use(object_path, principal)
     }
     fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)

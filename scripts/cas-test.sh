@@ -1961,6 +1961,25 @@ private_object_suite() {
   code "[$m] control: with the draft deleted first" 204 -X DELETE "${AH[@]}" "$B/act/$p/links/drafts/d1"
   code "[$m] ... the nearer object deletes" 204 -X DELETE "${AH[@]}" "$B/act/$p/links/drafts"
 
+  # The matcher `inherited`: an object with a policy of its own keeps the folder's readers.
+  code "[$m] alice adds a link with its own policy that names inherited" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"url":"i","$policy":{"read":["owner","inherited"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/links/i"
+  code "[$m] bob reads it" 200 "${BH[@]}" "$B/act/$p/links/i"
+  access_bits "[$m] ... and only reads it" '[true,false,false,false]' "${BH[@]}" "$B/act/$p/links/i?meta=access"
+  code "[$m] carol gets 404" 404 "${CH[@]}" "$B/act/$p/links/i"
+  same_as_get "[$m] ... from the access facet too" "$p/links/i" "${CH[@]}"
+  code "[$m] alice stores a binary link" 201 -X PUT "${AH[@]}" -H 'Content-Type: image/png' --data-binary 'PNGDATA' "$B/act/$p/links/bin"
+  code "[$m] ... and gives it the same policy" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["owner","inherited"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/links/bin"
+  exact "[$m] bob reads its bytes" 'PNGDATA' "${BH[@]}" "$B/act/$p/links/bin"
+  code "[$m] carol gets 404 for them" 404 "${CH[@]}" "$B/act/$p/links/bin"
+  if need_js "[$m] inherited, from a verb"; then
+    v="$B/act/modules?verb=$p-v:rd&kind=action&lang=text/javascript&$WALL"
+    code "[$m] a verb policy with inherited is 400" 400 -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "x"; }' "$v&exec=inherited"
+    code "[$m] alice deploys a reader for those who may read the link" 201 -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return String(obj.getAt(\"$p/links/i\",\"url\")); }" "$v&exec=readers:$p/links/i"
+    exact "[$m] bob, a reader through the folder, runs it and reads" 'i' "${BH[@]}" -X POST "$B/act/$p-v:rd"
+    code "[$m] carol may not run it" 403 -X POST "${CH[@]}" "$B/act/$p-v:rd"
+    code "[$m] a property list with inherited is 400" 400 -X PUT "${AH[@]}" -H "$JA" -d '{"dataProperties":[{"name":"n","acl":{"read":["inherited"],"write":["owner"]}}]}' "$B/act/$p-v:rd/props"
+  fi
+
   # A refused policy stores nothing, looked for as the account that would own it.
   for v in '{"write":["owner"]}' '{"inherit":true,"read":["owner"]}' '{"read":["owner"],"inherit":["write"]}'; do
     n=$((n+1))
