@@ -1124,6 +1124,8 @@ printf 'def invoke(i):\n    return "x"\n' > "$T7/v.py"
 printf 'puts 1\n' > "$T7/v.rb"
 printf '\0asm\1\0\0\0' > "$T7/v.wasm"
 printf '{"title":"hello","kind":"note"}' > "$T7/data.json"
+# Readable by everybody, so a refused write or deploy says so instead of hiding the object.
+printf '%s' '{"title":"hello","kind":"note","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' > "$T7/open.json"
 printf 'plain note\n' > "$T7/note.txt"
 (printf '\0\377'; head -c 3000 /dev/urandom) > "$T7/bin.dat"
 fdisc() { printf '%s' "$1" > "$CTRL.disc"; }
@@ -2835,7 +2837,7 @@ t7_real() {
 
   # ---- deploy and call ----
   say "[$L] T7: deploy and call"
-  cli put t7js "$T7/data.json"; cli put t7w "$T7/data.json"; cli put t7w/42 "$T7/data.json"; cli put t7py "$T7/data.json"
+  cli put t7js "$T7/open.json"; cli put t7w "$T7/data.json"; cli put t7w/42 "$T7/data.json"; cli put t7py "$T7/data.json"
   if need_art "$JS_RUNNER" "JavaScript runner" RESTACT_REQUIRE_JS; then
     printf 'function invoke(i){ return "js1:"+i; }\n' > "$T7/e1.js"
     printf 'function invoke(i){ return "js2:"+i; }\n' > "$T7/e2.js"
@@ -3050,7 +3052,7 @@ assert [e["event"] for e in ev] == ["onChange", "onChange"] and all(int(e["id"])
   out_has "[$L] ...names the snapshot" checkpoint-
   [ -n "$(ls "$CK" 2>/dev/null | grep '^checkpoint-')" ] && ok "[$L] ...a snapshot directory exists under RESTACT_CHECKPOINT_DIR" || bad "[$L] no snapshot in $CK"
   # reown --dry-run
-  cli RESTACT_TOKEN="$TOKB" put t8/own/a "$T7/data.json"
+  cli RESTACT_TOKEN="$TOKB" put t8/own/a "$T7/open.json"
   rc_is "[$L] bob owns t8/own/a" 0
   cli --context op admin reown --from bob --to carol --path t8/own --subtree --dry-run
   rc_is "[$L] admin reown --dry-run" 0
