@@ -957,6 +957,18 @@ fn create_authority(v: &Vault, anchors: bool, claims: bool) -> Result<Option<Not
         if !created_alike(v, v.ah, &anchor, "below the caller's own governing anchor")? {
             return Err("the anchor's owner may not create a secret below it".into());
         }
+        let under = |tag: &str| format!("{anchor}/{tag}");
+        let (held, free) = ([under("h1"), under("h2")], [under("f1"), under("f2")]);
+        for name in &held {
+            v.made(name, &json!({"value": v.value()}))?;
+        }
+        for (what, field) in [("a PUT", &[][..]), ("a PUT with If-Match", &[("if-match", "\"x\"")][..])] {
+            v.alike(&format!("{what} where the caller may not create"), &held, &free, |name| {
+                let r = v.at(v.bh, "PUT", name, field, Some(&json!({"value": v.value()}).to_string()))?;
+                client_error(&r, what)?;
+                Ok(r)
+            })?;
+        }
     } else {
         left_out.push("object-policy-inheritance");
     }
@@ -1400,6 +1412,7 @@ const REACH_SRC: &str = r#"function invoke(i){
     if (q.op === "query") r = obj.query({prefix: q.path + "/", limit: 50}).objects;
   } catch (e) { return "refused"; }
   if (r === undefined || r === null || r.length === 0) return "none";
+  if (q.op === "shape" && !r.properties.length && !r.children.length && !r.verbs.length) return "none";
   return "got:" + JSON.stringify(r);
 }"#;
 
@@ -1421,25 +1434,34 @@ fn code_reaches_none(v: &Vault, queries: bool) -> Result<Option<Note>, String> {
         return Err(format!("control: the verb does not read an ordinary object: {}", truncate(&control)));
     }
     let folder = v.name("s");
+    // A read has no error to give, so it may find nothing. A write, and a query of such a prefix, must be refused.
     let mut asks = vec![
-        ("get", secret.as_str(), "version"),
-        ("get", secret.as_str(), "value"),
-        ("get", secret.as_str(), "connectors"),
+        ("get", "s/one", "version", false),
+        ("get", "s/one", "value", false),
+        ("get", "s/one", "connectors", false),
+        ("shape", "s/one", "", false),
+        ("shape", "s", "", false),
+        ("set", "s/one", "connectors", true),
     ];
-    asks.push(("set", secret.as_str(), "connectors"));
-    asks.push(("shape", secret.as_str(), ""));
     if queries {
-        asks.push(("query", folder.as_str(), ""));
+        asks.push(("query", "s", "", true));
     }
-    for (op, name, prop) in asks {
+    for (op, tag, prop, refused) in asks {
+        let name = v.name(tag);
         let at = format!("@secrets/{name}");
         let got = reach(op, &at, prop)?;
-        if got != "refused" {
+        if got != "refused" && (refused || got != "none") {
             return Err(format!("`{op}` of {at} is not refused: {}", truncate(&got)));
+        }
+        for other in [format!("@secrets/{}", v.name("free/one")), format!("@conformance/{name}")] {
+            let like = reach(op, &other, prop)?;
+            if like != got {
+                return Err(format!("`{op}` of {at} is answered '{got}', and of {other} '{}'", truncate(&like)));
+            }
         }
         // The plain path is an ordinary object path, where nothing is stored.
         if op == "get" {
-            let got = reach(op, name, prop)?;
+            let got = reach(op, &name, prop)?;
             if got.starts_with("got:") {
                 return Err(format!("`get` at the secret's name reads it: {}", truncate(&got)));
             }

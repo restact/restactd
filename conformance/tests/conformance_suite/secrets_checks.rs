@@ -113,6 +113,7 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("POLICY-FORMS", "inherit-false-refused", "inherit: false"),
     ("CREATE-AUTHORITY", "created-as-plain", "governing anchor"),
     ("CREATE-AUTHORITY", "no-claim-rule", "above another principal's object"),
+    ("CREATE-AUTHORITY", "blind-create-404", "where the caller may not create"),
     ("CREATE-AUTHORITY", "claim-first", "above another principal's object"),
     ("LATER-ANCHOR", "anchor-takes-policy", "a $policy from the owner of a later anchor"),
     ("LATER-ANCHOR", "anchor-sets-shared", "who may read the secret"),
@@ -167,7 +168,8 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("CODE", "code-gets", "`get` of @secrets/"),
     ("CODE", "code-sets", "`set` of @secrets/"),
     ("CODE", "code-shapes", "`shape` of @secrets/"),
-    ("CODE", "code-finds-none", "is not refused: none"),
+    ("CODE", "code-query-empty", "`query` of @secrets/"),
+    ("CODE", "code-tells", "is answered 'refused'"),
     ("CODE", "code-queries", "a `query` names"),
     ("CODE", "code-gets-plain", "at the secret's name"),
     ("NO-HOOK", "hook-runs", "ran for a secret"),
@@ -494,7 +496,13 @@ impl World {
             if leaks.iter().any(|(o, fault)| *o == op && self.has(fault)) {
                 return text("got:\"1\"".into());
             }
-            return text(if self.has("code-finds-none") { "none" } else { "refused" }.into());
+            let held = path.strip_prefix("@secrets/").is_some_and(|n| self.secrets.contains_key(n));
+            let refuses = match op {
+                "set" => true,
+                "query" => !self.has("code-query-empty"),
+                _ => self.has("reads-refused") || (held && self.has("code-tells")),
+            };
+            return text(if refuses { "refused" } else { "none" }.into());
         }
         if op == "query" {
             let mut rows = self.listed_objects(Some(owner), path);
@@ -905,7 +913,9 @@ impl World {
             return Err(if self.has("reader-404") { GONE } else { NO });
         }
         // A caller who may not read gets what a free name would answer, or not-found.
-        create()?;
+        if !self.has("blind-create-404") {
+            create()?;
+        }
         Err(if self.has("blind-put-403") { NO } else { GONE })
     }
 
@@ -1188,6 +1198,14 @@ fn every_check_passes_a_server_that_keeps_the_rules_and_leaves_nothing() {
     // A value sent in a URL would be logged by every server on the way, except where the check is that it is refused.
     let urls = log.lock().unwrap();
     assert!(urls.iter().filter(|l| l.contains("sk-planted")).all(|l| l.contains('?')), "a value was sent in a path");
+}
+
+/// A server may refuse a verb's read of an `@` path or let it find nothing.
+#[test]
+fn a_refused_read_of_a_reserved_path_passes_too() {
+    let (srv, ..) = secrets_stub("reads-refused", FEATURES.to_vec());
+    let rep = run(&srv, "OPT/SECRETS-CODE", true);
+    assert_eq!(rep.tag("OPT/SECRETS-CODE"), "PASS", "{}", rep.dump());
 }
 
 #[test]
