@@ -18,6 +18,7 @@ This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries ma
 - **Anyone who writes secret values:** call `POST /act/<path>:seal` instead of sending `value` in a `PUT`.
 - **Servers with a secrets mount:** rename any deployed verb named `seal` first, because it stops running. Rename one in a seed manifest or in a program that embeds restactd too, or the server does not start.
 - **Operators with a secrets mount:** list the objects below your secrets (`GET /act?prefix=…`, as someone who may read them). If one holds a secret, delete it and rotate that secret.
+- **Operators who changed a secret directly in OpenBao:** before the upgrade, write its current value through the mount (`POST /act/<path>:seal`). Otherwise the earlier value, a leaked one included, comes back into use.
 - **Secret references that relied on a `connectors` or `verifiers` list shared from an ancestor or on a default:** store the list on each reference.
 - **MCP clients:** replace `invoke_verb` with `call_function` or `call_action`, pass `name` to the bridge's `get_operation` instead of `id`, and send only the arguments a tool's input schema lists. Leave `arguments` out or send `{}` when there are none, not `null`.
 - **Clients of `/mcp` with a credential:** send one the server can verify on every request, and handle a failure as an HTTP `401`, `503` or `500`, not as a tool error.
@@ -40,7 +41,8 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Changed
 
-- A server uses a secret's value only if the backend holds it under the `version` that the secret's reference names, so a value that a reset or a failed write left behind is never used for a later secret of the same name. A webhook key rotated through the mount counts at the next delivery on every node, where another node could accept the old key for up to 30 seconds. A key rotated directly in OpenBao is not used until it is written through the mount.
+- **Breaking:** a secret's value is the one the backend holds under the `version` that the secret's reference names, not the newest. A value changed directly in OpenBao, behind the mount, is no longer used: the earlier value, which OpenBao keeps, comes back into use for webhooks and connectors. Before the upgrade, write every value that was changed this way through the mount.
+- A webhook key rotated through the mount counts at the next delivery on every node. Another node could accept the old key for up to 30 seconds.
 - The `x-restact` schema accepts `webhook-verification` without `secrets-management`: a server needs a source for the key, not a way to manage secrets over HTTP.
 - **Breaking:** an object without a `$policy` is read by its owner only; one that `anonymous` owns, or that has no recorded owner, stays readable by everyone. Before, everyone could read it.
 - **Breaking:** a `$policy.inherit` the server does not apply is `400` `invalid-input`, and nothing of the request is stored: `true` without `RESTACT_POLICY_INHERITANCE`, `["read"]` below a governing anchor, and any other value. A seed with such a policy refuses to start.

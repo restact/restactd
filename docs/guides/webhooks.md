@@ -334,7 +334,8 @@ Stored bytes are not part of the account. Each object counts against its own `$o
 The host keeps a resolved key in memory for 30 seconds, and the owner's `read` permission and the `verifiers` listing are checked on every delivery. Three consequences follow.
 
 - Removing the route from `verifiers`, or taking away the owner's `read` on the secret, stops deliveries at once.
-- A key changed through the mount applies at the next delivery on every node. A key changed directly in OpenBao, behind the mount, is not used: the reference still names the earlier version, so write the new value through the mount.
+- A key changed through the mount applies at the next delivery on every node. A key changed directly in OpenBao, behind the mount, is not used: the reference still names the earlier version, and that value stays in use. Write the new value through the mount.
+- After a key is deleted and one of the same name is created, another node can accept the deleted key for up to 30 seconds.
 - A delivery that needs a key while another of the same owner's keys is loading gets `503` with `Retry-After: 1`. This happens only on a cold cache and at most once per key every 30 seconds. Stripe and Slack retry it. A `github` delivery needs a redelivery.
 
 A program that embeds restactd can supply the keys itself, see [Secrets from your own store](../building-applications.md#secrets-from-your-own-store). Its answer is asked for at every delivery, and the server keeps no key.
