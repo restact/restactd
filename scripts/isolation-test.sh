@@ -57,18 +57,18 @@ for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/n
 grep -q 'per-request worker process' "$LOG" && ok "host enabled per-request worker isolation" || bad "isolation not enabled (see $LOG)"
 
 say "Invocation + composition run in the worker subprocess"
-code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=docs:wordCount&kind=function&$WALL"
+code "upload docs:wordCount (function)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=docs:wordCount&kind=function&$WALL"
 body "GET wordCount -> 3 (in worker)" "3" -X GET --data-binary 'alpha beta gamma' "$B/act/docs:wordCount"
-code "upload docs:summarize (composes)" 201 -X POST --data-binary @"$SUM" "$B/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&$WALL"
+code "upload docs:summarize (composes)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$SUM" "$B/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&$WALL"
 body "summarize composes wordCount (whole tree in worker)" "summary (3 words)" -X POST --data-binary 'alpha beta gamma' "$B/act/docs:summarize"
 
 say "Hook names (#1092): the kind rule holds under process isolation"
-code "onFoo as a function -> 400"        400 -X POST --data-binary @"$WC"   "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
-body "onFoo function refusal says action" "action" -X POST --data-binary @"$WC" "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
-code "onFoo as an action -> 201"         201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:onFoo&kind=action&$WALL"
-code "online as a function -> 201"       201 -X POST --data-binary @"$WC"   "$B/act/modules?verb=hk1092:online&kind=function&$WALL"
-body "a misspelt kind is refused, naming the parameter" '"parameter":"kind"' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:typo&kind=functoin&$WALL"
-code "a misspelt kind -> 400"            400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:typo&kind=functoin&$WALL"
+code "onFoo as a function -> 400"        400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC"   "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
+body "onFoo function refusal says action" "action" -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
+code "onFoo as an action -> 201"         201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:onFoo&kind=action&$WALL"
+code "online as a function -> 201"       201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC"   "$B/act/modules?verb=hk1092:online&kind=function&$WALL"
+body "a misspelt kind is refused, naming the parameter" '"parameter":"kind"' -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:typo&kind=functoin&$WALL"
+code "a misspelt kind -> 400"            400 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:typo&kind=functoin&$WALL"
 code "the misspelt-kind deploy left nothing" 404 "$B/act/hk1092:typo/meta"
 code "control: a deployed verb has a meta" 200 "$B/act/hk1092:online/meta"
 body "online runs in the worker"         "3" -X GET --data-binary 'alpha beta gamma' "$B/act/hk1092:online"
@@ -77,7 +77,7 @@ body "?input= feeds a function in the worker" "3" -X GET "$B/act/hk1092:online?i
 
 say "restact-sdk object + event worlds run in the worker (obj-probe-sdk)"
 OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm
-code "upload ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/act/modules?verb=ops/{id}:probe&kind=action&event=allow&$WALL"
+code "upload ops/{id}:probe (SDK, object+event)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OPS" "$B/act/modules?verb=ops/{id}:probe&kind=action&event=allow&$WALL"
 body "SDK set this (in worker)"            "ok"    -X POST --data-binary 'set greeting hello' "$B/act/ops/1:probe"
 body "SDK get this persists across workers" "hello" -X POST --data-binary 'get greeting' "$B/act/ops/1:probe"
 body "SDK get-at another object"           "hello" -X POST --data-binary 'getat ops/1 greeting' "$B/act/ops/2:probe"
@@ -90,7 +90,7 @@ body "worker publish reached the parent's replay ring (payload)"    '"verb":"ops
 say "Limits + error-code fidelity cross the process boundary"
 code "memory bomb denied (507) via worker" 507 -X POST --data-binary 'grow 100' "$B/act/demo:run"
 code "infinite loop (fuel 429) via worker"  429 -X POST --data-binary 'loop'     "$B/act/demo:run"
-code "upload loopy:a"                        201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=loopy:a&kind=action&calls=loopy:a&$WALL"
+code "upload loopy:a"                        201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=loopy:a&kind=action&calls=loopy:a&$WALL"
 body "cycle detected (508 code) via worker" "composition-cycle" -X POST --data-binary 'call loopy:a echo hi' "$B/act/loopy:a"
 
 say "SEC-H2: per-tenant FUEL quota is enforced across the worker boundary"
@@ -166,7 +166,7 @@ CC_KEY_SUM="$(sha256sum "$CC/key" 2>/dev/null | cut -d' ' -f1)"
 # A worker holds no cache root, so a miss it causes is the parent's to compile and store; the worker only receives the
 # sealed entry. The JS runner is pinned in the parent's memory, so the cell uses an unpinned Wasm verb.
 say "ADR-0180: a worker-driven cold miss is compiled and stored by the parent"
-code "upload an unpinned Wasm verb" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=cc:wasm&kind=action&$WALL"
+code "upload an unpinned Wasm verb" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=cc:wasm&kind=action&$WALL"
 code "the Wasm verb runs in a worker (1st)" 200 -X POST --data-binary 'echo hi' "$B/act/cc:wasm"
 WASM_ENTRY="$(find "$CC/v1" -name "$(sha256sum "$DEMO" | cut -d' ' -f1).cwasm" 2>/dev/null | head -1)"
 [ -n "$WASM_ENTRY" ] && ok "the Wasm verb's entry is in the cache" || bad "no cache entry for the Wasm verb"
@@ -271,7 +271,7 @@ for MODE in inproc process; do
   RUNNER_BYTES="$(bb_sum)"
   [ -n "$RUNNERS" ] && ok "$MODE: the runners' entries were written at boot ($(echo "$RUNNERS" | wc -l | tr -d ' ') entries, $RUNNER_BYTES bytes)" \
     || bad "$MODE: no entry after boot: the runner registration did not reach the cache"
-  code "$MODE: deploy the measuring variant" 201 -X POST --data-binary @"$(bb_variant 0)" "$B/act/modules?verb=bb:v0&kind=action&$WALL"
+  code "$MODE: deploy the measuring variant" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$(bb_variant 0)" "$B/act/modules?verb=bb:v0&kind=action&$WALL"
   VARIANT_FILE="$(comm -13 <(echo "$RUNNERS") <(bb_entries) | head -1)"
   [ -n "$VARIANT_FILE" ] && VARIANT_BYTES="$(( ( $(file_size "$VARIANT_FILE") + 4095 ) / 4096 * 4096 ))" || VARIANT_BYTES=0
   [ "$VARIANT_BYTES" -gt 0 ] && ok "$MODE: the variant's entry measures $VARIANT_BYTES bytes" || bad "$MODE: the variant wrote no entry"
@@ -282,7 +282,7 @@ for MODE in inproc process; do
   bb_start "$MODE" "$CAP" 5
   OVER=; GONE=; BADCODE=
   for i in $(seq 1 12); do
-    c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$(bb_variant "$i")" "$B/act/modules?verb=bb:v$i&kind=action&$WALL")"
+    c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/wasm' --data-binary @"$(bb_variant "$i")" "$B/act/modules?verb=bb:v$i&kind=action&$WALL")"
     [ "$c" = 201 ] || BADCODE="$BADCODE v$i:$c"
     [ "$(bb_sum)" -le "$CAP" ] || OVER="$OVER v$i:$(bb_sum)"
     for r in $RUNNERS; do [ -f "$r" ] || GONE="$GONE ${r##*/}"; done

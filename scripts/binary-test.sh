@@ -119,7 +119,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   body "[$label] ... and the object is as it was" '"p1022":1' "$B/act/capped/full"
   if [ -n "$OP" ]; then
     code "[$label] deploy capped/tools:probe (action)" 201 \
-         -X POST --data-binary @"$OP" "$B/act/modules?verb=capped/tools:probe&kind=action&$WALL"
+         -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=capped/tools:probe&kind=action&$WALL"
     body "[$label] a verb's set-bytes-at that would pass it is object-too-large" 'object-too-large' \
          -X POST --data-binary 'setbytesat capped/full image/png x' "$B/act/capped/tools:probe"
     body "[$label] ... and the object is still as it was" '"p1022":1' "$B/act/capped/full"
@@ -139,12 +139,12 @@ run_matrix() {  # run_matrix <label> [extra env...]
     code "[$label] PUT known avatar (12 bytes)" 201 \
          -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/known.png" "$B/act/users/carol/avatar"
     code "[$label] deploy users/carol/avatar:probe (action)" 201 \
-         -X POST --data-binary @"$OP" "$B/act/modules?verb=users/carol/avatar:probe&kind=action&$WALL"
+         -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=users/carol/avatar:probe&kind=action&$WALL"
     body "[$label] VERB object.get-bytes reads this blob" 'type=image/png len=12' \
          -X POST --data-binary 'bytes' "$B/act/users/carol/avatar:probe"
     # get-bytes-at: a verb bound elsewhere reads a FOREIGN object's blob, ACL-gated.
     code "[$label] deploy tools:probe (action)" 201 \
-         -X POST --data-binary @"$OP" "$B/act/modules?verb=tools:probe&kind=action&$WALL"
+         -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=tools:probe&kind=action&$WALL"
     body "[$label] VERB object.get-bytes-at reads foreign blob" 'type=image/png len=12' \
          -X POST --data-binary 'bytesat users/carol/avatar' "$B/act/tools:probe"
     # A non-binary object yields <none> (the JSON-valued users/alice has no $blob).
@@ -278,7 +278,7 @@ script_matrix() {  # script_matrix <label> <js|py> [extra env...]
   code "$P 12 MiB at-read, uncaught -> 507"    507 "${A[@]}" -X POST --data-binary 'media/big12' "$B/act/tools/x:rdat"
   # ... while a compiled verb reads it whole (the cap is for script frames only).
   if [ -n "$OP" ]; then
-    code "$P deploy tools/x:probe (compiled)" 201 "${A[@]}" -X POST --data-binary @"$OP" "$U?verb=tools/x:probe&kind=action&$DEP"
+    code "$P deploy tools/x:probe (compiled)" 201 "${A[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$U?verb=tools/x:probe&kind=action&$DEP"
     body "$P compiled verb reads the 12 MiB value whole" 'type=application/octet-stream len=12582912' "${A[@]}" -X POST --data-binary 'bytesat media/big12' "$B/act/tools/x:probe"
     body "$P compiled verb reads one-over whole"         "type=image/png len=$((CAP+1))" "${A[@]}" -X POST --data-binary "bytesat media/over" "$B/act/tools/x:probe"
   fi
@@ -406,7 +406,7 @@ write_matrix() {  # write_matrix <label> [extra env...]
   code "$P PUT wr/private" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$B/act/wr/private"
   local o
   for o in home shared private; do
-    code "$P deploy wr/$o:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$U?verb=wr/$o:probe&kind=action&$DEP"
+    code "$P deploy wr/$o:probe" 201 "${ATT[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$U?verb=wr/$o:probe&kind=action&$DEP"
   done
 
   # Write, then read it back over HTTP: byte-identical, with the stored type and the content-hash ETag
@@ -475,7 +475,7 @@ quota_matrix() {  # quota_matrix <label> [env...]: the owner's second object is 
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || return
   code "$P PUT wr/q" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/act/wr/q"
   code "$P PUT wr/q2 (a second object of alice's)" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/act/wr/q2"
-  code "$P deploy wr/q:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=wr/q:probe&kind=action&exec=public&$WALL"
+  code "$P deploy wr/q:probe" 201 "${ATT[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=wr/q:probe&kind=action&exec=public&$WALL"
   local sixty; sixty="$(head -c 60 /dev/zero | tr '\0' 'a')"
   code "$P the first 60 bytes fit under the 100-byte cap" 200 "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/act/wr/q:probe"
   # Residency: an overwrite of the held object fits (60 replaces 60); only a second object adds bytes.
@@ -495,7 +495,7 @@ hook_host() {  # hook_host <label> [env...]: cap 100, alice's wr/q (bound) and w
 }
 
 hook_deploy() {  # hook_deploy <label> <verb> [query]
-  code "$1 deploy $2" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=$2&kind=action&exec=public&$WALL${3:-}"
+  code "$1 deploy $2" 201 "${ATT[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=$2&kind=action&exec=public&$WALL${3:-}"
 }
 
 hook_quota_matrix() {  # hook_quota_matrix <label> [env...]
@@ -576,9 +576,9 @@ mount_matrix() {  # mount_matrix <label> [extra env...]
   case "$h" in *'etag: "'*) ok "[$label] the slot GET carries an ETag";; *) bad "[$label] the slot GET carries no ETag ($h)";; esac
   body "[$label] guard: the non-mount blob is still served" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$other"
   if [ -n "$OP" ]; then
-    code "[$label] deploy $slot:probe" 201 -X POST -H "Authorization: Bearer $tok" --data-binary @"$OP" "$B/act/modules?verb=$slot:probe&kind=action&$WALL"
+    code "[$label] deploy $slot:probe" 201 -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=$slot:probe&kind=action&$WALL"
     body "[$label] VERB get-bytes on the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary 'bytes' "$B/act/$slot:probe"
-    code "[$label] deploy $other:probe" 201 -X POST -H "Authorization: Bearer $tok" --data-binary @"$OP" "$B/act/modules?verb=$other:probe&kind=action&$WALL"
+    code "[$label] deploy $other:probe" 201 -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=$other:probe&kind=action&$WALL"
     body "[$label] VERB get-bytes-at the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $slot" "$B/act/$other:probe"
     body "[$label] guard: get-bytes-at a non-mount blob still reads it" 'type=image/png' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $other" "$B/act/$other:probe"
   fi
@@ -610,8 +610,8 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
   if [ -z "$f" ]; then bad "[$label] could not find the blob file for $sha under the data dir"; return; fi
   cp "$f" "$TMP/dave.blob"
   if [ -n "$OP" ]; then
-    code "[$label] deploy $obj:probe" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=$obj:probe&kind=action&$WALL"
-    code "[$label] deploy $other:probe" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=$other:probe&kind=action&$WALL"
+    code "[$label] deploy $obj:probe" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=$obj:probe&kind=action&$WALL"
+    code "[$label] deploy $other:probe" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=$other:probe&kind=action&$WALL"
   fi
   reads() {  # reads <tag> <want GET> <want verb status>
     local tag="$1" wg="$2" wv="$3"
@@ -687,7 +687,7 @@ oversize_matrix() {  # oversize_matrix <label> [extra env...]
   code "[$label] the original put back reads again -> 200" 200 "$B/act/$obj"
   # Compiled get-bytes: the verb tier is refused the same way.
   if [ -n "$OP" ]; then
-    code "[$label] deploy $obj:probe" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=$obj:probe&kind=action&$WALL"
+    code "[$label] deploy $obj:probe" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=$obj:probe&kind=action&$WALL"
     big_planted "$over" "$f"
     code "[$label] compiled get-bytes of an oversize blob -> 500" 500 -X POST --data-binary 'bytes' "$B/act/$obj:probe"
     cp "$TMP/erin.blob" "$f"
@@ -794,7 +794,7 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
   if [ -n "$OP" ]; then
     local V="$B/act/modules?exec=public&kind=action&$WALL" one="g4-one-$t" two="g4-two-$t"
     # G4: two set-bytes in one invocation keep the last.
-    code "$P deploy gc/g4:probe" 201 -X POST --data-binary @"$OP" "$V&verb=gc/g4:probe"
+    code "$P deploy gc/g4:probe" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$V&verb=gc/g4:probe"
     code "$P G4 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/gc/g4"
     body "$P G4 the invocation succeeds" 'ok' -X POST --data-binary $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two" "$B/act/gc/g4:probe"
     blob_is "$P G4 the first write's file is gone" absent "$(sha_of "$one")"
@@ -804,7 +804,7 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
     # G5: a write whose invocation traps. Bound: never committed, so reclaimed. Foreign (-at): discarded
     # and reclaimed under atomic-invocation, committed (so kept) under conditional.
     local bound="g5-bound-$t" foreign="g5-foreign-$t"
-    code "$P deploy gc/g5:probe" 201 -X POST --data-binary @"$OP" "$V&verb=gc/g5:probe"
+    code "$P deploy gc/g5:probe" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$V&verb=gc/g5:probe"
     code "$P G5 create the bound object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/gc/g5"
     code "$P G5 create the foreign object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/gc/g5f"
     body "$P G5 setbytes-trap ends in the probe's trap" 'probe-trap' -X POST --data-binary "setbytes-trap text/plain $bound" "$B/act/gc/g5:probe"
@@ -820,7 +820,7 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
     # G6: a data value byte-identical to a deployed component shares its blob; deleting the value must
     # not delete the component.
     local csha; csha="$(sha256sum "$OP" | cut -d' ' -f1)"
-    code "$P deploy gc/g6:probe" 201 -X POST --data-binary @"$OP" "$V&verb=gc/g6:probe"
+    code "$P deploy gc/g6:probe" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$V&verb=gc/g6:probe"
     blob_is "$P G6 control: the component's blob is stored" present "$csha"
     code "$P G6 PUT the component's own bytes as a value" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$OP" "$B/act/gc/g6"
     code "$P G6 DELETE the value" 204 -X DELETE "$B/act/gc/g6"
@@ -832,7 +832,7 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
     if [ "$iso" = 1 ]; then
       local spin="g9-spin-$t" ssha seen="$TMP/g9.seen"; ssha="$(sha_of "$spin")"; rm -f "$seen"
       stop_host; KEEP_DATA=1 start_host RESTACT_WORKER_TIMEOUT_MS=6000 "$@" || return
-      code "$P deploy gc/g9:probe" 201 -X POST --data-binary @"$OP" "$B/act/modules?exec=public&kind=action&wall_ms=120000&fuel=100000000000000&verb=gc/g9:probe"
+      code "$P deploy gc/g9:probe" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?exec=public&kind=action&wall_ms=120000&fuel=100000000000000&verb=gc/g9:probe"
       code "$P G9 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/act/gc/g9"
       ( for _ in $(seq 1 1000); do [ -f "$(blob_file "$ssha")" ] && { : > "$seen"; break; }; sleep 0.02; done ) &
       local wp=$!
@@ -998,7 +998,7 @@ events_matrix() {  # events_matrix <label> [extra env...]
     local V1="$TMP/ev5.sse" V2="$TMP/ev6.sse"
     code "$P PUT evv/home" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/act/evv/home"
     code "$P PUT evv/foreign" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/act/evv/foreign"
-    code "$P deploy evv/home:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=evv/home:probe&kind=action&object=allow&exec=public&$WALL"
+    code "$P deploy evv/home:probe" 201 "${ATT[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=evv/home:probe&kind=action&object=allow&exec=public&$WALL"
     sse_start "$V1" "$B/act/evv/home" "${ATT[@]}"; P1=$SSE_PID
     sse_start "$V2" "$B/act/evv/foreign" "${ATT[@]}"; P2=$SSE_PID
     body "$P the verb's set-bytes" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes image/png via-verb' "$B/act/evv/home:probe"
@@ -1023,7 +1023,7 @@ events_matrix() {  # events_matrix <label> [extra env...]
       sse_stop "$SSE_PID"
       REPLAY_N="$(grep -c '^event: onChange' "$f")"
     }
-    code "$P deploy evv/home:fprobe (function)" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=evv/home:fprobe&kind=function&object=allow&exec=public&$WALL"
+    code "$P deploy evv/home:fprobe (function)" 201 "${ATT[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=evv/home:fprobe&kind=function&object=allow&exec=public&$WALL"
     replay_changes; n0=$REPLAY_N
     [ "$n0" -ge 1 ] && ok "$P control: the bound object's replay holds the verb write's onChange ($n0)" || bad "$P control: no onChange in the bound object's replay"
     code "$P a function's set-bytes is refused (403)" 403 "${ATT[@]}" -X GET --data-binary 'setbytes image/png nope' "$B/act/evv/home:fprobe"
@@ -1055,7 +1055,7 @@ sdk_write_matrix() {  # sdk_write_matrix <label> [extra env...]
   code "$P PUT sdkw/shared (bob may write)" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d '{"k":"v","$policy":{"read":["public"],"write":["owner","sub:bob"]}}' "$B/act/sdkw/shared"
   local o
   for o in home shared; do
-    code "$P deploy sdkw/$o:w" 201 "${ATT[@]}" -X POST --data-binary @"$BS" "$U?verb=sdkw/$o:w&kind=action&$DEP"
+    code "$P deploy sdkw/$o:w" 201 "${ATT[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$BS" "$U?verb=sdkw/$o:w&kind=action&$DEP"
   done
 
   # set_bytes: the bound object serves the exact bytes with the written type.
@@ -1096,7 +1096,7 @@ sdk_write_matrix() {  # sdk_write_matrix <label> [extra env...]
   local pol='"$policy":{"read":["public"],"write":["owner","sub:bob"]}'
   code "$P PUT sdkw/q" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d "{\"k\":\"v\",$pol}" "$B/act/sdkw/q"
   code "$P PUT sdkw/q2 (a second object of alice's)" 201 "${ATT[@]}" -X PUT -H "$JSONH" -d "{\"k\":\"v\",$pol}" "$B/act/sdkw/q2"
-  code "$P deploy sdkw/q:w" 201 "${ATT[@]}" -X POST --data-binary @"$BS" "$U?verb=sdkw/q:w&kind=action&$DEP"
+  code "$P deploy sdkw/q:w" 201 "${ATT[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$BS" "$U?verb=sdkw/q:w&kind=action&$DEP"
   local sixty; sixty="$(head -c 60 /dev/zero | tr '\0' 'a')"
   code "$P the first 60 bytes fit under the 100-byte cap" 200 "${BOB[@]}" -X POST --data-binary "set text/plain $sixty" "$B/act/sdkw/q:w"
   code "$P overwriting the held object with set_bytes fits (replaces its own bytes)" 200 "${BOB[@]}" -X POST --data-binary "set text/plain $sixty" "$B/act/sdkw/q:w"
