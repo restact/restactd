@@ -45,6 +45,8 @@ fn bound_frame(exec: &Arc<WasmtimeExecutor>) -> HostState {
         instance_attrs: BTreeMap::new(),
         shared_attrs: BTreeMap::new(),
         shared_loaded: true,
+        seen_shared: BTreeMap::new(),
+        shared_reads_differ: false,
         wrote_instance: HashSet::new(),
         wrote_shared: HashSet::new(),
         blob_holds: HashMap::new(),

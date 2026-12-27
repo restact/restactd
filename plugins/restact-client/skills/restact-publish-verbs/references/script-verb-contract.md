@@ -176,7 +176,9 @@ scales to dozens of verbs sharing one helper file).
   call can still end this one with the same refusal and none of them stored. A verb that composed the refused one may catch its error and go on. The object's own policy, a failed
   `setAtIf` and other refusals stay catchable.
 - Holding writes until success (`atomic-invocation`, HTTP verbs) does not prevent lost updates: two overlapping calls
-  that read and write the same property can both succeed. Claim a numbered marker object first (delete turn `n`, create
+  that read and write the same `instance` property can both succeed. A `shared` one is compared: a call that writes the
+  shared record after a value it read there changed answers `409` `conflict`, stores none of its held writes, and can be
+  sent again. For an `instance` property, claim a numbered marker object first (delete turn `n`, create
   turn `n+1`) under the conditions in `docs/guides/object-data.md`, or give each item its own object.
 - The source is re-parsed on **every invocation** (no bytecode cache) — keep
   hot verbs small.
