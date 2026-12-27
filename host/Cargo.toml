@@ -10,8 +10,20 @@ readme = "README.md"
 keywords = ["rest", "webassembly", "wasm", "server", "sandbox"]
 categories = ["web-programming::http-server", "wasm"]
 # The published crate carries the source, the WIT it binds (host/wit, a byte-identical copy of the
-# canonical wit/, scripts/check-host-wit.sh) and the sqlx migrations (under src/); no tests/.
-include = ["src/**", "build/**", "build.rs", "wit/**", "Cargo.toml", "/README.md"]
+# canonical wit/, scripts/check-host-wit.sh) and the sqlx migrations (under src/); no tests/, and none of
+# the unit tests under src/: they compile only under cfg(test) and would be over half of the package.
+include = [
+    "src/**",
+    "!src/**/tests/**",
+    "!src/**/*_tests/**",
+    "!src/**/tests.rs",
+    "!src/**/*_tests.rs",
+    "build/**",
+    "build.rs",
+    "wit/**",
+    "Cargo.toml",
+    "/README.md",
+]
 
 [package.metadata.docs.rs]
 features = ["postgres", "otel", "openbao"]
