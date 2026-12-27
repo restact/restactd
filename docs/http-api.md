@@ -281,10 +281,8 @@ changes: ignored, it would remove a verb for a client that asked for the opposit
 
 Boundaries:
 
-- **The first writer owns the object.** The default policy lets anyone read it and only the owner
-  (`$owner`) write or delete it. Set `$policy.read` to restrict access to private data. Undeclared
-  properties follow the effective object policy. A declared property's ACL can further restrict access,
-  and `final` makes it write-once. Without authentication everyone shares the `anonymous` identity,
+- **The first writer owns the object.** Undeclared properties follow the effective object policy.
+  A declared property's ACL can further restrict access, and `final` makes it write-once. Without authentication everyone shares the `anonymous` identity,
   including ownership of objects it creates. See [Configuration](configuration.md#security).
   With `RESTACT_CREATION_ALLOW` set, only the accounts it lists may create an object where no governing anchor reaches
   the path: any other caller gets `403` `forbidden`, `creating '<path>' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)`, also for a path that holds an object the caller may neither read nor write.
