@@ -89,7 +89,7 @@ async fn a_binary_write_is_sized_with_the_stored_properties() {
     let wasm = have_probe();
     let mut failures = Vec::new();
     for b in backends() {
-        let r = rig_on(b.store.clone(), false, None, None);
+        let r = rig_on(b.store.clone(), false, None);
         let who = token(&r.owner);
         let (root, home) = (name("bs"), name("hm"));
         let _scratch = (scratch(&b, &root), scratch(&b, &home));
@@ -134,7 +134,7 @@ async fn replacing_the_bytes_of_an_object_at_the_cap_fits() {
     let wasm = have_probe();
     let mut failures = Vec::new();
     for b in backends() {
-        let r = rig_on(b.store.clone(), false, None, None);
+        let r = rig_on(b.store.clone(), false, None);
         let who = token(&r.owner);
         let (root, home) = (name("rb"), name("hm"));
         let _scratch = (scratch(&b, &root), scratch(&b, &home));
@@ -169,7 +169,7 @@ async fn a_reference_over_the_cap_is_refused_and_answered_alike() {
         for write in writes(wasm.as_deref()) {
             for above in EVERY_ABOVE {
                 let cell = format!("[{}] {write:?} {above:?}", b.name);
-                let r = rig_on(b.store.clone(), false, None, None);
+                let r = rig_on(b.store.clone(), false, None);
                 let (root, home) = (name("br"), name("hm"));
                 let _scratch = (scratch(&b, &root), scratch(&b, &home));
                 deploy(&r, wasm.as_deref(), &root, &home).await;
@@ -199,7 +199,7 @@ async fn a_reference_over_the_cap_is_refused_and_answered_alike() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_write_never_hands_its_bytes_to_the_store() {
     let mem = Arc::new(MemStore::new());
-    let r = rig_on(mem.clone(), false, None, None);
+    let r = rig_on(mem.clone(), false, None);
     let who = token(&r.owner);
     let [under, over, _] = leaves(&name("bh"));
     let reached = Arc::new(AtomicBool::new(false));

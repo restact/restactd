@@ -25,6 +25,8 @@ use crate::tests::anchor_create_race_tests::{Cfg, Chan, Ev, Fx, Out};
 use crate::tests::grants_tests::{Scratch, SECRET};
 use crate::tests::hidden_size_cap_tests::{capped_with, Capped};
 use crate::tests::path_depth_tests::{have_probe, name, report, scratch};
+use crate::tests::secrets_rig::planted;
+use crate::wasm_exec::secret_records::record_key;
 
 /// The backstop of a step that must happen.
 const STEP: Duration = Duration::from_secs(30);
@@ -44,13 +46,50 @@ enum Channel {
     SetAt,
     SetAtIf,
     SetBytesAt,
-    Seal,
+    Secret,
 }
 
 const EVERY_CHANNEL: [Channel; 6] =
-    [Channel::Put, Channel::BinPut, Channel::SetAt, Channel::SetAtIf, Channel::SetBytesAt, Channel::Seal];
+    [Channel::Put, Channel::BinPut, Channel::SetAt, Channel::SetAtIf, Channel::SetBytesAt, Channel::Secret];
 
-/// One node: the fixture and an HTTP edge that also serves `seal` on its mount.
+impl Channel {
+    /// Where the channel writes `path`.
+    fn uri(self, path: &str) -> String {
+        if self == Channel::Secret {
+            format!("/secrets/{path}")
+        } else {
+            format!("/act/{path}")
+        }
+    }
+
+    /// The store key of the channel's `path`, which is also its lock.
+    fn key(self, path: &str) -> String {
+        if self == Channel::Secret {
+            record_key(path)
+        } else {
+            path.to_string()
+        }
+    }
+
+    /// A change of a stored `path` that names no value, so that every value in the backend is the refused write's.
+    fn change(self) -> Value {
+        if self == Channel::Secret {
+            json!({ "connectors": ["w"] })
+        } else {
+            json!({ "k": "w" })
+        }
+    }
+
+    fn stored_row(self, fx: &Fx) -> Attrs {
+        if self == Channel::Secret {
+            planted(&fx.owner(), &[])
+        } else {
+            stored_row(fx)
+        }
+    }
+}
+
+/// One node: the fixture and its HTTP edge.
 #[derive(Clone)]
 struct Side {
     fx: Arc<Fx>,
@@ -60,22 +99,16 @@ struct Side {
 impl Side {
     fn on(store: Arc<dyn Store>, coord: Arc<dyn Coordinator>, root: &str, chan: Arc<Chan>, seed: bool) -> Side {
         let fx = Fx::on(store, coord, GUARDED, root.to_string(), chan, seed);
-        let mount = format!("{root}/{{p}}/secrets/{{name}}");
-        fx.exec.pin_secret_seal(&mount);
         let st = crate::tests::http_tests::mk_state(fx.exec.clone(), Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         let dynstore: Arc<dyn Store> = fx.fault.clone();
         st.store = dynstore;
         st.policy_inheritance = true;
-        st.secrets_mount = Some(mount);
         Side { fx, st: Arc::new(st) }
     }
 
     fn http(&self, method: &str, uri: &str, who: &str, ctype: &str, body: Vec<u8>) -> (StatusCode, String) {
-        let mut req = Request::builder()
-            .method(method)
-            .uri(format!("/act/{uri}"))
-            .header(header::AUTHORIZATION, format!("Bearer {who}"));
+        let mut req = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {who}"));
         if !body.is_empty() {
             req = req.header(header::CONTENT_TYPE, ctype);
         }
@@ -91,17 +124,17 @@ impl Side {
 
     /// The channel's write of `path` by the caller who may not read it, `path` written `{p}` in the answer.
     fn refused_write(&self, channel: Channel, path: &str, bytes: &str) -> Out {
-        let drv = self.fx.p("drv");
+        let drv = format!("/act/{}", self.fx.p("drv"));
         let json_type = "application/json";
         let (method, uri, ctype, body) = match channel {
-            Channel::Put => ("PUT", path.to_string(), json_type, json!({ "k": "v" }).to_string()),
-            Channel::BinPut => ("PUT", path.to_string(), "application/octet-stream", bytes.to_string()),
+            Channel::Put => ("PUT", channel.uri(path), json_type, json!({ "k": "v" }).to_string()),
+            Channel::BinPut => ("PUT", channel.uri(path), "application/octet-stream", bytes.to_string()),
             Channel::SetAt => ("POST", format!("{drv}:run"), "text/plain", format!("setat {path} k v")),
             Channel::SetAtIf => ("POST", format!("{drv}:bin"), "text/plain", format!("cas {path} k \"v\" -")),
             Channel::SetBytesAt => {
                 ("POST", format!("{drv}:bin"), "text/plain", format!("setbytesat {path} text/plain {bytes}"))
             }
-            Channel::Seal => ("POST", format!("{path}:seal"), json_type, json!({ "value": bytes }).to_string()),
+            Channel::Secret => ("PUT", channel.uri(path), json_type, json!({ "value": bytes }).to_string()),
         };
         let (status, body) = self.http(method, &uri, &self.fx.bob, ctype, body.into_bytes());
         // A native verb reports a refused `set-at` in its own answer.
@@ -119,13 +152,14 @@ impl Side {
         }
     }
 
-    fn second_puts(&self, path: &str, body: Value) -> Out {
-        let answer = self.http("PUT", path, &self.fx.alice, "application/json", body.to_string().into_bytes());
+    fn second_puts(&self, channel: Channel, path: &str, body: Value) -> Out {
+        let uri = channel.uri(path);
+        let answer = self.http("PUT", &uri, &self.fx.alice, "application/json", body.to_string().into_bytes());
         self.fx.answer(answer)
     }
 
-    fn second_deletes(&self, path: &str) -> Out {
-        self.fx.answer(self.http("DELETE", path, &self.fx.alice, "", Vec::new()))
+    fn second_deletes(&self, channel: Channel, path: &str) -> Out {
+        self.fx.answer(self.http("DELETE", &channel.uri(path), &self.fx.alice, "", Vec::new()))
     }
 
     fn row(&self, path: &str) -> Attrs {
@@ -136,15 +170,15 @@ impl Side {
         self.fx.exec.event_bus().subscribe(path, 0).0.len()
     }
 
-    fn seals(&self) -> usize {
-        self.fx.seals.puts.load(Ordering::SeqCst)
+    fn secret_puts(&self) -> usize {
+        self.fx.vault.calls("put")
     }
 
     /// The `set-at-if` and `set-bytes-at` probe at `<root>/{id}:bin`.
     fn deploy_probe(&self, wasm: &[u8]) {
         let q = format!("verb={}/{{id}}:bin&kind=action&exec=public&wall_ms=60000&object=allow", self.fx.root);
         let (status, body) =
-            self.http("POST", &format!("modules?{q}"), &self.fx.alice, "application/wasm", wasm.to_vec());
+            self.http("POST", &format!("/act/modules?{q}"), &self.fx.alice, "application/wasm", wasm.to_vec());
         assert_eq!(status, StatusCode::CREATED, "deploy obj-probe: {body}");
     }
 }
@@ -219,26 +253,24 @@ fn file_lock_rig() -> Rig {
 static CELL: AtomicUsize = AtomicUsize::new(1000);
 
 impl Rig {
-    /// A path the channel writes, with a stored row below it, so the guard refuses the caller's creation.
-    fn path(&self, channel: Channel) -> String {
+    /// A path with a stored row below it, so the guard refuses the caller's creation.
+    fn path(&self) -> String {
         let n = CELL.fetch_add(1, Ordering::SeqCst);
-        let path = match channel {
-            Channel::Seal => self.writer.fx.p(&format!("c{n}/secrets/x")),
-            _ => self.writer.fx.p(&format!("c{n}")),
-        };
+        let path = self.writer.fx.p(&format!("c{n}"));
         let below = Attrs::from([("$owner".to_string(), Value::from(self.writer.fx.owner()))]);
         self.writer.st.store.put_attrs(&format!("{path}/below"), &below).expect("seed below");
         path
     }
 
-    /// Stores a row at `path`.
-    fn store(&self, path: &str) {
-        self.writer.st.store.put_attrs(path, &stored_row(&self.writer.fx)).expect("seed the row");
+    /// Stores the channel's row at `path`.
+    fn store(&self, channel: Channel, path: &str) {
+        let row = channel.stored_row(&self.writer.fx);
+        self.writer.st.store.put_attrs(&channel.key(path), &row).expect("seed the row");
     }
 
     /// The refusal of the channel's write where nothing is stored.
     fn at_an_empty_path(&self, channel: Channel, what: &str) -> Out {
-        let path = self.path(channel);
+        let path = self.path();
         let free = self.writer.refused_write(channel, &path, &name("bytes"));
         assert_eq!(free.code(), "ancestor-claim", "{what}: at an empty path: {free:?}");
         free
@@ -274,16 +306,16 @@ enum Meanwhile {
     Opens,
 }
 
-fn second_acts(second: &Side, meanwhile: Meanwhile, path: &str) -> Vec<Out> {
+fn second_acts(second: &Side, channel: Channel, meanwhile: Meanwhile, path: &str) -> Vec<Out> {
     match meanwhile {
-        Meanwhile::Writes => vec![second.second_puts(path, json!({ "k": "w" }))],
-        Meanwhile::Deletes => vec![second.second_deletes(path)],
+        Meanwhile::Writes => vec![second.second_puts(channel, path, channel.change())],
+        Meanwhile::Deletes => vec![second.second_deletes(channel, path)],
         Meanwhile::DeletesAndRecreates => {
-            vec![second.second_deletes(path), second.second_puts(path, json!({ "k": "w" }))]
+            vec![second.second_deletes(channel, path), second.second_puts(channel, path, channel.change())]
         }
         Meanwhile::Opens => {
             let policy: Value = serde_json::from_str(OPENED).expect("a policy");
-            vec![second.second_puts(path, json!({ "$policy": policy }))]
+            vec![second.second_puts(channel, path, json!({ "$policy": policy }))]
         }
     }
 }
@@ -293,10 +325,11 @@ fn second_acts(second: &Side, meanwhile: Meanwhile, path: &str) -> Vec<Out> {
 fn second_write_finishes(rig: &Rig, channel: Channel, meanwhile: Meanwhile, failures: &mut Vec<String>) {
     let what = format!("[{}] {channel:?} {meanwhile:?}", rig.backend);
     let free = rig.at_an_empty_path(channel, &what);
-    let path = rig.path(channel);
-    rig.store(&path);
+    let path = rig.path();
+    rig.store(channel, &path);
+    let row = channel.key(&path);
     let bytes = name("bytes");
-    let seals = rig.writer.seals();
+    let secret_puts = rig.writer.secret_puts();
 
     let park = rig.writer.fx.fault.park_next_probe();
     let (writer, p, b) = (rig.writer.clone(), path.clone(), bytes.clone());
@@ -307,9 +340,9 @@ fn second_write_finishes(rig: &Rig, channel: Channel, meanwhile: Meanwhile, fail
         return;
     }
     let (second, p) = (rig.second.clone(), path.clone());
-    let acting = start(move || second_acts(&second, meanwhile, &p));
+    let acting = start(move || second_acts(&second, channel, meanwhile, &p));
     let done = acting.recv_timeout(WHILE_PARKED);
-    let left = (rig.writer.row(&path), rig.writer.events(&path));
+    let left = (rig.writer.row(&row), rig.writer.events(&path));
     park.release();
     let got = finished(&refused, &what);
 
@@ -318,7 +351,7 @@ fn second_write_finishes(rig: &Rig, channel: Channel, meanwhile: Meanwhile, fail
             if outs.iter().any(|o| *o != Out::Stored) {
                 failures.push(format!("{what}: the second write was answered {outs:?}"));
             }
-            let now = (rig.writer.row(&path), rig.writer.events(&path));
+            let now = (rig.writer.row(&row), rig.writer.events(&path));
             if now != left {
                 failures.push(format!(
                     "{what}: after the refusal the row is as the second write left it: {}, events {} then {}",
@@ -339,7 +372,7 @@ fn second_write_finishes(rig: &Rig, channel: Channel, meanwhile: Meanwhile, fail
     }
     let sha = crate::store::sha256_hex(bytes.as_bytes());
     let blob = rig.writer.st.store.get_blob_bounded(&sha, 1 << 20).expect("get_blob");
-    if !matches!(blob, BlobRead::Missing) || rig.writer.seals() != seals {
+    if !matches!(blob, BlobRead::Missing) || rig.writer.secret_puts() != secret_puts {
         failures.push(format!("{what}: a blob or a backend secret was stored"));
     }
 }
@@ -386,7 +419,7 @@ fn a_creation_walks_under_its_own_lock() {
         for &channel in &rig.channels {
             let what = format!("[{}] {channel:?}", rig.backend);
             let free = rig.at_an_empty_path(channel, &what);
-            let path = rig.path(channel);
+            let path = rig.path();
 
             let park = rig.writer.fx.fault.park_next_probe();
             let (writer, p) = (rig.writer.clone(), path.clone());
@@ -398,11 +431,12 @@ fn a_creation_walks_under_its_own_lock() {
             }
             rig.second.fx.chan.drain();
             let (second, p) = (rig.second.clone(), path.clone());
-            let second = start(move || second.second_puts(&p, json!({ "k": "w" })));
+            let second = start(move || second.second_puts(channel, &p, channel.change()));
+            let key = channel.key(&path);
             rig.second
                 .fx
                 .chan
-                .until("the second writer's lock request", |e| matches!(e, Ev::Asked(keys) if keys.contains(&path)));
+                .until("the second writer's lock request", |e| matches!(e, Ev::Asked(keys) if keys.contains(&key)));
             let early = second.recv_timeout(STILL_WAITING);
             park.release();
             let got = finished(&creating, &what);
@@ -428,10 +462,11 @@ fn a_creation_walks_under_its_own_lock() {
 fn a_second_pass_that_meets_a_stored_object_answers_after_release() {
     let mut failures = Vec::new();
     for rig in rigs() {
-        for &channel in &rig.channels {
+        // A secret's write takes its record's lock alone, in one pass.
+        for &channel in rig.channels.iter().filter(|c| **c != Channel::Secret) {
             let what = format!("[{}] {channel:?}", rig.backend);
             let free = rig.at_an_empty_path(channel, &what);
-            let path = rig.path(channel);
+            let path = rig.path();
             let tap = &rig.writer.fx.tap;
 
             // Only the second pass names the missing root with the object.

@@ -38,6 +38,7 @@ use crate::store::Store;
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::BlobUnbounded;
+use crate::wasm_exec::secret_records::record_key;
 use crate::wasm_exec::{InvokeError, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
@@ -217,23 +218,13 @@ struct Cfg {
     hooks: bool,
     /// Eventing on, but targeted-invalidation not advertised (the isolation posture).
     no_targeted: bool,
-    /// An ADR-0087 secrets mount (ws/{ws}/secrets/{name}) with a backend that counts its purges.
-    mount: bool,
     /// A host without `object-delete` (the executor's switch off).
     no_delete: bool,
 }
 
 impl Cfg {
     fn implicit() -> Cfg {
-        Cfg {
-            atomic: false,
-            strict: false,
-            inherit: false,
-            hooks: true,
-            no_targeted: false,
-            mount: false,
-            no_delete: false,
-        }
+        Cfg { atomic: false, strict: false, inherit: false, hooks: true, no_targeted: false, no_delete: false }
     }
     fn atomic(self) -> Cfg {
         Cfg { atomic: true, ..self }
@@ -250,37 +241,8 @@ impl Cfg {
     fn no_targeted(self) -> Cfg {
         Cfg { no_targeted: true, ..self }
     }
-    fn mount(self) -> Cfg {
-        Cfg { mount: true, ..self }
-    }
     fn no_delete(self) -> Cfg {
         Cfg { no_delete: true, ..self }
-    }
-}
-
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
-
-/// A secrets backend that only counts the purges it is asked for.
-struct CountingSecrets(Arc<std::sync::atomic::AtomicUsize>);
-impl crate::secrets::SecretsBackend for CountingSecrets {
-    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        Ok(crate::secrets::SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
-    }
-    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> std::io::Result<()> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "counting (object_delete_tests)"
     }
 }
 
@@ -288,8 +250,6 @@ struct Fx {
     st: Arc<AppState>,
     exec: Arc<WasmtimeExecutor>,
     fault: Arc<FaultStore>,
-    /// Backend deletes a secrets-mount fixture saw.
-    purges: Arc<std::sync::atomic::AtomicUsize>,
     root: String,
     alice: String,
     bob: String,
@@ -316,11 +276,6 @@ impl Fx {
         exec.set_hooks_enabled(cfg.hooks);
         if cfg.no_delete {
             exec.set_object_delete_supported(false);
-        }
-        let purges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        if cfg.mount {
-            exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-            exec.set_secrets_backend(Arc::new(CountingSecrets(purges.clone())));
         }
         let tag: String = uniq("od").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
         let root = format!("od{tag}");
@@ -360,9 +315,6 @@ impl Fx {
         st.store = dynstore;
         st.policy_inheritance = cfg.inherit;
         st.events_enabled = true;
-        if cfg.mount {
-            st.secrets_mount = Some(MOUNT.to_string());
-        }
         if cfg.no_targeted {
             st.process_isolation = true;
         }
@@ -370,7 +322,7 @@ impl Fx {
         if let Some(r) = runner {
             crate::bootstrap::bootstrap_js_runner(&st, r);
         }
-        let fx = Fx { st, exec, fault, purges, root, alice: token("alice"), bob: token("bob") };
+        let fx = Fx { st, exec, fault, root, alice: token("alice"), bob: token("bob") };
         fx.must_put(&fx.alice, &fx.gate(), &format!(r#"{{"x":"1","$policy":{PUBLIC_READ}}}"#)).await;
         fx.seed(&fx.home(), json!({"x":"1"})).await;
         fx
@@ -1783,36 +1735,20 @@ async fn od_conditional_commit_time_refusal_fails_the_invocation() {
     }
 }
 
-/// A path inside an ADR-0087 secrets mount is refused from its shape alone, so an existing mount path and a
-/// free one answer alike and no backend value is purged.
-async fn od_secrets_mount_path_is_forbidden() {
+/// No verb deletes a secret's record: a stored one and a free name answer alike.
+async fn od_secret_record_path_is_refused() {
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(b.store.clone(), Cfg::implicit().mount()).await;
-        let (held, free) = ("ws/w1/secrets/held", "ws/w1/secrets/free");
-        fx.seed_raw(held, "alice", json!({"k":"v"}), OPEN);
-        let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
-        spec.granted_data = true;
-        fx.exec.register_native_verb("ws/{ws}/secrets/{name}:run", spec, interpreter());
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let (held, free) = (record_key(&fx.p("held")), record_key(&fx.p("free")));
+        fx.seed_raw(&held, "alice", json!({"version":"1"}), OPEN);
         let out = fx.run("alice", "run", &fx.home(), &format!("delat {held}\ndelat {free}"));
         for line in &out {
             assert_eq!(code(line), "forbidden", "[{n}] delat: {out:?}");
         }
-        assert_eq!(
-            norm(&out[0], held),
-            norm(&out[1], free),
-            "[{n}] existing and free mount paths answer alike: {out:?}"
-        );
-        let (bound_held, bound_free) = (fx.run("alice", "run", held, "del"), fx.run("alice", "run", free, "del"));
-        assert_eq!(code(&bound_held[0]), "forbidden", "[{n}] bound del: {bound_held:?}");
-        assert_eq!(
-            norm(&bound_held[0], held),
-            norm(&bound_free[0], free),
-            "[{n}] bound del answers alike: {bound_free:?}"
-        );
-        assert!(fx.exists(held), "[{n}] the mount object stands");
-        assert_eq!(fx.purges.load(std::sync::atomic::Ordering::SeqCst), 0, "[{n}] no backend value was purged");
-        assert_eq!(fx.count(held, "onDelete"), 0, "[{n}] nothing published");
+        assert_eq!(norm(&out[0], &held), norm(&out[1], &free), "[{n}] a stored and a free name answer alike: {out:?}");
+        assert!(fx.exists(&held), "[{n}] the record stands");
+        assert_eq!(fx.count(&held, "onDelete"), 0, "[{n}] nothing published");
     }
 }
 
@@ -1888,7 +1824,7 @@ fn od_strict_cases() {
         od_strict_record_under_pattern_deletes,
         od_strict_bound_delete_by_own_exact_verb_refused,
         od_conditional_commit_time_refusal_fails_the_invocation,
-        od_secrets_mount_path_is_forbidden,
+        od_secret_record_path_is_refused,
         od_refused_scope_and_cap_publish_nothing,
         od_query_reads_committed_state_after_delete,
         od_set_subject_after_delete_conflict,
@@ -3174,26 +3110,25 @@ async fn orb_native_removal_then_failed_shared_merge_stays_pinned() {
     }
 }
 
-/// remove-bytes and remove-bytes-at answer on a reserved delegation path and on a secrets-mount path as set-bytes
+/// remove-bytes and remove-bytes-at answer on a reserved delegation path and on a secret's record as set-bytes
 /// and set-bytes-at do there, whether or not an object is stored, and change nothing.
 async fn orb_remove_bytes_on_reserved_paths_answers_as_set_bytes() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(b.store.clone(), Cfg::implicit().mount()).await;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
         fx.deploy_probe(&wasm);
         let (g_held, g_free) = (format!("tokens/grants/{}", fx.root), format!("tokens/grants/{}f", fx.root));
         fx.seed_raw(&g_held, "alice", json!({"a":"1"}), OPEN);
-        let (m_held, m_free) = ("ws/w1/secrets/held".to_string(), "ws/w1/secrets/free".to_string());
-        fx.seed_raw(&m_held, "alice", json!({"k":"v"}), OPEN);
-        for path in [&g_held, &g_free, &m_held, &m_free] {
+        let (s_held, s_free) = (record_key(&fx.p("held")), record_key(&fx.p("free")));
+        fx.seed_raw(&s_held, "alice", json!({"version":"1"}), OPEN);
+        for path in [&g_held, &g_free, &s_held, &s_free] {
             let out = fx.run("alice", "wrun", &fx.home(), &format!("setbat {path} text/plain x\nrmbat {path}"));
             assert!(out[0].starts_with("ERR:"), "[{n}] control: set-bytes-at is refused at {path}: {out:?}");
             assert_eq!(out[1], out[0], "[{n}] rmbat answers {path} as setbat does: {out:?}");
         }
-        assert!(!fx.has_blob_keys(&g_held) && !fx.has_blob_keys(&m_held), "[{n}] nothing changed");
-        assert!(!fx.exists(&g_free) && !fx.exists(&m_free), "[{n}] nothing was created");
-        assert_eq!(fx.purges.load(std::sync::atomic::Ordering::SeqCst), 0, "[{n}] no backend value was purged");
+        assert!(!fx.has_blob_keys(&g_held) && !fx.has_blob_keys(&s_held), "[{n}] nothing changed");
+        assert!(!fx.exists(&g_free) && !fx.exists(&s_free), "[{n}] nothing was created");
     }
 }
 

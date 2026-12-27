@@ -56,8 +56,6 @@ enum By {
     Own {
         marked: bool,
     },
-    /// `secret_seal` on the secrets mount.
-    Seal,
     /// An atomic write set that deletes the parent and creates the child.
     Swap,
 }
@@ -101,21 +99,6 @@ impl By {
             By::Swap => {
                 let parent = path.rsplit_once('/').expect("a parent").0;
                 invoke_as(fx, &bob(fx), &fx.p("drv"), &format!("delat {parent}\nsetat {path} k v"))
-            }
-            By::Seal => {
-                let r = fx.exec.secret_seal(
-                    path,
-                    &principal(&bob(fx)),
-                    zeroize::Zeroizing::new(b"v".to_vec()),
-                    None,
-                    CreateOrigin::REQUEST,
-                );
-                match r {
-                    Ok(_) => Out::Stored,
-                    Err(InvokeError::NotFound) => refused("not-found"),
-                    Err(InvokeError::Refused { code, detail }) => Out::Refused { code: code.to_string(), detail },
-                    Err(e) => refused(&format!("{e:?}")),
-                }
             }
         }
     }
@@ -424,36 +407,6 @@ fn a_child_carrying_its_own_policy_and_the_private_parent_take_turns() {
                     failures
                         .push(format!("[{}/marked {marked}/deep {deep}/parent first {parent_leads}] {e}", node.name));
                 }
-            }
-        }
-    }
-    report(failures);
-}
-
-/// The value reaches the backend once when the seal is stored, and never when it is refused.
-#[test]
-fn a_seal_and_the_private_parent_take_turns() {
-    let tag = tag();
-    let mut failures = Vec::new();
-    for node in nodes(&tag) {
-        for parent_leads in [false, true] {
-            let fx = Fx::new(&node, GUARDED, &tag);
-            let (x, row) = (fx.p("x"), fx.p("x/secrets/s"));
-            let res = if parent_leads {
-                let r = parent_first(&fx, &fx, &x, &row, By::Seal);
-                check_parent_first(&fx, &x, &row, By::Seal, &r)
-            } else {
-                let r = child_first(&fx, &fx, &x, &row, By::Seal);
-                check_child_first(&fx, &x, &row, &r)
-            };
-            let puts = fx.seals.puts.load(Ordering::SeqCst);
-            let want = usize::from(!parent_leads);
-            if res.is_err() || puts != want {
-                failures.push(format!(
-                    "[{}/parent first {parent_leads}] {}; backend writes: {puts}, wanted {want}",
-                    node.name,
-                    res.err().unwrap_or_default()
-                ));
             }
         }
     }

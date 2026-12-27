@@ -21,7 +21,8 @@ use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{call, create, token, token_with, Resp, SECRET};
 use crate::tests::sec_principal_tests::stock;
-use crate::tests::webhook_verify_tests::{self as webhook, Be, Counting, Opts, Rig, KEY};
+use crate::tests::secrets_rig::Vault;
+use crate::tests::webhook_verify_tests::{self as webhook, Be, Opts, Rig, KEY};
 use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 /// This module's owner. Grant and sub-token mints are rate-limited per subject across the whole test
@@ -315,17 +316,16 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
 /// A verify-gated receiver, with a secret bound to the route and its owner.
 async fn deploy_verify_gated(st: &Arc<AppState>, owner: &str, route: &str) {
     let path = format!("ws/1/secrets/{}", ns());
-    let verifiers = format!(r#"[{{"route":"{route}","owner":"{owner}"}}]"#);
-    put_object(st, &token(owner), &path, json!({"verifiers": verifiers})).await;
-    let (status, text) = crate::tests::test_support::put_secret(st, Some(&token(owner)), &path, KEY).await;
-    assert!(status.is_success(), "setup: the value is sealed: {status} {text}");
+    let body = json!({"value": KEY, "verifiers": [{"route": route, "owner": owner}]});
+    let r = stock(st, "PUT", &format!("/secrets/{path}"), Some(&token(owner)), &[], Some(body)).await;
+    assert!(r.status.is_success(), "setup: the secret is written: {} {}", r.status, r.text);
     let extra = format!("&http=true&request_headers=x-github-event&verify=github&verify_secret={path}&llm=deny");
     deploy_js(st, &token(owner), route, &extra, "function handle(i){ return {status: 200}; }").await;
     let info = st.exec.verb_info(route).expect("deployed");
     assert!(info.http.is_some_and(|h| h.verify.is_some()), "setup: {route} is verify-gated");
 }
 
-/// `verifies` also turns on webhook verification, with the secrets mount and egress it needs.
+/// `verifies` also turns on webhook verification, with the secrets and egress it needs.
 fn bound_state(
     binding: ObjectBinding,
     operator: Option<String>,
@@ -336,7 +336,7 @@ fn bound_state(
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     natives(&exec);
     let webhooks = verifies.then(|| {
-        let backend = Arc::new(Counting::default());
+        let backend = Arc::new(Vault::default());
         let (wrapped, cache) = crate::http_verb::webhook::keys::wrap_for_boot(backend);
         let crate::egress::EgressBoot::On { config: egress, .. } = crate::egress::decide_egress_boot(
             Some("api.example.com:443"),
@@ -348,7 +348,6 @@ fn bound_state(
             panic!("egress did not configure");
         };
         exec.set_egress_config(egress.clone());
-        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
         exec.set_secrets_backend(wrapped.clone());
         (egress, wrapped, cache)
     });
@@ -358,7 +357,6 @@ fn bound_state(
     st.store = store;
     if let Some((egress, backend, cache)) = webhooks {
         st.egress = Some(egress);
-        st.secrets_mount = Some("ws/{ws}/secrets/{name}".to_string());
         st.secrets_backend = Some(backend);
         st.webhook_keys = Some(cache);
         st.http_verbs = crate::http_verb::config_from_values(&crate::http_verb::EnvValues {
@@ -1221,31 +1219,13 @@ async fn the_authority_test_agrees_for_a_trusted_header_identity() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A verb under the secrets mount and a seeded verb answer as their replacement does.
+/// A seeded verb answers as its replacement does.
 #[tokio::test]
-async fn the_authority_test_agrees_under_the_secrets_mount_and_for_seeded_verbs() {
+async fn the_authority_test_agrees_for_seeded_verbs() {
     if js_runner().is_none() || !py() {
         return;
     }
     let mut wrong = Vec::new();
-    let st = bound_state(ObjectBinding::Implicit, None, true, |_| {});
-    let alice = token(OWNER);
-    let route = format!("ws/1/secrets/{}:run", ns());
-    let uri = format!("/act/modules?verb={route}&kind=action&lang=text/javascript&exec=public");
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header(header::HOST, "localhost")
-        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-        .header(header::CONTENT_TYPE, "text/javascript")
-        .body(Body::from("function invoke(i){ return 'first'; }"))
-        .unwrap();
-    let deployed = crate::grants::test_router(&st).oneshot(req).await.expect("response").status();
-    for who in [OWNER, "carol"] {
-        let cell = format!("secrets mount (deploy {deployed}) {who}");
-        agree(&st, bearer(&token(who)), &route, &cell, &mut wrong).await;
-    }
-
     let st = bound_state(ObjectBinding::Implicit, None, false, |_| {});
     crate::tests::test_support::seed_playground_scripts(&st);
     let records = st.store.deployments().expect("records");

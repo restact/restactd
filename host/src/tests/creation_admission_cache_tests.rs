@@ -37,7 +37,7 @@ struct World {
 
 async fn world(c: &Capped, atomic: bool, guard: bool, wasm: &[u8]) -> World {
     let (root, home, who) = (name("ac"), name("hm"), name("bob"));
-    let r = rig_with(c.store.clone(), atomic, None, None, |exec| {
+    let r = rig_with(c.store.clone(), atomic, None, |exec| {
         if guard {
             exec.set_ancestry_guard(AncestryGuard::Objects);
         }

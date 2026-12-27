@@ -20,7 +20,9 @@
 //! `sp275_`.
 
 use crate::store::AttrsExt;
+use crate::tests::secrets_rig::Vault;
 use crate::tests::test_support::put_secret;
+use crate::wasm_exec::secret_records::record_key;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -743,42 +745,16 @@ async fn sp276_the_client_prefix_reservation_is_unchanged() {
 }
 
 // =========================================================================
-// #275 -- secret_seal does not claim a legacy ownerless mount slot
+// #275 -- a write of a secret's value claims no record that has no owner
 // =========================================================================
-
-const MOUNT_PATTERN: &str = "ws/{ws}/secrets/{name}";
-
-struct Sink;
-impl crate::secrets::SecretsBackend for Sink {
-    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        Ok(crate::secrets::SecretMeta { version: 2, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_100 })
-    }
-    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "mock (sec_principal_tests)"
-    }
-}
 
 fn secrets_state(store: Arc<dyn Store>) -> Arc<AppState> {
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    exec.set_secrets_backend(Arc::new(Sink));
+    exec.set_secrets_backend(Arc::new(Vault::default()));
     exec.set_policy_inheritance(true);
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
-    st.secrets_mount = Some(MOUNT_PATTERN.to_string());
     st.policy_inheritance = true;
     Arc::new(st)
 }
@@ -801,76 +777,70 @@ fn owner_of(st: &Arc<AppState>, path: &str) -> Option<String> {
 
 const PUBLIC_WRITE: &str = r#"{"read":["public"],"write":["public"],"delete":["owner"],"inherit":false}"#;
 
-/// ADR-0111 D1: a value write to a legacy OWNERLESS slot whose own `$policy` admits the
-/// writer must not record the writer as owner (it is a rotation of an existing object,
-/// not a birth). Control: the same write on an OWNED slot leaves the owner alone (so a
+/// ADR-0111 D1: a value write to an OWNERLESS secret whose own `$policy` admits the
+/// writer must not record the writer as owner (it is a rotation of a stored secret,
+/// not a birth). Control: the same write of an OWNED secret leaves the owner alone (so a
 /// red run is the claim and not a broken harness).
-async fn sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot() {
+async fn sp275_a_value_write_does_not_claim_an_ownerless_secret() {
     for b in backends() {
         let n = b.name;
         let st = secrets_state(b.store.clone());
         let ws = uniq("w");
-        let owned = format!("ws/{ws}/secrets/owned");
-        let legacy = format!("ws/{ws}/secrets/legacy");
-        seed(&st, &owned, Some("alice"), Some(PUBLIC_WRITE));
-        seed(&st, &legacy, None, Some(PUBLIC_WRITE));
-        assert_eq!(owner_of(&st, &legacy), None, "[{n}] the fixture is ownerless");
+        let owned = format!("ws/{ws}/owned");
+        let legacy = format!("ws/{ws}/legacy");
+        seed(&st, &record_key(&owned), Some("alice"), Some(PUBLIC_WRITE));
+        seed(&st, &record_key(&legacy), None, Some(PUBLIC_WRITE));
+        assert_eq!(owner_of(&st, &record_key(&legacy)), None, "[{n}] the fixture is ownerless");
 
         let (status, text) = put_secret(&st, Some(&token("carol")), &owned, "s3cret").await;
-        assert!(status.is_success(), "[{n}] control: a policy-admitted rotation of an owned slot: {}", text);
-        assert_eq!(owner_of(&st, &owned).as_deref(), Some("alice"), "[{n}] control: the owner is unchanged");
+        assert!(status.is_success(), "[{n}] control: a policy-admitted rotation of an owned secret: {}", text);
+        assert_eq!(
+            owner_of(&st, &record_key(&owned)).as_deref(),
+            Some("alice"),
+            "[{n}] control: the owner is unchanged"
+        );
 
         let (status, text) = put_secret(&st, Some(&token("carol")), &legacy, "s3cret").await;
-        assert!(!status.is_server_error(), "[{n}] {status}: {text}");
-        assert_eq!(
-            owner_of(&st, &legacy),
-            None,
-            "[{n}] carol's value write claimed the ownerless slot (status {})",
-            status
-        );
+        assert_eq!(status, StatusCode::OK, "[{n}] {text}");
+        assert_eq!(owner_of(&st, &record_key(&legacy)), None, "[{n}] carol's value write claimed the ownerless secret");
     }
 }
 
-/// The ungoverned, policy-less variant: a legacy slot with neither `$owner` nor
-/// `$policy`. The write may be admitted or refused, but it must never record the
-/// writer as the owner. (Expected fail-closed result: refused, because the owner-only
-/// restamp of a policy-less slot belongs to the slot's own owner and it has none.)
-async fn sp275_a_policy_less_ownerless_slot_is_not_claimed_either() {
+/// The policy-less variant: a record with neither `$owner` nor `$policy` is judged owner-only, so carol cannot read
+/// it and gets the answer of a caller who meets a hidden secret. The write changes nothing.
+async fn sp275_a_policy_less_ownerless_secret_is_not_claimed_either() {
     for b in backends() {
         let n = b.name;
         let st = secrets_state(b.store.clone());
         let ws = uniq("w");
-        // carol owns a governing anchor, so her fill passes the write gates and reaches
-        // the rule-2 owner check, which refuses (the slot has no owner to satisfy it).
+        // carol owns a governing anchor, so nothing above the record refuses her.
         seed(
             &st,
             &format!("ws/{ws}"),
             Some("carol"),
             Some(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":true}"#),
         );
-        let legacy = format!("ws/{ws}/secrets/bare");
-        seed(&st, &legacy, None, None);
+        let legacy = format!("ws/{ws}/bare");
+        seed(&st, &record_key(&legacy), None, None);
+        let before = st.store.get_attrs(&record_key(&legacy)).expect("record");
         let (status, text) = put_secret(&st, Some(&token("carol")), &legacy, "s3cret").await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "[{n}] {}", text);
-        assert!(text.contains("delete and recreate"), "[{n}] the refusal names the fix: {}", text);
-        assert_eq!(
-            owner_of(&st, &legacy),
-            None,
-            "[{n}] carol claimed a policy-less ownerless slot (status {})",
-            status
-        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "[{n}] {}", text);
+        let after = st.store.get_attrs(&record_key(&legacy)).expect("record");
+        assert_eq!(after, before, "[{n}] carol's refused write changed the record");
+        let (status, text) = put_secret(&st, Some(&token("carol")), &format!("ws/{ws}/free"), "s3cret").await;
+        assert_eq!(status, StatusCode::CREATED, "[{n}] control: carol may create beside it: {text}");
     }
 }
 
 /// A true birth still records its creator as the owner (the fix must not break creation).
-async fn sp275_a_fresh_slot_is_still_born_owned() {
+async fn sp275_a_fresh_secret_is_still_born_owned() {
     for b in backends() {
         let n = b.name;
         let st = secrets_state(b.store.clone());
-        let fresh = format!("ws/{}/secrets/fresh", uniq("w"));
+        let fresh = format!("ws/{}/fresh", uniq("w"));
         let (status, text) = put_secret(&st, Some(&token("carol")), &fresh, "s3cret").await;
-        assert!(status.is_success(), "[{n}] {status}: {text}");
-        assert_eq!(owner_of(&st, &fresh).as_deref(), Some("carol"), "[{n}] a fresh slot records its creator");
+        assert_eq!(status, StatusCode::CREATED, "[{n}] {text}");
+        assert_eq!(owner_of(&st, &record_key(&fresh)).as_deref(), Some("carol"), "[{n}] a secret records its creator");
     }
 }
 
@@ -901,10 +871,10 @@ async fn sp276_anonymous_subject_reservation_across_all_carriers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sp275_mediated_value_write_ownerless_and_fresh_slot_cases() {
+async fn sp275_value_write_ownerless_and_fresh_secret_cases() {
     crate::tests::test_support::run_async_cases!(
-        sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot,
-        sp275_a_policy_less_ownerless_slot_is_not_claimed_either,
-        sp275_a_fresh_slot_is_still_born_owned,
+        sp275_a_value_write_does_not_claim_an_ownerless_secret,
+        sp275_a_policy_less_ownerless_secret_is_not_claimed_either,
+        sp275_a_fresh_secret_is_still_born_owned,
     );
 }

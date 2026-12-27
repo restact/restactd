@@ -133,14 +133,6 @@ impl Fx {
         Arc::new(node_state(&self.exec, &self.st.store, &self.st.coordinator, binding, operator))
     }
 
-    /// A strict node over the same executor and store with a secrets mount set, which reserves the name `seal`.
-    fn mounted(&self, mount: &str) -> Arc<AppState> {
-        self.exec.pin_secret_seal(mount);
-        let mut st = node_state(&self.exec, &self.st.store, &self.st.coordinator, Strict, &self.id.alice_sub);
-        st.secrets_mount = Some(mount.to_string());
-        Arc::new(st)
-    }
-
     /// An object path unique to this run.
     fn obj(&self, name: &str) -> String {
         format!("{}{name}", self.id.tag)
@@ -1647,37 +1639,6 @@ async fn the_declarations_are_read_by_who_may_delete_the_missing_object() {
         let r = assert_same_read(n, &fx, None, &props_uri(&route)).await;
         assert_ne!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         assert!(!r.text.contains(PROP), "[{n}] {}", r.text);
-
-        // The same under a reserved name, set up before the name is reserved. As long as `never`, so the lengths agree.
-        let anon = fx.obj("arv");
-        let anon_route = format!("{anon}/{{id}}:seal");
-        fx.put(&fx.id.alice, &anon, json!({"k": "v"})).await;
-        fx.verb(&anon_route, closed()).await;
-        owned_by_anonymous(n, &fx, &anon_route);
-        fx.put(&fx.id.bob, &format!("{anon}/1"), json!({PROP: "555"})).await;
-        assert_no_content(n, &send(&fx.imp, "DELETE", &format!("/act/{anon}"), Some(&fx.id.alice), None).await);
-
-        // A reserved name, which anyone but the remover finds no verb under.
-        let (o, never) = (fx.obj("rsv"), fx.obj("nvr"));
-        let route = format!("{o}/{{id}}:seal");
-        fx.put(&fx.id.alice, &o, json!({"k": "v"})).await;
-        fx.verb(&route, closed()).await;
-        fx.put(&fx.id.bob, &format!("{o}/1"), json!({PROP: "555"})).await;
-        assert_no_content(n, &send(&fx.imp, "DELETE", &format!("/act/{o}"), Some(&fx.id.alice), None).await);
-        let st = fx.mounted(&format!("{}/{{id}}", fx.obj("vault")));
-        let read = send(&st, "GET", &props_uri(&route), Some(&fx.id.alice), None).await;
-        assert_eq!(read.status, StatusCode::OK, "[{n}] {}", read.text);
-        let none = send(&st, "GET", &props_uri(&format!("{never}/{{id}}:seal")), Some(&fx.id.carol), None).await;
-        assert_eq!(none.status, StatusCode::NOT_FOUND, "[{n}] control: {}", none.text);
-        let carol = send(&st, "GET", &props_uri(&route), Some(&fx.id.carol), None).await;
-        assert_eq!(wire(&carol, &o, "O"), wire(&none, &never, "O"), "[{n}]");
-        assert_eq!(carol.headers, none.headers, "[{n}]");
-
-        let none = send(&st, "GET", &props_uri(&format!("{never}/{{id}}:seal")), None, None).await;
-        assert_eq!(none.status, StatusCode::NOT_FOUND, "[{n}] control: {}", none.text);
-        let read = send(&st, "GET", &props_uri(&anon_route), None, None).await;
-        assert_eq!(wire(&read, &anon, "O"), wire(&none, &never, "O"), "[{n}]");
-        assert_eq!(read.headers, none.headers, "[{n}]");
     }
 }
 
@@ -1717,80 +1678,6 @@ async fn the_operator_may_open_the_rule_of_a_verb_at_root_scope() {
         assert_no_content(n, &declare_if(&fx.st, &fx.id.alice, route, &tag, &[opened()]).await);
         assert_no_content(n, &fx.delete_code(Some(&fx.id.alice), route).await);
         assert!(fx.declared(route).is_none(), "[{n}] the verb is gone");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_rule_of_a_verb_whose_name_is_reserved_is_opened_by_who_may_remove_it() {
-    for b in backends() {
-        let n = b.name;
-        let fx = Fx::new(b.store.clone(), Strict);
-        let (o, bare) = (fx.obj("o"), fx.obj("p"));
-        let (route, bare_route) = (format!("{o}/{{id}}:seal"), format!("{bare}/{{id}}:seal"));
-        let mut tag = None;
-        // The last tag kept is that of `route`.
-        for (object, route) in [(&bare, &bare_route), (&o, &route)] {
-            fx.put(&fx.id.alice, object, json!({"k": "v"})).await;
-            fx.deploy(&fx.st, &fx.id.alice, route).await;
-            let r = fx.declare(route, &[closed()]).await;
-            assert_ok(n, &r);
-            tag = r.headers.get(header::ETAG).cloned();
-        }
-        let tag = tag.expect("an entity tag");
-        fx.put(&fx.id.bob, &format!("{o}/1"), json!({PROP: "555"})).await;
-        let st = fx.mounted(&format!("{}/{{id}}", fx.obj("vault")));
-        let code = format!("/act/{}/code", enc(&route));
-        assert_write_refused(n, &send(&st, "DELETE", &code, Some(&fx.id.alice), None).await, &[PROP]);
-
-        let reserved = Fx::declare_on(&st, Some(&fx.id.alice), &route, &[closed()]).await;
-        assert_eq!(reserved.status, StatusCode::FORBIDDEN, "[{n}] {}", reserved.text);
-        assert!(reserved.text.contains("reserved"), "[{n}] {}", reserved.text);
-        let before = fx.declared(&route);
-        // The read of the stored verb waits for a blocking-read permit, as other property reads do.
-        let mut busy = node_state(&fx.exec, &fx.st.store, &fx.st.coordinator, Strict, &fx.id.alice_sub);
-        busy.secrets_mount = st.secrets_mount.clone();
-        let wait = std::time::Duration::from_millis(10);
-        busy.read_limiter = Arc::new(crate::read_limiter::ReadLimiter::new(Some(0), None, wait));
-        let r = Fx::declare_on(&Arc::new(busy), Some(&fx.id.alice), &route, &[opened()]).await;
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] {}", r.text);
-        for defs in [vec![], vec![opened(), json!({"name": "colour"})]] {
-            let r = declare_if(&st, &fx.id.alice, &route, &tag, &defs).await;
-            assert_eq!(wire(&r, "", ""), wire(&reserved, "", ""), "[{n}] not an opening");
-        }
-        for (label, r) in [
-            ("no tag", Fx::declare_on(&st, Some(&fx.id.alice), &route, &[opened()]).await),
-            ("any tag", declare_if(&st, &fx.id.alice, &route, &any_tag(), &[opened()]).await),
-        ] {
-            assert_eq!(wire(&r, "", ""), wire(&reserved, "", ""), "[{n}] {label}");
-        }
-        // Who may remove the verb reads its declarations; anyone else is answered as for no verb.
-        let absent = format!("{}/{{id}}:seal", fx.obj("q"));
-        let read = send(&st, "GET", &props_uri(&route), Some(&fx.id.alice), None).await;
-        assert_eq!(read.status, StatusCode::OK, "[{n}] {}", read.text);
-        assert_eq!(read.headers.get(header::ETAG), Some(&tag), "[{n}] the tag");
-        let none = send(&st, "GET", &props_uri(&absent), Some(&fx.id.carol), None).await;
-        assert_eq!(none.status, StatusCode::NOT_FOUND, "[{n}] control: {}", none.text);
-        let carol = send(&st, "GET", &props_uri(&route), Some(&fx.id.carol), None).await;
-        assert_eq!(wire(&carol, &fx.obj("o"), "O"), wire(&none, &fx.obj("q"), "O"), "[{n}]");
-
-        // A caller who may not remove the verb, with and without the verb and the objects below.
-        let carol = Fx::declare_on(&st, Some(&fx.id.carol), &route, &[opened()]).await;
-        let other = Fx::declare_on(&st, Some(&fx.id.carol), &route, &[closed()]).await;
-        assert_eq!(wire(&carol, "", ""), wire(&other, "", ""), "[{n}]");
-        for (name, elsewhere) in [(fx.obj("p"), &bare_route), (fx.obj("q"), &absent)] {
-            let r = Fx::declare_on(&st, Some(&fx.id.carol), elsewhere, &[opened()]).await;
-            assert_eq!(wire(&r, &name, "O"), wire(&carol, &o, "O"), "[{n}] {elsewhere}");
-        }
-        assert_eq!(fx.declared(&route), before, "[{n}] unchanged");
-
-        let stale = header::HeaderValue::from_static("\"stale\"");
-        let r = declare_if(&st, &fx.id.alice, &route, &stale, &[opened()]).await;
-        assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "[{n}] {}", r.text);
-        let r = declare_if(&st, &fx.id.alice, &route, &tag, &[opened()]).await;
-        assert_no_content(n, &r);
-        assert!(r.headers.get(header::ETAG).is_some_and(|t| *t != tag && !t.is_empty()), "[{n}] the new entity tag");
-        assert_no_content(n, &send(&st, "DELETE", &code, Some(&fx.id.alice), None).await);
-        assert!(fx.declared(&route).is_none(), "[{n}] the verb is gone");
     }
 }
 
@@ -2137,7 +2024,7 @@ const NO_OTHER_WRITE: &str = "Where this server takes no such write, because the
                               begins with {…} under strict object binding, the operator has to change that setting \
                               first; once the stored objects are deleted, no rule has to be opened. Then GET";
 
-/// A verb at root scope takes no other write of its declarations under strict binding, nor does one of a reserved name.
+/// A verb at root scope takes no other write of its declarations under strict binding.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_matcher_that_no_write_can_correct_gets_a_step_that_works() {
     // Its own database: one verb is at root scope and its rule covers the whole store.
@@ -2152,13 +2039,6 @@ async fn a_matcher_that_no_write_can_correct_gets_a_step_that_works() {
         let r = fx.delete_code(Some(&fx.id.alice), &route).await;
         assert!(detail(&r).contains("has to correct"), "[{n}] control: {}", r.text);
         assert!(!detail(&r).contains("takes no such write"), "[{n}] control: {}", r.text);
-
-        let sealed = format!("{o}/{{id}}:seal");
-        fx.verb(&sealed, json!({"name": "email", "acl": {"read": ["owner"]}})).await;
-        store_acl(&fx, &sealed, acl.clone());
-        let st = fx.mounted(&format!("{}/{{id}}", fx.obj("vault")));
-        let r = send(&st, "DELETE", &format!("/act/{}/code", enc(&sealed)), Some(&fx.id.alice), None).await;
-        assert!(detail(&r).contains(NO_OTHER_WRITE), "[{n}] reserved: {}", r.text);
 
         let root = "{id}:x";
         fx.deploy(&fx.imp, &fx.id.alice, root).await;

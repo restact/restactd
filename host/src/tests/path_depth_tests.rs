@@ -14,17 +14,17 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use tracing_subscriber::layer::SubscriberExt;
 
-use crate::ancestry_guard::CreateOrigin;
 use crate::app_state::AppState;
 use crate::policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::{Attrs, Store};
 use crate::telemetry::facade::TARGET_GUEST_WASM;
 use crate::telemetry::test_capture::CaptureLayer;
-use crate::tests::anchor_create_race_tests::Seals;
 use crate::tests::anchored_definitions_tests::{raw, R};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, token_with, uniq, Backend, Scratch, SECRET};
 use crate::tests::object_parsed_cap_tests::records;
+use crate::tests::secrets_rig::{planted, Vault};
+use crate::wasm_exec::secret_records::record_key;
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, WasmtimeExecutor};
 use crate::InvokeError;
 use crate::VerbKind;
@@ -64,25 +64,24 @@ pub(crate) struct Rig {
     pub(crate) st: Arc<AppState>,
     pub(crate) exec: Arc<WasmtimeExecutor>,
     pub(crate) fault: Arc<FaultStore>,
-    pub(crate) seals: Arc<Seals>,
+    pub(crate) vault: Arc<Vault>,
     pub(crate) owner: String,
     token: String,
 }
 
-fn rig(b: &Backend, atomic: bool, mount: Option<&str>) -> Rig {
-    rig_on(b.store.clone(), atomic, mount, None)
+fn rig(b: &Backend, atomic: bool) -> Rig {
+    rig_on(b.store.clone(), atomic, None)
 }
 
 /// [`rig`] over any store, with an optional connector prefix.
-pub(crate) fn rig_on(backing: Arc<dyn Store>, atomic: bool, mount: Option<&str>, connector: Option<&str>) -> Rig {
-    rig_with(backing, atomic, mount, connector, |_| {})
+pub(crate) fn rig_on(backing: Arc<dyn Store>, atomic: bool, connector: Option<&str>) -> Rig {
+    rig_with(backing, atomic, connector, |_| {})
 }
 
 /// [`rig_on`] with more executor setup before it is shared.
 pub(crate) fn rig_with(
     backing: Arc<dyn Store>,
     atomic: bool,
-    mount: Option<&str>,
     connector: Option<&str>,
     setup: impl FnOnce(&mut WasmtimeExecutor),
 ) -> Rig {
@@ -92,27 +91,28 @@ pub(crate) fn rig_with(
     exec.set_policy_inheritance(true);
     exec.set_atomic_invocation(atomic);
     exec.set_egress_connector_prefix(connector.map(str::to_string));
-    let seals = Arc::new(Seals::default());
-    if let Some(m) = mount {
-        exec.set_secrets_mount_pattern(Some(m.to_string()));
-        exec.set_secrets_backend(seals.clone());
-    }
+    let vault = Arc::new(Vault::default());
+    exec.set_secrets_backend(vault.clone());
     setup(&mut exec);
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.policy_inheritance = true;
-    st.secrets_mount = mount.map(str::to_string);
     let owner = name("alice");
     let token = token(&owner);
-    Rig { st: Arc::new(st), exec, fault, seals, owner, token }
+    Rig { st: Arc::new(st), exec, fault, vault, owner, token }
 }
 
 impl Rig {
     async fn http(&self, method: &str, uri: &str, ctype: &str, body: &str) -> R {
         let ctype = (!body.is_empty()).then_some(ctype);
         raw(&self.st, method, &format!("/act/{uri}"), Some(&self.token), ctype, body).await
+    }
+    /// One request on the secret `name` as the owner.
+    async fn secret(&self, method: &str, name: &str, body: &str) -> R {
+        let ctype = (!body.is_empty()).then_some(JSON);
+        raw(&self.st, method, &format!("/secrets/{name}"), Some(&self.token), ctype, body).await
     }
     pub(crate) fn stored(&self, path: &str) -> Attrs {
         self.st.store.get_attrs(path).expect("get_attrs")
@@ -176,7 +176,7 @@ async fn a_data_plane_creation_past_32_segments_is_refused() {
     ];
     let mut failures = Vec::new();
     for b in backends() {
-        let r = rig(&b, false, None);
+        let r = rig(&b, false);
         for (what, method, ctype, body) in channels {
             let n = format!("[{}] {what}", b.name);
             let root = name("dp");
@@ -220,48 +220,30 @@ fn principal(subject: &str) -> crate::auth::Principal {
     }
 }
 
-// ---- sealed secrets ------------------------------------------------------------------------------
+// ---- secrets -------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_secret_born_past_32_segments_is_refused_before_the_backend() {
     let mut failures = Vec::new();
     for b in backends() {
         for n_seg in [LIMIT, OVER] {
-            for seal in [false, true] {
-                let n = format!("[{}] {} at {n_seg}", b.name, if seal { "seal" } else { "PUT on the mount" });
+            for (body, values) in [(r#"{"value":"v"}"#, 1), ("{}", 0)] {
+                let n = format!("[{}] PUT {body} at {n_seg}", b.name);
                 let root = name("se");
                 let _scratch = scratch(&b, &root);
-                let dir = format!("{}/secrets", deep(&root, n_seg - 2));
-                let r = rig(&b, false, Some(&format!("{dir}/{{name}}")));
-                let path = format!("{dir}/one");
-                assert_eq!(path.split('/').count(), n_seg);
+                let r = rig(&b, false);
+                let path = deep(&root, n_seg);
                 let from = r.reads();
-                let answer: Result<(), String> = if seal {
-                    let who = principal(&r.owner);
-                    match r.exec.secret_seal(
-                        &path,
-                        &who,
-                        zeroize::Zeroizing::new(b"v".to_vec()),
-                        None,
-                        CreateOrigin::REQUEST,
-                    ) {
-                        Ok(_) => Err("wanted invalid-input naming 32, got stored".into()),
-                        Err(crate::InvokeError::BadRequest(d)) if d.contains("32") && !d.contains(&root) => Ok(()),
-                        Err(e) => Err(format!("wanted invalid-input naming 32, got {e:?}")),
-                    }
-                } else {
-                    // An empty slot: the value itself only goes through `seal`.
-                    let got = r.http("PUT", &path, JSON, "{}").await;
-                    refusal(&got, &root)
-                };
+                let got = r.secret("PUT", &path, body).await;
                 let walked = r.ancestor_reads(&path, from);
-                let (puts, stored) = (r.seals.puts.load(Ordering::SeqCst), !r.stored(&path).is_empty());
+                let (puts, stored) = (r.vault.calls("put"), !r.stored(&record_key(&path)).is_empty());
                 if n_seg == LIMIT {
-                    assert_eq!((puts, stored), (usize::from(seal), true), "{n} control: stored; {answer:?}");
+                    assert_eq!(got.status, StatusCode::CREATED, "{n} control: {}", got.text);
+                    assert_eq!((puts, stored), (values, true), "{n} control: stored");
                     assert!(walked > 0, "{n}: the fixture saw no ancestor read at 32");
                     continue;
                 }
-                if let Err(e) = answer {
+                if let Err(e) = refusal(&got, &root) {
                     failures.push(format!("{n}: {e}"));
                 }
                 if walked != 0 || puts != 0 || stored {
@@ -416,7 +398,7 @@ async fn foreign_matrix(verb: Verb<'_>, label: &str) {
     let mut failures = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
-            let r = rig(&b, atomic, None);
+            let r = rig(&b, atomic);
             let home = name("hm");
             let _home = scratch(&b, &home);
             verb.deploy(&r, &format!("{home}/{{id}}")).await;
@@ -460,7 +442,7 @@ async fn bound_matrix(verb: Verb<'_>, label: &str) {
     let mut failures = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
-            let r = rig(&b, atomic, None);
+            let r = rig(&b, atomic);
             for n_seg in [LIMIT, OVER] {
                 for op in bound_ops(verb) {
                     let n = format!("[{} {label} atomic={atomic}] {op} at {n_seg}", b.name);
@@ -527,7 +509,7 @@ async fn a_guest_write_creating_its_bound_object_past_32_segments_is_refused() {
 async fn control_a_native_shared_property_write_below_a_deeper_definition_works() {
     for b in backends() {
         for atomic in [false, true] {
-            let r = rig(&b, atomic, None);
+            let r = rig(&b, atomic);
             for existing in [false, true] {
                 let n = format!("[{} atomic={atomic} existing={existing}]", b.name);
                 let root = name("sh");
@@ -556,7 +538,7 @@ async fn control_a_native_shared_property_write_below_a_deeper_definition_works(
 fn a_seeded_object_past_32_segments_is_refused() {
     let mut failures = Vec::new();
     for b in backends() {
-        let r = rig(&b, false, None);
+        let r = rig(&b, false);
         for n_seg in [LIMIT, OVER] {
             let n = format!("[{}] seed at {n_seg}", b.name);
             let root = name("sd");
@@ -595,7 +577,7 @@ fn a_seeded_object_past_32_segments_is_refused() {
 async fn an_mcp_call_action_creating_past_32_segments_is_refused() {
     let mut failures = Vec::new();
     for b in backends() {
-        let mut r = rig(&b, false, None);
+        let mut r = rig(&b, false);
         Arc::get_mut(&mut r.st).expect("state not shared yet").mcp_enabled = true;
         let home = name("hm");
         let _home = scratch(&b, &home);
@@ -640,7 +622,7 @@ async fn control_an_object_stored_deeper_is_read_written_and_deleted() {
     for b in backends() {
         for atomic in [false, true] {
             let n = format!("[{} atomic={atomic}]", b.name);
-            let r = rig(&b, atomic, None);
+            let r = rig(&b, atomic);
             let root = name("ex");
             let _scratch = scratch(&b, &root);
             let home = name("hm");
@@ -706,19 +688,12 @@ async fn control_a_secret_stored_deeper_rotates() {
     for b in backends() {
         let root = name("se");
         let _scratch = scratch(&b, &root);
-        let dir = format!("{}/secrets", deep(&root, OVER - 2));
-        let r = rig(&b, false, Some(&format!("{dir}/{{name}}")));
-        let path = format!("{dir}/one");
-        r.seed(&path, &[("version", "1"), ("$policy", &crate::secrets::birth_policy_json())]);
-        let got = r.exec.secret_seal(
-            &path,
-            &principal(&r.owner),
-            zeroize::Zeroizing::new(b"v".to_vec()),
-            None,
-            CreateOrigin::REQUEST,
-        );
-        assert!(got.is_ok(), "[{}] rotate: {:?}", b.name, got.err());
-        assert_eq!(r.seals.puts.load(Ordering::SeqCst), 1, "[{}] the backend was written", b.name);
+        let r = rig(&b, false);
+        let path = deep(&root, OVER);
+        r.st.store.put_attrs(&record_key(&path), &planted(&r.owner, &[])).expect("seed");
+        let got = r.secret("PUT", &path, r#"{"value":"v"}"#).await;
+        assert_eq!(got.status, StatusCode::OK, "[{}] rotate: {}", b.name, got.text);
+        assert_eq!(r.vault.calls("put"), 1, "[{}] the backend was written", b.name);
     }
 }
 
@@ -727,7 +702,7 @@ async fn control_a_secret_stored_deeper_rotates() {
 async fn a_deleted_deeper_object_cannot_be_created_again() {
     let mut failures = Vec::new();
     for b in backends() {
-        let r = rig(&b, false, None);
+        let r = rig(&b, false);
         let root = name("re");
         let _scratch = scratch(&b, &root);
         let path = deep(&root, OVER);
@@ -760,7 +735,7 @@ async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
     let mut failures = Vec::new();
     for b in backends() {
         for (atomic, foreign) in [(false, false), (true, false), (true, true)] {
-            let r = rig(&b, atomic, None);
+            let r = rig(&b, atomic);
             for segments in [LIMIT, OVER] {
                 let n = format!("[{} atomic={atomic} foreign={foreign}] at {segments}", b.name);
                 let (root, home) = (name("dl"), name("hm"));
@@ -885,7 +860,7 @@ async fn a_caller_who_may_not_write_is_answered_as_for_a_path_over_the_byte_cap(
     let mut failures = Vec::new();
     for b in backends() {
         let n = b.name;
-        let r = rig(&b, false, None);
+        let r = rig(&b, false);
         let root = name("au");
         let _scratch = scratch(&b, &root);
         let bob = token(&name("bob"));
@@ -1066,18 +1041,13 @@ fn judge(cell: &str, above: Above, segments: usize, creates: bool, got: &[String
 }
 
 /// A row the caller cannot read: with `owner`, or with none.
-fn hidden_row(r: &Rig, path: &str, above: Above, owned: bool, secret: bool) {
+fn hidden_row(r: &Rig, path: &str, above: Above, owned: bool) {
     let mut a = Attrs::from([("k".to_string(), Value::from("v"))]);
-    let policy =
-        if secret && owned { Some(crate::secrets::birth_policy_json()) } else { above.own().map(str::to_string) };
-    if let Some(p) = policy {
+    if let Some(p) = above.own() {
         a.insert("$policy".into(), Value::from(p));
     }
     if owned {
         a.insert("$owner".into(), Value::from(r.owner.clone()));
-        if secret {
-            a.insert("version".into(), Value::from("1"));
-        }
     }
     r.st.store.put_attrs(path, &a).expect("seed");
 }
@@ -1103,7 +1073,7 @@ async fn a_caller_who_cannot_read_cannot_tell_absent_from_stored() {
     let mut failures = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
-            let r = rig(&b, atomic, None);
+            let r = rig(&b, atomic);
             let bob = token_with(&name("bob"), json!({ "scope": "identity:disclose" }));
             let home = name("hm");
             let _home = scratch(&b, &home);
@@ -1136,7 +1106,7 @@ async fn a_caller_who_cannot_read_cannot_tell_absent_from_stored() {
                         for (state, slot) in got.iter_mut().enumerate() {
                             let path = format!("{parent}/p{i}x{state}");
                             if state > 0 {
-                                hidden_row(&r, &path, above, state == 1, false);
+                                hidden_row(&r, &path, above, state == 1);
                             }
                             let answered = match *how {
                                 How::Http(method, query, header, ctype, body) => {
@@ -1166,84 +1136,61 @@ async fn a_caller_who_cannot_read_cannot_tell_absent_from_stored() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_caller_who_cannot_read_a_secret_slot_cannot_tell_absent_from_stored() {
-    let channels: &[(&str, Option<&str>)] =
-        &[("seal", None), ("PUT empty", Some("{}")), ("PUT value", Some(r#"{"k":"v"}"#))];
+async fn a_caller_who_cannot_read_a_secret_cannot_tell_absent_from_stored() {
+    let channels = [("PUT value", r#"{"value":"v"}"#), ("PUT empty", "{}"), ("PUT unknown", r#"{"k":"v"}"#)];
     let mut failures = Vec::new();
     for b in backends() {
         for above in EVERY_ABOVE {
             for segments in [LIMIT, OVER] {
                 let root = name("tw");
                 let _scratch = scratch(&b, &root);
-                let dir = format!("{}/secrets", deep(&root, segments - 2));
-                let r = rig(&b, false, Some(&format!("{dir}/{{name}}")));
+                let parent = deep(&root, segments - 1);
+                let r = rig(&b, false);
                 above.seed(&r, &root);
-                let bob = name("bob");
-                for (i, (op, body)) in channels.iter().enumerate() {
-                    let mut got: [String; 3] = Default::default();
-                    for (state, slot) in got.iter_mut().enumerate() {
-                        let path = format!("{dir}/p{i}x{state}");
-                        if state > 0 {
-                            hidden_row(&r, &path, above, state == 1, true);
+                let bob = token(&name("bob"));
+                for (i, (op, body)) in channels.into_iter().enumerate() {
+                    let owned = planted(&r.owner, &[]);
+                    let without = |members: &[&str]| {
+                        let mut row = owned.clone();
+                        row.retain(|k, _| !members.contains(&k.as_str()));
+                        row
+                    };
+                    // A record without a `$policy` is judged owner-only.
+                    let mut unparsed = owned.clone();
+                    unparsed.insert("$policy".into(), "not a policy".into());
+                    let rows = [
+                        None,
+                        Some(owned.clone()),
+                        Some(without(&["$owner"])),
+                        Some(without(&["$policy"])),
+                        Some(without(&["$owner", "$policy"])),
+                        Some(unparsed),
+                    ];
+                    let mut got = Vec::new();
+                    for (state, row) in rows.into_iter().enumerate() {
+                        let path = format!("{parent}/p{i}x{state}");
+                        if let Some(row) = &row {
+                            r.st.store.put_attrs(&record_key(&path), row).expect("seed");
                         }
-                        *slot = match body {
-                            Some(body) => {
-                                let uri = format!("/act/{path}");
-                                let got = send(&r, &uri, "PUT", &token(&bob), None, JSON, body).await;
-                                answer(&got, &path, true)
-                            }
-                            None => {
-                                let value = zeroize::Zeroizing::new(b"v".to_vec());
-                                let who = principal(&bob);
-                                match r.exec.secret_seal(&path, &who, value, None, CreateOrigin::REQUEST) {
-                                    Ok(_) => "ok".to_string(),
-                                    Err(e) => format!("{e:?}").replace(&path, "{p}"),
-                                }
-                            }
-                        };
+                        let answered = send(&r, &format!("/secrets/{path}"), "PUT", &bob, None, JSON, body).await;
+                        got.push(answer(&answered, &path, true));
+                        if row.is_some_and(|row| r.stored(&record_key(&path)) != row) {
+                            failures.push(format!("[{} {above:?}] {op} at {segments}: record {state} changed", b.name));
+                        }
                     }
                     let cell = format!("[{} {above:?}] {op} at {segments}", b.name);
-                    judge(&cell, above, segments, true, &got, &mut failures);
-                    // A legacy slot, owned and with no policy of its own, takes the ancestor's.
-                    if matches!(above, Above::Private | Above::Broken) {
-                        let path = format!("{dir}/p{i}x3");
-                        hidden_row(&r, &path, above, true, false);
-                        let legacy = match body {
-                            Some(body) => {
-                                let uri = format!("/act/{path}");
-                                answer(&send(&r, &uri, "PUT", &token(&bob), None, JSON, body).await, &path, true)
-                            }
-                            None => {
-                                let value = zeroize::Zeroizing::new(b"v".to_vec());
-                                let who = principal(&bob);
-                                match r.exec.secret_seal(&path, &who, value, None, CreateOrigin::REQUEST) {
-                                    Ok(_) => "ok".to_string(),
-                                    Err(e) => format!("{e:?}").replace(&path, "{p}"),
-                                }
-                            }
-                        };
-                        let [absent, _, ownerless] = got;
-                        let cell = format!("{cell} legacy");
-                        judge(&cell, above, segments, true, &[absent, legacy, ownerless], &mut failures);
-                    }
-                    // A slot whose own `$policy` does not parse passes the creation gate; past the
-                    // limit its fault is answered as an absent path is.
-                    if above == Above::Nothing && segments == OVER && body.is_none() {
-                        let path = format!("{dir}/p{i}x4");
-                        r.seed(&path, &[("$policy", "not a policy")]);
-                        let value = zeroize::Zeroizing::new(b"v".to_vec());
-                        let who = principal(&bob);
-                        let broken = r.exec.secret_seal(&path, &who, value, None, CreateOrigin::REQUEST);
-                        assert!(
-                            matches!(&broken, Err(InvokeError::BadRequest(d)) if d.contains("segments")),
-                            "[{}] broken own policy: {:?}",
-                            b.name,
-                            broken.err()
-                        );
+                    // The body is refused before anything about the name is.
+                    let judged = op != "PUT unknown";
+                    let [absent, owned, ownerless, legacy, bare, unparsed] = <[String; 6]>::try_from(got).expect("six");
+                    judge(&cell, above, segments, judged, &[absent.clone(), owned, ownerless], &mut failures);
+                    let cell = format!("{cell}, no policy");
+                    judge(&cell, above, segments, judged, &[absent.clone(), legacy, bare], &mut failures);
+                    if segments == OVER && absent != unparsed {
+                        failures.push(format!("{cell}, unparsed policy:\n    absent {absent}\n    stored {unparsed}"));
                     }
                 }
-                // Only a slot born within the limit reaches the backend.
-                let puts = r.seals.puts.load(Ordering::SeqCst);
+                // Only a secret born within the limit reaches the backend.
+                let puts = r.vault.calls("put");
                 let born = above == Above::Nothing && segments == LIMIT;
                 assert_eq!(puts, usize::from(born), "{above:?} {segments}: {puts} backend writes");
             }
@@ -1273,8 +1220,7 @@ async fn an_owner_meets_a_store_fault_past_the_limit_as_within_it() {
                     let home = name("hm");
                     let _scratch = (scratch(&b, &root), scratch(&b, &home));
                     let parent = deep(&root, segments - 1);
-                    let dir = format!("{}/secrets", deep(&root, segments - 2));
-                    let r = rig(&b, atomic, Some(&format!("{dir}/{{name}}")));
+                    let r = rig(&b, atomic);
                     let at_home = format!("{home}/{{id}}");
                     let under = format!("{parent}/{{id}}");
                     for pattern in [&at_home, &under] {
@@ -1284,22 +1230,25 @@ async fn an_owner_meets_a_store_fault_past_the_limit_as_within_it() {
                         }
                     }
                     r.seed(&root, &[("$policy", policy)]);
-                    for op in ["PUT json", "PUT binary", "set", "set-at", "set-bytes-at", "seal"] {
+                    for op in ["PUT json", "PUT binary", "set", "set-at", "set-bytes-at", "secret"] {
                         if op == "set-bytes-at" && wasm.is_none() {
                             continue;
                         }
                         for nth in faults.clone() {
-                            let path = match op {
-                                "seal" => format!("{dir}/q{nth}"),
-                                _ => format!("{parent}/q{nth}-{}", op.replace(' ', "-")),
-                            };
-                            r.seed(&path, &[]);
-                            let before = r.stored(&path);
+                            let path = format!("{parent}/q{nth}-{}", op.replace(' ', "-"));
+                            let row = if op == "secret" { record_key(&path) } else { path.clone() };
+                            if op == "secret" {
+                                r.st.store.put_attrs(&row, &planted(&r.owner, &[])).expect("seed");
+                            } else {
+                                r.seed(&path, &[]);
+                            }
+                            let before = r.stored(&row);
                             let at_x = format!("/act/{home}/x");
                             r.fault.fail_get_attrs_nth(&root, nth);
                             let (uri, method, ctype, body) = match op {
                                 "PUT json" => (format!("/act/{path}"), "PUT", JSON, r#"{"k":"w"}"#.to_string()),
                                 "PUT binary" => (format!("/act/{path}"), "PUT", "text/plain", "w".to_string()),
+                                "secret" => (format!("/secrets/{path}"), "PUT", JSON, r#"{"value":"w"}"#.to_string()),
                                 "set" => {
                                     (format!("/act/{path}:nat"), "POST", "text/plain", "multi\nset k w".to_string())
                                 }
@@ -1313,20 +1262,11 @@ async fn an_owner_meets_a_store_fault_past_the_limit_as_within_it() {
                                     format!("multi\nsetbytesat {path} text/plain w"),
                                 ),
                             };
-                            let got = if op == "seal" {
-                                let value = zeroize::Zeroizing::new(b"w".to_vec());
-                                let who = principal(&r.owner);
-                                match r.exec.secret_seal(&path, &who, value, None, CreateOrigin::REQUEST) {
-                                    Ok(_) => "ok".to_string(),
-                                    Err(e) => format!("{e:?}").replace(&path, "{p}"),
-                                }
-                            } else {
-                                let got = send(&r, &uri, method, &r.token, None, ctype, &body).await;
-                                answer(&got, &path, true)
-                            };
+                            let got = send(&r, &uri, method, &r.token, None, ctype, &body).await;
+                            let got = answer(&got, &path, true);
                             r.fault.fail_get_attrs_nth(&root, 0);
                             let cell = format!("[{} atomic={atomic}] {op} at {segments}, read {nth}, {policy}", b.name);
-                            if got != "ok" && r.stored(&path) != before {
+                            if got != "ok" && r.stored(&row) != before {
                                 failures.push(format!("{cell}: changed, answered {got}"));
                             }
                             answers.push(format!("{op} read {nth}: {got}"));
@@ -1343,7 +1283,7 @@ async fn an_owner_meets_a_store_fault_past_the_limit_as_within_it() {
                 }
             }
         }
-        let r = rig(&b, false, None);
+        let r = rig(&b, false);
         let root = name("an");
         let _scratch = scratch(&b, &root);
         r.seed(&root, &[("$policy", "{")]);
@@ -1368,7 +1308,7 @@ fn a_store_fault_during_a_removal_is_answered_past_the_limit_as_within_it() {
     for b in backends() {
         let mut got: [Vec<String>; 2] = Default::default();
         for (segments, answers) in [LIMIT, OVER].into_iter().zip(&mut got) {
-            let r = rig(&b, false, None);
+            let r = rig(&b, false);
             let root = name("rf");
             let _scratch = scratch(&b, &root);
             let mut anchor = Attrs::new();
@@ -1398,7 +1338,7 @@ async fn a_write_over_the_parsed_cap_past_the_limit_is_answered_alike() {
     let wasm = have_probe();
     let mut failures = Vec::new();
     for b in backends() {
-        let r = rig(&b, false, None);
+        let r = rig(&b, false);
         let bob = token(&name("bob"));
         let home = name("hm");
         let _home = scratch(&b, &home);
@@ -1417,7 +1357,7 @@ async fn a_write_over_the_parsed_cap_past_the_limit_is_answered_alike() {
                     for (state, slot) in got.iter_mut().enumerate() {
                         let path = format!("{parent}/q{state}");
                         if state > 0 {
-                            hidden_row(&r, &path, above, state == 1, false);
+                            hidden_row(&r, &path, above, state == 1);
                         }
                         let answered = if op == "PUT" {
                             send(&r, &format!("/act/{path}"), "PUT", &bob, None, JSON, &put).await
@@ -1453,7 +1393,7 @@ async fn a_write_over_the_parsed_cap_past_the_limit_is_answered_alike() {
 async fn access_of_a_readable_ownerless_object_is_answered_past_the_limit_as_within_it() {
     let mut failures = Vec::new();
     for b in backends() {
-        let r = rig(&b, false, None);
+        let r = rig(&b, false);
         let root = name("ac");
         let _scratch = scratch(&b, &root);
         Above::Private.seed(&r, &root);

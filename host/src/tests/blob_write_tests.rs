@@ -367,8 +367,6 @@ struct Opts {
     governed: bool,
     /// ADR-0094 connector prefix `ws/{ws}/connectors`.
     connector: bool,
-    /// ADR-0087 secrets mount pattern `ws/{ws}/secrets/{name}`.
-    secrets_mount: bool,
     /// Policy inheritance + the ancestor-creation guard.
     ancestry: bool,
     /// `alice` is the host operator (a root-scope verb deploys only for the operator).
@@ -403,9 +401,6 @@ impl Fx {
         exec.set_governed_creation(o.governed);
         if o.connector {
             exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
-        }
-        if o.secrets_mount {
-            exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
         }
         if o.ancestry {
             exec.set_policy_inheritance(true);
@@ -593,7 +588,7 @@ async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(&wasm, b.store.clone(), Opts { secrets_mount: true, operator: true, ..Opts::default() }).await;
+        let fx = Fx::new(&wasm, b.store.clone(), Opts { operator: true, ..Opts::default() }).await;
         let (home, other) = (fx.p("h1"), fx.p("h1-other"));
         fx.seed(&home, json!({"a":"1"}), OPEN).await;
         fx.seed(&other, json!({"a":"1"}), OPEN).await;
@@ -605,7 +600,6 @@ async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
             ("function, bound".into(), "frun", "setbytes text/plain x".into(), "forbidden-side-effect"),
             ("function, at".into(), "frun", format!("setbytesat {other} text/plain x"), "forbidden-side-effect"),
             ("nul in the path".into(), "run", "setbytesat a%00b text/plain x".into(), "invalid-input"),
-            ("secrets mount path".into(), "run", "setbytesat ws/w1/secrets/k image/png x".into(), "invalid-input"),
             ("control character in the type".into(), "run", "setbytes text/plain%01x x".into(), "invalid-input"),
             ("tab in the type".into(), "run", "setbytes text/plain%09x x".into(), "invalid-input"),
             ("comma list".into(), "run", "setbytes text/plain,text/html x".into(), "invalid-input"),

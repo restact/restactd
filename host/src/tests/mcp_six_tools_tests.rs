@@ -1,5 +1,5 @@
 //! The facet's six tools: the listing and its annotations, the two call tools and their wrong-kind
-//! refusal, the server-provided `seal` verb staying off the facet, and `get_operation`.
+//! refusal, a verb named `seal` as an ordinary one, and `get_operation`.
 //! Every cell drives `POST /mcp` through the real router.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -16,11 +16,11 @@ use crate::app_state::AppState;
 use crate::policy::Policy;
 use crate::store::MemStore;
 use crate::tests::grants_tests::{token, SECRET};
+use crate::tests::secrets_rig::Vault;
 use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
 const SIX: [&str; 6] = ["call_function", "call_action", "get_operation", "list_verbs", "list_objects", "get_object"];
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
 
 /// Runs of each counted native verb.
 #[derive(Default)]
@@ -30,7 +30,6 @@ struct Runs {
     owned_function: Arc<AtomicUsize>,
     owned_action: Arc<AtomicUsize>,
     seal_action: Arc<AtomicUsize>,
-    off_mount: Arc<AtomicUsize>,
 }
 
 fn total(c: &Arc<AtomicUsize>) -> usize {
@@ -53,17 +52,12 @@ struct Host {
     release: std::sync::mpsc::Sender<()>,
 }
 
-fn host(authed: bool, mount: bool) -> Host {
-    host_with(authed, mount, false)
-}
-
-fn host_with(authed: bool, mount: bool, pinned: bool) -> Host {
+/// A host with secrets in service.
+fn host(authed: bool) -> Host {
     let runs = Runs::default();
     let exec = {
         let mut e = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
-        if mount {
-            e.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-        }
+        e.set_secrets_backend(Arc::new(Vault::default()));
         e
     };
     let reg = |route: &str, kind: VerbKind, policy: Policy, h: NativeHandler| {
@@ -83,8 +77,6 @@ fn host_with(authed: bool, mount: bool, pinned: bool) -> Host {
     reg("own:fun", VerbKind::Function, owned(), counting(&runs.owned_function));
     reg("own:act", VerbKind::Action, owned(), counting(&runs.owned_action));
     reg("ws/{ws}/secrets/{name}:seal", VerbKind::Action, public(), counting(&runs.seal_action));
-    reg("ws/{ws}/notes/{name}:seal", VerbKind::Action, public(), counting(&runs.off_mount));
-    reg("ws/{ws}/secrets/{name}:peek", VerbKind::Function, public(), counting(&Arc::default()));
 
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = Mutex::new(gate);
@@ -105,17 +97,10 @@ fn host_with(authed: bool, mount: bool, pinned: bool) -> Host {
         Arc::new(|_ctx| Err(InvocationError { code: "invalid-input".into(), message: "OP-FAILED".into() })),
     );
 
-    if pinned {
-        exec.pin_secret_seal(MOUNT);
-    }
-
     let jwt = authed.then(|| SECRET.to_vec());
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), jwt, Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.mcp_enabled = true;
-    if mount {
-        st.secrets_mount = Some(MOUNT.to_string());
-    }
     Host { st: Arc::new(st), runs, release }
 }
 
@@ -185,7 +170,7 @@ fn problem<'a>(v: &'a Value, status: u16, code: &str, what: &str) -> &'a Value {
 
 #[tokio::test]
 async fn the_tool_list_is_exactly_the_six_tools_in_order() {
-    let h = host(false, false);
+    let h = host(false);
     let names: Vec<String> =
         list_tools(&h.st, None).await.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
     assert_eq!(names, SIX);
@@ -194,7 +179,7 @@ async fn the_tool_list_is_exactly_the_six_tools_in_order() {
 /// `invoke_verb` has no alias: it is answered as any unknown tool and runs nothing.
 #[tokio::test]
 async fn invoke_verb_is_an_unknown_tool_and_runs_nothing() {
-    let h = host(false, false);
+    let h = host(false);
     for route in ["k:act", "k:fun"] {
         let v = tool(&h.st, None, "invoke_verb", json!({"route": route})).await;
         assert_eq!(v["error"]["code"], -32602, "{v}");
@@ -206,7 +191,7 @@ async fn invoke_verb_is_an_unknown_tool_and_runs_nothing() {
 
 #[tokio::test]
 async fn only_call_action_is_not_annotated_read_only_and_it_makes_no_destructive_claim() {
-    let h = host(false, false);
+    let h = host(false);
     let tools = list_tools(&h.st, None).await;
     for name in SIX {
         let t = tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("no tool {name}: {tools:?}"));
@@ -222,7 +207,7 @@ async fn only_call_action_is_not_annotated_read_only_and_it_makes_no_destructive
 
 #[tokio::test]
 async fn the_call_tools_take_route_and_input_and_get_operation_takes_one_name() {
-    let h = host(false, false);
+    let h = host(false);
     let tools = list_tools(&h.st, None).await;
     let schema = |name: &str| {
         tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"].clone()
@@ -246,7 +231,7 @@ async fn the_call_tools_take_route_and_input_and_get_operation_takes_one_name() 
 
 #[tokio::test]
 async fn each_call_tool_runs_a_verb_of_its_own_kind_with_its_input() {
-    let h = host(false, false);
+    let h = host(false);
     let v = tool(&h.st, None, "call_function", json!({"route": "k:fun", "input": {"n": 1}})).await;
     assert_eq!(ok(&v, "function"), &json!({"ran": true, "input": {"n": 1}}));
     let v = tool(&h.st, None, "call_action", json!({"route": "/k:act", "input": {"n": 2}})).await;
@@ -261,7 +246,7 @@ fn assert_wrong_kind(v: &Value, other: &str, what: &str) {
 
 #[tokio::test]
 async fn a_call_tool_of_the_wrong_kind_is_405_naming_the_other_tool_and_runs_nothing() {
-    let h = host(false, false);
+    let h = host(false);
     let v = tool(&h.st, None, "call_function", json!({"route": "k:act"})).await;
     assert_wrong_kind(&v, "call_action", "call_function of an action");
     let v = tool(&h.st, None, "call_action", json!({"route": "k:fun"})).await;
@@ -276,7 +261,7 @@ async fn a_call_tool_of_the_wrong_kind_is_405_naming_the_other_tool_and_runs_not
 /// The kind is checked before policy: a caller the verb refuses still gets `405`, not `401`/`403`.
 #[tokio::test]
 async fn a_wrong_kind_call_is_refused_before_the_verbs_policy() {
-    let h = host(true, false);
+    let h = host(true);
     let bob = token("bob");
     for (who, tok, refused_status, refused_code) in
         [("bob", Some(bob.as_str()), 403, "forbidden"), ("anonymous", None, 401, "unauthorized")]
@@ -296,7 +281,7 @@ async fn a_wrong_kind_call_is_refused_before_the_verbs_policy() {
 
 #[tokio::test]
 async fn a_route_that_does_not_resolve_is_404_from_either_call_tool() {
-    let h = host(false, false);
+    let h = host(false);
     for name in ["call_function", "call_action"] {
         let v = tool(&h.st, None, name, json!({"route": "nope:nope"})).await;
         problem(&v, 404, "verb-not-deployed", name);
@@ -307,7 +292,7 @@ async fn a_route_that_does_not_resolve_is_404_from_either_call_tool() {
 /// and the refusal of a path segment does not repeat the route.
 #[tokio::test]
 async fn a_route_the_http_edge_refuses_by_its_path_gets_the_same_problem_from_either_call_tool() {
-    let h = host(false, false);
+    let h = host(false);
     let long = format!("{}:fun", "p".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES + 1));
     let (bad, nested) = ((400, "invalid-input"), (501, "unsupported-feature"));
     for (route, (status, code)) in [
@@ -356,7 +341,7 @@ async fn a_route_the_http_edge_refuses_by_its_path_gets_the_same_problem_from_ei
 
 #[tokio::test]
 async fn call_function_takes_a_write_scope() {
-    let h = host(false, false);
+    let h = host(false);
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "call_function", "arguments": {"route": "k:fun"}}});
     let (_, fields, v) = request(&h.st, "POST", "/mcp", None, &[(crate::write_scope::FIELD, "none")], Some(body)).await;
@@ -367,7 +352,7 @@ async fn call_function_takes_a_write_scope() {
 /// The facet does not pass `Prefer` on, so no facet call starts an operation.
 #[tokio::test]
 async fn call_action_with_prefer_respond_async_answers_the_result_and_starts_no_operation() {
-    let h = host(false, false);
+    let h = host(false);
     let v = tool_with(&h.st, None, &[("prefer", "respond-async")], "call_action", json!({"route": "k:act"})).await;
     assert_eq!(ok(&v, "call_action")["ran"], true);
     assert_eq!(total(&h.runs.action), 1);
@@ -392,76 +377,17 @@ async fn listed_routes(st: &Arc<AppState>) -> Vec<String> {
         .collect()
 }
 
+/// The host has secrets, and the name has no meaning of its own: the stored verb is listed and runs.
 #[tokio::test]
-async fn seal_on_the_secrets_mount_is_not_listed() {
-    let h = host(false, true);
-    let routes = listed_routes(&h.st).await;
-    assert!(!routes.iter().any(|r| r == "ws/{id}/secrets/{id}:seal"), "seal is hidden: {routes:?}");
-    // Control: another verb on the mount.
-    assert!(routes.iter().any(|r| r == "ws/{id}/secrets/{id}:peek"), "{routes:?}");
-}
-
-/// Refused `403` through either tool, before the wrong-kind check, and the verb never runs.
-#[tokio::test]
-async fn seal_on_the_secrets_mount_is_forbidden_through_either_call_tool() {
-    let h = host(false, true);
-    for route in ["ws/a/secrets/k:seal", "/ws/a/secrets/k:seal"] {
-        for name in ["call_action", "call_function"] {
-            let v = tool(&h.st, None, name, json!({"route": route, "input": {"value": "s3cr3t"}})).await;
-            problem(&v, 403, "forbidden", &format!("{name} {route}"));
-            assert!(!v.to_string().contains("s3cr3t"), "the input is not echoed: {v}");
-        }
-    }
-    assert_eq!(total(&h.runs.seal_action), 0, "the seal handler never ran");
-    // Control: the handler is reachable through the executor, so the zero above means the facet ran nothing.
-    let anyone = crate::auth::Principal::default();
-    h.st.exec.invoke("ws/a/secrets/k:seal", Some(VerbKind::Action), &anyone, b"{}".to_vec()).expect("stand-in runs");
-    assert_eq!(total(&h.runs.seal_action), 1);
-    // The HTTP plane answers `seal` itself, so `{}` is a bad seal body and no stored verb runs.
-    let (s, _, v) = request(&h.st, "POST", "/act/ws/a/secrets/k:seal", None, &[], Some(json!({}))).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    assert_eq!(total(&h.runs.seal_action), 1);
-}
-
-/// The same refusals with the server's own `seal` pinned over the mount.
-#[tokio::test]
-async fn the_pinned_seal_is_neither_listed_nor_callable_at_the_facet() {
-    let h = host_with(false, true, true);
-    let routes = listed_routes(&h.st).await;
-    assert!(!routes.iter().any(|r| r == "ws/{id}/secrets/{id}:seal"), "seal is hidden: {routes:?}");
-    for name in ["call_action", "call_function"] {
-        let v = tool(&h.st, None, name, json!({"route": "ws/a/secrets/k:seal", "input": {"value": "s3cr3t"}})).await;
-        problem(&v, 403, "forbidden", name);
-    }
-    // Control: the pin is in place, so the executor refuses where the stand-in would have run.
-    let anyone = crate::auth::Principal::default();
-    let got = h.st.exec.invoke("ws/a/secrets/k:seal", Some(VerbKind::Action), &anyone, b"{}".to_vec());
-    assert!(got.is_err(), "{got:?}");
-    assert_eq!(total(&h.runs.seal_action), 0);
-}
-
-/// Off the mount the name is reserved: `404` by either call tool, before the wrong-kind answer, and nothing runs.
-#[tokio::test]
-async fn seal_off_the_mount_is_not_found_through_either_call_tool() {
-    let h = host_with(false, true, true);
-    for route in ["ws/a/notes/k:seal", "ws/a/secrets/k/deeper:seal", "ws/a:seal"] {
-        for name in ["call_action", "call_function"] {
-            let v = tool(&h.st, None, name, json!({"route": route, "input": {"value": "s3cr3t"}})).await;
-            problem(&v, 404, "not-found", &format!("{name} {route}"));
-            assert!(!v.to_string().contains("s3cr3t"), "{name} {route}: the input is echoed");
-        }
-    }
-    assert_eq!((total(&h.runs.off_mount), total(&h.runs.seal_action)), (0, 0), "nothing ran");
-    ok(&tool(&h.st, None, "call_function", json!({"route": "ws/a/secrets/k:peek"})).await, "peek on mount");
-}
-
-#[tokio::test]
-async fn without_a_secrets_mount_seal_is_an_ordinary_verb() {
-    let h = host(false, false);
+async fn a_verb_named_seal_is_an_ordinary_verb() {
+    let h = host(false);
     let routes = listed_routes(&h.st).await;
     assert!(routes.iter().any(|r| r == "ws/{id}/secrets/{id}:seal"), "{routes:?}");
     ok(&tool(&h.st, None, "call_action", json!({"route": "ws/a/secrets/k:seal"})).await, "seal runs");
     assert_eq!(total(&h.runs.seal_action), 1);
+    let (s, _, v) = request(&h.st, "POST", "/act/ws/a/secrets/k:seal", None, &[], Some(json!({}))).await;
+    assert_eq!((s, v["ran"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+    assert_eq!(total(&h.runs.seal_action), 2, "the HTTP plane runs the same verb");
 }
 
 // ---- get_operation ---------------------------------------------------------------------------
@@ -494,7 +420,7 @@ async fn settled(st: &Arc<AppState>, tok: Option<&str>, name: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_operation_of_a_running_operation_answers_what_the_get_answers() {
-    let h = host(false, false);
+    let h = host(false);
     let name = start(&h.st, None, "op:slow").await;
     let (_, http) = poll(&h.st, None, &name).await;
     assert_eq!(http["done"], false, "control: still running: {http}");
@@ -508,7 +434,7 @@ async fn get_operation_of_a_running_operation_answers_what_the_get_answers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_operation_of_a_finished_or_failed_operation_is_a_successful_read() {
-    let h = host(false, false);
+    let h = host(false);
     for (route, member) in [("op:done", "result"), ("op:fail", "error")] {
         let name = start(&h.st, None, route).await;
         let http = settled(&h.st, None, &name).await;
@@ -520,7 +446,7 @@ async fn get_operation_of_a_finished_or_failed_operation_is_a_successful_read() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_operation_of_another_principals_or_an_unknown_operation_is_the_gets_404() {
-    let h = host(true, false);
+    let h = host(true);
     let (alice, bob) = (token("alice"), token("bob"));
     let name = start(&h.st, Some(&alice), "op:done").await;
     let mine = settled(&h.st, Some(&alice), &name).await;
@@ -541,7 +467,7 @@ async fn get_operation_of_another_principals_or_an_unknown_operation_is_the_gets
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_operation_refuses_every_other_name_shape_as_invalid_input() {
-    let h = host(false, false);
+    let h = host(false);
     let name = start(&h.st, None, "op:done").await;
     settled(&h.st, None, &name).await;
     let id = name.strip_prefix("operations/").expect("operations/<id>");
@@ -574,7 +500,7 @@ async fn get_operation_refuses_every_other_name_shape_as_invalid_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_operation_takes_no_write_scope() {
-    let h = host(false, false);
+    let h = host(false);
     let name = start(&h.st, None, "op:done").await;
     settled(&h.st, None, &name).await;
     ok(&tool(&h.st, None, "get_operation", json!({"name": name})).await, "control: no field");
@@ -616,7 +542,7 @@ fn only_text<'a>(v: &'a Value, what: &str) -> &'a str {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_structured_result_has_one_text_item_saying_the_same() {
-    let h = host(false, false);
+    let h = host(false);
     let (s, _, v) = request(&h.st, "PUT", "/act/texts/one", None, &[], Some(json!({"b": 1, "a": "x"}))).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let operation = start(&h.st, None, "op:done").await;
@@ -712,7 +638,7 @@ async fn tool_2026(st: &Arc<AppState>, name: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn a_query_argument_on_a_call_tool_is_refused_and_the_verb_does_not_run() {
-    let h = host(false, false);
+    let h = host(false);
     for (name, route) in [("call_function", "k:fun"), ("call_action", "k:act")] {
         for query in [json!({"q": MARKER}), json!(MARKER), Value::Null] {
             let args = json!({"route": route, "input": {"n": 1}, "query": query});
@@ -731,7 +657,7 @@ async fn a_query_argument_on_a_call_tool_is_refused_and_the_verb_does_not_run() 
 /// the other tools list, so one shared set of names would not pass.
 #[tokio::test]
 async fn every_listed_tool_refuses_an_argument_its_own_schema_does_not_list() {
-    let h = host(false, false);
+    let h = host(false);
     let tools = list_tools(&h.st, None).await;
     assert!(!tools.is_empty());
     let every: std::collections::BTreeSet<String> = tools.iter().flat_map(listed_arguments).collect();
@@ -756,7 +682,7 @@ async fn every_listed_tool_refuses_an_argument_its_own_schema_does_not_list() {
 /// Such an annotation makes a `2026-07-28` client send an `Mcp-Param-*` field, which no CORS preflight allows.
 #[tokio::test]
 async fn no_listed_tool_asks_for_an_argument_as_a_request_field() {
-    let h = host(false, false);
+    let h = host(false);
     let tools = list_tools(&h.st, None).await;
     assert!(!tools.is_empty());
     for t in &tools {
@@ -767,7 +693,7 @@ async fn no_listed_tool_asks_for_an_argument_as_a_request_field() {
 /// `list_verbs` is the one tool whose schema lists no property.
 #[tokio::test]
 async fn a_tool_with_no_property_ignores_random_string() {
-    let h = host(false, false);
+    let h = host(false);
     let plain = tool(&h.st, None, "list_verbs", json!({})).await;
     ok(&plain, "list_verbs");
     let filled = tool(&h.st, None, "list_verbs", json!({"random_string": MARKER})).await;
@@ -778,7 +704,7 @@ async fn a_tool_with_no_property_ignores_random_string() {
 
 #[tokio::test]
 async fn a_tool_with_no_property_refuses_every_other_name() {
-    let h = host(false, false);
+    let h = host(false);
     for other in ["notAnArgument", "Random_String", "random_string2", "route"] {
         let alone = json!({other: MARKER});
         refused_argument(&tool(&h.st, None, "list_verbs", alone).await, "list_verbs", other);
@@ -789,7 +715,7 @@ async fn a_tool_with_no_property_refuses_every_other_name() {
 
 #[tokio::test]
 async fn a_tool_that_takes_arguments_refuses_random_string() {
-    let h = host(false, false);
+    let h = host(false);
     let mut checked = 0;
     for t in &list_tools(&h.st, None).await {
         if listed_arguments(t).is_empty() {
@@ -808,7 +734,7 @@ async fn a_tool_that_takes_arguments_refuses_random_string() {
 /// The check comes before the route is resolved, so no other answer about the route replaces it.
 #[tokio::test]
 async fn an_unlisted_argument_is_refused_whatever_the_route_would_answer() {
-    let h = host(true, true);
+    let h = host(true);
     for (name, route) in [
         ("call_action", "nope:nope"),
         ("call_action", "own:act"),
@@ -822,7 +748,7 @@ async fn an_unlisted_argument_is_refused_whatever_the_route_would_answer() {
 
 #[tokio::test]
 async fn an_unlisted_argument_beside_a_valid_write_scope_writes_nothing() {
-    let h = host(false, false);
+    let h = host(false);
     let v = tool_with(
         &h.st,
         None,
@@ -837,7 +763,7 @@ async fn an_unlisted_argument_beside_a_valid_write_scope_writes_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_argument_a_tool_lists_is_accepted() {
-    let h = host(false, false);
+    let h = host(false);
     for path in ["/act/texts/one", "/act/texts/two"] {
         let (s, _, v) = request(&h.st, "PUT", path, None, &[], Some(json!({"k": 1}))).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
@@ -874,7 +800,7 @@ async fn every_argument_a_tool_lists_is_accepted() {
 
 #[tokio::test]
 async fn empty_or_omitted_arguments_are_accepted_where_nothing_is_required() {
-    let h = host(false, false);
+    let h = host(false);
     for t in list_tools(&h.st, None).await {
         if !required_arguments(&t).is_empty() {
             continue;
@@ -895,7 +821,7 @@ async fn empty_or_omitted_arguments_are_accepted_where_nothing_is_required() {
 /// The argument's name is client text too.
 #[tokio::test]
 async fn a_hostile_argument_name_is_answered_bounded_and_clean() {
-    let h = host(false, false);
+    let h = host(false);
     let long = "a".repeat(100_000);
     let control = "bad\u{1}\n\r\u{1b}[31m\u{7f}\u{85}\u{2028}end".to_string();
     let many: serde_json::Map<String, Value> = (0..2_000).map(|i| (format!("extra{i:05}"), json!(MARKER))).collect();
@@ -917,7 +843,7 @@ async fn a_hostile_argument_name_is_answered_bounded_and_clean() {
 /// Refusals that come earlier keep their place and answer.
 #[tokio::test]
 async fn earlier_refusals_win_over_an_unlisted_argument() {
-    let h = host(true, false);
+    let h = host(true);
     let now = crate::store::now_unix();
     let claims = json!({
         "sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "", "read_only": true, "iat": now, "exp": now + 300,
