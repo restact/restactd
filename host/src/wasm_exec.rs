@@ -4307,12 +4307,18 @@ impl HostState {
         {
             return self.get_at_bound(&path, name);
         }
-        self.get_at_noted(&path, &name)
+        self.get_at_noted(&path, &name, false)
     }
 
     /// `get-at` past the bound object's buffer. A value from this definition's shared record is kept for the commit
-    /// to compare, through whichever object it was read (ADR-0020).
-    fn get_at_noted(&mut self, path: &str, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+    /// to compare, through whichever object it was read (ADR-0020). `creating`: `path` is the bound one and this call
+    /// has yet to store its object, so the gates see it as the call is creating it.
+    fn get_at_noted(
+        &mut self,
+        path: &str,
+        name: &str,
+        creating: bool,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
         // the same gates over the buffered view, as does an ancestor of the path.
@@ -4320,9 +4326,12 @@ impl HostState {
         let own = self.data.as_ref().map_or("", |d| d.def_path.as_str());
         let mut seen = None;
         let mut note = |home: &str, v: Option<&serde_json::Value>| seen = (home == own).then(|| v.cloned());
-        let found = match held.foreign.get(path) {
-            Some(buf) => {
-                let (attrs, pending) = (&buf.attrs, buf.pending_create);
+        let view = match held.foreign.get(path) {
+            Some(buf) => Some((&buf.attrs, buf.pending_create)),
+            None => self.data.as_ref().filter(|_| creating).map(|d| (&d.instance_attrs, true)),
+        };
+        let found = match view {
+            Some((attrs, pending)) => {
                 self.ctx.object_get_at_in(path, name, &self.principal, attrs, pending, held, &mut note)
             }
             None => self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note),
@@ -4349,13 +4358,12 @@ impl HostState {
             return self.get_value(name);
         }
         let shared = self.ctx.registry.resolve_property(path, &name).is_some_and(|r| r.is_shared());
-        if d.pending_create && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty() {
-            if !shared {
-                return self.get_value(name);
-            }
-            return self.ctx.object_get_at_in(path, &name, &self.principal, &d.instance_attrs, true, d.held(), &mut |_, _| {});
+        let creating =
+            d.pending_create && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty();
+        if creating && !shared {
+            return self.get_value(name);
         }
-        self.get_at_noted(path, &name)
+        self.get_at_noted(path, &name, creating)
     }
 
     /// Drop everything resolved for inherited members: a write this frame made to another object may have
