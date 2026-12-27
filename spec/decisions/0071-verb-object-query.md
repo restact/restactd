@@ -239,7 +239,8 @@ u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
   may not read. The first row of the order can be any row, so the prefix is examined in path order and
   past the scan or ancestor-read bound the call fails `unsupported-feature` (`501`) rather than ending
   a page whose cursor would point into an order not yet seen. PostgreSQL places rows the same way,
-  reading the prefix in path order in batches and keeping only the page's window, at most 64 MiB of it (B4).
+  reading the prefix in path order in batches and keeping only the page's window, at most the page's size limit of
+  it (B4).
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
@@ -447,7 +448,8 @@ Page by the token, never by a short page. A row larger than the limit is returne
 A row weighs the estimated in-memory size of what the page holds for it: the properties the caller may read
 (inherited values and used defaults included), its path, and its order value: the text of a string, and the
 estimated in-memory size of an array or object. The estimate is ADR-0136's parsed-size limit estimate, so Mem, Fs
-and PostgreSQL end a page at the same row. A row the caller may not read, and a property withheld from the caller, weigh nothing.
+and PostgreSQL end a page at the same row. A row the caller may not read, and a property withheld from the caller,
+weigh nothing.
 
 **B2. How a page is built.** The store first returns the keys of the next rows (type rank, sort key, path), then
 the records behind them, up to 4 MiB at a time in path order and 16 MiB in property order, and at least one. The
@@ -477,9 +479,9 @@ When a `0x03` token holds a cut key, the next page reads that row again to conti
 has changed or is gone, the page starts at the first row that shares the key's first 1,024 bytes. No row is
 skipped; rows sharing those bytes may be returned a second time.
 
-**B4. Placed ordering.** A query ordered by a property whose read access depends on the row keeps at most 64 MiB
-of readable rows while it examines the prefix. If more qualify, the page is shorter and carries a token at its
-last row, which is where a page of the same rows under an ordinary property ends. The `unsupported-feature`
+**B4. Placed ordering.** A query ordered by a property whose read access depends on the row keeps at most the
+page's size limit (B6) of readable rows while it examines the prefix. If more qualify, the page is shorter and
+carries a token at its last row, which is where a page of the same rows under an ordinary property ends. The `unsupported-feature`
 failure (`501`) is unchanged: it answers the two counts, never the bytes.
 
 **B5. The listing stops with its request.** `GET /act` and the `/mcp` listing pass the request's deadline
