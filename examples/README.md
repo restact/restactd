@@ -15,9 +15,7 @@ these files. When `wit/` changes, regenerate and commit every affected file
 in the same change.
 
 Run `make check-bindings` (`scripts/check-bindings.sh`) to regenerate the files
-in a temporary tree and see any differences. CI runs this in the `static` job.
-Five files once fell five weeks behind `wit/`, which prompted the check.
-Running `./scripts/build-examples.sh` updates the files as it builds.
+in a temporary tree and see any differences. CI runs this in the `static` job.Running `./scripts/build-examples.sh` updates the files as it builds.
 Use `cargo component
 bindings` to regenerate without compiling.
 
