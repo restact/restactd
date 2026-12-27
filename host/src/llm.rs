@@ -2719,7 +2719,7 @@ mod tests {
         let err = complete_for(exec.ctx(), &who, &who, &account, TEST_VERB, req(one_message()), over, None)
             .expect_err("the frame's time is over");
         assert_eq!(err.code, "unavailable");
-        assert!(err.detail.contains("rule deadline"), "{}", err.detail);
+        assert!(err.detail.contains("rule deadline"), "another rule refused the call");
         assert!(listener.requests().is_empty(), "nothing was sent");
         let totals = budget_totals(&exec);
         assert_eq!(totals.get("spentUsdMicros").and_then(Value::as_str).unwrap_or("0"), "0", "{totals:?}");
