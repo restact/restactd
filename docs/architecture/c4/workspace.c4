@@ -628,6 +628,7 @@ views {
 
     view SystemContext {
         title "REST:ACT system context"
+        description "See who calls restactd and which external services it can use."
         include *
         exclude cli
         autoLayout TopBottom
@@ -635,12 +636,14 @@ views {
 
     view Containers of restactd {
         title "Inside restactd"
+        description "Follow an HTTP request to the host, its verb runners and the object store."
         include *
         autoLayout LeftRight
     }
 
     view HostComponents of restactd.host {
         title "Host dependencies"
+        description "Trace the most frequent dependencies between modules in the host crate."
         include restactd.host.ancestry_guard
         include restactd.host.auth
         include restactd.host.boot_error
@@ -675,7 +678,8 @@ views {
     }
 
     view HostHttpSurface1 of restactd.host {
-        title "HTTP surface (1/3)"
+        title "HTTP surface (1 of 3)"
+        description "Modules from app_state through edge_auth and their dependencies."
         include restactd.host.app_state
         include restactd.host.body_budget
         include restactd.host.boot_error
@@ -691,7 +695,8 @@ views {
     }
 
     view HostHttpSurface2 of restactd.host {
-        title "HTTP surface (2/3)"
+        title "HTTP surface (2 of 3)"
+        description "Modules from egress through read_limiter and their dependencies."
         include restactd.host.compile_cache
         include restactd.host.egress
         include restactd.host.events
@@ -725,7 +730,8 @@ views {
     }
 
     view HostHttpSurface3 of restactd.host {
-        title "HTTP surface (3/3)"
+        title "HTTP surface (3 of 3)"
+        description "Modules from registrations through write_scope and their dependencies."
         include restactd.host.http_util
         include restactd.host.registrations
         include restactd.host.replay_floor
@@ -743,6 +749,7 @@ views {
 
     view HostExecutionEngine of restactd.host {
         title "Execution engine"
+        description "Modules from identity through wasm_exec and their dependencies."
         include restactd.host.ancestry_guard
         include restactd.host.auth
         include restactd.host.budget
@@ -806,6 +813,7 @@ views {
 
     view HostCapabilityConfinement of restactd.host {
         title "Capability confinement"
+        description "Modules from auth through store and their dependencies."
         include restactd.host.auth
         include restactd.host.canonical_json
         include restactd.host.cli
@@ -830,7 +838,8 @@ views {
     }
 
     view HostExecutorBackends1 of restactd.host {
-        title "Executor backends (1/2)"
+        title "Executor backends (1 of 2)"
+        description "Modules from boot through pg and their dependencies."
         include restactd.host.boot
         include restactd.host.compile_cache
         include restactd.host.compile_child
@@ -862,7 +871,8 @@ views {
     }
 
     view HostExecutorBackends2 of restactd.host {
-        title "Executor backends (2/2)"
+        title "Executor backends (2 of 2)"
+        description "Modules from phase_timing through worker and their dependencies."
         include restactd.host.pg
         include restactd.host.phase_timing
         include restactd.host.process_exec
@@ -881,6 +891,7 @@ views {
 
     view HostDiscovery of restactd.host {
         title "Discovery"
+        description "Modules from discovery through verb_schema and their dependencies."
         include restactd.host.discovery
         include restactd.host.mcp_facet
         include restactd.host.openapi_doc
@@ -889,7 +900,8 @@ views {
     }
 
     view HostSupport1 of restactd.host {
-        title "Support (1/4)"
+        title "Support (1 of 4)"
+        description "Modules from admin through datadir_lock and their dependencies."
         include restactd.host.admin
         include restactd.host.admin_reown
         include restactd.host.ancestry_audit
@@ -921,7 +933,8 @@ views {
     }
 
     view HostSupport2 of restactd.host {
-        title "Support (2/4)"
+        title "Support (2 of 4)"
+        description "Modules from delegation through main and their dependencies."
         include restactd.host.budget
         include restactd.host.delegation
         include restactd.host.demo
@@ -957,7 +970,8 @@ views {
     }
 
     view HostSupport3 of restactd.host {
-        title "Support (3/4)"
+        title "Support (3 of 4)"
+        description "Modules from oidc through secrets and their dependencies."
         include restactd.host.oidc
         include restactd.host.origin_guard
         include restactd.host.page_token
@@ -979,7 +993,8 @@ views {
     }
 
     view HostSupport4 of restactd.host {
-        title "Support (4/4)"
+        title "Support (4 of 4)"
+        description "Modules from secrets_openbao through write_rules and their dependencies."
         include restactd.host.boot_error
         include restactd.host.pg
         include restactd.host.process_exec
@@ -1007,18 +1022,21 @@ views {
 
     view BridgeComponents of mcp.bridge {
         title "MCP bridge"
+        description "See how restact mcp turns the verbs a host advertises into tools."
         include *
         autoLayout TopBottom
     }
 
     view ClientCoreComponents of cli.core {
         title "Client core"
+        description "Find the modules that build routes, send HTTP requests and interpret responses."
         include *
         autoLayout LeftRight
     }
 
     deployment view DockerDeployment {
         title "Docker image and Compose examples"
+        description "Compare the standalone image with the PostgreSQL and OpenBao setups."
         include image
         include image.*
         include postgresExample

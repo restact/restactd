@@ -448,21 +448,22 @@ export function generate({ root, minWeight = 35, themePath }) {
   L.push('', 'views {');
   line(1, 'style element.tag = #External { border dashed color outside }');
   line(1, 'style element.tag = #Focus { color accent }');
-  const view = (key, scope, title, rules = ['include *']) => {
+  const view = (key, scope, title, description, rules = ['include *']) => {
     L.push('');
     const type = scope === 'deployment' ? 'deployment view' : 'view';
     const of = scope && type === 'view' ? ` of ${scope}` : '';
     line(1, `${type} ${key}${of} {`);
     line(2, `title ${q(title)}`);
+    line(2, `description ${q(description)}`);
     for (const rule of rules) line(2, rule);
     line(2, `autoLayout ${TOP_BOTTOM.has(key) ? 'TopBottom' : 'LeftRight'}`);
     line(1, '}');
   };
-  view('SystemContext', null, 'REST:ACT system context', hasCli ? ['include *', 'exclude cli'] : ['include *']);
-  view('Containers', 'restactd', 'Inside restactd');
+  view('SystemContext', null, 'REST:ACT system context', 'See who calls restactd and which external services it can use.', hasCli ? ['include *', 'exclude cli'] : ['include *']);
+  view('Containers', 'restactd', 'Inside restactd', 'Follow an HTTP request to the host, its verb runners and the object store.');
   const strongNames = [...new Set(hostEdges.filter((e) => !e.minor).flatMap((e) => [e.a, e.b]))].sort();
   const includeHost = (n) => `include restactd.host.${n}`;
-  view('HostComponents', 'restactd.host', 'Host dependencies', [
+  view('HostComponents', 'restactd.host', 'Host dependencies', 'Trace the most frequent dependencies between modules in the host crate.', [
     ...(strongNames.length ? strongNames.map(includeHost) : ['include *']),
     'exclude * -> * where tag is #Minor',
   ]);
@@ -484,12 +485,15 @@ export function generate({ root, minWeight = 35, themePath }) {
         }
       }
       const suffix = parts > 1 ? p + 1 : '';
-      view(`${g.key}${suffix}`, 'restactd.host', `${g.name}${suffix ? ` (${suffix}/${parts})` : ''}`, rules);
+      const range = [...members];
+      const description = range.length === 1 ? `Dependencies of the ${range[0]} module.`
+        : `Modules from ${range[0]} through ${range.at(-1)} and their dependencies.`;
+      view(`${g.key}${suffix}`, 'restactd.host', `${g.name}${suffix ? ` (${suffix} of ${parts})` : ''}`, description, rules);
     }
   }
-  if (hasMcp) view('BridgeComponents', 'mcp.bridge', 'MCP bridge');
-  if (hasCli) view('ClientCoreComponents', 'cli.core', 'Client core');
-  if (deployments.length) view('DockerDeployment', 'deployment', 'Docker image and Compose examples', deployments.flatMap((n) => [`include ${n}`, `include ${n}.*`]));
+  if (hasMcp) view('BridgeComponents', 'mcp.bridge', 'MCP bridge', 'See how restact mcp turns the verbs a host advertises into tools.');
+  if (hasCli) view('ClientCoreComponents', 'cli.core', 'Client core', 'Find the modules that build routes, send HTTP requests and interpret responses.');
+  if (deployments.length) view('DockerDeployment', 'deployment', 'Docker image and Compose examples', 'Compare the standalone image with the PostgreSQL and OpenBao setups.', deployments.flatMap((n) => [`include ${n}`, `include ${n}.*`]));
   L.push('}');
   return `${L.join('\n')}\n`;
 }

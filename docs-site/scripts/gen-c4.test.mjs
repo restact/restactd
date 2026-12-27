@@ -430,6 +430,9 @@ test('a group over 12 members splits into numbered views by sorted module name',
   const dsl = gen(d, 100); // no strong arrow, so no neighbour joins a view
   const keys = viewKeys(dsl).filter((k) => k.startsWith('HostSupport'));
   assert.deepEqual(keys.sort(), ['HostSupport1', 'HostSupport2']);
+  // LikeC4 treats slashes in titles as folder separators.
+  assert.match(viewBody(dsl, 'HostSupport1'), /title "Support \(1 of 2\)"/);
+  for (const key of viewKeys(dsl)) assert.match(viewBody(dsl, key), /description ".+"/, key);
   const m1 = inc(dsl, 'HostSupport1'), m2 = inc(dsl, 'HostSupport2');
   assert.equal(m1.length + m2.length, 17); // oidc, telemetry, util + 14
   assert.ok(m1.length <= 12 && m2.length <= 12);
