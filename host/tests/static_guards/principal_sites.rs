@@ -447,6 +447,13 @@ const PLACES: &[Place] = &[
         class: NoAuthority,
         why: SITE_CHECK,
     },
+    Place {
+        file: "wasm_exec/data.rs",
+        function: "hook_reader_gap",
+        holds: &[("registrant_principal", 1)],
+        class: NoAuthority,
+        why: "asks whether a hook's owner could read an object, for a deploy warning; it starts nothing",
+    },
     // ---- nobody
     Place {
         file: "ancestry_audit.rs",
