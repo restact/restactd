@@ -5,11 +5,13 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-Second public release candidate of restactd, v0.1.0-rc.2: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what v0.1.0-rc.1 already had.
+Third public release candidate of restactd, v0.1.0-rc.3: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what the earlier candidates already had.
 
-### Upgrading from v0.1.0-rc.1
+### Upgrading from an earlier release candidate
 
-- **Filesystem store, a Docker volume included:** start v0.1.0-rc.2 on an empty data directory, because it refuses a v0.1.0-rc.1 directory and its snapshots. Save what you need over HTTP with v0.1.0-rc.1 first.
+This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries marked **Breaking** below as well: some of them are new since then.
+
+- **Filesystem store, a Docker volume included:** coming from v0.1.0-rc.1, start v0.1.0-rc.3 on an empty data directory, because it refuses the old directory and its snapshots. Save what you need over HTTP with v0.1.0-rc.1 first. A v0.1.0-rc.2 directory has the format that v0.1.0-rc.3 reads; back it up first.
 - **PostgreSQL:** back up the database first. A schema migration runs at boot and there is no downgrade.
 - **PostgreSQL, script verbs deployed without `produces`:** redeploy each one, so that its response type follows its code again.
 - **Compiled verbs that import `llm`:** rebuild them against this release's `wit/` or `sdk/rust`, and deploy them again.
