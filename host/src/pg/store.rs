@@ -4215,7 +4215,7 @@ mod tests {
                 ("k".to_string(), serde_json::json!("v")),
                 (
                     "$policy".to_string(),
-                    serde_json::json!({"read": ["public"], "write": ["owner"], "delete": ["owner"]}),
+                    serde_json::json!(r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
                 ),
             ]
             .into_iter()

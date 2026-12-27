@@ -389,8 +389,9 @@ fn a_native_verbs_query_page_holds_more_than_a_guests() {
     for b in backends() {
         let exec = executor(b.store.clone());
         let r = root('v');
+        let public = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
         for i in 0..8 {
-            put(&exec, &format!("{r}/r{i:02}"), &row("alice", &[("body", &body)]));
+            put(&exec, &format!("{r}/r{i:02}"), &row("alice", &[("body", &body), ("$policy", public)]));
         }
         let (rows, next) = exec
             .ctx
