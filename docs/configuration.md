@@ -396,6 +396,9 @@ path "secret/data/*"     { capabilities = ["create", "update", "read"] }
 path "secret/metadata/*" { capabilities = ["delete"] }
 ```
 
+At start the host also reads `auth/token/lookup-self`, which OpenBao's `default` policy allows. For a token without that policy, add
+`path "auth/token/lookup-self" { capabilities = ["read"] }`, or the host does not start.
+
 A token that cannot delete leaves old values behind, and a `DELETE` of a secret then answers `503`.
 
 With either backend, change a value only at `/secrets/<name>`: the host never uses one that was changed directly in the backend. A value is
@@ -695,9 +698,9 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
 - **OpenBao settings.** `RESTACT_SECRETS_URL` (feature `openbao`) must be the final
   address. Redirects are not followed, because every request carries the backend token in the
   `X-Vault-Token` header and a followed redirect would resend it to a host the configuration never
-  named. Each call refuses any status outside its allowlist as a secrets-backend error: `resolve`,
-  `meta` and `ping` accept `200` only, `delete` and `put` accept `200` or `204`. A `404` means "not
-  found" for `resolve` and `meta` and "already purged" for `delete`. This is the same posture as
+  named. Each call refuses any status outside its allowlist as a secrets-backend error: `resolve`
+  and `ping` accept `200` only, `delete` and `put` accept `200` or `204`. A `404` means "not
+  found" for `resolve` and "already purged" for `delete`. This is the same posture as
   `RESTACT_OIDC_JWKS_URL`. A plaintext `http://` `RESTACT_SECRETS_URL` to a non-loopback host boots with one
   `warning:` line naming the variable, the scheme and the host (never the query string or mount
   path). Userinfo (`user:password@`) in the URL is refused at boot, because the credential always

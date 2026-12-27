@@ -105,13 +105,14 @@ A WAF, API gateway or proxy rule that inspects request bodies has to read them t
 
   ```nginx
   location ~ ^/secrets(/|$) {
+      # First repeat every proxy_set_header and auth_request line that applies to /act.
       proxy_pass http://restactd:8080;
-      proxy_set_header Host $host;
-      proxy_http_version 1.1;
       proxy_request_buffering off;   # or a client_body_buffer_size as large as client_max_body_size
       gzip off;
   }
   ```
+
+  The first comment matters for security. nginx passes nothing from one `location` to another, and a location with a `proxy_set_header` line of its own ignores those of the `server` block. If the line that sets `RESTACT_TRUSTED_IDENTITY_HEADER` or the `auth_request` is missing here, a client can name itself on `/secrets`.
 
 - **Names and strings are compared after escape decoding.** A member name written with `\u` escapes is the same name as its plain spelling, so a rule that matches raw bytes sees something different from restactd.
 - **A repeated member name is refused.** A JSON body the host parses that repeats a name in any object, at any depth, gets `400`. Do not depend on which copy a filter or another parser would pick. A member named `$serde_json::private::RawValue` (a name serde_json reserves) is refused `400` the same way in every JSON body the host parses, including `POST /mcp`.

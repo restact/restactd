@@ -723,6 +723,7 @@ jq -Rs '{value: rtrimstr("\n"), connectors: ["ws/1/connectors/pay"]}' < secret.t
 | `connectors` | An array of connector paths that may use the secret. `[]` clears it. |
 | `verifiers` | An array of `{"route": …, "owner": …}`: the verbs whose [deliveries](guides/webhooks.md) it checks. `[]` clears it. |
 | `$policy` | `read`, `write`, `delete` and `"inherit": false`. `list`, `publish`, another `inherit` and a `prop:` matcher are `400`. |
+| `$owner` | Only the current owner's own name, sent by that owner. It changes nothing. |
 
 A secret without a `value` is allowed and cannot be used until it gets one. The arrays are JSON arrays, not strings that hold
 JSON. `null`, `version`, an unknown or repeated member and a body that is not one JSON object are `400`, and no refusal
@@ -756,7 +757,8 @@ Changes of one secret run one after the other.
 in order of name. `prefix`, `pageToken` and the largest page (1000) are those of [the object collection](#object-collection-get-act-and-queries). A page can
 hold fewer entries than asked for and still have a `nextPageToken`, so go on until there is none.
 
-**Limits and bookkeeping.** A secret counts as one object towards its owner's object quota. An [operator reset](#operator-clean-reset-post-adminreset)
+**Limits and bookkeeping.** A secret counts as one object towards its owner's object quota, and a `PUT` or
+`DELETE` as one call towards the caller's call quota (`429` `quota` past either). An [operator reset](#operator-clean-reset-post-adminreset)
 discards secrets, and a [reown](#operator-ownership-recovery-post-adminreown) never moves one. So when the owner is gone, only somebody whom the
 secret's policy names in `delete` can remove it. A secret made before authentication was configured belongs to `anonymous`, and after that
 only a reset removes it. Every request but `OPTIONS` writes one log line, also when the client
@@ -767,8 +769,8 @@ secrets-audit: op=rotate path=ws/1/key principal=alice outcome=ok ts=1798409282
 ```
 
 `op` is `get`, `policy`, `access`, `list`, `create`, `rotate` (a new value), `update` (other members), `put` (a `PUT` that did not succeed),
-`delete` or `other`. `outcome` is `ok`, `denied` (`401`, `403`), `not-found`, `refused` (another `4xx`), `unavailable` (`503`), `error`, or
-`cancelled`: the request ended before its work began, or was a read. A `PUT` or `DELETE` that had begun is finished, and the line has its
+`delete` or `other`. `outcome` is `ok`, `denied` (`401`, `403`), `not-found`, `refused` (another `4xx`), `unavailable` (`503`), `error` (another `5xx`, a
+request over its deadline included), or `cancelled`: the request ended before its work began, or was a read. A `PUT` or `DELETE` that had begun is finished, and the line has its
 real outcome. A name that is not valid, or a caller that is not known, is `-`.
 
 ## Management plane
