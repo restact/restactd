@@ -304,8 +304,8 @@ async fn seed(fx: &Fx, case: &str) -> String {
             return obj;
         }
         "ownerless-public-row-under-private-anchor" => {
-            // The row reads for everyone through its own policy, yet its anchor denies a stranger both read and write,
-            // so a creating write by one is answered as for an absent path (the gate's `NotFound`).
+            // The row's own policy decides though its anchor denies a stranger everything: a stranger reads, and may not
+            // write.
             let anchor = format!("{root}/anc");
             let p = pol(&["owner"], &["owner"], &["owner"]);
             fx.must_put(&anchor, &format!(r#"{{"$policy":{{"inherit":true,{}}}}}"#, &p[1..p.len() - 1])).await;

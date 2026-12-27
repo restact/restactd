@@ -35,8 +35,8 @@ One env flag, **`RESTACT_GOVERNED_CREATION`** (trimmed `1` or `true`, the
 `ExecCtx`, reaching the `RESTACT_ISOLATION=process` worker identically because both build their
 `ExecCtx` through the same `WasmtimeExecutor::with_backends` constructor).
 
-When on, a first write that would **create** an object (no stored data / no `$owner` yet, decided
-under the object's write lock where `check_creation_gate` decides it) is admitted by a three-way
+When on, a first write that would **create** an object (no stored data, or a stored
+object with neither `$owner` nor a `$policy` of its own, decided under the object's write lock where `check_creation_gate` decides it) is admitted by a three-way
 rule:
 
 1. **Governed:** a marked anchor governs the path (`nearest_marked_anchor`) → ADR-0062 rule 5
@@ -85,13 +85,13 @@ The gate (`ExecCtx::creation_gate_anchor`; `check_creation_gate` is its form wit
 the ordered list `AUTHORITY` (`wasm_exec/creation.rs`), which the JSON core of the data plane and `set-at`, the
 mount's `seal` ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)), the binary write and a buffered `set-at`
 all walk, and which also gives the answer for an object the caller may not read. The same paths ask it directly
-for a stored object, where it concerns only one without `$owner`. A bound `set` asks it at the call
+for a stored object, where it concerns only one with neither `$owner` nor `$policy`. A bound `set` asks it at the call
 (`creation_gate_at_call`), as does a buffered `remove-at`, and the commit of a bound `set` and `persist_atomic`
 ask it again under the object's lock on the fresh record.
 
 Each passes whether the write carries its own `$policy`. Only the data-plane JSON write can take one from a
 client. Mediated creation (`budget::birth_row`, [ADR-0095](0095-typed-connectors-llm.md)) and a `seal` at an
-absent or ownerless slot carry one the host wrote. A binary write and every other verb write pass `false`.
+absent slot, or at one with neither `$owner` nor `$policy`, carry one the host wrote. A binary write and every other verb write pass `false`.
 `?meta=access` ([ADR-0201](0201-caller-own-object-access.md)) asks the same gate through `creation_admits` to
 report `write` and `manage`, and writes nothing.
 
