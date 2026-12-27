@@ -7,6 +7,18 @@ All notable changes to this project are recorded here. The format follows
 
 Third public release candidate of restactd, v0.1.0-rc.3: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what the earlier candidates already had.
 
+### Changed since v0.1.0-rc.3
+
+These entries are newer than that candidate, and the sections after them describe it.
+
+- **Breaking:** secrets are no longer objects. With `RESTACT_SECRETS_URL` set, `PUT`, `GET` and `DELETE` on `/secrets/<name>` manage one and `GET /secrets` lists those the caller may read ([HTTP API](docs/http-api.md#secrets)). No request returns a value, and no verb, hook, event or MCP tool reaches a secret. A new secret is its creator's alone, a creating `$policy` broader than owner-only is `400`, and only the secret's own owner may change its `$policy`. `connectors` and `verifiers` are JSON arrays, and no other object or declared default supplies them. A value is at most 32,768 bytes. `If-Match` and `If-None-Match` work on every write, `DELETE` included. Without the variable `/secrets` is `404`.
+- **Breaking:** `RESTACT_SECRETS_MOUNT`, the server's `seal` verb with its `ifVersion` member, and the code `secret-not-mount` are gone. A server with the variable set refuses to start, and so does one whose secrets file holds entries of an earlier release. `seal` is an ordinary verb name again, and the paths of the old mount are ordinary object paths.
+- **Breaking:** the report of `POST /admin/reown` counts the secrets it leaves in `skipped.secrets` (was `skipped.secretSlots`), and `restactd reown` in `secrets-skipped`. `restactd reown --no-secrets` is gone, since the command no longer needs to know where secrets are.
+- **Breaking:** a program that embeds restactd cannot register a route at `/secrets` or below it, with or without a secrets backend: the server does not start.
+- Every new value of a secret gets a random `version`, and a use takes only the value of the version the secret names. So a rotated webhook key counts at the next delivery on every node (another node could accept the old one for up to 30 seconds), and a value changed directly in the backend is not used.
+- Every request to `/secrets` writes one `secrets-audit:` log line, a refused or cancelled one included. A server with a secrets file and `RESTACT_DATABASE_URL` warns at start: several nodes need OpenBao.
+- The `x-restact` schema accepts `webhook-verification` without `secrets-management`: a server needs a source for the key, not a way to manage secrets over HTTP.
+
 ### Upgrading from an earlier release candidate
 
 This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries marked **Breaking** below as well: some of them are new since then.
@@ -15,7 +27,7 @@ This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries ma
 - **PostgreSQL:** back up the database first. A schema migration runs at boot and there is no downgrade.
 - **PostgreSQL, script verbs deployed without `produces`:** redeploy each one, so that its response type follows its code again.
 - **Compiled verbs that import `llm`:** rebuild them against this release's `wit/` or `sdk/rust`, and deploy them again.
-- **Servers with secrets (`RESTACT_SECRETS_MOUNT`):** secrets move to `/secrets/<name>`, and nothing is moved for you. Unset the variable, name a new secrets file, and store every value again with `PUT /secrets/<name>`. Follow [Upgrade from a secrets mount](docs/operate/storage.md#upgrade-from-a-secrets-mount) before you let clients back in: under the old paths an object can show a `value` that the mount hid, a `PUT` with a `value` is stored in the clear, and a verb named `seal` runs again.
+- **Servers with secrets (`RESTACT_SECRETS_MOUNT`), from any earlier candidate, v0.1.0-rc.3 included:** secrets move to `/secrets/<name>`, and nothing is moved for you. Unset the variable, name a new secrets file, and store every value again with `PUT /secrets/<name>`. Follow [Upgrade from a secrets mount](docs/operate/storage.md#upgrade-from-a-secrets-mount) before you let clients back in: under the old paths an object can show a `value` that the mount hid, a `PUT` with a `value`, which is how v0.1.0-rc.1 stored a secret, is stored in the clear, and a verb named `seal` runs again.
 - **MCP clients:** replace `invoke_verb` with `call_function` or `call_action`, pass `name` to the bridge's `get_operation` instead of `id`, and send only the arguments a tool's input schema lists. Leave `arguments` out or send `{}` when there are none, not `null`.
 - **Clients of `/mcp` with a credential:** send one the server can verify on every request, and handle a failure as an HTTP `401`, `503` or `500`, not as a tool error.
 - **Scripts that deploy verbs:** send `kind=function` or `kind=action` and the `Content-Type` of the code on every upload, or `--kind` to `restact deploy`.
@@ -37,13 +49,6 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Changed
 
-- **Breaking:** secrets are no longer objects. With `RESTACT_SECRETS_URL` set, `PUT`, `GET` and `DELETE` on `/secrets/<name>` manage one and `GET /secrets` lists those the caller may read ([HTTP API](docs/http-api.md#secrets)). No request returns a value, and no verb, hook, event or MCP tool reaches a secret. A new secret is its creator's alone, a creating `$policy` broader than owner-only is `400`, and only the secret's own owner may change its `$policy`. `connectors` and `verifiers` are JSON arrays, and no other object or declared default supplies them. A value is at most 32,768 bytes. `If-Match` and `If-None-Match` work on every write, `DELETE` included. Without the variable `/secrets` is `404`.
-- **Breaking:** `RESTACT_SECRETS_MOUNT`, the server's `seal` verb with its `ifVersion` member, and the code `secret-not-mount` are gone. A server with the variable set refuses to start, and so does one whose secrets file holds entries of an earlier release. `seal` is an ordinary verb name again, and the paths of the old mount are ordinary object paths.
-- **Breaking:** the report of `POST /admin/reown` counts the secrets it leaves in `skipped.secrets` (was `skipped.secretSlots`), and `restactd reown` in `secrets-skipped`. `restactd reown --no-secrets` is gone, since the command no longer needs to know where secrets are.
-- **Breaking:** a program that embeds restactd cannot register a route at `/secrets` or below it, with or without a secrets backend: the server does not start.
-- Every new value of a secret gets a random `version`, and a use takes only the value of the version the secret names. So a rotated webhook key counts at the next delivery on every node (another node could accept the old one for up to 30 seconds), and a value changed directly in the backend is not used.
-- Every request to `/secrets` writes one `secrets-audit:` log line, a refused or cancelled one included. A server with a secrets file and `RESTACT_DATABASE_URL` warns at start: several nodes need OpenBao.
-- The `x-restact` schema accepts `webhook-verification` without `secrets-management`: a server needs a source for the key, not a way to manage secrets over HTTP.
 - **Breaking:** an object without a `$policy` is read by its owner only; one that `anonymous` owns, or that has no recorded owner, stays readable by everyone. Before, everyone could read it.
 - **Breaking:** a `$policy.inherit` the server does not apply is `400` `invalid-input`, and nothing of the request is stored: `true` without `RESTACT_POLICY_INHERITANCE`, `["read"]` below a governing anchor, and any other value. A seed with such a policy refuses to start.
 - **Breaking:** a `DELETE` of an object with a `$policy` is refused `409` `governing-anchor`, removing nothing, while it would give an object stored below it new readers.

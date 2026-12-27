@@ -367,27 +367,27 @@ The page-token key is the `host_keys` row named `page-token`; it travels with th
 
 ## Upgrade from a secrets mount
 
-An earlier release kept secrets as objects under `RESTACT_SECRETS_MOUNT`. Secrets are now at [`/secrets/<name>`](../http-api.md#secrets), and nothing is moved for you: every value has to be stored again. A host with the variable still set refuses to start.
+The release candidates v0.1.0-rc.1 to v0.1.0-rc.3 kept secrets as objects under `RESTACT_SECRETS_MOUNT`. Secrets are now at [`/secrets/<name>`](../http-api.md#secrets), and nothing is moved for you: every value has to be stored again. A host with the variable still set refuses to start.
 
 The paths under the old mount become ordinary object paths, and three things the mount held back no longer are:
 
 - **An object there can show a `value` again.** The earlier release hid a `value` that was stored before the mount was configured. Now whoever may read the object sees it, and objects below it can inherit it. Treat such a value as leaked and replace it at its source.
-- **A `PUT` with a `value` to an old path is stored in the clear.** The earlier release refused it. Now it answers `201` or `200` and everybody who may read the object can read the value.
-- **A verb named `seal` runs again.** The earlier release kept such a verb from running. A client that still sends a value to `POST /act/<path>:seal` hands it to that verb.
+- **A `PUT` with a `value` to an old path is stored in the clear.** From v0.1.0-rc.2 on it was refused. In v0.1.0-rc.1 it was the way to store a secret, so a client written for that release goes on without an error: it gets `201` or `204`, and everybody who may read the object can read the value.
+- **A verb named `seal` runs again.** v0.1.0-rc.2 and v0.1.0-rc.3 kept such a verb from running. A client that still sends a value to `POST /act/<path>:seal` hands it to that verb.
 
 So change the clients first, and keep them away until step 5 is done.
 
-1. **Note what you have.** List the objects under the mount with `GET /act?prefix=…`, and the `connectors`, `verifiers` and `$policy` of each. The earlier release names every stored verb called `seal` in a warning at start.
+1. **Note what you have.** Take the names from the backend, because `GET /act?prefix=…` shows only what the caller may read, and most secrets can be read by their owner alone. For a secrets file that is `jq -r 'keys[]' secrets.json`, for OpenBao `bao kv list -mount=<mount> <path>`, level by level. Tell the owners: each one notes the `connectors`, `verifiers` and `$policy` of their own secrets and does steps 5 and 6 for them. v0.1.0-rc.2 and v0.1.0-rc.3 name every stored verb called `seal` in a warning at start. v0.1.0-rc.1 stored objects below a secret's path like any other, so look there for values too.
 2. **Move the clients.** Whatever writes secrets sends `PUT /secrets/<name>` from now on, with `connectors` and `verifiers` as JSON arrays, not strings. If a reverse proxy forwards only listed paths, add `/secrets` and `/secrets/*`: see [the proxy rules](production.md#running-behind-a-filtering-proxy).
 3. **Stop every node, and copy the data directory (or the database) and the secrets backend at the same moment.**
 4. **Unset `RESTACT_SECRETS_MOUNT`, prepare the backend and start the new release**, closed to clients.
    - Secrets file: point `RESTACT_SECRETS_URL` at a new file. The new release refuses to start on the old one, and leaves it as it is.
    - OpenBao: keep the URL. A value is now one path segment deeper, at `<name>/<version>`, so a token policy with `+` or a full path no longer matches it. [Secrets](../configuration.md#secrets) shows one that does.
-5. **Remove the old objects and verbs.** `DELETE /act/<path>` for each object from step 1, and `DELETE /act/<path>:seal/code` for each verb named `seal` that you did not deploy on purpose.
-6. **Store each secret again** with `PUT /secrets/<name>`, and let the clients in. If you use the old object's path as the name, connectors and receivers need no change. Until a secret is stored, calls that need it are refused `secret-denied` and deliveries are not accepted.
+5. **Remove the old objects and verbs.** Each owner sends `DELETE /act/<path>` for their objects from step 1, and `DELETE /act/<path>:seal/code` for each verb named `seal` that you did not deploy on purpose.
+6. **Store each secret again** with `PUT /secrets/<name>`, and let the clients in. The secret belongs to whoever sends the `PUT`, and only that person can change its `$policy`, so an operator who stores one for somebody else keeps it. If you use the old object's path as the name, connectors and receivers need no change. Until a secret is stored, calls that need it are refused `secret-denied` and deliveries are not accepted.
 7. **Remove the old values** when you are sure that you will not go back. No request does it for you. Delete the old secrets file and its copies. In OpenBao, run `bao kv metadata delete -mount=<mount> <old path>` for each object from step 1.
 
-**To go back**, stop every node, restore the store from step 3, point `RESTACT_SECRETS_URL` at the old file or the same OpenBao, and set `RESTACT_SECRETS_MOUNT` again. This works until step 7. A secret that was stored or changed since is not carried back.
+**To go back**, stop every node, restore the store from step 3, point `RESTACT_SECRETS_URL` at the old file or the same OpenBao, set `RESTACT_SECRETS_MOUNT` again and start the earlier release. This works until step 7. A secret that was stored or changed since is not carried back. In OpenBao its values stay at `<name>/<version>` and nothing removes them: delete them with `bao kv metadata delete`.
 
 ## Audit a store for ancestor claims
 

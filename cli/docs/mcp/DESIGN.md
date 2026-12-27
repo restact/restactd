@@ -2017,7 +2017,7 @@ discovery as the one source for "gated" and keeps no list of its own.
   of the `201` body), and from what was asked only when the body carries no `http`. A code or options
   redeploy of a gated verb reports it the same way; a deploy that clears the gate does not. Every
   success answer shows a gate's scheme only: `host.http.verify` in a deploy answer is cut to `{scheme}`.
-  A refused secret check can name the reference, and only its owner reaches that check.
+  A refused secret check can name the secret, and only its owner reaches that check.
 - **Parameters.** `verify` and `verify_secret` are strings, refused naming `webhook-verification`
   (nothing sent) when the host does not advertise it, and count as options (D23). An options redeploy
   sends neither, so the host keeps the gate; the secret's name is not in discovery to carry over.

@@ -105,7 +105,7 @@ record by `management::resolve_verify`, inside the verb's critical section:
   `wasm_exec/deploy.rs`, so every write of the record meets them, `PUT :verb/policy` included. It also
   refuses `http` with `object-cas` and `llm` on a verify-gated verb, keyed on the effective grant.
 - `http_verb::verify_deploy::check_secret` runs the secret checks in the draft's order over two
-  closures: the deployer's own read of the reference and the backend's resolve.
+  closures: the deployer's own read of the secret and the backend's resolve.
 - Each deploy refusal type carries the parameter that caused it, set where the rule knows it, and
   `http_util::problem_naming` renders `errors[0].source.parameter` for deploys and verb calls. A value kept
   from the stored verb is named only through a parameter the request sent, except the `exec` that `verify`
@@ -388,11 +388,11 @@ backend).
 - An entry is keyed by the secret's name and the `version` its record named at this delivery, so a rotated key and that of a
   secret deleted and created again are never served. It serves for 30 seconds. A failed or empty resolve is remembered for 5 seconds, for every owner.
 - A signature mismatch is final: a second resolve of the same version could give no other key.
-- Resolves are single-flight per reference, run on the blocking pool detached from the request (a dropped request
+- Resolves are single-flight per secret, run on the blocking pool detached from the request (a dropped request
   leaves its permit with the resolve and still fills the cache), take one of four host-wide permits, and at most
   one is in flight per owner. A second secret of a busy owner is refused at once as rate-limited; a lookup from another owner waits
   for a permit.
-- Invalidation: `secrets::InvalidatingBackend` drops the reference's entry (key and remembered failure) after
+- Invalidation: `secrets::InvalidatingBackend` drops the secret's entry (key and remembered failure) after
   every `put` and `delete` through the wrapped backend, and marks a resolve already in flight so its value is
   neither cached nor served: its waiters, including a lookup that joined after the write, go round
   once more on a fresh resolve. The writes at `/secrets` are the only writers in the server process. One
