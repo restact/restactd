@@ -756,6 +756,10 @@ cas-test: build ## Object plane, both backends: If-Match + obj.setAtIf CAS (ADR-
 verb-contract-test: build ## Verb boundary, both backends: attested host codes (ADR-0147), invocation write scope (ADR-0187), the http switch off after a restart, fenced records under isolation, the object path cap, queued JS promise work, the playground CORS preset (needs both runners)
 	./scripts/verb-contract-test.sh
 
+.PHONY: access-recipes-test
+access-recipes-test: build ## The requests of docs/concepts/access-control.md as the page prints them, both backends (needs the JS runner and cargo build -p restact)
+	./scripts/access-recipes-test.sh
+
 .PHONY: query-test
 query-test: build ## Verb-tier object query (obj.query): order/predicate pushdown, cursor paging, per-call limit cap, ACL parity, both backends (ADR-0071)
 	./scripts/query-test.sh

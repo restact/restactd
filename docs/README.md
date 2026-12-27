@@ -44,6 +44,7 @@ and use the [authoring reference](authoring-verbs.md) for the interfaces a verb 
 - [Build a shared bookmark collection](start/tutorial.md) with search, click counts and two users.
 - [Call a host from a browser app](guides/browser-apps.md), send a token and display HTML from a verb.
 - [Add authentication](guides/authentication.md) and decide [who can run a verb and whose permissions it uses](concepts/identity-and-authority.md).
+- [Decide who may read and change what](concepts/access-control.md), with recipes for sharing with a person or a group and for blocking a sender.
 - [Let an agent find and call a verb over MCP](guides/agent-walkthrough.md) or [choose how to connect it](guides/ai-agents.md).
 - [Embed restactd in a Rust app](building-applications.md) to add your own routes and native verbs. For a quick JavaScript project or an existing TypeScript app, see [restact-js](https://github.com/restact/restact-js).
 

@@ -63,6 +63,13 @@
     "label": "Identity and authority"
   },
   {
+    "src": "docs/concepts/access-control.md",
+    "slug": "concepts/access-control",
+    "group": "Concepts",
+    "order": 45,
+    "label": "Access control"
+  },
+  {
     "src": "docs/concepts/discovery.md",
     "slug": "concepts/discovery",
     "group": "Concepts",
