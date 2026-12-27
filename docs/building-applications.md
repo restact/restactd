@@ -106,6 +106,112 @@ cannot do that (a test harness, for example) names one that can with `HostBuilde
 stock `restactd`. The path is resolved once at boot, and a path that does not resolve refuses boot. The boot probe runs the named binary exactly as it runs the default, and a binary that gives no
 answer refuses boot.
 
+### Get the script runners
+
+JavaScript and Python verbs run in two WebAssembly components, `js_runner.wasm` and `py_runner.wasm`. Cargo does not
+deliver them with the `restactd` crate, so your binary builds and starts without them, and an upload in either language
+answers `415`. Add the runner for each language you want to accept.
+
+Use the runner that belongs to the restactd code you depend on:
+
+| Your `restactd` dependency | Runner to use |
+|---|---|
+| A release, by version or by its tag | The `restactd-runners` archive of that release |
+| Any other commit | A runner built from that same commit |
+
+A runner from the nearest release may not match a commit between two releases. When you move the dependency, replace
+the runners and their pins too. Script verbs that are already deployed keep the runner they were deployed with until you
+deploy them again.
+
+**From a release.** Download and verify the archive, then unpack it:
+
+```sh
+VERSION=0.1.0-rc.2
+base=https://github.com/restact/restactd/releases/download/v$VERSION
+curl -fLO $base/restactd-runners-v$VERSION.tar.gz
+curl -fLO $base/checksums.txt
+sha256sum -c checksums.txt --ignore-missing
+gh attestation verify restactd-runners-v$VERSION.tar.gz --repo restact/restactd --deny-self-hosted-runners
+tar -xzf restactd-runners-v$VERSION.tar.gz
+```
+
+The runners are in `restactd-runners-v$VERSION/share/restactd/runners/`. On macOS, check with
+`shasum -a 256 -c checksums.txt --ignore-missing`.
+
+**From a commit.** For a Git dependency, check out the commit that your `Cargo.lock` names and build there. For a path
+dependency, build in the checkout that the path names. The tools are listed in [Build from source](start/install.md#build-from-source).
+
+```sh
+git clone https://github.com/restact/restactd
+cd restactd
+git checkout <commit>
+make build-js-runner    # examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+make build-py-runner    # examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+cd ..
+```
+
+**Install them beside your binary.** The host looks for `share/restactd/` next to the directory that holds the running
+executable, whatever the executable is called:
+
+```text
+my-platform/
+  bin/my-platform
+  share/restactd/runners/js_runner.wasm
+  share/restactd/runners/py_runner.wasm
+```
+
+Run these commands, like the ones above, from the directory that holds `my-platform/`. From the archive, copy the whole
+`share/` directory:
+
+```sh
+cp -R restactd-runners-v$VERSION/share my-platform/
+```
+
+From your own build, copy the two files:
+
+```sh
+mkdir -p my-platform/share/restactd/runners
+cp restactd/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm my-platform/share/restactd/runners/
+cp restactd/examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm my-platform/share/restactd/runners/
+```
+
+With `cargo run` the executable is in `target/debug/`, so the same rule finds `target/share/restactd/runners/`. If there
+is no `share/restactd/` directory, the host looks under `examples/` in the working directory instead. To keep a runner
+anywhere else, set `RESTACT_JS_RUNNER_WASM` or `RESTACT_PY_RUNNER_WASM` to its full path. The value `off` turns that
+language off.
+
+**Pin the hashes.** The runners are trusted code: every script verb runs inside one. A build of your own has
+no runner hash built in, so it loads whatever file it finds. With `sha256sum` (`shasum -a 256` on macOS), take the
+hash of each runner file that you verified or built. Set `RESTACT_JS_RUNNER_SHA` and `RESTACT_PY_RUNNER_SHA` to those
+hashes where the host runs. A file with another hash is not loaded, and its language stays off.
+
+The pins also matter for a data directory that already holds a script verb. Without a pin, a file missing from
+the default place does not turn the language off there: the host keeps the stored runner and prints `stored runner kept`.
+
+At startup the host prints one line for each language, with the runner's path and the start of its hash, or the reason
+it loaded no file. Clients see the languages that are ready in `service.acceptedSourceLanguages` of the
+[discovery document](concepts/discovery.md). All the runner variables are in
+[Configuration](configuration.md#seeding-and-runners).
+
+To check the setup, build your binary, install it at `my-platform/bin/my-platform` and start it without authentication on
+your own machine:
+
+```sh
+(cd my-platform && cargo build --release)
+mkdir -p my-platform/bin
+cp my-platform/target/release/my-platform my-platform/bin/
+my-platform/bin/my-platform
+```
+
+In a second terminal, upload a verb and call it:
+
+```sh
+echo 'function invoke(input) { return "hello " + input; }' > hello.js
+curl -X POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
+  'localhost:8080/act/modules?verb=demo:hello&kind=action&lang=text/javascript&event=deny'
+curl -X POST --data 'Ada' localhost:8080/act/demo:hello      # -> hello Ada
+```
+
 ### Debug builds and the scripting tiers
 
 Cargo reads `[profile]` settings only from the root manifest of the workspace it is building, so your crate does not
@@ -208,7 +314,7 @@ identical capability cores so native and wasm behavior match:
 | `subject()` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | the run-as-caller identity, as an uploaded verb of the same owner reads it: `subject()` is the caller's pairwise identifier over the native verb's own owner, and `invoker()` the frame's originator in the same form (none when anonymous). `invoker()` fails the invocation with `forbidden` unless the spec sets `invoker_grant`, and below another owner's `runs_as=owner` verb unless `invoker_via` lists that owner. Both return `Result<Option<String>, InvocationError>`; a host with no identity key fails the invocation with `internal` even if the handler ignores the error, and once it has, the frame's later writes, publishes and composes are refused with the same error and `block_on` returns `None`. `claim` passes only operator-listed names, and `actor` reads `delegated` under a delegation. All of them read real values when the operator discloses real identities. Whatever a native verb returns reaches every verb that may compose it, so these are the values it can safely return |
 | `is_anonymous` / `roles` / `scopes` / `groups` | the caller's credential, as an uploaded verb reads it |
 | `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the real identity, for server-side use only (audit, credential lookup, the embedder's own records). `real_invoker()` returns a `Result` and is refused where `invoker()` is. The value must never reach a verb an untrusted party wrote: not the native verb's output, a property such a verb may read, an event, or a composed input. `header()` is raw, so an identity-bearing header (`Authorization`, a trusted identity header) falls under the same rule |
-| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property, under the same checks as `set`/`set_at`; the way to name the caller for a `prop:` matcher without reading the subject. On a pairwise host it is refused `forbidden` unless the caller's credential carries the `identity:disclose` scope (never a delegated one) or the frame is on its verb owner's own chain |
+| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property, under the same checks as `set`/`set_at`; the way to name the caller for a `prop:` matcher without reading the subject. Like every write from a verb, it is `forbidden` on a list of names that the object's own `$policy` names. On a pairwise host it is refused `forbidden` unless the caller's credential carries the `identity:disclose` scope (never a delegated one) or the frame is on its verb owner's own chain |
 | `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation). In a lifecycle hook `set_content_type` has no effect: a hook's answer is not the request's answer |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
@@ -630,7 +736,7 @@ representation's *document shape* is yours. A type the host cannot send as writt
 parameter, say) is served as `application/octet-stream` and as an attachment, since nothing vouches
 for what the verb meant.
 
-When a function reads `Accept`, its `200` and `304` carry `Vary: Authorization, Accept` and its `ETag`
+When a function reads `Accept`, its `200` and `304` carry `Vary: Authorization, Accept` and its weak `ETag`
 covers the content type as well as the bytes, so a cache keeps the representations apart. Under
 `RESTACT_ISOLATION=process` a native verb is not given `Accept`.
 

@@ -148,6 +148,7 @@ macro_rules! rows {
 
 pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "ACL/PROP-MATCHER" Core "Authorization policy";
+    "ACL/PROP-MATCHER-LIST" Core "Authorization policy";
     "CORE/CORS-01" Core "Cross-origin scripts";
     "AUTHZ/ANCESTOR-CLAIM" Objects "Object Binding";
     "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME" Objects "Object Binding";
@@ -530,8 +531,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-CHAIN-BOUND" Events "Events, Triggers, and Scheduling";
+    "OPT/HOST-API-ROOT" Core "The API root's path";
     "OPT/HTTPV-ABSENT" HttpVerbs "Feature tokens and absent servers";
-    "OPT/HTTPV-API-ROOT" HttpVerbs "Request access";
     "OPT/HTTPV-ASYNC" HttpVerbs "Other entries";
     "OPT/HTTPV-CACHING" HttpVerbs "Caching and validators";
     "OPT/HTTPV-COMMIT" HttpVerbs "The commit predicate";
@@ -564,6 +565,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/IDEM-ASYNC" Core "HTTP Method Semantics";
     "OPT/DEPLOY-UNKNOWN-PARAM" Core "The reference upload";
     "OPT/DEPLOY-KIND-REQUIRED" Core "The reference upload";
+    "OPT/DEPLOY-LANGUAGE" Core "The reference upload";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
     "OPT/LEADSLASH-MCP" Mcp "Model Context Protocol Facet";
     "OPT/LEADSLASH-TOPIC" Events "Publishing events";

@@ -1,9 +1,15 @@
 package rest-act:plugin@0.1.0;
 
-/// Minimal ambient host capability granted to every verb: structured logging.
+/// Minimal ambient host capability granted to every verb: structured logging
+/// and the path of the API root.
 interface host {
     use types.{log-level};
 
     /// Emit a log record to the host. Subject to per-tenant rate limits.
     log: func(level: log-level, message: string);
+
+    /// The path of the API root as a client reaches it: the path
+    /// prefix of the server's base URL, then `/act`. For example
+    /// `/restact/act`. Feature `host-api-root`.
+    api-root: func() -> string;
 }

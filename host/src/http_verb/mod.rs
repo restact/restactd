@@ -45,8 +45,6 @@ pub(crate) const TOKEN_HANDLERS: &str = "verb-http-handler";
 pub(crate) const TOKEN_QUERY: &str = "verb-http-query";
 /// Advertised with `verb-http-handler`: a verb's `Location` may be a relative reference.
 pub(crate) const TOKEN_RELATIVE_LOCATION: &str = "verb-relative-location";
-/// Advertised with `verb-http-handler`: `request.api-root` answers the API root's path.
-pub(crate) const TOKEN_API_ROOT: &str = "request-api-root";
 /// The feature token `RESTACT_WEBHOOK_VERIFICATION` offers.
 pub(crate) const TOKEN_WEBHOOK: &str = "webhook-verification";
 
@@ -550,12 +548,7 @@ pub(crate) fn declaration(
         }
     }
 
-    // The verb's own type is one it declares, so it may not be one only the server writes either.
-    if let Some(core) = p.produces.as_deref() {
-        if response::SERVER_TYPES.contains(&crate::http_util::media_base(core).as_str()) {
-            return Err(at("produces", "produces may not name a type only the server writes".into()));
-        }
-    }
+    check_own_produces(p.produces.as_deref())?;
 
     let mut produces: Vec<String> = Vec::new();
     if let Some(raw) = p.http_produces.as_deref() {
@@ -594,6 +587,16 @@ pub(crate) fn declaration(
         return Err(at("redirects", format!("redirects must be 'none' on the accessor verb '{leaf}'")));
     }
     Ok(Some(HttpDecl { request_headers, request_query, request_query_any, produces, redirects, verify: None }))
+}
+
+/// The core `produces` of an HTTP verb is a type the verb declares, so it may not be one only the server writes.
+pub(crate) fn check_own_produces(produces: Option<&str>) -> Result<(), InputRefusal> {
+    match produces {
+        Some(t) if response::SERVER_TYPES.contains(&crate::http_util::media_base(t).as_str()) => Err(
+            InputRefusal::new(ParamCause::Always("produces"), "produces may not name a type only the server writes"),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// The most query parameter names a verb may declare, not counting `*`.

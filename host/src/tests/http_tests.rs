@@ -8592,6 +8592,7 @@ async fn js_runner_verb_globals_cases() {
         got.sort();
         let mut want: Vec<String> = [
             "AggregateError",
+            "apiRoot",
             "Array",
             "ArrayBuffer",
             "AsyncDisposableStack",
@@ -27646,6 +27647,30 @@ async fn pc_read_fx(b: &crate::tests::grants_tests::Backend) -> Option<(Pc, Stri
     Some((fx, g, ge, l, le))
 }
 
+/// `tag` is the weak tag of a verb's output: `If-Match` admits only `*`, and `If-None-Match` matches the tag
+/// in either form or in a list.
+async fn pc_weak_output_tag(fx: &Pc, path: &str, tag: &str) {
+    let n = fx.n;
+    let strong = tag.strip_prefix("W/").unwrap_or_else(|| panic!("[{n}] {path}: {tag} is not weak"));
+    let listed = format!("\"other\", {tag}");
+    for (name, value, want) in [
+        ("If-Match", tag, StatusCode::PRECONDITION_FAILED),
+        ("If-Match", strong, StatusCode::PRECONDITION_FAILED),
+        ("If-Match", listed.as_str(), StatusCode::PRECONDITION_FAILED),
+        ("If-Match", "*", StatusCode::OK),
+        ("If-None-Match", tag, StatusCode::NOT_MODIFIED),
+        ("If-None-Match", strong, StatusCode::NOT_MODIFIED),
+        ("If-None-Match", listed.as_str(), StatusCode::NOT_MODIFIED),
+        ("If-None-Match", "\"other\"", StatusCode::OK),
+    ] {
+        let (s, h, body) = fx.hreq("GET", path, Some(&fx.alice), &[(name, value)], b"").await;
+        assert_eq!(s, want, "[{n}] {path} + {name}: {value}: {body}");
+        if s != StatusCode::PRECONDITION_FAILED {
+            assert_eq!(h.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(tag), "[{n}] {path} + {name}: {value}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn pc576_plain_data_plane_cases() {
     async fn pc576_plain_data_plane_preconditions_are_unchanged() {
@@ -27686,37 +27711,18 @@ async fn pc576_plain_data_plane_cases() {
             }
         }
     }
-    async fn pc576_accessor_read_current_if_match_and_exact_if_none_match_keep_their_answers() {
+    async fn pc576_accessor_read_has_a_weak_tag() {
         for b in crate::tests::grants_tests::backends() {
-            let n = b.name;
             let Some((fx, g, ge, l, le)) = pc_read_fx(&b).await else { return };
-            for (acc, p, tag) in [(":get", &g, &ge), (":list", &l, &le)] {
-                let (s, _, body) = fx.hreq("GET", p, Some(&fx.alice), &[("If-Match", tag)], b"").await;
-                assert_eq!(s, StatusCode::OK, "[{n}] {acc} + current If-Match: {body}");
-                let (s, _, body) = fx.hreq("GET", p, Some(&fx.alice), &[("If-None-Match", tag)], b"").await;
-                assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {acc} + matching If-None-Match: {body}");
-            }
-        }
-    }
-    async fn pc576_accessor_read_weak_and_listed_if_none_match_are_304() {
-        for b in crate::tests::grants_tests::backends() {
-            let n = b.name;
-            let Some((fx, g, ge, l, le)) = pc_read_fx(&b).await else { return };
-            for (acc, p, tag) in [(":get", &g, &ge), (":list", &l, &le)] {
-                let weak = format!("W/{tag}");
-                let listed = format!("\"other\", {tag}");
-                for hv in [weak, listed] {
-                    let (s, _, body) = fx.hreq("GET", p, Some(&fx.alice), &[("If-None-Match", &hv)], b"").await;
-                    assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {acc} + If-None-Match {hv}: {body}");
-                }
+            for (p, tag) in [(&g, &ge), (&l, &le)] {
+                pc_weak_output_tag(&fx, p, tag).await;
             }
         }
     }
     crate::tests::test_support::run_async_cases!(
         pc576_plain_data_plane_preconditions_are_unchanged,
         pc576_accessor_read_failed_if_match_is_412,
-        pc576_accessor_read_current_if_match_and_exact_if_none_match_keep_their_answers,
-        pc576_accessor_read_weak_and_listed_if_none_match_are_304,
+        pc576_accessor_read_has_a_weak_tag,
     );
 }
 
@@ -27908,9 +27914,9 @@ async fn pc659_async_action_cases() {
             assert!(body.contains(&format!("/act/{route}")), "[{n}] detail names /act/<route>: {body}");
         }
     }
-    /// A function's 304 is cache-marked like the data plane's blob 304; `If-Match` is checked first
-    /// and strongly; `If-None-Match: *` matches any output.
-    async fn pc659_verb_route_function_304_headers_precedence_and_strong_if_match() {
+    /// A function's 304 is cache-marked like the data plane's blob 304; `If-Match` is checked first;
+    /// `If-None-Match: *` matches any output.
+    async fn pc659_verb_route_function_304_headers_and_precedence() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
             let Some((fx, route, tag)) = pc_fn_fx(&b).await else { return };
@@ -27931,9 +27937,6 @@ async fn pc659_async_action_cases() {
                 StatusCode::PRECONDITION_FAILED,
                 "[{n}] a failed If-Match wins over a matching If-None-Match: {body}"
             );
-            let weak = format!("W/{tag}");
-            let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", &weak)], b"").await;
-            assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] a weak validator never satisfies If-Match: {body}");
             let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", "*")], b"").await;
             assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] If-None-Match * on a function: {body}");
         }
@@ -27942,7 +27945,7 @@ async fn pc659_async_action_cases() {
         pc659_async_action_with_a_precondition_is_refused_and_creates_no_operation,
         pc659_route_answers_keep_their_status_when_a_precondition_is_present,
         pc659_action_refusal_names_the_act_route,
-        pc659_verb_route_function_304_headers_precedence_and_strong_if_match,
+        pc659_verb_route_function_304_headers_and_precedence,
     );
 }
 
@@ -27959,16 +27962,23 @@ async fn pc_fn_fx(b: &crate::tests::grants_tests::Backend) -> Option<(Pc, String
 
 #[tokio::test]
 async fn pc659_verb_route_function_cases() {
-    /// The exact output tag in `If-None-Match` is 304, the current tag in
-    /// `If-Match` is 200.
-    async fn pc659_verb_route_function_exact_if_none_match_and_current_if_match_keep_their_answers() {
+    async fn pc659_verb_route_function_has_a_weak_tag() {
         for b in crate::tests::grants_tests::backends() {
-            let n = b.name;
             let Some((fx, route, tag)) = pc_fn_fx(&b).await else { return };
-            let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", &tag)], b"").await;
-            assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {body}");
-            let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", &tag)], b"").await;
-            assert_eq!(s, StatusCode::OK, "[{n}] {body}");
+            pc_weak_output_tag(&fx, &route, &tag).await;
+        }
+    }
+    async fn pc659_http_function_has_a_weak_tag() {
+        for b in crate::tests::grants_tests::backends() {
+            let Some(mut fx) = pc_fx(b.store.clone(), b.name, false, true) else { return };
+            Arc::get_mut(&mut fx.st).expect("sole owner").http_verbs =
+                Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], false));
+            crate::discovery::refresh_advertised_features(&fx.st);
+            fx.seed(&fx.p("vh/1")).await;
+            fx.deploy(&fx.p("vh/{id}:fn"), "function&http=true", "function handle(i){ return {body: 'x'}; }").await;
+            let route = fx.p("vh/1:fn");
+            let tag = fx.etag(&route).await;
+            pc_weak_output_tag(&fx, &route, &tag).await;
         }
     }
     async fn pc659_verb_route_function_failed_if_match_is_412() {
@@ -27977,16 +27987,6 @@ async fn pc659_verb_route_function_cases() {
             let Some((fx, route, _)) = pc_fn_fx(&b).await else { return };
             let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", "\"nope\"")], b"").await;
             assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] {body}");
-        }
-    }
-    async fn pc659_verb_route_function_weak_and_listed_if_none_match_are_304() {
-        for b in crate::tests::grants_tests::backends() {
-            let n = b.name;
-            let Some((fx, route, tag)) = pc_fn_fx(&b).await else { return };
-            for hv in [format!("W/{tag}"), format!("\"other\", {tag}")] {
-                let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", &hv)], b"").await;
-                assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] If-None-Match {hv}: {body}");
-            }
         }
     }
     async fn pc659_verb_route_function_malformed_precondition_is_400() {
@@ -28001,9 +28001,9 @@ async fn pc659_verb_route_function_cases() {
         }
     }
     crate::tests::test_support::run_async_cases!(
-        pc659_verb_route_function_exact_if_none_match_and_current_if_match_keep_their_answers,
+        pc659_verb_route_function_has_a_weak_tag,
+        pc659_http_function_has_a_weak_tag,
         pc659_verb_route_function_failed_if_match_is_412,
-        pc659_verb_route_function_weak_and_listed_if_none_match_are_304,
         pc659_verb_route_function_malformed_precondition_is_400,
     );
 }
@@ -32304,9 +32304,9 @@ async fn management_write_retry_after_cases() {
         let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
         deploy_demo_as(&st, "verb=f/o:rec&kind=action", &alice, &version(1)).await;
         fs.fail_deployment_read("f/o:rec");
-        let upload = call(&st, "POST", "/act/modules?verb=f/o:rec&kind=action", &alice, &[], &version(2)).await;
-        assert_retryable("upload", &upload);
         let ct = [("content-type", "application/wasm")];
+        let upload = call(&st, "POST", "/act/modules?verb=f/o:rec&kind=action", &alice, &ct, &version(2)).await;
+        assert_retryable("upload", &upload);
         let replace = call(&st, "PUT", "/act/f/o:rec/code", &alice, &ct, &version(2)).await;
         assert_retryable("code replace", &replace);
         let props = call(&st, "PUT", "/act/f/o:rec/props", &alice, &[], br#"{"dataProperties":[]}"#).await;

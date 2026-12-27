@@ -166,7 +166,6 @@ libc MIT OR Apache-2.0
 libm MIT
 linux-raw-sys Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 litemap Unicode-3.0
-lock_api MIT OR Apache-2.0
 log MIT OR Apache-2.0
 manyhow MIT OR Apache-2.0
 manyhow-macros MIT OR Apache-2.0
@@ -193,8 +192,6 @@ once_cell MIT OR Apache-2.0
 ordermap Apache-2.0 OR MIT
 p256 Apache-2.0 OR MIT
 p384 Apache-2.0 OR MIT
-parking_lot MIT OR Apache-2.0
-parking_lot_core MIT OR Apache-2.0
 pastey MIT OR Apache-2.0
 pem-rfc7468 Apache-2.0 OR MIT
 percent-encoding MIT OR Apache-2.0
@@ -472,7 +469,6 @@ Used by:
   lexical-parse-integer
   lexical-util
   libc
-  lock_api
   log
   manyhow-macros
   memfd
@@ -487,8 +483,6 @@ Used by:
   ordermap
   p256
   p384
-  parking_lot
-  parking_lot_core
   pastey
   pem-rfc7468
   percent-encoding
