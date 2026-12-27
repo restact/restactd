@@ -529,7 +529,7 @@ anchored_definitions() {
   code "[$L] and takes the rest with it"                  404 -H "$BH" -X GET "$B/act/zf/{id}:mine/code"
 
   # --- a plain reown moves the definitions anchored at the path ----------------------------
-  code "[$L] bob creates zr"                              201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/zr"
+  code "[$L] bob creates zr"                              201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/zr"
   code "[$L] bob: zr/{id}:x"                              201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zr/{id}:x&kind=action&exec=public&$WALL"
   code "[$L] bob: zr/{id}/sub/{id}:y"                     201 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$DEP?verb=zr/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
   code "[$L] bob creates zr/lit"                          201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/zr/lit"
