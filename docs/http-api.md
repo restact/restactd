@@ -719,7 +719,7 @@ jq -Rs '{value: rtrimstr("\n"), connectors: ["ws/1/connectors/pay"]}' < secret.t
 
 | Member | Content |
 |---|---|
-| `value` | A string. Its UTF-8 bytes are the secret. |
+| `value` | A string. Its UTF-8 bytes are the secret, at most 32,768 of them. A longer one is `413` `payload-too-large`. |
 | `connectors` | An array of connector paths that may use the secret. `[]` clears it. |
 | `verifiers` | An array of `{"route": …, "owner": …}`: the verbs whose [deliveries](guides/webhooks.md) it checks. `[]` clears it. |
 | `$policy` | `read`, `write`, `delete` and `"inherit": false`. `list`, `publish`, another `inherit` and a `prop:` matcher are `400`. |
@@ -746,17 +746,30 @@ quotes the body. The body needs `Content-Type: application/json` (`415` without 
 `If-None-Match: *` only creates. A caller who may write but not read gets `412` for any `If-Match`, no `ETag`, and an answer that holds
 at most the `version` it made. `Idempotency-Key` and `Prefer: respond-async` have no effect here, and `Restact-Write-Scope` is `400`.
 
-**When the backend fails** the answer is `503` `unavailable`. A failed `PUT` leaves the secret as it was. After a failed `DELETE`
-the secret is still listed and may have lost its value, so a use of it can be refused. Repeat the `DELETE` to complete it, or `PUT`
-a new `value` to put the secret back in service. Changes of one secret run one after the other.
+**When the backend or the store fails** the answer is `503` `unavailable`. After a `503` to a `PUT` with a `value` you cannot tell whether
+the new value is in service. The `version` shows only the state at that moment, because the earlier write can still land. Send the `PUT`
+again: once it succeeds, its value is the one in service. After a failed `DELETE` the secret is still listed and may have lost its
+value, so a use of it can be refused. Repeat the `DELETE` to complete it, or `PUT` a new `value` to put the secret back in service.
+Changes of one secret run one after the other.
 
 **Listing.** `GET /secrets?prefix=ws/1/&pageSize=50` answers `{"secrets": [{"name": …, "version": …, "connectors": …, "verifiers": …}], "nextPageToken": …}`
 in order of name. `prefix`, `pageToken` and the largest page (1000) are those of [the object collection](#object-collection-get-act-and-queries). A page can
 hold fewer entries than asked for and still have a `nextPageToken`, so go on until there is none.
 
 **Limits and bookkeeping.** A secret counts as one object towards its owner's object quota. An [operator reset](#operator-clean-reset-post-adminreset)
-discards secrets, and a [reown](#operator-ownership-recovery-post-adminreown) never moves one. Every request writes one `secrets-audit:` log line
-with the operation, the name, the caller and the outcome, and never the value or its length.
+discards secrets, and a [reown](#operator-ownership-recovery-post-adminreown) never moves one. So when the owner is gone, only somebody whom the
+secret's policy names in `delete` can remove it. A secret made before authentication was configured belongs to `anonymous`, and after that
+only a reset removes it. Every request but `OPTIONS` writes one log line, also when the client
+disconnects, and it never holds the value or its length:
+
+```text
+secrets-audit: op=rotate path=ws/1/key principal=alice outcome=ok ts=1798409282
+```
+
+`op` is `get`, `policy`, `access`, `list`, `create`, `rotate` (a new value), `update` (other members), `put` (a `PUT` that did not succeed),
+`delete` or `other`. `outcome` is `ok`, `denied` (`401`, `403`), `not-found`, `refused` (another `4xx`), `unavailable` (`503`), `error`, or
+`cancelled`: the request ended before its work began, or was a read. A `PUT` or `DELETE` that had begun is finished, and the line has its
+real outcome. A name that is not valid, or a caller that is not known, is `-`.
 
 ## Management plane
 
@@ -1930,7 +1943,8 @@ What moves, and what does not:
   replay what was published before it.
 - **Not moved:** schedules and subscriptions (they keep firing as their registrant), grants and
   sub-tokens (the subject's own credentials), and [secrets](#secrets), whose values the old owner
-  supplied (skipped and counted in `skipped.secrets`).
+  supplied (skipped and counted in `skipped.secrets`). Nobody can take over a secret: its new keeper stores the value again under another name, or under
+  the same one after a `DELETE` by somebody its policy admits.
 - `dryRun: true` validates, selects and reports, and writes nothing.
 - Each item is atomic; the call as a whole is not. A part-way store error is `503` `unavailable`
   carrying the `verbs`, `objects` and `skipped` counts already done, and a retry finishes the move.

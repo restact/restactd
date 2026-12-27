@@ -8710,8 +8710,7 @@ impl WasmtimeExecutor {
         self.ctx.replace_pending_replay_floor(object_path)
     }
 
-    /// Test-only seam (mirrors `set_secrets_mount_pattern`/
-    /// `set_egress_quota_caps` just below): the `ExecCtx` this executor holds,
+    /// Test-only seam (mirrors `set_egress_quota_caps` just below): the `ExecCtx` this executor holds,
     /// so `crate::llm`'s own tests can call `crate::llm::complete` against a
     /// REAL executor (deployed connector objects, a real secrets backend,
     /// a real egress config) without going through a full wasm component —
@@ -9064,8 +9063,7 @@ impl WasmtimeExecutor {
     }
 
     /// Test seam: set the ADR-0094 connector prefix without touching the
-    /// process environment (which would race a parallel test), mirroring
-    /// `set_secrets_mount_pattern` directly below. Production derives it from
+    /// process environment (which would race a parallel test). Production derives it from
     /// `RESTACT_EGRESS_ALLOW` + `RESTACT_EGRESS_CONNECTOR_PREFIX` in `new()`.
     #[cfg(test)]
     pub(crate) fn set_egress_connector_prefix(&mut self, prefix: Option<String>) {

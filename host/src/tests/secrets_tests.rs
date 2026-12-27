@@ -339,13 +339,102 @@ async fn a_record_write_that_landed_keeps_its_value_and_one_that_did_not_leaves_
     assert_eq!(store.injected(), 1);
     assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two", "the landed version resolves");
 
-    store.fail_put_attrs(&key);
-    let res = send(&r, secret_req(NAME, json!({"value": "three"}))).await;
-    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.text);
-    store.heal();
-    assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two", "the secret is unchanged");
-    stored(&r, NAME, "four").await;
+    stored(&r, NAME, "three").await;
     assert_agree(&r, NAME, "after a later write");
+}
+
+/// H2: a record write can also land after its error, so its value is kept then too.
+#[tokio::test]
+async fn a_record_write_that_lands_after_its_error_finds_its_value() {
+    let store = FaultStore::new(Arc::new(MemStore::new()));
+    let r = rig_with(Opts { store: Some(store.clone()), ..Opts::default() }, |_| {});
+    send(&r, secret_req(NAME, json!({"value": "one", "connectors": ["alice/conn"]}))).await;
+    store.delay_next_put_attrs(&record_key(NAME));
+    let res = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.text);
+    assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"one", "until it lands the secret is as it was");
+    store.land_late_put_attrs();
+    assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two");
+}
+
+/// A refusal by the store is final, so the value it leaves without a record goes at once.
+#[tokio::test]
+async fn a_record_write_the_store_refuses_leaves_no_value() {
+    let store = FaultStore::new(Arc::new(MemStore::new()));
+    let r = rig_with(Opts { store: Some(store.clone()), ..Opts::default() }, |_| {});
+    for held in [false, true] {
+        store.refuse_next_put_attrs(&record_key(NAME));
+        let res = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
+        assert!(res.status.is_client_error(), "held {held}: {} {}", res.status, res.text);
+        assert_agree(&r, NAME, "after a refused record write");
+        stored(&r, NAME, "one").await;
+    }
+}
+
+/// What PostgreSQL says a failed statement did: an `ERROR` undid it, a connection that ended says nothing.
+#[cfg(feature = "postgres")]
+#[test]
+fn only_an_error_the_database_answers_is_a_definite_refusal() {
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|url| !url.is_empty()) else {
+        assert!(
+            std::env::var_os("RESTACT_TEST_REQUIRE_PG").is_none(),
+            "RESTACT_TEST_REQUIRE_PG is set without a database"
+        );
+        return;
+    };
+    let backend = crate::pg::PgBackend::connect_worker(&url).unwrap();
+    for (statement, definite) in
+        [("SELECT 1/0", true), ("SELECT pg_terminate_backend(pg_backend_pid())", false), ("SELECT 1/0", true)]
+    {
+        let pool = backend.pool();
+        let failed = backend
+            .block(async move { sqlx::query(statement).execute(&pool).await.map(drop).map_err(crate::pg::to_io) });
+        let e = failed.unwrap_err();
+        assert_eq!(crate::store::definitely_refused(&e), definite, "{statement}: {e}");
+    }
+    assert!(!crate::store::definitely_refused(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
+}
+
+/// The removals one `PUT` makes under the secret's lock are few, and end at the first that fails.
+#[tokio::test]
+async fn a_put_tries_few_earlier_values_and_stops_at_the_first_failure() {
+    let r = rig();
+    r.vault.fail("delete");
+    for n in 0..9 {
+        let before = r.vault.calls("delete");
+        assert!(stored(&r, NAME, "v").await.status.is_success());
+        assert_eq!(r.vault.calls("delete") - before, usize::from(n > 0), "rotation {n} went on after a failure");
+    }
+    assert_eq!(r.vault.versions(NAME).len(), 9, "every value is still there");
+    r.vault.heal();
+    let before = r.vault.calls("delete");
+    stored(&r, NAME, "v").await;
+    assert_eq!((r.vault.calls("delete") - before, r.vault.versions(NAME).len()), (4, 6));
+    for _ in 0..2 {
+        stored(&r, NAME, "v").await;
+    }
+    assert_agree(&r, NAME, "after enough rotations");
+}
+
+/// The largest value is taken and used; one byte more is refused before anything stored is read, alike for every name.
+#[tokio::test]
+async fn a_value_over_the_limit_is_refused_alike_for_every_name() {
+    let r = rig();
+    let most = "é".repeat(crate::secrets::MAX_VALUE_BYTES / 2);
+    let res = send(&r, secret_req(NAME, json!({"value": most, "connectors": ["alice/conn"]}))).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text);
+    assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), most.as_bytes());
+    let (before, puts) = (record(&r, NAME), r.vault.calls("put"));
+    let body = json!({"value": format!("{most}x")});
+    let mut said = Vec::new();
+    for (name, who) in [(NAME, "alice"), (NAME, "bob"), ("ws/absent", "bob")] {
+        let res = send(&r, secret_req(name, body.clone()).by(who).header("if-match", "\"stale\"")).await;
+        assert_eq!((res.status, res.code()), (StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large"), "{}", res.text);
+        assert!(!res.text.contains('é'), "the answer quotes the value");
+        said.push(res.text);
+    }
+    assert!(said.iter().all(|text| *text == said[0]), "{said:?}");
+    assert_eq!((record(&r, NAME), r.vault.calls("put")), (before, puts), "nothing was stored");
 }
 
 #[tokio::test]
@@ -597,6 +686,8 @@ fn captured<T>(f: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
         tracing::callsite::rebuild_interest_cache();
         rt.block_on(f)
     });
+    // Waits for work that outlived its request.
+    drop(rt);
     let mut seen: Vec<String> = layer.events().iter().map(|e| format!("{} {:?}", e.target, e.fields)).collect();
     seen.extend(layer.spans().iter().map(|s| format!("span {} {:?}", s.name, s.fields)));
     (out, seen)
@@ -639,6 +730,52 @@ fn every_request_writes_one_audit_line_with_its_operation_and_outcome() {
         let (line, _) = lines[0].split_once(" ts=").expect("the line ends in the time");
         assert!(!line.contains(&CANARY.len().to_string()), "case {i} logs the value's length: {line}");
     }
+}
+
+/// A client that goes away and the request timeout both drop the request. Its line is written all the same: with the real
+/// outcome where the work had begun, since that work is finished, and as cancelled where it had not.
+#[test]
+fn a_request_nobody_waits_for_still_writes_its_audit_line() {
+    let lines =
+        |events: Vec<String>| -> Vec<String> { events.into_iter().filter(|e| e.contains("secrets-audit:")).collect() };
+    for (held, request, op) in
+        [("put", secret_req(NAME, json!({"value": CANARY})), "op=create"), ("delete", delete(NAME), "op=delete")]
+    {
+        let r = Arc::new(rig());
+        if op == "op=delete" {
+            store_secret(&r.exec, "alice", NAME, "v", &[]).unwrap();
+        }
+        let (open, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        r.vault.on(move |called, _, _| {
+            if called == held {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            }
+            Act::Go
+        });
+        let ((), events) = captured(async {
+            let dropped = tokio::time::timeout(Duration::from_millis(300), send(&r, request)).await;
+            assert!(dropped.is_err(), "{op}: the backend was to hold the request");
+            assert_eq!(r.vault.calls(held), 1, "{op}: the work had begun");
+            open.send(()).unwrap();
+        });
+        let lines = lines(events);
+        assert_eq!(lines.len(), 1, "{op}: {lines:?}");
+        assert!(lines[0].contains(op) && lines[0].contains("outcome=ok"), "{op}: {lines:?}");
+        assert_eq!(record(&r, NAME).is_empty(), op == "op=delete", "{op}: the work was finished");
+    }
+
+    let r = rig();
+    let ((), events) = captured(async {
+        let all = r.st.wasm_limiter.available_permits();
+        let _busy = r.st.wasm_limiter.clone().acquire_many_owned(all.try_into().unwrap()).await.unwrap();
+        let put = send(&r, secret_req(NAME, json!({"value": CANARY})));
+        assert!(tokio::time::timeout(Duration::from_millis(300), put).await.is_err());
+    });
+    let lines = lines(events);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("op=put") && lines[0].contains("outcome=cancelled"), "{lines:?}");
+    assert!(record(&r, NAME).is_empty() && r.vault.calls("put") == 0, "nothing was done");
 }
 
 /// No part of a value sent in any request, accepted or refused, and no coded form of it is in an answer, a log event, a span,

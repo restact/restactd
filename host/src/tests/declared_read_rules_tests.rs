@@ -2020,9 +2020,10 @@ async fn a_reader_of_a_name_that_stays_closed_is_named() {
     }
 }
 
-const NO_OTHER_WRITE: &str = "Where this server takes no such write, because the verb's name is reserved or its path \
-                              begins with {…} under strict object binding, the operator has to change that setting \
-                              first; once the stored objects are deleted, no rule has to be opened. Then GET";
+const NO_OTHER_WRITE: &str =
+    "Where this server takes no such write, because the verb's path begins with {…} under strict \
+                              object binding, the operator has to change that setting first; once the stored objects \
+                              are deleted, no rule has to be opened. Then GET";
 
 /// A verb at root scope takes no other write of its declarations under strict binding.
 #[tokio::test(flavor = "multi_thread")]

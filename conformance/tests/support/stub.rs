@@ -216,7 +216,6 @@ pub fn run_conformance_raw(base: &str, env: &[(&str, &str)], args: &[&str]) -> s
         "RESTACT_CONFORMANCE_REQUIRE_FEATURES",
         "RESTACT_CONFORMANCE_ONLY",
         "RESTACT_CONFORMANCE_TIMING",
-        "RESTACT_CONFORMANCE_SECRETS_PATH",
         "RESTACT_CONFORMANCE_NORMALIZED_PATHS",
         "RESTACT_FIX_DEMO",
         "RESTACT_FIX_WC",

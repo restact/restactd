@@ -141,6 +141,8 @@ Use the same `RESTACT_OBJECT_BINDING` on every node. The verb critical section, 
 
 Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel, call, object-count and storage quotas and the schedule and subscription caps are shared through the database. Only the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
 
+If you use [secrets](../configuration.md#secrets), point every node at the same OpenBao. A secrets file is for one node.
+
 Behavior when the database misbehaves:
 
 - An idempotency claim fails closed: the request gets `503` `unavailable` with `Retry-After: 1` and nothing runs. A signed webhook delivery whose replay guard cannot be read or written gets the same.
@@ -367,13 +369,25 @@ The page-token key is the `host_keys` row named `page-token`; it travels with th
 
 An earlier release kept secrets as objects under `RESTACT_SECRETS_MOUNT`. Secrets are now at [`/secrets/<name>`](../http-api.md#secrets), and nothing is moved for you: every value has to be stored again. A host with the variable still set refuses to start.
 
-1. **Note what you have.** List the objects under the mount with `GET /act?prefix=…`, and the `connectors`, `verifiers` and `$policy` of each.
-2. **Stop every node and back up the data directory (or the database) and the secrets backend together.** The earlier release cannot use what the new one writes. To go back, restore both and set `RESTACT_SECRETS_MOUNT` again.
-3. **Unset `RESTACT_SECRETS_MOUNT`, keep `RESTACT_SECRETS_URL` and start the new release.** It starts on the old secrets file.
-4. **Store each secret again** with `PUT /secrets/<name>`. If you use the old object's path as the name, connectors and receivers need no change. Until then their calls are refused `secret-denied` and deliveries are not accepted. `connectors` and `verifiers` are now JSON arrays, not strings.
-5. **Remove what is left.** The old objects are ordinary objects now, and hold no value: delete them with `DELETE /act/<path>`. The old values stay in the backend and are never used. In the secrets file, stop the host and remove the entries whose key is an old object path without a `:<version>` at its end. In OpenBao, delete them with `bao kv metadata delete`.
+The paths under the old mount become ordinary object paths, and three things the mount held back no longer are:
 
-If a reverse proxy forwards only listed paths, add `/secrets` and `/secrets/*`: see [the proxy rules](production.md#running-behind-a-filtering-proxy).
+- **An object there can show a `value` again.** The earlier release hid a `value` that was stored before the mount was configured. Now whoever may read the object sees it, and objects below it can inherit it. Treat such a value as leaked and replace it at its source.
+- **A `PUT` with a `value` to an old path is stored in the clear.** The earlier release refused it. Now it answers `201` or `200` and everybody who may read the object can read the value.
+- **A verb named `seal` runs again.** The earlier release kept such a verb from running. A client that still sends a value to `POST /act/<path>:seal` hands it to that verb.
+
+So change the clients first, and keep them away until step 5 is done.
+
+1. **Note what you have.** List the objects under the mount with `GET /act?prefix=…`, and the `connectors`, `verifiers` and `$policy` of each. The earlier release names every stored verb called `seal` in a warning at start.
+2. **Move the clients.** Whatever writes secrets sends `PUT /secrets/<name>` from now on, with `connectors` and `verifiers` as JSON arrays, not strings. If a reverse proxy forwards only listed paths, add `/secrets` and `/secrets/*`: see [the proxy rules](production.md#running-behind-a-filtering-proxy).
+3. **Stop every node, and copy the data directory (or the database) and the secrets backend at the same moment.**
+4. **Unset `RESTACT_SECRETS_MOUNT`, prepare the backend and start the new release**, closed to clients.
+   - Secrets file: point `RESTACT_SECRETS_URL` at a new file. The new release refuses to start on the old one, and leaves it as it is.
+   - OpenBao: keep the URL. A value is now one path segment deeper, at `<name>/<version>`, so a token policy with `+` or a full path no longer matches it. [Secrets](../configuration.md#secrets) shows one that does.
+5. **Remove the old objects and verbs.** `DELETE /act/<path>` for each object from step 1, and `DELETE /act/<path>:seal/code` for each verb named `seal` that you did not deploy on purpose.
+6. **Store each secret again** with `PUT /secrets/<name>`, and let the clients in. If you use the old object's path as the name, connectors and receivers need no change. Until a secret is stored, calls that need it are refused `secret-denied` and deliveries are not accepted.
+7. **Remove the old values** when you are sure that you will not go back. No request does it for you. Delete the old secrets file and its copies. In OpenBao, run `bao kv metadata delete -mount=<mount> <old path>` for each object from step 1.
+
+**To go back**, stop every node, restore the store from step 3, point `RESTACT_SECRETS_URL` at the old file or the same OpenBao, and set `RESTACT_SECRETS_MOUNT` again. This works until step 7. A secret that was stored or changed since is not carried back.
 
 ## Audit a store for ancestor claims
 
@@ -461,7 +475,7 @@ restactd reown --from alice --to bob --path area/x --subtree --yes
 
 It reads the same `RESTACT_*` variables as the server: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. It reads no authentication setting. A real move on a terminal selects first and asks `Move N verbs and M objects that alice owns under area/x to bob? [y/N]`; off a terminal it refuses with exit 2 unless you pass `--yes`. A dry run never asks.
 
-It never moves a [secret](../http-api.md#secrets), whose value the old owner supplied. It counts the ones it leaves in `secrets-skipped`, and it does not open the secrets backend.
+It never moves a [secret](../http-api.md#secrets), whose value the old owner supplied. It counts the ones it leaves in `secrets-skipped`, and it does not open the secrets backend. A secret left behind can be deleted only by somebody its own policy names in `delete`; otherwise it stays until a reset.
 
 **Filesystem.** A real move takes the data-directory lock, so it exits 6 while a server or another command holds the directory. Stop the server first, or send the move through the running server with `restact admin reown`. The change goes live when a server next starts on the directory and loads the records. A dry run takes no lock and runs beside a live server. A directory with an interrupted restore is refused (exit 1) and a directory that is not a store root is refused (exit 2).
 
