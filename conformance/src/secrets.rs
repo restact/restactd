@@ -1311,7 +1311,11 @@ fn list_rules(v: &Vault) -> Result<(), String> {
     for size in ["0", "-1", "abc"] {
         bad(&of(format!("pageSize={size}"))?, &format!("pageSize={size}"))?;
     }
-    bad(&of("pageToken=conformance".into())?, "a pageToken that the server did not give")?;
+    // Clients may not build a token, and no rule says how a server answers one, so it may refuse this or list.
+    let built = of("pageToken=conformance".into())?;
+    if built.status >= 400 {
+        bad(&built, "a pageToken that the server did not give")?;
+    }
     let head = v.send(Some(v.ah), "HEAD", &format!("/secrets?prefix={}", form_enc(&folder)), &[], None)?;
     status(&head, 200).map_err(|e| format!("HEAD /secrets: {e}"))?;
     if !head.body.is_empty() {
@@ -1489,6 +1493,15 @@ const REACH_SRC: &str = r#"function invoke(i){
   return "got:" + JSON.stringify(r);
 }"#;
 
+/// `answer` whole, and each word of it by its place. A request id in an error's text then hides nothing but itself, wherever
+/// the server puts the error's code.
+fn words(answer: String) -> AnswerParts {
+    let split = answer.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).filter(|w| !w.is_empty());
+    let mut parts: AnswerParts = split.enumerate().map(|(i, w)| (format!("word {i}"), w.to_string())).collect();
+    parts.insert("answer".into(), answer);
+    parts
+}
+
 /// `more` names the operations of [`REACH_SRC`] that need a feature of their own and may be asked for.
 fn code_reaches_none(v: &Vault, more: &[&str]) -> Result<Option<Note>, String> {
     let (secret, folder) = (v.name("s/one"), v.name("s"));
@@ -1551,7 +1564,7 @@ fn code_reaches_none(v: &Vault, more: &[&str]) -> Result<Option<Note>, String> {
         let (mut held, mut free) = (Vec::new(), Vec::new());
         for _ in 0..2 {
             for (side, path) in [(&mut held, &at), (&mut free, &format!("@secrets/{}", v.name("f/ree")))] {
-                side.push(AnswerParts::from([("answer".to_string(), reach(op, path, prop)?)]));
+                side.push(words(reach(op, path, prop)?));
             }
         }
         let got = &held[0]["answer"];

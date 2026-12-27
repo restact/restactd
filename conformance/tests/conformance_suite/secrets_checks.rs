@@ -171,7 +171,8 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("LIST", "page-then-filter", "is shown 0 entries"),
     ("LIST", "filters-later-pages", "pages of 1 tell"),
     ("LIST", "head-list-405", "HEAD /secrets"),
-    ("LIST", "token-garbage", "did not give"),
+    ("LIST", "token-garbage-500", "did not give"),
+    ("LIST", "token-garbage-404", "did not give"),
     ("LIST", "list-pages-over", "more than its pageSize"),
     ("UNLISTED", "in-object-listing", "the object listing names"),
     ("UNLISTED", "in-discovery", "discovery names"),
@@ -190,6 +191,7 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("CODE", "code-tells", "tells a verb whether"),
     ("CODE", "code-set-tells", "tells a verb whether"),
     ("CODE", "code-query-tells", "tells a verb whether"),
+    ("CODE", "code-noisy", "tells a verb whether"),
     ("CODE", "code-dead", "control: `get`"),
     ("CODE", "code-set-lost", "write is not stored"),
     ("CODE", "code-shapes-plain", "a `shape` names"),
@@ -567,6 +569,14 @@ impl World {
             };
             let tells = held && (op, self.fault) == ("set", "code-set-tells")
                 || held && (op, self.fault) == ("query", "code-query-tells");
+            if self.has("code-noisy") && refuses {
+                let code = if held { "forbidden" } else { "invalid-input" };
+                return text(format!("refused: Error: {code}: request {}", self.next()));
+            }
+            // An id that moves with every request tells nothing.
+            if self.has("ids-in-errors") && refuses {
+                return text(format!("refused: Error: forbidden: request {}", self.next()));
+            }
             return text(match (refuses, tells) {
                 (true, true) => format!("refused: forbidden {path}"),
                 (true, false) => format!("refused: invalid-input {path}"),
@@ -1170,6 +1180,11 @@ impl World {
         };
         let mut from = 0;
         if let Some(t) = req.query("pageToken") {
+            match self.fault {
+                "token-garbage-500" if !t.contains(' ') => return problem((500, "internal")),
+                "token-garbage-404" if !t.contains(' ') => return problem(GONE),
+                _ => {}
+            }
             let unknown = if self.has("token-garbage") { Some(("0", prefix)) } else { None };
             let Some((n, of)) = t.split_once(' ').or(unknown) else { return problem(BAD) };
             if of != prefix && !self.has("list-token-loose") {
@@ -1342,12 +1357,16 @@ fn every_check_passes_a_server_that_keeps_the_rules_and_leaves_nothing() {
     assert!(urls.iter().filter(|l| l.contains("sk-planted")).all(|l| l.contains('?')), "a value was sent in a path");
 }
 
-/// A server may refuse a verb's read of an `@` path or let it find nothing.
+/// Answers that the drafts leave to the server: a verb's read of an `@` path refused, an id in the text of an error, and an
+/// unknown `pageToken` read as the start of the listing.
 #[test]
-fn a_refused_read_of_a_reserved_path_passes_too() {
-    let (srv, ..) = secrets_stub("reads-refused", FEATURES.to_vec());
-    let rep = run(&srv, "OPT/SECRETS-CODE", true);
-    assert_eq!(rep.tag("OPT/SECRETS-CODE"), "PASS", "{}", rep.dump());
+fn what_the_drafts_leave_open_passes_too() {
+    for (check, choice) in [("CODE", "reads-refused"), ("CODE", "ids-in-errors"), ("LIST", "token-garbage")] {
+        let id = full_id(check);
+        let (srv, ..) = secrets_stub(choice, FEATURES.to_vec());
+        let rep = run(&srv, &id, true);
+        assert_eq!(rep.tag(&id), "PASS", "{choice}: {}", rep.dump());
+    }
 }
 
 #[test]
