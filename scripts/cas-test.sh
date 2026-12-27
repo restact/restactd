@@ -1972,9 +1972,9 @@ private_object_suite() {
   exact "[$m] bob reads its bytes" 'PNGDATA' "${BH[@]}" "$B/act/$p/links/bin"
   code "[$m] carol gets 404 for them" 404 "${CH[@]}" "$B/act/$p/links/bin"
   if need_js "[$m] inherited, from a verb"; then
-    v="$B/act/modules?verb=$p-v:rd&kind=action&lang=text/javascript&$WALL"
-    code "[$m] a verb policy with inherited is 400" 400 -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "x"; }' "$v&exec=inherited"
-    code "[$m] alice deploys a reader for those who may read the link" 201 -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return String(obj.getAt(\"$p/links/i\",\"url\")); }" "$v&exec=readers:$p/links/i"
+    code "[$m] alice deploys a verb that reads the link" 201 -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return String(obj.getAt(\"$p/links/i\",\"url\")); }" "$B/act/modules?verb=$p-v:rd&kind=action&lang=text/javascript&$WALL"
+    code "[$m] a verb policy with inherited is 400" 400 -X PUT "${AH[@]}" -H "$JA" -d '{"execute":["inherited"]}' "$B/act/$p-v:rd/policy"
+    code "[$m] ... and one for the link's readers is stored" 204 -X PUT "${AH[@]}" -H "$JA" -d "{\"execute\":[\"readers:$p/links/i\"]}" "$B/act/$p-v:rd/policy"
     exact "[$m] bob, a reader through the folder, runs it and reads" 'i' "${BH[@]}" -X POST "$B/act/$p-v:rd"
     code "[$m] carol may not run it" 403 -X POST "${CH[@]}" "$B/act/$p-v:rd"
     code "[$m] a property list with inherited is 400" 400 -X PUT "${AH[@]}" -H "$JA" -d '{"dataProperties":[{"name":"n","acl":{"read":["inherited"],"write":["owner"]}}]}' "$B/act/$p-v:rd/props"

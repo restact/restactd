@@ -10812,8 +10812,9 @@ mod tests {
             let anchor = policy_json(true, &["prop:m"], &["owner"], &["owner"]);
             let read = || {
                 let record = std::rc::Rc::new(listing_bob(true, Some(anchor.clone())));
-                let (governance, policy) = Governance::of(&record, true);
-                Ancestor { governance, record: Some(record), policy, bytes: 0 }
+                let (governance, parsed) = Governance::of(&record, true);
+                let (inherit, policy) = parsed.unzip();
+                Ancestor { governance, record: Some(record), policy, inherit, bytes: 0 }
             };
             let mut memo = AncestorMemo { bound: Some(1 << 20), ..Default::default() };
             memo.keep("ws/h", read());

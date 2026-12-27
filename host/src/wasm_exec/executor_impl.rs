@@ -351,14 +351,6 @@ impl Executor for WasmtimeExecutor {
         self.refuse_unknown_registry()?;
         self.ctx.read_object_checked(object_path, principal)
     }
-    fn object_get_withheld(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
-        self.refuse_unknown_registry()?;
-        self.ctx.read_object_withheld(object_path, principal)
-    }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         if self.ctx.registry.list_unread() {
             return crate::executors::ObjectRepr::Fault;
