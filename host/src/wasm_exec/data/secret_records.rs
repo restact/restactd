@@ -91,6 +91,13 @@ fn log_backend_failure(op: &'static str, e: &std::io::Error) {
     tracing::error!(target: crate::telemetry::facade::TARGET_SECRETS, "secrets backend: {op} failed ({:?})", e.kind());
 }
 
+/// How many earlier versions one `PUT` tries to remove. All of it is done under the secret's lock.
+const EARLIER_PER_PUT: usize = 4;
+
+fn past_deadline() -> bool {
+    crate::wasm_exec::request_deadline().is_some_and(|d| std::time::Instant::now() >= d)
+}
+
 fn remove_value(backend: &dyn SecretsBackend, name: &str, version: &str) -> bool {
     backend.delete(name, version).map_err(|e| log_backend_failure("removing a value", &e)).is_ok()
 }
@@ -301,6 +308,8 @@ impl ExecCtx {
         let answer = || self.hidden_answer(at_free_name(), &changed);
 
         let mut written = None;
+        // No hold on the missing parents or the governing anchor: no write of an object reads a secret, so any order of
+        // the two is a valid one, and the hold would keep somebody else's folder locked during the backend's calls.
         self.with_hidden_answer(&key, &answer, &mut |_hold, met| {
             let stored = self.secret_record(name)?;
             let created = stored.is_empty();
@@ -332,10 +341,12 @@ impl ExecCtx {
                 ..Creation::new(name, principal, origin, SITE)
             };
             self.admit(ADMISSION, &mut admission)?;
-            if crate::wasm_exec::request_deadline().is_some_and(|d| std::time::Instant::now() >= d) {
+            if past_deadline() {
                 return Err(InvokeError::Timeout);
             }
 
+            // Ends at the first removal that is not made: a backend that fails one is not asked again under the lock.
+            let mut removing = version.is_some();
             if let (Some(version), Some(value)) = (&version, &write.value) {
                 if let Err(e) = backend.put(name, version, value) {
                     log_backend_failure("storing a value", &e);
@@ -345,7 +356,13 @@ impl ExecCtx {
                         "the secrets backend did not store the value; the secret is unchanged".into(),
                     ));
                 }
-                earlier.retain(|old| !remove_value(&*backend, name, old));
+                let mut tried = 0;
+                earlier.retain(|old| {
+                    removing =
+                        removing && tried < EARLIER_PER_PUT && !past_deadline() && remove_value(&*backend, name, old);
+                    tried += 1;
+                    !removing
+                });
                 earlier.extend(in_service.clone());
                 set_earlier(&mut record, &earlier);
             }
@@ -353,11 +370,19 @@ impl ExecCtx {
             crate::provenance::stamp(&mut record, principal.subject.as_deref(), actor.as_deref(), created);
             if let Err(e) = self.store.put_attrs(&key, &record) {
                 if let Some(version) = &version {
-                    self.remove_unnamed(&*backend, name, version);
+                    if crate::store::definitely_refused(&e) {
+                        remove_value(&*backend, name, version);
+                    } else {
+                        // The write may still land, and then the record names this value. If not, nothing can use it.
+                        tracing::error!(
+                            target: crate::telemetry::facade::TARGET_SECRETS,
+                            "secrets backend: a value was left, since the failed write of its record may still land"
+                        );
+                    }
                 }
                 return Err(store_fault(name, "write", &e));
             }
-            if let Some(old) = in_service.filter(|_| version.is_some()) {
+            if let Some(old) = in_service.filter(|_| removing && !past_deadline()) {
                 // The record remembers this version, so a failure here is retried by a later write or the `DELETE`.
                 remove_value(&*backend, name, &old);
             }
@@ -367,21 +392,6 @@ impl ExecCtx {
             Ok(())
         })?;
         written.ok_or_else(|| InvokeError::Internal("a secret write ended without an outcome".into()))
-    }
-
-    /// After a record write that failed: remove the value it would have named, unless the record names it after all (a
-    /// write that timed out may have landed) or cannot be read.
-    fn remove_unnamed(&self, backend: &dyn SecretsBackend, name: &str, version: &str) {
-        match self.store.get_attrs(&record_key(name)) {
-            Ok(now) if now.str_of(VERSION) != Some(version) => {
-                remove_value(backend, name, version);
-            }
-            Ok(_) => {}
-            Err(_) => tracing::error!(
-                target: crate::telemetry::facade::TARGET_SECRETS,
-                "secrets backend: a value was left, since the record could not be read after a failed write"
-            ),
-        }
     }
 
     /// Remove every value the secret still has in the backend, then its record. A backend failure leaves the record, so a
@@ -407,7 +417,7 @@ impl ExecCtx {
             judge_preconditions(pre, true, &format!("/secrets/{name}"), || {
                 Ok(readable.then(|| self.secret_view(name, &record).etag))
             })?;
-            if crate::wasm_exec::request_deadline().is_some_and(|d| std::time::Instant::now() >= d) {
+            if past_deadline() {
                 return Err(InvokeError::Timeout);
             }
             // The one in service goes last: after a failure the secret still works.

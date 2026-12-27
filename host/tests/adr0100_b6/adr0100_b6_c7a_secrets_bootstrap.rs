@@ -110,6 +110,7 @@
 //! |---|---|---|---|---|
 //! | `secrets.rs:439` `"fatal: cannot open RESTACT_SECRETS_URL={path}: {e}"` | ERROR | `TARGET_SECRETS` (new) | NO | `fatal:` + `exit(1)`; `{path}` is the operator's own env value (post `file:`-prefix-strip); `{e}` is `FileSecretsBackend::open`'s `io::Error` -- `write_atomic_secure`'s own `fs::OpenOptions`/`fs::rename` errors, or `check_secure_permissions`'s own message (embeds the SAME known path + a computed octal mode) -- host/library text throughout. |
 //! | `secrets.rs:443` `"fatal: RESTACT_SECRETS_URL secrets file failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s `io::Error` -- `check_secure_permissions` (host text) or `read_map`'s `serde_json::from_slice` error. `Category::Syntax`/`Category::Eof` keep `serde_json`'s own `Display`, `"{msg} at line L column C"` -- a position, never a quoted excerpt (live-confirmed below: `"EOF while parsing a value at line 1 column 0"` for an empty file). **A `Category::Data` error (a stored record of the wrong JSON type) DID quote the secret file's own decoded content verbatim** -- S-1, the review, fixed in this round: `read_map` now substitutes its own position-only message, `"invalid secrets-file record at line L column C"`, for that class only (live-confirmed below: the sentinel pin, `line 1 column 25`, plus its HTTP twin over `data.rs`'s `InvokeError::Unavailable` -> `http_util.rs`'s 503 `detail`). |
+//! | `secrets.rs` `"{FILE_ON_POSTGRES}"` | WARN | `TARGET_SECRETS` | NO | A constant that names two variables, never a value. |
 //! | `secrets.rs` `"fatal: {RETIRED_MOUNT}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; the constant names the variable, never its value. |
 //! | `secrets.rs:458-466` (flattened) `"fatal: RESTACT_SECRETS_URL selects the OpenBao backend …"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; fully static host text. Reachable only in a build WITHOUT the `openbao` Cargo feature (`decide`'s `openbao_compiled: false` branch) -- the process-level byte pin below is `#[cfg(not(feature = "openbao"))]`-gated to match; the SITE_TABLE structural pin is textual (feature-independent), matching cluster 6's postgres precedent. |
 //! | `secrets.rs:471-473` (flattened) `"fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{u}` is the operator's own raw env value (Finding 2). |
@@ -850,8 +851,27 @@ fn b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_s
 }
 
 fn secrets_retired_mount_fatal_line() -> &'static str {
-    "fatal: RESTACT_SECRETS_MOUNT is no longer used: secrets are at /secrets/<name> wherever \
-     RESTACT_SECRETS_URL is set. Unset it, and create each secret again with PUT /secrets/<name>"
+    "fatal: RESTACT_SECRETS_MOUNT is no longer used, so unset it. The server's own secrets, kept where \
+     RESTACT_SECRETS_URL is set, are at /secrets/<name>: create each one again with PUT /secrets/<name>"
+}
+
+fn b6c7a_a_secrets_file_of_an_earlier_version_is_refused_and_left_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = private_tempdir::private_tempdir();
+    let path = dir.path().join("secrets.json");
+    let old =
+        r#"{"ws/1/secrets/key":{"version":3,"created_at_unix":1,"updated_at_unix":2,"value_b64":"b2xkLXNla3JpdA=="}}"#;
+    std::fs::write(&path, old).expect("seed the old file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let url = format!("file:{}", path.display());
+    let (code, stderr) = run_to_exit(&[("RESTACT_SECRETS_URL", &url)], Duration::from_secs(30));
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let said = "failed its boot check: it holds 1 entries of an earlier version of restactd";
+    assert!(stderr.contains(said) && stderr.contains("set RESTACT_SECRETS_URL to a new file"), "stderr:\n{stderr}");
+    for held in ["ws/1/secrets/key", "b2xkLXNla3JpdA", "old-sekrit"] {
+        assert!(!stderr.contains(held), "the refusal names {held}:\n{stderr}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).expect("read it back"), old, "the refused start changed the file");
 }
 
 /// The variable that refuses the boot, with a backend that would otherwise be opened.
@@ -1484,6 +1504,50 @@ fn b6c7a_secrets_audit_labels_a_refused_put_and_delete_refused() {
             stderr.lines().map(mask_audit_ts).filter_map(|l| l.strip_prefix(&prefix).map(str::to_string)).collect();
         assert_eq!(outcomes, ["refused ts=<TS>"], "op={op}");
     }
+}
+
+/// The request timeout and a client that hangs up both drop a request whose write goes on. Each write has its one line.
+fn b6c7a_secrets_audit_line_survives_the_request_timeout_and_a_lost_client() {
+    let dir = private_tempdir::private_tempdir();
+    let secrets_path = dir.path().join("secrets.json");
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
+        ("RESTACT_REQUEST_TIMEOUT_MS", "1000"),
+    ]);
+    // Held as another server that shares the file holds it, so every write of this one waits.
+    let lock = std::fs::File::create(dir.path().join("secrets.json.lock")).expect("the lock file");
+    lock.lock().expect("lock");
+    let (status, body) = host.put_secret("ws/w1/c7a-timeout", "sekrit-1");
+    assert_eq!(status, 504, "{body}");
+    let address = host.base.trim_start_matches("http://");
+    let mut client = TcpStream::connect(address).expect("connect");
+    let sent = r#"{"value":"sekrit-2"}"#;
+    write!(
+        client,
+        "PUT /secrets/ws/w1/c7a-gone HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sent}",
+        sent.len()
+    )
+    .expect("send");
+    std::thread::sleep(Duration::from_millis(400));
+    drop(client);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!host.stderr_text().contains("secrets-audit:"), "no write has an outcome yet");
+    lock.unlock().expect("unlock");
+
+    let lines_of = |stderr: &str, name: &str| -> Vec<String> {
+        let path = format!(" path=ws/w1/{name} ");
+        stderr.lines().filter(|l| l.starts_with("secrets-audit:") && l.contains(&path)).map(mask_audit_ts).collect()
+    };
+    let names = ["c7a-timeout", "c7a-gone"];
+    host.stderr_when(|s| names.iter().all(|name| !lines_of(s, name).is_empty()));
+    host.settle();
+    let stderr = host.stderr_text();
+    for name in names {
+        let expected = format!("secrets-audit: op=create path=ws/w1/{name} principal=anonymous outcome=ok ts=<TS>");
+        assert_eq!(lines_of(&stderr, name), [expected], "{stderr}");
+        assert_eq!(host.delete(&format!("ws/w1/{name}")), 204, "the write of {name} was finished");
+    }
+    assert!(!stderr.contains("sekrit"), "a value reached the log");
 }
 
 fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audit_secrets() {
@@ -2151,7 +2215,7 @@ fn b6c7a_restact_secrets_off_silences_the_secrets_fatal_line() {
 // ═════════════════════════════════════════════════════════════════════════
 
 const SITE_TABLE: &[site_pin::SitePin] = &[
-    // -- secrets.rs (9 sites) --
+    // -- secrets.rs (10 sites) --
     site_pin::SitePin {
         file: "src/secrets.rs",
         fragment: "fatal: cannot open RESTACT_SECRETS_URL={path}: {e}",
@@ -2170,6 +2234,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         file: "src/secrets.rs",
         fragment: "fatal: {RETIRED_MOUNT}",
         level: "error",
+        target: "TARGET_SECRETS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "{FILE_ON_POSTGRES}",
+        level: "warn",
         target: "TARGET_SECRETS",
         args: "",
     },
@@ -2387,6 +2458,7 @@ fn adr0100_b6_c7a_secrets_bootstrap_batch_03() {
     batch!(
         b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_secret_value,
         b6c7a_a_retired_secrets_mount_fatal_byte_identical,
+        b6c7a_a_secrets_file_of_an_earlier_version_is_refused_and_left_as_it_was,
         b6c7a_json_format_a_retired_secrets_mount_is_an_error_event_on_restact_secrets,
         b6c7a_secrets_url_unknown_scheme_fatal_byte_identical,
     );
@@ -2400,6 +2472,7 @@ fn adr0100_b6_c7a_secrets_bootstrap_batch_04() {
         b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_delete_ok,
         b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audit_secrets,
         b6c7a_secrets_audit_labels_a_refused_put_and_delete_refused,
+        b6c7a_secrets_audit_line_survives_the_request_timeout_and_a_lost_client,
     );
 }
 

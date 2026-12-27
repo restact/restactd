@@ -27,21 +27,31 @@ pub(crate) fn mount(router: axum::Router<Arc<AppState>>) -> axum::Router<Arc<App
     router.route("/secrets", any(collection)).route("/secrets/", any(item)).route("/secrets/{*name}", any(item))
 }
 
-/// What the audit line of a request says, filled in as the request is understood.
+/// What the audit line of a request says, filled in as the request is understood. Dropped unwritten, it writes itself:
+/// a client that goes away and the request timeout both drop the handler, and no request ends without its line.
 struct Audited {
     op: &'static str,
     /// Empty until the name is known to be one: what a caller sent in place of a name is not logged.
     name: String,
     caller: Option<String>,
+    /// The outcome of a line that no answer reached.
+    unanswered: &'static str,
+    written: bool,
 }
 
 impl Audited {
     fn new(op: &'static str) -> Self {
-        Self { op, name: String::new(), caller: None }
+        Self { op, name: String::new(), caller: None, unanswered: "cancelled", written: false }
+    }
+
+    /// The line itself, for work that goes on when the handler is dropped. This half no longer writes one.
+    fn hand_over(&mut self) -> Self {
+        self.written = true;
+        Self { name: self.name.clone(), caller: self.caller.clone(), written: false, ..*self }
     }
 
     /// One line for each request, a refused one included. It never holds a value or a value's length.
-    fn write(&self, status: StatusCode) {
+    fn write(&mut self, status: StatusCode) {
         let outcome = match status.as_u16() {
             200..=399 => "ok",
             401 | 403 => "denied",
@@ -50,8 +60,21 @@ impl Audited {
             503 => "unavailable",
             _ => "error",
         };
+        self.write_outcome(outcome);
+    }
+
+    fn write_outcome(&mut self, outcome: &str) {
+        if std::mem::replace(&mut self.written, true) {
+            return;
+        }
         let name = if self.name.is_empty() { "-" } else { &self.name };
         crate::secrets::audit(self.op, name, self.caller.as_deref().unwrap_or("-"), outcome);
+    }
+}
+
+impl Drop for Audited {
+    fn drop(&mut self) {
+        self.write_outcome(self.unanswered);
     }
 }
 
@@ -70,7 +93,8 @@ async fn item(State(state): State<Arc<AppState>>, params: PathParams, request: R
     let name = params.map(|Path(mut found)| found.remove("name").unwrap_or_default());
     let answer = item_answer(&state, name, request, &mut audited);
     let answer = tracing::Instrument::instrument(answer, telemetry::facade::auth_span()).await;
-    finish(answer, &method, &audited, &format!("/secrets/{}", audited.name))
+    let path = format!("/secrets/{}", audited.name);
+    finish(answer, &method, &mut audited, &path)
 }
 
 async fn collection(State(state): State<Arc<AppState>>, request: Request) -> Response {
@@ -81,10 +105,10 @@ async fn collection(State(state): State<Arc<AppState>>, request: Request) -> Res
     let mut audited = Audited::new("list");
     let answer = collection_answer(&state, request, &mut audited);
     let answer = tracing::Instrument::instrument(answer, telemetry::facade::auth_span()).await;
-    finish(answer, &method, &audited, "/secrets")
+    finish(answer, &method, &mut audited, "/secrets")
 }
 
-fn finish(mut answer: Response, method: &Method, audited: &Audited, path: &str) -> Response {
+fn finish(mut answer: Response, method: &Method, audited: &mut Audited, path: &str) -> Response {
     audited.write(answer.status());
     access_log(method.as_str(), path, audited.caller.as_deref().unwrap_or("-"), answer.status());
     answer.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -192,6 +216,10 @@ async fn item_answer(
             return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid-input", detail.into(), "");
         }
         match parse(&body) {
+            Ok(write) if write.value.as_ref().is_some_and(|value| value.len() > crate::secrets::MAX_VALUE_BYTES) => {
+                let detail = format!("'value' is longer than {} bytes", crate::secrets::MAX_VALUE_BYTES);
+                return problem(StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large", detail, "");
+            }
             // A secret's value stays the user's to give (ADR-0109 D13).
             Ok(write) if write.value.is_some() && delegation.is_some() => {
                 return delegation::bound("", "a delegated token may not write a secret value")
@@ -209,41 +237,46 @@ async fn item_answer(
     };
     let actor = delegation.as_ref().map(|d| d.actor.clone());
     let exec = state.exec.clone();
+    // The work goes on when this handler is dropped, so the line goes with it.
+    let mut line = audited.hand_over();
     let changed = run_wasm_blocking(&state.wasm_limiter, move || {
+        line.unanswered = "error";
         let _slot = slot;
         let tenant = principal.label();
         if let Some(hit) = exec.quota_exceeded(tenant) {
-            return (None, refused(&name, InvokeError::Quota(hit)));
+            let answer = refused(&name, InvokeError::Quota(hit));
+            line.write(answer.status());
+            return answer;
         }
         let outcome = crate::wasm_exec::with_request_deadline(deadline, || {
             delegation::with_request_actor(actor, || match &write {
                 Some(write) => exec.secrets().secret_put(&name, &principal, write, &pre, origin).map(|done| {
-                    let op = match (done.created, &done.version) {
+                    line.op = match (done.created, &done.version) {
                         (true, _) => "create",
                         (false, Some(_)) => "rotate",
                         (false, None) => "update",
                     };
-                    (Some(op), written(done))
+                    written(done)
                 }),
                 None => exec
                     .secrets()
                     .secret_delete(&name, &principal, &pre)
-                    .map(|()| (None, empty_response(StatusCode::NO_CONTENT))),
+                    .map(|()| empty_response(StatusCode::NO_CONTENT)),
             })
         });
-        match outcome {
+        let answer = match outcome {
             Ok(done) => {
                 exec.quota_debit(tenant, 0);
                 done
             }
-            Err(e) => (None, refused(&name, e)),
-        }
+            Err(e) => refused(&name, e),
+        };
+        line.write(answer.status());
+        answer
     })
     .await;
     // The join error carries a panic message, which could quote the request, so it is not read.
-    let Ok((op, answer)) = changed else { return task_failed() };
-    audited.op = op.unwrap_or(audited.op);
-    answer
+    changed.unwrap_or_else(|_| task_failed())
 }
 
 fn task_failed() -> Response {
