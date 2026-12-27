@@ -371,6 +371,30 @@ async fn a_record_write_the_store_refuses_leaves_no_value() {
     }
 }
 
+/// What PostgreSQL says a failed statement did: an `ERROR` undid it, a connection that ended says nothing.
+#[cfg(feature = "postgres")]
+#[test]
+fn only_an_error_the_database_answers_is_a_definite_refusal() {
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|url| !url.is_empty()) else {
+        assert!(
+            std::env::var_os("RESTACT_TEST_REQUIRE_PG").is_none(),
+            "RESTACT_TEST_REQUIRE_PG is set without a database"
+        );
+        return;
+    };
+    let backend = crate::pg::PgBackend::connect_worker(&url).unwrap();
+    for (statement, definite) in
+        [("SELECT 1/0", true), ("SELECT pg_terminate_backend(pg_backend_pid())", false), ("SELECT 1/0", true)]
+    {
+        let pool = backend.pool();
+        let failed = backend
+            .block(async move { sqlx::query(statement).execute(&pool).await.map(drop).map_err(crate::pg::to_io) });
+        let e = failed.unwrap_err();
+        assert_eq!(crate::store::definitely_refused(&e), definite, "{statement}: {e}");
+    }
+    assert!(!crate::store::definitely_refused(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
+}
+
 /// The removals one `PUT` makes under the secret's lock are few, and end at the first that fails.
 #[tokio::test]
 async fn a_put_tries_few_earlier_values_and_stops_at_the_first_failure() {
