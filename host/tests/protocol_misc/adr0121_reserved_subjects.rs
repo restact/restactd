@@ -194,15 +194,24 @@ fn assert_header_refused(h: &Host, value: &str, what: &str) {
         assert!(!low.contains(leak), "{what}: the refusal names the rule ({leak}): {b}");
     }
     assert!(b.contains("the credential is not accepted"), "{what}: refusal body: {b}");
-    let (g, _) = h.req("GET", &path, Some(&mint_hs256("reader")), &[], None);
-    assert_eq!(g, 404, "{what}: a refused write must create nothing");
+    assert_absent(h, &path, what);
+}
+
+/// Nothing is stored at `path`: another writer's `PUT` creates it (`201`), and the object is removed again.
+fn assert_absent(h: &Host, path: &str, what: &str) {
+    let writer = mint_hs256("reader");
+    let (s, b) = h.put(path, Some(&writer), &[]);
+    assert_eq!(s, 201, "{what}: a refused write must create nothing: {b}");
+    let (s, b) = h.req("DELETE", path, Some(&writer), &[], None);
+    assert_eq!(s, 204, "{what}: {b}");
 }
 
 fn assert_header_served(h: &Host, value: &str, what: &str) {
     let path = format!("/act/rxs/ok-{}", what.replace(|c: char| !c.is_ascii_alphanumeric(), "-"));
     let (s, b) = h.put(&path, None, &[(HDR, value)]);
     assert_eq!(s, 201, "{what}: header {value:?} must be served, got {s}: {b}");
-    let (g, body) = h.req("GET", &format!("{path}?meta=provenance"), Some(&mint_hs256("reader")), &[], None);
+    // Read as the owner: a new object is private.
+    let (g, body) = h.req("GET", &format!("{path}?meta=provenance"), None, &[(HDR, value)], None);
     assert_eq!(g, 200, "{what}: {body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     assert_eq!(v["created"]["subject"], serde_json::json!(value.trim()), "{what}: provenance subject: {body}");
@@ -266,8 +275,7 @@ fn rxs_hs256_refuses_a_control_character_subject() {
             assert_eq!(s, 401, "[{m}] HS256 {sub:?} must be refused: {b}");
             assert_eq!(b, reference.1, "[{m}] the refusal body must equal the invalid-signature 401 body ({sub:?})");
         }
-        let (g, _) = h.req("GET", "/act/rxs/ctl-refused", Some(&mint_hs256("alice")), &[], None);
-        assert_eq!(g, 404, "[{m}] a refused write created nothing");
+        assert_absent(&h, "/act/rxs/ctl-refused", &format!("[{m}] control characters"));
         // Not control characters: still ordinary on HS256.
         for (i, sub) in ["al\u{200B}ice", "alice smith", "a:b"].into_iter().enumerate() {
             let (s, b) = h.put(&format!("/act/rxs/ctl-other{i}"), Some(&mint_hs256(sub)), &[]);
@@ -515,8 +523,7 @@ fn rxs_oidc_external_rules() {
             let (ds, db) = h.put("/act/rxs/oidc", Some(&damaged), &[]);
             assert_eq!(ds, 401, "[{m}] reference damaged token: {db}");
             assert_eq!(b, db, "[{m}] {what}: the refusal body must equal the invalid-token 401 body");
-            let (g, _) = h.req("GET", "/act/rxs/oidc", Some(&mint_hs256("reader")), &[], None);
-            assert_eq!(g, 404, "[{m}] {what}: a refused write created nothing");
+            assert_absent(h, "/act/rxs/oidc", &format!("[{m}] {what}"));
         };
         let serve = |h: &Host, sub: &str, what: &str| {
             let (s, b) = h.put(&format!("/act/rxs/oidc-ok-{}", what.len()), Some(&oidc_token(&j, sub)), &[]);

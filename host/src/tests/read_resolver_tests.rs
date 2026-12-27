@@ -373,20 +373,21 @@ impl World {
         self.send("POST", &format!("/act/{}:go", self.tag), who, &[], &body).await
     }
 
-    /// The `ETag` `carol` is answered for `x`.
-    async fn tag_of(&self, x: &str) -> String {
-        let request = Request::builder()
-            .uri(format!("/act/{x}"))
-            .header(header::AUTHORIZATION, format!("Bearer {}", token("carol")));
+    /// The `ETag` `who` is answered for `x`, if `x` is answered at all.
+    async fn tag_of(&self, who: &str, x: &str) -> Option<String> {
+        let mut request = Request::builder().uri(format!("/act/{x}"));
+        if who != "anonymous" {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+        }
         let response = crate::grants::test_router(&self.st)
             .oneshot(request.body(Body::empty()).expect("request"))
             .await
             .expect("response");
-        response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).expect("an ETag").to_string()
+        response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string)
     }
 
-    /// Every interface's yes or no for `who` reading `x`, hooks apart. `tag` is the `ETag` of `x`; `look` is a
-    /// verb that whoever reads `x` may run.
+    /// Every interface's yes or no for `who` reading `x`, hooks apart. `tag` is an `ETag` of `x`, asked with
+    /// where `who` is answered none of their own; `look` is a verb that whoever reads `x` may run.
     async fn ask(&self, who: &str, root: &str, x: &str, tag: &str, look: Option<&str>) -> Vec<(&'static str, bool)> {
         let marker = format!("mark-{root}");
         let (s, b) = self.get(who, x).await;
@@ -394,7 +395,10 @@ impl World {
         let uri = format!("/act/{x}");
         let (s, _) = self.send("HEAD", &uri, who, &[], "").await;
         out.push(("HEAD", s == StatusCode::OK));
-        let (s, _) = self.send("GET", &uri, who, &[("if-none-match", tag)], "").await;
+        // The tag covers the stored `$policy`, so it is the one of the state being asked about.
+        let own = self.tag_of(who, x).await;
+        let held = own.as_deref().unwrap_or(tag);
+        let (s, _) = self.send("GET", &uri, who, &[("if-none-match", held)], "").await;
         out.push(("If-None-Match", s == StatusCode::NOT_MODIFIED));
         let (s, b) = self.get(who, &format!("{root}/f/g/b")).await;
         out.push(("binary value", s == StatusCode::OK && b == marker));
@@ -449,14 +453,30 @@ async fn ask_direct(w: &World, r: &Row, caller: usize, at: &str, wrong: &mut Vec
     let look = w.verbs.then(|| format!("{root}rd:look"));
     if let Some(look) = &look {
         let src = r#"function invoke(i){ return "looked"; }"#;
-        w.deploy_for("alice", look, src, &format!("readers:{root}/f/g/x")).await;
+        w.deploy_for("alice", look, src, "owner").await;
+        // The deploy query takes no `readers:` matcher.
+        let policy = json!({"read": ["owner"], "execute": [format!("readers:{root}/f/g/x")], "write": ["owner"]});
+        let (s, b) = w
+            .send(
+                "PUT",
+                &format!("/act/{look}/policy"),
+                "alice",
+                &[("content-type", "application/json")],
+                &policy.to_string(),
+            )
+            .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "policy of {look}: {b}");
     }
     let x = w.arrange(&root, r);
     let b = format!("{root}/f/g/b");
     let (stored, stored_b) = (w.open_up(&x), w.open_up(&b));
-    let tag = w.tag_of(&x).await;
+    let tag = w.tag_of("carol", &x).await.expect("an ETag");
+    // Under folder rules `?meta=access` answers `manage` from the folders above, so it cannot answer past one
+    // that does not parse, whatever `x` says of its own readers.
+    let unsure = r.inheritance_on && r.broken == Broken::Malformed;
     for (face, yes) in w.ask(who, &root, &x, &tag, look.as_deref()).await {
-        assert!(yes, "{at} / {who} / {face}: control failed, a public x was not read");
+        let want = !(unsure && face == "meta=access");
+        assert_eq!(yes, want, "{at} / {who} / {face}: control, x is public");
     }
     w.store.put_attrs(&x, &stored).expect("restore x");
     w.store.put_attrs(&b, &stored_b).expect("restore b");

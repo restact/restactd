@@ -989,7 +989,9 @@ fn hook_over_quota(owner: &str, raw_path: &str) -> String {
         ),
         201
     );
-    assert_eq!(host.put_json(raw_path, r#"{"a":"b"}"#, Some((ID_HEADER, "writer"))), 201);
+    // The hook runs as its registrant, who must be able to read the new object.
+    let body = r#"{"a":"b","$policy":{"read":["public"]}}"#;
+    assert_eq!(host.put_json(raw_path, body, Some((ID_HEADER, "writer"))), 201);
     // True before the fix (the split record's second half) and after (the
     // one escaped record) alike.
     host.stderr_when(|s| s.contains("[hook things/") && s.lines().any(|l| l.ends_with("over quota")))

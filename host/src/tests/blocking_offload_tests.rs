@@ -35,7 +35,7 @@ fn state() -> (Arc<AppState>, Arc<FaultStore>) {
         .expect("seed acl object");
     let doc = std::collections::BTreeMap::from([
         ("k".to_string(), Value::from("v")),
-        ("$policy".to_string(), serde_json::json!({"read": ["public"]})),
+        ("$policy".to_string(), Value::from(r#"{"read":["public"]}"#)),
     ]);
     exec.object_put("doc", &alice, doc, None).expect("seed doc object");
     let policy = Policy {

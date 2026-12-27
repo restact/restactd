@@ -109,7 +109,7 @@ impl Site {
 async fn every_answer_of_an_object_read_says_who_may_keep_it() {
     for mode in [Mode::Bearer, Mode::Trusted] {
         let site = Site::new(mode);
-        site.put("room/open", "application/json", r#"{"$policy":{"read":"public"},"k":1}"#).await;
+        site.put("room/open", "application/json", r#"{"$policy":{"read":["public"]},"k":1}"#).await;
         site.put("room/mine", "application/json", r#"{"k":1}"#).await;
         for (who, other, cache) in [(Some("alice"), Some("bob"), "private, no-cache"), (None, None, "no-cache")] {
             let got = site.ask("GET", "/act/room/open", who, &[], None).await;
