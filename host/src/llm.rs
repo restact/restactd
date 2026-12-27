@@ -2703,6 +2703,41 @@ mod tests {
         }
     }
 
+    /// An embedder's lookup stands in for the mount and the backend (ADR-0087): it gets the connector as the use, and each
+    /// refusal stops the call before the network.
+    #[test]
+    fn a_model_call_takes_its_credential_from_an_embedders_lookup() {
+        use crate::secret_lookup::{SecretLookup, SecretRefusal, SecretRequest, SecretUse};
+        struct Fixed(Option<SecretRefusal>);
+        impl SecretLookup for Fixed {
+            fn lookup(&self, request: &SecretRequest<'_>) -> Result<crate::secrets::SecretValue, SecretRefusal> {
+                assert_eq!((request.name, request.principal.subject.as_deref()), (SECRET, Some("alice")));
+                assert_eq!(request.usage, SecretUse::Connector { path: CONN });
+                self.0.map_or(Ok(CREDENTIAL.to_string().into()), Err)
+            }
+        }
+        for (answer, code) in [
+            (None, None),
+            (Some(SecretRefusal::Denied), Some(egress::SECRET_DENIED)),
+            (Some(SecretRefusal::NotBound), Some(egress::SECRET_NOT_BOUND)),
+            (Some(SecretRefusal::NoValue), Some(egress::SECRET_UNRESOLVABLE)),
+            (Some(SecretRefusal::Failed), Some(egress::SECRET_UNRESOLVABLE)),
+        ] {
+            let listener = Listener::start(ok_reply(OK_BODY));
+            let store: Arc<dyn Store> = Arc::new(MemStore::new());
+            seed(store.as_ref(), &llm_connector(listener.port(), &[]), &[]);
+            store.delete_attrs(SECRET).expect("this host stores no secret");
+            let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+            exec.set_egress_config(Arc::new(egress_config()));
+            exec.set_secret_lookup(Arc::new(Fixed(answer)));
+            let r = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()));
+            assert_eq!(r.as_ref().err().map(|e| e.code), code, "{answer:?}: {r:?}");
+            let sent = listener.requests();
+            assert_eq!(sent.len(), usize::from(code.is_none()), "{answer:?}");
+            assert!(sent.iter().all(|s| s.contains(CREDENTIAL)), "{answer:?}");
+        }
+    }
+
     #[test]
     fn a_scoped_anonymous_call_cases() {
         /// A scoped anonymous-rooted tree admits no owner; the anonymous refusal comes first, so the answer is unchanged.

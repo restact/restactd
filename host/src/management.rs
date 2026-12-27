@@ -2347,10 +2347,10 @@ fn resolve_verify(
         let read = |path: &str, princ: &Principal| Ok(exec.object_get_for_use(path, princ)?.map(|(record, _)| record));
         let checked =
             crate::http_verb::verify_deploy::check_secret(&secrets.source(&read), v, &route, &opts.policy.owner, who);
-        warnings.extend(checked.map_err(|r| GateOrDeploy::Param {
-            status: r.status,
-            code: r.code,
-            refusal: InputRefusal::new(r.cause, r.detail),
+        warnings.extend(checked.map_err(|r| match r.status {
+            // No parameter is at fault, and a gate's `503` invites the retry.
+            StatusCode::SERVICE_UNAVAILABLE => GateOrDeploy::Gate { status: r.status, code: r.code, detail: r.detail },
+            status => GateOrDeploy::Param { status, code: r.code, refusal: InputRefusal::new(r.cause, r.detail) },
         })?);
     }
     Ok(warnings)

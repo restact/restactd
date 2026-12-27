@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -98,7 +98,9 @@ impl SecretLookup for Lookup {
             "roles": who.roles,
             "usage": usage,
         }));
-        match self.0.mode.lock().unwrap().clone().as_str() {
+        // Out of the lock first: one arm panics.
+        let mode = self.0.mode.lock().unwrap().clone();
+        match mode.as_str() {
             "denied" => return Err(SecretRefusal::Denied),
             "not-bound" => return Err(SecretRefusal::NotBound),
             "no-value" => return Err(SecretRefusal::NoValue),
@@ -174,6 +176,7 @@ struct Host {
 
 struct Resp {
     status: u16,
+    head: String,
     text: String,
 }
 
@@ -252,7 +255,7 @@ impl Host {
         let raw = String::from_utf8_lossy(&raw).into_owned();
         let (head, text) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
         let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        Resp { status, text: text.to_string() }
+        Resp { status, head: head.to_ascii_lowercase(), text: text.to_string() }
     }
 
     fn as_user(&self, sub: &str, method: &str, path: &str, content_type: &str, body: &str) -> Resp {
@@ -318,7 +321,9 @@ impl Host {
 
 /// An origin that answers with the `x-api-key` it was sent, and keeps what it saw.
 fn origin() -> (u16, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the origin");
+    // The host pins the first address its resolver offers, `::1` on many machines.
+    let first = ("localhost", 0).to_socket_addrs().expect("resolve localhost").next().expect("an address");
+    let listener = TcpListener::bind(first).expect("bind the origin");
     let port = listener.local_addr().unwrap().port();
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let keep = seen.clone();
@@ -456,6 +461,7 @@ fn webhook(host: &Host) {
         host.mode(mode);
         let r = host.deploy_receiver("alice", ROUTE, KEY_NAME);
         assert_eq!((r.status, r.code().as_str()), (status, code), "{mode}: {}", r.text);
+        assert_eq!(r.head.contains("retry-after: 1"), status == 503, "{mode}: {}", r.head);
         assert_eq!(stored(), 404, "{mode}: nothing is deployed");
     }
     // Permitted, with the value still to come.
