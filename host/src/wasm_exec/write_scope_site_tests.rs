@@ -74,6 +74,8 @@ pub(super) fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: boo
         stored_instance: a,
         shared_attrs: BTreeMap::new(),
         shared_loaded: true,
+        seen_shared: BTreeMap::new(),
+        shared_reads_differ: false,
         wrote_instance: HashSet::new(),
         wrote_shared: HashSet::new(),
         blob_holds: HashMap::new(),

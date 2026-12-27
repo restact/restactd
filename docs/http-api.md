@@ -188,7 +188,7 @@ shows how to write one. What a client sees:
   checked, never the verb's text. For a link in the body, every verb reads the API root's path with
   `host.api-root` (feature `host-api-root`), always `/act` here.
 - **Caching.** A function answers `Cache-Control: private, no-cache` (plus the verb's `no-store` or
-  `must-revalidate`) and `Vary: Authorization` with the declared request header names. An `ETag`, `If-None-Match`
+  `must-revalidate`) and `Vary: Authorization` with the declared request header names. A weak `ETag`, `If-None-Match`
   and `If-Match` apply to a function's `200` only. An action answers `no-store`. `Prefer: respond-async` is ignored.
 - **Failure.** A status of `400` or more discards the verb's writes, hooks and events; its body is still served.
   A composed HTTP verb that answers `400` or more fails the caller with the `invalid-input`, `forbidden`,
@@ -221,8 +221,11 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
 - A write that a declared property's `final` or `acl` refuses at commit answers `409`
   `property-final` or `403` `forbidden`, and commits none of the frame's buffered writes. A `503`
   `unavailable` with `Retry-After: 1` there can mean that the property moved between `instance` and `shared` scope during
-  the call: none of those writes commit, and the request can be sent again. Other
-  policy discards at commit (a `$policy` veto, a size cap) are not store failures; the call answers
+  the call: none of those writes commit, and the request can be sent again.
+- A call that read a `shared` property and writes a `shared` one answers `409` `conflict` when a value it read from the
+  same shared record has changed since. None of the writes it still held are stored. Send it again
+  ([Count in a shared property](guides/object-data.md#count-in-a-shared-property)).
+- Other policy discards at commit (a `$policy` veto, a size cap) are not store failures; the call answers
   as it would without them.
 
 ## Data plane (the noun)
@@ -311,8 +314,8 @@ Boundaries:
     without trying the change. Each member is the decision the matching request would meet, made now for the caller
     and credential that ask. `write` is the object's `write` policy (its own, a governing anchor's or the default),
     the grant a `PUT` of an undeclared member needs; `delete` is its `delete` policy, and for a governing anchor also the authority to write its `$policy` that `DELETE` needs (a `409` for stored descendants is not part of it, and neither are the rules for the verbs a `DELETE` would remove under strict binding, so the `DELETE` can still be refused); `manage` is whether the caller
-    may set `$policy`, the decision a `$policy` write gets, and holding it also admits `?meta=policy`. A row with no
-    `$owner` counts as not yet created, so `write` and `manage` also need the creation rules to admit the write: the
+    may set `$policy`, the decision a `$policy` write gets, and holding it also admits `?meta=policy`. A row with neither
+    `$owner` nor `$policy` counts as not yet created, so `write` and `manage` also need the creation rules to admit the write: the
     marked anchor's `write` policy, or, under governed creation with no anchor, a write that carries its own `$policy`
     (`manage` is decided for a write that does). `read` is always `true`, since a caller who may not read the
     object, a missing object and a caller who may write but not read all get the `404` a `GET` of the path
@@ -337,8 +340,8 @@ Boundaries:
     authenticated caller that carries `$owner` stays `403`, because an absent object's effective
     owner is `anonymous`. An object a verb creates with a bound `object.set` records the frame
     principal as its owner, and no write records an owner on an existing ownerless object. An
-    ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it (a named
-    caller is refused unless the object's write policy admits the caller); data-member writes to it claim nothing. A governing anchor's write policy must admit the caller, and its `owner` matcher means the anchor's `$owner`. With no governing anchor the write is admitted, except under `RESTACT_GOVERNED_CREATION=1`, which refuses it with `403`. The bound `object.set` and the foreign `set-at` follow the same rule. `RESTACT_CREATION_ALLOW` is asked only where nothing is stored, so it does not affect these writes to a stored object. A creation with no `$policy` of its own below a governing anchor and a `DELETE` of that anchor run one after the other; if the anchor changed first, the creation is refused `409` `conflict`, or by governed creation when it is on and no anchor is left. With authentication configured too, a creation also runs one after the other with the creation of a parent path that has no object yet, and can be refused `409` `conflict` when a parent changed during the write; retry (see [Errors](#errors--rfc-9457-problem-details)).
+    ownerless object's `$owner` is restated, and outside a governing anchor its `$policy` set, as if `anonymous` owned it, so a named
+    caller is refused; data-member writes to it claim nothing. With a `$policy` of its own it is an existing object: that policy decides its reads, data-member writes and `DELETE`, and `owner` in it admits no authenticated caller. Without one it counts as not yet created: a governing anchor's write policy must admit the caller, and its `owner` matcher means the anchor's `$owner`. With no governing anchor the write is admitted, except under `RESTACT_GOVERNED_CREATION=1`, which refuses it with `403`. The bound `object.set` and the foreign `set-at` follow the same rule. `RESTACT_CREATION_ALLOW` is asked only where nothing is stored, so it does not affect these writes to a stored object. A creation with no `$policy` of its own below a governing anchor and a `DELETE` of that anchor run one after the other; if the anchor changed first, the creation is refused `409` `conflict`, or by governed creation when it is on and no anchor is left. With authentication configured too, a creation also runs one after the other with the creation of a parent path that has no object yet, and can be refused `409` `conflict` when a parent changed during the write; retry (see [Errors](#errors--rfc-9457-problem-details)).
 - **`shared`-scoped properties are not writable here** (`403`) — they're single-valued on the
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).
@@ -971,20 +974,22 @@ the only precondition this endpoint accepts: any other `If-None-Match` value, or
 it accepts `POST /act/modules` as described here. A host without the token may still accept it, so a client may try; if the host refuses it as unsupported (`404`, `405` or `501`), it does not accept verb deployment this way; do not retry.
 
 ```sh
-curl -X POST --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&exec=public'
+curl -X POST -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&exec=public'
 # create-only: 412 if docs:summarize already exists
-curl -X POST -H 'If-None-Match: *' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action'
+curl -X POST -H 'If-None-Match: *' -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action'
 ```
 
-**Source languages.** The `?lang=` query parameter declares a *source* language; the
-`Content-Type` header alone does not. Without `?lang=`, the body is treated as a WebAssembly
-component, and a script sent that way is refused `400` (`invalid-component`). With the optional
-`source-languages` feature the host accepts `lang=text/javascript`: the script is stored as the verb's source and **interpreted**
+**Source languages.** The upload names the language of its body. The `?lang=` query parameter decides when it is
+sent, whatever the `Content-Type` says. Without it the `Content-Type` decides, its parameters ignored:
+`application/wasm` is a WebAssembly component. An upload with neither is refused `415` (`unsupported-language`)
+and nothing is stored, so with `curl --data-binary`, which sends `application/x-www-form-urlencoded` by default,
+always name the type. With the optional
+`source-languages` feature the host accepts `text/javascript`: the script is stored as the verb's source and **interpreted**
 server-side by the shared QuickJS runner (no client compile, no per-upload compilation). The upload
 is syntax-checked at deploy by a compile-only parse; a script that does not parse is rejected
 **`422` (`restact_code: invalid-source`)**, carrying the engine's message — instead of a `201` that
 only fails at first invoke. A check that outruns the operator's window (`RESTACT_SOURCE_VALIDATE_WALL_MS`) is
-not a verdict on the script: it is **`503` `unavailable`** with `Retry-After`, and nothing is stored. Runtime faults still surface at invoke (`script-error`). A `?lang=` value with
+not a verdict on the script: it is **`503` `unavailable`** with `Retry-After`, and nothing is stored. Runtime faults still surface at invoke (`script-error`). A language with
 no registered runtime returns `415` (`unsupported-language`).
 
 ```sh
@@ -1273,7 +1278,7 @@ OPTIONS /act/<obj>:<verb>/<prop>   # the Allow set for a property
 The discovery document advertises the service `version`, `consistency` level, the optional
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
 declared capabilities, and call graph (each edge with the kind recorded when the caller was written). A verb the server provides itself (a native verb) carries `maxDurationSeconds` but not `maxComputeUnits` or `maxMemoryBytes`, which it is exempt from; the same holds for the `verb` member of its `:verb/meta` and for its `/openapi.json` descriptor. It lists only the verbs the caller may read, invoke or
-manage, so two callers can see different lists; a credential that fails is refused `401`, and no
+manage, without those `RESTACT_TRUSTED_AUTHORS` would refuse to them (an owner still sees their own), so two callers can see different lists; a credential that fails is refused `401`, and no
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
 reads, and every response carries `Cache-Control: no-cache` (`private, no-cache` when computed for a signed-in caller).
 
@@ -1292,10 +1297,10 @@ A client acts on `true` only when it resolves the request path over the listed r
 the request is not on an object's data, and the path holds no percent-encoded octet. `true` says nothing about the verbs
 an entry composes (its `callGraph`), which resolve at call time and can be another principal's.
 
-`service.acceptedSourceLanguages` lists the values accepted for `?lang=` on upload. It always
+`service.acceptedSourceLanguages` lists the source languages an upload may name, in `?lang=` or its `Content-Type`. It always
 includes `application/wasm`. Each registered runner adds its language, `text/javascript` or
 `text/x-python`. Either runner enables `source-languages`. A host with only the Python runner
-advertises the token and refuses `?lang=text/javascript` with `415`.
+advertises the token and refuses `text/javascript` with `415`.
 
 `service.openapi` (always `/openapi.json` on the reference host, feature token `openapi-document`) points at a generated OpenAPI 3.1 description of the server's live surface — every
 verb route the caller may read or invoke as a path (the same filter as discovery), `x-restact` carried through. `GET /openapi.json` serves it
@@ -1434,7 +1439,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
-| `415` | unsupported source language |
+| `415` | unsupported source language, or an upload that names none |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail, or an embedding application's [site check](building-applications.md#site-checks) refused the result or a stored object (`result-refused`) |
 | `429` | quota / rate / fuel budget exhausted, a deploy or code write that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or its share of the keyed calls and `respond-async` starts a node is starting (`Retry-After: 1`, after a wait of a second; nothing was claimed), or of schedule and subscription creates and deletes (`Retry-After: 1`), or of open event streams (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots, of the body budget or of the open event streams is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
@@ -1447,6 +1452,8 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `508` | composition cycle / depth / fan-out exceeded |
 
 A `503` `unavailable` or `403` `delegation-bound` can also mean that a verb below a lent frame was not written by its owner with their own credential, or, for the `503`, that it belongs to an owner the lender did not choose; the detail says how long it lasts, and [Lent authority](#lent-authority) says how to find the verb and what to do.
+
+With `RESTACT_TRUSTED_AUTHORS` set, a `403` `forbidden` can also mean that a verb in the request would run with the authority of someone who did not save its code, and that its author is not one the operator trusts. The detail is fixed and names no verb. Nothing of that verb ran, and a repeat gets the same answer until its code is saved by a trusted author or the operator changes the list. An asynchronous start still answers `202`, and the operation ends with this error. See [Trusted authors](concepts/identity-and-authority.md#trusted-authors).
 
 A `403 forbidden` detail names the refused action and path (`may not write 'links/x'`), never a principal: a verb that
 composes or writes sees the same text, so a refusal cannot be used to read the caller's, an owner's or a delegation
@@ -1557,10 +1564,11 @@ that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`), and a ve
 carries any `If-Match` or `If-None-Match`, well-formed or not. The verb does not run and no idempotency record
 is written. The authentication, delegation and anonymous-mutation checks answer first, so a caller they
 refuse gets their `401` or `403`. To guard such a write, put a version field in the body, or use `set-at-if`
-from a verb. A read that a verb serves evaluates both headers against the sha256 `ETag` of its output: `GET`
-on an accessor-served object (`:get`, `:list`) and `GET /act/<obj>:<function>` answer `412` for an `If-Match`
-that does not match, `304` for an `If-None-Match` that does (a `W/` form, a list or `*`), and `400` for a
-malformed value, after the verb's own policy has allowed the call. A native function may pick its
+from a verb. A read that a verb serves, `GET` on an accessor-served object (`:get`, `:list`) or
+`GET /act/<obj>:<function>`, carries a weak `ETag` over its output (`W/"…"`) and evaluates both headers against
+it, after the verb's own policy has allowed the call. An `If-None-Match` that names the tag, with or without
+`W/`, alone or in a list, or `*`, answers `304`. `If-Match` compares strongly, so any list of tags is `412`,
+the current tag included, and only `*` passes. A malformed value is `400`. A native function may pick its
 representation from `Accept`. When the run read that field, sent or not, the `200` and the `304` carry
 `Vary: Authorization, Accept` and the `ETag` covers the content type as well as the bytes, so the tag of
 one representation does not match another. `GET /act/<obj>?meta=<facet>` evaluates them

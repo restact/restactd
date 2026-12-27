@@ -204,7 +204,7 @@ matrix() {
   say "[$label] a verb that outlives the outer request deadline answers 504, not 408"
   # The verb's own wall (8 s) and fuel are far beyond the 2 s request deadline, so only the outer
   # deadline can end the call; the deploy asserts the intercept is real rather than a vacuous 504.
-  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bd:spin&kind=action&fuel=100000000000000&wall_ms=8000")"
+  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bd:spin&kind=action&fuel=100000000000000&wall_ms=8000")"
   [ "$dc" = 201 ] && ok "deploy the long-running verb (HTTP $dc)" || bad "deploy the long-running verb — wanted 201, got $dc"
   hdrs="$(curl -gsi -m 7 -X POST --data-binary 'loop' "$B/act/bd:spin")"
   case "$(printf '%s' "$hdrs" | head -1)" in
@@ -242,7 +242,7 @@ matrix() {
     && ok "an ordinary response names the origin and varies on it" \
     || bad "reference response lacks CORS fields: $(tr -d '\r' <"$HDRS" | tr '\n' ' ')"
   for kind in action function; do
-    dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=bd:spin$kind&kind=$kind&fuel=100000000000000&wall_ms=8000")"
+    dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bd:spin$kind&kind=$kind&fuel=100000000000000&wall_ms=8000")"
     [ "$dc" = 201 ] && ok "deploy the long-running $kind (HTTP $dc)" || bad "deploy the long-running $kind — wanted 201, got $dc"
   done
   : >"$HDRS"

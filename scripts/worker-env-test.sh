@@ -71,7 +71,7 @@ say "Capture a live worker's environment (a verb that spins to its wall bound ke
 # spin verb gets a fuel ceiling it cannot reach and a wall bound of its own, which outlasts the capture.
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 curl -gs -o /dev/null -H "$AH" -X PUT -H 'Content-Type: application/json' --data '{}' "$B/act/we"
-dc="$(curl -gs -o "$RUN_DIR/deploy.out" -w '%{http_code}' -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=we:spin&kind=action&fuel=100000000000&wall_ms=8000")"
+dc="$(curl -gs -o "$RUN_DIR/deploy.out" -w '%{http_code}' -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=we:spin&kind=action&fuel=100000000000&wall_ms=8000")"
 [ "$dc" = 201 ] && ok "deployed the spin verb (HTTP $dc)" || bad "deploy the spin verb: wanted 201, got $dc: $(cut -c1-300 "$RUN_DIR/deploy.out")"
 ENVF="$RUN_DIR/worker.environ"; : >"$ENVF"
 LOOPS=

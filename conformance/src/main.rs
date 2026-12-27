@@ -5062,7 +5062,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // JavaScript counter fixture (source) that increments a `count` attribute.
     match fixture_opt("RESTACT_FIX_COUNTER") {
         None => {
-            for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03", "OPT/PUTNULL-FINAL"] {
+            for id in [
+                "OPT/DATAPROP-01",
+                "OPT/DATAPROP-02",
+                "OPT/DATAPROP-03",
+                "OPT/DATAPROP-SHARED-RACE",
+                "OPT/PUTNULL-FINAL",
+            ] {
                 r.skip(id, "no RESTACT_FIX_COUNTER JavaScript fixture / runtime");
             }
         }
@@ -5079,6 +5085,55 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 status(&a, 200).and_then(|_| contains(&a.body, "\"count\":1"))?;
                 let b = c.send("POST", &format!("/act/{base}/2:bump"), &[], None)?;
                 status(&b, 200).and_then(|_| contains(&b.body, "\"count\":2"))
+            });
+            // Concurrent writers of a shared property lose no update: overlapping counting calls that succeed each
+            // answer with a number of their own. A call may be refused. Two successes with one number are never a flake.
+            r.run("OPT/DATAPROP-SHARED-RACE", Optional("data-properties"), |c| {
+                const CALLERS: usize = 4;
+                const ROUNDS: usize = 20;
+                let base = format!("dp-race-{}", run_uid());
+                let route = format!("{base}/%7Bid%7D:bump");
+                dp_deploy(c, &route, &counter)?;
+                props_exposed(c, &route, &["PUT"])?;
+                dp_props(c, &route, r#"[{"name":"count","scope":"shared"}]"#)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for round in 0..ROUNDS {
+                    let barrier = std::sync::Barrier::new(CALLERS);
+                    let answers: Vec<Result<Resp, String>> = std::thread::scope(|s| {
+                        let calls: Vec<_> = (0..CALLERS)
+                            .map(|i| {
+                                let (barrier, path) = (&barrier, format!("/act/{base}/{i}:bump"));
+                                s.spawn(move || {
+                                    let own = c.fresh();
+                                    barrier.wait();
+                                    own.send("POST", &path, &[], None)
+                                })
+                            })
+                            .collect();
+                        calls
+                            .into_iter()
+                            .map(|j| j.join().unwrap_or_else(|_| Err("a caller panicked".into())))
+                            .collect()
+                    });
+                    for answer in answers {
+                        let answer = answer.map_err(|e| format!("round {round}: {e}"))?;
+                        if answer.status != 200 {
+                            continue;
+                        }
+                        let body: serde_json::Value = serde_json::from_str(&answer.body)
+                            .map_err(|e| format!("round {round}: {e}: {}", truncate(&answer.body)))?;
+                        let n = body["count"].as_u64().ok_or("the counter answered no count")?;
+                        if !seen.insert(n) {
+                            return Err(format!(
+                                "round {round}: two calls both succeeded with count {n}, so one was lost"
+                            ));
+                        }
+                    }
+                }
+                if seen.is_empty() {
+                    return Err("no call succeeded".into());
+                }
+                Ok(())
             });
             // final: a second write to a write-once property → 409 property-final.
             r.run("OPT/DATAPROP-02", Optional("data-properties"), |c| {
@@ -10367,6 +10422,47 @@ fn deploy_kind_required(c: &Client, ns: &str) -> Result<(), String> {
     Ok(())
 }
 
+const NO_LANGUAGE: &str = "When both are absent, the server MUST refuse the upload with `415` (`unsupported-language`)";
+
+/// Core "The reference upload": without `lang` the `Content-Type` declares the source language, and an upload with
+/// neither deploys nothing.
+fn deploy_language_check(c: &Client) -> Result<(), String> {
+    let ns = format!("conflang{}", run_uid());
+    let outcome = deploy_language(c, &ns);
+    // `none` is held only by a server that wrongly accepted the deploy.
+    let made = ["wasm", "js", "none"].map(|v| format!("/act/{ns}:{v}/code"));
+    remove_fixtures(c, &[], &made.each_ref().map(String::as_str));
+    outcome
+}
+
+fn deploy_language(c: &Client, ns: &str) -> Result<(), String> {
+    let wc = fixture("RESTACT_FIX_WC")?;
+    let upload = |verb: &str, headers: &[(&str, &str)], body: &[u8]| {
+        c.send("POST", &format!("/act/modules?verb={ns}:{verb}&kind=function&wall_ms=30000"), headers, Some(body))
+    };
+    let call = |verb: &str| c.send("GET", &qin(&format!("/act/{ns}:{verb}"), "one two"), &[], None);
+
+    let wasm = upload("wasm", &[("content-type", "application/wasm")], &wc)?;
+    deploy_replaced(&wasm).map_err(|e| format!("a component sent as application/wasm without lang: {e}"))?;
+
+    let discovery = c.send("GET", "/.well-known/restact", &[], None)?;
+    let languages = json_of(&discovery)["service"]["acceptedSourceLanguages"].clone();
+    if languages.as_array().is_some_and(|a| a.iter().any(|l| l == "text/javascript")) {
+        let source = br#"function invoke(i){ return "typed"; }"#;
+        let js = upload("js", &[("content-type", "text/javascript")], source)?;
+        deploy_replaced(&js).map_err(|e| format!("a script sent as text/javascript without lang: {e}"))?;
+        let got = call("js")?;
+        status(&got, 200)
+            .and_then(|_| contains(&got.body, "typed"))
+            .map_err(|e| format!("the script deployed by its Content-Type does not run: {e}"))?;
+    }
+
+    let none = upload("none", &[], &wc)?;
+    vnd_problem(&none, 415, "unsupported-language")
+        .map_err(|e| format!("an upload with neither lang nor a Content-Type: \"{NO_LANGUAGE}\"; {e}"))?;
+    status(&call("none")?, 404).map_err(|e| format!("an upload refused for its language still deployed the verb: {e}"))
+}
+
 /// Core "Grammar": on the verb-property plane `%7Bid%7D` names a definition pattern's wildcard. Only a write tells
 /// the two readings apart, since an object named `{id}` resolves through the wildcard under either.
 fn wildcard_property_write_check(c: &Client) -> Result<(), String> {
@@ -10947,6 +11043,7 @@ fn draft_rule_checks(r: &mut Runner) {
     use Level::{Must, Optional};
     r.run("OPT/DEPLOY-UNKNOWN-PARAM", Optional("verb-reference-deployment"), unknown_deploy_parameter_check);
     r.run("OPT/DEPLOY-KIND-REQUIRED", Optional("verb-reference-deployment"), deploy_kind_required_check);
+    r.run("OPT/DEPLOY-LANGUAGE", Optional("verb-reference-deployment"), deploy_language_check);
     if gate(r, "OPT/WILDCARD-PROP-01", "code-management")
         && gate(r, "OPT/WILDCARD-PROP-01", "verb-reference-deployment")
     {
@@ -18763,9 +18860,10 @@ mod tests {
     }
 
     /// The checks that leave state on the server, so a second run must name other objects.
-    const LASTING_STATE_IDS: [&str; 22] = [
+    const LASTING_STATE_IDS: [&str; 23] = [
         "OPT/DATAPROP-01",
         "OPT/DATAPROP-02",
+        "OPT/DATAPROP-SHARED-RACE",
         "OPT/PROPDEF-01",
         "AUTHZ/CREATE-ONLY",
         "AUTHZ/COND-VERB-FACETS",

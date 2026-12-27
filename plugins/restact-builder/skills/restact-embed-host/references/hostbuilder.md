@@ -92,7 +92,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 - Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms; so does one listing page, which then ends early with a `nextPageToken`, and one event); oversize prepared input = `413`.
 - Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
 - `site_check_time_ms`: extra ms for checks, 0 (default) to 30,000, more refuses to start. Added to the 2,000 ms of a stored read and of a listing page (once per page); a call's checks may run that long past the verb's wall, never past a calling verb's wall or the request deadline. The save after an accepted action or HTTP answer may use it; guests, `prepare`, events and the lifecycle hooks that save fires get none. A waiting call keeps its wasm permit and slot longer, a listing its blocking-read permit. Event checks hold at most half of those permits.
-- Refuses to start under `RESTACT_ISOLATION=process`.
+- Under `RESTACT_ISOLATION=process` every hook runs in the server process and the worker waits for each verdict. A hook still running when the worker's time is up ends the call `504` and keeps its permit and slot until it returns; one that aborts or overflows its stack ends the server. `main` runs in every worker with the allowlisted environment: open a hook's connections on first use.
 
 ## Native verbs
 
@@ -183,7 +183,7 @@ unrouted path answers the host's one 404.
   `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API). A
   type the host cannot send as written (a non-ASCII parameter) is served as
   `application/octet-stream`, as an attachment. A function that reads `accept()` answers with
-  `Vary: Authorization, Accept` and an `ETag` that covers the content type; under process isolation a
+  `Vary: Authorization, Accept` and a weak `ETag` that covers the content type; under process isolation a
   native verb is not given `Accept`.
 - **Run-as-caller** — every capability is evaluated against the caller's principal; a
   platform verb that must act with its *owner's* authority opts in with `runs_as_owner`

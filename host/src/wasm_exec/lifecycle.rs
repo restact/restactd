@@ -516,6 +516,9 @@ impl WasmtimeExecutor {
                 "RESTACT_CREATION_ALLOW",
                 std::env::var_os("RESTACT_CREATION_ALLOW").as_deref(),
             ),
+            trusted_authors: crate::policy::trusted_authors_or_nobody(
+                std::env::var_os("RESTACT_TRUSTED_AUTHORS").as_deref(),
+            ),
             // The ancestor-creation guard (restact#292): a server overrides this with its
             // computed value; an isolation worker sets the one its parent handed it
             // (`run_worker`). The constructor reads no environment variable for it.
@@ -1126,11 +1129,8 @@ impl WasmtimeExecutor {
             .collect();
         let policy = rec.policy();
         let held = held_grants(rec);
-        let granted_compose = rec.granted_compose && declares_compose(&imports);
-        let granted_data = rec.granted_data && declares_data(&imports);
-        let granted_event = effective_event_grant(rec.kind, rec.granted_event && declares_event(&imports));
-        // The record holds the declared grant; `llm` is also never effective for a function (ADR-0095 D4).
-        let granted_llm = effective_llm_grant(rec.kind, &imports, rec.granted_llm);
+        let ScriptGrants { compose: granted_compose, object: granted_data, event: granted_event, llm: granted_llm } =
+            effective_grants(rec);
         // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API
         // refuses new declarations of them, and a legacy stored one is dropped
         // here (inert) so it can never govern a data-plane write.
@@ -1246,6 +1246,15 @@ impl WasmtimeExecutor {
     /// The embedder's site checks; `serve()` passes the registry it built at boot (ADR-0221).
     pub(crate) fn set_site_checks(&mut self, site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>) {
         self.ctx.site_checks = site_checks;
+    }
+
+    /// The context a preparation reads through, for the parent of an isolation worker.
+    pub(crate) fn site_ctx(&self) -> ExecCtx {
+        self.ctx.clone()
+    }
+
+    pub(crate) fn site_checks(&self) -> Option<Arc<crate::site_checks::registry::SiteRegistry>> {
+        self.ctx.site_checks.clone()
     }
 
     /// The most a loaded component may be charged on this host.

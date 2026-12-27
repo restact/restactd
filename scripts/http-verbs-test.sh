@@ -237,7 +237,7 @@ pdep() { pdep_with "$HPROBE" "$@"; }
 pcall() { local r="$1" ops="$2"; shift 2; curl -gs -w '\n%{http_code}' -X POST -H "$JA" --data-binary "$ops" "$@" "$B/act/$r"; }
 pbody() { printf '%s' "${1%$'\n'*}"; }
 hdep() { code "$1" 201 -X POST -H "Content-Type: $3" --data-binary "$5" "$B/act/modules?verb=$2&kind=action&lang=$4&http=true&exec=public&$WALL"; }
-deploy_sdk() { curl -gs -w ' %{http_code}' -X POST --data-binary @"$HTTP_SDK" "$B/act/modules?verb=$1&kind=action&exec=public&wall_ms=30000$2"; }
+deploy_sdk() { curl -gs -w ' %{http_code}' -X POST -H 'Content-Type: application/wasm' --data-binary @"$HTTP_SDK" "$B/act/modules?verb=$1&kind=action&exec=public&wall_ms=30000$2"; }
 
 handle_cells() { # handle_cells <label> <tier: js|py>
   local p="$1" t="$2" r bad_src big_src caught_src replace_src undef_src
@@ -412,8 +412,8 @@ edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
   fresh_data
   start_host_edge ${iso:+RESTACT_ISOLATION=process} "$@" || return 1
   local A; A="$(mint alice)"
-  code "[$p] deploy the sleeper as an HTTP action" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep&kind=action&exec=public&http=true&wall_ms=30000"
-  code "[$p] deploy a short-walled copy" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=ik:short&kind=action&exec=public&http=true&wall_ms=300"
+  code "[$p] deploy the sleeper as an HTTP action" 201 -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/wasm' --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep&kind=action&exec=public&http=true&wall_ms=30000"
+  code "[$p] deploy a short-walled copy" 201 -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/wasm' --data-binary @"$CLOCK" "$B/act/modules?verb=ik:short&kind=action&exec=public&http=true&wall_ms=300"
 
   say "[$p] disconnect mid-run keeps claim; commit is then replayed"
   curl -gs -o /dev/null -m 0.4 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: kd' --data-binary 'sleep:2000' "$B/act/ik:sleep"
@@ -455,7 +455,7 @@ edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
   if [ -n "$iso" ]; then
     say "[$p] a worker lost with no reply leaves the key accepted (SIGKILL)"
     start_host_edge RESTACT_ISOLATION=process "$@" || return 1
-    code "[$p] deploy the sleeper again" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep&kind=action&exec=public&http=true&wall_ms=30000"
+    code "[$p] deploy the sleeper again" 201 -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/wasm' --data-binary @"$CLOCK" "$B/act/modules?verb=ik:sleep&kind=action&exec=public&http=true&wall_ms=30000"
     edge_run "$A" kk 20000 >"$RUN_DIR/kk.out" 2>&1 &
     local rp=$! w=
     for i in $(seq 1 100); do w="$(pgrep -P "$HOST" | head -1)"; [ -n "$w" ] && break; sleep 0.1; done
@@ -472,7 +472,7 @@ edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
 
     say "[$p] a wall-limit stop near the worker deadline releases the key"
     start_host_edge RESTACT_ISOLATION=process RESTACT_WORKER_TIMEOUT_MS=3000 "$@" || return 1
-    code "[$p] deploy a near-deadline copy" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/act/modules?verb=ik:near&kind=action&exec=public&http=true&wall_ms=2700"
+    code "[$p] deploy a near-deadline copy" 201 -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/wasm' --data-binary @"$CLOCK" "$B/act/modules?verb=ik:near&kind=action&exec=public&http=true&wall_ms=2700"
     r="$(curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: kn' --data-binary 'sleep:20000' "$B/act/ik:near")"
     { [ "$(status_of "$r")" -ge 400 ] && [ "$(status_of "$r")" != 409 ]; } && ok "[$p] control: the run stopped on its limit ($(status_of "$r"))" || bad "[$p] control: wanted a limit stop, got '$r'"
     r="$(curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: kn' --data-binary 'sleep:10' "$B/act/ik:near")"

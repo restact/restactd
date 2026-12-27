@@ -96,6 +96,17 @@ pub(crate) fn held_grants(rec: &crate::store::DeploymentRecord) -> crate::regist
     }
 }
 
+/// What `rec` is granted of the gated interfaces that act with a caller's authority (ADR-0205).
+pub(crate) fn effective_grants(rec: &crate::store::DeploymentRecord) -> ScriptGrants {
+    ScriptGrants {
+        compose: rec.granted_compose && declares_compose(&rec.imports),
+        object: rec.granted_data && declares_data(&rec.imports),
+        event: super::effective_event_grant(rec.kind, rec.granted_event && declares_event(&rec.imports)),
+        // Never effective for a function (ADR-0095 D4), though the record holds the declared grant.
+        llm: super::effective_llm_grant(rec.kind, &rec.imports, rec.granted_llm),
+    }
+}
+
 /// Is this one import the HTTP `request` or `response` interface?
 pub(crate) fn is_http_import(import: &str) -> bool {
     is_interface(import, "rest-act:plugin/request") || is_interface(import, "rest-act:plugin/response")
@@ -842,6 +853,9 @@ pub(crate) const LIST_FAULT_DETAIL: &str = "the list of deployed verbs could not
 pub(crate) fn list_fault_error() -> InvokeError {
     InvokeError::Busy { detail: LIST_FAULT_DETAIL.to_string(), retry_after_secs: 1 }
 }
+
+/// The detail of the 503 for a governing policy that cannot be read.
+pub(crate) const POLICY_UNRESOLVED_DETAIL: &str = "the governing policy could not be resolved";
 
 /// The detail of the 503 a reset causes.
 pub(crate) const RESET_DETAIL: &str = "the host is being reset; retry";

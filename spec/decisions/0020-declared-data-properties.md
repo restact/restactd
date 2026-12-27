@@ -53,8 +53,11 @@ a write refused under a declared `acl` or `final` ends the verb's invocation wit
 when the verb catches the error, and its uncommitted writes are dropped. A verb that composed it
 receives the refusal as an ordinary error. A foreign write that had already committed stays
 ([ADR-0033](0033-object-capability-shape-and-set-at.md),
-[ADR-0061](0061-atomic-conditional-writes-and-cas.md)). A per-storage-key lock serializes writers
-so a shared counter cannot lose updates. The process-isolation worker
+[ADR-0061](0061-atomic-conditional-writes-and-cas.md)). A commit that writes a
+`shared` name is refused `409` `conflict`, and none of the frame's buffered writes are stored, when a
+value the frame read from that `shared` record has changed since. So of two overlapping increments of one counter
+one is stored and the other caller is told to send it again. A write of a name the frame did not read is an
+overwrite and is not compared. The process-isolation worker
 ([ADR-0019](0019-process-isolation-backend.md)) carries the full principal so
 `role:`/`scope:`/`claim:` ACLs behave identically across backends.
 
@@ -67,13 +70,16 @@ so a shared counter cannot lose updates. The process-isolation worker
   reuses the attribute store with a `@shared/` namespace. The draft, schema (strict
   `additionalProperties:false`, extended only with a new `dataProperty` `$def` + feature token), and
   host all grow by a thin, optional layer.
-- **Correctness over raw throughput.** Per-key serialization gives lost-update safety for many-writer
-  shared properties without implementing full transactions; a richer server can use the
-  `conditional`/`transactional` levels ([ADR-0013](0013-consistency-and-transactions.md)).
+- **Refuse, don't wait.** The commit already holds the record's lock and reloads the record, so comparing the
+  values the frame read adds no store access and no lock. Holding the lock while a verb runs would let one
+  slow verb stop every other caller, and composed verbs could deadlock. A busy counter costs its callers
+  retries instead.
 
 ## Consequences
 
 - New errors `property-final` (409) and `forbidden` (403) are in the draft §Errors table; the
   `x-restact` schema carries `dataProperty`/`subjectMatcher`/`propertyAcl` and the
   `data-properties` feature token; `props` is registered in the Verb Property Names registry.
-- Transactional cross-tree consistency is out of scope here: writers are serialized per key only.
+- Each frame commits by itself, so a value that a composed verb read and returned is not compared when its
+  caller writes. Consistency across a call tree is out of scope here
+  ([ADR-0013](0013-consistency-and-transactions.md)).
