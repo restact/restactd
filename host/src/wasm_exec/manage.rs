@@ -320,9 +320,8 @@ pub(super) fn correct_first(unaccepted: &[String], only_opening: bool) -> String
         n => format!(" and {n} more"),
     };
     let stuck = if only_opening {
-        "Where this server takes no such write, because the verb's name is reserved or its path begins with {…} under \
-         strict object binding, the operator has to change that setting first; once the stored objects are deleted, no \
-         rule has to be opened. "
+        "Where this server takes no such write, because the verb's path begins with {…} under strict object binding, the \
+         operator has to change that setting first; once the stored objects are deleted, no rule has to be opened. "
     } else {
         ""
     };
