@@ -2659,20 +2659,39 @@ fn raw_put(host: &HostProc, body: &str, if_match: Option<&str>) -> u16 {
     status_of(request.send(body))
 }
 
-/// No accepted or refused write of a secret puts the value in a log, at the most verbose level (ADR-0087).
+/// What a line that quotes a part of `value`, or its base64 form as a backend keeps it, would hold.
+fn traces_of(value: &str) -> [String; 3] {
+    use base64::Engine;
+    let coded = base64::engine::general_purpose::STANDARD.encode(value);
+    let middle = coded.len() / 2;
+    [value[..10].into(), value[value.len() - 10..].into(), coded[middle - 6..middle + 6].into()]
+}
+
 #[test]
 fn sec_secret_value_never_reaches_a_log() {
+    secret_value_never_reaches_a_log(&[]);
+}
+
+#[test]
+fn sec_secret_value_never_reaches_a_log_under_isolation() {
+    secret_value_never_reaches_a_log(&[("RESTACT_ISOLATION", "process")]);
+}
+
+/// No accepted or refused write of a secret puts the value in a log, at the most verbose level (ADR-0087).
+fn secret_value_never_reaches_a_log(mode: &[(&str, &str)]) {
     const PLANT: &str = "c7secretplant9x";
     const CANARY: &str = "c7secretcanary4f27b3e6";
     let secrets = private_tempdir::private_tempdir();
     let url = format!("file:{}", secrets.path().join("secrets.json").display());
-    let host = HostProc::start(&[
+    let mut env = vec![
         ("RESTACT_SECRETS_URL", url.as_str()),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
         ("RESTACT_LOG", "trace"),
         ("RESTACT_ACCESS_LOG", "1"),
         ("RESTACT_ACCESS_LOG_INVOCATIONS", "1"),
-    ]);
+    ];
+    env.extend_from_slice(mode);
+    let host = HostProc::start(&env);
     // The capture sees what a request carries, before its silence about the value means anything.
     host.get_with(&format!("/secrets/ws/{PLANT}/x"), Some((ID_HEADER, "alice")));
     let planted = host.stderr_when(|s| s.contains(PLANT));
@@ -2692,8 +2711,12 @@ fn sec_secret_value_never_reaches_a_log() {
     let stderr = host.stderr_when(|s| s.contains(&format!("{PLANT}-end")));
     assert!(stderr.contains(&format!("{PLANT}-end")), "the closing marker is missing");
     let stdout = host.stdout_when(|_| true);
+    let traces = traces_of(CANARY);
+    // The file backend holds the base64 form, so that trace is one a leak would leave.
+    let kept = std::fs::read_to_string(secrets.path().join("secrets.json")).expect("the secrets file");
+    assert!(kept.contains(&traces[2]), "the backend keeps the value in another form");
     for (name, text) in [("stderr", &stderr), ("stdout", &stdout)] {
-        let hit: Vec<&str> = text.lines().filter(|l| l.contains(CANARY)).take(3).collect();
-        assert!(hit.is_empty(), "the value reached {name}: {hit:?}");
+        let hit: Vec<&str> = text.lines().filter(|l| traces.iter().any(|t| l.contains(t))).take(3).collect();
+        assert!(hit.is_empty(), "a part of the value reached {name}: {hit:?}");
     }
 }

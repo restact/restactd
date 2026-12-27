@@ -462,6 +462,103 @@ fn if_match_is_judged_after_the_write_it_met() {
     assert!(r.vault.versions(NAME).is_empty() && record(&r, NAME).is_empty(), "and nothing was created");
 }
 
+// ---- what the backend is asked ---------------------------------------------------------------------
+
+/// U+0000, a line break and other scripts are parts of a value like any other.
+#[tokio::test]
+async fn the_backend_gets_the_bytes_of_the_value() {
+    let r = rig();
+    for value in ["a\0b", "\0", "", " lead and trail \r\n", "\"quoted\\\"", "é ß 鍵 🔑"] {
+        stored(&r, NAME, value).await;
+        assert_eq!(r.vault.value(NAME, &version(&r, NAME)), Some(value.as_bytes().to_vec()), "{value:?}");
+        assert_agree(&r, NAME, value);
+    }
+}
+
+/// The refusals of a stored secret; `creation_rules_tests` has those of a free name, each without a backend write.
+#[tokio::test]
+async fn a_refused_write_or_delete_never_calls_the_backend() {
+    let r = rig();
+    stored(&r, NAME, "one").await;
+    let shared = json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}});
+    assert_eq!(send(&r, secret_req(NAME, shared)).await.status, StatusCode::OK);
+    let (before, calls) = (record(&r, NAME), |r: &Rig| r.vault.calls("put") + r.vault.calls("delete"));
+    let asked = calls(&r);
+    let turn = || secret_req(NAME, json!({"value": "two"}));
+    for (what, request, want) in [
+        ("a reader's PUT", turn().by("bob"), StatusCode::FORBIDDEN),
+        ("a reader's DELETE", delete(NAME).by("bob"), StatusCode::FORBIDDEN),
+        ("a stranger's DELETE", delete(NAME).by("carol"), StatusCode::NOT_FOUND),
+        ("a stale PUT", turn().header("if-match", "\"stale\""), StatusCode::PRECONDITION_FAILED),
+        ("a PUT for a free name", turn().header("if-none-match", "*"), StatusCode::PRECONDITION_FAILED),
+        ("a stale DELETE", delete(NAME).header("if-match", "\"stale\""), StatusCode::PRECONDITION_FAILED),
+    ] {
+        let res = send(&r, request).await;
+        assert_eq!(res.status, want, "{what}: {}", res.text);
+        assert_eq!(calls(&r), asked, "{what} called the backend");
+        assert_eq!(record(&r, NAME), before, "{what} changed the record");
+    }
+    assert_eq!(send(&r, turn()).await.status, StatusCode::OK, "control: the owner's PUT");
+    assert!(calls(&r) > asked, "control: it reached the backend");
+}
+
+/// A record whose `$policy` cannot be read decides nothing: `503`, for the owner too, and the backend is not asked.
+#[tokio::test]
+async fn a_policy_that_does_not_parse_is_unavailable_and_never_a_decision() {
+    let r = rig();
+    stored(&r, NAME, "one").await;
+    let mut broken = record(&r, NAME);
+    broken.insert("$policy".into(), "not a policy".into());
+    r.store.put_attrs(&record_key(NAME), &broken).unwrap();
+    let asked = r.vault.calls("put") + r.vault.calls("delete");
+    let mut policy = get(NAME);
+    policy.query = "?meta=policy";
+    let mut access = get(NAME);
+    access.query = "?meta=access";
+    let open = json!({"$policy": {"read": ["owner"]}});
+    for (what, request) in [
+        ("PUT of a value", secret_req(NAME, json!({"value": "two"}))),
+        ("PUT of a policy", secret_req(NAME, open)),
+        ("DELETE", delete(NAME)),
+        ("GET", get(NAME)),
+        ("?meta=policy", policy),
+        ("?meta=access", access),
+    ] {
+        let res = send(&r, request).await;
+        assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{what}: {}", res.text);
+        assert_eq!(record(&r, NAME), broken, "{what} changed the record");
+    }
+    assert_eq!(r.vault.calls("put") + r.vault.calls("delete"), asked, "the backend was asked");
+}
+
+/// Once the request's time is over, nothing is sent to the backend.
+#[test]
+fn a_write_past_the_requests_deadline_is_not_sent_to_the_backend() {
+    use crate::wasm_exec::secret_records::SecretWrite;
+    let r = rig();
+    store_secret(&r.exec, "alice", NAME, "one", &[]).unwrap();
+    let before = record(&r, NAME);
+    let (alice, pre) = (who("alice"), crate::Preconditions::default());
+    let write = SecretWrite { value: Some(zeroize::Zeroizing::new(b"two".to_vec())), ..Default::default() };
+    let asked = r.vault.calls("put") + r.vault.calls("delete");
+    let secrets = r.exec.secrets();
+    let origin = crate::ancestry_guard::CreateOrigin::REQUEST;
+    crate::wasm_exec::with_request_deadline(Some(std::time::Instant::now()), || {
+        for name in [NAME, "ws/new"] {
+            let put = secrets.secret_put(name, &alice, &write, &pre, origin);
+            assert!(matches!(put, Err(crate::InvokeError::Timeout)), "PUT {name}: {:?}", put.err());
+        }
+        let gone = secrets.secret_delete(NAME, &alice, &pre);
+        assert!(matches!(gone, Err(crate::InvokeError::Timeout)), "DELETE: {gone:?}");
+    });
+    assert_eq!(r.vault.calls("put") + r.vault.calls("delete"), asked, "the backend was asked");
+    assert_eq!(record(&r, NAME), before);
+    assert!(record(&r, "ws/new").is_empty());
+    let soon = std::time::Instant::now() + Duration::from_secs(60);
+    let put = || secrets.secret_put(NAME, &alice, &write, &pre, origin);
+    assert!(crate::wasm_exec::with_request_deadline(Some(soon), put).is_ok(), "control: in time");
+}
+
 // ---- counting, reown, audit and the planted value -------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -482,6 +579,15 @@ async fn a_secret_counts_towards_its_owners_object_quota_on_every_store() {
     }
 }
 
+/// Whether `text` quotes the beginning or the end of [`CANARY`], or its base64 form as the backends keep it.
+fn holds_a_trace(text: &str) -> bool {
+    use base64::Engine as _;
+    let coded = base64::engine::general_purpose::STANDARD.encode(CANARY);
+    let middle = coded.len() / 2;
+    [&CANARY[..10], &CANARY[CANARY.len() - 10..], &coded[middle - 5..middle + 5]].iter().any(|t| text.contains(t))
+}
+
+/// What `f` recorded: every event with its fields, and every span with its own.
 fn captured<T>(f: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
     use tracing_subscriber::layer::SubscriberExt as _;
     crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
@@ -491,7 +597,9 @@ fn captured<T>(f: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
         tracing::callsite::rebuild_interest_cache();
         rt.block_on(f)
     });
-    (out, layer.events().iter().map(|e| format!("{} {:?}", e.target, e.fields)).collect())
+    let mut seen: Vec<String> = layer.events().iter().map(|e| format!("{} {:?}", e.target, e.fields)).collect();
+    seen.extend(layer.spans().iter().map(|s| format!("span {} {:?}", s.name, s.fields)));
+    (out, seen)
 }
 
 #[test]
@@ -526,13 +634,15 @@ fn every_request_writes_one_audit_line_with_its_operation_and_outcome() {
         for part in [op, caller, outcome].iter().filter(|p| !p.is_empty()) {
             assert!(lines[0].contains(part.as_str()), "case {i}: no {part:?} in {}", lines[0]);
         }
-        let length = format!("{}", CANARY.len());
-        assert!(!events.iter().any(|e| e.contains(CANARY)), "case {i} logs the value: {events:#?}");
-        assert!(!lines[0].contains(&length), "case {i} logs the value's length: {}", lines[0]);
+        assert!(!events.iter().any(|e| holds_a_trace(e)), "case {i} logs a part of the value: {events:#?}");
+        // Without the time, whose digits can be any.
+        let (line, _) = lines[0].split_once(" ts=").expect("the line ends in the time");
+        assert!(!line.contains(&CANARY.len().to_string()), "case {i} logs the value's length: {line}");
     }
 }
 
-/// A value sent in any request, accepted or refused, is in no answer, no log event, no bus event and no stored record.
+/// No part of a value sent in any request, accepted or refused, and no coded form of it is in an answer, a log event, a span,
+/// a bus event or a stored record.
 #[test]
 fn a_planted_value_is_in_no_answer_log_event_or_record() {
     for b in backends() {
@@ -573,29 +683,29 @@ fn a_planted_value_is_in_no_answer_log_event_or_record() {
             for (i, request) in requests.iter().cloned().enumerate() {
                 let (res, events) = captured(send(&r, request));
                 let what = format!("{} request {i} (failing backend: {failing}): {}", b.name, res.status);
-                assert!(!res.text.contains(CANARY), "{what}: the answer has it: {}", res.text);
-                assert!(!format!("{:?}", res.headers).contains(CANARY), "{what}: a header has it");
-                assert!(!events.iter().any(|e| e.contains(CANARY)), "{what}: a log event has it: {events:#?}");
+                assert!(!holds_a_trace(&res.text), "{what}: the answer has it: {}", res.text);
+                assert!(!holds_a_trace(&format!("{:?}", res.headers)), "{what}: a header has it");
+                assert!(!events.iter().any(|e| holds_a_trace(e)), "{what}: a log event or a span has it: {events:#?}");
             }
         }
         r.vault.heal();
         let kept = record(&r, &name);
-        assert!(!kept.is_empty() && !format!("{kept:?}").contains(CANARY), "{}: {kept:?}", b.name);
+        assert!(!kept.is_empty() && !holds_a_trace(&format!("{kept:?}")), "{}: {kept:?}", b.name);
         let (sent, missed) = r.exec.event_bus().replay(&name, 0, usize::MAX, usize::MAX);
         assert!(sent.is_empty() && !missed, "{}: a secret has no events", b.name);
         if let Some(dir) = b.dir() {
-            assert_eq!(files_holding(dir, CANARY), Vec::<std::path::PathBuf>::new(), "{}", b.name);
+            assert_eq!(files_with_a_trace(dir), Vec::<std::path::PathBuf>::new(), "{}", b.name);
         }
     }
 }
 
-fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+fn files_with_a_trace(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
         let path = entry.path();
         if path.is_dir() {
-            found.extend(files_holding(&path, needle));
-        } else if std::fs::read(&path).unwrap().windows(needle.len()).any(|w| w == needle.as_bytes()) {
+            found.extend(files_with_a_trace(&path));
+        } else if holds_a_trace(&String::from_utf8_lossy(&std::fs::read(&path).unwrap())) {
             found.push(path);
         }
     }

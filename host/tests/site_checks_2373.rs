@@ -762,7 +762,7 @@ fn js_runner() -> Option<String> {
     None
 }
 
-/// A host with authentication, the script tier, MCP and a secrets mount.
+/// A host with authentication, the script tier, MCP and secrets.
 fn site(dir: &Path, case: &str, isolated: bool, runner: &str, extra: &[(&str, &str)]) -> (KillOnDrop, u16) {
     let secrets = dir.join("secrets.json");
     std::fs::write(&secrets, b"{}").unwrap();
@@ -777,7 +777,6 @@ fn site(dir: &Path, case: &str, isolated: bool, runner: &str, extra: &[(&str, &s
         ("RESTACT_JS_RUNNER_WASM", runner),
         ("RESTACT_MCP", "1"),
         ("RESTACT_SECRETS_URL", url.as_str()),
-        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
     ];
     env.extend_from_slice(extra);
     serving(dir, case, isolated, &env)
@@ -785,12 +784,9 @@ fn site(dir: &Path, case: &str, isolated: bool, runner: &str, extra: &[(&str, &s
 
 /// A verb whose delivery must carry a GitHub signature made with the webhook key.
 fn webhook_verb(port: u16, route: &str, name: &str, source: &str) {
-    let slot = format!("/act/ws/1/secrets/{name}");
-    let verifiers = json!([{"route": route, "owner": "alice"}]).to_string();
-    let r = as_user(port, "alice", "PUT", &slot, &[], &json!({"verifiers": verifiers}).to_string());
-    assert!(r.status < 300, "the secret slot: {}", r.status);
-    let r = as_user(port, "alice", "POST", &format!("{slot}:seal"), &[], &json!({"value": WEBHOOK_KEY}).to_string());
-    assert!(r.status < 300, "seal: {}", r.status);
+    let secret = json!({"value": WEBHOOK_KEY, "verifiers": [{"route": route, "owner": "alice"}]}).to_string();
+    let r = as_user(port, "alice", "PUT", &format!("/secrets/ws/1/secrets/{name}"), &[], &secret);
+    assert_eq!(r.status, 201, "the webhook key: {}", r.body_text());
     let query =
         format!("kind=action&http=true&request_headers=x-github-event&verify=github&verify_secret=ws/1/secrets/{name}");
     deploy(port, route, &query, source);
