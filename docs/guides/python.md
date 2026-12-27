@@ -1,15 +1,20 @@
 # Write verbs in Python
 
-Upload a Python file and call it over HTTP. The host does not compile it: it stores the source and runs it with monty, a Python interpreter written in Rust, inside the same sandbox and limits as every other verb.
+Upload a Python file and call it over HTTP. The host stores the source and
+runs it with monty, a Python interpreter written in Rust. Your script runs
+in the same sandbox and under the same limits as other verbs.
 
-monty runs a subset of Python. This guide shows the working path first, then lists exactly what the subset includes and leaves out. For the cross-language reference, see the [authoring reference](../authoring-verbs.md).
+monty supports a subset of Python. Before porting an existing script, check
+the supported syntax and modules below. For details across languages, see
+the [authoring reference](../authoring-verbs.md).
 
 ## Prerequisites
 
 - A running restactd with the Python tier enabled. [Install](../start/install.md) shows how to build the runner; a host without it answers `415` to a Python upload.
 - `curl`. Commands use `localhost:8080`, and `-g` keeps curl from treating `{id}` as a glob.
 
-Check that the host accepts Python:
+Check discovery for the Python media type, text/x-python. The other languages
+listed depend on which runners the host has installed.
 
 ```sh
 curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":\[[^]]*\]'
@@ -50,7 +55,14 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
    {"greeting":"Hello, Ada!","length":3}
    ```
 
-What just happened: the return value is turned into a response body. A `str` passes through unchanged, so a verb that returns text deploys with `produces=text/plain` (a script verb answers `application/json` unless it declares another type). `bytes` pass through as bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). `None` is an empty body, and a `dict` with `str` keys, a `list`, a number or a `bool` is serialized as JSON.
+The runner turns the return value into the response body.
+
+- A `str` passes through unchanged. For plain text, set `produces=text/plain`
+  at deploy time because the default for scripts is `application/json`.
+- `bytes` pass through unchanged too. Set `produces` to the appropriate media
+  type, or use `application/octet-stream` for arbitrary bytes.
+- `None` gives an empty body. The runner serializes a `dict` with `str` keys,
+  a `list`, a number or a `bool` as JSON.
 
 Other values are this runner's own choice, so do not count on another host to treat them the same way. Most come back tagged, at any depth:
 
@@ -83,7 +95,8 @@ curl -gX POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i):
 
 ## What the Python subset supports
 
-Input and output are text. The interpreter version string is `3.14.0 (Monty)`.
+The entry point receives text and can return text, bytes or structured data.
+The interpreter version string is `3.14.0 (Monty)`.
 
 These work:
 
@@ -147,9 +160,15 @@ curl localhost:8080/act/guests/g1
 {"visits":2}
 ```
 
-Property values are typed. `obj.get` returns `None` when the property is absent or the caller may not read it. A `kind=function` verb may read but not write; a write is refused with `403` and `forbidden-side-effect`.
+On the first visit, the list of properties is empty because it shows only
+committed data. The new visit count commits when the action succeeds and
+appears in the list on the second visit.
 
-**Typed values.** A property holds a string or a JSON value, and the runner maps them at the boundary:
+`obj.get` returns `None` if the property is missing or the caller can’t read
+it. If you deploy with `kind=function`, a write fails with `403` and
+`forbidden-side-effect`.
+
+The runner stores each property as text or JSON.
 
 | Python | Stored as | Read back as |
 |---|---|---|
@@ -196,9 +215,18 @@ The host clamps `limit` to a per-call maximum. See [Store and query object data]
 
 ### What a read sees after a write
 
-`obj.get` and `obj.get_at` see what this call has already written. `obj.query`, `obj.shape` and `obj.shape_at` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, an object your write would create has no row, and an object whose delete is still held keeps its row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
+`obj.get` and `obj.get_at` see writes from the current call. `obj.query`,
+`obj.shape` and `obj.shape_at` see only committed data. Until a write commits,
+a query still filters and sorts on the old value. New objects don’t appear
+yet, and objects marked for deletion still do. This keeps page order and
+cursors independent of pending writes. Use `get` to read back a pending change.
 
-On the bound object, `set`, `remove`, `delete` and `remove_bytes` are held until the call succeeds. `set_at`, `remove_at`, `delete_at` and `remove_bytes_at` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
+On the bound object, the host holds `set`, `remove`, `delete` and `remove_bytes`
+until the call succeeds. On another object, `set_at`, `remove_at`, `delete_at`
+and `remove_bytes_at` normally commit immediately, so a later `query` can see
+them. With `atomic-invocation` or an HTTP verb, the host holds those writes too.
+
+Save this action as close.py to see how the two reads differ.
 
 ```python
 def invoke(input):
@@ -268,11 +296,29 @@ def invoke(input):
 
 `caller.actor()` is the string `delegated` when the request runs under a delegated token (the actor's id on a host that discloses real identities), else `None`. `caller.invoker()` is the principal on whose behalf the whole call tree runs. It ends the verb with `403` unless the verb was deployed with `?invoker=1`, so the example leaves it out; see [Who started the call](../authoring-verbs.md#who-started-the-call).
 
-On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"kind":"pairwise","actor":null}`. With a bearer token, the subject is an opaque pairwise identifier by default (`caller.subject_kind()` is `"pairwise"`, or `"real"` on a host that discloses) and `caller.claim()` returns `None` except for operator-listed names. To record the real subject, call `obj.set_subject(name)` or `obj.set_subject_at(path, name)`; the caller's token needs the `identity:disclose` scope on a pairwise host. An older runner lacks `subject_kind`, `set_subject` and `set_subject_at`; rebuild it with `scripts/build-py-runner.sh`. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
+Without authentication, a call returns
+`{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"kind":"pairwise","actor":null}`.
+With a bearer token, the subject defaults to an opaque pairwise identifier.
+`caller.subject_kind()` returns `"pairwise"`, or `"real"` on a host that
+discloses identities. `caller.claim()` returns `None` except for names the
+operator lists.
+
+To record the real subject, call `obj.set_subject(name)` or
+`obj.set_subject_at(path, name)`. On a pairwise host, callers outside the
+verb owner’s chain need the `identity:disclose` scope. If your runner lacks
+`subject_kind`, `set_subject` or `set_subject_at`, rebuild it with
+`scripts/build-py-runner.sh`.
+
+[Add authentication](authentication.md) covers token setup.
+[Identity and authority](../concepts/identity-and-authority.md) explains when
+a verb runs as the caller and when it runs as the owner.
 
 ## Call another verb
 
-`compose(verb, input)` runs another verb and returns its output as a string. List every verb you call in `calls=` at deploy time:
+`compose(verb, input)` runs another verb and returns its output as a string.
+List every verb you call in `calls=` at deploy time. Before you try this example,
+deploy the shout function from the JavaScript guide linked below, then save
+this action as loud.py.
 
 ```python
 def invoke(input):
@@ -315,7 +361,7 @@ def invoke(input):
 {"code":"not-declared"}
 ```
 
-One refusal ends the call even when you catch it: a write that a [declared property's](../authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call) `acl` or `final` refuses. The caller gets that refusal, and the writes the call still held are dropped.
+If a [declared property’s](../authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call) `acl` or `final` rule blocks a write, catching the exception won’t save the call. The host returns the refusal and discards any pending writes.
 
 Rethrow what you do not handle: an uncaught host error reaches the caller with its original status (`403` for `forbidden`), while a replacement exception keeps the code only if its message carries the tag, and otherwise becomes a generic `script-error`. A tag you write yourself cannot claim a code only the host may raise, such as `quota` or `unauthorized`: that is answered `422` `invalid-input`, unless the host itself raised that code earlier in the same request. A tag you write with `script-error`, the code of an uncaught exception, is answered `422` `invalid-input` too. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 

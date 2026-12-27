@@ -1,6 +1,8 @@
 # Schedules and subscriptions
 
-A schedule runs an action verb at a fixed interval. A subscription runs an action verb whenever an object publishes an event. Both are registered over HTTP as resources, so you create, list and delete them with the same requests you use for everything else.
+Use a schedule to run an action at a fixed interval, or a subscription to
+run it when an object publishes an event. You can create, list and delete
+both over HTTP. The examples use the same counter for both triggers.
 
 ## Prerequisites
 
@@ -44,7 +46,8 @@ location: /act/schedules/sch-0-AdKFRNknAN1IU5xghK6QBA
 {"createdAt":1792341560,"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","intervalSeconds":10,"kind":"schedule","nextFireAt":1792341570,"owner":"anonymous","target":"heartbeat:tick"}
 ```
 
-Wait half a minute and read the counter:
+Save the schedule ID from the response. Wait about 30 seconds, then read
+the counter. The exact count depends on how many intervals have elapsed.
 
 ```sh
 curl http://localhost:8080/act/heartbeat
@@ -78,7 +81,12 @@ Registration is validated up front:
 
 ## 3. Register a subscription
 
-A subscription binds a topic, which is an object path, to an action. Any change to that object fires the action.
+If the schedule is still running, delete it using the ID from step 2 so
+only the subscription increments the counter. Read the counter once more
+for a starting value.
+
+A subscription connects a topic (an object path) to an action. Create the
+widget first, then subscribe to changes on its path.
 
 ```sh
 curl -X PUT -H 'Content-Type: application/json' -d '{"color":"red"}' http://localhost:8080/act/widget/7
@@ -99,7 +107,14 @@ curl -X PUT -H 'Content-Type: application/json' -d '{"color":"teal"}' http://loc
 curl http://localhost:8080/act/heartbeat
 ```
 
-The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it. A `503` with no `Retry-After` leaves the outcome unknown: list your subscriptions before repeating it, after the same wait with PostgreSQL.
+Once the action runs, the count goes up by one. If you still see the old
+value, read the counter again. The topic must exist and be readable by the
+person registering. A missing or unreadable topic returns `404` in either case.
+
+If the host is busy with reads, registration can return `503` with
+`Retry-After: 1`. Nothing was registered, so retry after the delay. A `503`
+without `Retry-After` leaves the outcome unknown. List your subscriptions
+before retrying, after the same wait with PostgreSQL.
 
 ## What the action receives
 
@@ -195,7 +210,11 @@ guide before you turn authentication on.
 
 ## Restarts
 
-Registrations are stored with your data, so they survive a restart. A restarted host resumes each schedule from its last recorded firing. If one or more intervals were missed while the host was down, it fires once to catch up and then returns to the normal rhythm; it does not replay every missed interval.
+To keep registrations across restarts, use a persistent store. The default
+in-memory store loses registrations when you stop the server. With persistent
+data, the host resumes each schedule from its last recorded run. If it missed
+several intervals while offline, it runs the action once to catch up and then
+resumes the normal interval.
 
 To check it, register the 10-second schedule above, stop the host for about 35 seconds, and start it again over the same data directory. The counter goes up by one after the restart, not by three.
 

@@ -92,7 +92,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 - Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms; so does one listing page, which then ends early with a `nextPageToken`, and one event); oversize prepared input = `413`.
 - Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
 - `site_check_time_ms`: extra ms for checks, 0 (default) to 30,000, more refuses to start. Added to the 2,000 ms of a stored read and of a listing page (once per page); a call's checks may run that long past the verb's wall, never past a calling verb's wall or the request deadline. The save after an accepted action or HTTP answer may use it; guests, `prepare`, events and the lifecycle hooks that save fires get none. A waiting call keeps its wasm permit and slot longer, a listing its blocking-read permit. Event checks hold at most half of those permits.
-- Refuses to start under `RESTACT_ISOLATION=process`.
+- Under `RESTACT_ISOLATION=process` every hook runs in the server process and the worker waits for each verdict. A hook still running when the worker's time is up ends the call `504` and keeps its permit and slot until it returns; one that aborts or overflows its stack ends the server. `main` runs in every worker with the allowlisted environment: open a hook's connections on first use.
 
 ## Native verbs
 
@@ -111,11 +111,15 @@ Policy::default_for(owner: &str) -> Policy   // read=public, execute=public, wri
 ```
 
 `NativeHandler` is `Arc<dyn Fn(&mut NativeCtx) -> Result<Vec<u8>, InvocationError> + Send + Sync>`.
-Return the response bytes; an `Err(InvocationError { code, message })` maps to an HTTP status +
-RFC 9457 problem (`not-found` → 404; an unrecognized code → 422). `quota`, `timeout`, `object-binding` and `request-in-flight` are the
-exception: only the host's own quota, deadline, object-binding and idempotency checks raise them, so a native that returns one gets
-`422` `invalid-input` naming it unless the host raised it in the same request (a composed call's, or the commit's). For a busy or slow upstream,
-return `unavailable` (503).
+Return the response bytes on success. An `Err(InvocationError { code, message })`
+becomes an RFC 9457 problem response. For example, `not-found` gives HTTP 404
+and an unrecognized code gives 422.
+
+A native handler can pass along `quota`, `timeout`, `object-binding`,
+`request-in-flight`, `trap` or `script-error` only if the host raised that
+code in the same request, including a nested call or a commit. Otherwise
+the host returns `422` `invalid-input` and names the rejected code. For a busy
+or slow upstream service, return `unavailable` (503).
 
 ### NativeCtx methods
 
@@ -173,9 +177,15 @@ unrouted path answers the host's one 404.
 
 ## Enablers (mostly ADR-0053)
 
-- **Query primitive** — the foundation of any collection (timeline, outbox, leaderboard).
-  Native-only by design (no wire feature token); uploaded verbs reach it by composing a
-  native query verb you expose. Indexed SQL on PostgreSQL, scan on Mem/Fs.
+- **Collection queries.** Native verbs call `NativeCtx::query`. When discovery lists
+  `verb-object-query`, uploaded verbs with the `object` grant can call `object.query`
+  directly (`obj.query` in JavaScript and Python). A verb with permission to
+  compose can also call a native query verb you expose. Each page includes
+  only data the verb may read. The separate `object-query` token covers
+  filtering and field selection on `GET /act`.
+  PostgreSQL supports indexed queries. The memory and filesystem stores
+  can resume a path-ordered query at its cursor. Ordering by a property
+  requires them to scan the prefix on each page.
 - **Binary / media values** — a property value can be a content-addressed blob; the
   canonical pattern is a read-time transform (`avatar:get` reads bytes, transforms, returns
   new bytes — no second stored copy, no write capability).

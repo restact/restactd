@@ -40,23 +40,86 @@ sources:
 
 # Execution engine: one wasip2 component path for every verb
 
-Every uploaded verb is a **wasip2 component**. `host/src/wasm_exec.rs` binds ONE superset WIT world
-with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm-http-handler`, `path: "wit"`, the packaged copy at `host/wit/`); Wasmtime
-only links the imports a component actually declares, so deny-by-default falls out of the linker
-for free. The WIT contract lives in `wit/` (`make check-host-wit` keeps `host/wit/` identical to it) and holds the `rest-act:plugin@0.1.0` package, which is not frozen until outside adoption (changes need a
-maintainer's approval; ADR-0116): `wit/world.wit` the two worlds, `wit/types.wit`, `wit/host.wit` and `wit/compose.wit` their interfaces, and each
-later capability additively in its own file (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`, `wit/http.wit`).
+Every uploaded verb runs through a **wasip2 component**. In `host/src/wasm_exec.rs` the host
+binds a single superset WIT world with `wasmtime::component::bindgen!`
+(`plugin-object-compose-event-llm-http-handler`, `path: "wit"`, the packaged copy at `host/wit/`).
+Wasmtime links only the imports each component declares, so undeclared interfaces are unavailable
+by default.
 
-The engine's entry points are `invoke_core` (the single route-resolution step, `resolve_route_def`,
-which answers `verb-not-deployed` when no verb is deployed at the route, then `invoke_core_resolved`,
-then a per-frame rewrite: an error from a verb that ran is never `verb-not-deployed`, it is answered
-`not-found`, and a host-reserved code a verb may not raise survives only if the host minted it in this tree, else it is `invalid-input` naming the code; ADR-0147), `invoke_core_resolved` (execute-policy check against the real caller, the required-features refusal (`501 unsupported-feature` for a verb requiring a token the server does not advertise, from the set the host gives the executor), the lent-authority reach check (a lent frame refuses a non-switching, non-native verb whose owner is neither the lender nor the owner pinned for the edge, from `DeploymentRecord.call_owners` or `RegistrationRecord.target_owner`, ADR-0197) and the writer check after it (a frame below a switch, a hook's root or a firing refuses a non-native verb whose code its owner did not write with full authority, ADR-0196), the `runs_as=owner`
-switch AFTER those checks (a scoped tree, ADR-0187, is refused first at the head of that branch when the verb's owner is not the scoping caller: `forbidden`, decided from the record before the delegation stamp is read), limits, then dispatch — component or native) and `run_tree`
-(one composition tree under one shared fuel budget, and the tree's record of the codes the host minted: `TreeScope` makes it the thread's current record so `ie` can note every error the host hands a guest under a code a verb may not raise, and the root judges its result against it). A root (a request or a lifecycle hook) enters `run_tree` with the definition it resolved and checked, and `run_tree` calls `invoke_core_resolved` with it, so a root's run never re-resolves its route; only composed sub-invocations resolve through `invoke_core`. `build_linker` wraps `compose.invoke` by hand
-rather than through bindgen so the host can read the calling frame's live fuel and boundary-debit the
-shared pool at each compose call (C3, ADR-0022). It also shadows the two `monotonic-clock` subscribe functions so a wait on a WASI clock is cut to the frame's wall-clock deadline: time a verb spends sleeping or waiting on a WASI clock counts against its wall-clock limit. The wall-clock deadline is one instant for the whole composition tree, created by `run_tree` from the root verb's limit (a tree started inside another, a lifecycle hook fired by a write in that tree, is also capped by that tree's deadline: `DeadlineScope` makes the deadline the thread's current one, as `TreeScope` does for the record) and started when the root frame is armed (so a wasm root's compile and snapshot load don't spend it, and under process isolation, where the root frame is armed inside the worker, neither does worker start-up; the parent kills a worker that runs past `RESTACT_WORKER_TIMEOUT_MS`, counted from when it has its request), carried in `HostState`: each frame arms the lesser of its own limit and what remains, and a frame that would start after it returns a timeout. Epoch interruption only fires inside guest code, so `instantiate_and_call` also judges a frame at return: an `Ok` or a guest error that arrives past the frame's armed deadline (its own limit or the tree's remainder, whichever armed) becomes a timeout before the frame's buffered writes commit, while a trap or a limit, a script runner's included, keeps its own code. A native frame arms its wall the same way, through the same helper (`frame_deadline_ticks`), and `invoke_native` judges it the same way at return: a call that reaches the store, the bus, another verb or outside work (`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `delete`, `delete_at`, `publish`, `compose`, `block_on`) and starts past the wall is refused with `timeout` while the bound writes only fill the buffer, and any return past the wall, success or error, or after a refusal is a timeout before the commit, and the answer goes out when the handler returns, since native code cannot be stopped. `clocks.rs` also caps a `wasi:random` call, `instantiate_and_call` caps the live component handles per verb store, and the linker shadows `wasi:io/streams` `write`, `check-write`, `blocking-write-and-flush`, the zero-fill and splice forms, and `wasi:io/poll.poll` so the guest's list length is checked before it is lifted into host memory. Those caps and the table-element cap are the `RESTACT_WASI_MAX_*` and `RESTACT_WASM_MAX_TABLE_ELEMENTS` settings (`wasi_limits.rs`, defaults 64 KiB, 10,000, 10,000, 64 KiB, 4096 bytes and 100,000), parsed once at boot into `ExecCtx` and handed to each isolation worker by its parent. `HostState` is the per-store state carrying the
-principal, the frame's verb kind and the per-invocation object buffer; `ExecCtx` is the shared,
-cheap-to-clone context (engine, linker, `InstancePre` cache keyed by content hash, registry).
+The WIT contract lives in `wit/`. The `make check-host-wit` check keeps `host/wit/` identical
+to it. The `rest-act:plugin@0.1.0` package remains unfrozen until outside adoption. Changes
+require a maintainer's approval (ADR-0116). The two worlds in `wit/world.wit` use the interfaces
+in `wit/types.wit`, `wit/host.wit` and `wit/compose.wit`. Each additional capability has its
+own file (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`, `wit/http.wit`).
+
+**Route resolution and dispatch.** The engine has three entry points.
+
+- `invoke_core` resolves the route once through `resolve_route_def`. If the route has no
+  deployed verb, it returns `verb-not-deployed`. Otherwise it calls `invoke_core_resolved`
+  and checks the error on return from each frame. A verb that ran cannot return
+  `verb-not-deployed` to the caller. That error becomes `not-found`. A reserved error code
+  a verb may not raise survives only if the host issued it in this call tree. Otherwise
+  the result is `invalid-input` naming the code (ADR-0147).
+- `invoke_core_resolved` checks the real caller's execute permission, then the features the
+  verb requires. If the server's advertised set passed to the executor lacks a required
+  token, the host returns `501 unsupported-feature`. For lent authority, it checks the
+  owner first. A non-switching, non-native verb must belong to the lender or to the owner
+  pinned for the call edge in `DeploymentRecord.call_owners` or `RegistrationRecord.target_owner`
+  (ADR-0197). Next it checks the writer. Below an authority switch, below a hook's root or
+  in a firing, the host refuses a non-native verb whose owner did not write the current
+  code with full authority (ADR-0196). Only then can `runs_as=owner` switch the principal.
+  For a scoped tree (ADR-0187), the host first checks the owner in the record. If the owner
+  differs from the scoping caller, it returns `forbidden` before reading the delegation
+  stamp. The engine then applies limits and dispatches to a component or native verb.
+- `run_tree` manages a composition tree's shared fuel budget and records the codes the host
+  issued. `TreeScope` makes that record current on the thread. Each time the host gives a
+  guest an error code a verb may not raise, `ie` records it. The root checks its result
+  against that record.
+
+A root request or lifecycle hook enters `run_tree` with a definition it has already resolved
+and checked. `run_tree` passes that definition directly to `invoke_core_resolved`. Only
+composed calls resolve through `invoke_core`.
+
+**Fuel and deadlines.** `build_linker` wraps `compose.invoke` by hand, outside bindgen, so the host
+can read the calling frame's live fuel and debit the shared pool at each call boundary (C3, ADR-0022).
+It also overrides both `monotonic-clock` subscribe functions to stop a WASI clock wait at
+the frame's deadline. Sleeping and waiting count toward the wall-clock limit.
+
+The whole tree shares one deadline. `run_tree` sets it from the root verb's limit when the
+root frame is armed. A tree started inside another, such as a lifecycle hook fired by a write,
+also inherits the outer deadline as a cap. `DeadlineScope` makes the deadline current on the
+thread, just as `TreeScope` does for the error record.
+
+Compilation and snapshot loading for a Wasm root happen before the deadline starts. Under
+process isolation, the root frame is armed inside the worker, so worker startup is excluded
+too. The parent separately kills a worker that exceeds `RESTACT_WORKER_TIMEOUT_MS`, measured
+from when the worker has its request. The tree deadline travels in `HostState`. Each frame
+uses the shorter of its own limit and the remaining time. A frame that would start past the
+deadline returns a timeout.
+
+Epoch interruption works only inside guest code, so `instantiate_and_call` also checks the
+frame on return. A late `Ok` or guest error becomes a timeout before buffered writes commit.
+A trap or limit keeps its own code, including a script runner's trap or limit.
+
+Native frames use the same deadline helper (`frame_deadline_ticks`). The return check in
+`invoke_native` also runs before commit. A call to the store, bus, another verb or outside work
+(`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `delete`, `delete_at`, `publish`, `compose`,
+`block_on`) that starts past the deadline gets `timeout`. Bound writes only fill the buffer.
+Any return past the deadline or after a refusal becomes a timeout, even if the handler
+returned an error. The host cannot stop native code, so the reply waits for the handler
+to return.
+
+**Other resource limits.** `clocks.rs` caps a `wasi:random` call. `instantiate_and_call` limits
+live component handles per verb store. The linker overrides `wasi:io/streams` `write`,
+`check-write`, `blocking-write-and-flush`, the zero-fill and splice forms, and `wasi:io/poll.poll`
+to check the guest's list length before lifting it into host memory. The settings for these
+limits and the table-element cap are `RESTACT_WASI_MAX_*` and `RESTACT_WASM_MAX_TABLE_ELEMENTS`
+(`wasi_limits.rs`, defaults 64 KiB, 10,000, 10,000, 64 KiB, 4096 bytes and 100,000). At startup
+the parent parses them once into `ExecCtx` and passes them to each isolation worker.
+
+`HostState` holds the principal, verb kind and per-invocation object buffer for one store.
+`ExecCtx` is the shared context. It is cheap to clone and contains the engine, linker,
+`InstancePre` cache keyed by content hash and registry.
 
 **What the runtime says about a failure is kept apart from the answer** (ADR-0214, `host/src/failure.rs`). A trap or an uncaught script exception becomes a `Failure`: the kind, the message and position, the failed verb's route and code hash, its owner and whether it ran on lent authority. Every caller's `detail`, a calling verb's included, is a fixed sentence; the runtime's text goes to `restact_failure`, which the HTTP surface adds only for a credential that may replace that code, and to the host's log when a hook or a firing failed.
 

@@ -54,7 +54,8 @@ stripe files.
   `FsStore::open`, so the lock is held before the first write. Each offline command (`checkpoint`
   on its offline path, `restore`, and `reown`, [ADR-0131](0131-offline-reown.md)) holds it while it works.
 - The process-isolation worker, an in-memory host, a PostgreSQL host (ADR-0050's advisory locks
-  cover its nodes) and `restactd audit ancestry` (ADR-0124 D1) take no lock.
+  cover its nodes), `restactd audit ancestry` (ADR-0124 D1) and `restactd subject` (ADR-0225), which writes only
+  `refused-subjects.json` under a lock of its own, take no lock.
 - Under `RESTACT_ISOLATION=process`, a non-directory standing in `locks` (the create fails with
   `AlreadyExists` or `NotADirectory`) exits through the coordinator's own fatal pair (ADR-0072), in
   its words. Any other failure to create `locks`, such as a permissions error, is the
@@ -175,7 +176,8 @@ names is present.
 
 The live copy order (amends ADR-0048 D2): `FsStore::checkpoint` copies the index files first
 (`deployments.json`, `objects.log`, `registrations.json`, `grants.json`, `identity.key-id`,
-`identity.mode`, `format.json`), then `state/`, then the webhook replay log, then `blobs/`.
+`identity.mode`, `format.json`), then `state/`, then the webhook replay log, then the list of refused subjects
+(`refused-subjects.json`, [ADR-0225](0225-an-operator-can-refuse-a-subject.md)), then `blobs/`.
 `objects.log` is copied under the shared index lock, and the verifier reads it with the log's own reader
 ([ADR-0218](0218-object-index-append-only-log.md)). The snapshot carries no `identity.key`, and a restore
 leaves the live key in place ([ADR-0173](0173-pairwise-caller-identity.md)). Every writer stores a blob
@@ -204,7 +206,7 @@ After the store decision (D2):
    `restact-fsstore/1` or `restact-fsstore/2` format is refused (exit 1), and so is one whose `store/` is a symlink.
 2. A missing data directory is created, so a restore onto a fresh volume works. An existing one
    must hold a store (`store/format.json`) or a restore marker (step 4); otherwise it may hold only
-   `lost+found`, `locks/`, `snapshots/`, `identity.key`, a `store/` that holds nothing but `locks/`
+   `lost+found`, `locks/`, `snapshots/`, `identity.key`, `refused-subjects.json`, a `store/` that holds nothing but `locks/`
    and `page-token.key`, `pre-restore-*` and leftover `.restore-staging-*` directories, and anything
    else is exit 2. A data directory with the old top-level layout is exit 2, and nothing migrates it.
 3. It takes the lock. Held by a server or by another command: exit 6, nothing touched. The
@@ -254,7 +256,11 @@ drift: `store/blobs/`, `store/state/`, `store/deployments.json`, `store/objects.
 `store/registrations.json`, `store/grants.json`, `store/identity.key-id`, `store/identity.mode`, `store/format.json` and the
 root's `webhook-replay.log`, with `store/page-token.key` added for the move-aside only. The identity key
 (`identity.key`, beside `store/`) is not an artifact: a snapshot never carries it and a restore leaves the live key in
-place. Everything else in
+place. The list of refused subjects (`refused-subjects.json`, beside `store/`, ADR-0225) is not one either: a snapshot
+carries it, a reset keeps it, and a restore leaves a live list in place. When the data directory has none, the restore
+stages and verifies the snapshot's list with the rest, and creates the file from it last, just before it removes the
+marker. A rollback leaves a list that is already in place, since a name too many can be allowed again and a name too few
+lets somebody in. Everything else in
 the data directory stays where it is (`locks/`, `store/locks/`, the default `snapshots/`, earlier
 `pre-restore-*` directories).
 

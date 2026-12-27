@@ -10031,7 +10031,12 @@ fn code_override_checks(r: &mut Runner, alice: Option<String>, bob: Option<Strin
             )?)?;
             for (id, who) in [("1", ah), ("2", bh), ("3", bh), ("4", ah)] {
                 let h = [("authorization", who), ("content-type", json)];
-                stored(&c.send("PUT", &format!("/act/{o}/{id}"), &h, Some(br#"{"k":"v"}"#))?)?;
+                stored(&c.send(
+                    "PUT",
+                    &format!("/act/{o}/{id}"),
+                    &h,
+                    Some(br#"{"k":"v","$policy":{"read":["public"]}}"#),
+                )?)?;
             }
         }
         let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -11778,7 +11783,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             "PUT",
             "/act/fkobj",
             &[("authorization", ah.as_str()), ("content-type", "application/json")],
-            Some(br#"{"k":"v"}"#),
+            Some(br#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#),
         )?)?;
         deploy_replaced(&c.send("POST", "/act/modules?verb=fkobj:a&kind=action", &aw, Some(&demo))?)?;
         // A fresh key on alice's object, by bob.
@@ -11794,7 +11799,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             "PUT",
             "/act/fkroot",
             &[("authorization", ah.as_str()), ("content-type", "application/json")],
-            Some(br#"{"k":"v"}"#),
+            Some(br#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#),
         )?)?;
         deploy_replaced(&c.send("POST", "/act/modules?verb=fkroot/%7Bid%7D:a&kind=action", &aw, Some(&demo))?)?;
         // A wildcard verb under a root bob does not own.
@@ -12477,6 +12482,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let wasm_b = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
             let json_a = [("authorization", ah.as_str()), ("content-type", "application/json")];
             let rb_b = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            // Where the objects are checked too, bob may read them: his refusal is about the code.
+            if client::coupled() {
+                let readable = br#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+                for object in ["/act/confhk", "/act/conf"] {
+                    stored(&c.send("PUT", object, &json_a, Some(readable))?)?;
+                }
+            }
             // alice owns a hook and a plain verb; bob is write-granted on both.
             deploy_replaced(&c.send(
                 "POST",
@@ -13334,7 +13346,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?,
             204,
         )?;
-        stored(&c.send("PUT", "/act/cnar/1", &h_json, Some(br#"{"seed":"0"}"#))?)?;
+        // bob may read the object, so his refusal is about writing.
+        let readable = br#"{"seed":"0","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", "/act/cnar/1", &h_json, Some(readable))?)?;
         let hb_json = [("authorization", bh.as_str()), ("content-type", "application/json")];
         status(&c.send("PUT", "/act/cnar/1", &hb_json, Some(br#"{"pub":"x"}"#))?, 403)?;
         let got = c.send("GET", "/act/cnar/1", &[("authorization", ah.as_str())], None)?;
@@ -13519,8 +13533,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // A value alice wrote in an earlier run would read as a persisted refused write.
         let obj = format!("cnarv/{}", run_uid());
         let (path, setter) = (format!("/act/{obj}"), format!("/act/{obj}:setter"));
-        stored(&c.send("PUT", &path, &h_json, Some(br#"{"seed":"0"}"#))?)?;
-        // Bound `set` by bob.
+        let readable = br#"{"seed":"0","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &path, &h_json, Some(readable))?)?;
+        // Bound `set` by bob, who may read the object.
         status(&c.send("POST", &setter, &[("authorization", bh.as_str())], Some(b"x"))?, 403)?;
         // `set-at` from bob's own verb.
         let h_js_b = [("authorization", bh.as_str()), ("content-type", "text/javascript")];

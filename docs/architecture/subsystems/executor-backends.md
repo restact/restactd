@@ -9,6 +9,8 @@ sources:
   - path: host/src/worker.rs
   - path: host/src/phase_timing.rs
   - path: host/src/frames.rs
+  - path: host/src/site_checks/parent.rs
+  - path: host/src/site_checks/asking.rs
   - path: host/src/compile_cache/artifact.rs
   - path: host/src/compile_cache/instance.rs
   - path: host/src/compile_cache/slots.rs
@@ -22,6 +24,7 @@ sources:
   - path: host/src/pg/store.rs
   - path: host/src/pg/coordinator.rs
   - path: host/src/pg/shared.rs
+  - path: host/src/pg/refused.rs
   - path: host/src/wasm_exec/governor_hold.rs
   - path: host/src/shared_state.rs
   - path: host/src/webhook_replay.rs
@@ -40,8 +43,8 @@ sources:
 
 # Executor and store backends
 
-`host/src/executors.rs` defines the `Executor` trait — the seam between the HTTP planes and
-execution. Two implementations exist, and **every observable behavior must hold on both**:
+In `host/src/executors.rs`, the `Executor` trait connects HTTP handlers to verb execution. Both
+implementations must give clients the same observable behavior.
 
 - **In-process** — `WasmtimeExecutor` (see `restact-execution-engine`).
 - **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.
@@ -52,16 +55,16 @@ execution. Two implementations exist, and **every observable behavior must hold 
   re-opens the parent's durable store, runs the whole composition tree, and ends with ONE reply frame on
   stdout. The host gives the executor the feature set the server advertises (it refuses a verb that
   requires another token until it has one), and the parent sends that set to the worker in
-  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries, commit requests, trapped-frame forfeits, the objects it is about to mark, and its reply), and every diagnostic is `eprintln!`. An
+  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries, commit requests, trapped-frame forfeits, the objects it is about to mark, its requests for site-check verdicts, and its reply), and every diagnostic is `eprintln!`. An
   HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
   paragraph of [http-verbs](http-verbs.md).
   A worker marks itself non-dumpable (ADR-0178) first, before it reads stdin or any secret, and
   refuses to run if it cannot. The parent removes any inherited `RESTACT_WORKER_DUMPABLE` and sets it
   on a worker only when its own `RESTACT_PARENT_DUMPABLE` is true. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
-  so native verbs resolve the same everywhere. Site checks (ADR-0221) are the exception: a parent with
-  registrations refuses to start under process isolation, and a worker with registrations answers every request `500`
-  before any guest code. The parent republishes a worker's captured events when it reaps
+  so native verbs resolve the same everywhere. Site checks (ADR-0221) are the exception: every hook runs
+  in the parent, and the worker asks it for each verdict
+  (see [Site checks under isolation](#site-checks-under-isolation)). The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
   the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
   log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
@@ -215,17 +218,23 @@ implementations, so it has the same bound.
 
 ## Blob reference counting and reclamation (ADR-0151)
 
-Binary object values are deleted when nothing references them. The `Store` trait carries the pieces:
-`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores, and replaces stored bytes that fail their hash check; `put_blob` stays the
-code path and marks the blob as code), `repair_code_blob(sha, bytes)` (replaces stored bytes that fail their hash check, on a
-redeploy of the same code and when a runner is registered; `put_blob` never checks what is stored), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
-and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
-on Mem and PostgreSQL) and `discard_writer_temp(pid)` (the Fs removal of a dead worker's half-written
-files). A pin is `(scope, tree)`: the process scope, or in an isolation
-worker the `WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree
-pinned anything. After it reaps the worker the parent releases the worker's whole scope on every exit class,
-because a killed worker cannot report what it wrote, and removes the worker's temp files after an exit
-that could have cut a write short (a kill, a signal death or a failed exit).
+The store deletes binary object values when nothing references them. The `Store` trait
+separates writes, repairs and cleanup.
+
+- `put_data_blob(sha, bytes, pin)` pins the blob before writing and replaces stored bytes that
+  fail their hash check. For code, `put_blob` marks the blob as code.
+- `repair_code_blob(sha, bytes)` replaces stored bytes that fail their hash check when the same
+  code is redeployed or a runner is registered. The ordinary `put_blob` never checks the stored bytes.
+- `release_blob_pins(scope, tree)` releases pins. The repair and test method `recount_blob_refs()`
+  has no production caller.
+- `reclaim_unreferenced_blobs()` runs at filesystem startup and does nothing on Mem or PostgreSQL.
+- `discard_writer_temp(pid)` removes a dead worker's half-written files on the filesystem store.
+
+A pin identifies a `(scope, tree)` pair. The scope belongs to the process or, for an isolated
+worker, comes from the parent's `WireRequest.blob_scope`. If the tree pinned anything,
+`run_tree` releases its pins on drop. A killed worker cannot report what it wrote, so the parent
+releases the worker's entire scope after reaping it, regardless of how it exited. If a kill,
+signal or failed exit could have interrupted a write, the parent also removes the temporary files.
 
 - **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
   both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims
@@ -248,7 +257,7 @@ that could have cut a write short (a kill, a signal death or a failed exit).
   unpinned blob nothing visits again.
 - **Mem:** a `blob_meta` map under its mutex.
 
-Every `Store` wrapper must forward the five methods; the trait has no defaults for them.
+Every `Store` wrapper must forward the five methods that lack trait defaults.
 
 **Children listing.** `Store::object_children(parent, after, limit)` lists one object's direct children in byte
 order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; PostgreSQL uses the partial index
@@ -300,6 +309,21 @@ own cap is tested before the host's, and an identity already present answers bef
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
 
+## Site checks under isolation
+
+Every hook of an embedding application runs in the parent (`site_checks/parent.rs`); the worker holds none
+(`site_checks/asking.rs`). On a host with registrations the parent sends a `CheckedRequest` frame in place of
+`Request`: the request plus each registration's scope, hook type and skipped kinds, and the site's check time, which
+the worker uses only to know when to ask. The worker sends a `Judge` frame for a covered result, before any commit request,
+or a `Prepare` frame for a prepared call, and waits for the `Answer`. A preparation's predicate stays in the parent
+under a ticket. A frame names no principal: the parent takes the request's own, or looks up the registrant of the hook
+route named.
+
+The parent runs each hook on a thread of its own, so it can kill the worker while a hook blocks; that thread keeps the
+wasm permit and the principal's slot until the hook returns. It reads the root result's kind from its own record before
+it spawns, keeps what the hooks accepted for the root, and answers `500 internal` if the reply differs where a check
+judges that kind. A worker whose own builder has registrations refuses a plain `Request` before any guest code.
+
 ## The write scope under isolation (ADR-0187)
 
 The invocation write scope (`Restact-Write-Scope`, see `restact-execution-engine`) bounds every write of a call tree,
@@ -329,6 +353,13 @@ members when the registry indexes it, in the parent and in every worker; the rea
 `DeployedVerb.call_owners`, from the record's `call_owners` map, which a worker indexes the same way. The store keeps
 all of them in the record's JSON.
 No environment variable is involved.
+
+## Refused subjects under isolation
+
+The server alone reads the list of refused subjects, from the data directory's file or the PostgreSQL table
+(`refused_subjects/reader.rs`, `pg/refused.rs`). `wire_request` puts the names the call tree holds in
+`WireRequest.refused_subjects`, omitted when there are none, and `run_worker` holds them for its thread. A worker reads
+neither the file nor the table, so both backends answer alike.
 
 ## Identity under isolation (ADR-0173)
 

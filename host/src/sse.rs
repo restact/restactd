@@ -592,7 +592,10 @@ pub(crate) async fn sse_subscribe(
     // `tokio_stream::StreamExt` used for `chain`/`then`/`filter_map`/`map`).
     let bounded = futures_util::StreamExt::take_until(
         futures_util::stream::select(topic_stream, subtree_live),
-        Box::pin(tokio::time::sleep(max)),
+        Box::pin(futures_util::future::select(
+            Box::pin(tokio::time::sleep(max)),
+            Box::pin(opener_refused(crate::refused_subjects::changes(), principal.subject.clone())),
+        )),
     );
     let stream = bounded.map(move |ev| {
         // Hold the subscription permit for the stream's lifetime; dropped with the
@@ -615,6 +618,21 @@ pub(crate) async fn sse_subscribe(
     h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-store"));
     h.insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Authorization"));
     resp
+}
+
+/// Resolves once the list refuses `opener`, which ends its stream and no other (ADR-0225 D6). It looks at the set as it
+/// stands before it waits, so a refusal since the sign-in is seen.
+async fn opener_refused(
+    mut changes: tokio::sync::watch::Receiver<crate::refused_subjects::Refused>,
+    opener: Option<String>,
+) {
+    let seen = match opener {
+        Some(name) => changes.wait_for(|set| set.contains(&name)).await.is_ok(),
+        None => false,
+    };
+    if !seen {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// One event, live or replayed, after its gate: the event with the gate's verdict, a lag count, a failed read task,

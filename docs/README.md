@@ -1,21 +1,23 @@
 # REST:ACT documentation
 
-[restactd](../README.md) is the main reference implementation of REST:ACT. It’s a
-Rust server that lets people and their agents add features to a running site by
-uploading small programs called **verbs**. See [the introduction](start/introduction.md)
-for the idea, or go straight to [writing a verb](#write-a-verb),
-[running a server](#run-a-server) or the [reference](#reference).
+REST:ACT is an open HTTP protocol for attaching small programs called **verbs**
+to web resources. [restactd](../README.md) is its main reference implementation,
+a Rust server that runs those programs and stores the data they work on.
+
+Read [the introduction](start/introduction.md) to see how a verb works, or go
+straight to [writing a verb](#write-a-verb), [running a server](#run-a-server)
+or the [reference](#reference).
 
 ## Try it locally
 
-1. [Install restactd](start/install.md) and [build a shortlist](start/quickstart.md).
-   Give a book club a link that answers “Which books have 300 pages or fewer?”
-2. If you’ve already run the [README example](../README.md#quick-start), keep
-   that server running and [save the club’s pick](start/quickstart.md#save-the-clubs-pick).
-   Change the filter to skip the book the club just chose.
-3. [Call one verb as two people](guides/caller-walkthrough.md). This starts a
-   separate library with one object per book so you can make some books visible
-   only to staff.
+- [Install restactd](start/install.md) and [build a shortlist](start/quickstart.md).
+  Give a book club a link that answers “Which books have 300 pages or fewer?”
+- If you’ve tried the [README example](../README.md#quick-start), keep that server
+  running and [save the club’s pick](start/quickstart.md#save-the-clubs-pick).
+  Change the filter to skip the book the club just chose.
+- To try permissions, [call one verb as two people](guides/caller-walkthrough.md).
+  This starts a separate library with one object per book so you can make
+  some books visible only to staff.
 
 If a request fails, [check the status code](reference/errors.md). To see why the
 same URL can give different answers, read [the model in one page](concepts/overview.md).

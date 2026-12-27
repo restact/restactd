@@ -1,8 +1,6 @@
 # Run with Docker
 
-The repository's `Dockerfile` builds restactd, the example verbs and both scripting-tier runners into a small non-root image. This page covers building it, running it, persisting data, and a single-node deployment with authentication and TLS.
-
-Releases publish images to `ghcr.io/restact/restactd` (see [Released images](#released-images)). You can also build the image from a checkout of the repository.
+The repository's `Dockerfile` builds a small non-root image with restactd, the example verbs and both scripting runners. For a prebuilt image from `ghcr.io/restact/restactd`, go to [Released images](#released-images). To build from a checkout, start here.
 
 ## Build the image
 
@@ -58,6 +56,8 @@ docker run --rm -p 127.0.0.1:8080:8080 -v restact-auth-data:/data \
 
 ## Run it
 
+This local test runs the image you built without enabling authentication. It publishes the port on loopback.
+
 ```sh
 docker run -d --name restactd -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 restactd:dev
 curl -s localhost:8080/healthz
@@ -80,7 +80,12 @@ The image sets these variables:
 
 It sets no authentication and does not set `RESTACT_ALLOW_UNAUTHENTICATED_BIND`, so a run with neither refuses to start.
 
-The container runs as uid and gid 65532 on a distroless base with no shell. A fresh, empty named volume (`-v restact-data:/data`) inherits the right ownership, because Docker copies it only into an empty volume. A bind mount (`-v ./data:/data`), or a named volume that already holds files owned by another uid, must be owned by uid 65532, or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory. Fix a bind mount with `sudo chown -R 65532:65532 ./data` and a named volume, which needs no shell in the image, with:
+The container runs as uid and gid 65532 on a distroless base with no shell. If the data directory isn't writable, the container refuses to start. It never falls back to memory.
+
+- A fresh, empty named volume (`-v restact-data:/data`) inherits the right ownership. Docker only copies ownership into an empty volume.
+- For a bind mount (`-v ./data:/data`) or a named volume containing files owned by another uid, make sure uid 65532 owns the data. For the bind mount, run `sudo chown -R 65532:65532 ./data`.
+
+To fix the named volume, use a separate container so the restactd image doesn't need a shell.
 
 ```sh
 docker run --rm -v restact-data:/data busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 chown -R 65532:65532 /data
@@ -101,7 +106,9 @@ docker run --rm -v restact-data:/data restactd:dev restore \
   --from "${SNAPSHOT:?Set SNAPSHOT to the checkpoint path}"
 ```
 
-A volume that holds data from before pairwise caller identity needs its key once, before the first start of this version, or `RESTACT_IDENTITY_DISCLOSE_REAL=1`; the host refuses to boot otherwise. Run it as a one-off container, or as a Job on Kubernetes (exit `3` means a key already exists, so it can run on every deploy). Back up `identity.key` from the volume's root apart from checkpoints, which carry only its id. See [The identity key](storage.md#the-identity-key).
+If the volume contains data from before pairwise caller identity, create its key once before starting this version or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. Otherwise the host refuses to start.
+
+Run the key creation command in a one-off container or a Kubernetes Job. You can run it on every deploy because exit `3` means the key already exists. Back up `identity.key` from the volume's root separately. Checkpoints carry only its ID. See [The identity key](storage.md#the-identity-key).
 
 ```sh
 docker run --rm -v restact-data:/data restactd:dev identity-key create
@@ -130,7 +137,7 @@ List the public name your clients use and any in-network service name. `/healthz
 
 ### Configure with environment variables
 
-Pass any variable from the [configuration reference](../configuration.md) with `-e` or `--env-file`. `make docker-run` adds `RESTACT_SEED_DIRS=/app/examples:/app/docs` for the example content and `RESTACT_CORS_ALLOW_ORIGIN` for the playground's origin; leave both off in production. The image carries those bundles but seeds nothing until the variable names them; see [Seed content at startup](../seeding.md).
+Pass any variable from the [configuration reference](../configuration.md) with `-e` or `--env-file`. For local development, `make docker-run` sets `RESTACT_SEED_DIRS=/app/examples:/app/docs` for example content and `RESTACT_CORS_ALLOW_ORIGIN` for the playground's origin. Leave both off in production. The locally built image includes the bundles and seeds nothing until you name them. See [Seed content at startup](../seeding.md).
 
 `make docker-run` runs the image in the foreground on port `PORT` (default `127.0.0.1:8080`) with the volume `DATA_VOL`; `make docker-stop` removes the container.
 

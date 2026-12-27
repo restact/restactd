@@ -1,6 +1,8 @@
 # Request lifecycle
 
-This page follows two requests through the host: a `GET` that runs a function and a `POST` that runs an action. Module names refer to files under `host/src/`. The two verbs in the example are the sample JavaScript verbs of `examples/playground/examples/`, which a host with the JS runner seeds at startup when `RESTACT_SEED_DIRS` names `examples/` (as `make run` does).
+The first request uses `GET` to run a function. The second uses `POST` to run an action. Module paths below are relative to `host/src/`.
+
+To try both calls, use a host with the JavaScript runner. The host loads the sample verbs from `examples/playground/examples/` at startup when `RESTACT_SEED_DIRS` includes `examples/`, as it does with `make run`.
 
 ```sh
 curl 'localhost:8080/act/hello:greet?input=Ada'          # a function, GET: Hello, Ada!
@@ -53,7 +55,7 @@ sequenceDiagram
 
 ## An action call, step by step
 
-The first five steps match. The differences:
+An action follows the same first five steps. If the request has an idempotency key, the host checks whether it can replay a stored result before running the action.
 
 ```mermaid
 sequenceDiagram

@@ -95,8 +95,14 @@ pub(crate) fn grant_state_and_actor(
     if !node_live {
         return (GrantState::Dead, None);
     }
+    // A grant naming a refused subject or actor is dead to installed work, though it still binds (ADR-0225 D5).
+    let refused = crate::refused_subjects::of_tree();
     match store.grant(grant) {
-        Ok(Some(g)) if g.binds_its_actor(crate::store::now_unix()) => {
+        Ok(Some(g))
+            if g.binds_its_actor(crate::store::now_unix())
+                && !refused.contains(&g.subject)
+                && !refused.contains(g.actor_id()) =>
+        {
             let actor = Some(g.actor_id().to_string());
             if g.read_only {
                 (GrantState::ReadOnly, actor)

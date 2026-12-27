@@ -302,7 +302,7 @@ stop_host
 say "Rollback's ancestor-ownership exemption under strict object-binding (ADR-0089 D4)"
 start_host_strict_binding || { echo "host did not start under strict object-binding; see $LOG"; exit 2; }
 code "alice creates rbstrict/one (strict binding needs the object first)" 201 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"title":"x"}' "$B/act/rbstrict/one"
+  -H 'Content-Type: application/json' --data-binary '{"title":"x","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/act/rbstrict/one"
 code "alice deploys rbstrict/one:v -> 201" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" \
   "$B/act/modules?verb=rbstrict/one:v&kind=action&$WALL"
 code "alice PUT code v2 (identity-probe), giving history an entry -> 204" 204 "${AH[@]}" -X PUT \

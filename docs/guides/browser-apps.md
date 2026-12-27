@@ -1,18 +1,44 @@
 # Call a host from a browser app
 
-This page is for the author of a web app, served from its own origin, that calls a restactd host: how the browser is allowed to reach the host, how the app sends its token, and how to show a verb's HTML. The server side of sign-in is in [Add authentication](authentication.md#sign-in-from-a-browser-app).
+If your app and restactd use different origins, configure the host to accept
+requests from the app. For example, a page on a different port counts as a
+different origin, even on the same machine. For server-side sign-in, see
+[Add authentication](authentication.md#sign-in-from-a-browser-app).
 
 ## Let the browser call the host
 
-A page on another origin can call the host only if its origin is in `RESTACT_CORS_ALLOW_ORIGIN`, and a host reached under a name other than `localhost` needs that name in `RESTACT_ALLOWED_HOSTS` ([Configuration](../configuration.md#core)). Send the token as `Authorization: Bearer <token>`; a page on another origin can send only the request headers the host's CORS allows, and the host's responses never allow credentials, so a cookie does not carry the login. Keep the token in a variable rather than `localStorage`, as [Sign in from a browser app](authentication.md#sign-in-from-a-browser-app) explains.
+On the server, add the app’s origin (scheme, hostname and port) to
+`RESTACT_CORS_ALLOW_ORIGIN`. If the browser reaches the API through a custom
+hostname instead of a loopback name like `localhost`, add that hostname to
+`RESTACT_ALLOWED_HOSTS` ([Configuration](../configuration.md#core)).
 
-Your script can send `Authorization`, `Content-Type`, `If-Match`, `If-None-Match`, `Idempotency-Key`, `Prefer`, `Restact-Write-Scope`, `Last-Event-ID`, `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`, and read `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate` from any response, a refusal included, so it can make a write conditional and wait as long as a `429` or `503` asks. A field that belongs to a feature is allowed or exposed only while the host advertises the feature; [Configuration](../configuration.md#core) has the full lists. An HTTP verb's declared request headers are not allowed from another origin.
+In the app, send the token as `Authorization: Bearer <token>`. The host’s CORS
+responses never allow credentials, so you can’t rely on a login cookie. Keep
+the token in a variable and avoid `localStorage`, as
+[Sign in from a browser app](authentication.md#sign-in-from-a-browser-app) explains.
 
-A page in a sandboxed frame sends `Origin: null`; how the host treats it, and what it may read with a sub-token, is in [Hand out a path-scoped sub-token](authentication.md#hand-out-a-path-scoped-sub-token).
+CORS limits which headers your script can use across origins.
+
+- Your script can send `Authorization`, `Content-Type`, `If-Match`, `If-None-Match`,
+  `Idempotency-Key`, `Prefer`, `Restact-Write-Scope`, `Last-Event-ID`,
+  `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`.
+- It can read `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and
+  `WWW-Authenticate` even on error responses. You can use the entity tag to
+  make a conditional write or wait the requested time before retrying a
+  `429` or `503`.
+
+Headers tied to a feature are available only while the host advertises it.
+See [Configuration](../configuration.md#core) for the full lists. An HTTP
+verb’s own header declarations don’t grant cross-origin access to those headers.
+
+A page in a sandboxed frame with an opaque origin sends `Origin: null`.
+See [Hand out a path-scoped sub-token](authentication.md#hand-out-a-path-scoped-sub-token)
+for how the host handles that origin and which data the frame can read.
 
 ## Show a verb's HTML in your app
 
-A verb deployed with `produces=text/html` answers with HTML that you may want inside your own page. Deploy one to try the snippet below:
+To try this with a verb that returns HTML (`produces=text/html`), deploy this
+function on a local host with JavaScript enabled.
 
 ```sh
 cat > page.js <<'EOF'
@@ -23,9 +49,20 @@ EOF
 restact deploy page.js --verb demo:page --kind function --produces text/html --exec public
 ```
 
-An `<iframe src>` pointing at the verb works only when the page is on the host's own origin. Every verb response carries `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox`, and `frame-ancestors 'self'` refuses a frame on any other origin. The trailing `sandbox` also gives the response an opaque origin and stops its scripts. The reasoning is in the warning under [Deploy a verb](../http-api.md#deploy-a-verb). A frame loaded from its URL cannot send an `Authorization` header either, so on a host that requires authentication it would run the verb as an anonymous caller (or as the proxy's identity behind one).
+You can point an `<iframe src>` directly at the verb only if your app shares
+the host’s origin. Every verb response carries `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox`.
+The `frame-ancestors 'self'` directive blocks embedding on other origins.
+The trailing `sandbox` gives the response an opaque origin and stops its scripts.
+See the warning under [Deploy a verb](../http-api.md#deploy-a-verb).
 
-An app on another origin fetches the HTML and hands it to a frame itself. The host's policy does not travel with a `srcdoc` or `blob:` frame, so the frame's own `sandbox` attribute is the only barrier between the verb's output and your page:
+Even on the same origin, you can’t attach your `Authorization` header to a
+frame loaded directly from a URL. The host sees an anonymous caller unless
+a proxy supplies an identity.
+
+If your app runs on a different origin or needs to send a token, fetch the
+HTML and pass it to the frame. The host’s policy doesn’t carry over to a
+`srcdoc` or `blob:` frame. **Keep the frame’s `sandbox` attribute** to isolate
+the verb’s HTML from your page.
 
 ```html
 <iframe id="verb-view" sandbox title="Verb output" width="100%" height="320"></iframe>
@@ -40,9 +77,19 @@ An app on another origin fetches the HTML and hands it to a frame itself. The ho
 </script>
 ```
 
-A bare `sandbox` attribute applies every restriction: no scripts, no forms, no popups, no navigation of your page, and an opaque origin, so the frame cannot read your page's DOM, cookies or storage and your page cannot read the frame's. That suits verb output that is plain HTML and CSS. Add a keyword only for something the page needs, such as `allow-scripts` for HTML whose script you have reviewed, and never add `allow-same-origin`: the verb's HTML comes from whoever uploaded the verb, and a frame that shares your origin can read and change your page. A frame with `allow-scripts` and no `allow-same-origin` still cannot touch your page, but it can make requests of its own.
+For plain HTML and CSS, leave `sandbox` empty. This blocks scripts, form
+submissions, popups and navigation of the parent page. The frame has an
+opaque origin, so neither page can read the other’s DOM, cookies or storage.
 
-To load it from a `blob:` URL instead, which keeps a large document out of an attribute, build the URL from the same text and release it once the frame has loaded:
+Relax a restriction only if the page needs it. For example, use `allow-scripts`
+only for scripts you’ve reviewed. **Never add `allow-same-origin`**. Whoever
+uploaded the verb controls the HTML, and a frame that shares your origin can
+read and change your page. A frame with `allow-scripts` and no
+`allow-same-origin` still can’t touch your page, but it can make its own requests.
+
+For a large document, use a `blob:` URL to keep the HTML out of the attribute.
+Replace the final line of the script above with this code. It releases the
+URL once the frame loads.
 
 ```js
 const frame = document.getElementById("verb-view");
@@ -51,7 +98,7 @@ frame.addEventListener("load", () => URL.revokeObjectURL(url), { once: true });
 frame.src = url;
 ```
 
-Under authentication the call runs as the token's subject like any other, so the frame shows what that caller may see.
+With either approach, the token determines which caller the host sees.
 
 ## See also
 

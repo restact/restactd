@@ -285,7 +285,8 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn uniq(prefix: &str) -> String {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    format!("{prefix}-{t:x}-{n}")
+    // Padded: some tests compare two names of one length.
+    format!("{prefix}-{t:x}-{n:06}")
 }
 
 pub(crate) fn token_with(sub: &str, extra: Value) -> String {

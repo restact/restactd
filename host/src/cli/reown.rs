@@ -45,7 +45,7 @@ fn note(msg: &str) {
 
 /// One stdout line, flushed as it is written. A closed or full stdout is an error the run stops on
 /// (exit 1), never a panic.
-fn out_line(l: &str) -> Result<(), String> {
+pub(super) fn out_line(l: &str) -> Result<(), String> {
     let mut o = std::io::stdout().lock();
     writeln!(o, "{l}").and_then(|()| o.flush()).map_err(|e| format!("cannot write to stdout, so the run stopped: {e}"))
 }

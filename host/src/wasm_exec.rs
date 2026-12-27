@@ -32,11 +32,13 @@ use crate::ancestry_guard::CreateOrigin;
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
 use crate::failure::{ChildFailures, Failure, FailureKind, Language};
+use crate::frames::site::HookCaller;
 use crate::http_verb::webhook::account::CostAccount;
 use crate::page_token::{PageTokenError, PageTokenKey, Position, QueryIdentity, TokenPlane};
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
 use crate::registry::{rule_named, CodeFault, DeclaredGrants, DeployedVerb, PropertyRule, Registry, VerbInfo};
+use crate::site_checks::asking::Asking;
 use crate::site_checks::judge::Judge;
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
@@ -105,6 +107,7 @@ pub use types::*;
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 use data::store_fault;
+pub(crate) use data::store_fault_answer;
 pub(crate) use data::store_fault_def_key;
 pub(crate) use data::BlobReadError;
 use data::BoundDecision;
@@ -1477,8 +1480,8 @@ fn log_unlinkable(route: &str, import: &str) {
 }
 
 /// Composition guard rails.
-const MAX_DEPTH: usize = 8;
-const MAX_FANOUT: u32 = 16;
+pub(crate) const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_FANOUT: u32 = 16;
 
 /// Cross-firing loop bound for lifecycle hooks (ADR-0039). A hook may trigger
 /// further object writes that fire more hooks (`onChange` → write → `onChange` →
@@ -1557,6 +1560,9 @@ pub(crate) fn fire_hook(
     if !ctx.hooks_enabled {
         return;
     }
+    // A hook a running write sets off keeps the set that write's tree began with (ADR-0225 D6).
+    let refused = crate::refused_subjects::of_tree();
+    let _held = crate::refused_subjects::hold(refused.clone());
     // The ONE resolution: every check below and the run itself use this same definition, so a
     // more specific hook deployed meanwhile never runs under this registrant's authority.
     // A non-addressable object path (the data plane cannot write one) resolves to `NotFound`
@@ -1575,6 +1581,15 @@ pub(crate) fn fire_hook(
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
             "[hook {object_path}:{hook}] not fired: paused by an operator reown; its owner resumes it by redeploying its code"
+        );
+        return;
+    }
+    // No hook runs as a refused registrant; the write that would have fired it stands (ADR-0225 D5).
+    if refused.contains(&dv.policy.owner) {
+        let object_path = crate::egress::escape_field(object_path);
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "[hook {object_path}:{hook}] not fired: nothing runs as its registrant now"
         );
         return;
     }
@@ -1986,6 +2001,8 @@ struct HostState {
     /// ADR-0126 D2: the script heap of this frame's verb when it is a source-language verb,
     /// else `None`. A script frame's `get-bytes` is capped at a quarter of it.
     script_heap: Option<usize>,
+    /// [`frame::page_divisor`] of this frame's verb.
+    page_divisor: usize,
     /// This frame's HTTP request, stored response and sticky first refusal (ADR-0161 D8, D9). The
     /// root frame carries the `invoke_http` entry, every other frame the synthetic request of its
     /// kind; `None` wherever no request-serving guest runs: a native verb's frame and the
@@ -5825,6 +5842,10 @@ impl rest_act::plugin::object::Host for HostState {
                 token,
                 &self.principal,
                 self.wall.deadline,
+                data::verb_page_bytes(
+                    self.script_heap.map_or(self.max_memory, |heap| heap.min(self.max_memory)),
+                    self.page_divisor,
+                ),
             )
             .map_err(wasmtime::Error::new)?;
         Ok(rest_act::plugin::object::QueryPage {
@@ -6483,7 +6504,8 @@ fn judging_ends(
 }
 
 /// The type a plain answer is served as: a native root's own choice, else the declared one. The root of a lifecycle
-/// hook tree sees the request that fired it, whose choice of type is about another answer.
+/// hook tree sees the request that fired it, whose choice of type is about another answer, and a worker's reply
+/// carries no choice, so a caller in one passes no request.
 fn answered_type(
     request: Option<&Arc<crate::request::RequestContext>>,
     hook_root: bool,
@@ -7314,6 +7336,9 @@ const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent 
 const LENT_REACH_DETAIL: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it";
 /// The detail of a call ADR-0227 refuses: no route and no principal, as above.
 const UNTRUSTED_AUTHOR_DETAIL: &str = "a verb in this request would run with the authority of someone who did not save its code, and this server allows that only for authors its operator trusts";
+/// The one sentence for a refused owner (ADR-0225 D5): it names no subject and no list.
+const OWNER_REFUSED_DETAIL: &str =
+    "a verb in this request runs as its owner, and this server runs nothing as that owner now";
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
 #[derive(Clone)]
@@ -7636,6 +7661,14 @@ fn invoke_core_resolved(
                 return Err(InvokeError::Forbidden(crate::write_scope::SWITCH_REFUSAL.to_string()));
             }
         }
+        // Nothing runs as a refused owner, natives included (ADR-0225 D5). Before the stamp read below.
+        if crate::refused_subjects::of_tree().contains(&dv.policy.owner) {
+            delegation_refusal.lock_safe().record("unavailable", OWNER_REFUSED_DETAIL);
+            return Err(InvokeError::Refused {
+                code: "unavailable".to_string(),
+                detail: OWNER_REFUSED_DETAIL.to_string(),
+            });
+        }
         // ADR-0109 D6 c, stamp-check site 1 of 3: every authority switch into a
         // stamped verb, whoever the caller and whatever the path (a direct
         // request, a composition hop, a registration firing, an anonymous GET of
@@ -7681,7 +7714,14 @@ fn invoke_core_resolved(
             is_root && (entry.is_some_and(|e| e.is_bare_read()) || request.as_ref().is_some_and(|r| r.bare_read));
         let covering = checks.covering(route, bare_read)?;
         let route = route.trim_start_matches('/');
-        Some(Judge { covering, route, caller: invoker, sender: call_stack.sender.as_deref() })
+        let asking = checks.is_remote().then(|| Asking {
+            root: is_root && call_stack.hook_route.is_none(),
+            caller: match &call_stack.hook_route {
+                Some(hook) => HookCaller::Registrant { hook: hook.clone() },
+                None => HookCaller::Request,
+            },
+        });
+        Some(Judge { covering, route, caller: invoker, sender: call_stack.sender.as_deref(), asking })
     });
     // A preparation covers only a definition it can hold to its answer (ADR-0221 D6), decided on the one that runs.
     let prepares = judge.as_ref().is_some_and(|j| j.covering.prepares());
@@ -7882,6 +7922,7 @@ fn invoke_core_resolved(
                 data,
                 request: request.clone(),
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
+                page_divisor: frame::page_divisor(&dv.source_media_type),
                 http: Some(http_frame),
                 property_refusal: None,
                 publisher: PublisherFacts {
@@ -7939,14 +7980,18 @@ fn invoke_core_resolved(
                         // Whatever the verb's kind and the status, an HTTP verb answers a response.
                         (Ok(bytes), Some(h)) => {
                             let media_type = h.content_type().map(str::to_string).or_else(|| dv.effective_produces());
-                            let answer = h.shown_answer(media_type.as_deref());
+                            let answer = match j.asking {
+                                Some(_) => h.told_answer(),
+                                None => h.shown_answer(media_type.as_deref()),
+                            };
                             j.response(&bytes, media_type.as_deref(), &answer, ends(j)).map(|checked| {
                                 answer_checked = checked;
                                 bytes
                             })
                         }
                         (Ok(bytes), None) => {
-                            let media_type = answered_type(request.as_ref(), caller.hook_root, &dv);
+                            let chosen = request.as_ref().filter(|_| j.asking.is_none());
+                            let media_type = answered_type(chosen, caller.hook_root, &dv);
                             if dv.kind == VerbKind::Function {
                                 j.function(&bytes, media_type.as_deref(), ends(j), prepared).map(|()| bytes)
                             } else {
@@ -8474,7 +8519,7 @@ fn invoke_native(
         call_stack.lock_safe().pop();
         return Err(InvokeError::Timeout);
     };
-    let checked_request = judge.and_then(|_| request.clone());
+    let checked_request = judge.filter(|j| j.asking.is_none()).and_then(|_| request.clone());
     let state = HostState {
         wall: WallGuard::default(),
         wasi: WasiCtxBuilder::new().build(),
@@ -8514,6 +8559,7 @@ fn invoke_native(
         data,
         request,
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
+        page_divisor: frame::page_divisor(&dv.source_media_type),
         http: None,
         property_refusal: None,
         publisher: Default::default(),
@@ -9547,6 +9593,8 @@ fn run_tree(
     let pool = Arc::new(AtomicU64::new(budget));
     // Every load of this tree, composed callees and the hooks its writes fire included, is the root caller's.
     let _load_key = LoadKeyScope::enter(load_key_of(principal));
+    // One set of refused names for the whole tree; a hook's tree inherits it (ADR-0225 D6).
+    let _list = crate::refused_subjects::hold(crate::refused_subjects::of_tree());
     // The bytes this tree publishes are totalled from zero; a hook tree fired inside an invocation shares that invocation's total.
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
@@ -9570,6 +9618,7 @@ fn run_tree(
     let call_stack = Arc::new(
         CallStack::new()
             .sharing(fired_by)
+            .in_hook((origin == TreeOrigin::Hook).then(|| route.trim_start_matches('/').to_string()))
             .billed_to(entry.and_then(|e| e.account().cloned()))
             .sent_by(entry.and_then(|e| e.sender().cloned()))
             .reporting_forfeits(report_forfeits),
@@ -9647,6 +9696,8 @@ pub(crate) struct CallStack {
     account: Option<CostAccount>,
     /// Who sent the webhook delivery the tree runs for. Only checks see it: the tree runs as anonymous (ADR-0221 D5).
     sender: Option<Arc<Principal>>,
+    /// The hook a lifecycle tree runs, which an isolation worker names to the parent that knows its registrant.
+    hook_route: Option<String>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
     forfeited: std::sync::atomic::AtomicU64,
     /// Whether each forfeit is also sent to the isolation parent, which charges them if it kills the worker
@@ -9844,6 +9895,7 @@ impl CallStack {
             fired_by: None,
             account: None,
             sender: None,
+            hook_route: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
             report_forfeits: false,
         }
@@ -9868,6 +9920,11 @@ impl CallStack {
             self.pending = fired_by.pending.clone();
             self.fired_by = Some(fired_by);
         }
+        self
+    }
+
+    fn in_hook(mut self, hook_route: Option<String>) -> Self {
+        self.hook_route = hook_route;
         self
     }
 
@@ -10377,6 +10434,7 @@ mod llm_call_site_tests {
             data: None,
             request: None,
             script_heap: None,
+            page_divisor: 4,
             http: None,
             property_refusal: None,
             publisher: Default::default(),
@@ -10671,6 +10729,7 @@ mod script_blob_read_tests {
             }),
             request: None,
             script_heap,
+            page_divisor: 4,
             http: None,
             property_refusal: None,
             publisher: Default::default(),
@@ -11008,6 +11067,9 @@ mod wall_effects_tests;
 
 #[cfg(test)]
 mod write_scope_tests;
+
+#[cfg(test)]
+mod refused_owner_tests;
 
 #[cfg(test)]
 mod write_scope_site_tests;

@@ -59,9 +59,6 @@ docs-site/src/content/docs/*
 !docs-site/src/content/docs/404.md
 docs-site/public/docs-assets/
 
-# Brand marks copied from docs/images by the restactd:brand integration (docs-site/astro.config.mjs).
-docs-site/src/assets/brand/
-docs-site/public/favicon.svg
 /dist/
 
 # release image archives (scripts/release/stage-images.sh)

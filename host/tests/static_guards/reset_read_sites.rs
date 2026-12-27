@@ -318,12 +318,12 @@ struct Site {
     line: usize,
 }
 
-fn ident(c: char) -> bool {
+pub(crate) fn ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
 /// The end of the bracketed group that opens at byte `open`, one past its closing bracket.
-fn group_end(code: &str, open: usize) -> usize {
+pub(crate) fn group_end(code: &str, open: usize) -> usize {
     let mut depth = 0usize;
     for (i, c) in code[open..].char_indices() {
         match c {
@@ -341,7 +341,7 @@ fn group_end(code: &str, open: usize) -> usize {
 }
 
 /// The body brace of the item starting at `from`, or `None` when a `;` ends it first.
-fn body_open(code: &str, from: usize) -> Option<usize> {
+pub(crate) fn body_open(code: &str, from: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (i, c) in code[from..].char_indices() {
         match c {
@@ -400,7 +400,7 @@ fn production(code: &str) -> (String, Vec<String>) {
 }
 
 /// The production code under `root`: each file's path relative to it and its blanked text.
-fn sources(root: &Path) -> Vec<(String, String)> {
+pub(crate) fn sources(root: &Path) -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
@@ -434,7 +434,7 @@ fn sources(root: &Path) -> Vec<(String, String)> {
 }
 
 /// Each `fn` of `code` with the byte range of its body.
-fn functions(code: &str) -> Vec<(&str, std::ops::Range<usize>)> {
+pub(crate) fn functions(code: &str) -> Vec<(&str, std::ops::Range<usize>)> {
     let mut out = Vec::new();
     for (at, _) in code.match_indices("fn ") {
         if code[..at].ends_with(ident) {

@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Find the symptom, read the cause, apply the fix. Errors from the HTTP API are `application/problem+json` documents; the `restact_code` member names the exact cause, and the examples below show the real bodies. Startup failures print one `fatal:` or `error:` line to stderr and exit non-zero.
+For HTTP errors, look up the `application/problem+json` response by status and `restact_code`. The examples show actual response bodies. If startup fails, check stderr for a `fatal:` or `error:` line. The process exits with a non-zero status.
 
 ## Startup
 
@@ -35,7 +35,11 @@ RESTACT_BIND=127.0.0.1:9180 restactd   # or pick another port
 
 Stop an old restactd by the port it listens on. Matching by process name also kills hosts you did not mean to stop.
 
-A host running with `RESTACT_ISOLATION=process` is non-dumpable on Linux, so `lsof`, `ss -p` and `fuser` cannot show its pid even though the port is held. Stop it by the pid your supervisor or shell recorded when it started it. Where you have a checkout and a filesystem host, `RESTACT_DATA_DIR=<dir> make kill` (with `RESTACT_BIND` set if the port is not 8080) reads the pid from the data directory's lock and signals it only if the kernel shows that pid holding the lock; a PostgreSQL host has no such lock, so only the recorded pid works. `RESTACT_PARENT_DUMPABLE=1` makes the process visible again, and also lets gdb, perf and core dumps work on it and its workers. Leave it off in production: it lets an escaped worker read the parent's environment and memory.
+On Linux, a host running with `RESTACT_ISOLATION=process` is non-dumpable. Tools such as `lsof`, `ss -p` and `fuser` cannot show its PID even though it holds the port. Use the PID your supervisor or shell recorded at startup.
+
+If you have a checkout and use the filesystem store, you can also run `RESTACT_DATA_DIR=<dir> make kill`. Set `RESTACT_BIND` if the port differs from 8080. The command reads the PID from the data directory's lock and signals it only if the kernel confirms that it holds the lock. A PostgreSQL host has no such lock, so use the recorded PID.
+
+`RESTACT_PARENT_DUMPABLE=1` makes the host visible again and enables gdb, perf and core dumps for the host and its workers. Leave it off in production. It lets an escaped worker read the parent's environment and memory.
 
 ### Refuses to start on a non-loopback address
 
@@ -125,6 +129,10 @@ fatal: refusing to boot: could not read the deployments from the store: <error>
 
 The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. When the error is `invalid deployments record`, one row of the PostgreSQL `deployments` table cannot be decoded: restore the table from a backup, or, when the error names the record's `kind`, see the next section. The same line with `objects` in place of `deployments` means that the host could not read the stored objects. Under `RESTACT_ISOLATION=process`, a worker that cannot list the deployed verbs cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` and the detail "the list of deployed verbs could not be read; retry" until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
 
+### Refuses to start: the list of refused subjects cannot be read
+
+The host does not start without the list, because that would let everyone on it back in. The message names the file, `<data-dir>/refused-subjects.json`, or the PostgreSQL table `refused_subjects`. If the file belongs to another system user, correct its owner. If it is damaged, put back the copy from the newest snapshot, or move the file away, and then [refuse](storage.md#refuse-a-subject) the missing names again before you start the server. A missing file means that nobody is refused.
+
 ### A stored verb record has an unknown `kind`
 
 ```text
@@ -151,7 +159,7 @@ A server already running on PostgreSQL does not stop: each reconcile logs that i
 
 ### Refuses to start over an authentication setting
 
-A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:
+If an authentication setting is invalid, the host stops before serving requests. Check the variable named in the startup message for these problems.
 
 - Only some of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` are set, or any `RESTACT_OIDC_*` variable is set while one of the three is missing or blank. OIDC errors start with `fatal: OIDC configuration:`.
 - `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number, or `RESTACT_OIDC_JWT_HEADER` is not a valid header name.
@@ -277,7 +285,12 @@ The binary was built without `--features otel`. See [OpenTelemetry](observabilit
 
 ### Connections reset under load
 
-Clients see "connection reset" or "connection refused" with no status, and the log carries `connection cap reached` or, with `RESTACT_MAX_CONNECTIONS_PER_SOURCE` set, `per-source connection share reached`. The second means one client address holds its whole share, whether or not the node has room; behind a proxy every connection has the proxy's address, so the share must be off there (limit per client at the proxy). For the first, the node holds `RESTACT_MAX_CONNECTIONS` open connections and resets new ones at accept; the request never reached a handler, so retrying, or letting a proxy retry another upstream, is safe. Count what holds the slots: event streams (`RESTACT_MAX_SSE_STREAMS`), requests in handlers (`RESTACT_MAX_INFLIGHT`), and idle keep-alive connections from a proxy's pool. Raise the cap when those are legitimate (the open-file limit follows it), or lower the proxy's pool. Connections that never finish a request head are closed after `RESTACT_HEADER_READ_TIMEOUT_MS`, and a client that stops reading a response is cut after `RESTACT_SEND_TIMEOUT_MS`. If idle connections close just as a proxy reuses them and it returns `502`, the proxy's idle timeout is above the host's: lower it or raise `RESTACT_HEADER_READ_TIMEOUT_MS`.
+If clients see "connection reset" or "connection refused" without an HTTP status, check the log for `connection cap reached` or, with `RESTACT_MAX_CONNECTIONS_PER_SOURCE` set, `per-source connection share reached`.
+
+- **One source is at its limit.** A single client address holds its entire share, even if the node still has room. Behind a proxy, all connections come from the proxy's address. Turn off the share on the host and apply per-client limits at the proxy.
+- **The node is at its limit.** The host already has `RESTACT_MAX_CONNECTIONS` open connections and resets new ones at accept. These requests never reached a handler, so you can retry safely or let the proxy try another upstream. Count event streams (`RESTACT_MAX_SSE_STREAMS`), requests in handlers (`RESTACT_MAX_INFLIGHT`) and idle connections in the proxy's keep-alive pool. Raise the cap for legitimate traffic (the open-file limit follows it) or shrink the proxy pool.
+
+The host closes connections with incomplete request heads after `RESTACT_HEADER_READ_TIMEOUT_MS` and disconnects clients that stop reading responses after `RESTACT_SEND_TIMEOUT_MS`. If idle connections close just as the proxy reuses them and the proxy returns `502`, its idle timeout exceeds the host's. Lower the proxy timeout or raise `RESTACT_HEADER_READ_TIMEOUT_MS`.
 
 ### `503` on large reads
 
@@ -328,7 +341,7 @@ If you do send a token and still get `401`, the body says why:
 {"detail":"invalid bearer token: bad signature encoding","restact_code":"unauthorized",…}
 ```
 
-Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. Custom routes give a token that fails verification the same `401` as `/act`; it is never served as anonymous.
+Check that the token hasn't expired. If you use a shared secret, verify that the signer used the host's `RESTACT_JWT_SECRET` and that every node uses the same secret. For OIDC, check the issuer, audience and JWKS URL. If all of that is right, the operator may have [refused the subject](storage.md#refuse-a-subject). The answer does not say so, but the server log does, and `restactd subject list` shows the names. Custom routes return the same `401` as `/act` for a token that fails verification. They never treat that request as anonymous.
 
 ### `403 forbidden`, "may not publish to this topic"
 
@@ -447,11 +460,15 @@ A `503 unavailable` with `Retry-After` means the compile needed more CPU time th
 
 At startup and on a reload, the host reads each deployed verb's code from the store. Under `RESTACT_ISOLATION=process` a worker's restore reads it only for a record that does not state whether its code is a component (one written before that was recorded); otherwise it reads a verb's code when the call first runs it. When that read fails or the code is gone, the host (or the worker, on its inherited stderr) writes `warning: blob read failed for '<route>': <error>` or `warning: blob <sha256> missing for '<route>'`, once per route, and keeps the verb's place. A worker also writes `warning: blob <sha256> is not a component for '<route>'` when the stored bytes are not a component. The verb's property declarations, policy and route resolution still apply, so a property it declares `read: owner` stays hidden and a more specific route is not replaced by a less specific one. Only the code is unavailable: invoking the verb answers `503`, and changing its properties is refused with the same `503`.
 
-The first form carries `Retry-After: 1`. The read failed, usually a store under load or a failover, and the same call can succeed once the store answers. What lifts the refusal depends on the store. On PostgreSQL the reconcile tick (`RESTACT_PG_RESYNC_INTERVAL_SECS`) re-reads the code and lifts it. The filesystem store has no tick, so a retry does not heal it: only a restart lifts the refusal, or the owner redeploying the verb.
+**With `Retry-After: 1`**, the read failed, usually because of a busy store or a failover. On PostgreSQL, the next successful reconciliation (`RESTACT_PG_RESYNC_INTERVAL_SECS`) reads the code again and clears the refusal. On the filesystem store, retrying alone won't help. Restart the host or have the owner redeploy the verb.
 
 Under `RESTACT_ISOLATION=process` the first form also answers a call whose worker could not start on the store, for example because `store/page-token.key` or `store/format.json` cannot be read. The verb did not run, and its `Idempotency-Key` or webhook delivery is free to be sent again. The worker writes `the worker could not open the store or build its executor: <error>` to stderr. If every isolated call answers this, fix what that line names; retrying alone does not help. A worker that cannot set up the write locks in `store/locks/` when it starts, for example because `stripe.key` is missing or invalid, exits instead: the call answers `500` `internal`, its `Idempotency-Key` or webhook delivery stays claimed, and stderr has a `fatal:` line that names the problem.
 
-The second form has no `Retry-After`. The store answered and has no such code, or the bytes it holds fail their content check, so a retry cannot clear it. The usual causes are an incomplete backup or copy of the data directory, a removed file, or a damaged one. The verb's owner heals it by redeploying the verb, with the same code or new code, or by deleting it, on every store. Send that write without `If-Match`, because a tag read before the loss may no longer match. Where the verb has a [closed data property](../http-api.md#keeping-a-closed-data-property) over stored objects, upload its code again first. That lifts this refusal and keeps the rule, so you can then declare the property open and delete the verb. If the damaged code is the shared JavaScript or Python runner, restart the host: it checks the stored copy of its own runner when it starts, and stores it again if that copy is missing or damaged. If the lost copy is an earlier runner build, a restart does not bring it back: each verb that runs on it needs its owner to redeploy it, which moves it to the current runner. An operator restores the blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
+**Without `Retry-After`**, the store answered but the code is missing or failed its content check. Retrying cannot fix an incomplete backup, a partial directory copy, or a missing or damaged file.
+
+- **Verb owner.** On any store, redeploy the verb with the same code or new code, or delete it. Send that write without `If-Match` because a tag from before the loss may no longer match. If the verb has a [closed data property](../http-api.md#keeping-a-closed-data-property) over stored objects, upload its code again first. This clears the refusal while preserving the rule. You can then declare the property open and delete the verb.
+- **Shared JavaScript or Python runner.** Restart the host to have it check the stored copy of its current runner and replace missing or damaged bytes. A restart cannot recover an earlier runner build. Each affected verb's owner must redeploy it to use the current runner.
+- **Operator.** Restore the blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)). A restart clears the refusal, as does the next reconciliation on PostgreSQL.
 
 ### `503` on a verb shared with `readers:`
 

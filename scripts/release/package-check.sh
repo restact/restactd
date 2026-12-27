@@ -11,7 +11,7 @@
 #                                        network and a full build of every crate.
 # Run from a git checkout (`make package-check`). Uncommitted tracked changes are included (git stash create).
 # Rules: each package lists Cargo.toml and README.md; restactd also carries wit/world.wit and the sqlx
-# migrations; no tests/ path (restact alone keeps tests/fixtures/, which its src includes), no CLAUDE.md,
+# migrations, and no unit-test source (src/**/tests/, *_tests/, tests.rs, *_tests.rs); no tests/ path (restact alone keeps tests/fixtures/, which its src includes), no CLAUDE.md,
 # no other fixtures dir; no .crate over 5 MiB (crates.io's limit is 10 MB; this keeps headroom).
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -52,9 +52,10 @@ for c in $CRATES; do
   if grep -qE '(^|/)CLAUDE\.md$' "$l"; then err "$c" "package lists a CLAUDE.md"; fi
   if [ "$c" = restact ]; then
     if grep -E '(^|/)(tests|fixtures)/' "$l" | grep -vqE '^tests/fixtures/'; then err "$c" "package lists a tests/ or fixtures path other than tests/fixtures/"; fi
-  # src/tests/*.rs are the lib's unit-test sources; any other tests/ or fixtures path is refused.
-  elif grep -vE '^src/tests/[^/]+\.rs$' "$l" | grep -qE '(^|/)(tests|fixtures)/'; then err "$c" "package lists a tests/ or fixtures path"; fi
+  elif grep -qE '(^|/)(tests|fixtures)/' "$l"; then err "$c" "package lists a tests/ or fixtures path"; fi
   if [ "$c" = restactd ]; then
+    unit="$(grep -E '^src/(.*/)?(([^/]*_)?tests/.*|([^/]*_)?tests\.rs)$' "$l" | head -1)"
+    [ -z "$unit" ] || err "$c" "package lists a unit-test source ($unit); leave it out in host/Cargo.toml's include"
     grep -qxF wit/world.wit "$l" || err "$c" "package does not list wit/world.wit (bindgen! reads it)"
     grep -qxF src/pg/migrations/0001_init.sql "$l" || err "$c" "package does not list the sqlx migrations (src/pg/migrations/)"
   fi

@@ -679,6 +679,9 @@ pub(crate) mod shape_wall_tests;
 #[cfg(test)]
 pub(crate) mod wall_rig;
 
+/// A verb's query page fits the verb's memory.
+#[cfg(test)]
+pub(crate) mod query_page_memory_tests;
 #[cfg(test)]
 pub(crate) mod query_prefix_grammar_tests;
 

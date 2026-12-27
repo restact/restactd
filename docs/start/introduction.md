@@ -1,15 +1,18 @@
 # Introduction
 
-Your book club keeps a list of books on its website. Every month someone asks,
-“Which books have 300 pages or fewer?” A member can write a filter or describe
-the rule to an AI agent, review its draft and publish it on the club’s site.
-Now the next person can open a link to get a shortlist.
+[REST:ACT](https://github.com/restact/restact/blob/main/concepts.md) is an open
+HTTP protocol that lets people add features to a running web application.
+With permission, you can attach a program to a resource and give other people
+a URL to run it. The Rust server in this guide is called **restactd**.
 
-That’s the idea behind a **mutable web**. The people who use a site can change
-what it does for the next visitor. The inspiration comes from LambdaMOO, an
+Suppose your book club keeps a list of books on its website. Every month
+someone asks, “Which books have 300 pages or fewer?” A member can write a
+filter or ask an AI agent to draft one, review the code and publish it on
+the club’s site. Now anyone with access can open a link to get a shortlist.
+
+Members can change how the library works for the next visitor. That’s the
+idea behind a **mutable web**. REST:ACT draws inspiration from LambdaMOO, an
 online world where people could build a room and program the objects in it.
-[REST:ACT](https://github.com/restact/restact/blob/main/concepts.md) brings that
-idea to HTTP.
 
 ## What changes on the site?
 

@@ -1474,9 +1474,9 @@ mod two_nodes {
                 two.chan.until("the second sibling, while the first is parked", |e| matches!(e, Ev::Done("second")));
                 park.release();
                 let (a, b) = (a.join().expect("first"), b.join().expect("second"));
-                let anon = one.anon(&second);
-                if (a.code(), b.code(), anon) != ("stored", "stored", StatusCode::OK) {
-                    return Err(format!("{a:?}, {b:?}, anonymous GET {anon}"));
+                let read = one.http("GET", &second, Some(&token(&bob(one))), "", "").0;
+                if (a.code(), b.code(), read) != ("stored", "stored", StatusCode::OK) {
+                    return Err(format!("{a:?}, {b:?}, its owner's GET {read}"));
                 }
                 Ok(())
             },

@@ -208,7 +208,9 @@ before sharing the bridge.
 
 ## 3. Install the agent plugins
 
-The repository ships two sets of [Agent Skills](https://agentskills.io). A skill is a `SKILL.md` that tells an agent how to do a task, here checked against the server's discovery document so it works with any compliant server.
+Choose a plugin according to what you want the agent to do. Both include
+[Agent Skills](https://agentskills.io). Each `SKILL.md` describes a task and
+uses discovery to check what a compliant server supports.
 
 | Plugin | For an agent that is |
 |---|---|
@@ -235,9 +237,22 @@ On Claude Code, `restact-client` starts the bridge through a script that locates
 
 ## Keep your own token away from the agent
 
-A grant narrows an agent only if the agent cannot use your own credential instead. Your context tokens are in `credentials.toml` in the restact config directory, which the agent's shell reads as you. That directory is, in this order and first one set wins, the directory of the file `RESTACT_CONFIG` names, `$XDG_CONFIG_HOME/restact`, or `~/.config/restact`; this section writes `~/.config/restact` and you adjust the paths to match. On Linux the grant secret is a file in the same directory. On macOS it is in the login Keychain, but `credentials.toml` is still there.
+A grant limits the agent only if it can’t use your own credential. An agent
+running as you may be able to read your tokens from `credentials.toml`.
 
-Four habits keep your own token out of the agent's reach:
+Find the restact configuration directory before setting up the agent. Use
+the first location that applies.
+
+1. The directory containing the file named by `RESTACT_CONFIG`.
+2. `$XDG_CONFIG_HOME/restact` if you set XDG_CONFIG_HOME.
+3. `~/.config/restact` otherwise.
+
+The examples use `~/.config/restact`. Adjust the paths if yours differs.
+Linux stores the grant secret in a file under this directory. On macOS the
+grant secret lives in the login Keychain, but `credentials.toml` still holds
+any saved tokens.
+
+Before starting the agent, protect your own credentials.
 
 - Run `restact grant create AGENT` yourself, in your own terminal, never from the agent's shell. The agent does not create or widen its own grant; when it needs more, it asks you to run `restact grant set AGENT --write`.
 - Pipe your token into the create command from a password manager, `your-password-manager-command | restact grant create AGENT --token-stdin`, so it is never stored. If a token is already stored for your context, `restact context rm NAME` deletes the context and its token, and `restact context add NAME --url URL` makes the context again with none.

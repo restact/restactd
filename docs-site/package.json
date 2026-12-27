@@ -13,6 +13,8 @@
     "build": "ASTRO_TELEMETRY_DISABLED=1 astro build",
     "preview": "ASTRO_TELEMETRY_DISABLED=1 astro preview",
     "astro": "ASTRO_TELEMETRY_DISABLED=1 astro",
+    "c4:validate": "likec4 validate ../docs/architecture/c4 --max-warnings 0",
+    "c4:export": "node scripts/export-c4.mjs",
     "sync": "node scripts/sync-content.mjs",
     "test": "node --test scripts/*.test.mjs && node scripts/check-images.selftest.mjs && node scripts/check-no-innerhtml.selftest.mjs && node scripts/check-docs-anchors.selftest.mjs && node scripts/rehype-base-links.selftest.mjs && node scripts/diagram-files.selftest.mjs",
     "check:leaks": "node scripts/check-public-leaks.mjs",
@@ -26,7 +28,6 @@
     "@astrojs/starlight": "0.43.4",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource-variable/public-sans": "^5.3.1",
-    "@fontsource-variable/space-grotesk": "^5.3.1",
     "astro": "7.5.3",
     "hast-util-from-html": "2.1.0",
     "hast-util-to-html": "9.0.7",
@@ -36,6 +37,7 @@
   },
   "devDependencies": {
     "github-slugger": "2.0.0",
+    "likec4": "1.62.0",
     "starlight-links-validator": "^0.27.2"
   }
 }

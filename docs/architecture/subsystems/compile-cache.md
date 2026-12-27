@@ -27,8 +27,9 @@ sources:
 
 # Compile cache and the compile child
 
-`compile_cache::compile` is the one place the host turns component bytes into a `Component`
-(`Component::from_binary`, ADR-0119). Around it are two layers.
+`compile_cache::compile` is the only place the host turns component bytes into a `Component`
+(`Component::from_binary`, ADR-0119). The sealed cache protects compiled artifacts. The compile
+child limits the resources a compilation can consume.
 
 **The sealed cache.** `restact-cwasm` (`host/cwasm`) seals a serialized artifact under an HMAC key and opens it
 only after the tag verifies; it holds the workspace's two reviewed `unsafe` sites: that open, and the startup step that marks inherited descriptors close-on-exec (`inherited_fds.rs`). An entry is `RACWCC2\n`, the tag, a
@@ -57,10 +58,12 @@ frame length-first, reseals it under the cache key, opens it and writes the entr
 the upload. The driver holds the child in a guard that kills and reaps it on any unwind, before the slot lease
 is released. A breach ends the child and the deploy answers `400 invalid-component` naming the limit.
 
-An executor built directly compiles in-process; `CompileMode::Child` is the seam the server installs. At boot the
-parent runs the child twice in probe mode (`boot::decide_compile_probe`): a loose probe must commit memory, a
-tight one must be refused it, the fingerprints must match, and neither probe may be broken (a success whose growth of
-the child's `VmData` is unproven, the second thread that never started, or an unreadable `VmData`; the override never covers it).
+An executor built directly compiles in process. The server selects `CompileMode::Child`.
+At startup the parent probes the child twice (`boot::decide_compile_probe`). The loose probe
+must be able to commit memory, the tight probe must fail to commit it, and the fingerprints
+must match. A probe is broken if it reports success without proving the child's `VmData` grew,
+its second thread never starts or it cannot read `VmData`. The override never bypasses a
+broken probe.
 
 **A stored component's first use.** After a restart a stored component compiles on its first call, in the same child, serially and with no function count (`compile_cache/lazy.rs`). The caller holds no cache lock: `Flights` elects one leader per sha. While the leader is queued for a slot, each other caller waits up to its own limit under the wait rule below, fixed when it arrived, and then answers busy; once the leader compiles, it waits up to its own deadline. Only a built, refused, memory or cpu outcome is passed on; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower takes the lead. The leader takes a slot in the scheduler's priority class, ahead of queued deploys, and the request's deadline (the root's for a composed call) bounds both the wait and the child. The wait is the longer of the time left less the CPU limit and half of the time left, at most one wall backstop, and the CPU limit with no deadline (ADR-0164 D4). At most 64 first uses wait; the next is busy at once. A leader that has to wait drops the component's bytes, reads them again after the grant and checks them against the digest it probed. A refusal is remembered in a lazy negative cache apart from the deploy one (`lazy::Negative`, in memory only): refused and memory for ten minutes, cpu for a minute after two in a row, and a cpu refusal never replaces a live refused or memory one. The entry is written after the executor's cache is updated, before the leader's slot frees and before the followers are released, so a follower, or a worker's artifact ask served by the parent, whose lookup misses finds it. A compile that waited for a slot looks at the disk entry again before it compiles.
 

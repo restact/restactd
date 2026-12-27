@@ -1,10 +1,10 @@
 # Observability
 
-restactd writes logs, serves two health endpoints, and can export traces, metrics and logs over OpenTelemetry. This page covers each and what to alert on.
+restactd writes logs, serves two health endpoints and can export traces, metrics and logs over OpenTelemetry.
 
 ## Logs
 
-Log events go to stderr, one event per line. The boot summary (the `store:`, `auth:` and similar lines printed at startup) goes to stdout as plain text. Lines starting `telemetry:`, `quota:`, `compile cache:` and `warning:` go to stderr; the rest of the summary goes to stdout.
+Collect both output streams. Log events go to stderr, one event per line. Most of the startup summary, including the `store:` and `auth:` lines, goes to stdout as plain text. Lines starting with `telemetry:`, `quota:`, `compile cache:` or `warning:` go to stderr.
 
 ```text
 telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)
@@ -26,7 +26,7 @@ Read the boot summary after every deployment: it states the store, the authentic
 | `RESTACT_ACCESS_LOG=1` | One `access` line per data-plane request, collection listing, SSE subscribe, registration create and delete, token mint, grant endpoint, token exchange and MCP `tools/call`: method, path, subject and status. Object values are never logged. The [configuration reference](../configuration.md#observability) lists the exact coverage. |
 | `RESTACT_ACCESS_LOG_INVOCATIONS=1` | With the access log on, also one line per verb invocation, with the `:verb` in the path. |
 
-With `RESTACT_ACCESS_LOG_INVOCATIONS=1` also set, an invocation line looks like this in text mode, and the same fields appear under `fields` in JSON mode. It carries the method, path, subject and status, and no error code:
+With `RESTACT_ACCESS_LOG_INVOCATIONS=1` also set, each invocation line records the method, path, subject and status. JSON mode puts them under `fields`. Neither format includes an error code. The example uses text mode.
 
 ```text
 access method=GET path=/act/demo:run subject=alice status=405
@@ -54,7 +54,7 @@ Both are exempt from the `RESTACT_ALLOWED_HOSTS` check, so a probe that addresse
 
 ## OpenTelemetry
 
-Export is off unless two things are true: the binary was built with the `otel` Cargo feature, and an endpoint is set. With no endpoint nothing is built and no socket opens. The released `-full` images are built with it. The local `Dockerfile` has no build argument for the `otel` feature, so a locally built image with export needs a custom build. From source:
+To export telemetry, build with the `otel` Cargo feature and set an endpoint. Without an endpoint, the host builds no exporter and opens no telemetry socket. The released `-full` images include the feature. The local `Dockerfile` has no build argument for `otel`, so exporting from a locally built image requires a custom build. To try it from source, run the following commands.
 
 ```sh
 cargo build -p restactd --release --features otel
@@ -141,7 +141,14 @@ webhook-audit: outcome=unknown scheme=github route=github/acme:recv
 
 A refusal carries one `reason` from a closed set: `too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp`, `mismatch`, `not-bound`, `secret-denied`, `secret-unavailable`, `key-too-short`, `owner-changed`, `replay`, `in-flight`, `guard-full`, `quota` and `rate-limited`. `guard-full` adds `scope=owner` or `scope=host` when the replay guard is full; with no `scope` it is a transient refusal that carries `Retry-After: 1`: the node's claim capacity, or a replay guard that could not record the delivery (its database did not answer, its log could not be written, or the system gave no random bytes). `replay` and `in-flight` are a delivery that lost its start to a claim held by an earlier delivery, possibly on another node. `rate-limited` is a mismatch the host did not recheck against the backend, or a second key load for one owner, both withheld to protect the secrets backend. The [troubleshooting page](troubleshooting.md#webhook-deliveries-fail) maps each reason to a fix.
 
-A delivery the blocking-read limiter refuses (`503` or `429`, before its signature check) writes no line and is not counted in `restact.webhook.deliveries`; the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) and tracing show it when enabled. A delivery that ran has no reason. Its line carries an `outcome` instead. `outcome=released` is a verb that failed, answered `400` or more, or was refused by the host after the signature check, and the claim is freed so a resend runs again. `outcome=unknown` means the worker was lost, or a store fault hit at the commit, after the verb may have committed. The host keeps the claim, so a resend is answered as a replay and the verb is not run twice. An accepted delivery writes no line.
+If the blocking-read limiter refuses a delivery (`503` or `429` before the signature check), the host writes no audit line and excludes it from `restact.webhook.deliveries`. Look for it in the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) or tracing if enabled.
+
+After the signature check, an audit line can carry an `outcome` instead of a refusal reason.
+
+- `outcome=released` means the verb failed, returned status `400` or higher, or the host refused the call after checking the signature. The host frees the claim, so a resend runs again.
+- `outcome=unknown` means the worker was lost or the store failed during commit. The verb may have committed, so the host keeps the claim and treats a resend as a replay to avoid running the verb twice.
+
+An accepted delivery writes no audit line.
 
 Lines for the reasons any sender can trigger without a valid signature (`too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp` and `future-timestamp`) are limited to 20 per 60 seconds for each reason. The rest are written as they happen. When an owner's share of the replay guard reaches 80%, the host writes `webhook-audit: reason=guard-near-full owner=<tag> count=N cap=N`, once for each time it crosses, where the tag is the first four bytes, in hex, of an opaque owner tag. A holder that finds its claim gone writes `webhook-audit: reason=claim-lost op=accept` or `op=release`.
 

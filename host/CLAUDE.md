@@ -17,7 +17,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
   CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_act` dispatcher and `GET /act` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
-  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit/mark frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp filter on sockets, exec and new processes; ADR-0177),
+  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit/mark and site-check (checked request, judge, prepare) frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp filter on sockets, exec and new processes; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   **`server/seal.rs`** (the HTTP edge of the server's `seal` verb on the secrets mount: refusal order, body parse, answer; the write is `wasm_exec/data.rs` `secret_seal`),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
@@ -125,7 +125,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   view in `docs/building-applications.md`). Invariant: every way a function's or an action's bytes, an HTTP verb's answer or a raised error leave a frame passes the judge
   in `invoke_core_resolved` or `invoke_native`, before the commit, a plain stored read passes it in `data_plane_op`, and listed
   rows pass it in the page loop of `wasm_exec/data.rs`, and an event passes it in `sse.rs` after the read gate, live or replayed; a new
-  exit, result kind or edge must be judged. Workers cannot run them: a parent refuses to start, a worker with registrations answers `500`.
+  exit, result kind or edge must be judged. Under isolation every hook runs in the parent (`parent.rs`); the worker asks for each verdict (`asking.rs`) and holds no hook, and one whose own builder has registrations answers an ordinary request `500`.
 - **`registry.rs`** — verb resolution: keyed on `(object-path-pattern, verb)` with an ancestor walk;
   `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
   `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and
@@ -163,7 +163,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
   injectable seam; the fetch runs detached on the blocking pool, and a request waits for it on the async side, holding no thread).
   `quota.rs` = per-tenant quotas, including the per-owner object-count cap and the per-owner storage residency cap (`RESTACT_QUOTA_STORAGE_BYTES`, bytes held), both carried by the store (`Store::object_cap`, `storage_cap`).
-  The Fs store's files live in `<data-dir>/store/` (`fs_store_root` in `store.rs`, the only data-dir path a worker opens, format `restact-fsstore/3`); parent-only files (`locks/data-dir.lock`, `webhook-replay.log`, `snapshots/`, `identity.key`) stay at the data-dir root, and a data dir with the old top-level layout is refused at start.
+  The Fs store's files live in `<data-dir>/store/` (`fs_store_root` in `store.rs`, the only data-dir path a worker opens, format `restact-fsstore/3`); parent-only files (`locks/data-dir.lock`, `webhook-replay.log`, `snapshots/`, `identity.key`, `refused-subjects.json`) stay at the data-dir root, and a data dir with the old top-level layout is refused at start.
+  `refused_subjects.rs` = the operator's list of refused subjects (ADR-0225): `refused_subjects/file.rs` or the PostgreSQL table (`pg/refused.rs`), written by `cli/subject.rs` and read every 2 s by `refused_subjects/reader.rs` in the server only. A place that signs somebody in or starts work asks `current()`; code inside a call tree asks `of_tree()`, the set `hold` keeps for that tree and `WireRequest.refused_subjects` carries to a worker. A new place that builds a principal goes in `host/tests/static_guards/principal_sites.rs`.
   `datadir_lock.rs` = the one-server-per-data-directory `flock` on `<data-dir>/locks/data-dir.lock`
   (ADR-0125 D1): a server holds it for its life, offline commands hold it while they work, and the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.

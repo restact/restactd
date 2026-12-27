@@ -48,8 +48,8 @@ the server's own route parser would not take as one concrete address (a pattern,
 an invisible character (a format character, white space other than U+0020, or any other default-ignorable code point
 except a variation selector), `\`, `?`, `#`, a `:` in the path, a segment that is empty, `.`, `..`, starts with `@` or
 starts or ends with a space, a path over 1024 bytes); a route whose verb name is not `[a-z][a-zA-Z0-9]*`; a revision
-that is empty, over 128 bytes or not visible ASCII; two preparations on one route; more than 256 registrations; and any
-registration under `RESTACT_ISOLATION=process`. No kind has to be named in `skip`. An empty list is the same as none.
+that is empty, over 128 bytes or not visible ASCII; two preparations on one route; and more than 256 registrations.
+No kind has to be named in `skip`. An empty list is the same as none.
 
 **D3. Coverage follows the called address.** The lookup takes the concrete route the frame was called on, after the alias
 `/a/:v` is joined, and splits it with the registry's own segment splitter. It never looks at the definition, so
@@ -149,10 +149,8 @@ shared state is held that it could poison.
 refusals sent before the dispatcher and the request timeout's own `504` are not marked. The listing `GET /act` is marked
 when it returns or filters on values that a check reaches. A covered binary value is sent `private, no-cache`.
 
-**D12. Workers come later, and fail closed now.** The parent refuses to start. A worker process whose own builder has
-registrations answers every request `500 internal` before any guest code, since today's request frame has no list to compare.
-Worker parity adds a separate request frame with the ordered list of scope, hook, skip names, network need and revision;
-the revision and its bounds are required now so that change adds no new argument.
+**D12. Process isolation.** Under process isolation the server runs every hook, as ADR-0229 says. A worker process whose
+own builder has registrations answers an ordinary request `500 internal` before any guest code.
 
 ## Alternatives considered
 
@@ -168,7 +166,6 @@ the revision and its bounds are required now so that change adds no new argument
 - **Pass hooks the pairwise subject.** A site could not compare it with its own records. The contract asks for the real one.
 - **Withhold the read set on every covered address.** It would turn targeted refresh off for a site-wide word check, while
   the field only names stored objects the caller can already read. Limited to prepared input.
-- **Refuse under isolation only for scopes a worker could reach.** Any root can compose a covered address.
 - **Skip names as strings.** An enum makes an unknown name impossible to write.
 
 ## Consequences
@@ -183,7 +180,6 @@ the revision and its bounds are required now so that change adds no new argument
 - Hook time is not charged to anyone's quota.
 - A covered verb can pass on fewer host refusals than before: only those its judged result carries.
 - `Restact-Read-Set` is missing on views built from prepared input, so those views refresh in full.
-- An operator who wants process isolation cannot use registrations until worker parity lands.
 
 Differences from restact-js, all deliberate:
 
@@ -213,8 +209,8 @@ Differences from restact-js, all deliberate:
 - **`restact` and `restact mcp`:** no change. The bridge passes on a code it does not know.
 - **Plugins:** the embed-host sheet gains the API, the client error-code sheet and the host config sheet one line each.
 
-Both executors share the engine, but registrations are in-process only (D12). The only store calls are `get_attrs` and the
-blob read of a binary value, so the memory, file and PostgreSQL stores behave alike.
+Both executors give the same answers. Under isolation the server runs every hook. The only store calls are `get_attrs` and
+the blob read of a binary value, so the memory, file and PostgreSQL stores behave alike.
 
 ## Residual risk
 

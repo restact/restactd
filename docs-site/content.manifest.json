@@ -32,14 +32,14 @@
     "slug": "start/tutorial",
     "group": "Get started",
     "order": 40,
-    "label": "Tutorial: build a small app"
+    "label": "Build a shared bookmark app"
   },
   {
     "src": "docs/concepts/overview.md",
     "slug": "concepts/overview",
     "group": "Concepts",
     "order": 10,
-    "label": "The model in one page"
+    "label": "How REST:ACT works"
   },
   {
     "src": "docs/concepts/verbs-and-objects.md",
@@ -74,7 +74,7 @@
     "slug": "concepts/language-tiers",
     "group": "Concepts",
     "order": 60,
-    "label": "Language tiers"
+    "label": "Compare language support"
   },
   {
     "src": "docs/guides/javascript.md",
@@ -116,7 +116,7 @@
     "slug": "guides/composition",
     "group": "Guides",
     "order": 60,
-    "label": "Compose verbs"
+    "label": "Call one verb from another"
   },
   {
     "src": "docs/guides/lifecycle-hooks.md",
@@ -158,7 +158,7 @@
     "slug": "guides/browser-apps",
     "group": "Guides",
     "order": 105,
-    "label": "Call a host from a browser app"
+    "label": "Use REST:ACT in a browser"
   },
   {
     "src": "docs/guides/ai-agents.md",
@@ -172,14 +172,14 @@
     "slug": "guides/agent-walkthrough",
     "group": "Guides",
     "order": 115,
-    "label": "Walkthrough: an agent and an object"
+    "label": "Call a verb over MCP"
   },
   {
     "src": "docs/guides/caller-walkthrough.md",
     "slug": "guides/caller-walkthrough",
     "group": "Guides",
     "order": 116,
-    "label": "Walkthrough: one verb, two callers"
+    "label": "One verb, two callers"
   },
   {
     "src": "docs/building-applications.md",
@@ -214,7 +214,7 @@
     "slug": "operate/observability",
     "group": "Operate",
     "order": 30,
-    "label": "Observability"
+    "label": "Logs, metrics and traces"
   },
   {
     "src": "docs/operate/performance.md",
@@ -403,7 +403,7 @@
     "slug": "project/limits",
     "group": "Project",
     "order": 36,
-    "label": "Limits, and when not to use restactd"
+    "label": "Known limits and tradeoffs"
   },
   {
     "src": "CHANGELOG.md",

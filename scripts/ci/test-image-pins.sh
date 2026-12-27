@@ -81,8 +81,8 @@ script_ fail "docker run, tag only"              "postgres:16"      "docker run 
 script_ fail "docker run after flags, tag only"  "openbao/openbao:2" "docker run --rm -p 8200:8200 openbao/openbao:2"
 script_ fail "docker pull, tag only"             "busybox:1"        "docker pull busybox:1"
 # Makefile image variable
-mk; printf 'STRUCTURIZR_IMAGE ?= structurizr/structurizr:latest\n' > "$D/Makefile"; run "$D"; verdict fail "Makefile *_IMAGE assignment, floating" "structurizr/structurizr:latest"
-mk; printf 'STRUCTURIZR_IMAGE ?= structurizr/structurizr:2025.11.09@%s\n' "$DG" > "$D/Makefile"; run "$D"; verdict pass "Makefile *_IMAGE assignment, pinned" ""
+mk; printf 'TEST_IMAGE ?= postgres:latest\n' > "$D/Makefile"; run "$D"; verdict fail "Makefile *_IMAGE assignment, floating" "postgres:latest"
+mk; printf 'TEST_IMAGE ?= postgres:16@%s\n' "$DG" > "$D/Makefile"; run "$D"; verdict pass "Makefile *_IMAGE assignment, pinned" ""
 # workflow service image
 mk; mkdir -p "$D/.github/workflows"; printf 'jobs:\n  j:\n    services:\n      pg:\n        image: postgres:16\n' > "$D/.github/workflows/ci.yml"; run "$D"; verdict fail "workflow service image, tag only" "postgres:16"
 

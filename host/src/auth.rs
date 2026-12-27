@@ -560,6 +560,8 @@ pub(crate) enum SubjectRefusal {
     Colon,
     /// Unicode whitespace (external sources only, unless relaxed).
     Whitespace,
+    /// A name the operator's list refuses (ADR-0225).
+    Refused,
 }
 
 impl SubjectRefusal {
@@ -572,6 +574,7 @@ impl SubjectRefusal {
             SubjectRefusal::FormatCharacter => "format-character",
             SubjectRefusal::Colon => "colon",
             SubjectRefusal::Whitespace => "whitespace",
+            SubjectRefusal::Refused => "refused-subject",
         }
     }
 }
@@ -683,6 +686,10 @@ impl SubjectRules {
         }
         if sub.chars().any(char::is_control) {
             return Some(SubjectRefusal::ControlCharacter);
+        }
+        // Read at each sign-in, so it holds from the reader's next publish.
+        if crate::refused_subjects::current().contains(sub) {
+            return Some(SubjectRefusal::Refused);
         }
         if mechanism == "hs256" {
             return None;

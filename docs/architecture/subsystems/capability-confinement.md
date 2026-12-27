@@ -14,6 +14,9 @@ sources:
   - path: host/src/store.rs
   - path: host/src/canonical_json.rs
   - path: host/src/auth.rs
+  - path: host/src/refused_subjects.rs
+  - path: host/src/refused_subjects
+  - path: spec/decisions/0225-an-operator-can-refuse-a-subject.md
   - path: wit/object.wit
   - path: spec/decisions/0003-untrusted-upload-trust-model.md
   - path: spec/decisions/0008-execution-identity-runs-as-caller.md
@@ -33,13 +36,36 @@ sources:
 
 # Capability confinement: a verb never exceeds its caller
 
-The threat model is **untrusted, possibly malicious uploads** (ADR-0003). A verb runs as its caller
-(ADR-0008): effective authority is the caller's authority intersected with the verb's declared
-capabilities and the object/verb policy. The one deliberate exception is `?runs_as=owner`
-(ADR-0044), which switches to the owner's subject-only principal (`registrant_principal` in
-`host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller. That narrows C1 for what the switched frame composes: a frame whose authority is lent (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription firing) runs a verb that does not switch itself only when `DeployedVerb.code_writer` shows its owner wrote the current code with a full-authority credential (ADR-0196; the check is in `invoke_core_resolved`, before the switch). Before that writer check, a lent frame refuses a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`CallerCtx.pinned_owner`, read from `DeploymentRecord.call_owners` when the calling verb was written, or from `RegistrationRecord.target_owner` for a firing's root), so a `*:` pattern or a shadowing definition never runs a stranger's code on lent authority (ADR-0197).
+The host treats every upload as **untrusted and potentially malicious** (ADR-0003). By default,
+a verb runs as its caller (ADR-0008). Its effective authority is the intersection of the caller's
+authority, the verb's declared capabilities and the object or verb policy.
+
+The exception is `?runs_as=owner` (ADR-0044). The host switches to the owner's subject-only
+principal (`registrant_principal` in `host/src/wasm_exec.rs`) only after the real caller passes
+the execute check.
+
+A frame uses lent authority below a `runs_as=owner` switch or a hook's root, or during a
+schedule or subscription firing. This narrows C1 for composed calls. For an uploaded verb that doesn't
+switch authority itself, `DeployedVerb.code_writer` must show that its owner wrote the current
+code with a full-authority credential (ADR-0196). The check runs in `invoke_core_resolved`
+before the switch.
+
+Before checking the writer, a lent frame checks the owner of a non-switching, non-native
+callee. The owner must be the lender or the owner pinned for the exact call edge.
+`CallerCtx.pinned_owner` comes from `DeploymentRecord.call_owners` recorded when the caller
+was written, or from `RegistrationRecord.target_owner` at the root of a firing. This prevents
+a `*:` pattern or a shadowing definition from running a stranger's code on lent authority
+(ADR-0197).
 
 `RESTACT_TRUSTED_AUTHORS` (ADR-0227) limits, for every frame, whose code may run with the principal's authority. After the two lent-authority checks and before the switch, `invoke_core_resolved` asks `trusted_author_admits` (`host/src/policy.rs`), which reads only the principal and the verb's `AuthorFacts` (owner, code writer, grants, `runs_as=owner`, native). A refusal is `403 forbidden` with one fixed detail; a hook's root is exempt. Unset, every verb is admitted. An isolation worker reads the same variable, and a value it cannot use trusts nobody (`trusted_authors_or_nobody`).
+
+An operator can refuse a subject (`host/src/refused_subjects.rs`; ADR-0225). The list is asked wherever a subject
+signs in or something starts as one: every credential (`SubjectRules::classify`, and the delegated token's subject and
+actor in `edge_auth.rs`), a grant's exchange and redemption, the liveness of a grant a firing runs under, a schedule or
+subscription firing, a lifecycle hook, the `runs_as=owner` switch (natives included, `503 unavailable`, after the
+execute, lent-authority and trusted-author checks) and an open event stream. One call tree decides from the list it
+began with (`hold` / `of_tree`), a sign-in from the list as it is now (`current`). Nothing stored changes, and the
+rule that binds a token to one actor still counts a refused grant as live.
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
 `get-at`/`remove-at` resolve through `ExecCtx::bound_read_allowed` (the object's gate, asked before `get` searches for an inherited value), `buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
@@ -82,12 +108,13 @@ state: `object.set`/`set-at`/`remove`/`remove-at`/`delete`/`delete-at`/`remove-b
 `call_allowed` (`wasm_exec/types.rs`) evaluates declared calls including `*:<verb>` patterns
 (ADR-0043; actions only).
 
-The subject-matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`,
-plus the instance-only `prop:<name>`) lives in `host/src/policy.rs` and is shared by verb policy,
-property ACLs and `$policy`; `inherited` is a word of an object's `read` list only. Verb policy also has `readers:<path>`, so a verb-policy check answers one of
-admits, refuses or could not tell (`policy::Decision`): the last is a store read that failed, is never an
-admission, and is answered `503` when no other matcher admits. The black-box proof is shell: `scripts/spike-smoke.sh`
-(the security spine) and `scripts/auth-test.sh`.
+The subject matcher vocabulary
+(`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, plus the instance-only `prop:<name>`)
+lives in `host/src/policy.rs`. Verb policies, property ACLs and `$policy` draw from this
+vocabulary. Only the `read` list of an object's `$policy` accepts `inherited`. Verb policies also accept `readers:<path>`. This makes three decisions possible (`policy::Decision`). The check
+can admit the caller, refuse the caller or fail to decide because a store read failed. A
+failed read never grants access. If no other matcher admits the caller, the host returns `503`.
+The black-box checks run in `scripts/spike-smoke.sh` and `scripts/auth-test.sh`.
 
 **A verb changes no member list (ADR-0042).** A `prop:` property may hold a list of names. Where the object's own
 `$policy` names it, `host/src/wasm_exec/member_list.rs` refuses every verb-tier write or removal, at the call and again

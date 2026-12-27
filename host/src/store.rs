@@ -7455,7 +7455,8 @@ pub(crate) mod sync_trace {
 
 /// Copy a snapshot of the store at `store_root` into `dest` (created), in [`checkpoint_plan`]'s
 /// order. The snapshot mirrors the data directory: the artifacts go to `dest/store/` and the webhook
-/// replay log (when there is one at `replay_log`) to `dest/webhook-replay.log`. Only the known
+/// replay log (when there is one at `replay_log`) to `dest/webhook-replay.log`, and the list of refused
+/// subjects beside it (ADR-0225 D7). Only the known
 /// artifacts are enumerated, never a walk of a directory, which may hold the snapshots directory
 /// itself. A failure removes a `dest` this call created.
 pub(crate) fn copy_snapshot(store_root: &Path, replay_log: Option<&Path>, dest: &Path) -> io::Result<()> {
@@ -7504,7 +7505,8 @@ fn copy_snapshot_guarded(
     let existed = dest.exists();
     let r = (|| {
         let plan = checkpoint_plan(store_root);
-        for src in plan.iter().map(PathBuf::as_path).chain(replay_log) {
+        let list = replay_log.map(|log| log.with_file_name(crate::refused_subjects::LIST_FILE));
+        for src in plan.iter().map(PathBuf::as_path).chain(replay_log).chain(list.as_deref()) {
             ensure_regular_tree(src)?;
         }
         let store_dest = dest.join(STORE_SUBDIR);
@@ -7519,6 +7521,9 @@ fn copy_snapshot_guarded(
             after(src);
             if let (Some(log), true) = (replay_log, name == "state") {
                 copy_entry(rustix::fs::CWD, log, log, &dest.join(WEBHOOK_REPLAY_LOG), false)?;
+            }
+            if let (Some(list), true) = (list.as_deref(), name == "state") {
+                copy_entry(rustix::fs::CWD, list, list, &dest.join(crate::refused_subjects::LIST_FILE), false)?;
             }
         }
         Ok(())
@@ -7591,7 +7596,8 @@ pub(crate) fn verify_snapshot(dir: &Path) -> Result<(), String> {
             format!("{shown} has no {STORE_SUBDIR}/ directory, so it is not a snapshot")
         });
     }
-    verify_store_root(&store)
+    verify_store_root(&store)?;
+    crate::refused_subjects::file::read(&dir.join(crate::refused_subjects::LIST_FILE)).map(drop)
 }
 
 /// Check a store root without writing anything (ADR-0125 D3): `format.json` names a layout this

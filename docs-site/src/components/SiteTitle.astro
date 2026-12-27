@@ -1,19 +1,14 @@
 ---
-/* SiteTitle -- the header brand, restact-site's masthead lockup on the same band: the REST:ACT
-   wordmark (white, Public Sans 700, as on restact.org), linking to the main site, then
-   "restactd docs", linking to the docs home.
+import { projectHome } from '../../site.config.mjs';
+import Wordmark from './Wordmark.astro';
 
-   Under restact.org/docs the docs share the site's origin, so the wordmark goes to `/`. On any
-   other host, such as the GitHub Pages build, `/` is not the main site, so it goes to restact.org. */
-import { SITE_HOME_URL } from '../../site.config.mjs';
 const { siteTitleHref } = Astro.locals.starlightRoute;
-const sameOrigin = new URL(SITE_HOME_URL).origin === new URL(import.meta.env.SITE ?? SITE_HOME_URL).origin;
-const home = sameOrigin ? '/' : `${SITE_HOME_URL}/`;
+const home = projectHome(import.meta.env.BASE_URL);
 ---
 
 <div class="site-title sl-flex">
-  <a class="wordmark" href={home} translate="no">REST:ACT</a>
-  <a class="product" href={siteTitleHref} translate="no">restactd docs</a>
+  <Wordmark href={home} />
+  <a class="product" href={siteTitleHref} translate="no"><span>restactd </span>docs</a>
 </div>
 
 <style>
@@ -23,42 +18,47 @@ const home = sameOrigin ? '/' : `${SITE_HOME_URL}/`;
     white-space: nowrap;
     min-width: 0;
   }
-  a {
-    display: inline-flex;
-    align-items: center;
-    min-height: 44px;
-    color: var(--on-brand);
-    font-family: var(--font-brand);
+  .site-title :global(.wordmark) {
+    line-height: 1.3;
+  }
+  .product {
+    padding-inline-start: 14px;
+    border-inline-start: 1px solid var(--line);
+    color: var(--ink-2);
+    font-size: 15px;
+    font-weight: 550;
     text-decoration: none;
     text-underline-offset: 0.35em;
   }
-  a:hover {
-    color: var(--on-brand);
-  }
-  /* restact-site's .wordmark, value for value. */
-  .wordmark {
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: 0.02em;
-  }
-  /* The site's nav-link type, set off from the wordmark by a hairline. */
-  .product {
-    padding-left: 14px;
-    border-left: 1px solid rgb(255 255 255 / 0.35);
-    min-height: 24px;
-    font-size: 15px;
-    font-weight: 500;
-  }
   .product:hover {
+    color: var(--signal);
     text-decoration: underline;
     text-decoration-thickness: 1px;
   }
-  .site-title :focus-visible {
-    outline-color: var(--on-brand);
-  }
-  /* Below this the label would be clipped by the search and menu buttons; the wordmark stays. */
-  @media (max-width: 23.75rem) {
+  /* Leave room for Starlight's search and menu buttons. */
+  @media (max-width: 600px) {
+    .site-title {
+      gap: 8px;
+    }
+    .site-title :global(.wordmark) {
+      font-size: 1.25rem;
+      gap: 6px;
+    }
+    .site-title :global(.wordmark svg) {
+      width: 30px;
+      height: 28px;
+    }
     .product {
+      font-size: 0.86rem;
+      padding-inline-start: 9px;
+    }
+  }
+  @media (max-width: 420px) {
+    .product {
+      text-transform: capitalize;
+      line-height: 2.5;
+    }
+    .product span {
       display: none;
     }
   }

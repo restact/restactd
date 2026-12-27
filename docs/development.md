@@ -1,35 +1,52 @@
 # Development
 
-How to build, run, test and extend restactd. If you are new to the code, read
-[Architecture](architecture.md) first.
+To run the server from a checkout, start with the toolchain setup and the
+build commands below. The test tables help you choose a suite for your change.
+For a tour of the code, read [Architecture](architecture.md).
 
 ## Toolchain
 
-Rust is pinned to an exact version (currently 1.100.1). [`mise.toml`](../mise.toml) is the source
-of truth; [`rust-toolchain.toml`](../rust-toolchain.toml) mirrors it (plus the `wasm32-wasip2`
-target and `rustfmt`/`clippy`) for rustup-only callers and CI, and the workspace `rust-version`
-in `Cargo.toml` is its major.minor; the `rust:` tag and digest of the Dockerfile's builder and runners stages (and `release/build.Dockerfile`'s) is the fourth site.
-`make check-toolchain-pin` fails if they disagree. To bump Rust, edit all four together and fix what the new clippy reports. CI installs the
-pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time setup:
+From the repository root, run the setup script. You can run it again safely
+and you don't need sudo.
 
 ```sh
 ./scripts/bootstrap.sh
 ```
 
-This installs (idempotently, without sudo): the Rust toolchain and wasm target, the WebAssembly
-component tooling (`cargo-component` at the version CI uses and `wasm-tools` at the version `mise.toml` pins), and the
-git hooks. The tools `make ci` and your first `git commit` need are pinned in `mise.toml`: gitleaks
-(the pre-commit secret scan), cargo-deny, cargo-nextest (parallel `host-tests`), shellcheck, node, actionlint and zizmor. When [mise](https://mise.jdx.dev) is
-installed the script runs `mise install` for them; without mise it lists what is missing and where to
-get it. A tool counts as present only when it is on `PATH`, because `make` runs it from there: if mise
-installed it but your shell cannot see it, the script says so and exits non-zero. Add
-`eval "$(mise activate bash)"` to your shell rc (or put mise's shims directory on `PATH`) and open a new shell.
-The Python gates (`openapi-validate`, `plugins-check`, and the pin guards `check-toolchain-pin`,
-`check-actions-pinned-test`, `check-image-pins-test`, `check-image-pins-resolve-test` and
-`check-image-pins-resolve`, plus `make sync-image-pins`) need Python 3.11 or newer with PyYAML and jsonschema,
-which the script installs with `pip` when they are absent (hashed wheels, from `scripts/ci/requirements.txt`).
-`plugins-check` also compares your commits with `origin/main`, so a fresh clone or fork needs
-`git fetch origin main` first (it exits 2 without it, or takes `PLUGINS_RANGE=<revision range>`).
+The script installs Rust, the WebAssembly target, the component tools
+(`cargo-component` at the version CI uses and `wasm-tools` at the version
+`mise.toml` pins) and the Git hooks.
+
+For `make ci` and your first `git commit`, `mise.toml` also pins gitleaks
+(the pre-commit secret scan), cargo-deny, cargo-nextest (parallel `host-tests`),
+shellcheck, node, actionlint and zizmor. If you have [mise](https://mise.jdx.dev),
+the script runs `mise install`. Otherwise, it lists missing tools and where
+to get them.
+
+If setup fails after mise has installed a tool, check your `PATH`. The script
+exits with an error if your shell can't find a tool that `make` needs.
+In Bash, add `eval "$(mise activate bash)"` to your shell startup file, or put
+mise's shims directory on `PATH`. Open a new shell and rerun setup.
+
+The Python checks (`openapi-validate`, `plugins-check`, `check-toolchain-pin`,
+`check-actions-pinned-test`, `check-image-pins-test`, `check-image-pins-resolve-test`
+and `check-image-pins-resolve`) and `make sync-image-pins` need Python 3.11
+or newer with PyYAML and jsonschema. If those packages are missing, setup
+uses `pip` to install the hashed wheels from `scripts/ci/requirements.txt`.
+
+On a fresh clone or fork, `plugins-check` needs a local copy of `origin/main`
+to compare with your commits. Run `git fetch origin main` first or set
+`PLUGINS_RANGE=<revision range>`. Without either, the check exits 2.
+
+**Updating Rust.** The project pins Rust 1.100.1 in [`mise.toml`](../mise.toml).
+[`rust-toolchain.toml`](../rust-toolchain.toml) mirrors that version and adds the
+`wasm32-wasip2` target, `rustfmt` and `clippy` for rustup and CI. The workspace
+`rust-version` in `Cargo.toml` uses the same major and minor version. Update
+these files together with the `rust:` tags and digests for the builder and
+runners in the Dockerfile and in `release/build.Dockerfile`.
+`make check-toolchain-pin` fails if the versions disagree. Fix any new Clippy
+warnings. CI installs the exact version through `.github/actions/rust-toolchain`,
+so it never depends on the "newest stable" release.
 
 ### Formatting
 
@@ -49,25 +66,33 @@ Branches cut before the format commit (its sha is in `.git-blame-ignore-revs`) t
 
 ### How long `make ci` takes
 
-As a rough guide, on a machine with six CPUs and a warm build directory, the parts of `make ci` take:
-1.5 minutes for the static guards, 1 to 5 for clippy and the unit tests, about 5 for restactd's own
-suite (`host-tests`, plus about 3 for the runner and example builds it needs), 1 for cargo-deny and
-the secrets scan, and under 1 for the plugin lint. (`host-tests` runs the integration binaries
-concurrently under cargo-nextest.)
-That is about 9 to 17 minutes on an unchanged
-tree, and about 25 after a change to the host crate, which rebuilds the test binaries. From a cold
-build directory, expect about 30 minutes. A machine with fewer cores, including a standard
-GitHub-hosted runner, takes longer. `make suites`, the black-box suites, add about 35 minutes on
-top.
+On a six-CPU machine, allow 9 to 17 minutes for `make ci` with a warm build
+directory and an unchanged tree. A change to the host crate rebuilds the
+test binaries and brings the total to about 25 minutes. A cold build takes
+about 30 minutes. Machines with fewer cores, including a standard GitHub-hosted
+runner, take longer. The black-box suites in `make suites` add about 35 minutes.
+
+| Step | Approximate time with a warm build directory |
+|---|---|
+| Static checks | 1.5 minutes |
+| Clippy and unit tests | 1 to 5 minutes |
+| `host-tests` | 5 minutes, plus about 3 to build the runners and examples |
+| cargo-deny and the secrets scan | 1 minute |
+| Plugin lint | Under 1 minute |
+
+`host-tests` runs the integration binaries concurrently with cargo-nextest.
 
 ### Gotchas (read these first)
 
-- The host binds `127.0.0.1:8080`, so run one instance at a time. Restart it by killing whatever
-  is listening on that port (`lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill`), never
-  `pkill -f target/debug/restactd`, which matches by binary path and kills every restactd
-  on the machine. Run it in the background when it must persist across steps. The black-box
-  suites take `RESTACT_TEST_PORT=<free port>` (default 8080; `RESTACT_CONFORMANCE_PORT` is an alias
-  for `conformance-test.sh`) and clean up only a restactd listening on that port.
+- The server listens on `127.0.0.1:8080` by default. Stop your own foreground
+  server with Ctrl-C or choose another port. Before using
+  `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill`, confirm the listener is
+  yours and safe to stop. Never use `pkill -f target/debug/restactd`. It can
+  kill other sessions' servers on unrelated ports. Run the server in the
+  background if you need it across steps.
+- Give the black-box suites a free port with `RESTACT_TEST_PORT=<free port>`.
+  They default to 8080 and clean up only a restactd on the selected port.
+  `RESTACT_CONFORMANCE_PORT` is an alias for `conformance-test.sh`.
 - The workspace members are `host`, `host/cwasm`, `conformance` and `cli` (the `restact` client and
   its MCP bridge).
   `examples/` and `sdk/` are excluded: they build for `wasm32-wasip2` (with `cargo-component`, or
@@ -81,9 +106,9 @@ top.
 
 ## Make targets
 
-A top-level [`Makefile`](../Makefile) wraps every command on this page: the cargo invocations, the
-`scripts/` suites, the CI gates, and the Docker build/run. Run `make` (or `make help`) for the
-grouped, self-documenting list. The raw commands below still work; the targets are just shortcuts.
+The top-level [`Makefile`](../Makefile) has shortcuts for Cargo commands,
+the `scripts/` test suites, CI checks and Docker builds. Run `make` or
+`make help` to list targets by task. You can also run the commands directly.
 
 | Target | Runs |
 |---|---|
@@ -103,6 +128,10 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
 
 ## Build / run
+
+Run these commands from the repository root. The server stays in the foreground,
+so use a second terminal for requests. By default it starts with an empty
+in-memory store and no authentication. Keep it on loopback.
 
 ```sh
 cargo build -p restactd          # or: make build
@@ -125,8 +154,8 @@ which `make run` has the demo, docs, and both scripting tiers available.
 
 ## Test
 
-Tests are the source of truth. Most black-box scripts start their own copy of the host, so stop any
-running instance first.
+Most black-box scripts start their own server. Give the suite a free port
+or stop your own local server first.
 
 | Command | Covers |
 |---|---|
@@ -170,8 +199,7 @@ RESTACT_BASE_URL=https://your-host ./target/debug/restact-conformance
 
 ### Coverage
 
-Coverage is informational (no CI gate) and reported as two separate numbers, because a single
-percentage would conflate code that is verifiable in two different ways:
+CI reports unit and functional coverage separately. Neither percentage blocks a merge.
 
 | Command | What it measures |
 |---|---|
@@ -193,7 +221,7 @@ black-box suite rather than reaching for a unit test that can't exist.
 
 ## Docker
 
-The repo ships a self-contained multi-stage [`Dockerfile`](../Dockerfile). The builder compiles the
+The multi-stage [`Dockerfile`](../Dockerfile) builds the
 host plus the example verbs. Both scripting-tier runners come from a stage that runs
 [`scripts/release/runners-inner.sh`](../scripts/release/runners-inner.sh), the same script and pins
 (`release/versions.env`, with a checksum-verified WASI SDK) as the release, so the image carries the
@@ -201,6 +229,9 @@ release's runner bytes. The runtime image is a slim,
 non-root Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to `localhost`, `127.0.0.1` and `[::1]` until you
 override it with the names clients use.
+
+Choose either the Make targets or the raw Docker commands. Run the health
+check in a second terminal while the container is running.
 
 ```sh
 make docker-build                    # docker build -t ghcr.io/restact/restactd:dev . (IMAGE=restactd for a plain local name)
@@ -250,9 +281,9 @@ cancels or waits behind a push to `main`. A red nightly is a real break on merge
 Its verdict is reported on its own: the last-green lookup behind the docs-only skip counts push runs only, so a
 nightly never becomes the base.
 
-To see the docs site as deployed, with its full-size diagram files, run `make docs-site-preview`. It needs Docker
-for the C4 export and the Chromium that `make docs-site-install` downloads, and it serves on loopback at
-`DOCS_SITE_PORT` (default 9191).
+Run `make docs-site-install` to install the site dependencies, including LikeC4 and the Chromium browser that renders diagrams.
+Then run `make docs-site-preview` to build the site and serve it on loopback at `DOCS_SITE_PORT` (default 9191).
+Use `make c4-local` to explore the architecture model on its own.
 
 Every CI job runs on GitHub-hosted runners: pushes, scheduled and manual runs, and pull requests, forks
 included. Each `runs-on` is a pinned image label (`ubuntu-26.04`, or a pinned macOS or Arm label in the release
@@ -262,9 +293,10 @@ whose values are not all on its allowlist; it also refuses a job with no `timeou
 smaller than a workstation, so a timing-sensitive test can fail there where it passes locally. A re-run may
 unblock a pull request only alongside a filed issue: a flaky failure is a bug to root-cause, not to retry away.
 
-The real control is that the restact org registers no self-hosted runner, so a pull request's
-`runs-on: self-hosted` has no runner to land on. `check-runner-routing` keeps the workflow files honest; a pull
-request runs its own copy of it, so it is hygiene on the trusted branch, not the boundary.
+The restact organization has no self-hosted runner registered, so a pull request
+that specifies `runs-on: self-hosted` has nowhere to run. A pull request runs
+its own copy of `check-runner-routing`, so the check can catch mistakes but
+can't enforce runner isolation on its own.
 
 The DCO check ([`dco.yml`](../.github/workflows/dco.yml)) runs on every pull request, drafts included, and
 fails when a non-merge commit lacks a `Signed-off-by:` line matching its author. It is not a required check,

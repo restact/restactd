@@ -225,8 +225,17 @@ fn query_wall_past_its_deadline_reads_nothing() {
         assert!(timed_out(&r), "{}: want Err(DeadlinePassed), got {:?}", b.name, r.as_ref().map(|p| p.0.len()));
         assert_eq!(fault.get_attrs_log().len(), gets, "{}: a record was read past the deadline", b.name);
         assert_eq!(fault.query_calls(), queries, "{}: a store batch was fetched past the deadline", b.name);
-        let via_verb =
-            exec.ctx().verb_query(&format!("{q}/"), None, false, None, 100, None, &who("alice"), Some(Instant::now()));
+        let via_verb = exec.ctx().verb_query(
+            &format!("{q}/"),
+            None,
+            false,
+            None,
+            100,
+            None,
+            &who("alice"),
+            Some(Instant::now()),
+            64 << 20,
+        );
         assert!(timed_out(&via_verb), "{}: verb_query ignored a passed deadline", b.name);
     }
 }
@@ -246,7 +255,8 @@ fn query_wall_without_a_deadline_returns_the_full_page() {
             let (tx, rx) = std::sync::mpsc::channel();
             let (e, pre) = (exec.clone(), format!("{q}/"));
             std::thread::spawn(move || {
-                let _ = tx.send(e.ctx().verb_query(&pre, None, false, None, 0, None, &who("alice"), deadline));
+                let _ =
+                    tx.send(e.ctx().verb_query(&pre, None, false, None, 0, None, &who("alice"), deadline, 64 << 20));
             });
             assert!(
                 park.wait_reached(Duration::from_secs(15)),

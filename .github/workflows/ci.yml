@@ -233,8 +233,6 @@ jobs:
         run: make check-image-pins-test
       - name: the image-pin resolve check and its --list mode (offline self-test)
         run: make check-image-pins-resolve-test
-      - name: the Structurizr pull falls back between the mirror and Docker Hub (offline self-test)
-        run: make check-pull-image-test
       - name: no workflow step installs from the distro mirrors
         run: make check-no-apt-test
       - name: the docs build image matches the locked Playwright version
@@ -348,9 +346,11 @@ jobs:
         run: make check-fmt-skips-pair check-fmt-skips-pair-selftest
       - name: image scripts contract static check
         run: make image-check-test
-      # Node only, about a second: a host change that moves an arrow regenerates the DSL (`make c4-gen`) in the same PR.
+      # Node only, about a second: a host change that moves an arrow regenerates the LikeC4 model (`make c4-gen`) in the same PR.
       - name: C4 model matches the source tree
         run: make check-c4
+      - name: LikeC4 commands and docs build order (offline)
+        run: make check-c4-recipes
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check
