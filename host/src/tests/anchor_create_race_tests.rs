@@ -65,6 +65,20 @@ impl Chan {
         self.asked.lock().unwrap().clear();
         while self.rx.lock().unwrap().try_recv().is_ok() {}
     }
+    /// Read events until one satisfies `want`, or the lock request `noted` is recorded.
+    pub(crate) fn until_noted(&self, what: &str, noted: Option<&str>, want: impl Fn(&Ev) -> bool) {
+        let deadline = std::time::Instant::now() + STEP;
+        while std::time::Instant::now() < deadline {
+            if noted.is_some_and(|n| self.asked.lock().unwrap().iter().any(|a| a == n)) {
+                return;
+            }
+            if self.rx.lock().unwrap().recv_timeout(Duration::from_millis(10)).is_ok_and(|e| want(&e)) {
+                return;
+            }
+        }
+        let asked = self.asked.lock().unwrap().clone();
+        panic!("nothing reported while waiting for {what}; locks asked for: {asked:?}")
+    }
     /// Read events until one satisfies `want`.
     pub(crate) fn until(&self, what: &str, want: impl Fn(&Ev) -> bool) -> Ev {
         let rx = self.rx.lock().unwrap();
