@@ -127,18 +127,33 @@ fn shown_members(record: &Attrs) -> Attrs {
     members
 }
 
+fn judged_record(mut record: Attrs) -> Attrs {
+    if !record.is_empty() {
+        record.entry("$policy".into()).or_insert_with(|| birth_policy_json().into());
+    }
+    record
+}
+
+/// A write of the record that was not made, since an earlier one landed after its error in the meantime.
+fn overtaken() -> InvokeError {
+    InvokeError::Unavailable(
+        "another write of the secret took effect meanwhile, and this one did not; send it again".into(),
+    )
+}
+
 fn unresolved() -> InvokeError {
     InvokeError::Unavailable(crate::wasm_exec::POLICY_UNRESOLVED_DETAIL.to_string())
 }
 
 impl ExecCtx {
-    /// The stored record, empty where there is none. One without a `$policy` is judged as owner-only.
+    /// The stored record, empty where there is none.
+    fn stored_record(&self, name: &str) -> Outcome<Attrs> {
+        self.store.get_attrs(&record_key(name)).map_err(|e| store_fault(name, "read", &e))
+    }
+
+    /// The record to judge. One without a `$policy` is judged as owner-only.
     fn secret_record(&self, name: &str) -> Outcome<Attrs> {
-        let mut record = self.store.get_attrs(&record_key(name)).map_err(|e| store_fault(name, "read", &e))?;
-        if !record.is_empty() {
-            record.entry("$policy".into()).or_insert_with(|| birth_policy_json().into());
-        }
-        Ok(record)
+        self.stored_record(name).map(judged_record)
     }
 
     fn secrets_backend(&self) -> Outcome<Arc<dyn SecretsBackend>> {
@@ -311,7 +326,8 @@ impl ExecCtx {
         // No hold on the missing parents or the governing anchor: no write of an object reads a secret, so any order of
         // the two is a valid one, and the hold would keep somebody else's folder locked during the backend's calls.
         self.with_hidden_answer(&key, &answer, &mut |_hold, met| {
-            let stored = self.secret_record(name)?;
+            let read = self.stored_record(name)?;
+            let stored = judged_record(read.clone());
             let created = stored.is_empty();
             if created {
                 self.admit(SECRET_AUTHORITY, &mut at_free_name())?;
@@ -368,9 +384,14 @@ impl ExecCtx {
             }
             let actor = crate::delegation::request_actor();
             crate::provenance::stamp(&mut record, principal.subject.as_deref(), actor.as_deref(), created);
-            if let Err(e) = self.store.put_attrs(&key, &record) {
+            let failed = match self.store.put_attrs_if(&key, &record, &read) {
+                Ok(true) => None,
+                Ok(false) => Some((true, overtaken())),
+                Err(e) => Some((crate::store::definitely_refused(&e), store_fault(name, "write", &e))),
+            };
+            if let Some((refused, answer)) = failed {
                 if let Some(version) = &version {
-                    if crate::store::definitely_refused(&e) {
+                    if refused {
                         remove_value(&*backend, name, version);
                     } else {
                         // The write may still land, and then the record names this value. If not, nothing can use it.
@@ -380,7 +401,7 @@ impl ExecCtx {
                         );
                     }
                 }
-                return Err(store_fault(name, "write", &e));
+                return Err(answer);
             }
             if let Some(old) = in_service.filter(|_| removing && !past_deadline()) {
                 // The record remembers this version, so a failure here is retried by a later write or the `DELETE`.
@@ -400,7 +421,8 @@ impl ExecCtx {
         let backend = self.secrets_backend()?;
         let key = record_key(name);
         self.coordinator.with_locks_shared(&[&key], &[], &mut || {
-            let record = self.secret_record(name)?;
+            let read = self.stored_record(name)?;
+            let record = judged_record(read.clone());
             if record.is_empty() {
                 return Err(InvokeError::NotFound);
             }
@@ -430,7 +452,11 @@ impl ExecCtx {
                         .into(),
                 )
             })?;
-            self.store.delete_attrs(&key).map_err(|e| store_fault(name, "write", &e))
+            match self.store.delete_attrs_if(&key, &read) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(overtaken()),
+                Err(e) => Err(store_fault(name, "write", &e)),
+            }
         })
     }
 
