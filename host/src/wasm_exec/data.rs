@@ -2901,6 +2901,10 @@ impl ExecCtx {
             let Some(v) = attrs.get(name) else { continue };
             // A buffered creation is its creator's, to the read gate too.
             let creator = buf.is_some_and(|b| b.pending_create).then(|| principal.label());
+            // A holder with a corrupt `$owner` supplies nobody, whatever stands above it.
+            if attrs.get("$owner").is_some_and(|v| !v.is_string()) {
+                continue;
+            }
             if !self.reference_reads(ancestor, &as_created(attrs, creator), principal)? {
                 continue;
             }
