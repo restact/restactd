@@ -281,6 +281,35 @@ fn long_sort_keys_order_by_all_their_bytes() {
     }
 }
 
+/// A verb's page ends where its bytes do, and an array order value counts, so ordering by it halves the page.
+#[test]
+fn a_verb_page_ends_at_the_same_row_on_every_store() {
+    for b in backends() {
+        let p = root();
+        let value = Value::Array(vec![json!([]); 1024]);
+        for i in 0..10 {
+            put(&b.store, &format!("{p}r{i:02}"), &[("$owner", json!("alice")), ("k", value.clone())]);
+        }
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let alice = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
+        for (order, want) in [(None, vec![2; 5]), (Some("k"), vec![1; 10])] {
+            let (mut token, mut sizes) = (None::<String>, Vec::new());
+            for _ in 0..20 {
+                let (rows, next) = exec
+                    .ctx()
+                    .verb_query(&p, order, false, None, 100, token.as_deref(), &alice, None, 80 * 1024)
+                    .expect("page");
+                sizes.push(rows.len());
+                token = next;
+                if token.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(sizes, want, "{} order={order:?}: rows per page", b.name);
+        }
+    }
+}
+
 /// A load that stops at its limit leaves the pooled connection ready for the next statement.
 #[cfg(feature = "postgres")]
 #[test]

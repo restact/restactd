@@ -184,6 +184,32 @@ pagetok_of()  { sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p'; }
 # Fail unless $2 is URL-safe base64 with no padding and no slash (so not an object path).
 urlsafe() { case "$2" in ''|*[!A-Za-z0-9_-]*) bad "$1 — not a url-safe token: '$2'";; *) ok "$1";; esac; }
 
+# A verb's page ends at what its heap holds, so a script walks large objects in several pages.
+Q_PAGED='function invoke(i){ var o=JSON.parse(i); var p=obj.query({prefix:o.prefix, limit:100, cursor:o.c?{orderValue:o.c,path:""}:null});
+  return JSON.stringify({paths:p.objects.map(function(r){return r.path;}).join(" "), c:p.cursor?p.cursor.orderValue:""}); }'
+verb_page_leg() {
+  local p="$1"; shift
+  local rows=20 i out tok='' seen='' pages=0 doc="$RUN_DIR/big.json" want=''
+  say "[$p] A verb's cursor loop over rows that need several pages"
+  { printf '{"body":"'; head -c 921600 /dev/zero | tr '\0' x; printf '"}'; } >"$doc"
+  for i in $(seq -w 1 "$rows"); do
+    code "[$p] store heap/r$i" 201 "$@" -X PUT -H 'Content-Type: application/json' --data-binary "@$doc" "$B/act/heap/r$i"
+    want="$want${want:+,}heap/r$i"
+  done
+  code "[$p] deploy q:paged" 201 "$@" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_PAGED" "$B/act/modules?verb=q:paged&exec=public&kind=function&lang=text/javascript&$WALL"
+  while :; do
+    out="$(q q:paged "{\"prefix\":\"heap/\",\"c\":\"$tok\"}" "$@")"
+    case "$out" in *'"paths"'*) ;; *) bad "[$p] page $((pages + 1)) of the verb's walk: ${out:0:200}"; break;; esac
+    pages=$((pages + 1))
+    seen="$seen $(printf '%s' "$out" | sed -n 's/.*"paths":"\([^"]*\)".*/\1/p')"
+    tok="$(printf '%s' "$out" | sed -n 's/.*"c":"\([^"]*\)".*/\1/p')"
+    { [ -n "$tok" ] && [ "$pages" -lt "$rows" ]; } || break
+  done
+  # shellcheck disable=SC2086  # one path per word
+  [ "$(printf '%s\n' $seen | sort | paste -sd, -)" = "$want" ] && ok "[$p] the verb's walk returns every row once" || bad "[$p] the verb's walk returned:$seen"
+  [ "$pages" -gt 1 ] && ok "[$p] the verb's walk takes $pages pages" || bad "[$p] the verb's walk took $pages page"
+}
+
 matrix() {
   local p="$1"
 
@@ -439,6 +465,7 @@ pg_legs() {
     start_host RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL" RESTACT_JWT_SECRET="$SECRET" "$@" || exit 1
     order_scope_leg "$label"
     wide_rows_leg "$label" -H "Authorization: Bearer $(mint alice)"
+    verb_page_leg "$label" -H "Authorization: Bearer $(mint alice)"
     row_dependent_leg "$label"
     query_names_leg "$label" -H "Authorization: Bearer $(mint alice)"
   }
@@ -675,6 +702,7 @@ typed_query_matrix "inproc"
 query_names_leg "inproc"
 cap_leg
 wide_rows_leg "inproc"
+verb_page_leg "inproc"
 
 say "ACL parity under HS256 auth — the query never widens authority"
 command -v openssl >/dev/null 2>&1 || { echo "skip: ACL leg needs openssl to mint JWTs"; }
@@ -747,6 +775,7 @@ matrix "isolation"
 typed_query_matrix "isolation"
 query_names_leg "isolation"
 wide_rows_leg "isolation"
+verb_page_leg "isolation"
 
 say "The isolation worker only LOADS the page-token key (never creates it)"
 KEYFILE="$DATA/store/page-token.key"

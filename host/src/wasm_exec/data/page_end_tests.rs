@@ -382,6 +382,24 @@ fn a_placed_page_ends_where_a_plain_one_does() {
     }
 }
 
+/// The query a native verb reaches is bounded by the listing's limit, not by a verb's memory.
+#[test]
+fn a_native_verbs_query_page_holds_more_than_a_guests() {
+    let body = "b".repeat(3 * MIB);
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let r = root('v');
+        for i in 0..8 {
+            put(&exec, &format!("{r}/r{i:02}"), &row("alice", &[("body", &body)]));
+        }
+        let (rows, next) = exec
+            .ctx
+            .query_objects(TokenPlane::Query, &format!("{r}/"), None, false, None, 100, None, &bob())
+            .expect("page");
+        assert_eq!((rows.len(), next), (8, None), "{}: 24 MiB fit one page", b.name);
+    }
+}
+
 // ---- GET /act ----
 
 async fn list(st: &Arc<crate::app_state::AppState>, query: &str) -> Value {
@@ -416,6 +434,8 @@ async fn a_listing_weighs_what_it_returns() {
             let objects = got["objects"].as_array().expect("objects");
             assert!(objects.iter().all(|o| o["values"]["d"].as_str().map(str::len) == Some(MIB)), "{}", b.name);
             assert!(objects.len() * MIB <= PAGE, "{}: {} MiB of values in one page", b.name, objects.len());
+            // The listing is bounded by its own limit, not by a verb's memory.
+            assert!(pages > 0 || objects.len() > 8, "{}: {} rows in the first page", b.name, objects.len());
             seen += objects.len();
             pages += 1;
             assert!(pages <= 80, "{}: the walk did not end", b.name);
