@@ -433,7 +433,9 @@ c4_hooks() {
   local p="$1" ch sh bh at
   say "[$p] 4 lifecycle hook"
   sh="$(bearer "$(mint "$p-hsam")")"; bh="$(bearer "$(mint "$p-hbob")")"; ch="$(bearer "$(mint "$p-carol")")"
-  mkobj "$sh" "$p-hk"; mkobj "$sh" "$p-hm"; mkobj "$ch" "$p-hw"
+  # The hook fires for what its owner may read, and what bob creates below is bob's: the folder hands reading down.
+  mkobj "$sh" "$p-hk" '"$policy":{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":["read"]}'
+  mkobj "$sh" "$p-hm"; mkobj "$ch" "$p-hw"
   dep "$sh" "$p-hk/{id}:onCreate" kind=action "$(count_src "$p-hm")"
   dep "$ch" "$p-hw:run" kind=action "function invoke(i){ obj.setAt(\"$p-hk/\"+JSON.parse(i).k,\"v\",\"1\"); return \"wrote\"; }"
   ctl "[$p] bob creates an object below the hook" writes_child "$bh" "$p-hk/1"
