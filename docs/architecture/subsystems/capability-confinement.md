@@ -14,6 +14,9 @@ sources:
   - path: host/src/store.rs
   - path: host/src/canonical_json.rs
   - path: host/src/auth.rs
+  - path: host/src/refused_subjects.rs
+  - path: host/src/refused_subjects
+  - path: spec/decisions/0225-an-operator-can-refuse-a-subject.md
   - path: wit/object.wit
   - path: spec/decisions/0003-untrusted-upload-trust-model.md
   - path: spec/decisions/0008-execution-identity-runs-as-caller.md
@@ -40,6 +43,14 @@ capabilities and the object/verb policy. The one deliberate exception is `?runs_
 `host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller. That narrows C1 for what the switched frame composes: a frame whose authority is lent (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription firing) runs a verb that does not switch itself only when `DeployedVerb.code_writer` shows its owner wrote the current code with a full-authority credential (ADR-0196; the check is in `invoke_core_resolved`, before the switch). Before that writer check, a lent frame refuses a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`CallerCtx.pinned_owner`, read from `DeploymentRecord.call_owners` when the calling verb was written, or from `RegistrationRecord.target_owner` for a firing's root), so a `*:` pattern or a shadowing definition never runs a stranger's code on lent authority (ADR-0197).
 
 `RESTACT_TRUSTED_AUTHORS` (ADR-0227) limits, for every frame, whose code may run with the principal's authority. After the two lent-authority checks and before the switch, `invoke_core_resolved` asks `trusted_author_admits` (`host/src/policy.rs`), which reads only the principal and the verb's `AuthorFacts` (owner, code writer, grants, `runs_as=owner`, native). A refusal is `403 forbidden` with one fixed detail; a hook's root is exempt. Unset, every verb is admitted. An isolation worker reads the same variable, and a value it cannot use trusts nobody (`trusted_authors_or_nobody`).
+
+An operator can refuse a subject (`host/src/refused_subjects.rs`; ADR-0225). The list is asked wherever a subject
+signs in or something starts as one: every credential (`SubjectRules::classify`, and the delegated token's subject and
+actor in `edge_auth.rs`), a grant's exchange and redemption, the liveness of a grant a firing runs under, a schedule or
+subscription firing, a lifecycle hook, the `runs_as=owner` switch (natives included, `503 unavailable`, after the
+execute, lent-authority and trusted-author checks) and an open event stream. One call tree decides from the list it
+began with (`hold` / `of_tree`), a sign-in from the list as it is now (`current`). Nothing stored changes, and the
+rule that binds a token to one actor still counts a refused grant as live.
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
 `get-at`/`remove-at` resolve through `ExecCtx::bound_read_allowed` (the object's gate, asked before `get` searches for an inherited value), `buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in

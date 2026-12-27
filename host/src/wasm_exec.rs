@@ -1560,6 +1560,9 @@ pub(crate) fn fire_hook(
     if !ctx.hooks_enabled {
         return;
     }
+    // A hook a running write sets off keeps the set that write's tree began with (ADR-0225 D6).
+    let refused = crate::refused_subjects::of_tree();
+    let _held = crate::refused_subjects::hold(refused.clone());
     // The ONE resolution: every check below and the run itself use this same definition, so a
     // more specific hook deployed meanwhile never runs under this registrant's authority.
     // A non-addressable object path (the data plane cannot write one) resolves to `NotFound`
@@ -1578,6 +1581,15 @@ pub(crate) fn fire_hook(
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
             "[hook {object_path}:{hook}] not fired: paused by an operator reown; its owner resumes it by redeploying its code"
+        );
+        return;
+    }
+    // No hook runs as a refused registrant; the write that would have fired it stands (ADR-0225 D5).
+    if refused.contains(&dv.policy.owner) {
+        let object_path = crate::egress::escape_field(object_path);
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "[hook {object_path}:{hook}] not fired: nothing runs as its registrant now"
         );
         return;
     }
@@ -7318,6 +7330,9 @@ const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent 
 const LENT_REACH_DETAIL: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it";
 /// The detail of a call ADR-0227 refuses: no route and no principal, as above.
 const UNTRUSTED_AUTHOR_DETAIL: &str = "a verb in this request would run with the authority of someone who did not save its code, and this server allows that only for authors its operator trusts";
+/// The one sentence for a refused owner (ADR-0225 D5): it names no subject and no list.
+const OWNER_REFUSED_DETAIL: &str =
+    "a verb in this request runs as its owner, and this server runs nothing as that owner now";
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
 #[derive(Clone)]
@@ -7639,6 +7654,14 @@ fn invoke_core_resolved(
             if !ws.admits_owner(&dv.policy.owner) {
                 return Err(InvokeError::Forbidden(crate::write_scope::SWITCH_REFUSAL.to_string()));
             }
+        }
+        // Nothing runs as a refused owner, natives included (ADR-0225 D5). Before the stamp read below.
+        if crate::refused_subjects::of_tree().contains(&dv.policy.owner) {
+            delegation_refusal.lock_safe().record("unavailable", OWNER_REFUSED_DETAIL);
+            return Err(InvokeError::Refused {
+                code: "unavailable".to_string(),
+                detail: OWNER_REFUSED_DETAIL.to_string(),
+            });
         }
         // ADR-0109 D6 c, stamp-check site 1 of 3: every authority switch into a
         // stamped verb, whoever the caller and whatever the path (a direct
@@ -9562,6 +9585,8 @@ fn run_tree(
     let pool = Arc::new(AtomicU64::new(budget));
     // Every load of this tree, composed callees and the hooks its writes fire included, is the root caller's.
     let _load_key = LoadKeyScope::enter(load_key_of(principal));
+    // One set of refused names for the whole tree; a hook's tree inherits it (ADR-0225 D6).
+    let _list = crate::refused_subjects::hold(crate::refused_subjects::of_tree());
     // The bytes this tree publishes are totalled from zero; a hook tree fired inside an invocation shares that invocation's total.
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
@@ -11032,6 +11057,9 @@ mod wall_effects_tests;
 
 #[cfg(test)]
 mod write_scope_tests;
+
+#[cfg(test)]
+mod refused_owner_tests;
 
 #[cfg(test)]
 mod write_scope_site_tests;

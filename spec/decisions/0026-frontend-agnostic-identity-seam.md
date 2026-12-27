@@ -34,7 +34,9 @@ principal wins:
 4. **Anonymous** (fallback).
 
 Path-scoped sub-tokens (ADR-0092) and delegated tokens (ADR-0109) extend the chain; a trusted header
-presented together with a delegated-audience bearer is refused.
+presented together with a delegated-audience bearer is refused. A credential for a subject the operator refuses
+([ADR-0225](0225-an-operator-can-refuse-a-subject.md)) is refused as one that failed to verify, whichever source it comes
+from, and the chain does not go on to the next source.
 
 **Precedence is deliberate: trusted header first.** A configured trusted header represents an
 already-authenticated user from the perimeter, so it is consulted before the bearer path and wins even

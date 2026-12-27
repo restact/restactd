@@ -1130,11 +1130,12 @@ pub(crate) async fn subscription_item(
 /// (`fire_due_schedules`) AND subscription delivery (`deliver_event`), and D5's
 /// `restact.schedule.fired` row is schedule fires ONLY. `fire_due_schedules` records the metric,
 /// `deliver_event` discards it; both record the registration outcome. The metric is `None` when
-/// the target never ran: a dead or read-only grant, the quota gate, a pre-check hop that failed, a
-/// schedule removed while this firing waited for its permit, or an unreadable shared row -- none of
-/// those is a schedule/subscription metric point. The registration outcome (restact#1002) is a skip
-/// for the grant and quota refusals, an `internal` error for the unreadable row or a failed
-/// pre-check hop, and nothing at all for a registration removed while the firing waited.
+/// the target never ran: a refused registrant, a dead or read-only grant, the quota gate, a pre-check
+/// hop that failed, a schedule removed while this firing waited for its permit, or an unreadable
+/// shared row -- none of those is a schedule/subscription metric point. The registration outcome
+/// (restact#1002) is a skip for the grant and quota refusals, an `unavailable` error for a refused
+/// registrant, an `internal` error for the unreadable row or a failed pre-check hop, and nothing at
+/// all for a registration removed while the firing waited.
 async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -> Fired {
     // ADR-0109 D6 b / D6 c (stamp-check site 3 of 3): a registration that
     // follows a grant fires only while that grant is live, and -- a target is
@@ -1148,7 +1149,13 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
     // The grant read and the quota read are store calls, so they share one blocking hop; the firing pool
     // already bounds how many run at once, so they hold no read permit (ADR-0175).
     let (st, grant, owner) = (state.clone(), rec.grant.clone(), rec.owner.clone());
+    let list = crate::refused_subjects::current();
     let pre = crate::invoke::run_store_blocking(move || {
+        // Before the grant and quota reads, so a refused firing costs neither (ADR-0225 D5).
+        if list.contains(&owner) {
+            return Err(PreRefusal::Refused);
+        }
+        let _held = crate::refused_subjects::hold(list);
         let mut actor: Option<String> = None;
         if let Some(grant) = &grant {
             let (gs, a) =
@@ -1166,6 +1173,7 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
     .await;
     let actor = match pre {
         Ok(Ok(actor)) => actor,
+        Ok(Err(PreRefusal::Refused)) => return refused_registrant(&rec.kind, &rec.id),
         Ok(Err(PreRefusal::DelegationBound)) => {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_REGISTRATIONS,
@@ -1203,6 +1211,7 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
     // once the permit is held (a snapshot read, so it never waits on a writer).
     let regs = state.regs.clone();
     let (kind, rec_id) = (rec.kind.clone(), rec.id.clone());
+    let owner = rec.owner.clone();
     let res = run_wasm_blocking(&state.wasm_limiter, move || {
         if !regs.snapshot().contains_key(&rec_id) {
             return Ran::Gone;
@@ -1220,6 +1229,12 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
                 return Ran::ReadFailed;
             }
         }
+        // Judged again after the wait for a permit, and held for the whole tree (ADR-0225 D6).
+        let list = crate::refused_subjects::current();
+        if list.contains(&owner) {
+            return Ran::Refused;
+        }
+        let _held = crate::refused_subjects::hold(list);
         Ran::Done(crate::delegation::with_invoke_actor(actor, || {
             crate::delegation::with_firing(true, || {
                 crate::delegation::with_firing_target_owner(target_owner, || {
@@ -1234,8 +1249,18 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
 
 /// Why a firing's pre-checks refused it before the target ran.
 enum PreRefusal {
+    Refused,
     DelegationBound,
     Quota,
+}
+
+/// A firing of a refused registrant: recorded, with no charge and no metric. The line names no principal.
+fn refused_registrant(kind: &str, id: &str) -> Fired {
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+        "[{kind} {id}] not fired: nothing runs as its registrant now"
+    );
+    Fired { metric: None, record: Some(("error", Some("unavailable"))) }
 }
 
 /// How a firing's blocking step ended.
@@ -1244,6 +1269,8 @@ enum Ran {
     Gone,
     /// The shared row could not be read, so the target did not run: recorded as `internal`.
     ReadFailed,
+    /// The registrant was refused while the firing waited.
+    Refused,
     Done(Result<Vec<u8>, crate::wasm_exec::InvokeError>),
 }
 
@@ -1273,6 +1300,7 @@ fn fired_from(rec: &RegistrationRecord, res: Result<Ran, tokio::task::JoinError>
     match res {
         Ok(Ran::Gone) => Fired { metric: None, record: None },
         Ok(Ran::ReadFailed) => Fired { metric: None, record: Some(("error", Some("internal"))) },
+        Ok(Ran::Refused) => refused_registrant(&rec.kind, &rec.id),
         Ok(Ran::Done(Ok(_))) => Fired { metric: Some(ScheduleOutcome::Ok), record: Some(("ok", None)) },
         Ok(Ran::Done(Err(err))) => {
             let e = &err;

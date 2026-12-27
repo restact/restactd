@@ -474,3 +474,25 @@ fn a_snapshot_without_an_identity_mode_leaves_the_restored_store_unrecorded() {
         "the live record moved aside with the other artifacts"
     );
 }
+
+/// The list is no artifact of the swap: a restore puts it in only where there is none, and a rollback leaves it.
+#[test]
+fn the_list_is_never_replaced_and_a_rollback_leaves_it() {
+    let mut rename = |a: &Path, b: &Path| fs::rename(a, b);
+    for (before, after) in [(None, "snap"), (Some("live"), "live")] {
+        let w = world();
+        let list = w.data.join(LIST_FILE);
+        if let Some(text) = before {
+            fs::write(&list, text).unwrap();
+        }
+        fs::write(w.staging.join(LIST_FILE), "snap").unwrap();
+
+        swap(&w.data, &w.staging, &w.previous, &mut rename).unwrap();
+        install_list(&w.data, &w.staging, &mut rename).unwrap();
+        assert_eq!(fs::read_to_string(&list).unwrap(), after);
+
+        roll_back(&w.data, &Marker { ts: TS.into() }, &mut rename).unwrap();
+        assert_eq!(fs::read_to_string(&list).unwrap(), after, "the rollback leaves it");
+        assert_eq!(live(&w.data), originals());
+    }
+}

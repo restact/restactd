@@ -1135,6 +1135,11 @@ async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Reques
             }
             _ => return fail(),
         };
+        // After the reuse check, which still revokes, and before the write that would use the secret up.
+        let refused = crate::refused_subjects::current();
+        if refused.contains(&grant.subject) || refused.contains(grant.actor_id()) {
+            return fail();
+        }
         let (st, gid, rot) = (state.clone(), grant.id.clone(), rotation);
         let written = match blocking(move || st.store.record_exchange(&gid, now, rot.as_ref())).await {
             Ok(w) => w,
@@ -1239,6 +1244,11 @@ async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request)
         || !is_pkce_verifier(&verifier)
         || !ct_eq(&challenge, &pending.challenge)
     {
+        return fail();
+    }
+    // A client's sign-in gets no secret while either name of its grant is refused (ADR-0225 D4).
+    let refused = crate::refused_subjects::current();
+    if refused.contains(&grant.subject) || refused.contains(grant.actor_id()) {
         return fail();
     }
     let GrantActor::Client { id: client_id, label } = &grant.actor else {
