@@ -44,6 +44,16 @@ pub(crate) fn script_heap_for(source_sha256: Option<&str>) -> Option<usize> {
     source_sha256.map(|_| SCRIPT_HEAP_BYTES)
 }
 
+/// The part of its memory a page of a verb's `query` may take, as a divisor (ADR-0071 B6). The Python runner holds each
+/// value in several forms at once, so its page is smaller.
+pub(crate) fn page_divisor(source_media_type: &str) -> usize {
+    if source_media_type == "text/x-python" {
+        12
+    } else {
+        4
+    }
+}
+
 /// Cap on the source bytes a runtime parses at upload (sec-F1) — far below the
 /// wasm `MAX_MODULE_BYTES`, since a single verb script is small.
 pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;

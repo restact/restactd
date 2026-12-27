@@ -1719,6 +1719,8 @@ impl ExecCtx {
     /// still progresses, and a verb that ignores the cursor simply sees a short page
     /// (the documented "drive pagination off the cursor, never off a short page" rule,
     /// which the candidate-scan cap already imposed).
+    ///
+    /// `page_bytes` ends a page by size too: [`verb_page_bytes`] of the memory the page has to fit in.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verb_query(
         &self,
@@ -1730,9 +1732,10 @@ impl ExecCtx {
         token: Option<&str>,
         principal: &Principal,
         deadline: Option<std::time::Instant>,
+        page_bytes: usize,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         let limit = if limit == 0 { MAX_VERB_QUERY_LIMIT } else { (limit as usize).min(MAX_VERB_QUERY_LIMIT) };
-        self.query_objects_until(
+        self.query_objects_bounded(
             TokenPlane::Query,
             prefix,
             order_by,
@@ -1742,6 +1745,7 @@ impl ExecCtx {
             token,
             principal,
             MAX_QUERY_SCAN,
+            &ReadLimits { page: page_bytes, window: page_bytes, ..ReadLimits::default() },
             MAX_QUERY_ANCESTOR_READS,
             deadline,
         )
@@ -1783,7 +1787,8 @@ impl ExecCtx {
     }
 
     /// [`query_objects_capped`](Self::query_objects_capped) with an explicit ancestor-read bound and a wall
-    /// `deadline`: the seam the verb tier and its tests share.
+    /// `deadline`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_objects_until(
         &self,
@@ -2161,7 +2166,7 @@ impl ExecCtx {
                     };
                     project.after_filter(&mut readable);
                     let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
-                    let weight = page_weight(&object);
+                    let weight = page_weight(&object, order_by);
                     // The first row always fits.
                     if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
                         more = true;
@@ -2425,12 +2430,12 @@ impl ExecCtx {
                         continue;
                     }
                     let at = window.partition_point(|kept| cmp(kept.place(), row.place()) == std::cmp::Ordering::Less);
-                    window_bytes.add(page_weight(&row.object));
+                    window_bytes.add(page_weight(&row.object, Some(col)));
                     window.insert(at, row);
                     // At least one row stays.
                     while window.len() > want || (window.len() > 1 && window_bytes.bytes() > limits.window) {
                         let Some(last) = window.pop() else { break };
-                        window_bytes.give_back(page_weight(&last.object));
+                        window_bytes.give_back(page_weight(&last.object, Some(col)));
                         dropped = Some((last.object.order_rank, last.object.order_value, last.object.path));
                     }
                 }
@@ -2447,7 +2452,7 @@ impl ExecCtx {
             .take(if limit == 0 { usize::MAX } else { limit })
             .enumerate()
             .take_while(|(at, row)| {
-                total = total.saturating_add(page_weight(&row.object));
+                total = total.saturating_add(page_weight(&row.object, Some(col)));
                 *at == 0 || total <= limits.page
             })
             .count();
@@ -6483,10 +6488,20 @@ impl Default for ReadLimits {
     }
 }
 
+/// The most a page of a verb's `query` weighs, for a verb whose data has `memory` bytes to live in (ADR-0071 B6). The
+/// rest is for the copy into the guest and for values that take more room there than the estimate says.
+pub(crate) fn verb_page_bytes(memory: usize, divisor: usize) -> usize {
+    (memory / divisor).min(PAGE_BYTES)
+}
+
 /// What a returned row weighs in its page: what the caller is given, and nothing a hidden record can move. A
-/// number's text is left out, since the stores may spell it differently.
-fn page_weight(row: &crate::store::QueryObject) -> usize {
-    let order = if row.order_rank == 1 { row.order_value.len() } else { 0 };
+/// number's text is left out, since the stores may spell it differently. An array or object order value crosses to a verb a second time, so it counts as it does among the values.
+fn page_weight(row: &crate::store::QueryObject, order_by: Option<&str>) -> usize {
+    let order = match row.order_rank {
+        1 => row.order_value.len(),
+        4 | 5 => order_by.and_then(|col| row.readable.get(col)).map_or(0, crate::strict_json::parsed_size),
+        _ => 0,
+    };
     crate::store::row_parsed_size(&row.readable).saturating_add(row.path.len()).saturating_add(order)
 }
 
@@ -9340,19 +9355,22 @@ mod tests {
 
             // `0` is NOT "unbounded" at the verb tier — it means the cap.
             let (page, cursor) =
-                exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon, None).expect("first page");
+                exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon, None, 64 << 20).expect("first page");
             assert_eq!(page.len(), MAX_VERB_QUERY_LIMIT, "limit=0 yields the cap, not all {n} rows");
             assert!(cursor.is_some(), "more rows remain, so a continuation cursor is returned");
 
             // An over-large limit clamps to the cap (silently, with a cursor — pagination
             // still progresses rather than the call failing).
-            let (page, cursor) =
-                exec.ctx.verb_query("rows/", None, false, None, 100_000, None, &anon, None).expect("first page");
+            let (page, cursor) = exec
+                .ctx
+                .verb_query("rows/", None, false, None, 100_000, None, &anon, None, 64 << 20)
+                .expect("first page");
             assert_eq!(page.len(), MAX_VERB_QUERY_LIMIT, "an over-large limit clamps to the cap");
             assert!(cursor.is_some());
 
             // A modest limit is honored exactly.
-            let (page, _) = exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon, None).expect("first page");
+            let (page, _) =
+                exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon, None, 64 << 20).expect("first page");
             assert_eq!(page.len(), 7, "a within-cap limit is honored exactly");
         }
         crate::tests::test_support::run_cases!(
@@ -9375,12 +9393,14 @@ mod tests {
             put_protected(&exec, "vault/2", "alice", r#"{"read":["owner"]}"#, &[("body", "s2")]);
             put_protected(&exec, "vault/3", "alice", r#"{"read":["public"]}"#, &[("body", "open")]);
 
-            let (mine, _) =
-                exec.ctx.verb_query("vault/", None, false, None, 50, None, &alice(), None).expect("first page");
+            let (mine, _) = exec
+                .ctx
+                .verb_query("vault/", None, false, None, 50, None, &alice(), None, 64 << 20)
+                .expect("first page");
             assert_eq!(mine.len(), 3, "the owner sees the whole tree");
 
             let (theirs, _) =
-                exec.ctx.verb_query("vault/", None, false, None, 50, None, &bob(), None).expect("first page");
+                exec.ctx.verb_query("vault/", None, false, None, 50, None, &bob(), None, 64 << 20).expect("first page");
             let paths: Vec<&str> = theirs.iter().map(|o| o.path.as_str()).collect();
             assert_eq!(paths, vec!["vault/3"], "a non-owner sees only the public object");
             assert_eq!(theirs[0].readable.str_of("body"), Some("open"), "and only its readable properties");
@@ -9391,12 +9411,12 @@ mod tests {
             // oracle: it matches nothing rather than confirming the hidden value.
             let (probe, _) = exec
                 .ctx
-                .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob(), None)
+                .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob(), None, 64 << 20)
                 .expect("first page");
             assert!(probe.is_empty(), "a denied property never matches the predicate");
             let (owner_probe, _) = exec
                 .ctx
-                .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice(), None)
+                .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice(), None, 64 << 20)
                 .expect("first page");
             assert_eq!(owner_probe.len(), 1, "the owner's identical predicate does match");
         }
@@ -9414,7 +9434,17 @@ mod tests {
             for _ in 0..10 {
                 let (page, next) = exec
                     .ctx
-                    .verb_query("t/rows/", Some("ord"), false, Some(("slot", "A")), 2, token.as_deref(), &anon, None)
+                    .verb_query(
+                        "t/rows/",
+                        Some("ord"),
+                        false,
+                        Some(("slot", "A")),
+                        2,
+                        token.as_deref(),
+                        &anon,
+                        None,
+                        64 << 20,
+                    )
                     .expect("a token this executor issued is accepted");
                 seen.extend(page.iter().map(|o| o.path.clone()));
                 token = next;
@@ -9432,7 +9462,7 @@ mod tests {
             // Descending reverses the same survivor set.
             let (desc, _) = exec
                 .ctx
-                .verb_query("t/rows/", Some("ord"), true, Some(("slot", "A")), 50, None, &anon, None)
+                .verb_query("t/rows/", Some("ord"), true, Some(("slot", "A")), 50, None, &anon, None, 64 << 20)
                 .expect("first page");
             let desc_paths: Vec<&str> = desc.iter().map(|o| o.path.as_str()).collect();
             assert_eq!(desc_paths, vec!["t/rows/0009", "t/rows/0006", "t/rows/0003", "t/rows/0000"]);
@@ -10991,14 +11021,14 @@ mod tests {
             let listing_tok = listing_tok.expect("a listing token");
             assert!(
                 matches!(
-                    exec.ctx.verb_query("", None, false, None, 2, Some(&listing_tok), &anon, None),
+                    exec.ctx.verb_query("", None, false, None, 2, Some(&listing_tok), &anon, None, 64 << 20),
                     Err(crate::PageTokenError::Refused)
                 ),
                 "a listing token must not resume a verb query"
             );
 
             let (_, query_tok) =
-                exec.ctx.verb_query("", None, false, None, 2, None, &anon, None).expect("first query page");
+                exec.ctx.verb_query("", None, false, None, 2, None, &anon, None, 64 << 20).expect("first query page");
             let query_tok = query_tok.expect("a query token");
             assert!(
                 matches!(
@@ -11009,7 +11039,7 @@ mod tests {
             );
             // Controls: each is accepted on its own plane.
             assert!(exec.query_objects("", None, false, None, 2, Some(&listing_tok), &anon).is_ok());
-            assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon, None).is_ok());
+            assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon, None, 64 << 20).is_ok());
         }
         /// The token binds the EFFECTIVE ordering. Minted while `m` is readable on every row (order by `m`);
         /// presented after `m` gains an owner-only ACL, so bob's rows are placed by what he reads on them
@@ -11022,7 +11052,9 @@ mod tests {
                 put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
             }
             let bob = bob();
-            let page = |token: Option<&str>| exec.ctx.verb_query("ord/", Some("m"), false, None, 1, token, &bob, None);
+            let page = |token: Option<&str>| {
+                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, token, &bob, None, 64 << 20)
+            };
             let (_, tok) = page(None).expect("first page");
             let tok = tok.expect("a token");
             assert!(page(Some(&tok)).is_ok(), "control: the token resumes while `m` is readable on every row");
@@ -11068,7 +11100,7 @@ mod tests {
                     let bob = bob();
                     let run = |limit: u32, token: Option<&str>| {
                         if plane_is_query {
-                            exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob, None)
+                            exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob, None, 64 << 20)
                         } else {
                             exec.query_objects("ord/", Some("m"), descending, None, limit as usize, token, &bob)
                         }
@@ -11133,7 +11165,7 @@ mod tests {
             for plane_is_query in [false, true] {
                 let bob = bob();
                 let (rows, _) = if plane_is_query {
-                    exec.ctx.verb_query("ord/", Some("m"), false, None, 10, None, &bob, None)
+                    exec.ctx.verb_query("ord/", Some("m"), false, None, 10, None, &bob, None, 64 << 20)
                 } else {
                     exec.query_objects("ord/", Some("m"), false, None, 10, None, &bob)
                 }
@@ -11169,7 +11201,17 @@ mod tests {
                             let what = format!("{backend} {denial} query={plane_is_query} desc={descending}");
                             let run = |limit: u32, token: Option<&str>| {
                                 if plane_is_query {
-                                    exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob, None)
+                                    exec.ctx.verb_query(
+                                        "ord/",
+                                        Some("m"),
+                                        descending,
+                                        None,
+                                        limit,
+                                        token,
+                                        &bob,
+                                        None,
+                                        64 << 20,
+                                    )
                                 } else {
                                     exec.query_objects("ord/", Some("m"), descending, None, limit as usize, token, &bob)
                                 }
@@ -11356,7 +11398,7 @@ mod tests {
         token: Option<&str>,
     ) -> (Placed, Option<String>) {
         let (rows, next) = if plane_is_query {
-            exec.ctx.verb_query(prefix, Some(col), descending, None, limit, token, who, None)
+            exec.ctx.verb_query(prefix, Some(col), descending, None, limit, token, who, None, 64 << 20)
         } else {
             exec.query_objects(prefix, Some(col), descending, None, limit as usize, token, who)
         }
@@ -11464,7 +11506,7 @@ mod tests {
                 let bob = bob();
                 for plane_is_query in [false, true] {
                     let (rows, _) = if plane_is_query {
-                        exec.ctx.verb_query("mix/", Some("m"), false, None, 10, None, &bob, None)
+                        exec.ctx.verb_query("mix/", Some("m"), false, None, 10, None, &bob, None, 64 << 20)
                     } else {
                         exec.query_objects("mix/", Some("m"), false, None, 10, None, &bob)
                     }
@@ -11672,7 +11714,7 @@ mod tests {
                 );
                 for plane_is_query in [false, true] {
                     let (rows, _) = if plane_is_query {
-                        exec.ctx.verb_query("nd/", Some("m"), false, None, 10, None, &alice(), None)
+                        exec.ctx.verb_query("nd/", Some("m"), false, None, 10, None, &alice(), None, 64 << 20)
                     } else {
                         exec.query_objects("nd/", Some("m"), false, None, 10, None, &alice())
                     }
@@ -11760,7 +11802,7 @@ mod tests {
                     Principal { claims: [("k".to_string(), "v".to_string())].into(), ..bob() },
                 ];
                 let page = |who: &Principal, token: Option<&str>| {
-                    exec.ctx.verb_query("bnd/", Some("m"), false, None, 1, token, who, None)
+                    exec.ctx.verb_query("bnd/", Some("m"), false, None, 1, token, who, None, 64 << 20)
                 };
                 let (_, tok) = page(&plain, None).expect("first page");
                 let tok = tok.expect("a token");
@@ -11796,7 +11838,7 @@ mod tests {
                     ..bob()
                 };
                 let page = |who: &Principal, token: Option<&str>| {
-                    exec.ctx.verb_query("rf/", Some("m"), false, None, 1, token, who, None)
+                    exec.ctx.verb_query("rf/", Some("m"), false, None, 1, token, who, None, 64 << 20)
                 };
                 let first = minted("editor", "eng", 1);
                 let (_, tok) = page(&first, None).expect("first page");
@@ -12010,7 +12052,7 @@ mod tests {
             let anon = Principal::anonymous();
             let (rows, next) = exec
                 .ctx
-                .verb_query("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon, None)
+                .verb_query("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon, None, 64 << 20)
                 .expect("an empty page, not a refusal");
             assert!(rows.is_empty() && next.is_none());
             let (rows, next) = exec

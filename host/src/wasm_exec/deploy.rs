@@ -1028,6 +1028,7 @@ impl WasmtimeExecutor {
             actor: None,
             write_scope: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
+            page_divisor: 4,
             http: None,
             invoker_granted: false,
             invoker_known: false,

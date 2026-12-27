@@ -755,6 +755,131 @@ fn a_load_ends_before_a_row_it_cannot_read() {
     }
 }
 
+#[test]
+fn a_verb_page_is_its_share_of_the_memory_and_at_most_64_mib() {
+    use crate::wasm_exec::frame::{page_divisor, SCRIPT_HEAP_BYTES};
+    let page = |memory, media: &str| verb_page_bytes(memory, page_divisor(media));
+    assert_eq!(page(SCRIPT_HEAP_BYTES, "text/javascript"), 6 << 20);
+    assert_eq!(page(SCRIPT_HEAP_BYTES, "text/x-python"), 2 << 20);
+    assert_eq!(page(Limits::default().memory_bytes, "application/wasm"), 8 << 20, "at the default limit");
+    assert_eq!(page(256 << 20, "application/wasm"), 64 << 20);
+    assert_eq!(page(1 << 30, "application/wasm"), 64 << 20, "never above the listing's page");
+    assert_eq!(page(0, "text/x-python"), 0);
+}
+
+/// An array and an object of empty arrays: little text, many parsed bytes.
+fn nested_values() -> [Value; 2] {
+    let object = (0..200).map(|i| (format!("m{i:03}"), json!([]))).collect::<serde_json::Map<_, _>>();
+    [Value::Array(vec![json!([]); 1024]), Value::Object(object)]
+}
+
+fn put_value(exec: &WasmtimeExecutor, path: &str, owner: &str, k: &Value) {
+    let mut a = Attrs::new();
+    a.insert("$owner".into(), json!(owner));
+    a.insert("k".into(), k.clone());
+    a.insert("v".into(), json!("x"));
+    exec.ctx.store.put_attrs(path, &a).expect("seed");
+}
+
+/// What a row weighs when its order value is an array or an object: the value counts again, parsed.
+fn weight_with_order(o: &QueryObject) -> usize {
+    let map: serde_json::Map<String, Value> = o.readable.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let order: Value = serde_json::from_str(&o.order_value).expect("a JSON order value");
+    crate::strict_json::parsed_size(&Value::Object(map)) + o.path.len() + crate::strict_json::parsed_size(&order)
+}
+
+/// Eight rows that all hold `value` in column `k`, read by `read`, owned by bob.
+fn seed_ordered(exec: &WasmtimeExecutor, tail: char, read: Subject, value: &Value) -> String {
+    let r = root(tail);
+    declare_column(exec, &r, "k", read);
+    for i in 0..8 {
+        put_value(exec, &format!("{r}/r{i:02}"), "bob", value);
+    }
+    r
+}
+
+fn sizes(w: &Walk) -> Vec<usize> {
+    w.iter().map(|p| p.0.len()).collect()
+}
+
+#[test]
+fn an_array_or_object_order_value_counts_toward_the_page_end() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        for value in nested_values() {
+            for (kind, read) in [("plain", Subject::Public), ("placed", Subject::Owner)] {
+                let r = seed_ordered(&exec, 'w', read, &value);
+                let ask = Ask { order: Some("k"), ..ASK };
+                let (first, _) = page(&exec, &r, Ask { limit: 1, ..ask }, &ReadLimits::default(), None);
+                // Exactly two rows fit; without the order value's weight three or more would.
+                let l = limits(2 * weight_with_order(&first[0]), 1 << 20, 1 << 20);
+                for descending in [false, true] {
+                    let at = format!("{} {kind} desc={descending} object={}", b.name, value.is_object());
+                    let got = walk(&exec, &r, Ask { descending, ..ask }, &l);
+                    assert_eq!(sizes(&got), [2, 2, 2, 2], "{at}: two rows a page");
+                    assert_eq!(names(&got).len(), 8, "{at}: every row once");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_placed_ordering_by_an_array_ends_at_the_same_row_as_a_plain_one() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let value = &nested_values()[0];
+        let plain = seed_ordered(&exec, 'q', Subject::Public, value);
+        let placed = seed_ordered(&exec, 'p', Subject::Owner, value);
+        let ask = Ask { order: Some("k"), ..ASK };
+        let (first, _) = page(&exec, &plain, Ask { limit: 1, ..ask }, &ReadLimits::default(), None);
+        let l = limits(2 * weight_with_order(&first[0]), 1 << 20, 1 << 20);
+        let paths = |r: &str| walk(&exec, r, ask, &l).into_iter().map(|p| p.0).collect::<Vec<_>>();
+        let got = paths(&plain);
+        assert_eq!(got.len(), 4, "{}: two rows a page", b.name);
+        assert_eq!(paths(&placed), got, "{}", b.name);
+    }
+}
+
+#[test]
+fn a_first_row_over_the_page_limit_comes_alone_with_a_cursor() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        for read in [Subject::Public, Subject::Owner] {
+            let r = seed_ordered(&exec, 'f', read.clone(), &nested_values()[0]);
+            let ask = Ask { order: Some("k"), ..ASK };
+            let l = limits(1, 1 << 20, 1 << 20);
+            let (rows, next) = page(&exec, &r, ask, &l, None);
+            assert_eq!((rows.len(), next.is_some()), (1, true), "{} {read:?}", b.name);
+            assert_eq!(sizes(&walk(&exec, &r, ask, &l)), [1; 8], "{} {read:?}", b.name);
+        }
+    }
+}
+
+/// An order value the caller may not read is returned empty, so its size moves no page end.
+#[test]
+fn a_hidden_order_value_weighs_as_empty() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let seen = json!([[]]);
+        let seed = |tail: char, hidden: &Value| {
+            let r = root(tail);
+            declare_column(&exec, &r, "k", Subject::Owner);
+            for i in 0..8 {
+                let (owner, k) = if i % 2 == 0 { ("bob", &seen) } else { ("alice", hidden) };
+                put_value(&exec, &format!("{r}/r{i:02}"), owner, k);
+            }
+            r
+        };
+        let small = seed('s', &json!([]));
+        let large = seed('l', &Value::Array(vec![json!([]); 64 * KIB]));
+        let ask = Ask { order: Some("k"), ..ASK };
+        let l = limits(4 * KIB, 1 << 20, 1 << 20);
+        let paths = |r: &str| walk(&exec, r, ask, &l).into_iter().map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(paths(&large), paths(&small), "{}", b.name);
+    }
+}
+
 /// A small seeded generator, so a failing tree can be run again.
 struct Rng(u64);
 

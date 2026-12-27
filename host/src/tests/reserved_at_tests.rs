@@ -468,7 +468,7 @@ async fn engine_reads_hide_an_at_attribute() {
         assert_eq!(ctx.object_get_at(&path, "@x", &alice), None, "[{}] get-at returned an @ attribute", be.name);
 
         let prefix = format!("{}/", fx.root);
-        let (rows, _) = ctx.verb_query(&prefix, None, false, None, 0, None, &alice, None).expect("query");
+        let (rows, _) = ctx.verb_query(&prefix, None, false, None, 0, None, &alice, None, 64 << 20).expect("query");
         let row =
             rows.iter().find(|o| o.path == path).unwrap_or_else(|| panic!("[{}] {path} not in the page", be.name));
         assert!(
@@ -478,10 +478,12 @@ async fn engine_reads_hide_an_at_attribute() {
             row.readable
         );
 
-        let (rows, _) = ctx.verb_query(&prefix, Some("@x"), false, None, 0, None, &alice, None).expect("query");
-        assert!(rows.is_empty(), "[{}] an @ column ordered a page: {} rows", be.name, rows.len());
         let (rows, _) =
-            ctx.verb_query(&prefix, None, false, Some(("@x", AT_SECRET)), 0, None, &alice, None).expect("query");
+            ctx.verb_query(&prefix, Some("@x"), false, None, 0, None, &alice, None, 64 << 20).expect("query");
+        assert!(rows.is_empty(), "[{}] an @ column ordered a page: {} rows", be.name, rows.len());
+        let (rows, _) = ctx
+            .verb_query(&prefix, None, false, Some(("@x", AT_SECRET)), 0, None, &alice, None, 64 << 20)
+            .expect("query");
         assert!(rows.iter().all(|o| o.path != path), "[{}] a predicate matched an @ attribute", be.name);
     }
 }
