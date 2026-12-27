@@ -79,6 +79,10 @@ admits, refuses or could not tell (`policy::Decision`): the last is a store read
 admission, and is answered `503` when no other matcher admits. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
 
+**A verb changes no member list (ADR-0042).** A `prop:` property may hold a list of names. Where the object's own
+`$policy` names it, `host/src/wasm_exec/member_list.rs` refuses every verb-tier write or removal, at the call and again
+under the object's lock at commit; the data plane, seeds and the host's own rows do not meet the check.
+
 **The publish list (ADR-0223).** The `event` grant does not say on which topics a verb may publish. The `publish`
 list of the `$policy` that governs the topic's object does, and `RESTACT_EVENT_PUBLISH_DEFAULT` where it has none.
 Beside the subject matchers, its `code:` entries judge who wrote the running code, the fact lent authority records.
