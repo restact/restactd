@@ -193,6 +193,8 @@ post_owner_refused() { post "$@"; owner_refused; }
 get_owner_refused()  { get "$@"; owner_refused; }
 
 OPEN='"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}'
+# A folder whose hook fires for what others create below it: a hook fires only for what its owner may read.
+FOLDER='"$policy":{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":["read"]}'
 mkobj() { # HEADER PATH [POLICY-MEMBER]: an object everybody reads, so a cell can look while its owner is refused
   put "$1" "$2" "{\"seed\":\"1\",${3:-$OPEN}}"; case "$ST" in 2??) ;; *) bad "setup: PUT $2 -> $ST ${BODY:0:200}";; esac
 }
@@ -433,9 +435,7 @@ c4_hooks() {
   local p="$1" ch sh bh at
   say "[$p] 4 lifecycle hook"
   sh="$(bearer "$(mint "$p-hsam")")"; bh="$(bearer "$(mint "$p-hbob")")"; ch="$(bearer "$(mint "$p-carol")")"
-  # The hook fires for what its owner may read, and what bob creates below is bob's: the folder hands reading down.
-  mkobj "$sh" "$p-hk" '"$policy":{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":["read"]}'
-  mkobj "$sh" "$p-hm"; mkobj "$ch" "$p-hw"
+  mkobj "$sh" "$p-hk" "$FOLDER"; mkobj "$sh" "$p-hm"; mkobj "$ch" "$p-hw"
   dep "$sh" "$p-hk/{id}:onCreate" kind=action "$(count_src "$p-hm")"
   dep "$ch" "$p-hw:run" kind=action "function invoke(i){ obj.setAt(\"$p-hk/\"+JSON.parse(i).k,\"v\",\"1\"); return \"wrote\"; }"
   ctl "[$p] bob creates an object below the hook" writes_child "$bh" "$p-hk/1"
@@ -515,7 +515,7 @@ c6_installed() {
   local p="$1" dh et eh bh ah sid n k h
   say "[$p] 6 work an agent installed"
   dh="$(bearer "$(mint "$p-idan")")"; et="$(mint "$p-ieve")"; eh="$(bearer "$et")"; bh="$(bearer "$(mint "$p-ibob")")"
-  mkobj "$dh" "$p-iv"; mkobj "$dh" "$p-is"; mkobj "$dh" "$p-ih"; mkobj "$dh" "$p-im"
+  mkobj "$dh" "$p-iv"; mkobj "$dh" "$p-is"; mkobj "$dh" "$p-ih" "$FOLDER"; mkobj "$dh" "$p-im"
   dep "$dh" "$p-is:run" 'kind=action&exec=owner' "$(count_src "$p-is")"
   grant "$dh" "$p-ieve"; ctl "[$p] the agent's exchange" exchange_ok "$GID" "$et"; ah="$(bearer "$DT")"
   dep "$ah" "$p-iv:run" 'kind=action&runs_as=owner' "$(count_src "$p-iv")"
