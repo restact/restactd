@@ -70,6 +70,8 @@ state the delete was decided on.
   `allows_read` would not, because `read_atoms` drops an owner or `prop:` value of `anonymous`. A
   table test pins the rule. `read_atoms` matches every `Subject` variant with no wildcard arm, so a new
   matcher kind cannot compile until it is placed.
+- **The list set.** Where the policy has a `list` (ADR-0228), a second set holds its atoms in the same form. Only the
+  delivery to a subtree stream reads it, and admits a principal both sets admit. The cap counts both.
 - **Contents.** Matcher names and the subjects they resolve to. No object content, no `write` or
   `delete` list, and no `$owner` unless the read policy names `owner`. The default policy names
   the owner, or `[Everyone]` where `anonymous` owns the object.

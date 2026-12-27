@@ -1,9 +1,9 @@
 ---
 status: accepted
 summary: >-
-  `GET /act` lists the caller's readable objects, `{objects:[{path, properties}]}`, behind feature
-  `object-listing`. It uses the ordered `Executor::query_objects` primitive with an ACL filter (a
-  listing is a subset of what `GET /act/<obj>` reveals) and keyset pagination (`pageSize` max 1000,
+  `GET /act` lists the objects the caller may read, or may list (ADR-0228), `{objects:[{path, properties}]}`,
+  behind feature `object-listing`. It uses the ordered `Executor::query_objects` primitive with an ACL filter
+  and keyset pagination (`pageSize` max 1000,
   sealed `pageToken`). Feature `object-listing-prefix` adds `?prefix=`, a prefix ending in `/` (restact#456).
 ---
 # ADR-0028 — Object collection listing (`GET /act`)
@@ -42,10 +42,11 @@ Add an OPTIONAL, discovery-gated **object collection listing**: `GET /act` retur
   over the store's raw keys. The
   `@` namespace and other non-addressable keys (`is_addressable_object_path`) are excluded. The
   process backend delegates to its in-process `inner`.
-- **Invariant.** The listing includes a path only when the caller's ACL-filtered read of it is
+- **Invariant.** For an object whose policy has no `list` ([ADR-0228](0228-a-separate-list-permission.md)), the listing
+  includes a path only when the caller's ACL-filtered read of it is
   non-empty (an empty object is listed for its owner, ADR-0030); `properties` is that map's size.
-  **The listing is a subset of what `GET /act/<obj>` would reveal** — it can never name an object, or
-  count a property, the caller couldn't read directly.
+  **The listing is a subset of what `GET /act/<obj>` would reveal** — it can never name such an object, or
+  count a property of any object, the caller couldn't read directly. A `list` can name one: its row then holds `path` alone.
 - **Pagination.** Paginated per [AIP-158](https://google.aip.dev/158): `?pageSize` (default and hard
   max 1000, `MAX_PAGE_SIZE`) bounds per-request work — without a cap, an unauthenticated O(objects)
   scan is an asymmetric-cost DoS. `?pageToken` is an opaque token the server sealed ([ADR-0071](0071-verb-object-query.md),

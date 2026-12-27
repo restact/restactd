@@ -1707,17 +1707,37 @@ pub(crate) fn event_read_gate(
     ev: &crate::events::Event,
     principal: &crate::auth::Principal,
 ) -> Result<(), &'static str> {
+    gate_event(exec, ev, principal, false)
+}
+
+/// [`event_read_gate`] for a stream of a whole subtree, whose frames name the object: the principal must be able to
+/// list it as well (ADR-0228 D4).
+pub(crate) fn subtree_event_gate(
+    exec: &dyn crate::executors::Executor,
+    ev: &crate::events::Event,
+    principal: &crate::auth::Principal,
+) -> Result<(), &'static str> {
+    gate_event(exec, ev, principal, true)
+}
+
+fn gate_event(
+    exec: &dyn crate::executors::Executor,
+    ev: &crate::events::Event,
+    principal: &crate::auth::Principal,
+    subtree: bool,
+) -> Result<(), &'static str> {
+    let carried = |set: &crate::policy::PreDeleteRead| set.admits(principal) && (!subtree || set.lists(principal));
     if ev.name == "onDelete" {
         return match ev.pre_delete_read.as_deref() {
             None => Err("no-pre-delete-snapshot"),
-            Some(set) if set.admits(principal) => Ok(()),
+            Some(set) if carried(set) => Ok(()),
             Some(_) => Err("not-readable"),
         };
     }
     // A gap for a deleted topic carries its deletion's read set, since there is no object left to read.
     if ev.name == "gap" && ev.floor_gap {
         if let Some(set) = ev.pre_delete_read.as_deref() {
-            return if set.admits(principal) { Ok(()) } else { Err("not-readable") };
+            return if carried(set) { Ok(()) } else { Err("not-readable") };
         }
     }
     // ADR-0158 D7: every event with a seq is held to the topic's floor, per subscriber, which fails closed. It
@@ -1726,7 +1746,7 @@ pub(crate) fn event_read_gate(
     let Ok(read) = exec.judged_topic_read(&ev.topic, Some(principal), ev.seq > 0, &mut || {}) else {
         return Err("not-readable");
     };
-    if !matches!(read.readable, Ok(true)) {
+    if !matches!(read.readable, Ok(true)) || (subtree && !read.listed) {
         return Err("not-readable");
     }
     if ev.seq > 0 && crate::replay_floor::withheld_by_floor(read.floor.map(Some).map_err(drop), ev.seq) {

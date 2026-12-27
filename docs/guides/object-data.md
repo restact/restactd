@@ -152,7 +152,7 @@ What is stored is correct, and a later request reads it. A `GET`, a listing, a q
 ## List objects and page through them
 
 `GET /act` lists objects with stored data that the caller can read, sorted
-by path in byte order. Create three notes and two todos. The filter below
+by path in byte order. (An object's [`list`](../concepts/identity-and-authority.md#who-finds-an-object) can name other people.) Create three notes and two todos. The filter below
 selects notes, and the first page holds two.
 
 ```sh
@@ -171,7 +171,7 @@ curl 'localhost:8080/act?pageSize=2&filter=kind=note&readMask=title,kind'
 - `pageSize` sets the page length.
 - `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. A page may be shorter than `pageSize`, even empty, and still carry a `nextPageToken`, so go on until a response has none. A listing that runs past the request's deadline answers `504` `timeout`.
 - `filter=name=value` keeps objects whose readable property `name` equals `value`.
-- `readMask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count. `read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
+- `readMask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count. An entry for an object you may list and not read carries only its `path`. `read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
 - `prefix=lib/` keeps only objects whose path begins with `lib/`. It must be empty or end in `/`, and it never lists `lib` itself. A prefix that does not end in `/`, or that no path can start with (two leading `/`, `a//`, a segment starting with `@`, a NUL), answers `400 invalid-input`. One leading `/` is read as if it were not there. Encode a literal `+` as `%2B`. Pass the same `prefix` with every `pageToken`: the token is bound to it. Send `prefix` only when discovery lists `object-listing-prefix`; an older host may ignore it.
 
 ```sh

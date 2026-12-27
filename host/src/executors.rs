@@ -631,7 +631,7 @@ pub(crate) trait Executor: Send + Sync {
             .map(|o| {
                 let members = o.readable.len();
                 let values = o.readable.into_iter().filter(|(name, _)| mask.contains(name)).collect();
-                crate::store::ListedObject { path: o.path, members, values }
+                crate::store::ListedObject { path: o.path, members: Some(members), values }
             })
             .collect();
         Ok((listed, next))
@@ -887,6 +887,8 @@ pub(crate) trait Executor: Send + Sync {
 /// What one [`Executor::judged_topic_read`] pass found. The floor is `Ok(0)` where it was not read.
 pub(crate) struct TopicRead {
     pub(crate) readable: std::result::Result<bool, InvokeError>,
+    /// Whether the reader may also list the topic's object (ADR-0228); `false` where they may not read it.
+    pub(crate) listed: bool,
     pub(crate) floor: std::result::Result<u64, InvokeError>,
 }
 
@@ -978,6 +980,8 @@ pub struct PolicyReadback {
     pub source: Option<String>,
     /// The folder that hands reading down to the object (ADR-0226).
     pub read_from: Option<String>,
+    /// The folder that hands listing down to it (ADR-0228).
+    pub list_from: Option<String>,
 }
 
 /// What the object-level gates would decide for one principal now, before any bound the request's own

@@ -202,19 +202,21 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [path, properties]
+                      required: [path]
                       properties:
                         path:
                           type: string
                           description: The object's client-addressable path.
                         properties:
                           type: integer
-                          minimum: 1
-                          description: Count of caller-readable properties on the object.
+                          minimum: 0
+                          description: >-
+                            Count of caller-readable properties on the object. Absent for an object
+                            the caller may list but not read.
                   nextPageToken:
                     type: string
                     description: >-
-                      Present only when more readable objects remain; pass it as pageToken to
+                      Present only when more objects remain; pass it as pageToken to
                       fetch the next page. Absent on the final page (never a silent truncation).
 
 components:

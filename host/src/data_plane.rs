@@ -544,7 +544,7 @@ pub(crate) fn meta_op(
         ),
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
             Err(e) => read_fault_problem(object_path, e),
-            Ok(Some(crate::executors::PolicyReadback { owner, record: rec, source, read_from })) => {
+            Ok(Some(crate::executors::PolicyReadback { owner, record: rec, source, read_from, list_from })) => {
                 let body = if raw {
                     // Only the members set (an unset list is left out), so the answer can be sent back as `$policy`.
                     serde_json::json!(rec)
@@ -563,6 +563,13 @@ pub(crate) fn meta_op(
                     }
                     if let Some(folder) = read_from {
                         body["readFrom"] = serde_json::Value::String(folder);
+                    }
+                    // Shown only where a list decides; without one, listing follows `read` (ADR-0228).
+                    if let Some(list) = rec.list {
+                        body["list"] = serde_json::json!(list);
+                    }
+                    if let Some(folder) = list_from {
+                        body["listFrom"] = serde_json::Value::String(folder);
                     }
                     // The executor decides whether a list is shown (ADR-0223 D10).
                     if let Some(publish) = rec.publish {
@@ -596,6 +603,7 @@ pub(crate) fn meta_op(
         // The caller's own access (ADR-0201): a refusal is the `GET`'s, so it is no oracle; `may_change`
         // (the request's own bounds) only turns `write`, `delete` and `manage` false.
         "access" => match state.exec.object_access(object_path, principal) {
+            Err(e @ InvokeError::Forbidden(_)) => invoke_error_to_problem(object_path, e),
             Err(e) => read_fault_problem(object_path, e),
             Ok(Some(a)) => {
                 // Below a mount path nothing is written; a delete still is.

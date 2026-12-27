@@ -3,7 +3,7 @@
 //! object run one after the other; and for a creation on its missing parents, so that it and a parent's
 //! own creation do.
 
-use super::anchor_delete::hands_reading;
+use super::anchor_delete::Handing;
 use super::data::{DeleteChecked, FolderAbove};
 use super::{ExecCtx, InvokeError};
 use crate::auth::Principal;
@@ -202,20 +202,21 @@ impl ExecCtx {
     }
 
     /// The folder above `object` whose delete would be refused (ADR-0226 D5) for what a write leaves there with no
-    /// `$policy`, so the write holds it too. `open`: everyone would read `object` with nothing above it, or the
+    /// `$policy`, so the write holds it too. `open`: everyone would read and list `object` with nothing above it, or the
     /// write took its `$policy`, which passes what lies below it, whoever owns that, to the folder.
     pub(super) fn exposing_folder(&self, object: &str, open: bool) -> Result<Option<String>, InvokeError> {
         let above = |path: &str| self.folder_above(path, None).map_err(|e| self.anchor_walk_refusal(object, &e));
         let FolderAbove::Folder { path, record, .. } = above(object)? else { return Ok(None) };
-        let (hands, public) = hands_reading(&record);
-        if public {
+        let handing = Handing::of(&record);
+        if handing.admits_all() {
             return Ok(None);
         }
         Ok(match above(&path)? {
             FolderAbove::Anchor => None,
             // A folder that cannot be judged may hand down.
-            FolderAbove::Folder { hands: Ok(true) | Err(_), .. } => Some(path),
-            FolderAbove::Folder { .. } | FolderAbove::Nothing => (hands && open).then_some(path),
+            FolderAbove::Folder { hands: Err(_), .. } => Some(path),
+            FolderAbove::Folder { hands: Ok(above), .. } if handing.passes_to(above) => Some(path),
+            FolderAbove::Folder { .. } | FolderAbove::Nothing => (handing.opens() && open).then_some(path),
         })
     }
 

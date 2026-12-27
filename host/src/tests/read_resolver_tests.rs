@@ -200,14 +200,14 @@ fn rows() -> Vec<Row> {
     ]
 }
 
-fn principal(who: &str) -> Principal {
+pub(super) fn principal(who: &str) -> Principal {
     match who {
         "anonymous" => Principal::anonymous(),
         s => registrant_principal(s),
     }
 }
 
-fn runner() -> Option<String> {
+pub(super) fn runner() -> Option<String> {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(RUNNER_REL);
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
@@ -216,16 +216,16 @@ fn runner() -> Option<String> {
     None
 }
 
-struct World {
-    st: Arc<AppState>,
-    store: Arc<FaultStore>,
+pub(super) struct World {
+    pub(super) st: Arc<AppState>,
+    pub(super) store: Arc<FaultStore>,
     tag: String,
     next: AtomicUsize,
     verbs: bool,
 }
 
 impl World {
-    async fn new(inner: Arc<dyn Store>, tag: &str, inheritance_on: bool, runner: Option<&str>) -> World {
+    pub(super) async fn new(inner: Arc<dyn Store>, tag: &str, inheritance_on: bool, runner: Option<&str>) -> World {
         World::signing_in(inner, tag, inheritance_on, runner, Some(SECRET)).await
     }
 
@@ -240,9 +240,11 @@ impl World {
         let store = FaultStore::new(inner);
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_policy_inheritance(inheritance_on);
+        let bus = exec.event_bus();
         let st = crate::tests::http_tests::mk_state(Arc::new(exec), secret.map(<[u8]>::to_vec), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store.clone();
+        st.event_bus = bus;
         st.policy_inheritance = inheritance_on;
         st.mcp_enabled = true;
         let st = Arc::new(st);
@@ -286,7 +288,7 @@ impl World {
         (status, String::from_utf8_lossy(&bytes).to_string())
     }
 
-    async fn deploy(&self, who: &str, route: &str, src: &str) {
+    pub(super) async fn deploy(&self, who: &str, route: &str, src: &str) {
         self.deploy_for(who, route, src, "public").await;
     }
 
@@ -298,11 +300,11 @@ impl World {
         assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
     }
 
-    fn root(&self) -> String {
+    pub(super) fn root(&self) -> String {
         format!("{}n{}", self.tag, self.next.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn plant(&self, path: &str, owner: Option<&str>, policy: Option<&str>, members: &[(&str, &str)]) {
+    pub(super) fn plant(&self, path: &str, owner: Option<&str>, policy: Option<&str>, members: &[(&str, &str)]) {
         let mut m = Attrs::new();
         for (k, v) in members {
             m.insert((*k).to_string(), Value::from(*v));
@@ -580,7 +582,7 @@ fn yn(b: bool) -> &'static str {
     }
 }
 
-fn tag_for(prefix: &str) -> String {
+pub(super) fn tag_for(prefix: &str) -> String {
     uniq(prefix).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
 }
 

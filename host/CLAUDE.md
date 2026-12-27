@@ -32,7 +32,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   engine's `publish_write_event`/`fire_write_hook`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
   `onCreate`/`onChange`/`onDelete` hook under registrant authority, ADR-0039), and
   **`object_list.rs`** (the **object collection** `GET /act` — lists the caller's readable objects,
-  ACL-filtered through `Executor::list_page` so listing ⊆ readable, paginated via `pageSize`/`pageToken`, optional `prefix`; features
+  ACL-filtered through `Executor::list_page` so listing ⊆ readable plus the objects its `$policy.list` names, as a path alone (ADR-0228), paginated via `pageSize`/`pageToken`, optional `prefix`; features
   `object-listing`, `object-listing-prefix`, ADR-0028), and **`registrations.rs`** (ADR-0045: schedules + topic subscriptions
   as owner-scoped registered resources — `RegState` (live registry + `registrations.json`
   persistence + env bounds), the `/act/schedules` + `/act/subscriptions` handlers, and the firing

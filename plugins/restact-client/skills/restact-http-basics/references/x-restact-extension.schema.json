@@ -90,6 +90,7 @@
         "object-policy-read",
         "object-policy-inheritance",
         "object-read-inheritance",
+        "object-list-policy",
         "policy-deny-rules",
         "property-inheritance",
         "caller-identity",

@@ -6,14 +6,14 @@
 //! may do. So the delete needs that authority too (`ExecCtx::may_set_policy`), and is refused,
 //! removing nothing, while the anchor governs any stored object.
 //!
-//! A delete also gives no object new readers (ADR-0226 D5): one that stores a `$policy`, handing
-//! reading down or shielding what is below it from a folder that does, is refused while a stored
-//! object below would be read by someone new once it is gone.
+//! A delete also gives no object new readers or finders (ADR-0226 D5, ADR-0228): one that stores a
+//! `$policy`, handing reading or listing down or shielding what is below it from a folder that does,
+//! is refused while a stored object below would be read or listed by someone new once it is gone.
 
-use super::data::FolderAbove;
+use super::data::{FolderAbove, Hands};
 use super::*;
 use crate::policy::Subject;
-use crate::store::{Inherit, Query};
+use crate::store::Query;
 use crate::telemetry::facade::TARGET_ANCESTRY;
 use std::collections::BTreeSet;
 
@@ -35,9 +35,10 @@ const LOAD_BYTES: usize = 4 << 20;
 pub(crate) enum DeleteGuard {
     /// An object the marked anchor governs (ADR-0199).
     Anchor,
-    /// An object that a folder farther up would hand its `read` list to (ADR-0226 D5).
-    FartherFolder,
-    /// An object that everyone would read, because `anonymous` owns it or nobody does (ADR-0226 D5).
+    /// An object that a folder farther up would hand its `read` or `list` to (ADR-0226 D5, ADR-0228); `reads` where that
+    /// includes reading, which `inherited` takes in.
+    FartherFolder { reads: bool },
+    /// An object that everyone would read or list, because `anonymous` owns it or nobody does (ADR-0226 D5).
     Everyone,
 }
 
@@ -63,13 +64,44 @@ pub(super) fn open_to_all(attrs: &crate::store::Attrs) -> bool {
     attrs.get("$owner").is_none_or(|o| o.as_str() == Some("anonymous"))
 }
 
-/// Whether the folder with these stored attributes handed reading down, and whether it did so to `public`. A
-/// `$policy` that cannot be read may have handed down.
-pub(super) fn hands_reading(attrs: &crate::store::Attrs) -> (bool, bool) {
-    match attrs.str_of("$policy").and_then(crate::store::parse_object_policy) {
-        None => (true, false),
-        Some(r) if r.inherit == Inherit::Read => (true, r.to_policy().read.contains(&Subject::Public)),
-        Some(_) => (false, false),
+/// What a folder decides for the objects right below it, and for which decision it already admits everyone: such a
+/// decision can admit nobody new once the folder is gone.
+pub(super) struct Handing {
+    hands: Hands,
+    all_read: bool,
+    /// Listing follows reading where the folder hands no listing down.
+    all_list: bool,
+}
+
+impl Handing {
+    /// Of the folder with these stored attributes. A `$policy` that cannot be read may have handed anything down.
+    pub(super) fn of(attrs: &crate::store::Attrs) -> Self {
+        let Some(record) = attrs.str_of("$policy").and_then(crate::store::parse_object_policy) else {
+            return Self { hands: Hands { read: true, list: true }, all_read: false, all_list: false };
+        };
+        let hands = Hands { read: record.inherit.hands_read(), list: record.inherit.hands_list() };
+        let read = record.to_policy().read;
+        let all_read = hands.read && read.contains(&Subject::Public);
+        let all_list = match hands.list {
+            true => record.list_subjects().unwrap_or(read).contains(&Subject::Public),
+            false => all_read,
+        };
+        Self { hands, all_read, all_list }
+    }
+
+    /// Whether nobody new can come to read or list what is below.
+    pub(super) fn admits_all(&self) -> bool {
+        self.all_read && self.all_list
+    }
+
+    /// Whether a folder farther up that hands `above` down can admit someone new.
+    pub(super) fn passes_to(&self, above: Hands) -> bool {
+        (above.read && !self.all_read) || ((above.read || above.list) && !self.all_list)
+    }
+
+    /// Whether an object open to all by default can gain a reader or a finder where nothing above decides.
+    pub(super) fn opens(&self) -> bool {
+        (self.hands.read && !self.all_read) || ((self.hands.read || self.hands.list) && !self.all_list)
     }
 }
 
@@ -78,7 +110,7 @@ pub(super) fn hands_reading(attrs: &crate::store::Attrs) -> (bool, bool) {
 fn stands_between(guard: DeleteGuard, attrs: &crate::store::Attrs) -> bool {
     match guard {
         DeleteGuard::Anchor => stores_governing_anchor(attrs),
-        DeleteGuard::FartherFolder | DeleteGuard::Everyone => attrs.contains_key("$policy"),
+        DeleteGuard::FartherFolder { .. } | DeleteGuard::Everyone => attrs.contains_key("$policy"),
     }
 }
 
@@ -129,7 +161,7 @@ impl ExecCtx {
     }
 
     /// What a delete of the object with these stored attributes must find none of below it, if anything can be
-    /// there. What is above it is decided here, once, so a delete that can give no new readers walks nothing below.
+    /// there. What is above it is decided here, once, so a delete that can admit nobody new walks nothing below.
     /// `departing` is as for [`Self::refuse_delete_over_stored`].
     pub(crate) fn delete_guard(
         &self,
@@ -143,16 +175,18 @@ impl ExecCtx {
         if !attrs.contains_key("$policy") {
             return Ok(None);
         }
-        let (hands, public) = hands_reading(attrs);
-        if public {
+        let handing = Handing::of(attrs);
+        if handing.admits_all() {
             return Ok(None);
         }
         let refused = |e| self.anchor_walk_refusal(object_path, &e);
         Ok(match self.folder_above(object_path, Some(departing)).map_err(refused)? {
             FolderAbove::Anchor => None,
-            FolderAbove::Folder { hands: Ok(true), .. } => Some(DeleteGuard::FartherFolder),
+            FolderAbove::Folder { hands: Ok(above), .. } if handing.passes_to(above) => {
+                Some(DeleteGuard::FartherFolder { reads: above.read })
+            }
             FolderAbove::Folder { hands: Err(e), .. } => return Err(refused(e)),
-            FolderAbove::Folder { .. } | FolderAbove::Nothing => hands.then_some(DeleteGuard::Everyone),
+            FolderAbove::Folder { .. } | FolderAbove::Nothing => handing.opens().then_some(DeleteGuard::Everyone),
         })
     }
 
@@ -316,8 +350,8 @@ impl ExecCtx {
                             if stands_between(guard, &row.attrs) {
                                 nearer.insert(path.trim_matches('/').to_string());
                             }
-                            // With nothing left above, `inherited` admits nobody.
-                            if guard == DeleteGuard::Everyone
+                            // With no reading handed down from above, `inherited` admits nobody.
+                            if matches!(guard, DeleteGuard::Everyone | DeleteGuard::FartherFolder { reads: false })
                                 || !super::governor_hold::takes_from_above(row.attrs.get("$policy"))
                             {
                                 continue;

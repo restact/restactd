@@ -297,7 +297,7 @@ fn policy_shape_refusal(e: impl std::fmt::Display) -> String {
 fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String, String> {
     if let Some(m) = store::policy_unknown_member(v) {
         return Err(format!(
-            "'$policy' has an unknown member '{m}'; the members are read, write, delete, publish and inherit"
+            "'$policy' has an unknown member '{m}'; the members are read, list, write, delete, publish and inherit"
         ));
     }
     // Ahead of the record parse, so the refusal names the list and the entry rather than the policy's shape.
@@ -320,6 +320,9 @@ fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String,
         if let Some(fault) = v.get(name).and_then(|_| list_fault(list, name == "read")) {
             return Err(format!("'$policy' list '{name}' {fault}"));
         }
+    }
+    if let Some(fault) = rec.list.as_deref().and_then(list_only_fault) {
+        return Err(format!("'$policy' list 'list' {fault}"));
     }
     // A marker the host does not apply would tell its writer that the folder's rule protects what is below.
     if rec.inherit == store::Inherit::Folder && !folder_rules {
@@ -347,7 +350,7 @@ pub(crate) fn unnamed_lists_refusal(text: &str) -> Option<String> {
 /// The first member of a `$policy` object whose value has the wrong JSON type.
 fn mistyped_member(v: &serde_json::Value) -> Option<&'static str> {
     let strings = |x: &serde_json::Value| x.as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_string));
-    let list = ["read", "write", "delete"].into_iter().find(|n| v.get(*n).is_some_and(|x| !strings(x)));
+    let list = ["read", "list", "write", "delete"].into_iter().find(|n| v.get(*n).is_some_and(|x| !strings(x)));
     let inherit = |x: &serde_json::Value| <store::Inherit as serde::Deserialize>::deserialize(x).is_err();
     list.or_else(|| v.get("inherit").is_some_and(inherit).then_some("inherit"))
 }
@@ -375,6 +378,23 @@ fn list_fault(list: &[String], read: bool) -> Option<String> {
             None
         }
     })
+}
+
+/// [`list_fault`] for `list`, which names the two words another list in the host takes and this one does not.
+fn list_only_fault(list: &[String]) -> Option<String> {
+    let foreign = |word: &String| {
+        if word == "inherited" {
+            Some("'inherited'")
+        } else if word.starts_with("readers:") {
+            Some("'readers:'")
+        } else {
+            None
+        }
+    };
+    match list.iter().find_map(foreign) {
+        Some(word) => Some(format!("does not take {word} (use public/owner/sub:/role:/group:/scope:/claim:/prop:)")),
+        None => list_fault(list, false),
+    }
 }
 
 /// [`canonical_policy`] for the write core, which is handed JSON text. It is read as a request body is, so a

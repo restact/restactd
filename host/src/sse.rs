@@ -228,7 +228,7 @@ mod event_to_sse_frame_tests {
 /// `subtree_scope` (ADR-0083 half 2, `?scope=subtree`) additionally merges in
 /// deliveries for writes/deletes under `topic` (not just `topic` itself), via the
 /// ancestor-walk mechanism (`events.rs`'s `subscribe_subtree`). Those frames omit
-/// `id:` ([`event_to_sse_no_id`]) and are individually read-gated against the
+/// `id:` ([`event_to_sse_no_id`]) and are individually gated on read and list against the
 /// WRITTEN descendant path — never against `topic` — because subscribe authority
 /// on an anchor does not imply read authority on every descendant (a workspace's
 /// tight-policy secret under a shared root is exactly this shape). `false` (the
@@ -415,6 +415,7 @@ pub(crate) async fn sse_subscribe(
         exec: state.exec.clone(),
         who: principal.clone(),
         host_topic: crate::wasm_exec::is_host_topic(topic),
+        subtree: false,
         limiter: state.read_limiter.clone(),
         anonymous: state.is_anonymous_under_auth(principal),
         checks: state.site_checks.clone(),
@@ -553,7 +554,7 @@ pub(crate) async fn sse_subscribe(
         // descendant path (`ev.topic`), never against the subscribed anchor, since subscribe authority
         // on `topic` does not imply read authority on everything under it. A host topic never reaches
         // here, so the stream's gate has no host-topic shortcut to apply.
-        let subtree_gate = gate.clone();
+        let subtree_gate = Arc::new(EventGate { subtree: true, ..(*gate).clone() });
         Box::pin(
             subtree_rx
                 .into_stream()
@@ -656,10 +657,13 @@ impl Gated {
 const SITE_REFUSED: &str = "site-refused";
 
 /// What a stream needs to decide whether each event goes out.
+#[derive(Clone)]
 struct EventGate {
     exec: Arc<dyn crate::executors::Executor>,
     who: crate::Principal,
     host_topic: bool,
+    /// The events of the objects below the subscribed one: each must be listed to the subscriber as well as read.
+    subtree: bool,
     limiter: Arc<crate::read_limiter::ReadLimiter>,
     /// The subscribe's class, fixed when the stream opens with `AppState::is_anonymous_under_auth`.
     anonymous: bool,
@@ -683,7 +687,15 @@ impl EventGate {
         if self.host_topic || (ev.name == "gap" && ev.seq == 0 && !ev.floor_gap) {
             return Ok(());
         }
-        crate::registrations::event_read_gate(&*self.exec, ev, &self.who)
+        self.admits(ev)
+    }
+
+    fn admits(&self, ev: &crate::events::Event) -> Result<(), &'static str> {
+        if self.subtree {
+            crate::registrations::subtree_event_gate(&*self.exec, ev, &self.who)
+        } else {
+            crate::registrations::event_read_gate(&*self.exec, ev, &self.who)
+        }
     }
 
     /// The site's checks that judge `ev`, decided in memory. The host's `gap` frames and `@host/` topics hold no
@@ -742,8 +754,7 @@ impl EventGate {
         };
         let this = self.clone();
         let read = crate::invoke::run_blocking_read(permit, move || {
-            let v = crate::registrations::event_read_gate(&*this.exec, &ev, &this.who)
-                .and_then(|()| this.site_verdict(&ev));
+            let v = this.admits(&ev).and_then(|()| this.site_verdict(&ev));
             (ev, v)
         })
         .await;

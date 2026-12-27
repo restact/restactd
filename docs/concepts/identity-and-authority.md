@@ -123,7 +123,7 @@ the exact rule and examples.
 
 ## Policies and matchers
 
-Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write`, `delete` and `publish`, and an optional [`inherit`](#share-what-is-below-a-folder). A request is allowed if any matcher in the list admits the principal.
+Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write`, `delete` and `publish`, and optionally [`list`](#who-finds-an-object) and [`inherit`](#share-what-is-below-a-folder). A request is allowed if any matcher in the list admits the principal.
 
 | Matcher | Admits |
 |---|---|
@@ -172,6 +172,24 @@ An object below `links` that has no `$policy` can now be read by everyone `links
 - The folder's owner can open or close what is below it at any time.
 
 To let the folder decide about writing and deleting too, use `"inherit": true`, described under [Who owns a new object](#who-owns-a-new-object). It needs `RESTACT_POLICY_INHERITANCE`; without it the server refuses that form with `400`.
+
+### Who finds an object
+
+Whoever may read an object finds it in `GET /act`. An object's `$policy` can name other people with `list`:
+
+| `$policy` | Effect |
+|---|---|
+| `{"read":["owner"],"list":["public"]}` | Everyone sees the path in a listing. Only the owner opens it; anybody else gets `403`. |
+| `{"read":["public"],"list":["owner"]}` | Everyone who has the path can open it. It appears only in the owner's listing. |
+| `{"read":["public"],"inherit":["list"]}` on a folder | Everyone sees the names of what is below the folder. Each object stays private to its owner. |
+
+`list` is exact, so name `owner` if you want to find your own object. Three things to know before you use it:
+
+- An unlisted object is not a secret. Its path can turn up in another object, in a link somebody passes on or in a log. Only `read` protects the content.
+- The name of a folder is part of every path below it. To keep a folder and its objects out of listings, give it a narrow `list` and `"inherit":["read","list"]`.
+- A path can say too much. `requests/alice-smith-refund` tells everyone on `list` what Alice asked for. Use ids that say nothing.
+
+A verb's `obj.query` and `obj.shape`, and a `?scope=subtree` stream, show only what the caller may both read and list. Send `list` only when discovery advertises `object-list-policy`.
 
 ## Who owns a new object
 

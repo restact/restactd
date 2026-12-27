@@ -73,7 +73,8 @@ Semantics are exactly `query_objects`', with three explicit properties:
 - **ACL parity, neither attenuation nor widening.** Each row is filtered by the gate `get-at`
   applies: the whole-object `$policy` read (including ADR-0062's inherited anchors) and the
   per-property ACL, resolved against the runs-as-caller. `properties` is the readable map, exactly
-  what N `get-at` calls would have returned; the predicate runs after the ACL. The binding is an
+  what N `get-at` calls would have returned; the predicate runs after the ACL. An object whose policy has a
+  `list` is left out for a principal it does not admit ([ADR-0228](0228-a-separate-list-permission.md)). The binding is an
   **accelerator over reads the caller could already make**.
 - **A pure read.** Unlike `set-at`/`set-at-if`, `query` is not refused for `function` verbs; view
   verbs are functions and are the point.

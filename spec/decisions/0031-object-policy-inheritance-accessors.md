@@ -40,7 +40,8 @@ representation, so REST and verb access agree by construction.
 ### 1. Object-level policy (`$policy`) — feature `object-policy`
 
 A reserved object attribute **`$policy`** holds a baseline authorization policy
-`{ read, write, delete }`, each a list of the canonical subject matchers
+`{ read, write, delete }`, with an optional `list` ([ADR-0228](0228-a-separate-list-permission.md)), each a list of the
+canonical subject matchers
 ([ADR-0007](0007-authorization-policy-with-moo-profile.md)):
 `public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:` (ADR-0032) and the per-instance `prop:`
 (ADR-0042). An optional fourth list, `publish`, takes the same matchers and entries that name the code
@@ -72,7 +73,7 @@ store: a creating write is its caller's own, and an object with no recorded owne
 check runs under the object's lock, after the permission checks and the preconditions, so a caller who may
 not set the `$policy` still gets the `403` or `404` and learns nothing from it.
 
-- **read** gates `GET` (and the `GET /act` listing, which is built on the same read); a denial reads as
+- **read** gates `GET` (and the `GET /act` listing, unless the policy has a `list` of its own); a denial reads as
   `404` (absent-indistinguishable — no existence oracle).
 - **write** governs *undeclared* properties. A **declared** property needs the
   object's own write grant **and** its ACL: the declared ACL can only **narrow**, never widen or

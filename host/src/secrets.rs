@@ -877,6 +877,7 @@ pub(crate) fn birth_policy_json() -> String {
         delete: vec!["owner".to_string()],
         inherit: crate::store::Inherit::Off,
         publish: None,
+        list: None,
     };
     serde_json::to_string(&rec).unwrap_or_default()
 }
@@ -892,7 +893,11 @@ pub(crate) fn birth_policy_refusal(raw: Option<&str>) -> Option<String> {
     let only_owner = |l: &[Subject]| !l.is_empty() && l.iter().all(|s| *s == Subject::Owner);
     let owner_only = serde_json::from_str::<crate::store::ObjectPolicyRecord>(raw).is_ok_and(|rec| {
         let p = rec.to_policy();
-        !rec.read.is_empty() && only_owner(&p.read) && only_owner(&p.write) && only_owner(&p.delete)
+        !rec.read.is_empty()
+            && only_owner(&p.read)
+            && only_owner(&p.write)
+            && only_owner(&p.delete)
+            && rec.list_subjects().is_none_or(|l| only_owner(&l))
     });
     (!owner_only).then(|| "a secret reference is born owner-only; widen its policy after creating it".to_string())
 }
@@ -1298,6 +1303,8 @@ mod tests {
         no(r#"{"read":["owner"],"delete":["public"]}"#);
         // Who may publish on the reference is not access to it.
         ok(r#"{"read":["owner"],"publish":["public"]}"#);
+        ok(r#"{"read":["owner"],"list":["owner"]}"#);
+        no(r#"{"read":["owner"],"list":["public"]}"#);
         ok(r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#);
         no("not json");
     }
