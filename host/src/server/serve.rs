@@ -423,7 +423,7 @@ pub(crate) async fn serve(
     // after that move it is no longer a concrete `WasmtimeExecutor` a setter can
     // reach. `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
     // host is byte-identical to one built before the ADR; set WITHOUT
-    // secrets in service, the ADR-0087 mount or an embedder's lookup (or without a
+    // secrets in service, `RESTACT_SECRETS_URL` or an embedder's lookup (or without a
     // declared connector prefix) → refuses to start; set with both → the surface
     // exists and discovery advertises `mediated-egress`. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).

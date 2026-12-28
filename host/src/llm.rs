@@ -1602,7 +1602,7 @@ mod tests {
         }
     }
 
-    /// A fully-wired executor: the connector + secret objects seeded, the
+    /// A fully-wired executor: the connector and the secret's record seeded, the
     /// egress config + secrets backend set via the SAME test seams
     /// `egress.rs`'s own suite uses (`set_egress_config`,
     /// `set_secrets_backend`).

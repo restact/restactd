@@ -1165,7 +1165,7 @@ mod tests {
     fn mediated_egress_is_advertised_iff_the_feature_exists() {
         // ADR-0094 D8, both halves of the asymmetry. Unconfigured (the default,
         // and every host that never sets RESTACT_EGRESS_ALLOW — including one
-        // with the ADR-0087 mount in service): no token at all.
+        // with `RESTACT_SECRETS_URL` set): no token at all.
         let state = fresh_state();
         assert!(
             !features(&state).contains(&"mediated-egress".to_string()),
