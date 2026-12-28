@@ -99,6 +99,7 @@ fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.mcp_enabled = cfg.mcp;
+    st.secrets_backend = cfg.secrets.map(|backend| backend as _);
     if cfg.reset {
         st.reset_policy = Some(crate::policy::parse_subjects(&["public".to_string()]));
     }

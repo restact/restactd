@@ -99,6 +99,7 @@ pub(crate) fn rig_with(
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.policy_inheritance = true;
+    st.secrets_backend = Some(vault.clone());
     let owner = name("alice");
     let token = token(&owner);
     Rig { st: Arc::new(st), exec, fault, vault, owner, token }

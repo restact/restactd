@@ -131,15 +131,6 @@ impl Chan {
             path.to_string()
         }
     }
-
-    /// A write the invocation holds until commit.
-    fn held(self, atomic: bool) -> bool {
-        match self {
-            Chan::BoundSet | Chan::SetBytes | Chan::SetSubject => true,
-            Chan::SetAt | Chan::SetBytesAt | Chan::SetSubjectAt => atomic,
-            Chan::Put | Chan::BinPut | Chan::Secret | Chan::SetAtIf => false,
-        }
-    }
 }
 
 /// Whether breaking `rule` alone is something this channel can meet; if not, why.

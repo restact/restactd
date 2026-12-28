@@ -750,12 +750,14 @@ async fn sp276_the_client_prefix_reservation_is_unchanged() {
 
 fn secrets_state(store: Arc<dyn Store>) -> Arc<AppState> {
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-    exec.set_secrets_backend(Arc::new(Vault::default()));
+    let vault = Arc::new(Vault::default());
+    exec.set_secrets_backend(vault.clone());
     exec.set_policy_inheritance(true);
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.policy_inheritance = true;
+    st.secrets_backend = Some(vault);
     Arc::new(st)
 }
 

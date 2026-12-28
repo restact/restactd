@@ -104,7 +104,7 @@ pub(crate) fn state_with_backend(
     .expect("executor");
     exec.set_atomic_invocation(cfg.atomic);
     exec.set_policy_inheritance(cfg.inheritance);
-    exec.set_secrets_backend(backend);
+    exec.set_secrets_backend(backend.clone());
     arm_exec(&mut exec, &cfg);
     let jwt = cfg.auth.then(|| SECRET.to_vec());
     let st = mk_state_bound(Arc::new(exec), jwt, Default::default(), cfg.binding);
@@ -112,6 +112,7 @@ pub(crate) fn state_with_backend(
     st.store = store;
     st.coordinator = coord;
     st.policy_inheritance = cfg.inheritance;
+    st.secrets_backend = Some(backend);
     arm_state(&mut st, &cfg);
     let st = with_reown_policy(Arc::new(st), &["sub:op"]);
     if let Some(r) = runner {

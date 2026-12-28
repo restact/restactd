@@ -805,7 +805,8 @@ async fn reown_leaves_and_counts_secrets() {
     {
         store_secret(&r.exec, owner, &name, "sk-reown-0123456789", &[]).expect("a secret");
     }
-    r.st = with_reown_policy(r.st.clone(), &["sub:op"]);
+    let st = std::sync::Arc::get_mut(&mut r.st).expect("the rig holds the one state");
+    st.reown_policy = Some(crate::policy::parse_subjects(&["sub:op".to_string()]));
     let st = &r.st;
     let put =
         raw(st, "PUT", &format!("/act/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;

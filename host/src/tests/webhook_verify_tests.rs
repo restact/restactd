@@ -909,7 +909,7 @@ async fn a_listing_the_reference_does_not_store_accepts_no_delivery() {
         write_ref(&rig.st, "alice", &g.reference, KEY, None).await;
         let shown = send(&rig.st, "GET", &path, Some(&tok), "application/json", Vec::new(), &[]).await;
         assert_eq!(shown.status, StatusCode::OK, "[{be:?}] {}", shown.text);
-        assert!(shown.json.get("verifiers").is_none(), "[{be:?}] GET shows no list: {}", shown.text);
+        assert_eq!(shown.json["verifiers"], json!([]), "[{be:?}] GET shows no list: {}", shown.text);
 
         for (from, object) in [
             ("the default", None),
