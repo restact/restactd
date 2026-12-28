@@ -385,6 +385,7 @@ carries the element (Stripe `v1`, Standard Webhooks `v1`) never matches and ends
 wrapped backend to both the engine and `AppState`; `AppState.webhook_keys` holds the cache (`None` without a
 backend).
 
+- An embedder's lookup never goes through this cache: `secret_lookup.rs` asks it at each delivery.
 - An entry is keyed by the secret's name and the `version` its record named at this delivery, so a rotated key and that of a
   secret deleted and created again are never served. It serves for 30 seconds. A failed or empty resolve is remembered for 5 seconds, for every owner.
 - A signature mismatch is final: a second resolve of the same version could give no other key.
