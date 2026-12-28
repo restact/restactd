@@ -10419,17 +10419,25 @@ mod llm_call_site_tests {
         // Bob's frame under a scope rooted at bob, over a connector bob can read but alice owns: refused, nothing sent.
         let listener = CountingListener::start();
         let exec = executor_with(listener.port());
-        for path in [CONN, &secret_records::record_key(SECRET), "ws/1/budgets/default/state"] {
-            let mut open = exec.ctx().store.get_attrs(path).expect("read the object");
+        let open_to_readers = |path: &str| {
+            let mut open = exec.ctx().store.get_attrs(path).expect("read the row");
+            assert_eq!(open.str_of("$owner"), Some("alice"), "{path} is seeded");
             open.insert(
                 "$policy".to_string(),
                 serde_json::Value::from(r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#.to_string()),
             );
-            exec.ctx().store.put_attrs(path, &open).expect("open the object to readers");
-        }
+            exec.ctx().store.put_attrs(path, &open).expect("open the row to readers");
+        };
+        open_to_readers(CONN);
+        open_to_readers("ws/1/budgets/default/state");
         let mut state = frame(&exec, VerbKind::Action, true);
         state.principal = bob.clone();
         state.invoker = bob.clone();
+        // Control: bob may read the connector, and the secret it names is still its owner's alone.
+        let err = state.complete_inner(false, one_message_req()).expect_err("bob may not use alice's secret");
+        assert_eq!(err.code, crate::egress::SECRET_DENIED);
+        assert_eq!(listener.connections(), 0, "the refused call reached no provider");
+        open_to_readers(&secret_records::record_key(SECRET));
         state.write_scope = Some(scope_of(&bob));
         let err = state
             .complete_inner(false, one_message_req())

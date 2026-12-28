@@ -4570,18 +4570,9 @@ mod tests {
             connector.insert("budget".to_string(), serde_json::Value::from("ws/1/budget".to_string()));
             crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/anthropic", &connector)
                 .expect("seed connector");
-            let mut secret = BTreeMap::new();
-            secret.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-            secret.insert(
-                "$policy".to_string(),
-                serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
-            );
-            secret.insert("version".to_string(), serde_json::Value::from("1"));
-            secret.insert(
-                "connectors".to_string(),
-                serde_json::Value::from(r#"["ws/1/connectors/anthropic"]"#.to_string()),
-            );
-            crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &secret).expect("seed secret");
+            let secret = crate::tests::secrets_rig::planted("alice", &["ws/1/connectors/anthropic"]);
+            let record = crate::wasm_exec::secret_records::record_key("ws/1/secrets/key");
+            crate::store::Store::put_attrs(store.as_ref(), &record, &secret).expect("seed secret");
             let mut budget = BTreeMap::new();
             budget.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
             budget.insert(
