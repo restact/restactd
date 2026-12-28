@@ -42,6 +42,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 ### Changed
 
 - **Breaking:** a secret's value is the one the backend holds under the `version` that the secret's reference names, not the newest. A value changed directly in OpenBao, behind the mount, is no longer used: the earlier value, which OpenBao keeps, comes back into use for webhooks and connectors. Before the upgrade, write every value that was changed this way through the mount.
+- **Breaking:** a mediated call that carries a header the server reads its callers' identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its `ROLES`, `SCOPES` and `GROUPS` forms) is refused `invalid-input`, and a connector whose `splice.headers` names one is `egress-connector-invalid`. Such a call could reach the server itself and arrive as somebody else. A route that passes its caller's headers on must leave these out.
 - A webhook key rotated through the mount counts at the next delivery on every node. Another node could accept the old key for up to 30 seconds.
 - The `x-restact` schema accepts `webhook-verification` without `secrets-management`: a server needs a source for the key, not a way to manage secrets over HTTP.
 - **Breaking:** an object without a `$policy` is read by its owner only; one that `anonymous` owns, or that has no recorded owner, stays readable by everyone. Before, everyone could read it.

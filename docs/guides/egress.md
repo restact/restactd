@@ -193,7 +193,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   -d @connector.json http://localhost:8080/act/ws/1/connectors/api
 ```
 
-The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. `splice.headers` may not name `restact-hop-limit`, `restact-budget` or `restact-deadline`, which the protocol reserves, and the host sends none of them. The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
+The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. `splice.headers` may not name `restact-hop-limit`, `restact-budget` or `restact-deadline`, which the protocol reserves, and the host sends none of them. Nor may it name a header the server reads its own callers' identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its `ROLES`, `SCOPES` and `GROUPS` forms). The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
 
 ```json
 {"detail":"\"ws/1/connectors/bad\" is created under the declared connector prefix … so it must be born governed …","restact_code":"connector-birth-ungoverned","status":422,…}
@@ -259,6 +259,8 @@ These answers are the host working as intended:
 | A different user calls the connector | `egress-denied`: no connector readable at that path for this principal |
 | A target outside `pathPrefixes`, such as `/admin` | `egress-not-allowed` |
 | A request body containing the literal `${secret:` | `placeholder-in-caller-data`; placeholders are only honoured in the connector's own template |
+| A request header the server reads its own callers' identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its `ROLES`, `SCOPES` and `GROUPS` forms), in any letter case and for any destination | `invalid-input`: the call could reach this server itself and arrive as somebody else. A route that passes its caller's headers on leaves these out |
+| A connector whose `splice.headers` names such a header | `egress-connector-invalid` |
 | The origin answers with a redirect | `egress-redirect-refused`; redirects are never followed |
 | A connector whose destination is not in `RESTACT_EGRESS_ALLOW` | `egress-not-allowed`: `the destination example.org:9999 is not in RESTACT_EGRESS_ALLOW` |
 | An `llm` connector whose `budget` is not a valid object path: printable ASCII with no space and none of `: ? # % \`, and no empty, `.` or `..` segment (a trailing `/` is accepted) | `egress-connector-invalid` |

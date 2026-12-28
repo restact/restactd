@@ -204,7 +204,9 @@ impl MediatedRequest {
             body: Vec::new(),
         }
     }
-    /// Add a caller-supplied request header (builder style).
+    /// Add a caller-supplied request header (builder style). A call that carries a header this server
+    /// reads the caller's identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its roles, scopes and
+    /// groups forms) is refused, so a route that passes its caller's headers on leaves those out.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into().to_ascii_lowercase(), value.into()));
         self
@@ -2003,6 +2005,12 @@ fn validate(
             format!("request target {:?} is refused — {why}; rule request-target", req.path_and_query),
         )
     })?;
+    if req.headers.iter().any(|(name, _)| is_identity_header(state, name)) {
+        return Err(EgressError::new(
+            "invalid-input",
+            "a request header is one this server reads the caller's identity from; rule identity-header",
+        ));
+    }
     // A2: caller headers and body are never scanned FOR SUBSTITUTION — no
     // placeholder in caller data is ever honored, expanded, or resolved. They
     // are examined exactly once for the literal `${secret:`, and that
@@ -2049,6 +2057,16 @@ fn validate(
     }
     refuse_withheld(&req.connector, &withheld, HOST_READ_MEMBERS)?;
     let parsed = validate_record(cfg, &req.connector, &record, path)?;
+    if parsed.splice.headers.iter().any(|(name, _)| is_identity_header(state, name)) {
+        return Err(EgressError::new(
+            EGRESS_CONNECTOR_INVALID,
+            format!(
+                "connector {:?}: `splice.headers` names a header this server reads the caller's identity \
+                 from; rule splice-identity-header",
+                req.connector
+            ),
+        ));
+    }
     Ok(Prepared {
         connector: req.connector.clone(),
         destination: parsed.destination,
@@ -2974,6 +2992,15 @@ const RESPONSE_HEADER_ALLOWLIST: [&str; 5] =
 /// Headers the HOST sets (D6): a caller may not frame the request.
 fn is_host_owned_header(name: &str) -> bool {
     matches!(name, "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade")
+}
+
+/// Whether this server reads the caller's identity from the header `name`, unsigned. A call may reach
+/// this server itself, from an address it trusts, and would then arrive as whoever the header names.
+/// The OIDC header is not one of them: its token is verified.
+fn is_identity_header(state: &AppState, name: &str) -> bool {
+    crate::http_verb::identity_headers(&state.trusted_headers, None)
+        .iter()
+        .any(|h| h.name.trim().eq_ignore_ascii_case(name.trim()))
 }
 
 /// The composition-budget fields the protocol reserves for an extension that defines calls between
@@ -4658,6 +4685,38 @@ mod tests {
             assert_rule(&e, "splice-slot-conflict");
             assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
         }
+        /// A host that takes its callers' identity from four headers.
+        fn trusting(mut st: Arc<AppState>) -> Arc<AppState> {
+            Arc::get_mut(&mut st).expect("sole owner").trusted_headers = crate::auth::TrustedHeaders {
+                subject_header: Some("X-Forwarded-User".into()),
+                roles_header: Some("X-Forwarded-Roles".into()),
+                scopes_header: Some("X-Forwarded-Scopes".into()),
+                groups_header: Some("X-Forwarded-Groups".into()),
+            };
+            st
+        }
+        fn a_caller_header_the_server_reads_an_identity_from_is_refused() {
+            let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+            let st = trusting(st);
+            for name in ["x-forwarded-user", "X-Forwarded-Roles", "X-FORWARDED-SCOPES", "x-Forwarded-groups"] {
+                let mut r = req();
+                // Pushed as written: `with_header` would put the name in lower case.
+                r.headers.push((name.to_string(), "mallory".to_string()));
+                let e = refused(&st, &alice(), &r, "invalid-input");
+                assert_rule(&e, "identity-header");
+                assert!(!e.detail.contains("mallory"), "the refusal repeats the header's value");
+            }
+            assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
+        }
+        fn a_splice_header_the_server_reads_an_identity_from_is_refused() {
+            for name in ["x-forwarded-user", "x-forwarded-roles", "x-forwarded-scopes", "x-forwarded-groups"] {
+                let splice = format!(r#"{{"headers":{{"{name}":"${{secret:{SECRET}}}"}}}}"#);
+                let (st, backend) = credentialed(&[("splice", &splice)], &[], &[(SECRET, SENTINEL)]);
+                let e = refused(&trusting(st), &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+                assert_rule(&e, "splice-identity-header");
+                assert_eq!(backend.resolves(), 0, "an invalid connector never resolves");
+            }
+        }
         fn a_non_json_body_with_body_slots_is_refused() {
             // D4.4: the caller sent the wrong shape.
             let (st, backend) = credentialed(
@@ -4677,6 +4736,8 @@ mod tests {
             an_unresolvable_reference_refuses_the_whole_call,
             only_the_value_of_the_version_the_record_names_is_spliced,
             a_caller_header_colliding_with_a_splice_slot_is_refused,
+            a_caller_header_the_server_reads_an_identity_from_is_refused,
+            a_splice_header_the_server_reads_an_identity_from_is_refused,
             a_non_json_body_with_body_slots_is_refused,
         );
     }
@@ -5388,6 +5449,16 @@ mod tests {
                 assert!(!head.contains(n), "{n} was sent: {head}");
             }
         }
+        /// Only the names this host is set up to trust are refused; any other name is an ordinary one.
+        fn an_identity_header_name_this_host_does_not_trust_is_sent() {
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (mut st, cfg) = loopback_call(listener.port);
+            Arc::get_mut(&mut st).expect("sole owner").trusted_headers.subject_header = Some("X-Auth-Email".into());
+            let r = req().with_header("X-Forwarded-User", "bob");
+            dispatch(&st, &cfg, &alice(), &r).expect("performed");
+            let head = listener.requests()[0].to_ascii_lowercase();
+            assert!(head.contains("x-forwarded-user: bob"), "an ordinary header travels");
+        }
         fn a_bodyless_request_carries_no_framing_headers() {
             // RFC 9110 8.6: a GET/DELETE with no content sends no `content-length: 0`.
             for method in ["GET", "DELETE"] {
@@ -5441,6 +5512,7 @@ mod tests {
         }
         crate::tests::test_support::run_cases!(
             a_handler_set_reserved_restact_budget_field_is_not_sent,
+            an_identity_header_name_this_host_does_not_trust_is_sent,
             a_bodyless_request_carries_no_framing_headers,
             caller_headers_keep_ureq2_value_and_append_semantics,
             an_empty_connection_does_not_consume_the_listeners_serve,
