@@ -837,7 +837,7 @@ SetBytesAt atomic=false twice: counts=1 walks=1 [get_attrs {home}/x, get_attrs {
 SetBytesAt atomic=true create: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetBytesAt atomic=true update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
 SetBytesAt atomic=true twice: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
-Secret atomic=false create: counts=1 walks=1 [get_attrs @secrets/{p}, get_attrs {base}]\n\
+Secret atomic=false create: counts=1 walks=1 [get_attrs @secrets/{p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 Secret atomic=false update: counts=0 walks=0 [get_attrs @secrets/{p}]\n\
 SetSubject atomic=false create: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
 SetSubject atomic=false update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\

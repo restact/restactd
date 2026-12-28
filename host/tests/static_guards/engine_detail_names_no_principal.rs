@@ -97,13 +97,7 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         1,
         "$owner stamp on create",
     ),
-    (
-        "wasm_exec/data.rs",
-        "",
-        "let caller = principal.label().to_string();",
-        2,
-        "owner stamp and audit lines, never a message",
-    ),
+    ("wasm_exec/data.rs", "", "let caller = principal.label().to_string();", 1, "owner stamp, never a message"),
     (
         "wasm_exec/data.rs",
         "(bool, Option<crate::store::Attrs>), InvokeError> {",
@@ -118,7 +112,13 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         1,
         "ownership comparison and ACL owner input; its refusal text is fixed",
     ),
-    ("wasm_exec/data.rs", "", "crate::secrets::audit(\"delete\"", 2, "operator audit line"),
+    (
+        "wasm_exec/data/secret_records.rs",
+        "",
+        "record.insert(\"$owner\".into(), Value::from(principal.label()));",
+        1,
+        "$owner stamp on create",
+    ),
     ("wasm_exec/data.rs", "", "row.attrs.str_of(\"$owner\") == Some(principal.label())", 3, "ownership comparison"),
     (
         "wasm_exec/data.rs",
