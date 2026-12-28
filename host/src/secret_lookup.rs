@@ -64,6 +64,8 @@ pub enum SecretUse<'a> {
         path: &'a str,
     },
     /// Checking the signature of a webhook delivery, or the deployment of the verb that receives them.
+    /// A deployment asks before the server has decided whether the deployer may use the route, so the
+    /// question is no proof that the verb exists or ever will.
     #[non_exhaustive]
     Webhook {
         /// The verb's route as discovery writes it, for example `hooks/{id}:receive`.

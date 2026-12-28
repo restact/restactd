@@ -355,6 +355,13 @@ there is **never** a partial send with an empty credential.
   `RESTACT_EGRESS_MAX_REQUEST_HEADER_BYTES`; over either → `egress-bounds-exceeded`, before a
   socket exists), no `Transfer-Encoding`/`Connection`/`Host`/`Content-Length` from the caller
   (host-set).
+- **Identity headers**: a call that carries one of the four headers the host reads an unsigned
+  identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its roles, scopes and groups forms) is
+  refused `invalid-input`, and a connector whose `splice.headers` names one is
+  `egress-connector-invalid`, whatever the destination and the letter case. A destination that is
+  this host itself, reached from an address it trusts, would take the header at its word. The names
+  come from the resolved authentication configuration. An `llm` connector ([ADR-0095]) names no
+  header, so the rule has nothing to refuse there.
 - **Response**: body read up to `maxResponseBytes` (clamped to `RESTACT_EGRESS_MAX_RESPONSE_BYTES`)
   and then **cut, with `truncated: true`** — never silently complete. Headers returned are a
   fixed five-name allowlist (A4): `content-type`, `content-length`, `retry-after`, `x-request-id`
