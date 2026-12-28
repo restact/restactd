@@ -55,9 +55,10 @@ struct Host {
 /// A host with secrets in service.
 fn host(authed: bool) -> Host {
     let runs = Runs::default();
+    let vault = Arc::new(Vault::default());
     let exec = {
         let mut e = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
-        e.set_secrets_backend(Arc::new(Vault::default()));
+        e.set_secrets_backend(vault.clone());
         e
     };
     let reg = |route: &str, kind: VerbKind, policy: Policy, h: NativeHandler| {
@@ -101,6 +102,7 @@ fn host(authed: bool) -> Host {
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), jwt, Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.mcp_enabled = true;
+    st.secrets_backend = Some(vault);
     Host { st: Arc::new(st), runs, release }
 }
 

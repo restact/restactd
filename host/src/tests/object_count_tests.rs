@@ -162,7 +162,7 @@ fn state_with(
     setup(&mut exec);
     exec.set_atomic_invocation(cfg.atomic);
     exec.set_policy_inheritance(cfg.inheritance);
-    exec.set_secrets_backend(vault);
+    exec.set_secrets_backend(vault.clone());
     let guard_on = cfg.auth;
     exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled()));
     let jwt = cfg.auth.then(|| SECRET.to_vec());
@@ -172,6 +172,7 @@ fn state_with(
     st.coordinator = coord;
     st.policy_inheritance = cfg.inheritance;
     st.ancestry_guard = guard_on;
+    st.secrets_backend = Some(vault);
     st.reset_policy = Some(crate::policy::parse_subjects(&["sub:op".to_string()]));
     let st = with_reown_policy(Arc::new(st), &["sub:op"]);
     if let Some(r) = runner {

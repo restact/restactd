@@ -4537,10 +4537,8 @@ mod tests {
                 assert_eq!(e.detail, refused(&st, &carol, &req(), code).detail, "answered like a stranger");
             }
         }
-        // A reference with no `$policy` takes its readers from the folder, whose own list may say `inherited`.
-        for (folder_reads, code) in
-            [(r#"["inherited"]"#, SECRET_DENIED), (r#"["inherited","sub:bob"]"#, EGRESS_BLOCKED_ADDRESS)]
-        {
+        // A folder shares nothing with a secret that stores no `$policy`, whatever its own list says.
+        for folder_reads in [r#"["inherited"]"#, r#"["inherited","sub:bob"]"#] {
             let c = connector(&[
                 ("$policy", USES),
                 ("secretRefs", r#"["ws/1/secrets/key"]"#),
@@ -4552,10 +4550,12 @@ mod tests {
             let backend = Vault::holding(&[(SECRET, SENTINEL)]);
             let st = crate::tests::http_tests::with_secrets(state_with(&objects), backend.clone());
             let read = st.exec.secrets().secret_get(SECRET, &bob()).expect("read");
-            assert!(read.is_some(), "{folder_reads}: control: the reference is readable");
-            let e = dispatch(&st, &cfg(), &bob(), &req()).expect_err("refused, or blocked at the send");
-            assert_eq!(e.code, code, "{folder_reads}: {e}");
-            assert_eq!(backend.calls("resolve"), usize::from(code == EGRESS_BLOCKED_ADDRESS), "{folder_reads}");
+            assert!(read.is_none(), "{folder_reads}: bob does not see the secret");
+            let e = dispatch(&st, &cfg(), &bob(), &req()).expect_err("refused");
+            assert_eq!(e.code, SECRET_DENIED, "{folder_reads}: {e}");
+            assert_eq!(backend.calls("resolve"), 0, "{folder_reads}");
+            let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("blocked at the send");
+            assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{folder_reads}: control: its owner may use it: {e}");
         }
     }
 

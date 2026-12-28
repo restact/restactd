@@ -99,6 +99,7 @@ pub(crate) fn rig_with(
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.policy_inheritance = true;
+    st.secrets_backend = Some(vault.clone());
     let owner = name("alice");
     let token = token(&owner);
     Rig { st: Arc::new(st), exec, fault, vault, owner, token }
@@ -1185,8 +1186,14 @@ async fn a_caller_who_cannot_read_a_secret_cannot_tell_absent_from_stored() {
                     judge(&cell, above, segments, judged, &[absent.clone(), owned, ownerless], &mut failures);
                     let cell = format!("{cell}, no policy");
                     judge(&cell, above, segments, judged, &[absent.clone(), legacy, bare], &mut failures);
-                    if segments == OVER && absent != unparsed {
-                        failures.push(format!("{cell}, unparsed policy:\n    absent {absent}\n    stored {unparsed}"));
+                    // A damaged policy decides for nobody, so everybody gets the same fault.
+                    let want = if judged {
+                        "503 unavailable the governing policy could not be resolved"
+                    } else {
+                        absent.as_str()
+                    };
+                    if unparsed != want {
+                        failures.push(format!("{cell}, unparsed policy:\n    wanted {want}\n    stored {unparsed}"));
                     }
                 }
                 // Only a secret born within the limit reaches the backend.

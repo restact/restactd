@@ -104,10 +104,6 @@ impl By {
     }
 }
 
-fn refused(code: &str) -> Out {
-    Out::Refused { code: code.into(), detail: String::new() }
-}
-
 fn principal(subject: &str) -> crate::auth::Principal {
     crate::auth::Principal {
         subject: Some(subject.to_string()),

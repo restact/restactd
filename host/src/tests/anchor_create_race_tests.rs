@@ -533,6 +533,7 @@ impl Fx {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = dynstore;
         st.policy_inheritance = cfg.inherit;
+        st.secrets_backend = Some(vault.clone());
         let alice = token(&owner);
         let bob = token(&format!("bo{root}"));
         let fx =

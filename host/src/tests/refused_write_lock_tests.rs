@@ -104,6 +104,7 @@ impl Side {
         let dynstore: Arc<dyn Store> = fx.fault.clone();
         st.store = dynstore;
         st.policy_inheritance = true;
+        st.secrets_backend = Some(fx.vault.clone());
         Side { fx, st: Arc::new(st) }
     }
 
