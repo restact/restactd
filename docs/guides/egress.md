@@ -81,7 +81,7 @@ RESTACT_EGRESS_ALLOW=api.example.com:443 cargo run -p restactd
 ```
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset RESTACT_EGRESS_ALLOW.
+error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, register HostBuilder::secret_lookup in a program that embeds the server, or unset RESTACT_EGRESS_ALLOW.
 ```
 
 ```sh

@@ -79,9 +79,9 @@ Several of the draft's rules meet the engine as it stands:
     webhook verification needs a durable store, so it is not offered`, as for the no-mount case.
   - Discovery advertises the two tokens from those fields, as for `secrets-management` and
     `mediated-egress`; every gate below reads them.
-  - Webhook verification switched on with no mount is not an error. The token is not advertised, and
-    boot logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so
-    webhook verification is not offered`.
+  - Webhook verification switched on with no source of secrets is not an error. The token is not
+    advertised, and boot logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but there is neither a
+    secrets mount nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered`.
   - **Dependent variables.** `RESTACT_VERB_HTTP_REQUEST_HEADERS`, `_REDIRECT_ORIGINS` and the three
     webhook limits are always parsed, and an invalid value refuses boot whatever the switches say,
     so a typo shows at boot whichever way the switches are set. A valid one with no effect logs
