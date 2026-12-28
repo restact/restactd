@@ -2098,7 +2098,7 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
             let mut want_hidden = Vec::new();
             for p in r.props.iter().filter(|p| !own.contains_key(&p.name)) {
                 let nearest =
-                    above.iter().map(|(path, attrs)| (path, attrs)).find(|(path, attrs)| attrs.contains_key(&p.name));
+                    above.iter().map(|(path, attrs)| (path, attrs)).find(|(_, attrs)| attrs.contains_key(&p.name));
                 let place = match (nearest, want.get(&p.name)) {
                     (Some((path, _)), got) if got.and_then(|w| w.0.as_ref()) != Some(path) => {
                         Place::Ancestor(path.clone())

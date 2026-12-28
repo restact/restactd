@@ -15,7 +15,6 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 
 use crate::secret_lookup::{Refused, SecretParts, SecretRequest, SecretUse};
-use crate::events::EventTransport;
 use crate::store::{Attrs, AttrsExt, MemStore};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, uniq};
@@ -982,8 +981,10 @@ fn a_planted_value_is_in_no_answer_log_event_or_record() {
         r.vault.heal();
         let kept = record(&r, &name);
         assert!(!kept.is_empty() && !holds_a_trace(&format!("{kept:?}")), "{}: {kept:?}", b.name);
-        let (sent, missed) = r.exec.event_bus().replay(&name, 0, usize::MAX, usize::MAX);
-        assert!(sent.is_empty() && !missed, "{}: a secret has no events", b.name);
+        for topic in [name.clone(), record_key(&name)] {
+            let (sent, _live) = r.exec.event_bus().subscribe(&topic, 0);
+            assert!(sent.is_empty(), "{}: a secret has no events, and {topic} got {}", b.name, sent.len());
+        }
         if let Some(dir) = b.dir() {
             assert_eq!(files_with_a_trace(dir), Vec::<std::path::PathBuf>::new(), "{}", b.name);
         }
