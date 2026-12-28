@@ -117,8 +117,6 @@ fn st_of(store: &Arc<dyn Store>) -> Arc<AppState> {
     build(store.clone(), Cfg::default())
 }
 
-/// A minimal secrets backend that records every put (so a refused value write is
-/// provably never delivered).
 // ---- requests ---------------------------------------------------------------
 
 async fn raw(router: axum::Router, req: Request<Body>) -> Resp {

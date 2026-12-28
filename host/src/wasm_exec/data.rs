@@ -2858,7 +2858,7 @@ impl ExecCtx {
         let removes_policy = removals.contains("$policy");
         let (gate_anchor, missing) = if was_created {
             // Nothing is stored, so the list decides whether this caller may create here.
-            let members = with_removals(&incoming, &removals, false);
+            let members = with_removals(incoming, &removals, false);
             let mut creation = Creation {
                 incoming: Some(&members),
                 pre: free_pre,
@@ -2908,7 +2908,7 @@ impl ExecCtx {
                 object_path,
                 principal,
                 &fresh,
-                &with_removals(&incoming, &removals, false),
+                &with_removals(incoming, &removals, false),
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
             );
@@ -2918,7 +2918,7 @@ impl ExecCtx {
                 && !host_row
                 && matches!(judged, Ok(()) | Err(InvokeError::PropertyFinal(_)))
             {
-                if let Err(e) = super::member_list::check_all(&fresh, incoming.keys().chain(&removals), &incoming) {
+                if let Err(e) = super::member_list::check_all(&fresh, incoming.keys().chain(&removals), incoming) {
                     return Err(match precondition {
                         Some(WritePrecondition::Cas { name, .. })
                             if !self.may_read_property(object_path, name, principal, &fresh)? =>

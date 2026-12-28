@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 
 use crate::secret_lookup::{Refused, SecretParts, SecretRequest, SecretUse};
-use crate::store::{Attrs, AttrsExt, MemStore, Store};
+use crate::store::{Attrs, AttrsExt, MemStore};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, uniq};
 use crate::tests::secrets_rig::*;
@@ -677,7 +677,7 @@ fn a_put_that_meets_a_delete_creates_the_secret_anew() {
     let (gone, made) = while_held(&r, "delete", delete(NAME), secret_req(NAME, json!({"value": "two"})));
     assert_eq!((gone.0, made.0), (StatusCode::NO_CONTENT, StatusCode::CREATED), "{gone:?} {made:?}");
     assert_agree(&r, NAME, "after both");
-    assert!(record(&r, NAME).get("connectors").is_none(), "nothing of the deleted secret is kept");
+    assert!(!record(&r, NAME).contains_key("connectors"), "nothing of the deleted secret is kept");
 }
 
 #[test]
