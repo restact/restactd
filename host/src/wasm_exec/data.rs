@@ -13705,26 +13705,6 @@ mod tests {
         );
     }
 
-    /// A transport that records nothing (seq 0 for every publish).
-    struct FailingTransport;
-    impl crate::events::EventTransport for FailingTransport {
-        fn deleted_since(&self, _topics: &[String], _mark: u64) -> Option<Vec<String>> {
-            Some(Vec::new())
-        }
-        fn deleted_after(&self, _topic: &str, _seq: u64) -> bool {
-            false
-        }
-        fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
-            0
-        }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
-            (Vec::new(), false)
-        }
-        fn replay_mark(&self) -> Option<(String, u64)> {
-            Some(("test".to_string(), 0))
-        }
-    }
-
     #[test]
     fn a_verb_tier_create_cases() {
         /// M1: the VERB-TIER half of ADR-0094's creating-write

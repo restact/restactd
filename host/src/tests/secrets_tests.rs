@@ -887,6 +887,28 @@ fn every_request_writes_one_audit_line_with_its_operation_and_outcome() {
     }
 }
 
+/// A fault is no refusal: a backend that fails is `unavailable`, and work that ends without an answer is an `error`.
+#[test]
+fn a_fault_has_an_audit_line_of_its_own() {
+    for (backend, status, outcome) in [
+        ("fails", StatusCode::SERVICE_UNAVAILABLE, "outcome=unavailable"),
+        ("panics", StatusCode::INTERNAL_SERVER_ERROR, "outcome=error"),
+    ] {
+        let r = rig();
+        match backend {
+            "fails" => r.vault.fail("put"),
+            _ => r.vault.on(|_, _, _| panic!("{CANARY}")),
+        }
+        let (res, events) = captured(send(&r, secret_req(NAME, json!({"value": CANARY}))));
+        assert_eq!(res.status, status, "{backend}: {}", res.text);
+        assert!(!holds_a_trace(&res.text), "{backend}: {}", res.text);
+        let lines: Vec<&String> = events.iter().filter(|e| e.contains("secrets-audit:")).collect();
+        assert_eq!(lines.len(), 1, "{backend}: {events:#?}");
+        assert!(lines[0].contains("op=put") && lines[0].contains(outcome), "{backend}: {}", lines[0]);
+        assert!(!events.iter().any(|e| holds_a_trace(e)), "{backend} logs a part of the value: {events:#?}");
+    }
+}
+
 /// A client that goes away and the request timeout both drop the request. Its line is written all the same: with the real
 /// outcome where the work had begun, since that work is finished, and as cancelled where it had not.
 #[test]
