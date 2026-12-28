@@ -33,6 +33,8 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
 # box where 8080 belongs to something else, set RESTACT_TEST_PORT (alias RESTACT_CONFORMANCE_PORT) to a free port.
 RESTACT_TEST_PORT="${RESTACT_CONFORMANCE_PORT:-${RESTACT_TEST_PORT:-8080}}"   # RESTACT_CONFORMANCE_PORT: alias, wins here
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+# A debug host can need more than the default 30 s of CPU to compile the Python runner into an empty cache, and then drops the tier.
+export RESTACT_COMPILE_CPU_SECONDS="${RESTACT_COMPILE_CPU_SECONDS:-300}"
 # The discovery-walking checks (CORE/DISC-03/04, OPT/OPENAPI-01) iterate the seeded verbs and pass vacuously on an empty host.
 test_host_seed_default   # a caller-set RESTACT_SEED_DIRS, even empty, wins
 test_host_preflight
