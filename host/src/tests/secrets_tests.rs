@@ -447,8 +447,9 @@ fn a_statement_that_waited_for_a_newer_write_does_nothing() {
         );
         return;
     };
-    let store: Arc<dyn Store> = crate::pg::connect_worker(&url, None, None).unwrap().store;
-    let other = crate::pg::PgBackend::connect_worker(&url).unwrap();
+    // One node with several connections: the statement that waits and the one that holds the row do not share one.
+    let node = crate::pg::test_support::connect(&url).unwrap();
+    let (store, other) = (node.store.clone(), crate::pg::test_support::node_of(&node));
     let row = |version: &str| Attrs::from([("$owner".into(), json!("sec-late")), ("version".into(), json!(version))]);
     for deletes in [false, true] {
         let path = record_key(&uniq("sec-late"));
@@ -536,7 +537,7 @@ fn only_an_error_the_database_answers_is_a_definite_refusal() {
         );
         return;
     };
-    let backend = crate::pg::PgBackend::connect_worker(&url).unwrap();
+    let backend = crate::pg::test_support::backend(&url).unwrap();
     for (statement, definite) in
         [("SELECT 1/0", true), ("SELECT pg_terminate_backend(pg_backend_pid())", false), ("SELECT 1/0", true)]
     {
