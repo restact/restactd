@@ -132,7 +132,7 @@ The routes exist only where a backend is configured (`server/secrets.rs`). The r
 - **The edge decides first what the request alone decides**: the credential, the name, the parameters, the body's shape. These
   answers are the same for every name. No answer quotes a body, a parser's message included, since a client may have put the
   secret anywhere in it.
-- **One audit line for each request**, a refusal included (D8). The line of a `PUT` or `DELETE` is written with the work itself, since the
+- **One audit line for each request that reaches `/secrets`**, a refusal included (D8). The line of a `PUT` or `DELETE` is written with the work itself, since the
   handler is dropped when the client disconnects while the work runs on.
 
 ### D5 — The rules
@@ -202,7 +202,7 @@ knows where to go. The MCP facet and the `restact mcp` bridge have no tool for `
 
 ### D8 — Audit
 
-One line for each request but `OPTIONS`, refusals included: operation, name, caller, outcome, time. A request that ends before its work
+One line for each request that reaches `/secrets`, except `OPTIONS`, refusals included: operation, name, caller, outcome, time. A request that ends before its work
 began is `cancelled`; a write that had begun is finished and its line names the real outcome. Never a value or its length. A name that is
 not a valid one is not logged. OpenBao's audit device is an optional layer on top, and the only stated difference between the
 adapters.
