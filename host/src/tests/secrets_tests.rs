@@ -433,6 +433,7 @@ fn a_conditional_write_applies_to_the_row_it_names_alone() {
         assert!(b.store.delete_attrs_if(&path, &row("two")).unwrap(), "{n}");
         assert!(b.store.get_attrs(&path).unwrap().is_empty(), "{n}");
         assert_eq!(b.store.owner_object_count(&owner).unwrap(), 0, "{n}");
+        assert!(b.store.put_attrs_if(&path, &row("three"), &none).unwrap(), "{n}: the path is free again");
     }
 }
 
@@ -887,19 +888,24 @@ fn every_request_writes_one_audit_line_with_its_operation_and_outcome() {
     }
 }
 
-/// A fault is no refusal: a backend that fails is `unavailable`, and work that ends without an answer is an `error`.
+/// A fault is no refusal: a backend that fails is `unavailable`; work that ran out of time, or ended without an answer,
+/// is an `error`.
 #[test]
 fn a_fault_has_an_audit_line_of_its_own() {
     for (backend, status, outcome) in [
         ("fails", StatusCode::SERVICE_UNAVAILABLE, "outcome=unavailable"),
         ("panics", StatusCode::INTERNAL_SERVER_ERROR, "outcome=error"),
+        ("is late", StatusCode::GATEWAY_TIMEOUT, "outcome=error"),
     ] {
         let r = rig();
         match backend {
             "fails" => r.vault.fail("put"),
-            _ => r.vault.on(|_, _, _| panic!("{CANARY}")),
+            "panics" => r.vault.on(|_, _, _| panic!("{CANARY}")),
+            _ => {}
         }
-        let (res, events) = captured(send(&r, secret_req(NAME, json!({"value": CANARY}))));
+        let mut request = secret_req(NAME, json!({"value": CANARY}));
+        request.expired = backend == "is late";
+        let (res, events) = captured(send(&r, request));
         assert_eq!(res.status, status, "{backend}: {}", res.text);
         assert!(!holds_a_trace(&res.text), "{backend}: {}", res.text);
         let lines: Vec<&String> = events.iter().filter(|e| e.contains("secrets-audit:")).collect();

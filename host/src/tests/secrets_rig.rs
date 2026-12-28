@@ -173,11 +173,21 @@ pub(crate) struct Req {
     pub(crate) token: Option<String>,
     pub(crate) headers: Vec<(&'static str, String)>,
     pub(crate) body: Vec<u8>,
+    /// Whether its time is over before the work begins.
+    pub(crate) expired: bool,
 }
 
 impl Req {
     pub(crate) fn new(method: &'static str, path: &str) -> Self {
-        Self { method, path: path.into(), query: "", token: None, headers: Vec::new(), body: Vec::new() }
+        Self {
+            method,
+            path: path.into(),
+            query: "",
+            token: None,
+            headers: Vec::new(),
+            body: Vec::new(),
+            expired: false,
+        }
     }
     pub(crate) fn by(mut self, sub: &str) -> Self {
         self.token = Some(token(sub));
@@ -222,6 +232,9 @@ pub(crate) async fn send(r: &Rig, q: Req) -> R {
     }
     for (n, v) in &q.headers {
         b = b.header(*n, v);
+    }
+    if q.expired {
+        b = b.extension(crate::compile_cache::sched::RequestDeadline(std::time::Instant::now()));
     }
     let resp = crate::grants::test_router(&r.st)
         .oneshot(b.body(Body::from(q.body)).expect("request"))

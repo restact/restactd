@@ -2334,8 +2334,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c7a_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        15,
-        "9 converted sites in secrets.rs and 6 in bootstrap.rs (the JS and Python runner sites in one \
+        16,
+        "10 converted sites in secrets.rs and 6 in bootstrap.rs (the JS and Python runner sites in one \
          parameterized function, plus the compile-limit boot lines); seeding's warnings moved to seed.rs"
     );
     let failures = site_pin::check_sites(SITE_TABLE);
