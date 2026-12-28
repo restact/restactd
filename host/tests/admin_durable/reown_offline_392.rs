@@ -1717,7 +1717,8 @@ fn d5_a_secret_is_counted_and_never_moved() {
     h.stop();
     let values = std::fs::read(kept.path().join("secrets.json")).expect("the secrets file");
 
-    let runs: [(&[&str], &[(&str, &str)]); 3] = [
+    type Run<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+    let runs: [Run<'_>; 3] = [
         (&["--subtree", "--dry-run"], &[]),
         (&["--subtree", "--dry-run"], &[("RESTACT_SECRETS_URL", other.as_str())]),
         (&["--subtree", "--yes"], &[]),
