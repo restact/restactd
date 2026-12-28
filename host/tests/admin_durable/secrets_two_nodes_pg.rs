@@ -1,16 +1,13 @@
-//! Two server processes on one PostgreSQL database and one OpenBao (ADR-0087): writes of one secret that meet on
+//! Two server processes on one PostgreSQL database and one secrets file (ADR-0087): writes of one secret that meet on
 //! different nodes wait for each other, so the record always names a version the backend holds and nothing else is kept.
 //!
-//! The OpenBao is a stub on loopback that stores what it is given. The database comes from
-//! `RESTACT_DATABASE_URL`, as in `seed_dirs_pg`. Run:
-//! `cargo test -p restactd --features postgres,openbao --test admin_durable -- secrets_two_nodes_pg::`.
-#![cfg(all(feature = "postgres", feature = "openbao"))]
+//! The database comes from `RESTACT_DATABASE_URL`, as in `seed_dirs_pg`. Run:
+//! `cargo test -p restactd --features postgres --test admin_durable -- secrets_two_nodes_pg::`.
+#![cfg(feature = "postgres")]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
-use std::sync::{Arc, Barrier, Mutex};
+use std::path::PathBuf;
+use std::sync::Barrier;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -18,89 +15,21 @@ use serde_json::{json, Value};
 use super::seed_dirs_pg::{database, mint, suffix, Node};
 use crate::private_tempdir;
 
-/// Every value the stub holds, by `<name>/<version>`.
-type Held = Arc<Mutex<BTreeMap<String, String>>>;
-
-fn openbao() -> (u16, Held) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let held = Held::default();
-    let all = held.clone();
-    std::thread::spawn(move || {
-        for conn in listener.incoming().flatten() {
-            let all = all.clone();
-            std::thread::spawn(move || answer(conn, &all));
-        }
-    });
-    (port, held)
-}
-
-fn answer(mut conn: TcpStream, held: &Held) {
-    let mut lines = BufReader::new(conn.try_clone().expect("clone"));
-    let (mut first, mut length) = (String::new(), 0);
-    if lines.read_line(&mut first).unwrap_or(0) == 0 {
-        return;
-    }
-    loop {
-        let mut line = String::new();
-        if lines.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-            break;
-        }
-        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = n.trim().parse().unwrap_or(0);
-        }
-    }
-    let mut body = vec![0; length];
-    if lines.read_exact(&mut body).is_err() {
-        return;
-    }
-    // Long enough for the other node's request to arrive while this one is under way.
-    std::thread::sleep(Duration::from_millis(5));
-    let mut words = first.split_whitespace();
-    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-    let (code, out) = if let Some(key) = path.strip_prefix("/v1/secret/data/") {
-        let mut held = held.lock().unwrap();
-        if method == "GET" {
-            match held.get(key) {
-                Some(v) => (200, json!({"data": {"data": {"value_b64": v}}}).to_string()),
-                None => (404, "{}".to_string()),
-            }
-        } else {
-            let sent: Value = serde_json::from_slice(&body).expect("a JSON body");
-            held.insert(key.to_string(), sent["data"]["value_b64"].as_str().expect("a value").to_string());
-            (200, "{}".to_string())
-        }
-    } else if let Some(key) = path.strip_prefix("/v1/secret/metadata/") {
-        held.lock().unwrap().remove(key);
-        (204, String::new())
-    } else {
-        (200, r#"{"data":{"id":"stub"}}"#.to_string())
-    };
-    let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
-    let _ = conn.write_all((head + &out).as_bytes());
-}
-
 struct Pair {
     nodes: [Node; 2],
-    held: Held,
+    file: PathBuf,
     token: String,
     _dir: tempfile::TempDir,
 }
 
 fn pair(url: &str) -> Pair {
-    let (port, held) = openbao();
     let dir = private_tempdir::private_tempdir();
-    let token_file = dir.path().join("token");
-    std::fs::write(&token_file, "s.stub").expect("write");
-    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-    let secrets = format!("http://127.0.0.1:{port}/secret");
-    let env = [
-        ("RESTACT_SECRETS_URL", secrets.as_str()),
-        ("RESTACT_SECRETS_TOKEN_FILE", token_file.to_str().expect("utf-8")),
-    ];
+    let file = dir.path().join("secrets.json");
+    let secrets = format!("file:{}", file.display());
+    let env = [("RESTACT_SECRETS_URL", secrets.as_str())];
     let mut nodes = [Node::spawn_with(url, None, &env), Node::spawn_with(url, None, &env)];
     nodes.iter_mut().for_each(Node::wait_up);
-    Pair { nodes, held, token: mint("alice"), _dir: dir }
+    Pair { nodes, file, token: mint("alice"), _dir: dir }
 }
 
 impl Pair {
@@ -139,7 +68,7 @@ impl Pair {
         })
     }
 
-    /// The stub holds the version the record names and no other; both nodes say so. Returns whether the secret exists.
+    /// The secrets file holds the version the record names and no other; both nodes say so. Returns whether the secret exists.
     fn agree(&self, name: &str, what: &str) -> bool {
         let (code, seen) = self.send(0, "GET", name, "", None);
         assert_eq!(
@@ -149,12 +78,13 @@ impl Pair {
         );
         let named: Vec<String> = seen["body"]["version"]
             .as_str()
-            .map(|v| format!("{name}/{v}"))
+            .map(|v| format!("{name}:{v}"))
             .filter(|_| code == 200)
             .into_iter()
             .collect();
-        let held: Vec<String> =
-            self.held.lock().unwrap().keys().filter(|k| k.starts_with(&format!("{name}/"))).cloned().collect();
+        let file = std::fs::read(&self.file).expect("the secrets file");
+        let held: BTreeMap<String, Value> = serde_json::from_slice(&file).expect("a JSON object");
+        let held: Vec<String> = held.into_keys().filter(|k| k.starts_with(&format!("{name}:"))).collect();
         assert_eq!(held, named, "{what}: the backend and the record differ ({code})");
         code == 200
     }
