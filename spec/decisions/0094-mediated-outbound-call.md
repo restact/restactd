@@ -226,14 +226,14 @@ existence oracle). There is **no new policy action** and no second authorization
 
 Whether "may bind this secret into an outbound call" is `read` or a new `use` action is **decided:
 `read`, on both objects.** A splice of `${secret:<path>}` requires the calling principal to hold `read` on the
-reference object at `<path>` as well as on the connector. Rationale:
+secret at `<path>` as well as on the connector. Rationale:
 
 - It is the *only* reading under which [ADR-0087]'s shipped grant flow means what its author intended.
   A grant flow already PUTs `read` onto the reference as the act of granting an agent a secret.
   Under a new `use` action, every existing grant would confer
   nothing and a migration would be owed for a distinction no consumer has asked to draw.
 - A principal who may read a reference already learns the secret's existence, name, and rotation
-  cadence — a `read` grant on a secret reference was never a "view metadata only" intent; it was the
+  cadence — a `read` grant on a secret was never a "view metadata only" intent; it was the
   coarsest grant the host could express. Making it *also* the splice grant is the founding posture
   (expose existing authority, never mint a second kernel; [ADR-0079]).
 - The **two-sided** destination-affinity rule (D4.1) is what makes `read`-as-use safe: holding `read`

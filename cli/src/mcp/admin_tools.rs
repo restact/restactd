@@ -687,9 +687,9 @@ mod verify_admin_gate_tests {
         check_deploy_args(Some(&a), &gates(true)).expect("allowed with verb admin");
     }
 
-    /// Control: setting a scheme is not admin-gated, and neither is the secret reference.
+    /// Control: setting a scheme is not admin-gated, and neither is naming the secret.
     #[test]
-    fn a_scheme_and_a_secret_reference_need_no_verb_admin() {
+    fn a_scheme_and_a_secret_need_no_verb_admin() {
         let a = args(json!({"verify": "github", "verify_secret": "ws/1/secrets/k"}));
         check_deploy_args(Some(&a), &gates(false)).expect("a signature gate only narrows who can run the verb");
     }
