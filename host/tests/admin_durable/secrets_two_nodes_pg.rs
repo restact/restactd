@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Barrier;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -54,17 +53,19 @@ impl Pair {
         (code, json!({"etag": tag, "body": serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text))}))
     }
 
-    /// Both requests at the same moment, each on its own node.
+    /// Both requests at the same moment, each on its own node. The test holds the lock every write of the file takes until
+    /// both are under way, so they meet inside one write however fast the backend is: without the secret's own lock both
+    /// would have read the same record by then.
     fn at_once(&self, a: impl Fn() -> u16 + Sync, b: impl Fn() -> u16 + Sync) -> (u16, u16) {
-        let gate = Barrier::new(2);
+        let mut lock = self.file.clone().into_os_string();
+        lock.push(".lock");
+        let held = std::fs::OpenOptions::new().write(true).open(lock).expect("the file's lock");
+        held.lock().expect("lock");
         std::thread::scope(|s| {
-            let first = s.spawn(|| {
-                gate.wait();
-                a()
-            });
-            gate.wait();
-            let second = b();
-            (first.join().expect("joined"), second)
+            let (first, second) = (s.spawn(&a), s.spawn(&b));
+            std::thread::sleep(MEET);
+            drop(held);
+            (first.join().expect("joined"), second.join().expect("joined"))
         })
     }
 
@@ -91,6 +92,8 @@ impl Pair {
 }
 
 const ROUNDS: usize = 25;
+/// Long enough for both requests to reach the secrets file.
+const MEET: Duration = Duration::from_millis(200);
 
 #[test]
 fn a_put_and_a_delete_on_two_nodes_leave_the_record_and_the_backend_in_agreement() {
