@@ -1717,20 +1717,18 @@ fn d5_a_secret_is_counted_and_never_moved() {
     h.stop();
     let values = std::fs::read(kept.path().join("secrets.json")).expect("the secrets file");
 
-    let runs: [(&[&str], &[(&str, &str)]); 3] = [
-        (&["--subtree", "--dry-run"], &[]),
-        (&["--subtree", "--dry-run"], &[("RESTACT_SECRETS_URL", other.as_str())]),
-        (&["--subtree", "--yes"], &[]),
-    ];
-    for (args, env) in runs {
-        let o = go(d.path(), "bob", "alice", "ws/acme", args, env);
+    let unset: &[(&str, &str)] = &[];
+    let set = [("RESTACT_SECRETS_URL", other.as_str())];
+    for (mode, env) in [("--dry-run", unset), ("--dry-run", &set[..]), ("--yes", unset)] {
+        let args = ["--subtree", mode];
+        let o = go(d.path(), "bob", "alice", "ws/acme", &args, env);
         assert_eq!(o.code, 0, "{args:?} {}", o.dump());
         assert_eq!(counts(o.done().unwrap()), (5, SUBTREE_OBJECTS, 1), "{args:?}: {}", o.dump());
         for shown in ["keys/k", "reown-planted-value"] {
             assert!(!o.stdout.contains(shown) && !o.stderr.contains(shown), "{args:?} shows {shown}: {}", o.dump());
         }
         assert!(!absent.exists(), "{args:?}: the command opened the secrets backend");
-        if args.contains(&"--yes") {
+        if mode == "--yes" {
             assert!(o.stderr.contains(", 1 secrets skipped"), "the audit line: {}", o.dump());
         }
     }
