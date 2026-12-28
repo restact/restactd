@@ -762,7 +762,7 @@ hold fewer entries than asked for and still have a `nextPageToken`, so go on unt
 `DELETE` as one call towards the caller's call quota (`429` `quota` past either). An [operator reset](#operator-clean-reset-post-adminreset)
 discards secrets, and a [reown](#operator-ownership-recovery-post-adminreown) never moves one. So when the owner is gone, only somebody whom the
 secret's policy names in `delete` can remove it. A secret made before authentication was configured belongs to `anonymous`, and after that
-only a reset removes it. Every request but `OPTIONS` writes one log line, also when the client
+only a reset removes it. Every request that reaches `/secrets`, except `OPTIONS`, writes one log line, also when the client
 disconnects, and it never holds the value or its length:
 
 ```text
