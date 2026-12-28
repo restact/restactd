@@ -7235,7 +7235,7 @@ struct CallEdge {
 
 /// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
 /// (a `.`/`..` or `@` segment; the empty root path stays valid), `VerbNotDeployed` when no
-/// definition resolves (`NotFound` under a reserved name), else the definition, its definition path and its
+/// definition resolves, else the definition, its definition path and its
 /// rendered route pattern.
 pub(crate) fn resolve_route_def(
     registry: &Registry,
@@ -8599,8 +8599,6 @@ fn invoke_native(
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
     store: Arc<dyn VerbStore>,
-    /// See [`Self::set_request_deadline_ms`].
-    request_deadline_ms: u64,
 }
 
 impl ExecCtx {
@@ -9084,14 +9082,6 @@ impl WasmtimeExecutor {
     /// Wire the embedder's secret lookup into the engine, for `llm` connectors. Never called for a worker.
     pub(crate) fn set_secret_lookup(&mut self, lookup: Arc<dyn crate::secret_lookup::SecretLookup>) {
         self.ctx.secret_lookup = Some(lookup);
-    }
-
-    /// The server's request deadline (`0` = none, which keeps the default), stated as the wall limit of the
-    /// server-provided `seal`.
-    pub(crate) fn set_request_deadline_ms(&mut self, ms: u64) {
-        if ms > 0 {
-            self.request_deadline_ms = ms;
-        }
     }
 
     /// Wire the boot-verified mediated-egress config into the engine (ADR-0095,

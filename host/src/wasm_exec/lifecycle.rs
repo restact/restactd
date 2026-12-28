@@ -535,7 +535,7 @@ impl WasmtimeExecutor {
             // `serve()`'s boot interlock has produced it.
             egress: None,
         };
-        let exec = Self { ctx, store, request_deadline_ms: DEFAULT_REQUEST_TIMEOUT_MS };
+        let exec = Self { ctx, store };
         let restore = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
             .then(|| crate::phase_timing::worker("registry_restore"));
         exec.load_from_store(role)?;
