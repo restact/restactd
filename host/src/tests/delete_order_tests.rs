@@ -4,7 +4,6 @@
 //! Every case loops [`backends`]: Mem, Fs and, under `--features postgres` with `RESTACT_DATABASE_URL`, a
 //! scratch PostgreSQL database.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1120,113 +1119,9 @@ fn on_delete_events(fx: &Fx, path: &str) -> usize {
     fx.exec.event_bus().subscribe(path, 0).0.into_iter().filter(|e| e.name == "onDelete").count()
 }
 
-const SLOT_MOUNT: &str = "ws/{ws}/secrets/{name}";
-
-/// A secrets backend that counts its deletes.
-#[derive(Default)]
-struct CountingBackend {
-    deletes: AtomicUsize,
-}
-
-impl crate::secrets::SecretsBackend for CountingBackend {
-    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        Ok(crate::secrets::SecretMeta { version: 1, created_at_unix: 1, updated_at_unix: 1 })
-    }
-    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> std::io::Result<()> {
-        self.deletes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "counting (test)"
-    }
-}
-
-/// [`Fx::new`] with a secrets mount at [`SLOT_MOUNT`] served by `backend`.
-fn mounted(store: Arc<dyn Store>, backend: &Arc<CountingBackend>) -> Fx {
-    let Fx { fault, who, root, .. } = Fx::new(store);
-    let (st, imp, exec) = node_with(&fault, |e| {
-        e.set_secrets_mount_pattern(Some(SLOT_MOUNT.to_string()));
-        e.set_secrets_backend(backend.clone());
-    });
-    let st = crate::tests::http_tests::with_secrets(st, backend.clone());
-    let imp = crate::tests::http_tests::with_secrets(imp, backend.clone());
-    Fx { st, imp, exec, fault, who, root }
-}
-
-/// The four forms of a `DELETE`: a label and the headers it sends.
-const SLOT_DELETES: [(&str, &[(&str, &str)]); 4] = [
-    ("plain", &[]),
-    ("If-None-Match: *", &[("if-none-match", "*")]),
-    ("a tag list", &[("if-none-match", "\"a\", \"b\"")]),
-    ("If-Match", &[("if-match", "\"abc\"")]),
-];
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_delete_of_an_absent_mount_slot_removes_its_verbs_and_calls_no_backend() {
-    let runner = crate::tests::anchored_definitions_tests::have_runner();
-    for b in backends().await {
-        for (label, headers) in SLOT_DELETES {
-            let n = &format!("{}, {label}", b.name);
-            let backend = Arc::new(CountingBackend::default());
-            let fx = mounted(b.store.clone(), &backend);
-            let parent = format!("ws/{}/secrets", fx.root);
-            let path = format!("{parent}/slot");
-            let hits = format!("ws/{}/hits", fx.root);
-            fx.put(&fx.who.alice, &parent, json!({})).await;
-            if let Some(runner) = &runner {
-                deploy_counting_hook(n, &fx, runner, &format!("{parent}/{{id}}:onDelete"), &hits).await;
-            }
-            fx.put(&fx.who.alice, &path, json!({})).await;
-            let verbs = [Verb { route: format!("{path}:probe"), call: format!("{path}:probe"), member: "secret" }];
-            fx.deploy(&fx.st, &fx.who.alice, &verbs[0], "").await;
-            let uri = format!("/act/{}", enc(&path));
-            let refused = label == "a tag list" || label == "If-Match";
-            if refused {
-                // The answer a present slot gives.
-                let r = send_with(&fx.st, "DELETE", &uri, Some(&fx.who.alice), headers, None).await;
-                assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] present slot: {}", r.text);
-                assert!(fx.exists(&path), "[{n}] the slot stays");
-            }
-            fx.remove_object_only(&path).await;
-            let deletes = backend.deletes.load(Ordering::SeqCst);
-            assert_eq!(deletes, 1, "[{n}] premise: the present slot's delete reached the backend");
-            let events = on_delete_events(&fx, &path);
-            let runs = match &runner {
-                Some(_) => hook_runs(&fx, &hits).await,
-                None => "0".to_string(),
-            };
-            assert_eq!(runs != "0", runner.is_some(), "[{n}] premise: the hook ran for the slot's delete");
-
-            // Bob does not manage the verb.
-            let r = send_with(&fx.st, "DELETE", &uri, Some(&fx.who.bob), headers, None).await;
-            assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] bob: {}", r.text);
-            fx.assert_present(n, &verbs).await;
-
-            let r = send_with(&fx.st, "DELETE", &uri, Some(&fx.who.alice), headers, None).await;
-            if refused {
-                assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {}", r.text);
-                fx.assert_present(n, &verbs).await;
-            } else {
-                assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
-                fx.assert_gone(n, &verbs).await;
-            }
-            assert_eq!(backend.deletes.load(Ordering::SeqCst), deletes, "[{n}] no backend delete");
-            assert_eq!(on_delete_events(&fx, &path), events, "[{n}] no onDelete event");
-            if runner.is_some() {
-                assert_eq!(hook_runs(&fx, &hits).await, runs, "[{n}] the onDelete hook did not run");
-            }
-        }
-    }
-}
+/// Two conditional forms of a `DELETE`: a label and the headers it sends.
+const CONDITIONAL_DELETES: [(&str, &[(&str, &str)]); 2] =
+    [("If-None-Match: *", &[("if-none-match", "*")]), ("a tag list", &[("if-none-match", "\"a\", \"b\"")])];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_for_an_absent_object_says_to_create_it_again_first() {
@@ -1288,7 +1183,7 @@ async fn a_refusal_for_an_existing_object_says_to_delete_the_verbs_then_the_obje
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conditional_delete_of_an_absent_object_removes_its_verbs_for_their_manager() {
     for b in backends().await {
-        for (label, headers) in &SLOT_DELETES[1..3] {
+        for (label, headers) in &CONDITIONAL_DELETES {
             let n = &format!("{}, {label}", b.name);
             let (fx, path, verbs) = absent_with_anchored(&b, "").await;
             let uri = format!("/act/{}", enc(&path));

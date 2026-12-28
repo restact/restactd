@@ -630,7 +630,7 @@ async fn a_listing_the_reference_does_not_store_lists_no_route() {
             let shown =
                 send(&st, "GET", &format!("/secrets/{reference}"), Some(&tok), "application/json", Vec::new()).await;
             assert_eq!(shown.status, StatusCode::OK, "[{} {from}] {}", be.name, shown.text);
-            assert!(shown.json.get("verifiers").is_none(), "[{} {from}] GET shows no list: {}", be.name, shown.text);
+            assert_eq!(shown.json["verifiers"], json!([]), "[{} {from}] GET shows no list: {}", be.name, shown.text);
             let resp = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
             assert_secret_refusal(&resp, "secret-not-bound", &format!("[{} {from}]", be.name));
             assert!(record_json(&st, &r).is_none(), "[{} {from}] nothing was stored", be.name);

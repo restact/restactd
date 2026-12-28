@@ -15577,7 +15577,7 @@ async fn the_birth_rule_costs_cases() {
     }
     /// ADR-0094 D4 end-to-end over the REAL surfaces: a real
     /// `FileSecretsBackend` on a temp file, a governed connector and a governed
-    /// secret reference bound to each other, the call driven through an embedder's
+    /// secret bound to each other, the call driven through an embedder's
     /// own route as an authenticated principal — and the planted value must reach
     /// the send seam spliced into the owner's header while appearing NOWHERE in the
     /// response the caller sees.
@@ -27211,7 +27211,7 @@ async fn ancestor_accessor_still_serves_cases() {
     /// An ancestor's accessor serves an object below it.
     async fn ancestor_accessor_serves_an_object_below_it() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
-        let (st, _backend) = secrets_state();
+        let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let (ds, dbody) = upload_as(&st, "verb=ws/{ws}:update&kind=action&wall_ms=30000", &alice, &demo).await;
         assert_eq!(ds, StatusCode::CREATED, "{dbody}");
@@ -27292,11 +27292,6 @@ async fn ancestor_accessor_still_serves_cases() {
         ancestor_accessor_serves_an_object_below_it,
         placed_ordering_past_the_scan_bound_is_501_through_a_verb,
     );
-}
-
-#[tokio::test]
-async fn pre_mount_blob_cases() {
-    crate::tests::test_support::run_async_cases!(mediated_put_on_a_slot_drops_a_pre_mount_blob_reference,);
 }
 
 // =========================================================================

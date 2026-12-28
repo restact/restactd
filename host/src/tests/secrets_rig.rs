@@ -13,7 +13,7 @@ use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::policy::{Policy, Subject};
 use crate::secrets::SecretsBackend;
-use crate::store::{Attrs, MemStore, Store};
+use crate::store::{Attrs, AttrsExt, MemStore, Store};
 use crate::tests::grants_tests::{token, SECRET};
 use crate::wasm_exec::secret_records::{record_key, SecretWrite, SecretWritten};
 use crate::wasm_exec::{InvokeError, WasmtimeExecutor};
@@ -183,10 +183,6 @@ impl Req {
         self.token = Some(token(sub));
         self
     }
-    pub(crate) fn with_token(mut self, t: &str) -> Self {
-        self.token = Some(t.to_string());
-        self
-    }
     pub(crate) fn header(mut self, name: &'static str, value: &str) -> Self {
         self.headers.push((name, value.to_string()));
         self
@@ -195,10 +191,6 @@ impl Req {
         self.body = body.into();
         self.header("content-type", "application/json")
     }
-}
-
-pub(crate) fn put_req(path: &str, body: Value) -> Req {
-    Req::new("PUT", &format!("/act/{path}")).by("alice").json(body.to_string())
 }
 
 /// A `PUT` of the secret `name` as alice.
@@ -288,22 +280,6 @@ pub(crate) fn store_secret(
     exec.secrets().secret_put(name, &who(owner), &write, &crate::Preconditions::default(), origin)
 }
 
-pub(crate) async fn delegated(r: &Rig, grant: Value) -> String {
-    use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
-    let g = crate::tests::grants_tests::create(&r.st, &token("alice"), "bob", grant).await;
-    let id = g["id"].as_str().expect("grant id").to_string();
-    let x = ok(xchg(&r.st, &id, &token("bob"), ACCESS_TYPE).await);
-    x.json["access_token"].as_str().expect("access_token").to_string()
-}
-
-pub(crate) fn sub_token(prefix: &str) -> String {
-    let now = crate::store::now_unix();
-    crate::auth::mint_hs256(
-        &json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": prefix, "iat": now, "exp": now + 600}),
-        SECRET,
-    )
-}
-
 pub(crate) fn public_policy(owner: &str) -> Policy {
     Policy {
         owner: owner.to_string(),
@@ -311,10 +287,4 @@ pub(crate) fn public_policy(owner: &str) -> Policy {
         execute: vec![Subject::Public],
         write: vec![Subject::Owner],
     }
-}
-
-/// Sets an object's `$policy` by the ordinary metadata PUT.
-pub(crate) async fn set_policy(r: &Rig, path: &str, policy: Value) {
-    let res = send(r, put_req(path, json!({"$policy": policy}))).await;
-    assert!(res.status.is_success(), "set $policy: {}", res.text);
 }

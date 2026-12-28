@@ -20,7 +20,7 @@ use crate::store::Attrs;
 use crate::tests::hidden_size_cap_tests::{capped_with, consenting, differ, leaves, untouched, Answer, Capped};
 use crate::tests::http_tests::with_reown_policy;
 use crate::tests::path_depth_tests::{have_probe, name, report, rig_with, scratch, spec, Rig, Verb, JSON};
-use crate::tests::secret_seal_tests::MISMATCH;
+use crate::wasm_exec::secret_records::record_key;
 use crate::wasm_exec::{NativeCtx, NativeHandler};
 use crate::PropScope;
 
@@ -41,10 +41,9 @@ enum Rule {
     CreationGate,
     PolicyAuthority,
     WriteCheck,
-    SecretsMount,
+    SecretBirth,
     Precondition,
     ConnectorBirth,
-    MountBirth,
     Size,
     Count,
     AncestorGuard,
@@ -52,17 +51,16 @@ enum Rule {
     StoreFault,
 }
 
-const EVERY_RULE: [Rule; 15] = [
+const EVERY_RULE: [Rule; 14] = [
     Rule::Stateless,
     Rule::ForeignPaths,
     Rule::Depth,
     Rule::CreationGate,
     Rule::PolicyAuthority,
     Rule::WriteCheck,
-    Rule::SecretsMount,
+    Rule::SecretBirth,
     Rule::Precondition,
     Rule::ConnectorBirth,
-    Rule::MountBirth,
     Rule::Size,
     Rule::Count,
     Rule::AncestorGuard,
@@ -79,7 +77,7 @@ enum Chan {
     SetAtIf,
     SetBytes,
     SetBytesAt,
-    Seal,
+    Secret,
     SetSubject,
     SetSubjectAt,
 }
@@ -92,7 +90,7 @@ const EVERY_CHAN: [Chan; 10] = [
     Chan::SetAtIf,
     Chan::SetBytes,
     Chan::SetBytesAt,
-    Chan::Seal,
+    Chan::Secret,
     Chan::SetSubject,
     Chan::SetSubjectAt,
 ];
@@ -102,7 +100,7 @@ impl Chan {
     fn modes(self) -> &'static [bool] {
         match self {
             // A compare-and-swap is not admitted under atomic invocation.
-            Chan::Put | Chan::BinPut | Chan::Seal | Chan::SetAtIf => &[false],
+            Chan::Put | Chan::BinPut | Chan::Secret | Chan::SetAtIf => &[false],
             Chan::BoundSet
             | Chan::SetAt
             | Chan::SetBytes
@@ -122,15 +120,15 @@ impl Chan {
     }
 
     fn in_a_verb(self) -> bool {
-        !matches!(self, Chan::Put | Chan::BinPut | Chan::Seal)
+        !matches!(self, Chan::Put | Chan::BinPut | Chan::Secret)
     }
 
-    /// A write the invocation holds until commit.
-    fn held(self, atomic: bool) -> bool {
-        match self {
-            Chan::BoundSet | Chan::SetBytes | Chan::SetSubject => true,
-            Chan::SetAt | Chan::SetBytesAt | Chan::SetSubjectAt => atomic,
-            Chan::Put | Chan::BinPut | Chan::Seal | Chan::SetAtIf => false,
+    /// The store key that a write to `path` makes.
+    fn row(self, path: &str) -> String {
+        if self == Chan::Secret {
+            record_key(path)
+        } else {
+            path.to_string()
         }
     }
 }
@@ -139,50 +137,47 @@ impl Chan {
 fn reach(rule: Rule, chan: Chan, atomic: bool) -> Result<(), &'static str> {
     use Chan::*;
     match rule {
-        Rule::Stateless | Rule::Depth | Rule::CreationGate | Rule::Count | Rule::AncestorGuard | Rule::StoreFault => {
-            Ok(())
-        }
+        Rule::Stateless
+        | Rule::Depth
+        | Rule::CreationGate
+        | Rule::Size
+        | Rule::Count
+        | Rule::AncestorGuard
+        | Rule::StoreFault => Ok(()),
         Rule::ForeignPaths => match (chan.foreign(), atomic) {
             (true, true) => Ok(()),
             _ => Err("only an atomic write of another object is counted against the frame's foreign paths"),
         },
         Rule::PolicyAuthority => match chan {
-            Put | Seal => Ok(()),
+            Put | Secret => Ok(()),
             BinPut | BoundSet | SetAt | SetAtIf | SetBytes | SetBytesAt | SetSubject | SetSubjectAt => {
                 Err("the write carries no '$policy'")
             }
         },
         Rule::WriteCheck => match chan {
-            Put | BoundSet | SetAt | SetAtIf | Seal | SetSubject | SetSubjectAt => Ok(()),
+            Put | BoundSet | SetAt | SetAtIf | SetSubject | SetSubjectAt => Ok(()),
             BinPut | SetBytes | SetBytesAt => Err("a binary value is no declared property"),
+            Secret => Err("no declared property applies to a secret"),
         },
-        Rule::SecretsMount => match (chan, chan.held(atomic)) {
-            (BoundSet | SetAt | SetSubject | SetSubjectAt, true) => Ok(()),
-            _ => Err("only a held property write is refused on the mount for being held"),
+        Rule::SecretBirth => match chan {
+            Secret => Ok(()),
+            Put | BinPut | BoundSet | SetAt | SetAtIf | SetBytes | SetBytesAt | SetSubject | SetSubjectAt => {
+                Err("only a secret is born owner-only")
+            }
         },
         Rule::Precondition => match chan {
-            Put | BinPut | SetAtIf | Seal => Ok(()),
+            Put | BinPut | SetAtIf | Secret => Ok(()),
             BoundSet | SetAt | SetBytes | SetBytesAt | SetSubject | SetSubjectAt => {
                 Err("the write has no precondition")
             }
         },
         Rule::ConnectorBirth => match chan {
-            Seal => Err("a sealed reference is born owner-only, which the rule accepts"),
+            Secret => Err("a secret is no connector"),
             Put | BinPut | BoundSet | SetAt | SetAtIf | SetBytes | SetBytesAt | SetSubject | SetSubjectAt => Ok(()),
-        },
-        Rule::MountBirth => match chan {
-            Put => Ok(()),
-            BinPut | BoundSet | SetAt | SetAtIf | SetBytes | SetBytesAt | Seal | SetSubject | SetSubjectAt => {
-                Err("only a write carrying its own '$policy' can ask for a broader birth policy")
-            }
-        },
-        Rule::Size => match chan {
-            Put | BinPut | BoundSet | SetAt | SetAtIf | SetBytes | SetBytesAt | SetSubject | SetSubjectAt => Ok(()),
-            Seal => Err("a sealed reference has a fixed shape"),
         },
         Rule::Storage => match chan {
             BinPut | SetBytes | SetBytesAt => Ok(()),
-            Put | BoundSet | SetAt | SetAtIf | Seal | SetSubject | SetSubjectAt => Err("the write stores no bytes"),
+            Put | BoundSet | SetAt | SetAtIf | Secret | SetSubject | SetSubjectAt => Err("the write stores no bytes"),
         },
     }
 }
@@ -203,12 +198,14 @@ fn expected(rule: Rule, chan: Chan, path: &str, root: &str) -> Expect {
     let is = |status, code, detail: String| Expect { status, code, detail: Text::Is(detail) };
     let has = |status, code, detail| Expect { status, code, detail: Text::Has(detail) };
     match rule {
+        // No write scope names a secret, so the request is refused whatever the scope says.
+        Rule::Stateless if chan == Chan::Secret => has(400, "invalid-input", ""),
         Rule::Stateless => is(403, "forbidden", "outside this request's write scope".into()),
         Rule::ForeignPaths => {
             is(413, "object-too-large", "an invocation may write at most 32 distinct foreign objects".into())
         }
         Rule::Depth => {
-            let status = if matches!(chan, Chan::Put | Chan::BinPut | Chan::Seal) { 400 } else { 422 };
+            let status = if matches!(chan, Chan::Put | Chan::BinPut | Chan::Secret) { 400 } else { 422 };
             is(status, "invalid-input", "a new object's path may have at most 32 segments".into())
         }
         Rule::CreationGate => is(403, "forbidden", format!("may not create objects under governed prefix '{root}'")),
@@ -217,23 +214,12 @@ fn expected(rule: Rule, chan: Chan, path: &str, root: &str) -> Expect {
             "forbidden",
             format!("writing '$policy' on '{{p}}' requires the owner of governing anchor '{root}'"),
         ),
-        Rule::WriteCheck => {
-            let property = if chan == Chan::Seal { "version" } else { "k" };
-            is(403, "forbidden", format!("may not write property '{property}'"))
+        Rule::WriteCheck => is(403, "forbidden", "may not write property 'k'".into()),
+        Rule::SecretBirth => {
+            is(400, "invalid-input", "a secret is created owner-only; widen its policy after creating it".into())
         }
-        Rule::SecretsMount => is(
-            403,
-            "forbidden",
-            "'{p}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write".into(),
-        ),
-        Rule::Precondition => match chan {
-            Chan::Seal => is(412, "precondition-failed", MISMATCH.into()),
-            _ => has(412, "precondition-failed", ""),
-        },
+        Rule::Precondition => has(412, "precondition-failed", ""),
         Rule::ConnectorBirth => has(422, "connector-birth-ungoverned", "must be born governed"),
-        Rule::MountBirth => {
-            is(400, "invalid-input", "a secret reference is born owner-only; widen its policy after creating it".into())
-        }
         Rule::Size => has(413, "object-too-large", "object data is"),
         Rule::Count => has(429, "quota", "objects"),
         Rule::AncestorGuard => is(409, "ancestor-claim", claim_detail(path).replace(path, "{p}")),
@@ -260,7 +246,6 @@ struct Setup {
     deep: bool,
     anchor: Anchor,
     connector: bool,
-    mount: bool,
     owned_property: bool,
     objects: Option<u64>,
     storage: Option<u64>,
@@ -289,7 +274,6 @@ fn setup_for(broken: &[Rule], atomic: bool) -> (Setup, Wrong) {
         deep: false,
         anchor: Anchor::None,
         connector: false,
-        mount: false,
         owned_property: false,
         objects: None,
         storage: None,
@@ -310,13 +294,9 @@ fn setup_for(broken: &[Rule], atomic: bool) -> (Setup, Wrong) {
                 w.policy.get_or_insert(r#"{"read":["owner"]}"#);
             }
             Rule::WriteCheck => s.owned_property = true,
-            Rule::SecretsMount => s.mount = true,
             Rule::Precondition => w.stale = true,
             Rule::ConnectorBirth => s.connector = true,
-            Rule::MountBirth => {
-                s.mount = true;
-                w.policy = Some(r#"{"read":["public"]}"#);
-            }
+            Rule::SecretBirth => w.policy = Some(r#"{"read":["public"]}"#),
             Rule::Size => w.big = true,
             Rule::Count => s.objects = Some(COUNT),
             Rule::AncestorGuard => s.guard = true,
@@ -380,21 +360,11 @@ struct World {
 async fn world(c: &Capped, setup: Setup, wasm: Option<&[u8]>) -> World {
     let (root, home, who) = (name("cr"), name("hm"), name("bob"));
     let base = if setup.deep { format!("{root}{}", "/d".repeat(31)) } else { root.clone() };
-    let mount = format!("{base}/{{name}}");
-    let r = rig_with(
-        c.store.clone(),
-        setup.atomic,
-        setup.mount.then_some(mount.as_str()),
-        setup.connector.then_some(base.as_str()),
-        |exec| {
-            if setup.guard {
-                exec.set_ancestry_guard(AncestryGuard::Objects);
-            }
-            if setup.mount {
-                exec.pin_secret_seal(&mount);
-            }
-        },
-    );
+    let r = rig_with(c.store.clone(), setup.atomic, setup.connector.then_some(base.as_str()), |exec| {
+        if setup.guard {
+            exec.set_ancestry_guard(AncestryGuard::Objects);
+        }
+    });
     let mut target = spec(&r.owner);
     if setup.owned_property {
         let owned = |name: &str| PropertyDef {
@@ -406,8 +376,7 @@ async fn world(c: &Capped, setup: Setup, wasm: Option<&[u8]>) -> World {
             inherit: false,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Sub("nobody".into())] },
         };
-        // A sealed reference writes `version`.
-        target.data_properties = vec![owned("k"), owned("version")];
+        target.data_properties = vec![owned("k")];
     }
     r.exec.register_native_verb(&format!("{base}/{{id}}:nat"), target, writer());
     r.exec.register_native_verb(&format!("{home}/{{id}}:nat"), spec(&r.owner), writer());
@@ -440,9 +409,9 @@ async fn world(c: &Capped, setup: Setup, wasm: Option<&[u8]>) -> World {
 static FRESH: AtomicUsize = AtomicUsize::new(0);
 
 impl World {
-    /// The paths of one cell: nothing stored, and a row holding `policy`. Under the guard each has another
+    /// The paths of one cell of `chan`: nothing stored, and a row holding `policy`. Under the guard each has another
     /// owner's object below it.
-    fn pair(&self, policy: &str) -> (String, String, Attrs) {
+    fn pair(&self, chan: Chan, policy: &str) -> (String, String, Attrs) {
         let [absent, owned, _] = leaves(&self.base);
         // An owner per pair, so the seeded rows stay under an object cap.
         let holder = name(&self.r.owner);
@@ -451,7 +420,7 @@ impl World {
             ("$owner".to_string(), Value::from(holder.clone())),
             ("$policy".to_string(), Value::from(policy)),
         ]);
-        self.r.st.store.put_attrs(&owned, &row).expect("seed the hidden row");
+        self.r.st.store.put_attrs(&chan.row(&owned), &row).expect("seed the hidden row");
         if self.setup.guard {
             let other = Attrs::from([("$owner".to_string(), Value::from(holder))]);
             for p in [&absent, &owned] {
@@ -523,12 +492,15 @@ impl World {
             }
             Chan::SetBytes => guest(format!("setbytes {media} {BYTES}")),
             Chan::SetBytesAt => guest(format!("setbytesat {path} {media} {BYTES}")),
-            Chan::Seal => {
+            Chan::Secret => {
                 let mut body = json!({ "value": "s" });
-                if wrong.stale {
-                    body["ifVersion"] = Value::from("9");
+                if let Some(p) = wrong.policy {
+                    body["$policy"] = serde_json::from_str(p).expect("a policy");
                 }
-                ("POST", format!("/act/{path}:seal"), JSON, body.to_string())
+                if wrong.big {
+                    body["connectors"] = json!(vec!["c".repeat(500); 2_200]);
+                }
+                ("PUT", format!("/secrets/{path}"), JSON, body.to_string())
             }
         };
         let mut req = axum::http::Request::builder()
@@ -539,7 +511,7 @@ impl World {
         if wrong.scope {
             req = req.header("restact-write-scope", "none");
         }
-        if wrong.stale && matches!(chan, Chan::Put | Chan::BinPut) {
+        if wrong.stale && matches!(chan, Chan::Put | Chan::BinPut | Chan::Secret) {
             req = req.header(axum::http::header::IF_MATCH, "\"x\"");
         }
         let req = req.body(axum::body::Body::from(body)).expect("request");
@@ -595,14 +567,11 @@ fn unexpected(want: &Expect, got: &Answer, shape: Shape) -> Option<String> {
 
 /// One cell: `broken` broken together, the first of them answering.
 async fn cell(w: &World, chan: Chan, broken: &[Rule], wrong: Wrong, catch: bool, label: &str, out: &mut Vec<String>) {
-    let (absent, owned, row) = w.pair(HIDING);
+    let (absent, owned, row) = w.pair(chan, HIDING);
     let what = format!("{label} {chan:?} {broken:?} caught={catch}");
+    let puts = w.r.vault.calls("put");
     let free = w.send(chan, &absent, wrong, catch).await;
-    // A bound write meets the mount's refusal before the declared write rules.
-    let first = match broken {
-        [Rule::WriteCheck, Rule::SecretsMount] if matches!(chan, Chan::BoundSet | Chan::SetSubject) => broken[1],
-        _ => broken[0],
-    };
+    let first = broken[0];
     let want = expected(first, chan, &absent, &w.root);
     // A declared-`acl` refusal ends the call, so a verb that catches it still answers the problem body.
     let goes_on = first != Rule::WriteCheck && (catch || (wrong.foreign && chan.guest()));
@@ -616,10 +585,13 @@ async fn cell(w: &World, chan: Chan, broken: &[Rule], wrong: Wrong, catch: bool,
     }
     let got = w.send(chan, &owned, wrong, catch).await;
     differ(&what, "hidden", &free, &got, out);
-    if !w.r.stored(&absent).is_empty() {
+    if !w.r.stored(&chan.row(&absent)).is_empty() {
         out.push(format!("{what}: stored at the empty path"));
     }
-    untouched(&w.r, &what, &owned, &row, out);
+    if w.r.vault.calls("put") != puts {
+        out.push(format!("{what}: the refused write reached the secrets backend"));
+    }
+    untouched(&w.r, &what, &chan.row(&owned), &row, out);
 }
 
 type Plan = (Chan, bool, Vec<Rule>);
@@ -640,7 +612,6 @@ async fn run(plans: Vec<Plan>) {
             let mut worlds: HashMap<Setup, World> = HashMap::new();
             for (chan, atomic, broken) in &plans {
                 let (setup, wrong) = setup_for(broken, *atomic);
-                let setup = Setup { mount: setup.mount || *chan == Chan::Seal, ..setup };
                 if (setup.objects, setup.storage) != (objects, storage) || (chan.guest() && wasm.is_none()) {
                     continue;
                 }
@@ -705,7 +676,6 @@ async fn a_write_that_breaks_no_rule_creates_or_is_not_found() {
                 for guard in [false, true] {
                     let (mut setup, wrong) = setup_for(&[], atomic);
                     setup.guard = guard;
-                    setup.mount = chan == Chan::Seal;
                     if !worlds.contains_key(&setup) {
                         worlds.insert(setup, world(&c, setup, wasm.as_deref()).await);
                     }
@@ -717,16 +687,16 @@ async fn a_write_that_breaks_no_rule_creates_or_is_not_found() {
                         ("$owner".to_string(), Value::from(w.r.owner.clone())),
                         ("$policy".to_string(), Value::from(HIDING)),
                     ]);
-                    w.r.st.store.put_attrs(&owned, &row).expect("seed the hidden row");
+                    w.r.st.store.put_attrs(&chan.row(&owned), &row).expect("seed the hidden row");
                     let free = w.send(chan, &absent, wrong, false).await;
-                    if !free.ok() || w.r.stored(&absent).is_empty() {
+                    if !free.ok() || w.r.stored(&chan.row(&absent)).is_empty() {
                         failures.push(format!("{what}: the empty path did not create: {}", free.brief()));
                     }
                     let got = w.send(chan, &owned, wrong, false).await;
                     if got.status != 404 {
                         failures.push(format!("{what}: the hidden path answered {}", got.brief()));
                     }
-                    untouched(&w.r, &what, &owned, &row, &mut failures);
+                    untouched(&w.r, &what, &chan.row(&owned), &row, &mut failures);
                 }
             }
         }
@@ -746,23 +716,23 @@ async fn a_reader_who_may_not_write_keeps_the_forbidden() {
             for &atomic in chan.modes() {
                 for rule in EVERY_RULE {
                     // The foreign-path cap is met before the object is looked at; the others need capped stores.
-                    let left = matches!(rule, Rule::ForeignPaths | Rule::Count | Rule::Storage | Rule::StoreFault);
+                    let left = matches!(rule, Rule::ForeignPaths | Rule::Count | Rule::Storage | Rule::StoreFault)
+                        || (chan, rule) == (Chan::Secret, Rule::Stateless);
                     if left || reach(rule, chan, atomic).is_err() || (chan.guest() && wasm.is_none()) {
                         continue;
                     }
-                    let (mut setup, wrong) = setup_for(&[rule], atomic);
-                    setup.mount |= chan == Chan::Seal;
+                    let (setup, wrong) = setup_for(&[rule], atomic);
                     if !worlds.contains_key(&setup) {
                         worlds.insert(setup, world(&c, setup, wasm.as_deref()).await);
                     }
                     let w = &worlds[&setup];
                     let what = format!("[{} atomic={atomic}] {chan:?} {rule:?}", c.b.name);
-                    let (_, owned, row) = w.pair(READABLE);
+                    let (_, owned, row) = w.pair(chan, READABLE);
                     let got = w.send(chan, &owned, wrong, false).await;
                     if got.status != 403 || !got.body.contains("\"restact_code\":\"forbidden\"") {
                         failures.push(format!("{what}: {}", got.brief()));
                     }
-                    untouched(&w.r, &what, &owned, &row, &mut failures);
+                    untouched(&w.r, &what, &chan.row(&owned), &row, &mut failures);
                 }
             }
         }
@@ -807,7 +777,7 @@ async fn an_allowed_write_reads_no_more_than_it_needs() {
                     continue;
                 }
                 let (mut setup, _) = setup_for(&[], atomic);
-                (setup.guard, setup.objects, setup.mount) = (true, Some(100), chan == Chan::Seal);
+                (setup.guard, setup.objects) = (true, Some(100));
                 if !worlds.contains_key(&setup) {
                     worlds.insert(setup, world(&c, setup, wasm.as_deref()).await);
                 }
@@ -867,8 +837,8 @@ SetBytesAt atomic=false twice: counts=1 walks=1 [get_attrs {home}/x, get_attrs {
 SetBytesAt atomic=true create: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
 SetBytesAt atomic=true update: counts=0 walks=0 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
 SetBytesAt atomic=true twice: counts=3 walks=3 [get_attrs {home}/x, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
-Seal atomic=false create: counts=1 walks=1 [get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
-Seal atomic=false update: counts=0 walks=0 [get_attrs {p}]\n\
+Secret atomic=false create: counts=1 walks=1 [get_attrs @secrets/{p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
+Secret atomic=false update: counts=0 walks=0 [get_attrs @secrets/{p}]\n\
 SetSubject atomic=false create: counts=2 walks=2 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}]\n\
 SetSubject atomic=false update: counts=0 walks=0 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}]\n\
 SetSubject atomic=true create: counts=3 walks=3 [get_attrs {p}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}, get_attrs {p}, get_attrs {base}, get_attrs {base}, get_attrs {base}]\n\
@@ -895,7 +865,7 @@ async fn refused_writes_of_one_object_walk_the_guard_once() {
         // A direct write of another object keeps nothing between calls.
         for (atomic, chan) in [(false, Chan::BoundSet), (true, Chan::BoundSet), (true, Chan::SetAt)] {
             let w = world(&c, guarded(atomic), None).await;
-            let (absent, owned, row) = w.pair(HIDING);
+            let (absent, owned, row) = w.pair(chan, HIDING);
             let wrong = Wrong { thrice: true, ..Wrong::default() };
             let mut walks = Vec::new();
             let mut answers = Vec::new();
@@ -928,7 +898,7 @@ async fn an_exempt_request_at_a_hidden_object_admits_and_logs_nothing() {
         let operator = name("op");
         w.r.st = with_reown_policy(w.r.st, &[&format!("sub:{operator}")]);
         w.token = consenting(&operator);
-        let (absent, owned, row) = w.pair(HIDING);
+        let (absent, owned, row) = w.pair(Chan::Put, HIDING);
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
         let _guard = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
             tracing_subscriber::registry(),
@@ -963,10 +933,10 @@ async fn a_walk_at_its_check_limit_answers_alike() {
             let w = world(&c, guarded(atomic), wasm.as_deref()).await;
             w.r.fault.force_probe_bound();
             for chan in EVERY_CHAN {
-                if !chan.modes().contains(&atomic) || (chan.guest() && wasm.is_none()) || chan == Chan::Seal {
+                if !chan.modes().contains(&atomic) || (chan.guest() && wasm.is_none()) {
                     continue;
                 }
-                let (absent, owned, row) = w.pair(HIDING);
+                let (absent, owned, row) = w.pair(chan, HIDING);
                 let what = format!("[{} atomic={atomic}] {chan:?}", c.b.name);
                 let free = w.send(chan, &absent, Wrong::default(), false).await;
                 if free.status != 409 || !free.body.contains("ancestor-claim") {
@@ -974,7 +944,7 @@ async fn a_walk_at_its_check_limit_answers_alike() {
                 }
                 let got = w.send(chan, &owned, Wrong::default(), false).await;
                 differ(&what, "hidden", &free, &got, &mut failures);
-                untouched(&w.r, &what, &owned, &row, &mut failures);
+                untouched(&w.r, &what, &chan.row(&owned), &row, &mut failures);
             }
         }
     }
@@ -995,7 +965,7 @@ async fn a_walk_past_the_deadline_answers_alike() {
             w.r.exec.register_native_verb(&format!("{}/{{id}}:nat", w.home), slow, writer());
             w.r.fault.delay_probe(std::time::Duration::from_millis(900));
             for chan in [Chan::BoundSet, Chan::SetAt, Chan::SetSubject, Chan::SetSubjectAt] {
-                let (absent, owned, row) = w.pair(HIDING);
+                let (absent, owned, row) = w.pair(chan, HIDING);
                 let what = format!("[{} atomic={atomic}] {chan:?}", c.b.name);
                 let free = w.send(chan, &absent, Wrong::default(), true).await;
                 if !free.body.contains("\"restact_code\":\"timeout\"") {

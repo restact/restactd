@@ -4,8 +4,6 @@
 //! cargo test -p restactd --lib site_checks_object
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
-use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,12 +12,10 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use serde_json::{json, Value};
 use tracing_subscriber::layer::SubscriberExt;
-use zeroize::Zeroizing;
 
 use crate::compile_cache::sched::RequestDeadline;
 use crate::policy::Subject;
 use crate::principal_inflight::PrincipalInflight;
-use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::site_checks::registry::{Served, SiteRegistry};
 use crate::site_checks::{Hook, Scope, SiteKind, SiteResult, Skip};
 use crate::store::{MemStore, Store};
@@ -28,8 +24,9 @@ use crate::tests::failure_detail_tests::js_runner;
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{token, Resp};
 use crate::tests::sec_principal_tests::stock;
+use crate::tests::secrets_rig::Vault;
 use crate::tests::site_checks_support::*;
-use crate::wasm_exec::{VerbKind, WasmtimeExecutor};
+use crate::wasm_exec::VerbKind;
 use crate::{HostBuilder, Principal, PropAcl, PropScope, PropertyDef};
 
 const MARKER: &str = "kumquat";
@@ -668,94 +665,37 @@ async fn the_tool_read_ends_with_the_requests_deadline() {
 
 const SEALED: &str = "sealed-wagtail-fixture";
 
-#[derive(Default)]
-struct Vault(Mutex<HashMap<String, Vec<u8>>>);
-
-impl Vault {
-    fn meta_now() -> SecretMeta {
-        SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 }
-    }
-}
-
-impl SecretsBackend for Vault {
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
-        self.0.lock().unwrap().insert(key.to_string(), value.to_vec());
-        Ok(Self::meta_now())
-    }
-    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
-        Ok(self.0.lock().unwrap().contains_key(key).then(Self::meta_now))
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.0.lock().unwrap().remove(key);
-        Ok(())
-    }
-    fn resolve(&self, key: &str, _version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        Ok(self.0.lock().unwrap().get(key).map(|v| Zeroizing::new(v.clone())))
-    }
-    fn ping(&self) -> io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "vault (site check tests)"
-    }
-}
-
-const MOUNT: &str = "vault/{id}";
-
 fn with_vault(b: HostBuilder, store: Arc<MemStore>) -> (Site, Arc<Vault>) {
     let vault = Arc::new(Vault::default());
     let (engine, state) = (vault.clone(), vault.clone());
-    let site = host_tuned(
-        b,
-        store,
-        |e: &mut WasmtimeExecutor| {
-            e.set_secrets_mount_pattern(Some(MOUNT.into()));
-            e.set_secrets_backend(engine);
-        },
-        |st| {
-            st.secrets_mount = Some(MOUNT.into());
-            st.secrets_backend = Some(state);
-        },
-    );
+    let site = host_tuned(b, store, |e| e.set_secrets_backend(engine), |st| st.secrets_backend = Some(state));
     (site, vault)
 }
 
-/// No message here prints what the hook saw: it would print the secret a failure had leaked.
+/// A secret is no stored object: no hook is asked about one, so none sees a value or can refuse the record.
 #[tokio::test]
-async fn an_object_under_a_secrets_mount_is_judged_and_the_secret_is_in_nothing_the_hook_is_given() {
+async fn no_hook_is_asked_about_a_secret() {
     let log = Log::default();
-    let ok = Arc::new(AtomicBool::new(true));
-    let now = ok.clone();
-    let store = Arc::new(MemStore::new());
-    let b = check_objects(HostBuilder::new(), Scope::under("/"), &log, move |_| now.load(Ordering::SeqCst));
-    let (site, vault) = with_vault(b, store.clone());
-    let r = req(&site, "PUT", "/act/vault/db", &[], Some(json!({"note": "n"}))).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-    let (status, text) =
-        crate::tests::test_support::put_secret(&site.st, Some(&token("alice")), "vault/db", SEALED).await;
-    assert!(status.is_success(), "seal: {status}");
-    assert!(!text.to_string().contains(SEALED), "the seal answer holds the secret");
-    assert!(vault.0.lock().unwrap().values().any(|v| v == SEALED.as_bytes()), "the secret is stored");
-    // A value stored on the record itself is hidden too.
-    let mut old = attrs(json!({"value": SEALED, "version": "v1"}), "public");
-    old.insert("$owner".into(), json!("alice"));
-    store.put_attrs("vault/old", &old).expect("seed");
-    for (n, path) in ["vault/db", "vault/old"].into_iter().enumerate() {
-        ok.store(true, Ordering::SeqCst);
-        let r = read(&site, path, &[]).await;
-        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.status);
-        assert_eq!(log.count(), 2 * n + 1, "{path}: judged once");
-        let seen = log.last();
-        assert_eq!(seen.kind, SiteKind::Object, "{path}");
-        let strings = seen.strings.clone().unwrap_or_default();
-        assert!(strings.iter().any(|s| s == "version"), "{path}: the other members are judged");
-        assert!(!seen.holds(SEALED), "{path}: the judged bytes hold the secret");
-        assert!(!format!("{:?}{strings:?}{:?}", seen.value, seen.caller).contains(SEALED), "{path}: the hook saw it");
-        ok.store(false, Ordering::SeqCst);
-        let r = read(&site, path, &[]).await;
-        assert!(!r.text.contains(SEALED), "{path}: the refusal holds the secret");
-        assert_refused(&r);
+    let b = check_objects(HostBuilder::new(), Scope::under("/"), &log, refuse);
+    let (site, vault) = with_vault(b, Arc::new(MemStore::new()));
+    put(&site, OBJ, members());
+    let body = json!({"value": SEALED});
+    for (method, uri, body, want) in [
+        ("PUT", "/secrets/vault/db", Some(body.clone()), StatusCode::CREATED),
+        ("PUT", "/secrets/vault/db", Some(body), StatusCode::OK),
+        ("GET", "/secrets/vault/db", None, StatusCode::OK),
+        ("GET", "/secrets/vault/db?meta=policy", None, StatusCode::OK),
+        ("GET", "/secrets", None, StatusCode::OK),
+        ("DELETE", "/secrets/vault/db", None, StatusCode::NO_CONTENT),
+    ] {
+        let r = req(&site, method, uri, &[], body).await;
+        assert_eq!(r.status, want, "{method} {uri}");
+        assert!(!r.text.contains(SEALED), "{method} {uri}: the answer holds the value");
     }
+    assert_eq!(vault.calls("put"), 2, "the values reached the backend");
+    assert_eq!(log.count(), 0);
+    assert_refused(&read(&site, OBJ, &[]).await);
+    assert_eq!(log.count(), 1, "the control");
 }
 
 /// Holds the first call until it is released. Later calls pass.
@@ -1016,19 +956,16 @@ async fn a_conditional_put_compares_the_stored_tag_and_calls_no_hook() {
 }
 
 #[tokio::test]
-async fn seal_and_delete_call_no_hook() {
+async fn a_delete_calls_no_hook() {
     let log = Log::default();
-    let b = check_objects(HostBuilder::new(), Scope::under("/"), &log, refuse);
-    let (site, _) = with_vault(b, Arc::new(MemStore::new()));
+    let site = host(check_objects(HostBuilder::new(), Scope::under("/"), &log, refuse));
     put(&site, OBJ, members());
-    assert_eq!(write_to(&site, "vault/db", &[], json!({"note": "n"})).await.status, StatusCode::CREATED);
-    let (status, _) = crate::tests::test_support::put_secret(&site.st, Some(&token("alice")), "vault/db", SEALED).await;
-    assert!(status.is_success(), "seal: {status}");
+    put(&site, "pets/rex", members());
     let r = req(&site, "DELETE", &format!("/act/{OBJ}"), &[], None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
     assert_absent(&r, MARKER);
     assert_eq!(log.count(), 0);
-    assert_refused(&read(&site, "vault/db", &[]).await);
+    assert_refused(&read(&site, "pets/rex", &[]).await);
     assert_eq!(log.count(), 1, "the control");
 }
 

@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(method_for_kind(VerbKind::Action), "post");
 
         let state = fresh_state();
-        let doc = openapi_document(&state, &Principal::anonymous(), false);
+        let doc = openapi_document(&state, &Principal::anonymous());
         assert_eq!(doc["openapi"], "3.1.0");
         assert!(doc["info"]["title"].is_string());
         assert!(doc["info"]["version"].is_string());

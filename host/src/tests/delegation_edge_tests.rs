@@ -39,12 +39,11 @@ use crate::policy::Policy;
 use crate::store::{now_unix, GrantActor, Store};
 use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{backends, call, code, create, stored, token, token_with, uniq, Resp, SECRET};
+use crate::tests::secrets_rig::Vault;
 use crate::tests::test_support::put_secret;
 use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 // ---- state ------------------------------------------------------------------
-
-const MOUNT_PATTERN: &str = "ws/{ws}/secrets/{name}";
 
 /// What the state under test is configured with.
 #[derive(Default)]
@@ -54,7 +53,7 @@ struct Cfg {
     reset: bool,
     reown: bool,
     checkpoint: Option<std::path::PathBuf>,
-    secrets: Option<Arc<SecBackend>>,
+    secrets: Option<Arc<Vault>>,
 }
 
 /// A native function `probe:peek` (reports whether it was handed an
@@ -94,13 +93,13 @@ fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     native_probes(&exec);
     if let Some(sb) = &cfg.secrets {
-        exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
         exec.set_secrets_backend(sb.clone());
     }
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), cfg.trusted);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.mcp_enabled = cfg.mcp;
+    st.secrets_backend = cfg.secrets.map(|backend| backend as _);
     if cfg.reset {
         st.reset_policy = Some(crate::policy::parse_subjects(&["public".to_string()]));
     }
@@ -111,9 +110,6 @@ fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
         st.checkpoint_policy = Some(crate::policy::parse_subjects(&["public".to_string()]));
         st.checkpoint_dir = dir;
     }
-    if cfg.secrets.is_some() {
-        st.secrets_mount = Some(MOUNT_PATTERN.to_string());
-    }
     Arc::new(st)
 }
 
@@ -123,36 +119,6 @@ fn st_of(store: &Arc<dyn Store>) -> Arc<AppState> {
 
 /// A minimal secrets backend that records every put (so a refused value write is
 /// provably never delivered).
-struct SecBackend {
-    puts: AtomicUsize,
-}
-impl SecBackend {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { puts: AtomicUsize::new(0) })
-    }
-}
-impl crate::secrets::SecretsBackend for SecBackend {
-    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        self.puts.fetch_add(1, Ordering::SeqCst);
-        Ok(crate::secrets::SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
-    }
-    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "mock (delegation_edge_tests)"
-    }
-}
-
 // ---- requests ---------------------------------------------------------------
 
 async fn raw(router: axum::Router, req: Request<Body>) -> Resp {
@@ -1575,49 +1541,45 @@ async fn d7_a_delegated_token_cannot_reach_the_grants_api_or_mint() {
 // =========================================================================
 
 /// DELEG-SECRET-VALUE. On a `secrets-management` server, under a WRITE grant (so
-/// the read-only rule is out of the way): a delegated value write on a
-/// mount path is `403` `delegation-bound` and never reaches the backend; creating
-/// the reference with metadata and no value is allowed (`204`). Control: the
+/// the read-only rule is out of the way): a delegated write that
+/// names a value is `403` `delegation-bound` and never reaches the backend; creating
+/// the secret without a value is allowed (`201`). Control: the
 /// subject's own bearer writes the value and the backend is hit once.
-/// Kills: the D13 guard; a guard that refuses every mount-path write.
-async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created() {
+/// Kills: the D13 guard; a guard that refuses every delegated write of a secret.
+async fn d13_a_delegated_value_put_is_refused_but_a_secret_without_one_may_be_created() {
     for b in backends() {
         let n = b.name;
-        let sb = SecBackend::new();
+        let sb = Arc::new(Vault::default());
         let st = build(b.store.clone(), Cfg { secrets: Some(sb.clone()), ..Cfg::default() });
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let (_g, dt) = deleg(&st, &token(&alice), &bob, wr()).await;
-        let slot = format!("/act/ws/{}/secrets/stripe-key", uniq("w"));
+        let secret = format!("ws/{}/stripe-key", uniq("w"));
 
         // Control first: the user's own bearer types the value; the backend is hit once.
-        let own = format!("/act/ws/{}/secrets/own-key", uniq("w"));
+        let own = format!("ws/{}/own-key", uniq("w"));
         let (status, text) = put_secret(&st, Some(&token(&alice)), &own, "typed-by-the-user").await;
         assert!(status.is_success(), "[{n}] control: {status} {text}");
-        assert_eq!(sb.puts.load(Ordering::SeqCst), 1, "[{n}] control reached the backend");
-        let before = sb.puts.load(Ordering::SeqCst);
-        let meta_only = format!("/act/ws/{}/secrets/meta-only", uniq("w"));
+        assert_eq!(sb.calls("put"), 1, "[{n}] control reached the backend");
+        let meta_only = format!("/secrets/ws/{}/meta-only", uniq("w"));
         let r = call(&st, "PUT", &meta_only, Some(&token(&alice)), Some(json!({}))).await;
         assert_eq!(
             r.status,
             StatusCode::CREATED,
-            "[{n}] control: a metadata-only create is an ordinary write: {}",
+            "[{n}] control: a create without a value is an ordinary write: {}",
             r.text
         );
 
-        let (status, text) = put_secret(&st, Some(&dt), &slot, "sk_live_PLANTED").await;
+        let (status, text) = put_secret(&st, Some(&dt), &secret, "sk_live_PLANTED").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "[{n}] delegated value write: {text}");
         assert!(text.contains("\"delegation-bound\""), "[{n}] delegated value write: {text}");
         assert!(!text.contains("sk_live_PLANTED"), "[{n}] the value is never echoed");
-        assert_eq!(sb.puts.load(Ordering::SeqCst), before, "[{n}] the backend never saw the value");
+        assert_eq!(sb.calls("put"), 1, "[{n}] the backend never saw the value");
+        let key = crate::wasm_exec::secret_records::record_key(&secret);
+        assert!(st.store.get_attrs(&key).expect("record").is_empty(), "[{n}] the refused write stored a record");
 
-        let r = call(&st, "PUT", &slot, Some(&dt), Some(json!({}))).await;
-        assert_eq!(
-            r.status,
-            StatusCode::CREATED,
-            "[{n}] creating the reference (metadata, no value) is allowed: {}",
-            r.text
-        );
-        assert_eq!(sb.puts.load(Ordering::SeqCst), before, "[{n}]");
+        let r = call(&st, "PUT", &format!("/secrets/{secret}"), Some(&dt), Some(json!({}))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] creating the secret without a value is allowed: {}", r.text);
+        assert_eq!(sb.calls("put"), 1, "[{n}]");
     }
 }
 
@@ -1625,7 +1587,7 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
 async fn d7_admin_checkpoint_delegated_value_cases() {
     crate::tests::test_support::run_async_cases!(
         d7_admin_checkpoint_is_refused,
-        d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created,
+        d13_a_delegated_value_put_is_refused_but_a_secret_without_one_may_be_created,
     );
 }
 

@@ -11,10 +11,11 @@ use tower::ServiceExt;
 
 use crate::store::{Attrs, Store};
 use crate::tests::grants_tests::{backends, token, uniq};
-use crate::tests::member_list_tests::{deploy_remove, interpreter, native, none_failed, outcome_of, Mid, Nat};
-use crate::tests::secret_seal_tests::{attrs, rig_with, seal_req, send, who, Opts, Req, CANARY};
+use crate::tests::member_list_tests::{deploy_remove, native, none_failed, outcome_of, Nat};
+use crate::tests::secrets_rig::{record, rig_with, secret_req, send, Opts, Req, CANARY};
 use crate::tests::set_subject_tests as guest;
-use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
+use crate::wasm_exec::secret_records::record_key;
+use crate::wasm_exec::WasmtimeExecutor;
 
 /// The writes of an object, each as one request or one verb command. The deletes are controls: an object's own
 /// `$policy` decides them whether or not it has an owner.
@@ -268,97 +269,47 @@ async fn a_guest_under_process_isolation_follows_the_rule_of_an_object_with_no_o
     none_failed(failed);
 }
 
+/// A secret's record follows the same rule, except that one with neither is judged owner-only and has no owner to admit.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_secret_slot_with_a_rule_follows_it_and_one_with_neither_is_born_closed() {
+async fn a_secret_with_a_rule_follows_it_and_one_with_neither_admits_no_write() {
     let mut failed = Vec::new();
+    let request = |op: &str, name: &str| match op {
+        "PUT value" => secret_req(name, json!({ "value": CANARY })),
+        "PUT member" => secret_req(name, json!({ "connectors": ["ws/1/connectors/b"] })),
+        _ => Req::new("DELETE", &format!("/secrets/{name}")),
+    };
     for b in backends() {
-        for atomic in [false, true] {
-            let r = rig_with(Opts { store: Some(b.store.clone()), atomic, ..Opts::default() }, |exec| {
-                for route in ["{t}/{n}:cmd", "{t}/secrets/{n}:cmd"] {
-                    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
-                    spec.granted_data = true;
-                    exec.register_native_verb(route, spec, interpreter(Mid::default()));
-                }
-            });
-            let tag = uniq("ownerless-slot");
-            let _scratch = b.scratch(&tag);
-            let rule = rules()[1].1.to_string();
-            let row = json!({ "$policy": rule, "version": "1", "note": "0" });
-            let mut i = 0;
-            for op in ["PUT", "seal", "set-at", "verb set", "verb set-at", "DELETE"] {
+        let r = rig_with(Opts { store: Some(b.store.clone()), ..Opts::default() }, |_| {});
+        let tag = uniq("ownerless-secret");
+        let _scratch = b.scratch(&record_key(&tag));
+        let rule = rules()[1].1.to_string();
+        let member = json!(["ws/1/connectors/a"]);
+        let ruled = json!({ "$policy": rule, "version": "1", "connectors": member });
+        let bare = json!({ "version": "1", "connectors": member });
+        let mut i = 0;
+        for (kind, row) in [("a rule", &ruled), ("neither", &bare)] {
+            for op in ["PUT value", "PUT member", "DELETE"] {
                 for caller in ["bob", "carol", "dave", "alice"] {
                     i += 1;
-                    let at = format!("[{} atomic={atomic}] slot with a rule, {caller} {op}", b.name);
-                    let admitted = caller == if op == "DELETE" { "carol" } else { "bob" };
-                    let slot = format!("{tag}/secrets/s{i}");
-                    let before = plant(r.store.as_ref(), &slot, &row);
-                    let puts = r.backend.len();
-                    let uri = format!("/act/{slot}");
-                    let (ok, said) = if op == "set-at" {
-                        let res = tokio::task::block_in_place(|| {
-                            r.exec.ctx().object_set_at(&slot, "note", json!("x"), &who(caller), 0)
-                        });
-                        (res.is_ok(), format!("{res:?}"))
-                    } else if let Some(verb) = op.strip_prefix("verb ") {
-                        let (bound, line) = match verb {
-                            "set" => (slot.clone(), "set note x".to_string()),
-                            _ => (format!("{tag}/h{i}"), format!("setat {slot} note x")),
-                        };
-                        let mut req =
-                            Req::new("POST", &format!("/act/{bound}:cmd")).header("content-type", "text/plain");
-                        req.body = line.into_bytes();
-                        let res = send(&r, req.by(caller)).await;
-                        let o = outcome_of(res.status, &res.text);
-                        (o.0 == "ok", format!("{o:?}"))
-                    } else {
-                        let req = match op {
-                            "seal" => seal_req(&slot, json!({ "value": CANARY })),
-                            "PUT" => Req::new("PUT", &uri).json(r#"{"note":"x"}"#),
-                            _ => Req::new("DELETE", &uri),
-                        };
-                        let res = send(&r, req.by(caller)).await;
-                        (res.status.is_success(), format!("{} {}", res.status, res.text))
-                    };
-                    if ok != admitted {
-                        failed.push(format!("{at}: {said}"));
+                    let at = format!("[{}] secret with {kind}, {caller} {op}", b.name);
+                    let admitted = kind == "a rule" && caller == if op == "DELETE" { "carol" } else { "bob" };
+                    let name = format!("{tag}/s{i}");
+                    let before = plant(r.store.as_ref(), &record_key(&name), row);
+                    r.vault.hold(&name, "1", b"kept");
+                    let puts = r.vault.calls("put");
+                    let res = send(&r, request(op, &name).by(caller)).await;
+                    if res.status.is_success() != admitted {
+                        failed.push(format!("{at}: {} {}", res.status, res.text));
                     }
-                    let after = attrs(&r, &slot);
-                    // A seal and a member write both change the row and keep its `$policy`.
-                    effect(
-                        &at,
-                        if op == "DELETE" { Op::Delete } else { Op::Put },
-                        admitted,
-                        &before,
-                        &after,
-                        &mut failed,
-                    );
-                    if (r.backend.len() != puts) != (admitted && op == "seal") {
-                        failed.push(format!("{at}: {} value(s) written", r.backend.len() - puts));
+                    let kept = if op == "DELETE" { Op::Delete } else { Op::Put };
+                    effect(&at, kept, admitted, &before, &record(&r, &name), &mut failed);
+                    let written = r.vault.calls("put") - puts;
+                    if written != usize::from(admitted && op == "PUT value") {
+                        failed.push(format!("{at}: {written} value(s) written"));
                     }
-                }
-            }
-            for op in ["PUT", "seal", "set-at"] {
-                i += 1;
-                let at = format!("[{} atomic={atomic}] slot with neither, dave {op}", b.name);
-                let slot = format!("{tag}/secrets/s{i}");
-                let before = plant(r.store.as_ref(), &slot, &json!({ "version": "1" }));
-                let ok = match op {
-                    "set-at" => tokio::task::block_in_place(|| {
-                        r.exec.ctx().object_set_at(&slot, "note", json!("x"), &who("dave"), 0).is_ok()
-                    }),
-                    "seal" => {
-                        send(&r, seal_req(&slot, json!({ "value": CANARY })).by("dave")).await.status.is_success()
+                    if !admitted && r.vault.value(&name, "1").as_deref() != Some(b"kept".as_slice()) {
+                        failed.push(format!("{at}: the backend lost the value"));
                     }
-                    _ => {
-                        let req = Req::new("PUT", &format!("/act/{slot}")).json("{}").by("dave");
-                        send(&r, req).await.status.is_success()
-                    }
-                };
-                let after = attrs(&r, &slot);
-                let birth = json!(crate::secrets::birth_policy_json());
-                let closed = if ok { after.get("$policy") == Some(&birth) } else { after == before };
-                if !closed || after.contains_key("$owner") {
-                    failed.push(format!("{at}: ok={ok}, the row is now {after:?}"));
                 }
             }
         }

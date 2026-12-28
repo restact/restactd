@@ -11,41 +11,17 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::http_verb::{HttpVerbsConfig, LLM_VERIFY_DETAIL};
 use crate::management::deploy_params;
-use crate::secrets::{SecretMeta, SecretsBackend};
+use crate::secrets::SecretsBackend;
 use crate::store::{MemStore, Store};
 use crate::tests::grants_tests::{token, uniq, SECRET};
 use crate::tests::link_at_deploy_tests::verb_component;
 use crate::tests::sec_principal_tests::{build, Cfg};
-use crate::tests::test_support::put_secret;
+use crate::tests::secrets_rig::Vault;
 
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
 /// Stands for the case's own object path, in a request and in its expected detail.
 const R: &str = "%R%";
 
-struct NoSecrets;
-
-impl SecretsBackend for NoSecrets {
-    fn put(&self, _: &str, _: &[u8]) -> std::io::Result<SecretMeta> {
-        Ok(SecretMeta { version: 1, created_at_unix: 0, updated_at_unix: 0 })
-    }
-    fn meta(&self, _: &str) -> std::io::Result<Option<SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _: &str) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn resolve(&self, _: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "none (deploy refusal tests)"
-    }
-}
-
-/// Every switch on: authentication, HTTP verbs, webhooks, a secrets mount and mediated egress.
+/// Every switch on: authentication, HTTP verbs, webhooks, secrets and mediated egress.
 fn full_host() -> Arc<AppState> {
     let cfg = match crate::egress::decide_egress_boot(
         Some("api.example.com:443"),
@@ -60,14 +36,12 @@ fn full_host() -> Arc<AppState> {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_egress_config(cfg.clone());
-    let backend: Arc<dyn SecretsBackend> = Arc::new(NoSecrets);
-    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+    let backend: Arc<dyn SecretsBackend> = Arc::new(Vault::default());
     exec.set_secrets_backend(backend.clone());
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.egress = Some(cfg);
-    st.secrets_mount = Some(MOUNT.to_string());
     st.secrets_backend = Some(backend);
     st.http_verbs = Some(HttpVerbsConfig::for_test(&["x-a"], &[], true));
     let st = Arc::new(st);
@@ -277,7 +251,7 @@ fn cases() -> Vec<Case<'static>> {
         Case { ..case("action http_produces the presentation type", "/act/modules?verb=%R%:v&kind=action&http=true&http_produces=application/vnd.restact.ui%2Bjson", 400, "invalid-input", r#"http_produces names application/vnd.restact.ui+json, which only a function may answer with (kind=function)"#, Want::Param("http_produces")) },
         Case { body: Upload::Imports("request"), ..case("component imports request without http=true", "/act/modules?verb=%R%:v&kind=action", 400, "invalid-input", r#"the component imports rest-act:plugin/request@0.1.0 but is deployed without the http parameter (http=true)"#, Want::Param("http")) },
         Case { ..case("verify value", "/act/modules?verb=%R%:v&kind=action&http=true&verify=nonesuch&verify_secret=k", 400, "invalid-input", r#"verify must be 'github', 'stripe', 'slack', 'standard-webhooks' or 'none'"#, Want::Param("verify")) },
-        Case { ..case("verify without its secret", "/act/modules?verb=%R%:v&kind=action&http=true&verify=github", 400, "invalid-input", r#"verify needs verify_secret, the path of the secret reference holding the key"#, Want::Param("verify")) },
+        Case { ..case("verify without its secret", "/act/modules?verb=%R%:v&kind=action&http=true&verify=github", 400, "invalid-input", r#"verify needs verify_secret, the name of the secret holding the key"#, Want::Param("verify")) },
         Case { ..case("verify_secret without verify", "/act/modules?verb=%R%:v&kind=action&verify_secret=k", 400, "invalid-input", r#"verify_secret is present without verify"#, Want::Param("verify_secret")) },
         Case { ..case("verify_secret with verify=none", "/act/modules?verb=%R%:v&kind=action&verify=none&verify_secret=k", 400, "invalid-input", r#"verify_secret is present with verify=none"#, Want::Param("verify_secret")) },
         Case { ..case("verify given twice", "/act/modules?verb=%R%:v&kind=action&verify=none&verify=none", 400, "invalid-input", r#"verify is given more than once"#, Want::Param("verify")) },
@@ -306,7 +280,8 @@ fn cases() -> Vec<Case<'static>> {
         Case { who: Some("bob"), setup: Setup::Deploy("kind=action"), ..case("not the writer of the verb", "/act/modules?verb=%R%:v&kind=action", 403, "forbidden", r#"may not replace the verb registered at '%R%:v'"#, Want::NoErrors) },
         Case { who: Some("bob"), setup: Setup::Granted, ..case("non-owner sets runs_as=owner", "/act/modules?verb=%R%:v&kind=action&runs_as=owner", 403, "forbidden", r#"runs_as=owner lends the owner's execution authority; only the owner may set it"#, Want::NoErrors) },
         Case { who: Some("bob"), setup: Setup::Granted, ..case("non-owner sets invoker", "/act/modules?verb=%R%:v&kind=action&invoker=1", 403, "forbidden", r#"invoker exposes the frame originator; only the owner may grant it"#, Want::NoErrors) },
-        Case { ..case("secret reference outside the mount", "/act/modules?verb=%R%:v&kind=action&exec=public&http=true&verify=github&verify_secret=elsewhere/k", 403, "secret-not-mount", r#""elsewhere/k" is not a canonical path under the configured secrets mount; rule secret-not-mount"#, Want::Param("verify_secret")) },
+        Case { ..case("verify_secret that is no secret's name", "/act/modules?verb=%R%:v&kind=action&exec=public&http=true&verify=github&verify_secret=elsewhere//k", 400, "invalid-input", r#"verify_secret: "elsewhere//k" is not the name of a secret"#, Want::Param("verify_secret")) },
+        Case { ..case("verify_secret with nothing stored", "/act/modules?verb=%R%:v&kind=action&exec=public&http=true&verify=github&verify_secret=elsewhere/k", 403, "secret-denied", r#"no secret readable at "elsewhere/k" for this principal; rule secret-denied"#, Want::NoErrors) },
         Case { method: "PUT", body: Upload::Json(r#"{"read":"owner","execute":"owner","write":"owner"}"#), ..case("PUT policy, non-canonical path", "/act/%R%//a:v/policy", 400, "invalid-input", r#"the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'"#, Want::NoErrors) },
         Case { method: "PUT", body: Upload::Json(r#"{"read":"owner","execute":"owner","write":"owner"}"#), ..case("PUT policy, route over the cap", leak(format!("/act/%R%:{}/policy", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got %LEN%)"#, Want::NoErrors) },
         Case { method: "PUT", ..case("PUT code, route over the cap", leak(format!("/act/%R%:{}/code", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got %LEN%)"#, Want::NoErrors) },
@@ -378,11 +353,9 @@ async fn set_up(st: &Arc<AppState>, label: &str, setup: Setup, route: &str) {
         }
         Setup::OwnerGated => {
             let secret = format!("ws/1/secrets/{route}");
-            let listed = json!([{"route": format!("{route}:v"), "owner": "alice"}]).to_string();
-            let record = json!({ "verifiers": listed }).to_string().into_bytes();
-            setup_step(st, label, "PUT", &format!("/act/{secret}"), record).await;
-            let (status, text) = put_secret(st, Some(&token("alice")), &secret, &"k".repeat(32)).await;
-            assert!(status.is_success(), "setup: the secret is written: {status} {text}");
+            let listed = json!([{"route": format!("{route}:v"), "owner": "alice"}]);
+            let body = json!({ "value": "k".repeat(32), "verifiers": listed }).to_string().into_bytes();
+            setup_step(st, label, "PUT", &format!("/secrets/{secret}"), body).await;
             let q = format!("kind=action&exec=public&http=true&verify=github&verify_secret={secret}&runs_as=owner");
             setup_step(st, label, "POST", &deploy(&q), verb_component("")).await;
         }

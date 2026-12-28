@@ -6,7 +6,6 @@
 //! Run with `cargo test -p restactd --lib creation_allow`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -14,11 +13,11 @@ use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
 
 use crate::store::Attrs;
-use crate::tests::anchor_create_race_tests::Seals;
 use crate::tests::anchored_definitions_tests::{raw, raw_send, R};
 use crate::tests::grants_tests::{backends, token, token_with, Backend};
 use crate::tests::hidden_size_cap_tests::{answer, differ, leaves, untouched};
 use crate::tests::path_depth_tests::{have_probe, name, report, rig_with, scratch, spec, Rig, Verb, JSON};
+use crate::wasm_exec::secret_records::record_key;
 use crate::wasm_exec::{NativeCtx, NativeHandler, WasmtimeExecutor};
 
 const HIDING: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
@@ -31,7 +30,7 @@ fn allow(exec: &mut WasmtimeExecutor, value: &str) {
 }
 
 fn listed(b: &Backend, value: &str, atomic: bool) -> Rig {
-    rig_with(b.store.clone(), atomic, None, None, |e| allow(e, value))
+    rig_with(b.store.clone(), atomic, None, |e| allow(e, value))
 }
 
 fn refusal_text(path: &str) -> String {
@@ -88,7 +87,7 @@ enum Channel {
     SetAt,
     SetBytes,
     SetBytesAt,
-    Seal,
+    Secret,
     CreateAccessor,
     Mcp,
 }
@@ -100,7 +99,7 @@ const CHANNELS: [Channel; 9] = [
     Channel::SetAt,
     Channel::SetBytes,
     Channel::SetBytesAt,
-    Channel::Seal,
+    Channel::Secret,
     Channel::CreateAccessor,
     Channel::Mcp,
 ];
@@ -110,9 +109,18 @@ impl Channel {
         matches!(self, Channel::SetBytes | Channel::SetBytesAt)
     }
 
+    /// The store key that a write to `path` makes.
+    fn row(self, path: &str) -> String {
+        if self == Channel::Secret {
+            record_key(path)
+        } else {
+            path.to_string()
+        }
+    }
+
     /// A verb call an anonymous caller may make.
     fn anonymous_verb(self) -> bool {
-        !matches!(self, Channel::PutJson | Channel::PutBinary | Channel::Seal | Channel::CreateAccessor)
+        !matches!(self, Channel::PutJson | Channel::PutBinary | Channel::Secret | Channel::CreateAccessor)
     }
 
     async fn send(self, rig: &Rig, who: Option<&str>, root: &str, home: &str, path: &str) -> R {
@@ -125,8 +133,8 @@ impl Channel {
             Channel::SetBytesAt => {
                 run(rig, who, &format!("{home}/x:bytes"), &format!("setbytesat {path} text/plain x")).await
             }
-            Channel::Seal => {
-                raw(&rig.st, "POST", &format!("/act/{path}:seal"), who, Some(JSON), r#"{"value":"v"}"#).await
+            Channel::Secret => {
+                raw(&rig.st, "PUT", &format!("/secrets/{path}"), who, Some(JSON), r#"{"value":"v"}"#).await
             }
             Channel::CreateAccessor => {
                 let body = format!("multi\nsetat {path} k v");
@@ -171,14 +179,8 @@ async fn every_creating_write_asks_the_list() {
             let _scratch = (scratch(&b, &root), scratch(&b, &home));
             let ok_name = name("yes");
             let (ok, no) = (token(&ok_name), token(&name("no")));
-            let mount = format!("{root}/secrets/{{name}}");
-            let mut rig = rig_with(b.store.clone(), atomic, Some(&mount), None, |e| {
-                allow(e, &format!("sub:{ok_name}"));
-                e.pin_secret_seal(&mount);
-            });
-            let st = Arc::get_mut(&mut rig.st).expect("state not shared yet");
-            st.mcp_enabled = true;
-            st.secrets_backend = Some(Arc::new(Seals::default()));
+            let mut rig = listed(&b, &format!("sub:{ok_name}"), atomic);
+            Arc::get_mut(&mut rig.st).expect("state not shared yet").mcp_enabled = true;
             for pattern in [format!("{root}/{{id}}"), format!("{home}/{{id}}")] {
                 Verb::Native.deploy_as(&rig, &pattern, "run", spec(&rig.owner)).await;
                 if let Some(w) = wasm.as_deref() {
@@ -192,30 +194,29 @@ async fn every_creating_write_asks_the_list() {
                     continue;
                 }
                 let cell = format!("[{} atomic={atomic}] {channel:?}", b.name);
-                let dir = if channel == Channel::Seal { format!("{root}/secrets") } else { root.clone() };
 
                 let mut callers = vec![("unlisted", Some(no.as_str()))];
                 if channel.anonymous_verb() {
                     callers.push(("anonymous", None));
                 }
                 for (who, tok) in callers {
-                    let path = format!("{dir}/c{i}{who}");
-                    let backend_writes = rig.seals.puts.load(Ordering::SeqCst);
+                    let path = format!("{root}/c{i}{who}");
+                    let backend_writes = rig.vault.calls("put");
                     let got = channel.send(&rig, tok, &root, &home, &path).await;
                     if !refused(&got, &path) {
                         failures.push(format!("{cell}, {who}: wanted the list's refusal, got {}", brief(&got)));
                     }
-                    if !rig.stored(&path).is_empty() {
+                    if !rig.stored(&channel.row(&path)).is_empty() {
                         failures.push(format!("{cell}, {who}: the object was created"));
                     }
-                    if rig.seals.puts.load(Ordering::SeqCst) != backend_writes {
+                    if rig.vault.calls("put") != backend_writes {
                         failures.push(format!("{cell}, {who}: the secrets backend was written"));
                     }
                 }
 
-                let path = format!("{dir}/c{i}listed");
+                let path = format!("{root}/c{i}listed");
                 let got = channel.send(&rig, Some(&ok), &root, &home, &path).await;
-                if !clean(&got) || rig.stored(&path).is_empty() {
+                if !clean(&got) || rig.stored(&channel.row(&path)).is_empty() {
                     failures.push(format!("{cell}, listed: wanted the object created, got {}", brief(&got)));
                 }
             }
@@ -344,7 +345,7 @@ async fn with_inheritance_off_the_list_decides_below_a_stored_parent_too() {
         let _scratch = scratch(&b, &root);
         let (inside, outside) = (name("inside"), name("onlist"));
         let value = format!("sub:{outside}");
-        let mut rig = rig_with(b.store.clone(), false, None, None, |e| {
+        let mut rig = rig_with(b.store.clone(), false, None, |e| {
             e.set_policy_inheritance(false);
             allow(e, &value);
         });
@@ -457,12 +458,7 @@ async fn a_free_path_and_an_unreadable_object_are_answered_alike() {
             let (root, home) = (name("al"), name("hm"));
             let _scratch = (scratch(&b, &root), scratch(&b, &home));
             let bob = token(&name("bob"));
-            let mount = format!("{root}/secrets/{{name}}");
-            let mut rig = rig_with(b.store.clone(), atomic, Some(&mount), None, |e| {
-                allow(e, &format!("sub:{}", name("somebody")));
-                e.pin_secret_seal(&mount);
-            });
-            Arc::get_mut(&mut rig.st).expect("state not shared yet").secrets_backend = Some(Arc::new(Seals::default()));
+            let rig = listed(&b, &format!("sub:{}", name("somebody")), atomic);
             let patterns = [format!("{root}/{{id}}"), format!("{root}/{{id}}/c"), format!("{home}/{{id}}")];
             for pattern in &patterns {
                 Verb::Native.deploy_as(&rig, pattern, "run", spec(&rig.owner)).await;
@@ -480,7 +476,7 @@ async fn a_free_path_and_an_unreadable_object_are_answered_alike() {
                 (Channel::SetAt, false),
                 (Channel::SetBytes, false),
                 (Channel::SetBytesAt, false),
-                (Channel::Seal, false),
+                (Channel::Secret, false),
                 (Channel::PutJson, true),
                 (Channel::PutBinary, true),
                 (Channel::Set, true),
@@ -490,10 +486,9 @@ async fn a_free_path_and_an_unreadable_object_are_answered_alike() {
                     continue;
                 }
                 let cell = format!("[{} atomic={atomic}] {channel:?} below={below}", b.name);
-                let dir = if channel == Channel::Seal { format!("{root}/secrets") } else { root.clone() };
-                let [absent, hidden, _] = leaves(&dir);
+                let [absent, hidden, _] = leaves(&root);
                 let stored = row(Some("someone"), Some(HIDING));
-                seed(&rig, &hidden, &stored);
+                seed(&rig, &channel.row(&hidden), &stored);
                 let mut answers = Vec::new();
                 for object in [&absent, &hidden] {
                     let path = &if below { format!("{object}/c") } else { object.clone() };
@@ -510,7 +505,7 @@ async fn a_free_path_and_an_unreadable_object_are_answered_alike() {
                             TEXT,
                             format!("multi\nsetbytesat {path} text/plain x"),
                         ),
-                        Channel::Seal => ("POST", format!("/act/{path}:seal"), JSON, r#"{"value":"v"}"#.to_string()),
+                        Channel::Secret => ("PUT", format!("/secrets/{path}"), JSON, r#"{"value":"v"}"#.to_string()),
                         _ => ("POST", format!("/act/{home}/x:run"), TEXT, format!("multi\nsetat {path} k v")),
                     };
                     answers.push(answer(&rig, &bob, path, (method, &uri, ctype, body), false).await);
@@ -523,10 +518,10 @@ async fn a_free_path_and_an_unreadable_object_are_answered_alike() {
                     failures.push(format!("{cell}, free path: {}", answers[0].brief()));
                 }
                 differ(&cell, "unreadable object", &answers[0], &answers[1], &mut failures);
-                if !rig.stored(&absent).is_empty() {
+                if !rig.stored(&channel.row(&absent)).is_empty() {
                     failures.push(format!("{cell}: stored at the free path"));
                 }
-                untouched(&rig, &cell, &hidden, &stored, &mut failures);
+                untouched(&rig, &cell, &channel.row(&hidden), &stored, &mut failures);
             }
         }
     }

@@ -12,7 +12,7 @@ use crate::executors::Executor;
 use crate::store::{Attrs, Store};
 use crate::tests::grants_tests::backends;
 use crate::tests::replay_floor_tests::{Fx, Resp};
-use crate::tests::secret_seal_tests::{attrs, put_req, rig_with, seal_value, sealed, send, who, Opts, SLOT};
+use crate::tests::secrets_rig::{record, rig_with, secret_req, send, who, Opts};
 use crate::wasm_exec::WasmtimeExecutor;
 
 /// The names a refusal of `true` on a host without folder rules carries.
@@ -244,36 +244,43 @@ async fn handing_down_read_below_a_folder_rule_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_secret_reference_takes_true_only_with_folder_rules_on() {
+async fn a_secret_takes_no_inherit_list_with_folder_rules_on_or_off() {
+    const NAME: &str = "ws/1/db";
     let lists = json!({ "read": ["owner"], "write": ["owner"], "delete": ["owner"] });
-    let mut marked = lists.clone();
-    marked["inherit"] = json!(true);
+    let with = |inherit: Value| {
+        let mut policy = lists.clone();
+        policy["inherit"] = inherit;
+        json!({ "$policy": policy })
+    };
     let mut failed = Vec::new();
-
-    let on = rig_with(Opts { governed: true, ..Default::default() }, |_| {});
-    let res = send(&on, put_req(SLOT, json!({ "$policy": marked }))).await;
-    assert_eq!(res.status, StatusCode::CREATED, "control: folder rules on: {}", res.text);
-
-    let control = rig_with(Opts::default(), |_| {});
-    let res = send(&control, put_req(SLOT, json!({ "$policy": lists }))).await;
-    assert_eq!(res.status, StatusCode::CREATED, "control: without the marker: {}", res.text);
-
-    for existing in [false, true] {
-        let r = rig_with(Opts::default(), |_| {});
-        if existing {
-            sealed(&r, seal_value(SLOT), "1", "seed").await;
-        }
-        let before = attrs(&r, SLOT);
-        let res = send(&r, put_req(SLOT, json!({ "$policy": marked }))).await;
-        let detail = res.json["detail"].as_str().unwrap_or_default();
-        if res.status != StatusCode::BAD_REQUEST
-            || res.code() != "invalid-input"
-            || !TRUE_OFF_NAMES.iter().all(|n| detail.contains(n))
-        {
-            failed.push(format!("existing={existing}: {} {}", res.status, res.text));
-        }
-        if attrs(&r, SLOT) != before {
-            failed.push(format!("existing={existing}: the reference changed"));
+    for governed in [false, true] {
+        for existing in [false, true] {
+            let r = rig_with(Opts { governed, ..Default::default() }, |_| {});
+            if existing {
+                let res = send(&r, secret_req(NAME, json!({ "value": "seed" }))).await;
+                assert_eq!(res.status, StatusCode::CREATED, "seed: {}", res.text);
+            }
+            let before = record(&r, NAME);
+            let puts = r.vault.calls("put");
+            for inherit in [json!(true), json!(["read"])] {
+                let at = format!("folder rules={governed} existing={existing} inherit={inherit}");
+                let mut body = with(inherit);
+                body["value"] = json!("next");
+                let res = send(&r, secret_req(NAME, body)).await;
+                if res.status != StatusCode::BAD_REQUEST
+                    || res.code() != "invalid-input"
+                    || !res.detail().contains("inherit")
+                {
+                    failed.push(format!("{at}: {} {}", res.status, res.text));
+                }
+                if record(&r, NAME) != before || r.vault.calls("put") != puts {
+                    failed.push(format!("{at}: the refused write left something behind"));
+                }
+            }
+            for body in [json!({ "$policy": lists }), with(json!(false))] {
+                let res = send(&r, secret_req(NAME, body)).await;
+                assert!(res.status.is_success(), "control: {}", res.text);
+            }
         }
     }
     none_failed(failed);

@@ -1055,7 +1055,7 @@ fn plan_text(name: &str, size: usize) -> Result<(), String> {
     let mut text = Map::new();
     text.insert(name.to_string(), Value::from("t.txt"));
     let d = bundle(vec![json!({ "object": "sz/o", "text": text })], &[("t.txt", &vec![b'x'; size])]);
-    seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()])
+    seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit), &[d.path().to_path_buf()])
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -1079,7 +1079,7 @@ fn the_plans_running_text_total_ends_the_read_before_a_later_missing_file() {
         vec![json!({ "object": "tot/o", "text": { "a": "a.txt", "b": "b.txt", "c": "absent.txt" } })],
         &[("a.txt", &half), ("b.txt", &half)],
     );
-    let e = seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()])
+    let e = seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit), &[d.path().to_path_buf()])
         .err()
         .expect("two halves are over one object's cap")
         .to_string();
@@ -1091,7 +1091,7 @@ fn the_plans_member_count_check_counts_the_owner_stamp() {
     let plan_members = |n: usize| {
         let members: Map<String, Value> = (0..n).map(|i| (format!("m{i}"), Value::from("1"))).collect();
         let d = bundle(vec![json!({ "object": "keys/o", "members": members })], &[]);
-        seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()])
+        seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit), &[d.path().to_path_buf()])
             .map(|_| ())
             .map_err(|e| e.to_string())
     };
