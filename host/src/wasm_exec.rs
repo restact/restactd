@@ -10419,7 +10419,7 @@ mod llm_call_site_tests {
         // Bob's frame under a scope rooted at bob, over a connector bob can read but alice owns: refused, nothing sent.
         let listener = CountingListener::start();
         let exec = executor_with(listener.port());
-        for path in [CONN, SECRET, "ws/1/budgets/default/state"] {
+        for path in [CONN, &secret_records::record_key(SECRET), "ws/1/budgets/default/state"] {
             let mut open = exec.ctx().store.get_attrs(path).expect("read the object");
             open.insert(
                 "$policy".to_string(),
