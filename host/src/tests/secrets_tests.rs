@@ -369,9 +369,10 @@ async fn a_late_record_write_never_wins_over_a_newer_one() {
                 stored(&r, NAME, "one").await;
             }
             store.delay_next_put_attrs(&record_key(NAME));
-            assert_eq!(stored(&r, NAME, "two").await.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            let late = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
+            assert_eq!(late.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", late.text);
             if !(creates && deletes) {
-                assert!(stored(&r, NAME, "three").await.status.is_success(), "{what}");
+                stored(&r, NAME, "three").await;
             }
             if deletes && !creates {
                 assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::NO_CONTENT, "{what}");
