@@ -368,7 +368,7 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
         Refusal {
             name: "the retired secrets mount",
             env: vec![s("RESTACT_SECRETS_URL", &ok_secrets), s("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}")],
-            expect: "RESTACT_SECRETS_MOUNT is no longer used: secrets are at /secrets/<name>",
+            expect: "RESTACT_SECRETS_MOUNT is no longer used, so unset it",
         },
         Refusal {
             name: "secrets url with an unknown scheme",

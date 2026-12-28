@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 
 use crate::secret_lookup::{Refused, SecretParts, SecretRequest, SecretUse};
-use crate::store::{Attrs, AttrsExt, MemStore};
+use crate::store::{Attrs, AttrsExt, MemStore, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, uniq};
 use crate::tests::secrets_rig::*;
@@ -369,9 +369,10 @@ async fn a_late_record_write_never_wins_over_a_newer_one() {
                 stored(&r, NAME, "one").await;
             }
             store.delay_next_put_attrs(&record_key(NAME));
-            assert_eq!(stored(&r, NAME, "two").await.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            let late = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
+            assert_eq!(late.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", late.text);
             if !(creates && deletes) {
-                assert!(stored(&r, NAME, "three").await.status.is_success(), "{what}");
+                stored(&r, NAME, "three").await;
             }
             if deletes && !creates {
                 assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::NO_CONTENT, "{what}");
@@ -446,8 +447,9 @@ fn a_statement_that_waited_for_a_newer_write_does_nothing() {
         );
         return;
     };
-    let store: Arc<dyn Store> = crate::pg::connect_worker(&url, None, None).unwrap().store;
-    let other = crate::pg::PgBackend::connect_worker(&url).unwrap();
+    // One node with several connections: the statement that waits and the one that holds the row do not share one.
+    let node = crate::pg::test_support::connect(&url).unwrap();
+    let (store, other) = (node.store.clone(), crate::pg::test_support::node_of(&node));
     let row = |version: &str| Attrs::from([("$owner".into(), json!("sec-late")), ("version".into(), json!(version))]);
     for deletes in [false, true] {
         let path = record_key(&uniq("sec-late"));
@@ -535,7 +537,7 @@ fn only_an_error_the_database_answers_is_a_definite_refusal() {
         );
         return;
     };
-    let backend = crate::pg::PgBackend::connect_worker(&url).unwrap();
+    let backend = crate::pg::test_support::backend(&url).unwrap();
     for (statement, definite) in
         [("SELECT 1/0", true), ("SELECT pg_terminate_backend(pg_backend_pid())", false), ("SELECT 1/0", true)]
     {
@@ -882,6 +884,28 @@ fn every_request_writes_one_audit_line_with_its_operation_and_outcome() {
         // Without the time, whose digits can be any.
         let (line, _) = lines[0].split_once(" ts=").expect("the line ends in the time");
         assert!(!line.contains(&CANARY.len().to_string()), "case {i} logs the value's length: {line}");
+    }
+}
+
+/// A fault is no refusal: a backend that fails is `unavailable`, and work that ends without an answer is an `error`.
+#[test]
+fn a_fault_has_an_audit_line_of_its_own() {
+    for (backend, status, outcome) in [
+        ("fails", StatusCode::SERVICE_UNAVAILABLE, "outcome=unavailable"),
+        ("panics", StatusCode::INTERNAL_SERVER_ERROR, "outcome=error"),
+    ] {
+        let r = rig();
+        match backend {
+            "fails" => r.vault.fail("put"),
+            _ => r.vault.on(|_, _, _| panic!("{CANARY}")),
+        }
+        let (res, events) = captured(send(&r, secret_req(NAME, json!({"value": CANARY}))));
+        assert_eq!(res.status, status, "{backend}: {}", res.text);
+        assert!(!holds_a_trace(&res.text), "{backend}: {}", res.text);
+        let lines: Vec<&String> = events.iter().filter(|e| e.contains("secrets-audit:")).collect();
+        assert_eq!(lines.len(), 1, "{backend}: {events:#?}");
+        assert!(lines[0].contains("op=put") && lines[0].contains(outcome), "{backend}: {}", lines[0]);
+        assert!(!events.iter().any(|e| holds_a_trace(e)), "{backend} logs a part of the value: {events:#?}");
     }
 }
 
