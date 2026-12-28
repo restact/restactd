@@ -472,11 +472,11 @@ distinct caller fallback:
 | `restact_code` | HTTP class | Meaning |
 |---|---|---|
 | `egress-denied` | 403 | the principal lacks `read` in the connector's own policy (or is anonymous / a sub-token); rule named |
-| `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host, `secretRefs` without `splice` on an untyped connector |
+| `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host, `secretRefs` without `splice` on an untyped connector, `splice.headers` naming a header the host reads an identity from |
 | `connector-kind-mismatch` | 422 | a typed connector reached this untyped surface (any non-`http` kind is refused first, before `splice` validation) |
 | `egress-connector-ungoverned` | 403 | the connector carries no `$policy` of its own, or its policy is not D1 rule 3's literal owner-only |
 | `connector-birth-ungoverned` | 422 | OQ5's creating-write rule: the SHAPE of a write is refused (a separate code from the 403 above, which refuses a CALL through a stored connector) |
-| `invalid-input` | 422 | method outside D2's six |
+| `invalid-input` | 422 | method outside D2's six, or a header the host reads an identity from |
 | `splice-slot-conflict` / `splice-body-not-json` | 422 | D4 rule 4's caller-shape refusals |
 | `egress-not-allowed` | 403 | destination not in `RESTACT_EGRESS_ALLOW`, or path not under `pathPrefixes` |
 | `egress-blocked-address` | 403 | a resolved address falls in a blocked range |
