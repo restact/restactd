@@ -385,11 +385,25 @@ const PLACES: &[Place] = &[
         why: "takes the owner's label, to share the firing queue",
     },
     Place {
-        file: "invoke.rs",
-        function: "webhook_pipeline",
+        file: "http_verb/webhook/verify.rs",
+        function: "check_reference",
         holds: &[("registrant_principal", 1)],
         class: NoAuthority,
         why: "checks the owner's secret reference for the signature check; the verb it admits is run by `invoke_core_resolved`",
+    },
+    Place {
+        file: "http_verb/webhook/verify.rs",
+        function: "ask_key",
+        holds: &[("registrant_principal", 1)],
+        class: NoAuthority,
+        why: "asks an embedder's lookup for the owner's key for the signature check; the verb it admits is run by `invoke_core_resolved`",
+    },
+    Place {
+        file: "secret_lookup.rs",
+        function: "<no function>",
+        holds: &[("an alias of Principal", 1)],
+        class: NoAuthority,
+        why: "`RecordRead`, the type of a function that reads a record as a principal it is given; it returns none",
     },
     Place {
         file: "budget.rs",
