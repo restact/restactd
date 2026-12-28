@@ -91,8 +91,7 @@ async fn item(State(state): State<Arc<AppState>>, params: PathParams, request: R
         _ => "other",
     });
     let name = params.map(|Path(mut found)| found.remove("name").unwrap_or_default());
-    let answer = item_answer(&state, name, request, &mut audited);
-    let answer = tracing::Instrument::instrument(answer, telemetry::facade::auth_span()).await;
+    let answer = item_answer(&state, name, request, &mut audited).await;
     let path = format!("/secrets/{}", audited.name);
     finish(answer, &method, &mut audited, &path)
 }
@@ -103,8 +102,7 @@ async fn collection(State(state): State<Arc<AppState>>, request: Request) -> Res
         return options_response(COLLECTION_METHODS);
     }
     let mut audited = Audited::new("list");
-    let answer = collection_answer(&state, request, &mut audited);
-    let answer = tracing::Instrument::instrument(answer, telemetry::facade::auth_span()).await;
+    let answer = collection_answer(&state, request, &mut audited).await;
     finish(answer, &method, &mut audited, "/secrets")
 }
 
@@ -131,7 +129,7 @@ async fn admitted(
     headers: &HeaderMap,
     audited: &mut Audited,
 ) -> Result<(Principal, Option<delegation::Delegation>), Response> {
-    let (principal, delegation) = authenticate_request(state, headers).await?;
+    let (principal, delegation) = authenticate_in_span(state, headers).await?;
     audited.caller = Some(principal.label().to_string());
     telemetry::decide_graft(headers.get("traceparent").and_then(|v| v.to_str().ok()), !principal.is_anonymous());
     let refusal = sub_tokens::deny_unscoped(&principal, "")
