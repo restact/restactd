@@ -4625,7 +4625,7 @@ mod tests {
                 assert_rule(&e, "identity-header");
                 assert!(!e.detail.contains("mallory"), "the refusal repeats the header's value");
             }
-            assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
+            assert_eq!(backend.calls("resolve"), 0, "a caller-shape refusal never resolves");
         }
         fn a_splice_header_the_server_reads_an_identity_from_is_refused() {
             for name in ["x-forwarded-user", "x-forwarded-roles", "x-forwarded-scopes", "x-forwarded-groups"] {
@@ -4633,7 +4633,7 @@ mod tests {
                 let (st, backend) = credentialed(&[("splice", &splice)], &[], &[(SECRET, SENTINEL)]);
                 let e = refused(&trusting(st), &alice(), &req(), EGRESS_CONNECTOR_INVALID);
                 assert_rule(&e, "splice-identity-header");
-                assert_eq!(backend.resolves(), 0, "an invalid connector never resolves");
+                assert_eq!(backend.calls("resolve"), 0, "an invalid connector never resolves");
             }
         }
         fn a_non_json_body_with_body_slots_is_refused() {

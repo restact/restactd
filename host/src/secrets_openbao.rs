@@ -555,7 +555,7 @@ mod tests {
         assert!(rustls::crypto::CryptoProvider::get_default().is_none(), "a process-wide provider was installed");
     }
 
-    // --- pure parsing: URL + RFC3339 -----------------------------------------
+    // --- pure parsing: the URL ---------------------------------------------------
 
     #[test]
     fn parse_openbao_url_splits_host_and_mount() {
@@ -586,25 +586,6 @@ mod tests {
     #[test]
     fn parse_openbao_url_rejects_an_unrecognized_scheme() {
         assert!(parse_openbao_url("ftp://vault.internal/secret").is_err());
-    }
-
-    #[test]
-    fn parse_rfc3339_to_unix_pins_known_values() {
-        assert_eq!(parse_rfc3339_to_unix("1970-01-01T00:00:00Z").unwrap(), 0);
-        assert_eq!(parse_rfc3339_to_unix("1970-01-02T00:00:00Z").unwrap(), 86400);
-        // 2018-03-22T02:36:43Z, cross-checked against `date -u -d @1521686203`.
-        assert_eq!(parse_rfc3339_to_unix("2018-03-22T02:36:43Z").unwrap(), 1_521_686_203);
-        // Fractional seconds are truncated, not rounded or rejected.
-        assert_eq!(parse_rfc3339_to_unix("2018-03-22T02:36:43.986212308Z").unwrap(), 1_521_686_203);
-        // 2000-01-01T00:00:00Z is a well-known anchor (Y2K).
-        assert_eq!(parse_rfc3339_to_unix("2000-01-01T00:00:00Z").unwrap(), 946_684_800);
-    }
-
-    #[test]
-    fn parse_rfc3339_to_unix_rejects_malformed_input() {
-        assert!(parse_rfc3339_to_unix("not-a-timestamp").is_err());
-        assert!(parse_rfc3339_to_unix("2018-03-22T02:36:43").is_err()); // missing Z
-        assert!(parse_rfc3339_to_unix("2018-03-22 02:36:43Z").is_err()); // missing T
     }
 
     // --- token file 0600 posture ----------------------------------------------
@@ -670,8 +651,6 @@ mod tests {
 
     #[derive(Default)]
     struct MockKvState {
-        /// key -> Unix-seconds `created_time` per version, index 0 = version 1.
-        versions: HashMap<String, Vec<u64>>,
         /// key -> `value_b64` per version, index 0 = version 1.
         values: HashMap<String, Vec<String>>,
     }
@@ -768,14 +747,9 @@ mod tests {
         match (method, kind) {
             ("POST", "data") | ("PUT", "data") => {
                 let value_b64 = extract_value_b64(body).unwrap_or_default();
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let entry = st.versions.entry(key.to_string()).or_default();
-                entry.push(now);
-                let version = entry.len() as u64;
-                st.values.entry(key.to_string()).or_default().push(value_b64);
+                let all = st.values.entry(key.to_string()).or_default();
+                all.push(value_b64);
+                let version = all.len();
                 (200, format!(r#"{{"data":{{"version":{version}}}}}"#))
             }
             ("GET", "data") => {
@@ -786,30 +760,9 @@ mod tests {
                     }
                 }
             }
-            ("GET", "metadata") => match st.versions.get(key) {
-                None => (404, r#"{"errors":[]}"#.to_string()),
-                Some(created_times) => {
-                    let versions_json: Vec<String> = created_times
-                        .iter()
-                        .enumerate()
-                        .map(|(i, unix)| {
-                            format!(r#""{}":{{"created_time":"{}"}}"#, i + 1, crate::secrets::rfc3339_utc(*unix))
-                        })
-                        .collect();
-                    (
-                        200,
-                        format!(
-                            r#"{{"data":{{"current_version":{},"versions":{{{}}}}}}}"#,
-                            created_times.len(),
-                            versions_json.join(",")
-                        ),
-                    )
-                }
-            },
             ("DELETE", "metadata") => {
                 // Idempotent full purge, matching real OpenBao/Vault: succeeds
                 // whether or not the key existed.
-                st.versions.remove(key);
                 st.values.remove(key);
                 (204, String::new())
             }
@@ -820,14 +773,6 @@ mod tests {
     fn extract_value_b64(body: &str) -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(body).ok()?;
         v.get("data")?.get("value_b64")?.as_str().map(str::to_string)
-    }
-
-    #[test]
-    fn rfc3339_utc_round_trips_through_the_parser() {
-        for unix in [0u64, 86400, 1_521_686_203, 946_684_800, 1_755_000_000] {
-            let s = crate::secrets::rfc3339_utc(unix);
-            assert_eq!(parse_rfc3339_to_unix(&s).unwrap(), unix, "round trip for {unix} via {s}");
-        }
     }
 
     // --- Request-URL construction: each segment is pushed individually, so reserved
@@ -1139,16 +1084,12 @@ mod tests {
     // --- F1 round 4 (R3-I1): the same status-allowlist discipline applies to
     // EVERY call, not just resolve() --------------------------------------
     //
-    // The review's executed probe (against a 302 stub answering every call)
-    // found `delete=Ok(()) ping=Ok(()) meta=Ok(Some(1)) put=Ok(1)` -- only
-    // resolve() checked status. That means `delete` can report a purge that
-    // never happened, and `ping` can pass the boot check against a
-    // redirecting URL without ever validating the token. The fix: resolve,
-    // meta and ping accept 200 only; delete and put accept 200 OR 204 (a
-    // blanket `!= 200` would break OpenBao's legitimate 204). A response
-    // outside that allowlist is refused as `io::Error`, same as resolve's
-    // existing behavior; the pre-existing 404 handling (resolve -> `Ok(None)`,
-    // meta -> `Ok(None)`, delete -> `Ok(())`) is untouched.
+    // Without a check `delete` could report a purge that never happened, and
+    // `ping` could pass the boot check against a redirecting URL without ever
+    // validating the token. resolve and ping accept 200 only; delete and put
+    // accept 200 OR 204 (a blanket `!= 200` would break OpenBao's legitimate
+    // 204). Anything else is an `io::Error`, apart from a 404 (resolve ->
+    // `Ok(None)`, delete -> `Ok(())`).
 
     /// A loopback stub that answers each accepted connection with the next
     /// `(status_line, body)` pair in `responses`, in order, forever repeating
@@ -1174,6 +1115,13 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    fn open_test_backend(base: &str) -> OpenBaoSecretsBackend {
+        // `open()` reads the token file before it returns, so its directory may go.
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = write_test_token(dir.path(), "s.test-token\n");
+        OpenBaoSecretsBackend::open(&format!("{base}/secret"), &token_path).unwrap()
     }
 
     #[test]
