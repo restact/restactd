@@ -1560,11 +1560,7 @@ async fn d13_a_delegated_value_put_is_refused_but_a_secret_without_one_may_be_cr
         assert_eq!(sb.calls("put"), 1, "[{n}] control reached the backend");
         let meta_only = format!("/secrets/ws/{}/meta-only", uniq("w"));
         let r = call(&st, "PUT", &meta_only, Some(&token(&alice)), Some(json!({}))).await;
-        assert_eq!(
-            r.status,
-            StatusCode::CREATED,
-            "[{n}] control: a create without a value is an ordinary write"
-        );
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: a create without a value is an ordinary write");
 
         let (status, text) = put_secret(&st, Some(&dt), &secret, "sk_live_PLANTED").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "[{n}] delegated value write");

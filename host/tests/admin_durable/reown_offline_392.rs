@@ -1710,7 +1710,7 @@ fn d5_a_secret_is_counted_and_never_moved() {
     let with_secrets = auth_env(INPROC, &[("RESTACT_SECRETS_URL", url.as_str())]);
     let h = boot(d.path(), &with_secrets);
     let secret = "/secrets/ws/acme/keys/k";
-    let (status, body) =
+    let (status, _) =
         h.call(Some(&mint("bob")), "PUT", secret, "application/json", br#"{"value":"reown-planted-value"}"#);
     assert_eq!(status, 201, "bob's secret");
     let stored = h.json(&mint("bob"), secret);
