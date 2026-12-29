@@ -1056,6 +1056,44 @@ fn set_at_if_from_a_function_an_http_verb_composes_writes_nothing() {
     }
 }
 
+/// `update-at` and `update-at-if` from a function the HTTP verb composes are a function's write too: purity is asked
+/// before the level, the frame or any stored value.
+/// Kills: an update, or a compare, that reaches the store from beneath an HTTP frame.
+#[test]
+fn an_update_from_a_function_an_http_verb_composes_writes_nothing() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        let w = world_with(&e, true, &["ch/child:get"]);
+        put(&e, "ch/child", "get", VerbKind::Function, None, &[]);
+        seed(&e, "ch/child", Some("v0"));
+        let mut compared = update_at_if(Some(&w.foreign), "v9", "v0");
+        compared["compare"] = json!("value");
+        let ops = [
+            update_at(Some(&w.foreign), "v9"),
+            body("|"),
+            update_at_if(Some(&w.foreign), "v9", "v0"),
+            body("|"),
+            compared,
+            body("|"),
+            update_at_if(Some(&w.foreign), "v9", "other"),
+            body("|"),
+            update_at(None, "v9"),
+            body("|"),
+            update_at_if(None, "v9", "v0"),
+        ];
+        let child_ops = serde_json::to_string(&ops).unwrap();
+        let t = text(&ok(run_http(&e, &w.route, &[compose("ch/child:get", &child_ops)])));
+        let parts: Vec<&str> = t.split('|').collect();
+        assert_eq!(parts.len(), 6, "[{level}] {t}");
+        for p in &parts {
+            assert!(p.starts_with("ERR:forbidden-side-effect:"), "[{level}] refused as a function's write: {t}");
+        }
+        for path in [w.foreign.as_str(), "ch/child"] {
+            assert_eq!(value_of(&e, path).as_deref(), Some("v0"), "[{level}] {path}: nothing was written");
+        }
+    }
+}
+
 // ---- remove and remove-at (D9) --------------------------------------------------------------------------
 
 /// `remove` and `remove-at` are buffered beside `set-at` and discarded with it on a 4xx, and applied on a 2xx.
