@@ -266,7 +266,13 @@ returns the same children in the same order.
 
 **Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
 which stops after the record that passes its byte limit and fails once the call's deadline has passed.
-The walk below a governing anchor loads the same way. `Store::query` returns whole rows and serves the replay
+The caller says what it wants of each record: all of it, or every name, every `$` member and the values of the names it
+gives (`Want`). For any other member the row says that it is stored and whether its value names the caller's subject,
+which is what a `prop:` matcher asks (ADR-0042). `FsStore` reads the file and skips those values, PostgreSQL leaves them
+out in SQL, and `MemStore` leaves nothing out. The byte limit counts the values asked for, so it falls at the same row
+on every store. The object listing and a verb's `shape` name their members; a verb's `query`, the walk below a governing
+anchor and a row that a site check judges load whole records. Code above the store that needs a value the load left out
+fails with `unavailable` and never treats it as absent. `Store::query` returns whole rows and serves the replay
 floor's scan. A row carries a `Record`. `MemStore` hands out the record it holds, shared, so a listing copies only
 the readable values its projection keeps, and it copies them without the lock of all objects. A write puts a new
 record in the map and never edits one. The size estimate is kept with the record.
