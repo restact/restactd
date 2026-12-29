@@ -179,7 +179,7 @@ The runner stores each property as text or JSON.
 | an `int` outside ±(2^53−1) (incl. big ints) | refused by the runner: `invalid-input` before the call reaches the host | n/a |
 | a `float` of magnitude 2^53 or more, or nesting deeper than 64 levels | refused by the host: `invalid-input` | n/a |
 
-For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out means "absent". Query rows carry the same typed `.properties` and `.order_value`.
+For `obj.set_at_if` and `obj.update_at_if`, `expected` maps the same way, and `None` or leaving it out means "absent". Query rows carry the same typed `.properties` and `.order_value`.
 
 | Call | Does |
 |---|---|
@@ -192,7 +192,9 @@ For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out 
 | `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`, or `None` for an unbound verb. |
 | `obj.set_at_if(path, name, value, expected=None)` | Write only if the current value equals `expected` (`None` means absent). Raises an error carrying `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
+| `obj.update_at(path, name, value)`, `obj.update_at_if(path, name, value, expected=None, compare=None)` | Write only if an object is stored at `path` (feature `object-update`), and for the second only if the property `compare` (default `name`) equals `expected`. Raises `not-found` for an absent object and `precondition-failed` for a differing value. See [Write only to an object that exists](object-data.md#write-only-to-an-object-that-exists). |
 | `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See below. |
+| `obj.query_select(prefix, properties, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `obj.query` whose rows carry only the names in `properties`, which may be empty (feature `verb-object-query-select`). |
 
 `get_bytes` returns a `BinaryValue` named tuple, so `content_type, data = obj.get_bytes()` unpacks. A value over 6 MiB (a quarter of the script heap) raises `RuntimeError` with the code `memory-limit`; read it from a [Rust verb](rust.md). Return `bytes` to send them back unchanged.
 
@@ -216,7 +218,7 @@ The host clamps `limit` to a per-call maximum. See [Store and query object data]
 ### What a read sees after a write
 
 `obj.get` and `obj.get_at` see writes from the current call. `obj.query`,
-`obj.shape` and `obj.shape_at` see only committed data. Until a write commits,
+`obj.query_select`, `obj.shape` and `obj.shape_at` see only committed data. Until a write commits,
 a query still filters and sorts on the old value. New objects don’t appear
 yet, and objects marked for deletion still do. This keeps page order and
 cursors independent of pending writes. Use `get` to read back a pending change.

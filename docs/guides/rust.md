@@ -197,9 +197,13 @@ to use these methods.
 The `object` module also supports these operations.
 
 - Read and update other objects with `get_at`, `set_at` and `set_at_if`.
+- Write only to an object that exists with `update_at` and `update_at_if`
+  (host feature `object-update`).
 - Remove properties with `remove` or `remove_at`, or delete objects with
   `delete` or `delete_at` (host feature `object-delete`).
-- Inspect objects with `shape`, `shape_at`, `query` and `path`.
+- Inspect objects with `shape`, `shape_at`, `query` and `path`. `query_select`
+  is `query` with a `&[&str]` of the property names each row carries (host
+  feature `verb-object-query-select`).
 - Read binary data with `get_bytes`. Write it with `set_bytes` or
   `set_bytes_at`, and remove it with `remove_bytes` or `remove_bytes_at`.
   Binary writes and removals require `object-binary-write`.

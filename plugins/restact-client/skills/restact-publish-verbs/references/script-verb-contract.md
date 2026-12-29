@@ -59,7 +59,7 @@ A function may answer
 `200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
 `303`). `401`, `429`, `5xx` are the host's. `Location` only with `201`/`302`/`303`. A status of `400` or more
 discards the verb's writes, hooks and events; the body is still sent. `request.query(name)`/`request.queryAll(name)` (Python `query_all`) read only the parameters declared in `request_query` (first value or null / every value in order; undeclared = `invalid-input`). `request.header` reads only the names
-declared in `request_headers`. An accessor's `request_query` also decides which query names a bare-object request may carry (a `:list` that pages declares `pageSize,pageToken`). An HTTP verb composes functions only and cannot call `set-at-if`.
+declared in `request_headers`. An accessor's `request_query` also decides which query names a bare-object request may carry (a `:list` that pages declares `pageSize,pageToken`). An HTTP verb composes functions only and cannot call `set-at-if` or `update-at-if`.
 
 ## Text in, and the object-value trap
 
@@ -84,10 +84,10 @@ declared in `request_headers`. An accessor's `request_query` also decides which 
   type when a client may have written it (the editor stubs type a value as
   `RestactValue` in `restact.d.ts` and `PropertyValue` in `restact.pyi`, so `tsc --checkJs` and
   Pyright ask for that narrowing before arithmetic; a `restact` release archive carries the stubs
-  under `share/restact/types/`). `setAtIf`/`set_at_if` `expected`
+  under `share/restact/types/`). `setAtIf`/`set_at_if` and `updateAtIf`/`update_at_if` `expected`
   matches the stored form (text vs JSON never match across kinds); `null`/`None`
   expected means absent. A Python tuple, set, bytes, date, class instance or
-  non-str-key dict passed to `obj.set`/`set_at`/`set_at_if` is refused with
+  non-str-key dict passed to `obj.set`/`set_at`/`set_at_if`/`update_at`/`update_at_if` is refused with
   `invalid-input`. **Redeploy every stored script verb after upgrading to
   this release** (an old runner blob answers `500 verb-unlinkable`).
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
@@ -127,8 +127,10 @@ Deploy with `runs_as=owner`, or without `object`, `compose`, `event` and `llm`.
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path`; held removals past 1,024 distinct names (or 1 MiB of names) of one object in a call throw `object-too-large` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |
+| `obj.updateAt(path, name, value)` / `obj.updateAtIf(path, name, value, expected, compare?)` | `obj.update_at(path, name, value)` / `obj.update_at_if(path, name, value, expected=None, compare=None)` | `object.update-at` / `update-at-if` | writes that never create (feature `object-update`): `not-found` for an absent object, and for the second `precondition-failed` when the property `compare` (default `name`) is not `expected` (`null`/`None` = not set); `updateAt` on the verb's own object is held and fails `conflict` at the commit if the object is gone; `updateAtIf` commits at the call; a `null`/`None` value is `invalid-input` |
 | `obj.path()` | `obj.path()` | `object.path` | concrete path of the bound object, `null`/`None` when unbound |
 | `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is; a page shorter than `limit`, even empty, can still have one); `prefix` is empty or ends in `/` and could begin an object path, any other fails the call with `invalid-input`; feature `verb-object-query`; an `orderBy` property whose read access depends on the row needs the whole prefix, so past 10,000 rows it fails `unsupported-feature` (narrow the prefix); reads committed state, not writes this call still holds |
+| `obj.querySelect({properties, ...})` | `obj.query_select(prefix, properties, ...)` | `object.query-select` | `query` whose rows carry only the named properties; `properties` is required and may be empty; unset or unreadable names are left out; over 1024 names `invalid-input`; feature `verb-object-query-select` |
 | `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant (deploy with `llm=allow`), not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}`; examines at most the first 10,000 children in path order, readable or not; use query to see all; reads committed state, not writes this call still holds |
 | `caller.subject()` | `caller.subject()` | `identity.subject` | Anonymous callers have no subject (`undefined` in JavaScript, `None` in Python). By default the server returns an opaque, pairwise ID. It stays the same across verbs owned by one account and differs across owners (ADR-0173). |
@@ -174,7 +176,7 @@ scales to dozens of verbs sharing one helper file).
   writes still held are dropped. Writes to other objects that already committed stay (all but `atomic-invocation` and
   HTTP verbs commit them at the call). The rule is checked again when the held writes commit, so a change made by another
   call can still end this one with the same refusal and none of them stored. A verb that composed the refused one may catch its error and go on. The object's own policy, a failed
-  `setAtIf` and other refusals stay catchable.
+  `setAtIf`, `updateAtIf` and other refusals stay catchable.
 - Holding writes until success (`atomic-invocation`, HTTP verbs) does not prevent lost updates: two overlapping calls
   that read and write the same `instance` property can both succeed. A `shared` one is compared: a call that writes the
   shared record after a value it read there changed answers `409` `conflict`, stores none of its held writes, and can be

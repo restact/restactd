@@ -156,7 +156,7 @@ The runner stores each property as text or JSON.
 | a number, boolean, array or object | `json` (via `JSON.stringify`) | the `JSON.parse`d value |
 | `undefined` or `null` | refused: `invalid-input` (`422`); use `obj.remove` | n/a |
 
-For `obj.setAtIf`, `expected` maps the same way, and `null` or `undefined` means "absent". Query rows carry the same typed `properties` and `orderValue`.
+For `obj.setAtIf` and `obj.updateAtIf`, `expected` maps the same way, and `null` or `undefined` means "absent". Query rows carry the same typed `properties` and `orderValue`.
 
 The `obj` object has these methods:
 
@@ -168,11 +168,13 @@ The `obj` object has these methods:
 | `obj.removeBytes()`, `obj.removeBytesAt(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
+| `obj.updateAt(path, name, value)`, `obj.updateAtIf(path, name, value, expected, compare)` | Write only if an object is stored at `path` (feature `object-update`), and for the second only if the property `compare` (default `name`) equals `expected`. Throws `not-found` for an absent object and `precondition-failed` for a differing value. See [Write only to an object that exists](object-data.md#write-only-to-an-object-that-exists). |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. At most the first 10,000 direct children in path order are examined, readable or not, so the bound counts children the caller cannot read. Use `obj.query` to see them all. |
 | `obj.setSubject(name)`, `obj.setSubjectAt(path, name)` | Store the caller's real subject in a property (a `set` of it, same checks; refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host). Returns nothing. Feature `object-set-subject`. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See [Store and query object data](object-data.md). |
+| `obj.querySelect(options)` | `obj.query` whose rows carry only `options.properties`, an array of names that is required and may be empty (feature `verb-object-query-select`). |
 
 A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes, sent with the type the deployment declares in `produces` (set `application/octet-stream` or the real type, since a script verb otherwise defaults to `application/json`):
 
@@ -186,7 +188,7 @@ function invoke(input) {
 ### What a read sees after a write
 
 `obj.get` and `obj.getAt` see writes from the current call. `obj.query`,
-`obj.shape` and `obj.shapeAt` see only committed data. Until a write commits,
+`obj.querySelect`, `obj.shape` and `obj.shapeAt` see only committed data. Until a write commits,
 a query still filters and sorts on the old value. New objects don’t appear
 yet, and objects marked for deletion still do. This keeps page order and
 cursors independent of pending writes. Use `get` to read back a pending change.

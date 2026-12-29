@@ -88,10 +88,13 @@ against the identity the verb runs as. By default that’s the caller. With
 | `delete()` / `delete-at(path)` | Delete the bound object / another object, authorized and refused as a data-plane `DELETE` by the principal the verb runs as. Under strict object binding, refused `object-binding` when a definition is anchored at the object. `not-found` where nothing is stored; a write to a deleted path in the same invocation is `conflict`. | `object-delete` |
 | `remove-bytes()` / `remove-bytes-at(path)` | Remove a binary value only, authorized as `set-bytes`. Succeeds, changing nothing, where there is none; `not-found` where no object is stored. | `object-binary-write` |
 | `set-at-if(path, name, value, expected)` | Write only if the current value equals `expected` (`none` means absent). Atomic compare-and-swap. A caller who may write but not read the property always gets `precondition-failed` and `expected` is never compared. | `object-cas` |
+| `update-at(path, name, value)` | `set-at` that never creates: `not-found` when no object is stored at `path`, or the caller may neither write nor read it. A held write whose object is gone at the commit fails the invocation with `conflict`. | `object-update` |
+| `update-at-if(path, name, value, expected, compare)` | Write only if the object exists and its property `compare` (`name` when none) equals `expected` (`none` means not set). `not-found` or `precondition-failed`; commits at the call. | `object-update` |
 | `shape()` / `shape-at(path)` | List readable property names, readable child paths and invokable verb names. Examines at most the first 10,000 children in path order, readable or not; page with `query` for all. Reads committed state: writes this invocation still holds are not listed. | `object-data-access` |
 | `get-bytes()` / `get-bytes-at(path)` | Read a stored binary value as a content type and bytes. | `object-binary` |
 | `set-bytes(content-type, data)` / `set-bytes-at(path, content-type, data)` | Write a binary value, authorized as a binary `PUT` by the caller. A JSON media type is `invalid-input`; over the size cap is `object-too-large`. | `object-binary-write` |
 | `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix that is empty or ends in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the invocation with `invalid-input`. The host caps `limit`. Reads committed state: writes this invocation still holds are not matched, ordered or shown, and an object they would create has no row. | `verb-object-query` |
+| `query-select(prefix, order-by, descending, predicate, limit, cursor, properties)` | `query` whose rows carry only the named properties, none for an empty list. A name that is unset, unreadable or reserved is left out; more than 1,024 names are `invalid-input`. | `verb-object-query-select` |
 | `path()` | The concrete path of the object the verb was invoked on, not the route pattern it is deployed at. `none` for an unbound verb, or when the object grant is withheld. | `object-self-path` |
 | `set-subject(name)` / `set-subject-at(path, name)` | Write the frame's runs-as principal's **real** subject as the text value of a property, as `set` / `set-at` would, and return nothing. An anonymous caller is `forbidden`: "the anonymous caller has no subject to write". On a host with pairwise subjects a caller whose credential lacks the `identity:disclose` scope is `forbidden` too, unless the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a caller using their own verb, and the owner's own verbs composed below those). A delegated credential's scope never counts, so a delegated caller is refused except where the owner's chain applies, as when it runs its grantor's own verb or a `runs_as=owner` verb. See [Store and query object data](../guides/object-data.md#record-the-caller). | `object-set-subject` |
 
@@ -107,10 +110,10 @@ because a stored property can’t be null. A `json` payload that parses to a
 string is stored as that string. The host converts integral doubles to
 integers and `-0` to `0`.
 
-`set-at-if` compares `text` values byte for byte and `json` values in
+`set-at-if` and `update-at-if` compare `text` values byte for byte and `json` values in
 canonical form. A `text` value never equals a `json` value.
 
-In a `query` row, both `properties` and `order-value` use `property-value`.
+In a `query` or `query-select` row, both `properties` and `order-value` use `property-value`.
 The order value is `text` for a string. An absent or unreadable property gives
 an empty string (`text("")`). Other values use `json`.
 
@@ -119,7 +122,7 @@ reverses the entire order, including ties. If read permissions vary by row
 and the query requires examining more rows than one call allows, the host
 returns `unsupported-feature`.
 
-`set-at-if` is refused with `unsupported-consistency` under the `atomic-invocation` consistency level, where the host stops advertising `object-cas`, and in an HTTP verb (`http=true`) at every level. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
+`set-at-if` is refused with `unsupported-consistency` under the `atomic-invocation` consistency level, where the host stops advertising `object-cas`, and in an HTTP verb (`http=true`) at every level. `update-at-if` is refused in the same two places. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
 
 ### identity
 

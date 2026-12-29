@@ -217,8 +217,11 @@ each operation against the identity the verb runs as, usually the caller.
 | Remove this object's binary value | `obj.removeBytes()` | `obj.remove_bytes()` | `remove_bytes()` |
 | Remove another object's binary value | `obj.removeBytesAt(p)` | `obj.remove_bytes_at(p)` | `remove_bytes_at(p)` |
 | Write only if the value is unchanged | `obj.setAtIf(p, n, v, expected)` | `obj.set_at_if(p, n, v, expected)` | `set_at_if(p, n, v, expected)` |
+| Write only if the object exists | `obj.updateAt(p, n, v)` | `obj.update_at(p, n, v)` | `update_at(p, n, v)` |
+| The same, and only if a property is unchanged | `obj.updateAtIf(p, n, v, expected, compare)` | `obj.update_at_if(p, n, v, expected, compare)` | `update_at_if(p, n, v, expected, compare)` |
 | List property, child and verb names | `obj.shape()`, `obj.shapeAt(p)` | `obj.shape()`, `obj.shape_at(p)` | `shape()`, `shape_at(p)` |
 | Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
+| The same page, with named properties only | `obj.querySelect(opts)` | `obj.query_select(prefix, properties, …)` | `query_select(…)` |
 | The object's own path | `obj.path()` | `obj.path()` | `path()` |
 
 `shape` and `shape_at` examine at most the first 10,000 direct children in path order, readable or not, and list the readable ones among them, so the bound counts children the caller cannot read. Use `query` to see them all.
@@ -308,9 +311,60 @@ Ordering by a property costs a pass over the whole prefix on every store; see [Q
 
 A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`) when you order by them; stored numbers order after strings, then booleans, arrays and objects. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
 
+### Return only some properties
+
+`obj.querySelect` (feature `verb-object-query-select`) is `obj.query` with a list of property names in `properties`, and each row carries only those. The rows, their order, the page bounds and the refusals are those of `query`. `orderBy` and `predicate` may name a property that you do not select. A name that is not set, that the caller may not read or that is reserved is left out of the row without an error. An empty list gives each row its path and order value and no properties. More than 1,024 names fail the call with `invalid-input`. A cursor is not tied to the selection, so the next page may select other names.
+
+A page counts what its rows carry after the selection, so select to walk rows with large values that the verb could not hold whole: take the small names you need, or none, and read the rest of a row you want with `getAt`.
+
+```js
+function invoke() {
+  const found = [];
+  let cursor = null;
+  do {
+    const page = obj.querySelect({ prefix: "docs/", properties: ["title"], limit: 100, cursor: cursor });
+    for (const row of page.objects) {
+      if (row.properties.title === "Release notes") found.push(obj.getAt(row.path, "body"));
+    }
+    cursor = page.cursor;
+  } while (cursor);
+  return found;
+}
+```
+
+In Python the call is `obj.query_select("docs/", ["title"], limit=100, cursor=cursor)`, and in Rust `object::query_select` takes the arguments of `query` followed by `&["title"]`.
+
 ### Update safely under contention
 
 `setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. When the target is the verb's own object, a later `get` returns the new value, which replaces an earlier `set` or `remove` of that property by the same call. The host advertises it as `object-cas`.
+
+### Write only to an object that exists
+
+`set`, `set-at` and `set-at-if` create the object when none is stored. A verb that updates a record can then bring back one that was deleted a moment before, holding one property and owned by the caller, and `onCreate` fires. Use `updateAt(path, name, value)` (feature `object-update`) instead: it is `setAt` that never creates. It throws `not-found` when no object is stored at `path`, and also when one is that the caller may neither write nor read.
+
+`updateAtIf(path, name, value, expected, compare)` also guards the change: it writes `name` only if the object exists and its property `compare` equals `expected`. Without `compare` the property tested is `name` itself, and an `expected` of `null` means "not set". An absent object is `not-found` and a differing value is `precondition-failed`, so a verb can tell "gone" from "changed". For a property the caller may not read, nothing is compared and the answer is `precondition-failed`. It tests committed state and commits at the call, as `setAtIf` does, so under `atomic-invocation` and in an HTTP verb it is refused with `unsupported-consistency`.
+
+```js
+// finish.js, deployed as tasks/{id}:finish (kind=action)
+function invoke(input) {
+  const me = obj.path();
+  obj.updateAtIf(me, "status", "done", "open");   // only an open task can be finished
+  obj.updateAt(me, "note", input);                // never re-creates a deleted task
+  return { status: "done" };
+}
+```
+
+```python
+# assign.py, deployed as tasks/{id}:assign (kind=action)
+def invoke(input):
+    # writes "assignee", but only while "status" is "open"
+    obj.update_at_if(obj.path(), "assignee", input, expected="open", compare="status")
+    return {"assignee": input}
+```
+
+An error that the verb does not catch ends the call with that code.
+
+Like `setAt`, `updateAt` on another object commits at the call. On the verb's own object, and for every path under `atomic-invocation` or in an HTTP verb, it is held until the verb returns and checked again at the commit. If the object is gone by then, the call answers `409` `conflict` and none of its held writes is stored. The check is on existence, not identity: an object that was deleted and created again passes. An object this call created exists for `updateAt`. One this call deleted does not exist for either function, which answer `not-found`.
 
 ### Remove a property
 
@@ -318,7 +372,7 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ### Delete an object
 
-`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted; otherwise the delete also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it. Inside the invocation, `get`, `get_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`. `shape` and `query` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
+`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted; otherwise the delete also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it. Inside the invocation, `get`, `get_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`. `shape`, `query` and `query_select` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
 
 ### Record the caller
 

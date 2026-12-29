@@ -226,6 +226,8 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
   `property-final` or `403` `forbidden`, and commits none of the frame's buffered writes. A `503`
   `unavailable` with `Retry-After: 1` there can mean that the property moved between `instance` and `shared` scope during
   the call: none of those writes commit, and the request can be sent again.
+- A held `update-at` whose object was deleted before the commit answers `409` `conflict`, and none of the call's
+  held writes is stored.
 - A call that read a `shared` property and writes a `shared` one answers `409` `conflict` when a value it read from the
   same shared record has changed since. None of the writes it still held are stored. Send it again
   ([Count in a shared property](guides/object-data.md#count-in-a-shared-property)).
@@ -369,7 +371,7 @@ Boundaries:
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **An object path is at most 1024 bytes** (after percent-decoding, counted in bytes, so a multi-byte
   character counts as several). A longer path is `400 invalid-input` on every data-plane method, on
-  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `set-bytes-at`, `remove-at`, `delete-at` and `remove-bytes-at`; the detail
+  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `update-at`, `update-at-if`, `set-bytes-at`, `remove-at`, `delete-at` and `remove-bytes-at`; the detail
   names the cap and never echoes the path, the refusal comes before any `404` or `405`, and nothing is
   stored or published. A verb's `get-at` and `get-bytes-at` on such a path return none and `shape-at`
   an empty shape; a compose target over the cap answers `not-found`, and a schedule or subscription
@@ -609,7 +611,7 @@ The `filter=`/`readMask=` refinement is the **`object-query`** feature (a `filte
 `key=value` is `400 invalid-filter`; a key or value holding U+0000 matches nothing, an empty page on every store); `GET /act` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature
-`verb-object-query`), or by composing a native query verb the platform exposes (e.g.
+`verb-object-query`; `query-select`, feature `verb-object-query-select`, returns only named properties), or by composing a native query verb the platform exposes (e.g.
 `feed:candidates`), so a timeline/outbox/search is one indexed query rather than a scan. On the PostgreSQL backend both the
 listing and that primitive are indexed SQL. See
 [Embed restactd in a Rust app → the query primitive](building-applications.md#the-query-primitive-collections).
@@ -1403,7 +1405,7 @@ is also wrong. On every other route, including a `:verb/<property>` route, the f
 
 **The rule.** Every write made with the scoping caller's authority anywhere in the call tree, including the composed calls
 and the asynchronous operation the request starts, whose target lies outside the scope is `403 forbidden`. The
-writes are `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, `delete`, `delete-at`, `remove-bytes`, `remove-bytes-at`, `set-bytes`, `set-bytes-at`, `set-subject` and `set-subject-at`, object
+writes are `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`, `remove`, `remove-at`, `delete`, `delete-at`, `remove-bytes`, `remove-bytes-at`, `set-bytes`, `set-bytes-at`, `set-subject` and `set-subject-at`, object
 creation, `event.publish` (its target is the topic) and the request's own data-plane write. The target of a `shared` property
 is the object it is declared on. The answer is decided from the path before any stored state at the target is read, so it is
 the same whether or not the object exists, and it carries the fixed detail "outside this request's write scope". The
@@ -1594,7 +1596,7 @@ that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`), and a ve
 carries any `If-Match` or `If-None-Match`, well-formed or not. The verb does not run and no idempotency record
 is written. The authentication, delegation and anonymous-mutation checks answer first, so a caller they
 refuse gets their `401` or `403`. To guard such a write, put a version field in the body, or use `set-at-if`
-from a verb. A read that a verb serves, `GET` on an accessor-served object (`:get`, `:list`) or
+or `update-at-if` from a verb. A read that a verb serves, `GET` on an accessor-served object (`:get`, `:list`) or
 `GET /act/<obj>:<function>`, carries a weak `ETag` over its output (`W/"…"`) and evaluates both headers against
 it, after the verb's own policy has allowed the call. An `If-None-Match` that names the tag, with or without
 `W/`, alone or in a list, or `*`, answers `304`. `If-Match` compares strongly, so any list of tags is `412`,

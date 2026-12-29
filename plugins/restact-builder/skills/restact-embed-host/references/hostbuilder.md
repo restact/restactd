@@ -86,7 +86,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
   binary; route `<path>:get`) and the values of a listing with a `filter` or `readMask` (same route; a refused object shows no
   values, or is left out of a filtered page; a binary object is judged by its members) and the events of a stream (`Scope::under` only; per subscriber, live and replayed; `name()` is the event's name, `route()` the object's path; a refused, failed or late one is left out with no `gap`), as `fn(&SiteResult) -> bool` or `Result<bool, E>`. `Skip::Actions`, `Skip::Responses`, `Skip::Objects`, `Skip::Errors`, `Skip::Listings` and `Skip::Events`
   in `Hook::skip` are optional.
-- A refused, failed or late action answer drops the held writes and frees the `Idempotency-Key`. For an action that is not an HTTP verb, a finished child's writes, published events, outbound calls and native host changes stay, and at the `conditional` level so do writes to other objects and any `set-at-if`, with the hooks they fired.
+- A refused, failed or late action answer drops the held writes and frees the `Idempotency-Key`. For an action that is not an HTTP verb, a finished child's writes, published events, outbound calls and native host changes stay, and at the `conditional` level so do writes to other objects and any `set-at-if` or `update-at-if`, with the hooks they fired.
 - `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`, alone or with an unquoted `charset=utf-8`; it may `read` one member once, replace the
   input and set `max_bytes`; `None` refuses. Over `:get`, a plain read of stored data is refused and a listing withholds the values.
 - Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms; so does one listing page, which then ends early with a `nextPageToken`, and one event); oversize prepared input = `413`.
@@ -97,7 +97,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, remove_at, delete_at, remove_bytes_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, update_at/update_at_if and their update_value_* forms, remove_at, delete_at, remove_bytes_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
@@ -132,6 +132,7 @@ or slow upstream service, return `unavailable` (503).
 | `delete()` / `delete_at(path)` | delete `this` / another object, authorized as a data-plane `DELETE` (a verb never removes a verb under strict binding) |
 | `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only |
 | `remove(name)` / `remove_at(path, name)` | remove a property of `this` / another object (authorized as the matching write) |
+| `update_at(path, name, value)` / `update_at_if(path, name, value, expected: Option<&str>, compare: Option<&str>)` | write only if an object is stored, and compare a property first (`compare` defaults to `name`); `update_value_at`/`update_value_at_if` carry `serde_json::Value` |
 | `get_bytes(path) -> Result<Option<(String, Vec<u8>)>, InvocationError>` | read a binary object value `(content_type, bytes)`; `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query; the prefix is empty or ends in `/` and could begin an object path, any other fails with `invalid-input`; ordering by a property whose read access depends on the row examines the whole prefix and fails `unsupported-feature` past 10,000 rows |
 | `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |
