@@ -1953,7 +1953,7 @@ async fn continue_operation(
         let hop = st.claim_limiter.finish().await;
         let r = route.clone();
         if let Err(join) = hop_holding(hop, move || settle_unstarted(&st, &id, &r, stored)).await {
-            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "settling an operation that did not start failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(&route), "settling an operation that did not start failed: {join}");
         }
         return;
     };
