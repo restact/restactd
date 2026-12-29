@@ -2544,7 +2544,7 @@ impl ExecCtx {
                 }
                 Ok((next, ended, seen))
             })
-            .unwrap_or_else(|| Err(PageTokenError::Unready(REDECLARED_DETAIL)))?;
+            .unwrap_or(Err(PageTokenError::Unready(REDECLARED_DETAIL)))?;
             last_seen = seen.or(last_seen);
             if ended || next.is_none() {
                 break;
@@ -2833,7 +2833,7 @@ impl ExecCtx {
                     }
                     Ok((later, held))
                 })
-                .unwrap_or_else(|| Err(PageTokenError::Unready(REDECLARED_DETAIL)))?;
+                .unwrap_or(Err(PageTokenError::Unready(REDECLARED_DETAIL)))?;
                 rest = later;
                 for mut row in staged.drain(..) {
                     let side = |of: &RowPlace| cmp(row.place(), (of.0, &of.1, &of.2));
