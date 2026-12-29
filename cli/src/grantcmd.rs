@@ -187,7 +187,7 @@ impl GrantView {
         }
     }
 
-    /// From the host's grant object.
+    /// From the host's grant object. A client grant carries the client's label in `actor`.
     fn from_wire(v: &Value, context: Option<String>) -> Option<GrantView> {
         let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         let actor = v.get("actor")?;
@@ -200,7 +200,7 @@ impl GrantView {
             actor: who.unwrap_or("-").to_string(),
             read_only: v.get("read_only").and_then(Value::as_bool).unwrap_or(true),
             expires_at: v.get("expires_at").and_then(Value::as_u64)?,
-            label: text("label"),
+            label: text("label").or_else(|| actor.get("label").and_then(Value::as_str).map(str::to_string)),
             last_used_at: v.get("last_used_at").and_then(Value::as_u64),
             context,
         })
