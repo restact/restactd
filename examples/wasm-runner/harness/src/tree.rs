@@ -145,6 +145,7 @@ impl Ledger {
 
     /// Start a limited call: move at most `fuel` into a pool of its own. Whether it got all of `fuel`.
     pub fn open_call(&mut self, fuel: u64) -> bool {
+        assert_eq!(self.mode, Mode::Tree, "limited calls are modelled for the shared ledger only");
         let got = (*self.current()).min(fuel);
         *self.current() -= got;
         self.pools.push(got);
@@ -324,9 +325,15 @@ impl Tree {
         let header = RunHeader { expected_sha256: sha, ..RunHeader::new(&route.envelope.artifact, grant, route.memory) };
         let mut reply = Pair::get().run(&header, &route.envelope.artifact, input, self.doubles(frame));
         if let Err(e) = &mut reply.result {
-            if e.code == "call-limit" && self.ledger().answered_call_limit(frame) {
-                e.code = "cpu-budget".into();
-                e.message = "a call of this verb used up its fuel limit".into();
+            // The runner does not mint `call-limit`, so the host refuses one the verb made up (H7).
+            if e.code == "call-limit" {
+                if self.ledger().answered_call_limit(frame) {
+                    e.code = "cpu-budget".into();
+                    e.message = "a call of this verb used up its fuel limit".into();
+                } else {
+                    e.message = crate::frame::forged_sentence("call-limit", &e.message);
+                    e.code = "invalid-input".into();
+                }
             }
         }
         reply
@@ -342,11 +349,12 @@ impl Tree {
             .with_settle(move |left| b.ledger().settle(frame, left))
     }
 
-    fn checked(&self, verb: &str) -> Result<Route, Failure> {
+    fn granted(&self) -> Result<(), Failure> {
         if self.withheld {
-            return Err(forbidden());
+            Err(forbidden())
+        } else {
+            Ok(())
         }
-        self.routes.0.get(verb).cloned().ok_or_else(|| ("not-found".to_string(), format!("no route {verb}")))
     }
 
     fn answer(reply: crate::engine::Reply) -> Result<Vec<u8>, Failure> {
@@ -364,7 +372,7 @@ impl Tree {
         lent: u64,
     ) -> (Result<Vec<u8>, Failure>, u64) {
         let loan = self.ledger().lend(caller, lent);
-        let reply = self.checked(verb).and_then(|_| {
+        let reply = self.granted().and_then(|()| {
             if (limits.fuel, limits.wall_ms) == (None, None) || limits.fuel == Some(0) || limits.wall_ms == Some(0) {
                 return Err(("invalid-input".into(), "a limited call needs a fuel or a time limit, each above zero".into()));
             }
@@ -388,7 +396,7 @@ impl Tree {
     /// `fuel.compose` from `caller`, which has `lent` to spend on the child: H18 step 3.
     pub fn fuel_compose(&self, caller: FrameId, verb: &str, input: &[u8], lent: u64) -> (Result<Vec<u8>, Failure>, u64) {
         let loan = self.ledger().lend(caller, lent);
-        let reply = self.checked(verb).and_then(|_| self.run_frame(verb, input).and_then(Self::answer));
+        let reply = self.granted().and_then(|()| self.run_frame(verb, input).and_then(Self::answer));
         let back = self.ledger().reclaim(caller, loan);
         (reply, back)
     }

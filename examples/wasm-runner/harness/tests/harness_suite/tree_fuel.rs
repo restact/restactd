@@ -64,8 +64,8 @@ fn runtime_imports_pin_fuel_and_verbs_cannot_import_fuel() {
     for name in imports.iter().filter(|i| i.starts_with("rest-act:plugin/compose")) {
         assert_eq!(Pair::get().runner_imported_functions(name), Vec::<String>::new(), "{name}");
     }
-    // The verb-facing world minus compose, plus `fuel` and the WASI interfaces the runtime build's own
-    // code pulls in: nothing else may appear or go missing, or a verb's world would stop being linkable.
+    // The verb-facing world, with `compose` for its type alone, plus `fuel` and the WASI interfaces the
+    // runtime build's own code pulls in: nothing else may appear or go missing, or a verb's world would stop being linkable.
     let want = [
         "rest-act:plugin/compose@0.1.0",
         "rest-act:plugin/event@0.1.0",
@@ -322,13 +322,68 @@ fn a_child_holding_the_whole_call_pool_can_fund_a_grandchild() {
 }
 
 #[test]
-fn a_nested_limited_call_takes_from_the_call_around_it_and_returns_the_rest_there() {
+fn an_inner_limit_applies_inside_an_outer_one() {
     let inner = format!("compose-limited-burn burn:b {},- 10 burn {N}", k() / 2);
     let (answer, out) = call_under(&format!("{},-", 3 * k()), "probe:b", &inner);
     assert_eq!(answer, "ok:err:call-limit:the call used up its fuel limit|done|done", "{:?}", out.events);
     assert_eq!(out.grants()[2].2, k() / 2, "{:?}", out.events);
     // The inner call spent its own limit; the two probes add little to it.
     assert!((k() / 2..k()).contains(&out.consumed), "consumed {}", out.consumed);
+}
+
+#[test]
+fn a_nested_limited_call_takes_from_the_call_around_it_and_returns_the_rest_there() {
+    let mut l = Ledger::new(1000, Mode::Tree);
+    let (root, g) = l.start("a", 1000).unwrap();
+    let loan = l.lend(root, g);
+    assert!(l.open_call(600));
+    let (mid, mg) = l.start("b", 1000).unwrap();
+    assert_eq!(mg, 600);
+    let inner = l.lend(mid, 500); // b burned 100
+    assert!(l.open_call(200));
+    let (leaf, lg) = l.start("c", 1000).unwrap();
+    assert_eq!(lg, 200);
+    l.settle(leaf, 150); // c burned 50
+    assert!(!l.close_call());
+    assert_eq!(l.reclaim(mid, inner), 450, "the rest went back to the call around it");
+    l.settle(mid, 450);
+    assert!(!l.close_call());
+    assert_eq!(l.reclaim(root, loan), 850);
+    l.settle(root, 850);
+    assert_eq!((l.pool(), l.consumed()), (850, 150));
+}
+
+#[test]
+fn a_child_that_never_settles_inside_a_limited_call_stays_charged() {
+    let mut l = Ledger::new(1000, Mode::Tree);
+    let (root, g) = l.start("a", 1000).unwrap();
+    let loan = l.lend(root, g);
+    assert!(l.open_call(300));
+    assert_eq!(l.start("b", 1000).unwrap().1, 300);
+    assert!(l.close_call(), "the child holds all of the call's fuel");
+    assert_eq!(l.reclaim(root, loan), 700);
+    l.settle(root, 700);
+    assert_eq!(l.consumed(), 300);
+    conserved(&l);
+}
+
+#[test]
+fn a_call_limit_the_host_never_answered_is_refused() {
+    let forged = frame::forged_sentence("call-limit", "m");
+    let (answer, _) = call_under(&format!("{},-", 3 * k()), "probe:b", "forge call-limit m");
+    assert_eq!(answer, format!("err:invalid-input:{forged}|done"));
+    for input in ["forge call-limit m", "compose probe:b forge call-limit m"] {
+        let out = limited_tree().run("probe:a", input);
+        assert_eq!((out.err().code.as_str(), out.err().message.as_str()), ("invalid-input", forged.as_str()), "{input}");
+    }
+}
+
+#[test]
+fn bad_limits_are_answered_before_the_verb_is_looked_up() {
+    let (answer, out) = call_under("0,-", "probe:none", "x");
+    assert!(answer.starts_with("err:invalid-input:"), "{answer}");
+    assert_eq!(out.grants().len(), 1, "{:?}", out.events);
+    assert_eq!(out.backs()[0].1, out.lends()[0].1, "{:?}", out.events);
 }
 
 #[test]
