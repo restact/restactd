@@ -35,7 +35,7 @@ pub(super) fn principal(sub: &str) -> Principal {
 }
 
 /// One command per input line, one result line per command: `hold <gate>`, `get n`, `set n v`, `getat p n`,
-/// `setat p n v`, `updateat p n v`, `remove n`.
+/// `setat p n v`, `updateat p n v`, `remove n`, `delete`.
 pub(super) fn script() -> NativeHandler {
     Arc::new(|ctx: &mut NativeCtx| {
         let input = String::from_utf8_lossy(ctx.input()).to_string();
@@ -55,6 +55,7 @@ pub(super) fn script() -> NativeHandler {
                 "get" => shown(ctx.get(w[1])),
                 "set" => done(ctx.set(w[1], w[2])),
                 "remove" => done(ctx.remove(w[1])),
+                "delete" => done(ctx.delete()),
                 "getat" => shown(ctx.get_at(w[1], w[2])),
                 "setat" => done(ctx.set_at(w[1], w[2], w[3])),
                 "updateat" => done(ctx.update_at(w[1], w[2], w[3])),

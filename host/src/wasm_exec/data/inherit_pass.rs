@@ -559,6 +559,8 @@ impl ExecCtx {
                     kept.and_then(|record| super::memoised_naming(record, principal))
                         .unwrap_or_else(|| Rc::new(crate::policy::naming(principal, attrs.iter())))
                 };
+                #[cfg(test)]
+                inherit_test_hooks::reached(inherit_test_hooks::Point::HolderVerdict, &ancestor, rule.name());
                 if *own == Some(Some(false))
                     || !self.holder_admits(&ancestor, owner, named.get_or_init(name_all), rule, principal)
                 {

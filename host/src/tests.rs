@@ -354,6 +354,8 @@ mod running_read_rules_case_tests;
 #[cfg(test)]
 mod running_read_rules_change_tests;
 #[cfg(test)]
+mod running_read_rules_moment_tests;
+#[cfg(test)]
 mod running_read_rules_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]

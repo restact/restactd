@@ -19,7 +19,7 @@ const PUBLIC: &[&str] = &["public"];
 const POOL: &str = "pool";
 const POOLED: &str = "fixture-pool-6";
 
-fn prop(name: &str, scope: &str, read: &[&str], write: &[&str]) -> PropertyDefRecord {
+pub(super) fn prop(name: &str, scope: &str, read: &[&str], write: &[&str]) -> PropertyDefRecord {
     let strings = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     PropertyDefRecord {
         name: name.to_string(),

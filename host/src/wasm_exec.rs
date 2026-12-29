@@ -106,6 +106,8 @@ pub use types::*;
 // CAS discipline directly over `ExecCtx::write_host_row` (it only ever holds
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
+#[cfg(test)]
+pub(crate) use data::inherit_test_hooks;
 use data::store_fault;
 pub(crate) use data::store_fault_answer;
 pub(crate) use data::store_fault_def_key;
@@ -4231,6 +4233,8 @@ impl HostState {
             }
             // The call removed its own value: what shows in its place is resolved again.
             if d.wrote_instance.contains(&name) && !d.instance_attrs.contains_key(&name) && !d.deleted {
+                #[cfg(test)]
+                data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &d.object_path, &name);
                 self.forget_inherited();
                 return Ok(self.copy_value(&name)?.0);
             }
