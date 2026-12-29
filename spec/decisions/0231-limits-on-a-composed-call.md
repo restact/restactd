@@ -37,7 +37,9 @@ cannot lower them.
   raise it (ADR-0147). When a verb returns it, the host puts `cpu-budget` or `timeout` in its place at that verb's
   boundary, by the limit it last answered to that verb, so it reaches no other verb and no client.
 - **D7. Accounting.** The account is charged what ran, plus the fuel a verb ended by time had been granted, as for
-  every timeout. That charge does not reduce the caller's pool.
+  every timeout. That charge does not reduce the caller's pool. A host that runs the verb in the wasm-runner gets no
+  reading from a verb it stops, so there the whole grant stays charged to the tree; a caller that sets `fuel` too
+  loses at most that.
 - **D8. Effects.** What the called verbs committed stays. Their held writes are dropped. A lifecycle hook of such a
   write runs within the call's deadline and on its registrant's fuel (ADR-0035).
 - **D9. One implementation.** A tree runs on one thread, in the server or in one worker, so both executor backends
