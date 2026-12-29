@@ -759,6 +759,18 @@ fn binding_gate_governs(binding: crate::policy::ObjectBinding, route: &str) -> b
     binding.is_coupled() && !crate::wasm_exec::split_route(route).0.is_empty()
 }
 
+/// Whether the binding gate would let a verb write at `route` through, for a place that does not answer with it: it
+/// records no `restact.policy` span.
+fn binding_gate_admits(
+    binding: crate::policy::ObjectBinding,
+    exec: &dyn crate::executors::Executor,
+    principal: &Principal,
+    route: &str,
+) -> bool {
+    !binding_gate_governs(binding, route)
+        || matches!(object_binding_gate_decide(exec, principal, route, true), GateDecision::Proceed)
+}
+
 /// What `strict` answers for a verb on an absent object.
 fn absent_object_refusal(obj: &str) -> (StatusCode, &'static str, String) {
     (
@@ -1881,7 +1893,17 @@ async fn upload_module_inner(
             }
         };
         // As slow as the service an embedder asks, so it too runs before any lock.
-        let asked = if skip { None } else { ask_embedder(&*exec, &who, &verb, &opts, &verify_param, &secrets) };
+        // Not for a caller one of the two gates below refuses: how long the lookup takes would tell them whether a verb
+        // is there.
+        let refused = || {
+            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, deleg.is_some(), &verb).is_some()
+                || !binding_gate_admits(binding, &*exec, &who, &verb)
+        };
+        let asked = if skip || secrets.embedder.is_none() || refused() {
+            None
+        } else {
+            ask_embedder(&*exec, &who, &verb, &opts, &verify_param, &secrets)
+        };
         let run = || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
@@ -2554,11 +2576,7 @@ pub(crate) fn may_replace_code_in(
         }
         state.exec.verb_info(route).is_some()
             && code_write_refusal(state, &policy, principal, route, "replace its code").is_none()
-            && (!binding_gate_governs(state.object_binding, route)
-                || matches!(
-                    object_binding_gate_decide(state.exec.as_ref(), principal, route, true),
-                    GateDecision::Proceed
-                ))
+            && binding_gate_admits(state.object_binding, state.exec.as_ref(), principal, route)
     };
     if !admitted() {
         return false;
