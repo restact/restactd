@@ -533,22 +533,16 @@ never finalizes.
 The `metrics` signal uses `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or the base URL, just like
 traces and logs.
 
-- HTTP metrics follow the OpenTelemetry semantic conventions (`http.server.request.duration`,
-  `http.server.active_requests`).
-- Verb execution reports `restact.invoke.duration`, `restact.invoke.fuel` and
-  `restact.invoke.inflight`. Process isolation also reports `restact.worker.spawn.duration`.
-- `restact.store.op.duration` measures store latency.
-- Track event delivery with `restact.events.subscribers`, `.published` and `.dropped`.
+The instruments, with their types, units and labels, are listed in
+[Observability](operate/observability.md#metrics) and, as a machine-readable file, in
+[`metrics.json`](operate/metrics.json).
+
+- HTTP metrics follow the OpenTelemetry semantic conventions.
 - `restact.schedule.fired` counts schedule **ticks** only. It excludes subscription deliveries.
-- `restact.verb.lifecycle` tracks verb management operations, including uploads and rollbacks.
-- Egress and LLM calls report `restact.egress.calls`/`.duration`/`.bytes` and
-  `restact.llm.calls`/`.tokens`. These metrics omit connector IDs and model names because
-  callers can supply an unlimited number of distinct values.
+- Egress and model metrics omit connector IDs and model names because callers can supply an
+  unlimited number of distinct values.
 - `restact.auth.decisions` excludes anonymous requests. `restact.policy.decisions` counts each
   authorization decision, including those on the data plane.
-- `restact.guest.log.dropped` reports the reason only and never includes a route.
-- Blob reclamation reports `restact.store.blob.reclaimed` and `.reclaimed_bytes` by backend
-  and reclaim path.
 
 The three instruments that carry a verb route label are invocation duration, invocation
 fuel and `restact.verb.lifecycle`. Each instrument has a **cardinality limit of 500 attribute *sets***.

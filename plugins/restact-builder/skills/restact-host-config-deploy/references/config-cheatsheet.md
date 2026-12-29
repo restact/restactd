@@ -166,7 +166,7 @@ schedule/lifecycle/egress/LLM/auth/policy/guest-log-drop instruments; three of t
 duration+fuel, verb lifecycle) carry a route label bounded by a 500-attribute-**set** cardinality
 limit (not 500 routes — a legitimate host can fold well under that in ordinary traffic), folding
 past-limit points into one `otel.metric.overflow=true` series with no route, permanent until
-restart. No metric carries `enduser.id`, a concrete object path, a connector id, or a model name. Histogram units/buckets: `http.server.request.duration` `s`, 0.005 to 10; `restact.invoke.duration`/`restact.worker.spawn.duration`/`restact.egress.duration` `s`, 0.001 to 60; `restact.store.op.duration` `s`, 0.0001 to 60; `restact.invoke.fuel` `{fuel}`, 1e3 to 1e11. Span-derived rates (collector `spanmetrics`) undercount by the sampling ratio below 1.0 — use the metrics for rates.
+restart. No metric carries `enduser.id`, a concrete object path, a connector id, or a model name. The restactd repository lists every metric with its type, unit and labels in `docs/operate/metrics.json`. Histogram units/buckets: `http.server.request.duration` `s`, 0.005 to 10; `restact.invoke.duration`/`restact.worker.spawn.duration`/`restact.egress.duration` `s`, 0.001 to 60; `restact.store.op.duration` `s`, 0.0001 to 60; `restact.invoke.fuel` `{fuel}`, 1e3 to 1e11. Span-derived rates (collector `spanmetrics`) undercount by the sampling ratio below 1.0 — use the metrics for rates.
 **Inbound `traceparent` adoption** (D7/D8). The host considers the header on custom routes,
 `GET /act`, the data plane and the verb/management branch. Management routes, sub-token
 minting and MCP ignore it. The host silently ignores malformed headers.

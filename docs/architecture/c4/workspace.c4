@@ -305,6 +305,7 @@ model {
     restactd.host.http_verb -> restactd.host.request "uses" #Minor
     restactd.host.http_verb -> restactd.host.secrets "uses" #Minor
     restactd.host.http_verb -> restactd.host.sync "uses" #Minor
+    restactd.host.http_verb -> restactd.host.telemetry "uses" #Minor
     restactd.host.http_verb -> restactd.host.wasm_exec "uses"
     restactd.host.http_verb -> restactd.host.webhook_replay "uses" #Minor
     restactd.host.http_verb -> restactd.host.write_rules "uses" #Minor
@@ -488,6 +489,7 @@ model {
     restactd.host.sub_tokens -> restactd.host.http_util "uses" #Minor
     restactd.host.telemetry -> restactd.host.auth "uses" #Minor
     restactd.host.telemetry -> restactd.host.egress "uses" #Minor
+    restactd.host.telemetry -> restactd.host.http_verb "uses" #Minor
     restactd.host.telemetry -> restactd.host.wasm_exec "uses"
     restactd.host.unread_body -> restactd.host.lib "uses" #Minor
     restactd.host.verb_schema -> restactd.host.canonical_json "uses" #Minor
@@ -811,6 +813,7 @@ views {
         exclude restactd.host.frames -> restactd.host.process_exec
         exclude restactd.host.frames -> restactd.host.site_checks
         exclude restactd.host.http_verb -> restactd.host.secrets
+        exclude restactd.host.http_verb -> restactd.host.telemetry
         exclude restactd.host.management -> restactd.host.executors
         exclude restactd.host.management -> restactd.host.http_verb
         exclude restactd.host.management -> restactd.host.policy
@@ -839,6 +842,7 @@ views {
         exclude restactd.host.store -> restactd.host.wasm_exec
         exclude restactd.host.telemetry -> restactd.host.auth
         exclude restactd.host.telemetry -> restactd.host.egress
+        exclude restactd.host.telemetry -> restactd.host.http_verb
         exclude restactd.host.wasm_exec -> restactd.host.frames
         autoLayout LeftRight
     }
