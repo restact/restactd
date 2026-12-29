@@ -435,14 +435,14 @@ pub const INVALID_COMPONENT_LEAD: &str = "not a valid WebAssembly component: ";
 /// Cap, in characters, on the whole `invalid-component` problem `detail` (lead included).
 pub const INVALID_COMPONENT_DETAIL_CAP: usize = 512;
 
-/// Text an upload controls, made safe to quote in a problem detail or a log line: invisible
-/// formatting characters (bidi controls, zero-width characters, tags) are dropped, control
+/// Text an upload controls, made safe to quote in a problem detail or a log line: the characters
+/// a reader would not see (`invisible.rs`) are dropped, control
 /// characters and the line and paragraph separators become a space, runs of spaces collapse,
 /// and the result is cut on a character boundary with an ellipsis to at most `budget` chars.
 pub(crate) fn clean_untrusted_text(raw: &str, budget: usize) -> String {
     let mut text = String::new();
-    for c in raw.chars() {
-        if crate::auth::is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F) {
+    for (c, unseen) in crate::invisible::with_unseen(raw) {
+        if unseen {
             continue;
         }
         let c = if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c };
@@ -1127,12 +1127,21 @@ mod tests {
         for c in shown.chars() {
             let cp = c as u32;
             let bad = c.is_control()
-                || crate::auth::is_format_char(c)
+                || crate::invisible::is_format_char(c)
                 || matches!(cp, 0x2060..=0x206F | 0xE0000..=0xE007F | 0x2028 | 0x2029);
             assert!(!bad, "U+{cp:04X} survived: {shown:?}");
         }
         assert!(shown.contains("EVIL") && shown.contains("url="), "the name must stay readable: {shown:?}");
         assert!(shown.starts_with("disallowed import: "), "{shown:?}");
+    }
+
+    #[test]
+    fn disallowed_import_display_drops_characters_drawn_as_nothing() {
+        let name = "im\u{3164}po\u{34f}rt\u{2800}\u{fe0f}\u{2065} \u{2764}\u{fe0f}";
+        assert_eq!(
+            DeployError::DisallowedImport(name.to_string()).to_string(),
+            "disallowed import: import \u{2764}\u{fe0f}"
+        );
     }
 
     #[test]

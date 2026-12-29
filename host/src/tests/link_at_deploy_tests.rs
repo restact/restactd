@@ -524,7 +524,7 @@ fn assert_detail_is_clean(body: &Value, ctx: &str) {
     for c in detail.chars() {
         let cp = c as u32;
         let bad = c.is_control()
-            || crate::auth::is_format_char(c)
+            || crate::invisible::is_format_char(c)
             || matches!(cp, 0x2060..=0x206F | 0xE0000..=0xE007F | 0x2028 | 0x2029);
         assert!(!bad, "{ctx}: U+{cp:04X} survived in {detail:?}");
     }

@@ -19,6 +19,7 @@ sources:
   - path: host/src/civil.rs
   - path: host/src/registrations.rs
   - path: host/src/egress.rs
+  - path: host/src/invisible.rs
   - path: host/src/secret_lookup.rs
   - path: host/src/ureq_tls.rs
   - path: host/src/events.rs
@@ -88,6 +89,7 @@ per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of 
 - `registrations.rs` — `/act/schedules` and `/act/subscriptions` plus their firing loops, which claim a firing and hand it to a shared pool (one in flight per owner, four host-wide, round-robin between owners). Every registration store write (create, delete, a schedule's claim, a firing's outcome, and a subscription's claim on PostgreSQL) and every registration read (a create's execute and topic checks, the list and item `GET` reads, a delivery's read gate, a firing's grant and quota reads) runs on the blocking pool, not on a runtime worker; the covered reads hold a read permit (ADR-0175). A create records the owner of its target's definition (`target_owner`, never in the representation) so a firing's lent authority reaches only that owner and the registrant (ADR-0197). A create or delete first takes a per-principal write slot (`principal_inflight.rs`) and is refused `429` at once when the caller is at its cap; firings and claims take none. A firing whose registrant is refused is not run: it is recorded `error` `unavailable`, with no metric and no charge. The live registry is a published snapshot: the loops, the list and item reads, a delete's lookup and a firing's presence check clone it under a lock held only for the clone and read without one, and every writer holds one node-local writer mutex from before its store I/O until it publishes the next map, so no runtime worker waits on a registry write. An operator reset runs its wipe under that mutex (`RegState::wipe_under_writer`, ADR-0047): a wipe that fails leaves the live registry holding what the store still holds, or what it held when the store cannot be read (each firing still checks its row), and a create checked before the reset answers the reset's `503`.
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094).
   It reads the connector with `Executor::object_get_for_use`, which also names each member with a value the caller may not read (stored, inherited or the declared default), so such a member refuses the call and only one with no value counts as absent; `llm.rs` and `budget.rs` do the same.
+  Its log escapers `escape_field` and `escape_for_audit` serve the whole host; `invisible.rs` is the one table of characters a reader would not see, with an identical copy in the client crate.
 
 - `secret_lookup.rs` — how every use of a secret gets its value (ADR-0087): the mediated call, `llm`, the deploy-time verify check
   (`http_verb/verify_deploy.rs`, ADR-0161 D22) and a webhook delivery (`http_verb/webhook/verify.rs`, D17). `SecretSource` is the server's own

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use super::{CheckFn, Hook, PrepareFn, Registered, Registration, Scope, SiteKind, Skip};
 use crate::frames::site::{scopes_fit, CoveredScope, HookType, ScopeKind, SCOPES_HEAD_CAP};
+use crate::invisible::{is_format_char, is_undrawn};
 use crate::registry::{join_verb_alias, split_segments};
 use crate::wasm_exec::{
     is_addressable_object_path, is_verb_name, split_route, without_leading_slash, MAX_OBJECT_PATH_BYTES,
@@ -115,7 +116,7 @@ impl Registration {
         let scope = if self.scope.subtree { "under" } else { "route" };
         let at = crate::failure::log_safe(&self.scope.at);
         // The refusal of an invisible character has to show which one it is and where.
-        let shown = |c: char| if is_invisible(c) { c.escape_unicode().to_string() } else { c.to_string() };
+        let shown = |c: char| if is_invisible(c) { format!("\\u{{{:04x}}}", c as u32) } else { c.to_string() };
         (hook, format!("{scope} \"{}\"", at.chars().map(shown).collect::<String>()))
     }
 }
@@ -355,16 +356,8 @@ fn address(scope: &Scope) -> Result<(Vec<String>, Option<String>), &'static str>
     Ok((path, Some(verb.to_string())))
 }
 
-/// Whether Unicode 17.0 says to draw `c` as nothing (`Default_Ignorable_Code_Point`), apart from the format characters,
-/// which `is_format_char` has, and the variation selectors, which ordinary emoji hold.
-fn is_undrawn(c: char) -> bool {
-    matches!(c as u32,
-        0x034F | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x2065 | 0x3164 | 0xFFA0 | 0xFFF0..=0xFFF8
-        | 0xE0000 | 0xE0002..=0xE001F | 0xE0080..=0xE00FF | 0xE01F0..=0xE0FFF)
-}
-
 fn is_invisible(c: char) -> bool {
-    crate::auth::is_format_char(c) || is_undrawn(c) || (c.is_whitespace() && c != ' ')
+    is_format_char(c) || is_undrawn(c) || (c.is_whitespace() && c != ' ')
 }
 
 fn segments(path: &str) -> Result<Vec<String>, &'static str> {
