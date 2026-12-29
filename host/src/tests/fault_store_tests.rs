@@ -156,7 +156,6 @@ pub(crate) struct FaultStore {
     route_scans: AtomicUsize,
     deployment_reads: AtomicUsize,
     declaration_visits: AtomicUsize,
-    fail_declarations: std::sync::atomic::AtomicBool,
     park_routes: Mutex<Option<Arc<Park>>>,
     fail_deployment_reads: Mutex<HashSet<String>>,
     /// Every `get_attrs` path in call order, faulted reads included.
@@ -240,7 +239,6 @@ impl FaultStore {
             route_scans: AtomicUsize::new(0),
             deployment_reads: AtomicUsize::new(0),
             declaration_visits: AtomicUsize::new(0),
-            fail_declarations: std::sync::atomic::AtomicBool::new(false),
             park_routes: Mutex::new(None),
             fail_deployment_reads: Mutex::new(HashSet::new()),
             get_log: Mutex::new(Vec::new()),
@@ -281,10 +279,6 @@ impl FaultStore {
     /// How many `visit_declarations` calls reached this store.
     pub(crate) fn declaration_visits(&self) -> usize {
         self.declaration_visits.load(Ordering::SeqCst)
-    }
-    /// Every `visit_declarations` call now returns `Err` (counted by `injected()`), until `heal`.
-    pub(crate) fn fail_declarations(&self) {
-        self.fail_declarations.store(true, Ordering::SeqCst);
     }
     /// Arm (restact#1197): the NEXT `deployment_routes` call parks until the handle is released (30 s backstop).
     pub(crate) fn park_next_deployment_routes(&self) -> Arc<Park> {
@@ -514,7 +508,6 @@ impl FaultStore {
         self.fail_delete_registration.store(false, Ordering::SeqCst);
         self.fail_registrations.store(false, Ordering::SeqCst);
         self.fail_routes.store(false, Ordering::SeqCst);
-        self.fail_declarations.store(false, Ordering::SeqCst);
         self.fail_deployments.store(false, Ordering::SeqCst);
         self.fail_wipe.store(false, Ordering::SeqCst);
         self.fail_probe.store(false, Ordering::SeqCst);
@@ -845,7 +838,7 @@ impl Store for FaultStore {
         self.declaration_visits.fetch_add(1, Ordering::SeqCst);
         // PostgreSQL has its own override, which reads past the methods faulted here, so their faults are asked too.
         let pg = self.inner.backend_tag() == "pg";
-        let faulted = self.fail_declarations.load(Ordering::SeqCst)
+        let faulted = (prefixes.is_empty() && self.fail_deployments.load(Ordering::SeqCst))
             || (pg
                 && (self.fail_routes.load(Ordering::SeqCst)
                     || self.fail_deployment_reads.lock().unwrap().iter().any(|r| {

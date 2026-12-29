@@ -7,12 +7,13 @@ use serde_json::{json, Value};
 
 use crate::tests::set_subject_tests::{self as guest, Fx};
 
-/// Says on the flag object named by the input that the call got here, and returns once the test lets it go on.
+/// Says on the flag object named by the input that the call got here, and returns once the test lets it go on. A
+/// composed call writes the flag, so the write is stored at its return at either level.
 const MEET: &str = r#"
 function invoke(i) {
   obj.set("own", "during");
   obj.set("kept", "during");
-  obj.setAt(i, "started", "1");
+  compose(i + ":run", "multi\nset started 1");
   while (String(obj.getAt(i, "go") || "") !== "1") {}
   return "met";
 }
@@ -30,15 +31,24 @@ async fn declare(fx: &Fx, name: &str, some: bool) {
     } else {
         json!([])
     };
+    // A closed declaration is not dropped while an object is stored, so it is opened first.
+    if !some {
+        let open = json!([{ "name": "own", "acl": acl }, { "name": "kept", "scope": "instance", "acl": acl }]);
+        put_props(fx, name, open).await;
+    }
+    put_props(fx, name, props).await;
+}
+
+async fn put_props(fx: &Fx, name: &str, props: Value) {
     let body = json!({ "dataProperties": props }).to_string();
     let path = format!("{}/{{id}}:keep/props", fx.root);
     let r = fx.call("PUT", &path, Some(&fx.alice), Some("application/json"), body.into_bytes()).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "[{name}] declare: {}", r.text);
 }
 
-async fn deploy(fx: &Fx, name: &str, verb: &str, src: &str) {
+async fn deploy(fx: &Fx, name: &str, verb: &str, more: &str, src: &str) {
     let q = format!(
-        "modules?verb={}/{{id}}:{verb}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000&fuel=50000000000",
+        "modules?verb={}/{{id}}:{verb}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000&fuel=50000000000{more}",
         fx.root
     );
     let r = fx.call("POST", &q, Some(&fx.alice), Some("text/javascript"), src.as_bytes().to_vec()).await;
@@ -55,11 +65,14 @@ async fn cells(atomic: bool) {
     let (Some(probe), Some(runner)) = (guest::have_probe(), guest::have_runner()) else { return };
     // A worker inherits the database URL and would open the database in place of the fixture's store.
     if std::env::var_os("RESTACT_DATABASE_URL").is_some() {
+        crate::tests::require_artifact::skip("process isolation with RESTACT_DATABASE_URL set");
         return;
     }
     let cfg = guest::Cfg { atomic, ..Default::default() };
-    for (name, fx) in guest::lanes(&probe, &runner, true, cfg).await {
-        deploy(&fx, &name, "keep", r#"function invoke(i){ return "ok"; }"#).await;
+    let lanes = guest::lanes(&probe, &runner, true, cfg).await;
+    assert!(!lanes.is_empty(), "the host binary that runs as the worker was not built");
+    for (name, fx) in lanes {
+        deploy(&fx, &name, "keep", "", r#"function invoke(i){ return "ok"; }"#).await;
         declare(&fx, &name, true).await;
         let object = fx.p("o");
         fx.seed(&object, &owner_only(), json!({ "x": "1" })).await;
@@ -74,12 +87,8 @@ async fn cells(atomic: bool) {
         assert_eq!(lines, ["ok", "ok"], "[{name}] removed before the call");
         assert_eq!(stored(&fx, &object), [said("two"), said("two"), None, said("one")], "[{name}] removed before");
 
-        // A buffering level shows no sign of having started until the call ends.
-        if atomic {
-            continue;
-        }
         declare(&fx, &name, true).await;
-        deploy(&fx, &name, "meet", MEET).await;
+        deploy(&fx, &name, "meet", "&calls=*:run", MEET).await;
         let (other, flag) = (fx.p("m"), fx.p("flag"));
         fx.seed(&other, &owner_only(), json!({ "x": "1" })).await;
         fx.seed(&flag, &owner_only(), json!({ "x": "1" })).await;

@@ -58,6 +58,11 @@ pub fn missing(class: Artifact, what: &str) {
     eprintln!("  (skip) {what} unavailable");
 }
 
+/// Notes on stderr why a test does nothing here. The caller returns afterwards.
+pub fn skip(why: &str) {
+    eprintln!("  (skip) {why}");
+}
+
 /// True for the variables cargo sets per package for a test or build-script process.
 fn is_per_package_var(k: &str) -> bool {
     k.starts_with("CARGO_PKG_")
