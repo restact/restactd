@@ -430,6 +430,32 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
     })
 }
 
+/// Whether `work` waited for a row `held` locks, and what it returned. The server says who waits, so a slow machine
+/// is not taken for a wait; the 60 s bound work stuck on anything else.
+pub(crate) async fn waited_on_held_rows<T>(
+    mut held: sqlx::Transaction<'_, sqlx::Postgres>,
+    work: tokio::task::JoinHandle<T>,
+) -> (bool, T) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut waited = false;
+    while !waited && !work.is_finished() && std::time::Instant::now() < deadline {
+        // A wait for a held row is one for its holder's transaction. Another test's wait for the table is not.
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' \
+             AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
+        )
+        .fetch_one(&mut *held)
+        .await
+        .expect("read the lock waits");
+        waited = waiting > 0;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let stuck = !waited && !work.is_finished();
+    held.rollback().await.expect("release the held rows");
+    assert!(!stuck, "the work neither finished nor waited for a held row in 60 s");
+    (waited, work.await.expect("the work held against the rows"))
+}
+
 /// Reserve, and make the thread's scope, `nodes` backends plus `lockers` raw connections.
 pub(crate) fn scope_for(nodes: u32, lockers: u32) -> Scope {
     scope(reserve(nodes * POOLS_WEIGHT + lockers))
