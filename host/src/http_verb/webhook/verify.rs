@@ -9,6 +9,7 @@ use super::keys::{KeyCache, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
 use super::schemes::{self, Parsed, Reason, Scheme};
 use crate::quota::QuotaClock;
 use crate::sync::LockExt;
+use crate::telemetry::instruments;
 use crate::webhook_replay::{FullScope, ReplayId, Retention, HOST_CAP_VAR, OWNER_CAP_VAR};
 use axum::body::Bytes;
 use axum::http::StatusCode;
@@ -384,6 +385,30 @@ pub(crate) const DELIVERIES_COUNTER: &str = concat!("restact", ".webhook.deliver
 /// Audit lines of steps 1 to 4 that the limiter withheld.
 pub(crate) const AUDIT_DROPPED_COUNTER: &str = concat!("restact", ".webhook.audit.dropped");
 
+/// Every `outcome` the counter records.
+pub(crate) const OUTCOMES: &[&str] = &["accepted", "refused", "released", "unknown"];
+/// Every `reason` the counter records: `none`, or one of the draft's audit reasons.
+pub(crate) const REASONS: &[&str] = &[
+    "none",
+    "too-large",
+    "wrong-route",
+    "missing-header",
+    "malformed-header",
+    "stale-timestamp",
+    "future-timestamp",
+    "mismatch",
+    "not-bound",
+    "secret-denied",
+    "secret-unavailable",
+    "key-too-short",
+    "owner-changed",
+    "replay",
+    "in-flight",
+    "guard-full",
+    "quota",
+    "rate-limited",
+];
+
 pub(crate) fn delivery_labels(scheme: &str, outcome: &str, reason: &str) -> [(&'static str, String); 3] {
     [("scheme", scheme.to_string()), ("outcome", outcome.to_string()), ("reason", reason.to_string())]
 }
@@ -415,7 +440,11 @@ pub(crate) fn record(
     reason: &str,
     scope: Option<&str>,
 ) {
-    crate::telemetry::metrics::add_counter(DELIVERIES_COUNTER, 1, &delivery_labels(scheme, outcome, reason));
+    crate::telemetry::metrics::add_counter(
+        &instruments::WEBHOOK_DELIVERIES,
+        1,
+        &delivery_labels(scheme, outcome, reason),
+    );
     if outcome == "accepted" {
         return;
     }
@@ -470,7 +499,8 @@ impl AuditLimiter {
             return true;
         }
         self.dropped.fetch_add(1, Ordering::Relaxed);
-        crate::telemetry::metrics::add_counter(AUDIT_DROPPED_COUNTER, 1, &[("reason", reason.to_string())]);
+        let labels = [("reason", reason.to_string())];
+        crate::telemetry::metrics::add_counter(&instruments::WEBHOOK_AUDIT_DROPPED, 1, &labels);
         false
     }
 

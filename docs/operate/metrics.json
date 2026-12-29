@@ -1,0 +1,738 @@
+{
+  "metrics": [
+    {
+      "name": "http.server.request.duration",
+      "type": "histogram",
+      "unit": "s",
+      "feature": "otel",
+      "description": "Latency of HTTP requests.",
+      "labels": [
+        {
+          "key": "http.request.method",
+          "always": true,
+          "values": [
+            "GET",
+            "POST",
+            "PUT",
+            "DELETE",
+            "PATCH",
+            "HEAD",
+            "OPTIONS",
+            "CONNECT",
+            "TRACE",
+            "_OTHER"
+          ]
+        },
+        {
+          "key": "http.route",
+          "always": false
+        },
+        {
+          "key": "http.response.status_code",
+          "always": true
+        },
+        {
+          "key": "url.scheme",
+          "always": true,
+          "values": [
+            "http",
+            "https"
+          ]
+        }
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.075,
+        0.1,
+        0.25,
+        0.5,
+        0.75,
+        1.0,
+        2.5,
+        5.0,
+        7.5,
+        10.0
+      ]
+    },
+    {
+      "name": "http.server.active_requests",
+      "type": "up-down-counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "HTTP requests in progress.",
+      "labels": [
+        {
+          "key": "http.request.method",
+          "always": true,
+          "values": [
+            "GET",
+            "POST",
+            "PUT",
+            "DELETE",
+            "PATCH",
+            "HEAD",
+            "OPTIONS",
+            "CONNECT",
+            "TRACE",
+            "_OTHER"
+          ]
+        },
+        {
+          "key": "url.scheme",
+          "always": true,
+          "values": [
+            "http",
+            "https"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.invoke.duration",
+      "type": "histogram",
+      "unit": "s",
+      "feature": "otel",
+      "description": "Latency of verb invocations.",
+      "labels": [
+        {
+          "key": "restact.verb.route",
+          "always": true
+        },
+        {
+          "key": "restact.verb.kind",
+          "always": true,
+          "values": [
+            "function",
+            "action"
+          ]
+        },
+        {
+          "key": "restact.verb.tier",
+          "always": true,
+          "values": [
+            "wasm",
+            "py",
+            "js"
+          ]
+        },
+        {
+          "key": "restact.invoke.outcome",
+          "always": true,
+          "values": [
+            "ok",
+            "verb-error",
+            "policy-denied",
+            "fuel-exhausted",
+            "timeout",
+            "memory",
+            "worker-failed",
+            "precondition-failed"
+          ]
+        },
+        {
+          "key": "restact.caller.kind",
+          "always": true,
+          "values": [
+            "anonymous",
+            "user",
+            "sub-token",
+            "delegated"
+          ]
+        }
+      ],
+      "buckets": [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0
+      ]
+    },
+    {
+      "name": "restact.invoke.fuel",
+      "type": "histogram",
+      "unit": "{fuel}",
+      "feature": "otel",
+      "description": "Compute an invocation used, counted once for the whole call tree.",
+      "labels": [
+        {
+          "key": "restact.verb.route",
+          "always": true
+        },
+        {
+          "key": "restact.verb.kind",
+          "always": true,
+          "values": [
+            "function",
+            "action"
+          ]
+        }
+      ],
+      "buckets": [
+        1000.0,
+        10000.0,
+        100000.0,
+        300000.0,
+        1000000.0,
+        3000000.0,
+        10000000.0,
+        30000000.0,
+        100000000.0,
+        1000000000.0,
+        10000000000.0,
+        100000000000.0
+      ]
+    },
+    {
+      "name": "restact.invoke.inflight",
+      "type": "up-down-counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Calls holding one of the host's execution slots.",
+      "labels": [
+        {
+          "key": "restact.verb.tier",
+          "always": false,
+          "values": [
+            "wasm",
+            "py",
+            "js"
+          ]
+        },
+        {
+          "key": "restact.isolation",
+          "always": true,
+          "values": [
+            "in-process",
+            "process"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.worker.spawn.duration",
+      "type": "histogram",
+      "unit": "s",
+      "feature": "otel",
+      "description": "Time of one worker run, the cost of process isolation.",
+      "labels": [
+        {
+          "key": "restact.worker.exit",
+          "always": true,
+          "values": [
+            "ok",
+            "timeout",
+            "killed",
+            "decode-failed",
+            "spawn-failed"
+          ]
+        }
+      ],
+      "buckets": [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0
+      ]
+    },
+    {
+      "name": "restact.store.op.duration",
+      "type": "histogram",
+      "unit": "s",
+      "feature": "otel",
+      "description": "Latency of store operations.",
+      "labels": [
+        {
+          "key": "restact.store.backend",
+          "always": true,
+          "values": [
+            "mem",
+            "fs",
+            "pg"
+          ]
+        },
+        {
+          "key": "restact.store.op",
+          "always": true,
+          "values": [
+            "get",
+            "put",
+            "cas",
+            "delete",
+            "list"
+          ]
+        },
+        {
+          "key": "restact.store.outcome",
+          "always": true,
+          "values": [
+            "ok",
+            "error"
+          ]
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0
+      ]
+    },
+    {
+      "name": "restact.events.subscribers",
+      "type": "gauge",
+      "unit": null,
+      "feature": "otel",
+      "description": "Live event subscriptions.",
+      "labels": []
+    },
+    {
+      "name": "restact.events.published",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Events published.",
+      "labels": [
+        {
+          "key": "restact.events.topic_class",
+          "always": true,
+          "values": [
+            "object",
+            "anchor"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.events.dropped",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Events a slow subscriber missed.",
+      "labels": [
+        {
+          "key": "restact.events.topic_class",
+          "always": true,
+          "values": [
+            "gap"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.schedule.fired",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Schedule firings. Subscription deliveries are not counted.",
+      "labels": [
+        {
+          "key": "restact.schedule.outcome",
+          "always": true,
+          "values": [
+            "ok",
+            "verb-error",
+            "task-failed"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.verb.lifecycle",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Management operations on verbs.",
+      "labels": [
+        {
+          "key": "restact.verb.lifecycle.op",
+          "always": true,
+          "values": [
+            "upload",
+            "code",
+            "policy",
+            "props",
+            "rollback",
+            "delete"
+          ]
+        },
+        {
+          "key": "restact.verb.lifecycle.outcome",
+          "always": true,
+          "values": [
+            "ok",
+            "error"
+          ]
+        },
+        {
+          "key": "restact.caller.kind",
+          "always": true,
+          "values": [
+            "anonymous",
+            "user",
+            "sub-token",
+            "delegated"
+          ]
+        },
+        {
+          "key": "restact.verb.route",
+          "always": true
+        }
+      ]
+    },
+    {
+      "name": "restact.egress.calls",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Mediated outbound calls.",
+      "labels": [
+        {
+          "key": "restact.egress.outcome",
+          "always": true
+        },
+        {
+          "key": "restact.egress.status_class",
+          "always": false,
+          "values": [
+            "1xx",
+            "2xx",
+            "3xx",
+            "4xx",
+            "5xx",
+            "other"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.egress.duration",
+      "type": "histogram",
+      "unit": "s",
+      "feature": "otel",
+      "description": "Latency of mediated outbound calls.",
+      "labels": [
+        {
+          "key": "restact.egress.outcome",
+          "always": true
+        },
+        {
+          "key": "restact.egress.status_class",
+          "always": false,
+          "values": [
+            "1xx",
+            "2xx",
+            "3xx",
+            "4xx",
+            "5xx",
+            "other"
+          ]
+        }
+      ],
+      "buckets": [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0
+      ]
+    },
+    {
+      "name": "restact.egress.bytes",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Bytes sent and received by mediated outbound calls.",
+      "labels": [
+        {
+          "key": "restact.egress.direction",
+          "always": true,
+          "values": [
+            "in",
+            "out"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.llm.calls",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Calls to configured model connectors.",
+      "labels": [
+        {
+          "key": "restact.llm.outcome",
+          "always": true
+        },
+        {
+          "key": "restact.llm.provider",
+          "always": false,
+          "values": [
+            "anthropic-messages/v1"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.llm.tokens",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Tokens the model provider reported.",
+      "labels": [
+        {
+          "key": "restact.llm.outcome",
+          "always": true
+        },
+        {
+          "key": "restact.llm.direction",
+          "always": true,
+          "values": [
+            "in",
+            "out"
+          ]
+        },
+        {
+          "key": "restact.llm.provider",
+          "always": false,
+          "values": [
+            "anthropic-messages/v1"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.auth.decisions",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Authentication outcomes. A request without a credential is not counted.",
+      "labels": [
+        {
+          "key": "restact.auth.mechanism",
+          "always": false,
+          "values": [
+            "trusted-header",
+            "oidc",
+            "hs256"
+          ]
+        },
+        {
+          "key": "restact.auth.outcome",
+          "always": true,
+          "values": [
+            "ok",
+            "rejected"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.policy.decisions",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Authorization decisions, including those on the data plane.",
+      "labels": [
+        {
+          "key": "restact.policy.decision",
+          "always": true,
+          "values": [
+            "allow",
+            "deny"
+          ]
+        },
+        {
+          "key": "restact.policy.reason",
+          "always": false,
+          "values": [
+            "object-binding",
+            "policy",
+            "sub-token-scope"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.guest.log.dropped",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Verb log lines dropped by the log limits.",
+      "labels": [
+        {
+          "key": "restact.guest.log.reason",
+          "always": true,
+          "values": [
+            "rate",
+            "size"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.store.blob.reclaimed",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Binary values freed because nothing references them any more.",
+      "labels": [
+        {
+          "key": "restact.store.backend",
+          "always": true,
+          "values": [
+            "mem",
+            "fs",
+            "pg"
+          ]
+        },
+        {
+          "key": "restact.store.blob.path",
+          "always": true,
+          "values": [
+            "overwrite",
+            "release",
+            "boot",
+            "checkpoint",
+            "pin-expiry"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.store.blob.reclaimed_bytes",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Bytes of the binary values freed.",
+      "labels": [
+        {
+          "key": "restact.store.backend",
+          "always": true,
+          "values": [
+            "mem",
+            "fs",
+            "pg"
+          ]
+        },
+        {
+          "key": "restact.store.blob.path",
+          "always": true,
+          "values": [
+            "overwrite",
+            "release",
+            "boot",
+            "checkpoint",
+            "pin-expiry"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.webhook.deliveries",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Webhook deliveries, except those the blocking-read limiter refused.",
+      "labels": [
+        {
+          "key": "scheme",
+          "always": true
+        },
+        {
+          "key": "outcome",
+          "always": true,
+          "values": [
+            "accepted",
+            "refused",
+            "released",
+            "unknown"
+          ]
+        },
+        {
+          "key": "reason",
+          "always": true,
+          "values": [
+            "none",
+            "too-large",
+            "wrong-route",
+            "missing-header",
+            "malformed-header",
+            "stale-timestamp",
+            "future-timestamp",
+            "mismatch",
+            "not-bound",
+            "secret-denied",
+            "secret-unavailable",
+            "key-too-short",
+            "owner-changed",
+            "replay",
+            "in-flight",
+            "guard-full",
+            "quota",
+            "rate-limited"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "restact.webhook.audit.dropped",
+      "type": "counter",
+      "unit": null,
+      "feature": "otel",
+      "description": "Audit lines of refused deliveries that the rate limit withheld.",
+      "labels": [
+        {
+          "key": "reason",
+          "always": true
+        }
+      ]
+    }
+  ]
+}
