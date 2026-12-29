@@ -335,7 +335,8 @@ pub(crate) fn bootstrap_with(
         CompileTurn::Unqueued => None,
         CompileTurn::Reseed(lease) => Some(Reseed::begin(lease)),
     };
-    start_runners(state);
+    // This server is already serving, so a runner that failed was warned about and does not end it.
+    let _ = start_runners(state);
     apply_seeds(state, plan)
 }
 
