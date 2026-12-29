@@ -56,11 +56,14 @@ hook to take a permit per connection.
    Each connection gets the same axum service as before, with `ConnectInfo<SocketAddr>` inserted, so
    the per-source rate limit sees the peer as it did. HTTP upgrades are not served; no route used
    them. Graceful shutdown keeps its order: on the shutdown signal its side effects (stopping the
-   checkpoint loop, marking the host stopping) run once, then every listener stops accepting,
-   requests in progress finish and deliver their responses, idle connections close, and the host
-   waits for all of them, then for admin work. A connection whose request bytes the host has not
+   checkpoint loop, marking the host stopping) run once, then every listener stops accepting, event
+   streams end, idle connections close, and requests in progress finish and deliver their responses.
+   The host waits for them for `RESTACT_REQUEST_TIMEOUT_MS` plus 5 s from the signal (60 s stands in
+   for `0`), then closes the connections still open. A second signal closes them at once. Either way
+   the host then waits for admin work. A connection whose request bytes the host has not
    read yet closes at once, like an idle one, as it did before; a first request whose partial head
-   the host has read is waited for up to the header deadline. The signal is watched beside the
+   the host has read is waited for up to the header deadline or the end of that wait, whichever comes
+   first. The signal is watched beside the
    loops, and no loop is dropped before its drain completes: connection tasks run on their own, and
    the runtime would cut them mid-response if the host returned first. `hyper` and `hyper-util`
    become direct dependencies; no crate is added to the lock.
@@ -305,8 +308,11 @@ Consumer ADR-0052.
 - A request at the back of a full in-flight queue can still wait minutes for a permit.
 - A slow client that completes requests can still hold a connection for the request timeout per
   request.
-- Graceful shutdown waits for open SSE streams, and for a partial request head up to the header
-  deadline (with the deadline `off`, without limit).
+- One client that sends a partial request head or reads a response slowly can make a stop take
+  `RESTACT_REQUEST_TIMEOUT_MS` plus 5 s. A container grace period shorter than that kills the host
+  first. A request that has not started when the stop begins, because it waits for a
+  `RESTACT_MAX_INFLIGHT` permit or its head is still arriving, is refused with `503` and does not
+  start.
 - The probe listener proves the runtime answers and the main loop has not exited, not that the main
   loop is accepting.
 - **Deploys over the request-target limit.** Deploy metadata travels in the query string, so a

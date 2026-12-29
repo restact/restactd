@@ -2,13 +2,96 @@
 //!
 //! Registers the shared interpreter runtimes (JS via QuickJS, Python via monty) when their components are
 //! present, then applies the `RESTACT_SEED_DIRS` plan. Nothing else is written at boot. A tier whose runner is
-//! absent just starts off.
+//! absent just starts off, unless the operator or the program requires it.
 
 use crate::auth::Principal;
 use crate::install_layout::{self, Pin, RunnerChoice, Tier};
 use crate::store;
 use crate::wasm_exec::CompileLimit;
 use crate::AppState;
+
+/// A script tier an embedder can require with [`crate::HostBuilder::require_script_tier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptTier {
+    /// `text/javascript` (`js` in `RESTACT_REQUIRE_SCRIPT_TIERS`).
+    JavaScript,
+    /// `text/x-python` (`python` in `RESTACT_REQUIRE_SCRIPT_TIERS`).
+    Python,
+}
+
+pub(crate) const REQUIRE_SCRIPT_TIERS: &str = "RESTACT_REQUIRE_SCRIPT_TIERS";
+
+/// Why a tier's runner did not register from a file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TierGap {
+    /// The operator turned the tier off.
+    Off,
+    /// The reason, for the operator to read.
+    Failed(String),
+}
+
+/// The tiers this server must not start without, by who asked.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RequiredTiers {
+    by_variable: Vec<Tier>,
+    by_program: Vec<Tier>,
+}
+
+impl RequiredTiers {
+    /// `raw` is the variable's value; unset or blank requires nothing. Any name but the two is refused, since a
+    /// misspelled one would leave the tier unchecked.
+    pub(crate) fn parse(raw: Option<&str>, program: &[ScriptTier]) -> Result<Self, String> {
+        let by_variable = match raw {
+            Some(v) if !v.trim().is_empty() => v
+                .split(',')
+                .map(|name| match name.trim() {
+                    "js" => Some(Tier::Js),
+                    "python" => Some(Tier::Py),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    format!(
+                        "{REQUIRE_SCRIPT_TIERS}='{v}' is not a comma-separated list of js and python; refusing to start"
+                    )
+                })?,
+            _ => Vec::new(),
+        };
+        let by_program = program
+            .iter()
+            .map(|t| match t {
+                ScriptTier::JavaScript => Tier::Js,
+                ScriptTier::Python => Tier::Py,
+            })
+            .collect();
+        Ok(RequiredTiers { by_variable, by_program })
+    }
+
+    /// The refusal for a required `tier` with this `gap`. It names the variable when both ask, since that is what the
+    /// operator can change.
+    fn refusal(&self, tier: Tier, gap: &TierGap) -> Option<String> {
+        let who = if self.by_variable.contains(&tier) {
+            REQUIRE_SCRIPT_TIERS
+        } else if self.by_program.contains(&tier) {
+            "this program"
+        } else {
+            return None;
+        };
+        let name = match tier {
+            Tier::Js => "js",
+            Tier::Py => "python",
+        };
+        Some(match gap {
+            TierGap::Off => {
+                format!("{who} requires {name}, but {}=off turns that tier off; refusing to start", tier.wasm_var())
+            }
+            TierGap::Failed(reason) => format!(
+                "{who} requires {name}, but the {} runner did not register: {reason}; refusing to start",
+                tier.tier_name()
+            ),
+        })
+    }
+}
 
 /// In a coupled object-binding mode (ADR-0030) the object owns its verbs, so a seeded verb needs a backing object
 /// to exist, or the host would carry "ghost" verbs the mode forbids users from creating. Ensure the verb's deepest
@@ -79,9 +162,9 @@ impl BootPaths {
 /// gates its sha256, and a runner that is not registered from a file at this boot is withdrawn
 /// when the tier is `Off`, when the operator named an unreadable file, or when any pin is in force
 /// (a runner re-affirmed from a stored verb must not stand in for it). With no pin and a default
-/// file that is absent or cannot be registered the re-affirmed runner stays, as in a source build. Returns whether
-/// a runner was registered from a file.
-pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice, pin: &Pin) -> bool {
+/// file that is absent or cannot be registered the re-affirmed runner stays, as in a source build. `Ok` only when a
+/// runner was registered from a file.
+pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice, pin: &Pin) -> Result<(), TierGap> {
     let (kind, tier_name, wasm_var, media) = (tier.kind(), tier.tier_name(), tier.wasm_var(), tier.media());
     // The line is derived from the real state: `off` only when the tier is no longer served, else
     // the stored runner a default boot left standing.
@@ -91,12 +174,12 @@ pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice
         } else {
             println!("{}: off ({})", tier.label(), reason);
         }
-        false
     };
     let (file, explicit) = match choice {
         RunnerChoice::Off => {
             state.exec.withdraw_script_runtime(media);
-            return off(format!("{wasm_var}=off"));
+            off(format!("{wasm_var}=off"));
+            return Err(TierGap::Off);
         }
         RunnerChoice::Explicit(f) => (f, true),
         RunnerChoice::Default(f) => (f, false),
@@ -113,7 +196,9 @@ pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice
                     "warning: {kind} runner file {path} named by {wasm_var} cannot be read: {e}; {tier_name} tier off"
                 );
                 state.exec.withdraw_script_runtime(media);
-                return off(format!("cannot read {path}: {e}"));
+                let reason = format!("cannot read {path}: {e}");
+                off(reason.clone());
+                return Err(TierGap::Failed(reason));
             }
             // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
             // this runner", and a runner re-registered from a stored verb is not it.
@@ -128,7 +213,9 @@ pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice
                 );
                 state.exec.withdraw_script_runtime(media);
             }
-            return off(format!("no runner at {path}"));
+            let reason = format!("no runner at {path}");
+            off(reason.clone());
+            return Err(TierGap::Failed(reason));
         }
     };
     // Integrity gate (review 4B-F3 / security-S1): the file's sha256 MUST match the pin before we
@@ -147,16 +234,17 @@ pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice
             "warning: {kind} runner at {path} sha256 is {actual} but {source} pins {expected}; refusing to register ({tier_name} tier disabled){hint}"
         );
         state.exec.withdraw_script_runtime(media);
-        return off(format!("sha256 does not match the pin from {source}"));
+        off(format!("sha256 does not match the pin from {source}"));
+        return Err(TierGap::Failed(format!("sha256 of {path} is {actual} but {source} pins {expected}")));
     }
     match state.exec.register_script_runtime(media, &bytes) {
         Ok(_) if pin.is_set() => {
             println!("{}: {} sha256 {}… (pin: {})", tier.label(), path, &actual[..12], source);
-            true
+            Ok(())
         }
         Ok(_) => {
             println!("{}: {} sha256 {}…", tier.label(), path, &actual[..12]);
-            true
+            Ok(())
         }
         Err(e) => {
             // Pinned or named explicitly and not registered from the file: the tier is withdrawn,
@@ -170,22 +258,32 @@ pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice
             } else {
                 format!("{tier_name} tier off")
             };
-            match (e.limit, &e.error) {
+            let reason = match (e.limit, &e.error) {
                 // The operator can lift either limit, so the line names the limit and the variable that sets it.
-                (Some(CompileLimit::Cpu { seconds }), _) => tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: the {kind} runner at {path} hit the compile CPU limit of {seconds} s (RESTACT_COMPILE_CPU_SECONDS); {tier_state}, raise the limit and restart to register it"
-                ),
-                (Some(CompileLimit::WallClock { seconds }), _) => tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: the {kind} runner at {path} was stopped at the compile wall-clock limit of {seconds} s, which RESTACT_COMPILE_CPU_SECONDS sets; {tier_state}, raise the variable and restart to register it"
-                ),
-                (None, e) => tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: could not register {kind} runtime from {path}: {e}"
-                ),
-            }
-            off(format!("could not register {path}"))
+                (Some(CompileLimit::Cpu { seconds }), _) => {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_BOOT,
+                        "warning: the {kind} runner at {path} hit the compile CPU limit of {seconds} s (RESTACT_COMPILE_CPU_SECONDS); {tier_state}, raise the limit and restart to register it"
+                    );
+                    format!("{path} hit the compile CPU limit of {seconds} s (RESTACT_COMPILE_CPU_SECONDS)")
+                }
+                (Some(CompileLimit::WallClock { seconds }), _) => {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_BOOT,
+                        "warning: the {kind} runner at {path} was stopped at the compile wall-clock limit of {seconds} s, which RESTACT_COMPILE_CPU_SECONDS sets; {tier_state}, raise the variable and restart to register it"
+                    );
+                    format!("{path} was stopped at the compile wall-clock limit of {seconds} s, which RESTACT_COMPILE_CPU_SECONDS sets")
+                }
+                (None, e) => {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_BOOT,
+                        "warning: could not register {kind} runtime from {path}: {e}"
+                    );
+                    format!("{path}: {e}")
+                }
+            };
+            off(format!("could not register {path}"));
+            Err(TierGap::Failed(reason))
         }
     }
 }
@@ -198,26 +296,35 @@ fn tier_pin(tier: Tier) -> Pin {
 /// Test helper: register a runner file the way the boot does, with the environment's pin.
 #[cfg(test)]
 pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
-    bootstrap_tier(state, Tier::Js, &RunnerChoice::Explicit(path.into()), &tier_pin(Tier::Js));
+    let _ = bootstrap_tier(state, Tier::Js, &RunnerChoice::Explicit(path.into()), &tier_pin(Tier::Js));
 }
 
 /// Test helper: the Python twin of [`bootstrap_js_runner`].
 #[cfg(test)]
 pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
-    bootstrap_tier(state, Tier::Py, &RunnerChoice::Explicit(path.into()), &tier_pin(Tier::Py));
+    let _ = bootstrap_tier(state, Tier::Py, &RunnerChoice::Explicit(path.into()), &tier_pin(Tier::Py));
 }
 
 /// The startup sequence, env-configured: register the script-tier runners, then apply the `RESTACT_SEED_DIRS` plan
 /// (ADR-0193). The seed directories are read and checked before anything is written, so a refused plan leaves the store
 /// as it was. The operator clean-reset (`POST /admin/reset`, ADR-0047) runs [`bootstrap_with`] on a plan it made before
 /// the wipe, so a reseed is the sequence a restart runs.
-pub(crate) fn bootstrap_all(state: &AppState, turn: CompileTurn) -> Result<(), crate::seed::SeedError> {
-    let plan = crate::seed::plan_from_env(state)?;
-    bootstrap_with(state, turn, plan)
+///
+/// Only the boot checks `required`, once both runners were tried and before any seed is written. A reset leaves a
+/// server that is already serving, so there a runner that fails stays a warning.
+pub(crate) fn bootstrap_all(state: &AppState, required: &RequiredTiers) -> Result<(), String> {
+    let plan = crate::seed::plan_from_env(state).map_err(|e| e.to_string())?;
+    for (tier, outcome) in start_runners(state) {
+        if let Some(refusal) = outcome.err().and_then(|gap| required.refusal(tier, &gap)) {
+            return Err(refusal);
+        }
+    }
+    apply_seeds(state, plan).map_err(|e| e.to_string())
 }
 
-/// [`bootstrap_all`] with the plan already made. The runners always register first, so a seed entry that fails leaves
-/// the host with its tiers, as a restart that refused boot would not have but a reset must.
+/// The reset's bootstrap, on a plan already made and without the check on required tiers. The runners always register
+/// first, so a seed entry that fails leaves the host with its tiers, as a restart that refused boot would not have but
+/// a reset must.
 pub(crate) fn bootstrap_with(
     state: &AppState,
     turn: CompileTurn,
@@ -226,24 +333,37 @@ pub(crate) fn bootstrap_with(
     // A reseed compiles under the lease the reset already holds, at the parallel thread count, and every
     // compile site in the sequence rides on it: none asks the scheduler (ADR-0164 D3, D4).
     let _reseed = match turn {
-        CompileTurn::Boot => None,
+        CompileTurn::Unqueued => None,
         CompileTurn::Reseed(lease) => Some(Reseed::begin(lease)),
     };
+    // This server is already serving, so a runner that failed was warned about and does not end it.
+    let _ = start_runners(state);
+    apply_seeds(state, plan)
+}
+
+/// Try both runners and say how each went.
+fn start_runners(state: &AppState) -> [(Tier, Result<(), TierGap>); 2] {
     // Taken first so a hook the seeding writes fire sees the set, and again once the runners
     // have registered, since they change `source-languages`.
     crate::discovery::refresh_advertised_features(state);
-    bootstrap_runners(state);
+    let paths = BootPaths::from_env();
+    let outcomes = [(Tier::Js, &paths.js_runner), (Tier::Py, &paths.py_runner)]
+        .map(|(t, choice)| (t, bootstrap_tier(state, t, choice, &tier_pin(t))));
     crate::discovery::refresh_advertised_features(state);
+    outcomes
+}
+
+fn apply_seeds(state: &AppState, plan: Option<crate::seed::SeedPlan>) -> Result<(), crate::seed::SeedError> {
     match plan {
         Some(plan) => crate::seed::apply(state, &plan),
         None => Ok(()),
     }
 }
 
-/// Whose turn the bootstrap's compiles take. At boot nothing is serving yet, so they run unqueued; a reseed
-/// holds the reset's lease for its whole length.
+/// Whose turn the bootstrap's compiles take. A reseed holds the reset's lease for its whole length; without a
+/// scheduler there is no lease, and they run unqueued, as a boot's always do.
 pub(crate) enum CompileTurn {
-    Boot,
+    Unqueued,
     Reseed(crate::compile_cache::sched::Lease),
 }
 
@@ -263,11 +383,4 @@ impl Reseed {
             _lease: lease,
         }
     }
-}
-
-fn bootstrap_runners(state: &AppState) {
-    let paths = BootPaths::from_env();
-    let tier = |t: Tier, choice: &RunnerChoice| bootstrap_tier(state, t, choice, &tier_pin(t));
-    tier(Tier::Js, &paths.js_runner);
-    tier(Tier::Py, &paths.py_runner);
 }

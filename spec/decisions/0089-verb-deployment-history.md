@@ -119,7 +119,9 @@ wildcard-rooted outright refusal, and the missing-ancestor existence check. Impl
 policy with the 401/403 split; refuses a non-owner caller when `reg.runs_as_owner` **and** when
 `reg.invoker_grant`; never changes `owner`, never changes policy, and accepts **no**
 policy-shaping parameters — the route rebinds code and nothing else. The same refusals apply to
-lifecycle-hook code (owner-only — ADR-0109 D6 c).
+lifecycle-hook code (owner-only — ADR-0109 D6 c). Under a coupled object-binding mode, a caller who
+may not read the object gets `409` `object-binding`, the answer for an absent object, for each of
+these refusals ([ADR-0030](0030-object-binding-modes.md)).
 
 **D6 — the `verb-history` feature token.** Minted in the feature-token registry (provisional),
 mirrored in `openapi/x-restact-extension.schema.json`'s enum, emitted **unconditionally** from

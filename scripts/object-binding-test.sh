@@ -236,6 +236,15 @@ fresh_key_gate() {
   same "[$L] hidden PUT :code equals the absent-object answer" hq/priv "$B/act/hq/priv:a/code" hq/pub/zz "$B/act/hq/pub/zz:a/code" -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
   same "[$L] hidden PUT :policy equals the absent-object answer" hq/priv "$B/act/hq/priv:a/policy" hq/pub/zz "$B/act/hq/pub/zz:a/policy" -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}'
   same "[$L] hidden DELETE :code equals the absent-object answer" hq/priv "$B/act/hq/priv:a/code" hq/pub/zz "$B/act/hq/pub/zz:a/code" -H "$BH" -X DELETE
+  # the verb that is already there: its own write rule does not answer a caller who may not read the object
+  same "[$L] hidden redeploy equals the absent-object upload" hq/priv "$B/act/modules?verb=hq/priv:a&kind=action&$UP" hq/nope "$B/act/modules?verb=hq/nope:a&kind=action&$UP" -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
+  code "[$L] hidden redeploy is 409" 409 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/priv:a&kind=action&$UP"
+  code "[$L] a reader's redeploy keeps the 403" 403 -H "$BH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=hq/pub:a&kind=action&$UP"
+  same "[$L] an anonymous redeploy tells nothing either" hq/priv "$B/act/modules?verb=hq/priv:a&kind=action&$UP" hq/nope "$B/act/modules?verb=hq/nope:a&kind=action&$UP" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
+  local RB="{\"sha256\":\"$(printf '0%.0s' $(seq 1 64))\"}"
+  same "[$L] hidden rollback equals the absent-object answer" hq/priv "$B/act/hq/priv:a/rollback" hq/pub/zz "$B/act/hq/pub/zz:a/rollback" -H "$BH" -X POST -H "$JA" -d "$RB"
+  code "[$L] hidden rollback is 409" 409 -H "$BH" -X POST -H "$JA" -d "$RB" "$B/act/hq/priv:a/rollback"
+  code "[$L] a reader's rollback keeps the 403" 403 -H "$BH" -X POST -H "$JA" -d "$RB" "$B/act/hq/pub:a/rollback"
   code "[$L] hidden PUT :code is 409" 409 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/hq/priv:a/code"
   code "[$L] a reader's PUT :code keeps the 403" 403 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/hq/pub:a/code"
   code "[$L] hq/priv:a is unchanged (alice reads it)" 200 -H "$AH" -X GET "$B/act/hq/priv:a/code"
