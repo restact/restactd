@@ -243,11 +243,11 @@ fn list(target: &Target) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `text` as one field of one terminal line: control, formatting and line-separator characters are escaped.
+/// `text` as one field of one terminal line: control, unseen and line-separator characters are escaped.
 fn visible(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() || crate::auth::is_format_char(c) || matches!(c, '\u{2028}' | '\u{2029}') {
+    for (c, unseen) in crate::invisible::with_unseen(text) {
+        if unseen || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
             shown.extend(c.escape_unicode());
         } else {
             shown.push(c);

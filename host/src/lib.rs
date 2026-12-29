@@ -86,6 +86,7 @@ mod provenance;
 mod egress;
 mod events;
 mod identity;
+mod invisible;
 // The parent-worker query/answer frame layer; wired in when the worker channel lands.
 mod executors;
 mod failure;

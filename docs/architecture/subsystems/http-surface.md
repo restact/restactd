@@ -19,6 +19,7 @@ sources:
   - path: host/src/civil.rs
   - path: host/src/registrations.rs
   - path: host/src/egress.rs
+  - path: host/src/invisible.rs
   - path: host/src/ureq_tls.rs
   - path: host/src/events.rs
   - path: host/src/replay_floor.rs
@@ -87,6 +88,7 @@ per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of 
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), one of the three
   callers of `SecretsBackend::resolve()`; the others are the deploy-time verify check (`http_verb/verify_deploy.rs`, ADR-0161 D22) and the webhook key cache (`http_verb/webhook/keys.rs`, ADR-0161 D17).
   It reads the connector with `Executor::object_get_for_use`, which also names each member with a value the caller may not read (stored, inherited or the declared default), so such a member refuses the call and only one with no value counts as absent; `llm.rs` and `budget.rs` do the same.
+  Its log escapers `escape_field` and `escape_for_audit` serve the whole host; `invisible.rs` is the one table of characters a reader would not see, with an identical copy in the client crate.
 
 - `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `sse.rs`) and the authorization floor
   of replay (ADR-0158). Live delivery holds each event once in a bus-wide window bounded by the larger of the two event budgets; the channels carry weak references, and `LiveReceiver` turns an expired one into a coalesced lag, which the SSE streams send as a `gap`; no `gap` in the surface, a resume's replay gap included, carries a count (ADR-0169). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's `(epoch,
