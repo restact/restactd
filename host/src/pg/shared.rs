@@ -1354,19 +1354,12 @@ mod tests {
             .expect("lock the rows");
         assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
 
-        let mut creator = {
+        let creator = {
             let (s, owner) = (s.clone(), owner.clone());
             tokio::task::spawn_blocking(move || s.op_create(&owner))
         };
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut creator).await;
-        // Release the held transaction before any assertion, so a failure cannot hang the suite.
-        held.rollback().await.expect("release the held rows");
-        let timed_out = waited.is_err();
-        let created = match waited {
-            Ok(r) => r.expect("creator thread"),
-            Err(_) => creator.await.expect("creator thread"),
-        };
-        assert!(!timed_out, "op_create waited more than 2s on rows another transaction holds");
+        let (waited, created) = crate::pg::test_support::waited_on_held_rows(held, creator).await;
+        assert!(!waited, "op_create waited on rows another transaction holds");
         assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed, not answer Saturated");
         let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         assert_eq!(count_ids(&mut c, &unlocked).await, 0, "the unlocked targets are evicted");
@@ -1401,18 +1394,12 @@ mod tests {
             .expect("lock the newest row");
         assert_eq!(got.len(), 1, "the fixture must hold the newest row");
 
-        let mut creator = {
+        let creator = {
             let (s, owner) = (s.clone(), owner.clone());
             tokio::task::spawn_blocking(move || s.op_create(&owner))
         };
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), &mut creator).await;
-        held.rollback().await.expect("release the held row");
-        let timed_out = waited.is_err();
-        let created = match waited {
-            Ok(r) => r.expect("creator thread"),
-            Err(_) => creator.await.expect("creator thread"),
-        };
-        assert!(!timed_out, "op_create waited on a row it does not delete");
+        let (waited, created) = crate::pg::test_support::waited_on_held_rows(held, creator).await;
+        assert!(!waited, "op_create waited on a row it does not delete");
         assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed");
         let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let targets: Vec<String> = (1..=EXTRA).map(|i| format!("{prefix}{i}")).collect();
@@ -1456,14 +1443,9 @@ mod tests {
             assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
 
             let mut pc = crate::pg::test_support::raw_connect(&url).await.expect("prune connection");
-            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000, 0).await });
-            let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut prune).await;
-            held.rollback().await.expect("release the held rows");
-            let timed_out = waited.is_err();
-            if timed_out {
-                prune.await.expect("prune task");
-            }
-            assert!(!timed_out, "prune_tick waited more than 2s on rows another transaction holds");
+            let prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000, 0).await });
+            let (waited, _) = crate::pg::test_support::waited_on_held_rows(held, prune).await;
+            assert!(!waited, "prune_tick waited on rows another transaction holds");
             let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
             assert_eq!(count_ids(&mut c, &free).await, 0, "the old settled rows that were free are deleted");
             assert_eq!(count_ids(&mut c, &keep).await, 2, "an in-flight row and a recent row survive");
