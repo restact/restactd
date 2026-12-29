@@ -66,7 +66,7 @@ pub(super) fn have_runner() -> Option<String> {
 /// The probe component. When the other example verbs are built but the probe is not, the build was
 /// partial, and that must fail, not skip. A checkout with no example verbs at all skips, as every
 /// example test does.
-fn have_probe() -> Option<Vec<u8>> {
+pub(super) fn have_probe() -> Option<Vec<u8>> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if let Ok(b) = std::fs::read(root.join(PROBE_REL)) {
         return Some(b);
@@ -231,7 +231,7 @@ impl Fx {
     }
     /// A fixture whose native verbs declare no properties, so a deployed probe may declare its own
     /// on the same route pattern.
-    async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
+    pub(super) async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
         Fx::build(store, atomic, None, None, false, false).await
     }
     /// A fixture with the governed-creation gate on.
@@ -344,7 +344,7 @@ impl Fx {
     }
     /// Store an object directly (owner alice, the OPEN policy), for members the data plane would refuse
     /// to write, such as one behind a write ACL nobody satisfies.
-    fn seed_raw(&self, path: &str, members: Value) {
+    pub(super) fn seed_raw(&self, path: &str, members: Value) {
         self.seed_raw_policy(path, members, OPEN)
     }
     pub(super) fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
@@ -1209,6 +1209,46 @@ async fn vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_o
     }
 }
 
+/// D1 steps 5 and 6: authority first, then `final`. A caller who may write the property and may not read the object
+/// is told that it is set, by a removal as by a set; one who may neither write nor read gets `not-found`.
+async fn vr_a_writer_who_may_not_read_gets_property_final() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (own, other, unset, closed) =
+                (fx.p("wnr-own"), fx.p("wnr-other"), fx.p("wnr-unset"), fx.p("wnr-closed"));
+            fx.seed_with_policy(&own, json!({"once":"v","k":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&other, json!({"once":"v"}), DROP_BOX).await;
+            fx.seed_with_policy(&unset, json!({"k":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&closed, json!({"once":"v"}), OWNER_ONLY).await;
+            for ops in [
+                "set once w".to_string(),
+                "rm once".to_string(),
+                format!("setat {other} once w"),
+                format!("rmat {other} once"),
+            ] {
+                fx.refused(&own, &ops, StatusCode::CONFLICT, "property-final").await;
+            }
+            assert_eq!(fx.members(&own).await, json!({"once":"v","k":"1"}), "[{n}] nothing written");
+            assert_eq!(fx.members(&other).await, json!({"once":"v"}), "[{n}] nothing written");
+            for ops in [
+                "set once w".to_string(),
+                "rm once".to_string(),
+                format!("setat {closed} once w"),
+                format!("rmat {closed} once"),
+            ] {
+                let out = fx.run("bob", "run", &closed, &ops);
+                assert_eq!(code(&out[0]), "not-found", "[{n}] neither write nor read, {ops}: {out:?}");
+            }
+            assert_eq!(fx.members(&closed).await, json!({"once":"v"}), "[{n}] nothing written");
+            assert_eq!(fx.run("bob", "run", &unset, "rm once\nset once first"), ["ok", "ok"], "[{n}] never written");
+            assert_eq!(fx.members(&unset).await, json!({"once":"first","k":"1"}), "[{n}]");
+        }
+    }
+}
+
 #[test]
 fn vr_atomic_remove_decided_declared_final_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -1217,6 +1257,7 @@ fn vr_atomic_remove_decided_declared_final_cases() {
         vr_authority_is_decided_before_final_and_presence,
         vr_a_declared_write_acl_refuses_removal,
         vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_op,
+        vr_a_writer_who_may_not_read_gets_property_final,
     );
 }
 
@@ -1752,7 +1793,7 @@ async fn vr_a_removal_survives_a_restart_on_the_filesystem_store() {
 impl Fx {
     /// Deploy the probe component as `<root>/{id}:<verb>` (kind `action` or `function`) and declare
     /// `props` on it. Bob deploys, so the verb runs as its caller.
-    async fn deploy_probe(&self, wasm: &[u8], verb: &str, kind: &str, props: Option<&str>) {
+    pub(super) async fn deploy_probe(&self, wasm: &[u8], verb: &str, kind: &str, props: Option<&str>) {
         self.deploy_probe_on("{id}", wasm, verb, kind, props).await;
     }
     /// The same, on the route pattern `<root>/<pattern>` (`{id}` or `{p}/{c}`).
@@ -1780,7 +1821,14 @@ impl Fx {
         }
     }
     /// Invoke a deployed probe through the executor as `who`.
-    fn probe(&self, who: &str, verb: &str, kind: VerbKind, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
+    pub(super) fn probe(
+        &self,
+        who: &str,
+        verb: &str,
+        kind: VerbKind,
+        path: &str,
+        ops: &str,
+    ) -> Result<Vec<String>, InvokeError> {
         let out = self.exec.invoke(&format!("{path}:{verb}"), Some(kind), &principal(who), ops.as_bytes().to_vec())?;
         Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
     }

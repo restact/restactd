@@ -232,7 +232,9 @@ impl NativeCtx {
         self.effects_open()?;
         let v =
             crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
-        self.probed(|s| s.write_at(super::strip_leading_slash(path.to_string()), name.to_string(), v, false, true))
+        self.probed(|s| {
+            s.write_at(super::strip_leading_slash(path.to_string()), name.to_string(), v, super::PropWrite::Update)
+        })
     }
     /// [`Self::update_at`], only if the property `compare` names (`name` with none) equals `expected`, or only
     /// if it is absent when `expected` is `None` (`object.update-at-if`). The swap commits at the call; refused

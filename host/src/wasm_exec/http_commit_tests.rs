@@ -9,6 +9,8 @@
 //!   `object.set-at-if(path, "value", text(value), expected)`.
 //! * `{"op":"remove","name":..}` and `{"op":"remove-at","path":..,"name":..}` call `object.remove` and
 //!   `object.remove-at`.
+//! * `{"op":"update-at",..}` and `{"op":"update-at-if",..}` call `object.update-at` and
+//!   `object.update-at-if`, on the bound object when `path` is absent.
 //!
 //! A failing call appends `ERR:<code>:<message>;` to the body and the script goes on, as for the other ops.
 //!
@@ -85,6 +87,18 @@ const WALL_MS: u64 = 60_000;
 /// Register the probe as `object:verb`, owned by alice, with the data, compose and event capabilities and an
 /// edge to each of `calls`. `http` is the deployment's declaration; `None` is a verb that is not an HTTP verb.
 fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Option<HttpDecl>, calls: &[&str]) {
+    put_declaring(e, object, verb, kind, http, calls, vec![]);
+}
+
+fn put_declaring(
+    e: &WasmtimeExecutor,
+    object: &str,
+    verb: &str,
+    kind: VerbKind,
+    http: Option<HttpDecl>,
+    calls: &[&str],
+    data_properties: Vec<crate::policy::PropertyDef>,
+) {
     e.ctx.registry.insert(
         object,
         verb,
@@ -126,7 +140,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
             requires: Vec::new(),
             http,
             schemas: Default::default(),
-            data_properties: vec![],
+            data_properties: data_properties.into_iter().map(Arc::new).collect(),
             runs_as_owner: false,
             invoker_grant: false,
             invoker_via: Vec::new(),
@@ -195,15 +209,19 @@ pub(crate) fn hook_guest(marker: &str) -> Vec<u8> {
 
 /// An `onChange` hook on `object` that records that it fired on `marker`.
 fn hook(e: &WasmtimeExecutor, object: &str, marker: &str) {
+    hook_on(e, object, "onChange", marker);
+}
+
+fn hook_on(e: &WasmtimeExecutor, object: &str, verb: &str, marker: &str) {
     let (component, _census) =
         crate::compile_cache::load_component(None, &e.ctx.engine, &hook_guest(marker)).expect("hook compiles");
     let ip = e.ctx.linker.instantiate_pre(&component).expect("the host defines the hook's import");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
-    let sha = format!("http-commit-test:hook:{object}");
+    let sha = format!("http-commit-test:{verb}:{object}");
     e.ctx.pre_cache.lock_safe().insert(&sha, pre, 0, &super::pre_cache::Key::Host);
     e.ctx.registry.insert(
         object,
-        "onChange",
+        verb,
         DeployedVerb {
             call_owners: Default::default(),
             declared: Default::default(),
@@ -1282,4 +1300,187 @@ fn a_plain_root_composing_an_http_action_that_answers_409_sees_conflict_and_noth
     assert!(text.starts_with("ERR:conflict:") && text.contains("409"), "the caller sees the table's code: {text}");
     assert!(!text.contains("taken"), "the child's body is not passed up: {text}");
     assert_eq!(value_of(&e, "mx/k"), None, "the child's write is discarded with its 409");
+}
+
+// ---- update-at and update-at-if (ADR-0230) -----------------------------------------------------------------
+
+fn update_at(path: Option<&str>, v: &str) -> Value {
+    match path {
+        Some(p) => json!({"op": "update-at", "path": p, "value": v}),
+        None => json!({"op": "update-at", "value": v}),
+    }
+}
+fn update_at_if(path: Option<&str>, v: &str, expected: &str) -> Value {
+    let mut op = json!({"op": "update-at-if", "value": v, "expected": expected});
+    if let Some(p) = path {
+        op["path"] = json!(p);
+    }
+    op
+}
+
+/// Redeploy `object`'s `run` declaring the shared property `cnt`.
+fn declare_shared(e: &WasmtimeExecutor, object: &str, calls: &[&str]) {
+    let cnt = crate::policy::PropertyDef {
+        name: "cnt".into(),
+        scope: crate::policy::PropScope::Shared,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: false,
+        acl: crate::policy::PropAcl {
+            read: vec![crate::policy::Subject::Public],
+            write: vec![crate::policy::Subject::Public],
+        },
+    };
+    put_declaring(e, object, "run", VerbKind::Action, Some(decl()), calls, vec![cnt]);
+}
+
+fn shared_cnt(e: &WasmtimeExecutor, w: &W) -> String {
+    text(&ok(run_http(e, &w.route, &[json!({"op": "get", "name": "cnt"})])))
+}
+
+fn stored(e: &WasmtimeExecutor, path: &str) -> Attrs {
+    e.ctx.store.get_attrs(path).unwrap_or_default()
+}
+
+fn delete_object(e: &WasmtimeExecutor, path: &str) {
+    crate::executors::Executor::object_delete(e, path, &who("alice"), false, None).expect("delete by the owner");
+}
+
+fn announced(e: &WasmtimeExecutor, path: &str) -> usize {
+    names(e, path).iter().filter(|n| *n == "onChange" || *n == "onCreate").count()
+}
+
+/// The held writes beside an update of `target`: another object, a shared property and an event.
+fn beside(w: &W, target_bound: bool) -> Vec<Value> {
+    let other = if target_bound { set_at(&w.foreign, "o1") } else { set("o1") };
+    vec![other, json!({"op": "set", "name": "cnt", "value": "5"}), publish(&w.topic, "note")]
+}
+
+/// A parked HTTP frame that holds an `update-at`; `during` runs before it returns. Returns the world, the
+/// frame's result and what `during` saw.
+fn held_update<R>(
+    e: &Arc<WasmtimeExecutor>,
+    target_bound: bool,
+    during: impl FnOnce(&W, &str) -> R,
+) -> (W, String, Result<HttpOutcome, InvokeError>, R) {
+    let w = world_with(e, true, &["gate/x:wait"]);
+    declare_shared(e, &w.bound, &["gate/x:wait"]);
+    hook_on(e, &w.bound, "onCreate", &format!("{}b", w.mark_bound));
+    hook_on(e, &w.foreign, "onCreate", &format!("{}b", w.mark_foreign));
+    let g = gate(e, "gate/x:wait");
+    let target = if target_bound { w.bound.clone() } else { w.foreign.clone() };
+    let mut ops = vec![update_at((!target_bound).then_some(target.as_str()), "u1")];
+    ops.extend(beside(&w, target_bound));
+    ops.extend([compose("gate/x:wait", ""), body("done")]);
+    let route = w.route.clone();
+    let (seen, out) = parked_read(e, &g, move |e| run_http(e, &route, &ops), || during(&w, &target));
+    (w, target, out, seen)
+}
+
+/// Kills: a held update that creates the object it was meant to update, or lets the frame's other writes,
+/// events or hooks through.
+#[test]
+fn an_object_deleted_before_an_http_frame_commits_its_update_is_a_conflict() {
+    for (level, atomic) in levels() {
+        for target_bound in [true, false] {
+            let at = format!("{level} bound={target_bound}");
+            let e = rig(atomic);
+            // Control: nothing is deleted, so everything is stored.
+            let (w, target, out, ()) = held_update(&e, target_bound, |_, _| ());
+            assert_eq!(ok(out).status, 200, "[{at}] control");
+            let other = if target_bound { &w.foreign } else { &w.bound };
+            assert_eq!(value_of(&e, &target).as_deref(), Some("u1"), "[{at}] control: the update");
+            assert_eq!(value_of(&e, other).as_deref(), Some("o1"), "[{at}] control: the other write");
+            assert_eq!(shared_cnt(&e, &w), "get=5;", "[{at}] control: the shared write");
+            assert_eq!(names(&e, &w.topic).iter().filter(|n| *n == "note").count(), 1, "[{at}] control: the event");
+
+            let (w, target, out, before) = held_update(&e, target_bound, |_, target| {
+                delete_object(&e, target);
+                announced(&e, target)
+            });
+            let err = out.expect_err(&format!("[{at}] the frame must fail"));
+            let err = crate::wasm_exec::invoke_error_to_ie(err);
+            assert_eq!(err.code, "conflict", "[{at}] {}", err.message);
+            assert!(stored(&e, &target).is_empty(), "[{at}] no object was made: {:?}", stored(&e, &target));
+            let other = if target_bound { &w.foreign } else { &w.bound };
+            assert_eq!(value_of(&e, other).as_deref(), Some("v0"), "[{at}] the other write is not stored");
+            assert!(!names(&e, &w.topic).contains(&"note".to_string()), "[{at}] nor the event");
+            assert_eq!(announced(&e, &target), before, "[{at}] no onChange or onCreate");
+            let (mine, theirs) = (&w.mark_bound, &w.mark_foreign);
+            for marker in [mine.clone(), theirs.clone(), format!("{mine}b"), format!("{theirs}b")] {
+                assert!(!fired(&e, &marker), "[{at}] a hook fired: {marker}");
+            }
+            // The declaration keeps the shared state, so a read after the delete still shows an unstored write.
+            if !target_bound {
+                assert_eq!(shared_cnt(&e, &w), "get=<none>;", "[{at}] the shared write is not stored");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_object_deleted_and_created_again_takes_the_held_update_of_an_http_frame() {
+    for (level, atomic) in levels() {
+        for target_bound in [true, false] {
+            let at = format!("{level} bound={target_bound}");
+            let e = rig(atomic);
+            let (_, target, out, ()) = held_update(&e, target_bound, |_, target| {
+                delete_object(&e, target);
+                seed(&e, target, Some("new"));
+            });
+            assert_eq!(ok(out).status, 200, "[{at}]");
+            assert_eq!(value_of(&e, &target).as_deref(), Some("u1"), "[{at}]");
+        }
+    }
+}
+
+/// Kills: a compare-and-swap that commits at the call from an HTTP frame.
+#[test]
+fn update_at_if_is_unsupported_in_an_http_frame_and_in_one_composed_below() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        let w = world(&e);
+        let ops = [update_at_if(Some(&w.foreign), "v9", "v0"), body("|"), update_at_if(None, "v9", "v0")];
+        let t = text(&ok(run_http(&e, &w.route, &ops)));
+        let parts: Vec<&str> = t.split('|').collect();
+        assert!(
+            parts.len() == 2 && parts.iter().all(|p| p.starts_with("ERR:unsupported-consistency:")),
+            "[{level}] {t}"
+        );
+        assert_eq!(
+            (value_of(&e, &w.foreign).as_deref(), value_of(&e, &w.bound).as_deref()),
+            (Some("v0"), Some("v0")),
+            "[{level}] nothing written"
+        );
+
+        // An HTTP frame composes only functions, so the composed frame here is an HTTP action below a plain one.
+        seed(&e, "ux/k", Some("v0"));
+        put(&e, "ux/k", "act", VerbKind::Action, Some(decl()), &[]);
+        put(&e, "ux/r", "go", VerbKind::Action, None, &["ux/k:act"]);
+        let child = serde_json::to_string(&[update_at_if(None, "v9", "v0")]).unwrap();
+        let out = run_plain(&e, "ux/r:go", &[compose("ux/k:act", &child)]).expect("the root ran");
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.starts_with("ERR:unsupported-consistency:"), "[{level}] composed: {out}");
+        assert_eq!(value_of(&e, "ux/k").as_deref(), Some("v0"), "[{level}] composed: nothing written");
+    }
+}
+
+#[test]
+fn a_held_update_is_discarded_on_a_4xx_and_applied_on_a_2xx() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        for (code, value) in [(400u16, "v0"), (409, "v0"), (201, "u1")] {
+            let w = world(&e);
+            let ops = [update_at(None, "u1"), update_at(Some(&w.foreign), "u1"), status(code), body("done")];
+            let o = ok(run_http(&e, &w.route, &ops));
+            assert_eq!((o.status, text(&o).as_str()), (code, "done"), "[{level}]");
+            assert_eq!(
+                (value_of(&e, &w.bound).as_deref(), value_of(&e, &w.foreign).as_deref()),
+                (Some(value), Some(value)),
+                "[{level}] {code}"
+            );
+            assert_eq!(fired(&e, &w.mark_foreign), value == "u1", "[{level}] {code}: the hook follows the commit");
+        }
+    }
 }

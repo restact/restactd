@@ -4251,12 +4251,12 @@ impl HostState {
         value: serde_json::Value,
         check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
-        self.write_bound(name, value, check_only, false)
+        self.write_bound(name, value, PropWrite::set(check_only))
     }
 
     /// `remove` and `update-at` of the bound object need one stored in the invocation's view, which a `shared`
-    /// name of this verb's own state does not. `true`: it is stored and the caller may not read it, so every
-    /// refusal is `not-found`.
+    /// name of this verb's own state does not. `true`: it is stored and the caller may not read it, so a
+    /// refusal of authority is `not-found`.
     fn bound_stored_target(&self, name: &str) -> std::result::Result<bool, InvocationError> {
         let d = match self.data.as_ref() {
             Some(d) => d,
@@ -4281,15 +4281,14 @@ impl HostState {
             && !self.ctx.write_policy(&d.object_path, &d.stored_instance, &self.principal).allows_read(&self.principal))
     }
 
-    /// `set` of the bound object. With `update` it is `update-at` (ADR-0230): a stored object only, and the
-    /// held write is remembered for the commit.
+    /// `set` or `update-at` of the bound object; a held update is remembered for the commit.
     fn write_bound(
         &mut self,
         name: String,
         value: serde_json::Value,
-        check_only: bool,
-        update: bool,
+        mode: PropWrite,
     ) -> std::result::Result<(), InvocationError> {
+        let (check_only, update) = (mode == PropWrite::CheckOnly, mode == PropWrite::Update);
         // Refused before any buffering.
         self.write_refusal()?;
         refuse_unstorable(None, &name, &[&value])?;
@@ -4529,18 +4528,18 @@ impl HostState {
         value: serde_json::Value,
         check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
-        self.write_at(path, name, value, check_only, false)
+        self.write_at(path, name, value, PropWrite::set(check_only))
     }
 
-    /// `set-at`, or with `update` `update-at` (ADR-0230).
+    /// `set-at` or `update-at`.
     fn write_at(
         &mut self,
         path: String,
         name: String,
         value: serde_json::Value,
-        check_only: bool,
-        update: bool,
+        mode: PropWrite,
     ) -> std::result::Result<(), InvocationError> {
+        let update = mode == PropWrite::Update;
         // Attenuation, deny-by-default and purity, as for get/set/get-at; the bound branch below routes through
         // `set`, which repeats them, so this call is what covers the foreign write path.
         self.write_refusal()?;
@@ -4552,7 +4551,7 @@ impl HostState {
         // FOREIGN object commit synchronously (ADR-0033).
         let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
         if is_bound {
-            return self.write_bound(name, value, check_only, update);
+            return self.write_bound(name, value, mode);
         }
         self.scope_refusal(&path)?;
         if self.path_closed(&path) {
@@ -4564,11 +4563,12 @@ impl HostState {
         // snapshot (same `check_object_write` core as the synchronous path) so a
         // refusal still surfaces to the guest immediately.
         if self.atomic() {
-            self.buffer_foreign_set(path, name, value, check_only, update)?;
+            self.buffer_foreign_set(path, name, value, mode)?;
             self.forget_inherited();
             return Ok(());
         }
         if update {
+            let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
             self.ctx.object_update_at(&path, &name, value, &self.principal).map_err(|e| self.write_error(e))?;
             self.forget_inherited();
             return Ok(());
@@ -4580,7 +4580,7 @@ impl HostState {
         let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
         let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
         self.ctx
-            .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
+            .object_set_at_mode(&path, &name, value, &self.principal, pending, mode == PropWrite::CheckOnly)
             .map_err(|e| self.write_error(e))?;
         self.forget_inherited();
         Ok(())
@@ -4672,6 +4672,7 @@ impl HostState {
                 self.ctx.object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
             }
             Swap::Update { compare } => {
+                let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
                 self.ctx.object_update_at_if(&path, &name, value.clone(), expected, compare.as_deref(), &self.principal)
             }
         };
@@ -4936,9 +4937,9 @@ impl HostState {
         path: String,
         name: String,
         value: serde_json::Value,
-        check_only: bool,
-        update: bool,
+        mode: PropWrite,
     ) -> std::result::Result<(), InvocationError> {
+        let (check_only, update) = (mode == PropWrite::CheckOnly, mode == PropWrite::Update);
         // The same early gates as `object_set_at`.
         if !is_addressable_object_path(&path) {
             return Err(ie("forbidden", "object path is empty or uses the reserved '@' namespace".into()));
@@ -5231,6 +5232,26 @@ fn write_after_delete_refusal() -> InvocationError {
     ie("conflict", "the object was deleted earlier in this invocation".into())
 }
 
+/// What a property write through `write_bound` or `write_at` does.
+#[derive(Clone, Copy, PartialEq)]
+enum PropWrite {
+    Set,
+    /// `set` with every check made and nothing stored: the caller has no subject to write.
+    CheckOnly,
+    /// `update-at` (ADR-0230): a stored object only.
+    Update,
+}
+
+impl PropWrite {
+    fn set(check_only: bool) -> Self {
+        if check_only {
+            Self::CheckOnly
+        } else {
+            Self::Set
+        }
+    }
+}
+
 /// Which compare-and-swap a verb called.
 enum Swap {
     Set,
@@ -5255,9 +5276,10 @@ fn removal_after_delete_refusal() -> InvocationError {
 }
 
 /// A refusal of a write that never creates, for a caller who may not read the object. A store fault is not a
-/// hidden object and stays visible.
+/// hidden object and stays visible, and `property-final` is reached only by a caller who may write.
 fn as_absent(e: Deny) -> Deny {
     match e {
+        Deny::PropertyFinal(_) => e,
         Deny::Refused { ref code, .. } if code == "unavailable" => e,
         _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
     }
@@ -5706,7 +5728,7 @@ impl rest_act::plugin::object::Host for HostState {
         let path = strip_leading_slash(path);
         let _probe = write_probe_scope(self.wall.deadline);
         let r = match value_in(value) {
-            Ok(value) => self.write_at(path, name, value, false, true),
+            Ok(value) => self.write_at(path, name, value, PropWrite::Update),
             Err(e) => Err(invoke_error_to_ie(e)),
         };
         trap_on_probe_timeout(r)
@@ -5754,10 +5776,9 @@ impl rest_act::plugin::object::Host for HostState {
         let decide = |this: &Self| {
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
-            // D1 step 5: the authority a `set` of the same name needs. At an existing object
-            // the caller may not read, a removal's free-path answer is always `not-found`
-            // (step 4), so EVERY refusal maps to it; the verb's own `shared` names keep the
-            // authority decision itself, which is the same at both paths.
+            // D1 step 5: the authority a `set` of the same name needs. A caller refused it who may
+            // not read the object gets a free path's `not-found` (step 4); `property-final` is
+            // step 6, reached only with it. A verb's own `shared` name answers alike at both paths.
             let hidden_existing = this.bound_stored_target(&name)?;
             let d = match this.data.as_ref() {
                 Some(d) => d,
