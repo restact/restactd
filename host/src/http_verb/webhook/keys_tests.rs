@@ -292,7 +292,7 @@ async fn negative_is_remembered_for_five_seconds(make_bad: impl Fn(&TestBackend)
     make_bad(&be);
     let first = cache.lookup(A, &id("r")).await.expect_err("no key");
     assert_eq!(first, KeyRefusal::SecretUnavailable);
-    assert_eq!(first.audit_reason(), "secret-unavailable");
+    assert_eq!(first.audit_reason().as_str(), "secret-unavailable");
     assert_eq!(be.resolves(), 1);
     clk.advance(ms(4_999));
     assert_eq!(cache.lookup(A, &id("r")).await.expect_err("still remembered"), KeyRefusal::SecretUnavailable);
@@ -340,7 +340,7 @@ async fn a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit()
 
     let refused = tokio::time::timeout(secs(5), cache.lookup(A, &id("r2"))).await.expect("refused at once, not queued");
     assert_eq!(refused.expect_err("owner A already has a resolve in flight"), KeyRefusal::RateLimited);
-    assert_eq!(KeyRefusal::RateLimited.audit_reason(), "rate-limited");
+    assert_eq!(KeyRefusal::RateLimited.audit_reason().as_str(), "rate-limited");
     assert_eq!(be.resolves_of("r2"), 0, "no backend call");
     assert_eq!(cache.free_permits(), 3, "no permit taken");
 
@@ -626,7 +626,7 @@ async fn no_debug_output_or_error_text_carries_key_bytes() {
         format!("{cache:?}"),
         format!("{k:?}"),
         format!("{refusal:?}"),
-        refusal.audit_reason().to_string(),
+        refusal.audit_reason().as_str().to_string(),
         format!("{:?}", cache.lookup(A, &id("bad")).await),
     ];
     let needle = SENTINEL_STR;

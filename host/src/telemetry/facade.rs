@@ -23,19 +23,20 @@
 
 use crate::auth::Principal;
 use crate::egress::{EgressError, MediatedResponse};
+use crate::telemetry::instruments;
 use crate::wasm_exec::{InvokeError, ScriptLimit};
 
 // ── semconv attribute keys (D4's allowlist table, first row) ──────────────
 
-const HTTP_REQUEST_METHOD: &str = "http.request.method";
+pub(crate) const HTTP_REQUEST_METHOD: &str = "http.request.method";
 /// Widened to `pub(crate)` (ADR-0100 D6): the ONLY non-`otlp`
 /// consumer is `telemetry.rs`'s hand-written log appender, which reads this
 /// SAME constant — never a second `"http.route"` literal — to find the
 /// field name on the `http.server` span whose value it copies onto a log
 /// record's attribute (ADR-0100 D6).
 pub(crate) const HTTP_ROUTE: &str = "http.route";
-const HTTP_RESPONSE_STATUS_CODE: &str = "http.response.status_code";
-const URL_SCHEME: &str = "url.scheme";
+pub(crate) const HTTP_RESPONSE_STATUS_CODE: &str = "http.response.status_code";
+pub(crate) const URL_SCHEME: &str = "url.scheme";
 const SERVER_ADDRESS: &str = "server.address";
 /// Widened to `pub(crate)` for the same reason as [`HTTP_ROUTE`] above — the
 /// log appender's ONLY spelling of the `enduser.id` field name.
@@ -43,8 +44,8 @@ pub(crate) const ENDUSER_ID: &str = "enduser.id";
 
 // ── restact.* attribute keys ───────────────────────────────────────────────
 
-const AUTH_MECHANISM: &str = "restact.auth.mechanism";
-const AUTH_OUTCOME: &str = "restact.auth.outcome";
+pub(crate) const AUTH_MECHANISM: &str = "restact.auth.mechanism";
+pub(crate) const AUTH_OUTCOME: &str = "restact.auth.outcome";
 pub(crate) const CALLER_KIND: &str = "restact.caller.kind";
 /// ADR-0109 D9: the delegated actor and the grant id on the auth span (and the
 /// log appender's carried copy). Operator telemetry only; NEVER a metric
@@ -53,18 +54,18 @@ pub(crate) const AUTH_ACTOR: &str = "restact.auth.actor";
 pub(crate) const AUTH_GRANT_ID: &str = "restact.auth.grant_id";
 /// Widened to `pub(crate)` for the same reason as [`HTTP_ROUTE`] above.
 pub(crate) const VERB_ROUTE: &str = "restact.verb.route";
-const VERB_KIND: &str = "restact.verb.kind";
-const VERB_TIER: &str = "restact.verb.tier";
+pub(crate) const VERB_KIND: &str = "restact.verb.kind";
+pub(crate) const VERB_TIER: &str = "restact.verb.tier";
 pub(crate) const INVOKE_DEPTH: &str = "restact.invoke.depth";
 pub(crate) const INVOKE_OUTCOME: &str = "restact.invoke.outcome";
 const FUEL_CONSUMED: &str = "restact.fuel.consumed";
-const WORKER_EXIT: &str = "restact.worker.exit";
+pub(crate) const WORKER_EXIT: &str = "restact.worker.exit";
 const CONNECTOR: &str = "restact.connector";
-const EGRESS_OUTCOME: &str = "restact.egress.outcome";
-const POLICY_DECISION: &str = "restact.policy.decision";
-const POLICY_REASON: &str = "restact.policy.reason";
-const STORE_BACKEND: &str = "restact.store.backend";
-const STORE_OP: &str = "restact.store.op";
+pub(crate) const EGRESS_OUTCOME: &str = "restact.egress.outcome";
+pub(crate) const POLICY_DECISION: &str = "restact.policy.decision";
+pub(crate) const POLICY_REASON: &str = "restact.policy.reason";
+pub(crate) const STORE_BACKEND: &str = "restact.store.backend";
+pub(crate) const STORE_OP: &str = "restact.store.op";
 const AGENT_TURN_ID: &str = "restact.agent.turn_id";
 /// ADR-0100 C.8 (D8): whether an exported `http.server` root's parent came
 /// from an adopted inbound `traceparent` (`"remote"`) or is the host's own
@@ -190,7 +191,7 @@ pub(crate) enum InvokeOutcome {
 }
 
 impl InvokeOutcome {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             InvokeOutcome::Ok => "ok",
             InvokeOutcome::VerbError => "verb-error",
@@ -309,7 +310,7 @@ pub(crate) enum WorkerExit {
 }
 
 impl WorkerExit {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             WorkerExit::Ok => "ok",
             WorkerExit::Timeout => "timeout",
@@ -809,7 +810,7 @@ pub(crate) enum PolicyDenyReason {
 }
 
 impl PolicyDenyReason {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             PolicyDenyReason::ObjectBinding => "object-binding",
             PolicyDenyReason::Policy => "policy",
@@ -913,42 +914,42 @@ pub(crate) fn mcp_call_tool_span() -> tracing::Span {
 
 // ── §6-5 label keys D4 did not yet spell (plan §6 item 5; the D4 table edit
 // landing in this same change admits each on the metric signal) ──────────
-const EVENTS_TOPIC_CLASS: &str = "restact.events.topic_class";
-const LIFECYCLE_OP: &str = "restact.verb.lifecycle.op";
-const LIFECYCLE_OUTCOME: &str = "restact.verb.lifecycle.outcome";
-const STORE_OUTCOME: &str = "restact.store.outcome";
-const SCHEDULE_OUTCOME: &str = "restact.schedule.outcome";
-const EGRESS_STATUS_CLASS: &str = "restact.egress.status_class";
-const EGRESS_DIRECTION: &str = "restact.egress.direction";
-const LLM_OUTCOME: &str = "restact.llm.outcome";
-const LLM_DIRECTION: &str = "restact.llm.direction";
-const LLM_PROVIDER: &str = "restact.llm.provider";
-const GUEST_LOG_REASON: &str = "restact.guest.log.reason";
-const STORE_BLOB_PATH: &str = "restact.store.blob.path";
+pub(crate) const EVENTS_TOPIC_CLASS: &str = "restact.events.topic_class";
+pub(crate) const LIFECYCLE_OP: &str = "restact.verb.lifecycle.op";
+pub(crate) const LIFECYCLE_OUTCOME: &str = "restact.verb.lifecycle.outcome";
+pub(crate) const STORE_OUTCOME: &str = "restact.store.outcome";
+pub(crate) const SCHEDULE_OUTCOME: &str = "restact.schedule.outcome";
+pub(crate) const EGRESS_STATUS_CLASS: &str = "restact.egress.status_class";
+pub(crate) const EGRESS_DIRECTION: &str = "restact.egress.direction";
+pub(crate) const LLM_OUTCOME: &str = "restact.llm.outcome";
+pub(crate) const LLM_DIRECTION: &str = "restact.llm.direction";
+pub(crate) const LLM_PROVIDER: &str = "restact.llm.provider";
+pub(crate) const GUEST_LOG_REASON: &str = "restact.guest.log.reason";
+pub(crate) const STORE_BLOB_PATH: &str = "restact.store.blob.path";
 
 // ── D5 instrument names ───────────────────────────────────────────────────
 pub(crate) const M_HTTP_DURATION: &str = "http.server.request.duration";
 pub(crate) const M_HTTP_ACTIVE: &str = "http.server.active_requests";
 pub(crate) const M_INVOKE_DURATION: &str = "restact.invoke.duration";
 pub(crate) const M_INVOKE_FUEL: &str = "restact.invoke.fuel";
-const M_INVOKE_INFLIGHT: &str = "restact.invoke.inflight";
-const M_WORKER_SPAWN_DURATION: &str = "restact.worker.spawn.duration";
-const M_STORE_OP_DURATION: &str = "restact.store.op.duration";
-const M_EVENTS_SUBSCRIBERS: &str = "restact.events.subscribers";
-const M_EVENTS_PUBLISHED: &str = "restact.events.published";
-const M_EVENTS_DROPPED: &str = "restact.events.dropped";
-const M_SCHEDULE_FIRED: &str = "restact.schedule.fired";
+pub(crate) const M_INVOKE_INFLIGHT: &str = "restact.invoke.inflight";
+pub(crate) const M_WORKER_SPAWN_DURATION: &str = "restact.worker.spawn.duration";
+pub(crate) const M_STORE_OP_DURATION: &str = "restact.store.op.duration";
+pub(crate) const M_EVENTS_SUBSCRIBERS: &str = "restact.events.subscribers";
+pub(crate) const M_EVENTS_PUBLISHED: &str = "restact.events.published";
+pub(crate) const M_EVENTS_DROPPED: &str = "restact.events.dropped";
+pub(crate) const M_SCHEDULE_FIRED: &str = "restact.schedule.fired";
 pub(crate) const M_VERB_LIFECYCLE: &str = "restact.verb.lifecycle";
-const M_EGRESS_CALLS: &str = "restact.egress.calls";
-const M_EGRESS_DURATION: &str = "restact.egress.duration";
-const M_EGRESS_BYTES: &str = "restact.egress.bytes";
-const M_LLM_CALLS: &str = "restact.llm.calls";
-const M_LLM_TOKENS: &str = "restact.llm.tokens";
-const M_AUTH_DECISIONS: &str = "restact.auth.decisions";
-const M_POLICY_DECISIONS: &str = "restact.policy.decisions";
-const M_GUEST_LOG_DROPPED: &str = "restact.guest.log.dropped";
-const M_STORE_BLOB_RECLAIMED: &str = "restact.store.blob.reclaimed";
-const M_STORE_BLOB_RECLAIMED_BYTES: &str = "restact.store.blob.reclaimed_bytes";
+pub(crate) const M_EGRESS_CALLS: &str = "restact.egress.calls";
+pub(crate) const M_EGRESS_DURATION: &str = "restact.egress.duration";
+pub(crate) const M_EGRESS_BYTES: &str = "restact.egress.bytes";
+pub(crate) const M_LLM_CALLS: &str = "restact.llm.calls";
+pub(crate) const M_LLM_TOKENS: &str = "restact.llm.tokens";
+pub(crate) const M_AUTH_DECISIONS: &str = "restact.auth.decisions";
+pub(crate) const M_POLICY_DECISIONS: &str = "restact.policy.decisions";
+pub(crate) const M_GUEST_LOG_DROPPED: &str = "restact.guest.log.dropped";
+pub(crate) const M_STORE_BLOB_RECLAIMED: &str = "restact.store.blob.reclaimed";
+pub(crate) const M_STORE_BLOB_RECLAIMED_BYTES: &str = "restact.store.blob.reclaimed_bytes";
 
 /// ADR-0100 D5: the route view's cardinality limit. Only referenced
 /// from `telemetry::meter_provider_builder`'s `with_view` closure (otel-only
@@ -983,9 +984,8 @@ pub(crate) fn view_allowed_keys(instrument_name: &str) -> Option<&'static [&'sta
 /// default `[0,5,10,25,…,10000]` applied: durations are recorded in SECONDS,
 /// so every request under 5 s shared one bucket and fuel (millions) fell into
 /// `+Inf`, and any percentile computed from the export was meaningless.
-/// `None` for every non-histogram name. The six histograms are exactly the
-/// `record_histogram` call sites in this file.
-#[cfg(feature = "otel")]
+/// `None` for every non-histogram name.
+#[cfg(any(test, feature = "otel"))]
 pub(crate) fn histogram_spec(instrument_name: &str) -> Option<(&'static str, &'static [f64])> {
     // OTel semconv's advice for `http.server.request.duration`, verbatim.
     const HTTP_SECONDS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
@@ -1053,13 +1053,13 @@ pub(crate) fn record_http_duration(
         (HTTP_RESPONSE_STATUS_CODE, Some(status.to_string())),
         (URL_SCHEME, scheme.map(str::to_string)),
     ]);
-    crate::telemetry::metrics::record_histogram(M_HTTP_DURATION, elapsed_secs, &a);
+    crate::telemetry::metrics::record_histogram(&instruments::HTTP_DURATION, elapsed_secs, &a);
 }
 
 /// `http.server.active_requests`: `delta` is `+1` on entry, `-1` on exit.
 pub(crate) fn record_http_active(delta: i64, method: &'static str, scheme: Option<&'static str>) {
     let a = attrs(&[(HTTP_REQUEST_METHOD, Some(method.to_string())), (URL_SCHEME, scheme.map(str::to_string))]);
-    crate::telemetry::metrics::add_updown(M_HTTP_ACTIVE, delta, &a);
+    crate::telemetry::metrics::add_updown(&instruments::HTTP_ACTIVE, delta, &a);
 }
 
 /// `restact.invoke.duration` (D5's route view): recorded alongside every
@@ -1080,14 +1080,14 @@ pub(crate) fn record_invoke_duration_metric(
         (INVOKE_OUTCOME, outcome.as_str().to_string()),
         (CALLER_KIND, caller_kind.to_string()),
     ];
-    crate::telemetry::metrics::record_histogram(M_INVOKE_DURATION, elapsed_secs, &a);
+    crate::telemetry::metrics::record_histogram(&instruments::INVOKE_DURATION, elapsed_secs, &a);
 }
 
 /// `restact.invoke.fuel` (D5's route view): recorded only at the request
 /// root (fuel is tracked for the whole tree, not per composed step).
 pub(crate) fn record_invoke_fuel_metric(route_pattern: &str, kind: &'static str, fuel_consumed: u64) {
     let a = [(VERB_ROUTE, route_pattern.to_string()), (VERB_KIND, kind.to_string())];
-    crate::telemetry::metrics::record_histogram(M_INVOKE_FUEL, fuel_consumed as f64, &a);
+    crate::telemetry::metrics::record_histogram(&instruments::INVOKE_FUEL, fuel_consumed as f64, &a);
 }
 
 /// `restact.isolation` (D4: resource-only; §6-5 additionally admits it as a
@@ -1109,17 +1109,17 @@ fn isolation_posture() -> &'static str {
 /// permit, `-1` on release (`invoke.rs`'s `run_wasm_blocking`).
 pub(crate) fn record_invoke_inflight(delta: i64) {
     let a = [(STORE_BACKEND_ISOLATION_KEY, isolation_posture().to_string())];
-    crate::telemetry::metrics::add_updown(M_INVOKE_INFLIGHT, delta, &a);
+    crate::telemetry::metrics::add_updown(&instruments::INVOKE_INFLIGHT, delta, &a);
 }
 // `restact.isolation` reuses no existing const (it names a RESOURCE
 // attribute in D4, never before a per-point metric label) — named here,
 // next to its one call site.
-const STORE_BACKEND_ISOLATION_KEY: &str = "restact.isolation";
+pub(crate) const STORE_BACKEND_ISOLATION_KEY: &str = "restact.isolation";
 
 /// `restact.worker.spawn.duration`: alongside every [`record_worker_exit`].
 pub(crate) fn record_worker_spawn_duration(exit: WorkerExit, elapsed_secs: f64) {
     let a = [(WORKER_EXIT, exit.as_str().to_string())];
-    crate::telemetry::metrics::record_histogram(M_WORKER_SPAWN_DURATION, elapsed_secs, &a);
+    crate::telemetry::metrics::record_histogram(&instruments::WORKER_SPAWN_DURATION, elapsed_secs, &a);
 }
 
 /// `restact.store.op.duration`: alongside `restact.store.op`'s span sites
@@ -1131,7 +1131,7 @@ pub(crate) fn record_store_op_duration(backend: &'static str, op: &'static str, 
         (STORE_OP, op.to_string()),
         (STORE_OUTCOME, if outcome_ok { "ok".to_string() } else { "error".to_string() }),
     ];
-    crate::telemetry::metrics::record_histogram(M_STORE_OP_DURATION, elapsed_secs, &a);
+    crate::telemetry::metrics::record_histogram(&instruments::STORE_OP_DURATION, elapsed_secs, &a);
 }
 
 /// `restact.events.topic_class` (§6-5): `object` for an ordinary object
@@ -1146,7 +1146,7 @@ pub(crate) enum EventsTopicClass {
 }
 
 impl EventsTopicClass {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             EventsTopicClass::Object => "object",
             EventsTopicClass::Anchor => "anchor",
@@ -1180,7 +1180,7 @@ pub(crate) fn topic_class(topic: &str) -> EventsTopicClass {
 fn register_events_subscribers_gauge() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
-        crate::telemetry::metrics::observe_gauge(M_EVENTS_SUBSCRIBERS, subscribers_now);
+        crate::telemetry::metrics::observe_gauge(&instruments::EVENTS_SUBSCRIBERS, subscribers_now);
     });
 }
 
@@ -1220,7 +1220,7 @@ pub(crate) fn note_subscriber_connect() -> SubscriberGuard {
 
 pub(crate) fn record_events_published(class: EventsTopicClass) {
     let a = [(EVENTS_TOPIC_CLASS, class.as_str().to_string())];
-    crate::telemetry::metrics::add_counter(M_EVENTS_PUBLISHED, 1, &a);
+    crate::telemetry::metrics::add_counter(&instruments::EVENTS_PUBLISHED, 1, &a);
 }
 
 /// `restact.events.dropped`: `n` is the lag count a `BroadcastStreamRecvError::Lagged(n)`
@@ -1228,7 +1228,7 @@ pub(crate) fn record_events_published(class: EventsTopicClass) {
 /// own lag notice, never a real publish).
 pub(crate) fn record_events_dropped(n: u64) {
     let a = [(EVENTS_TOPIC_CLASS, EventsTopicClass::Gap.as_str().to_string())];
-    crate::telemetry::metrics::add_counter(M_EVENTS_DROPPED, n, &a);
+    crate::telemetry::metrics::add_counter(&instruments::EVENTS_DROPPED, n, &a);
 }
 
 /// `restact.schedule.outcome` (§6-5): closed to what `registrations.rs`'s
@@ -1241,7 +1241,7 @@ pub(crate) enum ScheduleOutcome {
 }
 
 impl ScheduleOutcome {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             ScheduleOutcome::Ok => "ok",
             ScheduleOutcome::VerbError => "verb-error",
@@ -1252,7 +1252,7 @@ impl ScheduleOutcome {
 
 pub(crate) fn record_schedule_fired(outcome: ScheduleOutcome) {
     let a = [(SCHEDULE_OUTCOME, outcome.as_str().to_string())];
-    crate::telemetry::metrics::add_counter(M_SCHEDULE_FIRED, 1, &a);
+    crate::telemetry::metrics::add_counter(&instruments::SCHEDULE_FIRED, 1, &a);
 }
 
 /// `restact.verb.lifecycle.op` (§6-5): D5's closed set, MINUS `meta` (2026-09
@@ -1269,7 +1269,7 @@ pub(crate) enum LifecycleOp {
 }
 
 impl LifecycleOp {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             LifecycleOp::Upload => "upload",
             LifecycleOp::Code => "code",
@@ -1314,7 +1314,7 @@ pub(crate) fn record_lifecycle(op: LifecycleOp, outcome_ok: bool, caller_kind: &
         (CALLER_KIND, caller_kind.to_string()),
         (VERB_ROUTE, route_pattern.to_string()),
     ];
-    crate::telemetry::metrics::add_counter(M_VERB_LIFECYCLE, 1, &a);
+    crate::telemetry::metrics::add_counter(&instruments::VERB_LIFECYCLE, 1, &a);
 }
 
 /// Test seam: `(route pattern, caller_kind)` of every [`record_lifecycle`] in the
@@ -1333,8 +1333,8 @@ pub(crate) fn record_egress_call(outcome: EgressOutcome, status: Option<u16>, el
         (EGRESS_OUTCOME, Some(outcome.as_str().to_string())),
         (EGRESS_STATUS_CLASS, status.map(status_class).map(str::to_string)),
     ]);
-    crate::telemetry::metrics::add_counter(M_EGRESS_CALLS, 1, &a);
-    crate::telemetry::metrics::record_histogram(M_EGRESS_DURATION, elapsed_secs, &a);
+    crate::telemetry::metrics::add_counter(&instruments::EGRESS_CALLS, 1, &a);
+    crate::telemetry::metrics::record_histogram(&instruments::EGRESS_DURATION, elapsed_secs, &a);
 }
 
 /// `restact.egress.bytes` (`restact.connector` REMOVED — same ruling as
@@ -1345,7 +1345,7 @@ pub(crate) fn record_egress_bytes(direction: &'static str, n: u64) {
         return;
     }
     let a = [(EGRESS_DIRECTION, direction.to_string())];
-    crate::telemetry::metrics::add_counter(M_EGRESS_BYTES, n, &a);
+    crate::telemetry::metrics::add_counter(&instruments::EGRESS_BYTES, n, &a);
 }
 
 /// `restact.llm.calls`/`.tokens` (`restact.connector` REMOVED, same ruling).
@@ -1358,7 +1358,7 @@ pub(crate) fn record_egress_bytes(direction: &'static str, n: u64) {
 pub(crate) fn record_llm_call(provider: Option<&'static str>, outcome: EgressOutcome) {
     let mut a = vec![(LLM_OUTCOME, outcome.as_str().to_string())];
     a.extend(provider.map(|p| (LLM_PROVIDER, p.to_string())));
-    crate::telemetry::metrics::add_counter(M_LLM_CALLS, 1, &a);
+    crate::telemetry::metrics::add_counter(&instruments::LLM_CALLS, 1, &a);
 }
 
 pub(crate) fn record_llm_tokens(
@@ -1372,7 +1372,7 @@ pub(crate) fn record_llm_tokens(
     }
     let mut a = vec![(LLM_OUTCOME, outcome.as_str().to_string()), (LLM_DIRECTION, direction.to_string())];
     a.extend(provider.map(|p| (LLM_PROVIDER, p.to_string())));
-    crate::telemetry::metrics::add_counter(M_LLM_TOKENS, n, &a);
+    crate::telemetry::metrics::add_counter(&instruments::LLM_TOKENS, n, &a);
 }
 
 /// `restact.auth.decisions` (D4/D5 deviation: never an `anonymous`
@@ -1380,7 +1380,7 @@ pub(crate) fn record_llm_tokens(
 /// called ONLY when a credential was presented, successfully or not).
 pub(crate) fn record_auth_decision(mechanism: Option<&'static str>, outcome: &'static str) {
     let a = attrs(&[(AUTH_MECHANISM, mechanism.map(str::to_string)), (AUTH_OUTCOME, Some(outcome.to_string()))]);
-    crate::telemetry::metrics::add_counter(M_AUTH_DECISIONS, 1, &a);
+    crate::telemetry::metrics::add_counter(&instruments::AUTH_DECISIONS, 1, &a);
 }
 
 /// `restact.policy.decisions`: `reason` is `None` on `allow` (D4: "allow
@@ -1398,7 +1398,7 @@ fn record_policy_decision(decision_allow: bool, reason: Option<PolicyDenyReason>
         (POLICY_DECISION, Some(if decision_allow { "allow".to_string() } else { "deny".to_string() })),
         (POLICY_REASON, reason.map(PolicyDenyReason::as_str).map(str::to_string)),
     ]);
-    crate::telemetry::metrics::add_counter(M_POLICY_DECISIONS, 1, &a);
+    crate::telemetry::metrics::add_counter(&instruments::POLICY_DECISIONS, 1, &a);
 }
 
 /// `restact.guest.log.dropped`: `reason` is exactly `"rate"` or `"size"`
@@ -1411,7 +1411,7 @@ pub(crate) fn record_guest_log_dropped(reason: &str, n: u64) {
         _ => return, // defensive: guest_log.rs never produces another value
     };
     let a = [(GUEST_LOG_REASON, reason.to_string())];
-    crate::telemetry::metrics::add_counter(M_GUEST_LOG_DROPPED, n, &a);
+    crate::telemetry::metrics::add_counter(&instruments::GUEST_LOG_DROPPED, n, &a);
 }
 
 /// `restact.store.blob.path`: which reclaim found the blob unheld (closed set, ADR-0151).
@@ -1431,7 +1431,7 @@ pub(crate) enum BlobReclaimPath {
 }
 
 impl BlobReclaimPath {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             BlobReclaimPath::Overwrite => "overwrite",
             BlobReclaimPath::Release => "release",
@@ -1450,8 +1450,8 @@ pub(crate) fn record_blob_reclaimed(backend: &'static str, path: BlobReclaimPath
         return;
     }
     let a = [(STORE_BACKEND, backend.to_string()), (STORE_BLOB_PATH, path.as_str().to_string())];
-    crate::telemetry::metrics::add_counter(M_STORE_BLOB_RECLAIMED, freed.blobs, &a);
-    crate::telemetry::metrics::add_counter(M_STORE_BLOB_RECLAIMED_BYTES, freed.bytes, &a);
+    crate::telemetry::metrics::add_counter(&instruments::STORE_BLOB_RECLAIMED, freed.blobs, &a);
+    crate::telemetry::metrics::add_counter(&instruments::STORE_BLOB_RECLAIMED_BYTES, freed.bytes, &a);
 }
 
 // ── pre-existing `restact.`-prefixed LOG-LINE prefixes ─────────────────────

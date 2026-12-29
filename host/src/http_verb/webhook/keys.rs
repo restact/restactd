@@ -3,6 +3,7 @@
 //! caller's future, under a four-permit bound and at most one in flight per owner, so a flood of
 //! unauthenticated deliveries cannot drive unbounded backend calls.
 
+use super::verify::AuditReason;
 use crate::quota::{InstantClock, QuotaClock};
 use crate::secrets::{InvalidatingBackend, SecretValue, SecretsBackend};
 use crate::sync::LockExt;
@@ -45,10 +46,10 @@ pub(crate) enum KeyRefusal {
 }
 
 impl KeyRefusal {
-    pub(crate) fn audit_reason(&self) -> &'static str {
+    pub(crate) fn audit_reason(&self) -> AuditReason {
         match self {
-            KeyRefusal::RateLimited => "rate-limited",
-            KeyRefusal::SecretUnavailable => "secret-unavailable",
+            KeyRefusal::RateLimited => AuditReason::RateLimited,
+            KeyRefusal::SecretUnavailable => AuditReason::SecretUnavailable,
         }
     }
 }

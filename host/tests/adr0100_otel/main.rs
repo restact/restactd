@@ -116,6 +116,7 @@ mod adr0100_secret_export;
 mod adr0799_otel_http_no_global_tls_provider;
 #[cfg(feature = "otel")]
 mod adr0799_otel_https_no_global_tls_provider;
+mod metrics_list_d5;
 
 /// Runs a test that mutates process-global telemetry or rustls state in a fresh child process,
 /// so `cargo test` (single process) matches `cargo nextest` (one process per test).
