@@ -6800,11 +6800,6 @@ fn ie(code: &str, mut message: String) -> InvocationError {
     InvocationError { code: code.to_string(), message }
 }
 
-/// The answer of a contract function this host links and does not provide.
-fn unsupported_function(name: &str) -> InvocationError {
-    ie("unsupported-feature", format!("this host does not support {name}"))
-}
-
 /// The guest-visible form of a refused object write. A not-found here is the target object
 /// (absent, or hidden from a caller who may not read it), never a sub-verb.
 fn object_write_error_to_ie(e: InvokeError) -> InvocationError {
