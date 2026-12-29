@@ -580,6 +580,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/MCP-TOOLS" Mcp "Model Context Protocol Facet";
     "OPT/MCP-WRONG-KIND" Mcp "Model Context Protocol Facet";
     "OPT/SECRETS-ABSENT" Core "Extension specifications";
+    "OPT/SECRETS-BIND-CONNECTOR" Connectors "Using a secret";
     "OPT/SECRETS-BIND-WEBHOOK" Connectors "Using a secret";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "Who may do what";
     "OPT/SECRETS-CODE" Connectors "What cannot reach a secret";

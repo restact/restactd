@@ -415,8 +415,10 @@ fi
 # and REQUIRES the token: a host that does not advertise `webhook-verification` fails the leg instead of skipping,
 # and so does a check that skips for want of the backend. Needs the tokens (openssl) and the http-probe fixture.
 webhook_leg() {
-  local label="$1" iso="$2" out sec data
+  local label="$1" iso="$2" out sec data llm_port=$((PORT + 40))
   say "Webhook verification ($label)"
+  # The runner plays the model provider on this port of localhost, which the host may reach (OPT/SECRETS-BIND-CONNECTOR).
+  while test_host_port_in_use "$llm_port"; do llm_port=$((llm_port + 1)); done
   data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-wh.XXXXXX")"
   mkdir -p "$data/sec" "$data/store"; chmod 700 "$data/sec"; printf '{}' > "$data/sec/secrets.json"; chmod 600 "$data/sec/secrets.json"
   sec="$data/sec/secrets.json"
@@ -424,11 +426,12 @@ webhook_leg() {
     env RESTACT_MCP=1 RESTACT_VERB_HTTP_HANDLERS=on RESTACT_WEBHOOK_VERIFICATION=on RESTACT_OBJECT_BINDING=implicit \
     RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DATA_DIR="$data/store" ${iso:+RESTACT_ISOLATION=process} \
     RESTACT_SECRETS_URL="file:$sec" RESTACT_POLICY_INHERITANCE=1 \
+    RESTACT_EGRESS_ALLOW="localhost:$llm_port" RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
     ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
   RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS,AUTHZ/DELEG-SECRET' RESTACT_CONFORMANCE_NO_SETUP=1 \
-    RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
-    CONF_REQUIRE=webhook-verification,secrets-management,object-policy-inheritance,ancestor-creation-guard,inherited-matcher conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
+    RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice RESTACT_CONFORMANCE_LLM_PORT="$llm_port" \
+    CONF_REQUIRE=llm-connector,webhook-verification,secrets-management,object-policy-inheritance,ancestor-creation-guard,inherited-matcher conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
   for id in OPT/SECRETS-CRUD OPT/SECRETS-MERGE OPT/SECRETS-REFUSED-BODY OPT/SECRETS-NAMES OPT/SECRETS-METHODS \
@@ -441,6 +444,12 @@ webhook_leg() {
       AUTHZ/DELEG-SECRET-VALUE; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
   done
+  # Under process isolation restactd refuses every completion, so there the check can only skip for that.
+  if [ -z "$iso" ]; then
+    grep -qE '^ +PASS OPT/SECRETS-BIND-CONNECTOR ' "$out" || { echo "FAIL ($label webhook): OPT/SECRETS-BIND-CONNECTOR must PASS"; RC=1; }
+  else
+    grep -qE '^ +SKIP OPT/SECRETS-BIND-CONNECTOR .*typed-call-unavailable-under-isolation' "$out" || { echo "FAIL ($label webhook): OPT/SECRETS-BIND-CONNECTOR must SKIP for typed-call-unavailable-under-isolation"; RC=1; }
+  fi
   if grep -E '^ +PASS (OPT/SECRETS|AUTHZ/DELEG-SECRET)[^ ]* .*not advertised' "$out"; then echo "FAIL ($label webhook): a secrets check left a part out for want of a feature"; RC=1; fi
   if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 6 ]; then echo "FAIL ($label webhook): all six OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
   grep -E '^(fatal|error)' "$out" || true
