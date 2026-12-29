@@ -129,7 +129,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/transport-test.sh     # Host allowlist (forged Host refused, /healthz exempt), cross-origin (CSRF) refusal incl. /mcp and the identity-header case, non-loopback bind interlock; both backends (ADR-0117)
 ./scripts/body-budget-test.sh   # per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES) and the anonymous shares of it and of the request slots (429): 503 + Retry-After when full, bodiless exempt, async inputs stay charged, `off`, boot refusal of malformed limit variables, both backends (ADR-0165, ADR-0170)
 ./scripts/response-budget-test.sh # per-node response byte budget and send buffer (ADR-0169): safe-method 503 vs write wait, replay charge, live-window gaps, SO_SNDBUF queue bound, boot refusals, both backends
-./scripts/connection-limit-test.sh # connection bounds (ADR-0166): the cap resets at accept, the header deadline and keep-alive idle close, the send-stall deadline, the 128 KiB head limit (`414`/`431`), the open-file raise, the probe listener, boot refusals; both backends
+./scripts/connection-limit-test.sh # connection bounds (ADR-0166): the cap resets at accept, the header deadline and keep-alive idle close, the send-stall deadline, the 128 KiB head limit (`414`/`431`), the open-file raise, the probe listener, the bounded stop on SIGTERM (streams end, unstarted requests `503`, the drain deadline, a second signal), boot refusals; both backends
 ./scripts/body-deadline-test.sh  # total request-body deadline: a trickled body is cut with 408 (SSE-shaped GET and POST), a verb that outlives the outer request deadline answers 504, permits return, a bodyless SSE subscribe stays exempt; both backends (restact#215)
 ./scripts/plugins-e2e.sh        # `restact`, `restactd token mint` and the remaining plugin scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
@@ -184,7 +184,7 @@ below are the ones a session can break by not knowing them:
 - **Identity key and mode boot refusals (ADR-0173).** A store that holds data but has no identity key refuses to boot until `restactd identity-key create` is run or `RESTACT_IDENTITY_DISCLOSE_REAL=1` is set; data written under an identity mode that differs from the one `RESTACT_IDENTITY_DISCLOSE_REAL` asks for refuses until the setting matches or `restactd identity-key mode <pairwise|real>` runs; stored real subjects compared against `subject()` no longer match.
 - **The bridge scopes other principals' actions (ADR-0190).** With a bearer, `restact mcp`'s default `RESTACT_MCP_FOREIGN_ACTIONS=read-only` sends another principal's actions with `Restact-Write-Scope: none`, and refuses them on a host that lacks `invocation-write-scope` or the ownership marker. A fixture that tests the host's own answers through the bridge sets `allow`.
 - **Egress boot interlock (ADR-0094).** `RESTACT_EGRESS_ALLOW` without the ADR-0087 secrets
-  mount, or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, refuses to start; a loopback allowlist
+  mount (or an embedder's `HostBuilder::secret_lookup`), or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, refuses to start; a loopback allowlist
   entry is fatal without `RESTACT_EGRESS_ALLOW_LOOPBACK`.
 - **External subjects are restricted.** A subject from OIDC or the trusted identity header is
   refused `401` when it starts with a `RESTACT_RESERVED_SUBJECT_PREFIXES` / `reserve_subject_prefix`
@@ -274,7 +274,7 @@ features and runs against any compliant server.
 - **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,
   rules in `.gitleaks.toml`) over the staged changes; `make bootstrap` sets `core.hooksPath`, or
   run `git config core.hooksPath .githooks`. `make secrets-scan` (in `make ci`, and CI's
-  `supply-chain` job) scans the whole history; the 7 reviewed test-fixture findings are
+  `supply-chain` job) scans the whole history; the reviewed test-fixture findings are
   fingerprinted in `.gitleaksignore` (restact#301). Never `--no-verify` past a finding: a real
   secret is unstaged and rotated; a false positive gets an inline `gitleaks:allow` or a
   `.gitleaksignore` fingerprint, with a maintainer's OK.

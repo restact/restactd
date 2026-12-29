@@ -36,9 +36,11 @@ async fn serve(st: &Arc<AppState>, send_buf: usize) -> std::net::SocketAddr {
         header_read: None,
         send_stall: Some(Duration::from_secs(60)),
         head_bytes: MAX_REQUEST_HEAD_BYTES,
+        drain: None,
         send_buffer: Some(send_buf),
     };
-    tokio::spawn(serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), std::future::pending()));
+    let (stop, hurry) = (std::future::pending(), std::future::pending());
+    tokio::spawn(serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), stop, hurry));
     addr
 }
 

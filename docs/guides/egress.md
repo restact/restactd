@@ -9,6 +9,8 @@ A verb runs in a sandbox with no network access, so it cannot open a socket. Two
 - Mediated egress is a function of the Rust host API, `RouteContext::mediated_call`. An application that [embeds restactd](../building-applications.md) registers its own route and calls it. restactd adds no HTTP route for egress by itself, so there is nothing for an anonymous client to probe.
 - The `llm` capability lets a verb request one text completion from a model provider through a connector. It uses the same allowlist, secrets and scrubbing as mediated egress. It is a typed call, not general HTTP, and a verb that imports it cannot be deployed as a function.
 
+Both take the credential from the server's own secrets, as shown below. An application that embeds restactd can [supply its own](../building-applications.md#secrets-from-your-own-store) instead.
+
 This guide covers the first path. The demo embedder route `POST /demo/egress` exists to exercise it over HTTP and is the worked example below. It is switched on with `RESTACT_DEMO_NATIVE=1` and is not meant for production.
 
 ## Prerequisites
@@ -79,7 +81,7 @@ RESTACT_EGRESS_ALLOW=api.example.com:443 cargo run -p restactd
 ```
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset RESTACT_EGRESS_ALLOW.
+error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, register HostBuilder::secret_lookup in a program that embeds the server, or unset RESTACT_EGRESS_ALLOW.
 ```
 
 ```sh
@@ -191,7 +193,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   -d @connector.json http://localhost:8080/act/ws/1/connectors/api
 ```
 
-The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. `splice.headers` may not name `restact-hop-limit`, `restact-budget` or `restact-deadline`, which the protocol reserves, and the host sends none of them. The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
+The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. `splice.headers` may not name `restact-hop-limit`, `restact-budget` or `restact-deadline`, which the protocol reserves, and the host sends none of them. Nor may it name a header the server reads its own callers' identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its `ROLES`, `SCOPES` and `GROUPS` forms). The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
 
 ```json
 {"detail":"\"ws/1/connectors/bad\" is created under the declared connector prefix … so it must be born governed …","restact_code":"connector-birth-ungoverned","status":422,…}
@@ -257,6 +259,8 @@ These answers are the host working as intended:
 | A different user calls the connector | `egress-denied`: no connector readable at that path for this principal |
 | A target outside `pathPrefixes`, such as `/admin` | `egress-not-allowed` |
 | A request body containing the literal `${secret:` | `placeholder-in-caller-data`; placeholders are only honoured in the connector's own template |
+| A request header the server reads its own callers' identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its `ROLES`, `SCOPES` and `GROUPS` forms), in any letter case and for any destination | `invalid-input`: the call could reach this server itself and arrive as somebody else. A route that passes its caller's headers on leaves these out |
+| A connector whose `splice.headers` names such a header | `egress-connector-invalid` |
 | The origin answers with a redirect | `egress-redirect-refused`; redirects are never followed |
 | A connector whose destination is not in `RESTACT_EGRESS_ALLOW` | `egress-not-allowed`: `the destination example.org:9999 is not in RESTACT_EGRESS_ALLOW` |
 | An `llm` connector whose `budget` is not a valid object path: printable ASCII with no space and none of `: ? # % \`, and no empty, `.` or `..` segment (a trailing `/` is accepted) | `egress-connector-invalid` |

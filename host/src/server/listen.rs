@@ -243,6 +243,8 @@ pub(crate) struct ConnLimits {
     pub header_read: Option<Duration>,
     pub send_stall: Option<Duration>,
     pub head_bytes: usize,
+    /// How long the connections still open at shutdown may take to finish, from the signal; `None` is no bound.
+    pub drain: Option<Duration>,
     /// The `SO_SNDBUF` set on each accepted socket; `None` leaves the kernel to autotune (ADR-0169).
     pub send_buffer: Option<usize>,
 }
@@ -348,6 +350,8 @@ pub(crate) fn limits_from_env(
         header_read,
         send_stall,
         head_bytes: MAX_REQUEST_HEAD_BYTES,
+        // The request timeout sets it, and `serve` knows that one.
+        drain: None,
         send_buffer,
     })
 }
@@ -390,6 +394,7 @@ pub(crate) fn probe_limits(send_buffer: Option<usize>) -> ConnLimits {
         header_read: five,
         send_stall: five,
         head_bytes: 16 * 1024,
+        drain: five,
         send_buffer,
     }
 }
@@ -646,14 +651,24 @@ fn is_connection_error(e: &io::Error) -> bool {
     )
 }
 
+/// Resolves once the watch holds `true`. A dropped sender is not that.
+pub(crate) async fn when_set(mut rx: watch::Receiver<bool>) {
+    let gone = rx.wait_for(|v| *v).await.is_err();
+    if gone {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Accepts connections until `shutdown`, then stops accepting and returns once every connection has
-/// finished. Over the cap a connection is reset before any byte is read or written.
+/// finished. `limits.drain` after the shutdown, or when `hurry` resolves, the ones still open are closed.
+/// Over the cap a connection is reset before any byte is read or written.
 pub(crate) async fn serve_with_limits(
     listener: TcpListener,
     app: Router,
     limits: ConnLimits,
     stats: Arc<ConnStats>,
     shutdown: impl Future<Output = ()>,
+    hurry: impl Future<Output = ()>,
 ) {
     let mut builder = http1::Builder::new();
     // `off` passes `None` on purpose: with a timer set, hyper's default is 30 s.
@@ -665,6 +680,7 @@ pub(crate) async fn serve_with_limits(
     let shares: ShareMap = ShareMap::default();
     let mut make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
     let graceful = GracefulShutdown::new();
+    let (cut_tx, cut_rx) = watch::channel(false);
     tokio::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
@@ -744,16 +760,44 @@ pub(crate) async fn serve_with_limits(
         };
         let conn = builder.serve_connection(TokioIo::new(io), TowerToHyperService::new(svc));
         let watcher = graceful.watcher();
+        let cut = when_set(cut_rx.clone());
         tokio::spawn(async move {
             // Dropped when the task ends, on every path: close, timeout, 431, stall, reset, panic.
             let _hold = (permit, open, share);
-            if let Err(e) = watcher.watch(conn).await {
-                tracing::debug!(target: crate::telemetry::facade::TARGET_CONNECTIONS, "connection ended: {e}");
+            tokio::select! {
+                r = watcher.watch(conn) => {
+                    if let Err(e) = r {
+                        tracing::debug!(target: crate::telemetry::facade::TARGET_CONNECTIONS, "connection ended: {e}");
+                    }
+                }
+                () = cut => {}
             }
         });
     }
     drop(listener);
-    graceful.shutdown().await;
+    let drained = graceful.shutdown();
+    let deadline = async {
+        match limits.drain {
+            Some(d) => tokio::time::sleep(d).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(drained);
+    let cut_by = tokio::select! {
+        biased;
+        () = &mut drained => None,
+        () = deadline => Some("the drain deadline passed"),
+        () = hurry => Some("a second shutdown signal arrived"),
+    };
+    if let Some(why) = cut_by {
+        let open = stats.open();
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_CONNECTIONS,
+            "warning: {why}: closing {open} connection(s) still open"
+        );
+        let _ = cut_tx.send(true);
+        drained.await;
+    }
     stats.finished.store(true, Ordering::Release);
 }
 

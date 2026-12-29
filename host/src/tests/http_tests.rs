@@ -178,6 +178,7 @@ pub(crate) fn mk_state_bound(
         http_verbs: None,
         site_checks: None,
         secrets_backend: None,
+        secret_lookup: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
@@ -187,6 +188,7 @@ pub(crate) fn mk_state_bound(
             crate::response_budget::DEFAULT_BYTES,
         ))),
         ready_ping: Default::default(),
+        draining: tokio::sync::watch::channel(false).1,
     })
 }
 
@@ -590,6 +592,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         http_verbs: None,
         site_checks: None,
         secrets_backend: None,
+        secret_lookup: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
@@ -599,6 +602,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
             crate::response_budget::DEFAULT_BYTES,
         ))),
         ready_ping: Default::default(),
+        draining: tokio::sync::watch::channel(false).1,
     })
 }
 
@@ -10045,8 +10049,8 @@ impl crate::secrets::SecretsBackend for LlmFakeSecretsBackend {
     fn delete(&self, _key: &str) -> std::io::Result<()> {
         Ok(())
     }
-    fn resolve(&self, key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        if key == self.key {
+    fn resolve(&self, key: &str, version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        if key == self.key && version == "1" {
             Ok(Some(zeroize::Zeroizing::new(self.value.clone())))
         } else {
             Ok(None)
@@ -10118,6 +10122,7 @@ fn llm_secret_attrs() -> crate::store::Attrs {
         "$policy".to_string(),
         serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
     );
+    m.insert("version".to_string(), serde_json::Value::from("1"));
     m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{LLM_JS_CONN}"]"#)));
     m
 }
@@ -11667,6 +11672,7 @@ fn oidc_state() -> Arc<AppState> {
         http_verbs: None,
         site_checks: None,
         secrets_backend: None,
+        secret_lookup: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
@@ -11676,6 +11682,7 @@ fn oidc_state() -> Arc<AppState> {
             crate::response_budget::DEFAULT_BYTES,
         ))),
         ready_ping: Default::default(),
+        draining: tokio::sync::watch::channel(false).1,
     })
 }
 
@@ -14744,7 +14751,7 @@ impl crate::secrets::SecretsBackend for TestSecretsBackend {
         self.versions.lock().unwrap().remove(key);
         Ok(())
     }
-    fn resolve(&self, _key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
         Ok(None)
     }
     fn ping(&self) -> std::io::Result<()> {
@@ -26464,6 +26471,15 @@ fn r3_upload_req(query: &str, token: &str, bytes: &[u8]) -> Request<Body> {
     raw_req("POST", &format!("/act/modules?{query}&wall_ms=30000"), Some(token), "application/wasm", bytes, &[])
 }
 
+/// A host with no authentication over `store`, loaded with the verbs it holds.
+fn r3_no_auth_state(store: Arc<dyn Store>) -> Arc<AppState> {
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_governed_creation(false);
+    let mut st = mk_state_bound(Arc::new(exec), None, Default::default(), crate::policy::ObjectBinding::Strict);
+    Arc::get_mut(&mut st).expect("sole owner").store = store;
+    st
+}
+
 async fn r3_upload_answer(st: &Arc<AppState>, route: &str, object: &str, token: &str, demo: &[u8]) -> Answer {
     answer(st, r3_upload_req(&format!("verb={route}&kind=action"), token, demo), object).await
 }
@@ -26504,15 +26520,20 @@ async fn r3_property_plane(binding: crate::policy::ObjectBinding) {
         let (hidden, nope, public) = (fx.p("priv"), fx.p("pub/zz"), fx.p("pub"));
         let before = fx.snapshot(&hidden).await;
         let code_before = get_as(&fx.st, &format!("/act/{hidden}:a/code"), &fx.alice).await;
+        let rollback = format!(r#"{{"sha256":"{}"}}"#, crate::store::sha256_hex(&demo));
         let mk = |obj: &str, prop: &str, method: &str| -> Request<Body> {
             let (ct, body): (&str, &[u8]) = match (prop, method) {
                 ("code", "PUT") => ("application/wasm", &demo),
                 ("policy", "PUT") => ("application/json", br#"{"execute":["public"]}"#),
+                ("props", "PUT") => ("application/json", b"[]"),
+                ("rollback", "POST") => ("application/json", rollback.as_bytes()),
                 _ => ("", b""),
             };
             raw_req(method, &format!("/act/{obj}:a/{prop}"), Some(&fx.bob), ct, body, &[])
         };
-        for (prop, method) in [("code", "PUT"), ("policy", "PUT"), ("code", "DELETE")] {
+        for (prop, method) in
+            [("code", "PUT"), ("policy", "PUT"), ("props", "PUT"), ("rollback", "POST"), ("code", "DELETE")]
+        {
             let absent = answer(&fx.st, mk(&nope, prop, method), &nope).await;
             assert_eq!(absent.status, StatusCode::CONFLICT, "[{n}] {method} :{prop} absent baseline: {}", absent.body);
             assert!(absent.body.contains("object-binding"), "[{n}] {}", absent.body);
@@ -26556,6 +26577,98 @@ async fn r3_strict_deploy_onto_cases() {
             assert_eq!(reader.status, StatusCode::FORBIDDEN, "[{n}] a reader keeps the honest 403: {}", reader.body);
         }
     }
+    /// A deploy over a verb that is already there: the verb's own `write` rule does not answer a caller who may not
+    /// read the object, whatever that rule grants.
+    async fn r3_strict_redeploy_on_a_hidden_object_equals_the_absent_object_answer() {
+        let demo = require!(read_artifact(DEMO), "demo.wasm");
+        for b in crate::tests::grants_tests::backends() {
+            let n = b.name;
+            let fx = r3_binding_fixture(b.store.clone(), crate::policy::ObjectBinding::Strict, &demo).await;
+            let open = r3_no_auth_state(b.store.clone());
+            let (hidden, nope, public) = (fx.p("priv"), fx.p("nope"), fx.p("pub"));
+            let code_before = get_as(&fx.st, &format!("/act/{hidden}:a/code"), &fx.alice).await;
+            let mk = |obj: &str, extra: &str, who: Option<&str>| {
+                let uri = format!("/act/modules?verb={obj}:a&kind=action&wall_ms=30000{extra}");
+                raw_req("POST", &uri, who, "application/wasm", &demo, &[])
+            };
+            let bob = Some(fx.bob.as_str());
+            for (who, st, token, reader) in [
+                ("a stranger", &fx.st, bob, StatusCode::FORBIDDEN),
+                ("anonymous, no auth", &open, None, StatusCode::UNAUTHORIZED),
+            ] {
+                let absent = answer(st, mk(&nope, "", token), &nope).await;
+                assert_eq!(absent.status, StatusCode::CONFLICT, "[{n}] {who}: absent baseline: {}", absent.body);
+                assert!(absent.body.contains("object-binding"), "[{n}] {}", absent.body);
+                assert_eq!(answer(st, mk(&hidden, "", token), &hidden).await, absent, "[{n}] {who}");
+                let r = answer(st, mk(&public, "", token), &public).await;
+                assert_eq!(r.status, reader, "[{n}] {who}: a reader keeps the refusal: {}", r.body);
+                assert!(r.body.contains("may not replace the verb"), "[{n}] {who}: {}", r.body);
+            }
+            let absent = answer(&fx.st, mk(&nope, "", None), &nope).await;
+            assert_eq!(absent.status, StatusCode::UNAUTHORIZED, "[{n}] {}", absent.body);
+            assert_eq!(answer(&fx.st, mk(&hidden, "", None), &hidden).await, absent, "[{n}] anonymous under auth");
+
+            // A `write` grant on the verb is no read of the object, so the owner-only rules are not told either.
+            let grant = raw_req(
+                "PUT",
+                &format!("/act/{hidden}:a/policy"),
+                Some(&fx.alice),
+                "application/json",
+                br#"{"write":["owner","sub:bob"]}"#,
+                &[],
+            );
+            assert_eq!(send(&fx.st, grant).await.0, StatusCode::NO_CONTENT, "[{n}] alice grants write");
+            for extra in ["", "&exec=public", "&runs_as=owner", "&invoker=1"] {
+                let absent = answer(&fx.st, mk(&nope, extra, bob), &nope).await;
+                assert_eq!(absent.status, StatusCode::CONFLICT, "[{n}] {extra}: {}", absent.body);
+                assert_eq!(answer(&fx.st, mk(&hidden, extra, bob), &hidden).await, absent, "[{n}] grantee {extra}");
+            }
+            assert_eq!(
+                get_as(&fx.st, &format!("/act/{hidden}:a/code"), &fx.alice).await,
+                code_before,
+                "[{n}] the verb is unchanged"
+            );
+        }
+    }
+    /// A rollback the verb's `write` rule admits goes through although the caller may not read the object; one that an
+    /// owner-only rule refuses is answered as for an absent object.
+    async fn r3_strict_rollback_by_a_grantee_who_cannot_read_the_object() {
+        let demo = require!(read_artifact(DEMO), "demo.wasm");
+        let wc = require!(read_artifact(WC), "word_count.wasm");
+        for b in crate::tests::grants_tests::backends() {
+            let n = b.name;
+            let fx = r3_binding_fixture(b.store.clone(), crate::policy::ObjectBinding::Strict, &demo).await;
+            let (hidden, nope) = (fx.p("priv"), fx.p("pub/zz"));
+            let q = format!("verb={}:own&kind=action&wall_ms=30000", fx.p("pub"));
+            assert_eq!(upload_as(&fx.st, &q, &fx.alice, &demo).await.0, StatusCode::CREATED, "[{n}] pub:own");
+            for (verb, extra) in [("a", ""), ("own", "&runs_as=owner")] {
+                let q = format!("verb={hidden}:{verb}&kind=action&wall_ms=30000{extra}");
+                assert_eq!(upload_as(&fx.st, &q, &fx.alice, &demo).await.0, StatusCode::CREATED, "[{n}] {verb}");
+                let code = format!("/act/{hidden}:{verb}/code");
+                assert_eq!(put_code_as(&fx.st, &code, &fx.alice, &wc).await, StatusCode::NO_CONTENT, "[{n}] {verb}");
+                let grant = raw_req(
+                    "PUT",
+                    &format!("/act/{hidden}:{verb}/policy"),
+                    Some(&fx.alice),
+                    "application/json",
+                    br#"{"write":["owner","sub:bob"]}"#,
+                    &[],
+                );
+                assert_eq!(send(&fx.st, grant).await.0, StatusCode::NO_CONTENT, "[{n}] {verb}");
+            }
+            let sha = crate::store::sha256_hex(&demo);
+            let body = format!(r#"{{"sha256":"{sha}"}}"#);
+            let mk = |obj: &str, verb: &str| {
+                let uri = format!("/act/{obj}:{verb}/rollback");
+                raw_req("POST", &uri, Some(&fx.bob), "application/json", body.as_bytes(), &[])
+            };
+            let absent = answer(&fx.st, mk(&nope, "own"), &nope).await;
+            assert_eq!(absent.status, StatusCode::CONFLICT, "[{n}] absent baseline: {}", absent.body);
+            assert_eq!(answer(&fx.st, mk(&hidden, "own"), &hidden).await, absent, "[{n}] an owner-only verb");
+            let (s, b) = rollback_as(&fx.st, &format!("/act/{hidden}:a/rollback"), &fx.bob, &sha, None, None).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] the grantee's rollback proceeds: {b}");
+        }
+    }
     async fn r3_strict_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer() {
         r3_property_plane(crate::policy::ObjectBinding::Strict).await;
     }
@@ -26569,6 +26682,11 @@ async fn r3_strict_deploy_onto_cases() {
             let fx = r3_binding_fixture(b.store.clone(), crate::policy::ObjectBinding::Implicit, &demo).await;
             let (s, body) = upload_as(&fx.st, &format!("verb={}:x&kind=action", fx.p("priv")), &fx.bob, &demo).await;
             assert_eq!(s, StatusCode::CREATED, "[{n}] implicit: {body}");
+            let (s, body) = upload_as(&fx.st, &format!("verb={}:a&kind=action", fx.p("priv")), &fx.bob, &demo).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "[{n}] implicit keeps the verb's own refusal: {body}");
+            let rb = format!("/act/{}:a/rollback", fx.p("priv"));
+            let (s, body) = rollback_as(&fx.st, &rb, &fx.bob, &crate::store::sha256_hex(&demo), None, None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "[{n}] implicit rollback: {body}");
         }
         {
             for b in crate::tests::grants_tests::backends() {
@@ -26610,6 +26728,8 @@ async fn r3_strict_deploy_onto_cases() {
     }
     crate::tests::test_support::run_async_cases!(
         r3_strict_deploy_onto_a_hidden_object_equals_the_absent_object_answer,
+        r3_strict_redeploy_on_a_hidden_object_equals_the_absent_object_answer,
+        r3_strict_rollback_by_a_grantee_who_cannot_read_the_object,
         r3_strict_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer,
         r3_implicit_stays_ungated_and_an_owner_who_cannot_read_still_deploys,
     );

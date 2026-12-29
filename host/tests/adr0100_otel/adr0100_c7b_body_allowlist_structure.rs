@@ -29,11 +29,9 @@
 //!   — a compile-time literal, no interpolation. DEBUG: silent at the
 //!   default `restact.=info`, so its body is exported only under an explicit
 //!   `RESTACT_LOG` that enables it.
-//! - `TARGET_LIFECYCLE` (`restact.lifecycle`): ONE site,
-//!   `host/src/lib.rs:2164-2167`, `tracing::info!(target:
-//!   telemetry::facade::TARGET_LIFECYCLE, "shutdown signal received; draining
-//!   in-flight requests")` — a compile-time literal, no interpolation.
-//!   (The plan's `lib.rs:2779`/`:2100` were at 6b1c3316.)
+//! - `TARGET_LIFECYCLE` (`restact.lifecycle`): TWO sites, both in
+//!   `host/src/server/serve.rs`, one per shutdown signal, each a
+//!   compile-time literal with no interpolation.
 //!
 //! - **Pin 5 hardening (review C.7b m-3, widened by Round 2 R2-2).** Every
 //!   `const`/`static` item in `facade.rs`, of type `&str` or `&'static str`,
@@ -82,13 +80,22 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
     ),
     (
         "TARGET_LIFECYCLE",
-        &[SitePin {
-            file: "src/server/serve.rs",
-            fragment: "shutdown signal received; draining in-flight requests",
-            level: "info",
-            target: "TARGET_LIFECYCLE",
-            args: "",
-        }],
+        &[
+            SitePin {
+                file: "src/server/serve.rs",
+                fragment: "shutdown signal received; draining in-flight requests",
+                level: "info",
+                target: "TARGET_LIFECYCLE",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/serve.rs",
+                fragment: "second shutdown signal received; closing the connections still open",
+                level: "info",
+                target: "TARGET_LIFECYCLE",
+                args: "",
+            },
+        ],
     ),
     // Variable names, host-computed numbers, hyper's own error text and the OS error from a socket option; no peer
     // address, path or caller value.
@@ -112,6 +119,13 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
             SitePin {
                 file: "src/server/listen.rs",
                 fragment: "warning: could not set {SEND_BUFFER_VAR} on an accepted connection ({e}): refused {n} connection(s) since the last report",
+                level: "warn",
+                target: "TARGET_CONNECTIONS",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/listen.rs",
+                fragment: "warning: {why}: closing {open} connection(s) still open",
                 level: "warn",
                 target: "TARGET_CONNECTIONS",
                 args: "",

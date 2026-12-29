@@ -298,6 +298,8 @@ pub(crate) struct AppState {
     /// where the HTTP plane is served, which is exactly D2.2's "one execution
     /// locus" for a credentialed call.
     pub(crate) secrets_backend: Option<std::sync::Arc<dyn crate::secrets::SecretsBackend>>,
+    /// The embedder's own secret lookup, in place of `secrets_backend`; never both.
+    pub(crate) secret_lookup: Option<std::sync::Arc<dyn crate::secret_lookup::SecretLookup>>,
     /// The webhook verify-key cache over `secrets_backend` (ADR-0161 D17); `None` with no backend.
     pub(crate) webhook_keys: Option<std::sync::Arc<crate::http_verb::webhook::keys::KeyCache>>,
     /// restact#1026: the per-principal in-flight wasm cap.
@@ -312,6 +314,8 @@ pub(crate) struct AppState {
     pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
     /// The per-node byte budget for response bodies held for slow readers (ADR-0169); `None` is off.
     pub(crate) response_budget: Option<std::sync::Arc<crate::response_budget::ResponseBudget>>,
+    /// Holds `true` from the shutdown signal on: event streams end and no further request starts (ADR-0166).
+    pub(crate) draining: tokio::sync::watch::Receiver<bool>,
     /// The store ping `/readyz` probes share while one runs (ADR-0170 D6).
     pub(crate) ready_ping: std::sync::Mutex<Option<ReadyPing>>,
 }
@@ -325,6 +329,24 @@ pub(crate) struct ReadyPing {
 }
 
 impl AppState {
+    /// Where a use of a secret gets its value: the server's own secrets, or the embedder's lookup.
+    pub(crate) fn secret_source<'a>(
+        &'a self,
+        read: &'a crate::secret_lookup::RecordRead<'a>,
+    ) -> crate::secret_lookup::SecretSource<'a> {
+        let mount = self.secrets_mount.as_deref();
+        crate::secret_lookup::SecretSource::of(self.secret_lookup.as_ref(), mount, self.secrets_backend.as_ref(), read)
+    }
+
+    /// The same, owned, for a deployment that outlives the borrow.
+    pub(crate) fn secret_parts(&self) -> crate::secret_lookup::SecretParts {
+        crate::secret_lookup::SecretParts {
+            embedder: self.secret_lookup.clone(),
+            mount: self.secrets_mount.clone(),
+            backend: self.secrets_backend.clone(),
+        }
+    }
+
     /// Is some authentication mechanism configured (HS256 secret or OIDC)? When it
     /// is, the deployment is multi-tenant and an unauthenticated (anonymous) caller
     /// must not be able to MUTATE — otherwise it would match the `owner` matcher of

@@ -31,11 +31,20 @@ pub(super) async fn serve(app: axum::Router) -> (SocketAddr, Arc<Notify>) {
         header_read: None,
         send_stall: None,
         head_bytes: MAX_REQUEST_HEAD_BYTES,
+        drain: None,
         send_buffer: None,
     };
     tokio::spawn(async move {
-        serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), async move { stop2.notified().await })
-            .await;
+        let hurry = std::future::pending();
+        serve_with_limits(
+            listener,
+            app,
+            limits,
+            Arc::new(ConnStats::default()),
+            async move { stop2.notified().await },
+            hurry,
+        )
+        .await;
     });
     (addr, stop)
 }
@@ -235,11 +244,20 @@ async fn a_post_with_a_body_to_the_probe_router_announces_close() {
         header_read: None,
         send_stall: None,
         head_bytes: MAX_REQUEST_HEAD_BYTES,
+        drain: None,
         send_buffer: None,
     };
     tokio::spawn(async move {
-        serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), async move { stop2.notified().await })
-            .await;
+        let hurry = std::future::pending();
+        serve_with_limits(
+            listener,
+            app,
+            limits,
+            Arc::new(ConnStats::default()),
+            async move { stop2.notified().await },
+            hurry,
+        )
+        .await;
     });
     let head = "POST /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\n\r\n";
     let (_s, first) = answer_with(addr, head, br#"{"a":1}"#).await;

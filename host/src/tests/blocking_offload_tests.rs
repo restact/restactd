@@ -175,7 +175,7 @@ impl crate::secrets::SecretsBackend for NoSecrets {
     fn delete(&self, _: &str) -> std::io::Result<()> {
         Ok(())
     }
-    fn resolve(&self, _: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, _: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
         Ok(None)
     }
     fn ping(&self) -> std::io::Result<()> {
