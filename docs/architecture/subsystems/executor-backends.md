@@ -199,7 +199,8 @@ with each verb's owner and read policy, through `Store::visit_declarations`: one
 on PostgreSQL in batches by route that select only those members (ADR-0220). A single-node host reads its registry.
 
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
-runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
+runs the conformance suite twice (in-process + process isolation; its `postgres` leg does the same against a PostgreSQL
+store, only when named), `scripts/isolation-test.sh`,
 and `scripts/postgres-test.sh` (two nodes + isolation; needs Docker).
 
 ## Blob reads are bounded
