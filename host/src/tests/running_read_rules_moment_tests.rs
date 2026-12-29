@@ -615,8 +615,53 @@ async fn a_root_verbs_shared_name_read_after_a_change_is_compared_at_commit() {
     assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
 }
 
-/// After a bound delete a `shared` name is judged by what the call holds, whether the object was stored before or
-/// only created by the call.
+/// The name is read from the store again after a declaration change, and the declaration changes once more while the
+/// shared record is being read: the caller it now leaves out gets nothing.
+#[tokio::test]
+async fn a_rule_that_changes_while_the_store_is_read_again_decides_the_answer() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            for narrowed in [true, false] {
+                let fx = Fx::new(b.store.clone(), Cfg { atomic, ..Cfg::default() }).await;
+                let keep = route(&fx, At::Pattern);
+                let props = |read: &[&str]| vec![prop("cnt", "shared", read, WRITERS)];
+                deploy_declarer(&fx, &keep);
+                set_props(&fx, &keep, props(PUBLIC));
+                fx.put(&fx.o(), json!({ "x": "1" })).await;
+                assert!(fx.run("alice", "run", "set cnt 41") == ["ok"], "setup: shared value");
+
+                let input = [fx.hold(), "get cnt".to_string()];
+                let (call, reading) = at_gate(
+                    &fx,
+                    &fx.gate(),
+                    || start(&fx, &format!("{}/{{id}}", fx.root), &fx.o(), "bob", &input),
+                    || async {
+                        set_props(&fx, &keep, props(WIDER));
+                        fx.fault.park_next_get_attrs(&format!("@shared/{}/{{id}}", fx.root))
+                    },
+                )
+                .await;
+                assert!(reading.wait_reached(Duration::from_secs(60)), "the hold on the shared record did not fire");
+                let parked = Instant::now();
+                if narrowed {
+                    set_props(&fx, &keep, props(&["sub:carol"]));
+                }
+                assert_still_parked(parked);
+                reading.release();
+                let (ended, out) = call.end();
+                assert!(ended.is_ok() && out.len() == 2, "[{}] the call ran", b.name);
+                if out[1] != if narrowed { NONE } else { "41" } {
+                    wrong.push(format!("[{}] atomic={atomic} narrowed={narrowed}", b.name));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+/// After a bound delete a `shared` name is judged by the stored object's attributes that the call holds, and one of
+/// an object that only the call created still answers.
 #[tokio::test]
 async fn a_shared_name_is_judged_by_the_deleted_object_the_call_holds() {
     let mut wrong = Vec::new();
