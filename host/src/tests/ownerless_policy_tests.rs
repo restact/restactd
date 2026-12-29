@@ -272,10 +272,12 @@ async fn a_guest_under_process_isolation_follows_the_rule_of_an_object_with_no_o
 /// A secret's record follows the same rule, except that one with neither is judged owner-only and has no owner to admit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_secret_with_a_rule_follows_it_and_one_with_neither_admits_no_write() {
+    let opened = json!({ "read": ["public"], "write": ["public"], "delete": ["public"] });
     let mut failed = Vec::new();
     let request = |op: &str, name: &str| match op {
         "PUT value" => secret_req(name, json!({ "value": CANARY })),
         "PUT member" => secret_req(name, json!({ "connectors": ["ws/1/connectors/b"] })),
+        "PUT policy" => secret_req(name, json!({ "$policy": opened })),
         _ => Req::new("DELETE", &format!("/secrets/{name}")),
     };
     for b in backends() {
@@ -288,11 +290,14 @@ async fn a_secret_with_a_rule_follows_it_and_one_with_neither_admits_no_write() 
         let bare = json!({ "version": "1", "connectors": member });
         let mut i = 0;
         for (kind, row) in [("a rule", &ruled), ("neither", &bare)] {
-            for op in ["PUT value", "PUT member", "DELETE"] {
+            for op in ["PUT value", "PUT member", "PUT policy", "DELETE"] {
                 for caller in ["bob", "carol", "dave", "alice"] {
                     i += 1;
                     let at = format!("[{}] secret with {kind}, {caller} {op}", b.name);
-                    let admitted = kind == "a rule" && caller == if op == "DELETE" { "carol" } else { "bob" };
+                    // Only an owner changes the policy, and nobody is the owner here.
+                    let admitted = kind == "a rule"
+                        && op != "PUT policy"
+                        && caller == if op == "DELETE" { "carol" } else { "bob" };
                     let name = format!("{tag}/s{i}");
                     let before = plant(r.store.as_ref(), &record_key(&name), row);
                     r.vault.hold(&name, "1", b"kept");
@@ -300,6 +305,12 @@ async fn a_secret_with_a_rule_follows_it_and_one_with_neither_admits_no_write() 
                     let res = send(&r, request(op, &name).by(caller)).await;
                     if res.status.is_success() != admitted {
                         failed.push(format!("{at}: {} {}", res.status, res.text));
+                    }
+                    if kind == "a rule" && caller == "bob" && op == "PUT policy" && res.status != 403 {
+                        failed.push(format!(
+                            "{at}: a reader is told of not being the owner: {} {}",
+                            res.status, res.text
+                        ));
                     }
                     let kept = if op == "DELETE" { Op::Delete } else { Op::Put };
                     effect(&at, kept, admitted, &before, &record(&r, &name), &mut failed);
