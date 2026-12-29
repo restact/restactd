@@ -125,6 +125,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Added
 
+- `RESTACT_REQUIRE_SCRIPT_TIERS` (`js`, `python` or both) makes the server refuse to start when the runner of a named script tier does not load from its file, and say why. A program that embeds restactd can ask for the same with `HostBuilder::require_script_tier`. Without either, a missing runner only turns its tier off.
 - A program that embeds restactd can supply its own source of secrets with `HostBuilder::secret_lookup`. Connectors and verified webhooks then ask its `SecretLookup` at every use, with the secret's name, the principal and the use, and its code decides who may use a secret and for what. The server keeps neither the value nor the answer and drops the text of its errors. Such a server offers `webhook-verification` and `mediated-egress` without `secrets-management`; one that also sets `RESTACT_SECRETS_URL` does not start.
 - The documentation has one page on [access control](docs/concepts/access-control.md): who can be named in a rule, which list decides, and recipes for sharing with one person, sharing with a group and blocking a sender.
 - A `$policy` with `"inherit": ["read"]` (feature `object-read-inheritance`) lets its readers read the objects below it that have no `$policy`, whoever owns them. `GET /act/<obj>?meta=policy` names that folder in `readFrom`.
