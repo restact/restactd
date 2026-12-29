@@ -430,6 +430,30 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
     })
 }
 
+/// Runs `work` to its end while `held` keeps its rows locked: whether a statement waited for one of those rows,
+/// and what `work` returned. The server says who waits, so a slow machine is not taken for a wait. A wait ends
+/// at once, with `held` rolled back, so `work` finishes either way.
+pub(crate) async fn waited_on_held_rows<T>(
+    mut held: sqlx::Transaction<'_, sqlx::Postgres>,
+    work: tokio::task::JoinHandle<T>,
+) -> (bool, T) {
+    let mut waited = false;
+    while !waited && !work.is_finished() {
+        // A wait for a held row is one for its transaction, or for the row behind another waiter.
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid', 'tuple') \
+             AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
+        )
+        .fetch_one(&mut *held)
+        .await
+        .expect("read the lock waits");
+        waited = waiting > 0;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    held.rollback().await.expect("release the held rows");
+    (waited, work.await.expect("the work held against the rows"))
+}
+
 /// Reserve, and make the thread's scope, `nodes` backends plus `lockers` raw connections.
 pub(crate) fn scope_for(nodes: u32, lockers: u32) -> Scope {
     scope(reserve(nodes * POOLS_WEIGHT + lockers))

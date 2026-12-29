@@ -30,6 +30,9 @@ static SIGNING_KEY: LazyLock<Vec<u8>> =
 const SMALL_BOUND: usize = 10_000;
 const PART: usize = 4_000;
 const NAMES: [&str; 3] = ["p", "q", "r"];
+/// The wall of the verbs here. The cells judge values, and on a busy disk one commit can take longer than the
+/// default wall.
+const WALL_MS: u64 = 60_000;
 
 fn who(sub: &str) -> Principal {
     Principal { subject: Some(sub.into()), ..Default::default() }
@@ -428,6 +431,7 @@ fn a_verb_bound_to_an_object_over_the_bound_runs() {
         write: vec![Subject::Owner],
     };
     let mut spec = NativeVerbSpec::new(VerbKind::Function, public.clone());
+    spec.limits.wall_clock_ms = WALL_MS;
     spec.granted_data = true;
     spec.data_properties = r.props.clone();
     let flag = ran.clone();
@@ -443,6 +447,7 @@ fn a_verb_bound_to_an_object_over_the_bound_runs() {
     assert!(ran.swap(false, SeqCst), "the verb did not run");
 
     let mut spec = NativeVerbSpec::new(VerbKind::Function, public);
+    spec.limits.wall_clock_ms = WALL_MS;
     // A composed child holds only what its caller holds (E-3).
     spec.granted_data = true;
     spec.granted_compose = true;
@@ -637,6 +642,7 @@ impl Hidden {
             write: vec![Subject::Owner],
         };
         let mut spec = NativeVerbSpec::new(VerbKind::Function, policy);
+        spec.limits.wall_clock_ms = WALL_MS;
         spec.granted_data = true;
         spec.data_properties = r.props.clone();
         r.exec.register_native_verb(
@@ -1182,6 +1188,7 @@ fn register(
         write: vec![Subject::Owner],
     };
     let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, policy);
+    spec.limits.wall_clock_ms = WALL_MS;
     spec.granted_data = true;
     spec.data_properties = r.props.clone();
     spec.runs_as_owner = runs_as_owner;
@@ -2414,6 +2421,7 @@ mod lent_frames {
             write: vec![Subject::Owner],
         };
         let mut spec = NativeVerbSpec::new(VerbKind::Action, policy);
+        spec.limits.wall_clock_ms = WALL_MS;
         spec.granted_data = true;
         spec.granted_compose = !calls.is_empty();
         spec.allowed_calls = calls.iter().map(|c| c.to_string()).collect();
