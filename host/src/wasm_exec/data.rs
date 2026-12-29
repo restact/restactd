@@ -1933,6 +1933,43 @@ impl ExecCtx {
         deadline: Option<std::time::Instant>,
         page_bytes: usize,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        self.verb_page(prefix, order_by, descending, predicate, limit, token, principal, deadline, page_bytes, None)
+    }
+
+    /// `verb_query` whose rows carry only the members `select` names (feature
+    /// `verb-object-query-select`, ADR-0071).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verb_query_select(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: u32,
+        token: Option<&str>,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+        page_bytes: usize,
+        select: &BTreeSet<String>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        let select = Some(select);
+        self.verb_page(prefix, order_by, descending, predicate, limit, token, principal, deadline, page_bytes, select)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verb_page(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: u32,
+        token: Option<&str>,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+        page_bytes: usize,
+        select: Option<&BTreeSet<String>>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         let limit = if limit == 0 { MAX_VERB_QUERY_LIMIT } else { (limit as usize).min(MAX_VERB_QUERY_LIMIT) };
         self.query_objects_bounded(
             TokenPlane::Query,
@@ -1947,6 +1984,7 @@ impl ExecCtx {
             &ReadLimits { page: page_bytes, window: page_bytes, ..ReadLimits::default() },
             MAX_QUERY_ANCESTOR_READS,
             deadline,
+            select,
         )
     }
 
@@ -1982,6 +2020,7 @@ impl ExecCtx {
             &ReadLimits::default(),
             MAX_QUERY_ANCESTOR_READS,
             None,
+            None,
         )
     }
 
@@ -2016,6 +2055,7 @@ impl ExecCtx {
             &ReadLimits::default(),
             max_ancestor_reads,
             deadline,
+            None,
         )
     }
 
@@ -2043,7 +2083,12 @@ impl ExecCtx {
         limits: &ReadLimits,
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
+        select: Option<&BTreeSet<String>>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        let project = match select {
+            None => Projection::All,
+            Some(returned) => Projection::Only { returned, filter: predicate.map(|(key, _)| key), order: order_by },
+        };
         let (rows, next) = self.registry.judged(|| {
             self.query_page(
                 plane,
@@ -2058,7 +2103,7 @@ impl ExecCtx {
                 limits,
                 max_ancestor_reads,
                 deadline,
-                Projection::All,
+                project,
                 None,
             )
         })??;
@@ -2099,7 +2144,7 @@ impl ExecCtx {
                 &ReadLimits::default(),
                 MAX_QUERY_ANCESTOR_READS,
                 deadline,
-                Projection::Only { returned: mask, filter: filter.map(|(key, _)| key) },
+                Projection::Only { returned: mask, filter: filter.map(|(key, _)| key), order: None },
                 checks,
             )
         })??;
@@ -2110,8 +2155,8 @@ impl ExecCtx {
         Ok((listed, next))
     }
 
-    /// The page loop. `project` is what each row keeps of its members; only an unordered scan narrows it, and
-    /// only there do the site's `checks` judge a row.
+    /// The page loop. `project` is what each row keeps of its members; only the listing has the site's `checks`
+    /// judge a row.
     #[allow(clippy::too_many_arguments)]
     fn query_page(
         &self,
@@ -2191,6 +2236,7 @@ impl ExecCtx {
                     max_ancestor_reads,
                     deadline,
                     reads_at_start,
+                    project,
                 );
             }
         }
@@ -2309,20 +2355,20 @@ impl ExecCtx {
                                 more = true;
                                 break 'fetch;
                             }
-                            let object = crate::store::QueryObject {
+                            let mut object = crate::store::QueryObject {
                                 order_value: row.path.clone(),
                                 path: row.path,
                                 readable: crate::store::Attrs::new(),
                                 order_rank: 1,
                             };
-                            let weight = page_weight(&object, order_by);
+                            let weight = weigh_row(&mut object, order_by, project);
                             if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
                                 more = true;
                                 reason = "bytes";
                                 break 'fetch;
                             }
                             page_bytes.add(weight);
-                            out.push(PageRow { object, members: None });
+                            out.push(PageRow { object, members: None, weight });
                             continue;
                         }
                         _ => continue,
@@ -2387,9 +2433,8 @@ impl ExecCtx {
                     } else {
                         order_value
                     };
-                    project.after_filter(&mut readable);
-                    let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
-                    let weight = page_weight(&object, order_by);
+                    let mut object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
+                    let weight = weigh_row(&mut object, order_by, project);
                     // The first row always fits.
                     if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
                         more = true;
@@ -2397,7 +2442,7 @@ impl ExecCtx {
                         break 'fetch;
                     }
                     page_bytes.add(weight);
-                    out.push(PageRow { object, members: Some(members) });
+                    out.push(PageRow { object, members: Some(members), weight });
                 }
             }
             if next.is_none() {
@@ -2551,6 +2596,7 @@ impl ExecCtx {
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
         reads_at_start: usize,
+        project: Projection<'_>,
     ) -> Result<(Vec<PageRow>, Option<String>), PageTokenError> {
         let after: Option<RowPlace> = match token {
             Some(t) => {
@@ -2624,13 +2670,9 @@ impl ExecCtx {
                     }
                     let has_col = row.attrs.contains_key(col);
                     let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
-                    let Ok(Members::Readable { attrs: readable, holders, count, listed, .. }) = self.read_members(
-                        &row.path,
-                        Cow::Owned(row.attrs),
-                        principal,
-                        Keep::Unbounded,
-                        Projection::All,
-                    ) else {
+                    let Ok(Members::Readable { attrs: readable, holders, count, listed, .. }) =
+                        self.read_members(&row.path, Cow::Owned(row.attrs), principal, Keep::Unbounded, project)
+                    else {
                         continue;
                     };
                     if !row_is_listed(listed, count, owner_is_caller) {
@@ -2645,7 +2687,7 @@ impl ExecCtx {
                     // read is absent.
                     let (order_rank, order_value) = crate::store::order_key(readable.get(col).filter(|_| has_col));
                     let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
-                    let row = PageRow { object, members: Some(count) };
+                    let mut row = PageRow { object, members: Some(count), weight: 0 };
                     let side = |of: &RowPlace| cmp(row.place(), (of.0, &of.1, &of.2));
                     if after.as_ref().is_some_and(|a| side(a) != std::cmp::Ordering::Greater)
                         || dropped.as_ref().is_some_and(|d| side(d) != std::cmp::Ordering::Less)
@@ -2653,12 +2695,13 @@ impl ExecCtx {
                         continue;
                     }
                     let at = window.partition_point(|kept| cmp(kept.place(), row.place()) == std::cmp::Ordering::Less);
-                    window_bytes.add(page_weight(&row.object, Some(col)));
+                    row.weight = weigh_row(&mut row.object, Some(col), project);
+                    window_bytes.add(row.weight);
                     window.insert(at, row);
                     // At least one row stays.
                     while window.len() > want || (window.len() > 1 && window_bytes.bytes() > limits.window) {
                         let Some(last) = window.pop() else { break };
-                        window_bytes.give_back(page_weight(&last.object, Some(col)));
+                        window_bytes.give_back(last.weight);
                         dropped = Some((last.object.order_rank, last.object.order_value, last.object.path));
                     }
                 }
@@ -2675,7 +2718,7 @@ impl ExecCtx {
             .take(if limit == 0 { usize::MAX } else { limit })
             .enumerate()
             .take_while(|(at, row)| {
-                total = total.saturating_add(page_weight(&row.object, Some(col)));
+                total = total.saturating_add(row.weight);
                 *at == 0 || total <= limits.page
             })
             .count();
@@ -7307,21 +7350,26 @@ pub(crate) fn verb_page_bytes(memory: usize, divisor: usize) -> usize {
     (memory / divisor).min(PAGE_BYTES)
 }
 
-/// What a returned row weighs in its page: what the caller is given, and nothing a hidden record can move. A
-/// number's text is left out, since the stores may spell it differently. An array or object order value crosses to a verb a second time, so it counts as it does among the values.
-fn page_weight(row: &crate::store::QueryObject, order_by: Option<&str>) -> usize {
+/// Drops the members kept only to filter and place the row, and returns what it weighs in its page: what the caller
+/// is given, and nothing a hidden record can move. A number's text is left out, since the stores may spell it
+/// differently. An array or object order value crosses to a verb a second time, so it counts as it does among the
+/// values, also when `project` does not return it.
+fn weigh_row(row: &mut crate::store::QueryObject, order_by: Option<&str>, project: Projection<'_>) -> usize {
     let order = match row.order_rank {
         1 => row.order_value.len(),
         4 | 5 => order_by.and_then(|col| row.readable.get(col)).map_or(0, crate::strict_json::parsed_size),
         _ => 0,
     };
+    project.after_filter(&mut row.readable);
     crate::store::row_parsed_size(&row.readable).saturating_add(row.path.len()).saturating_add(order)
 }
 
-/// One row of a page, and how many members the caller reads on its object: `None` where they may only list it.
+/// One row of a page, how many members the caller reads on its object (`None` where they may only list it) and
+/// what it weighs.
 struct PageRow {
     object: crate::store::QueryObject,
     members: Option<usize>,
+    weight: usize,
 }
 
 impl PageRow {
@@ -11416,6 +11464,7 @@ mod tests {
                         10_000,
                         &ReadLimits::default(),
                         50,
+                        None,
                         None,
                     )
                     .expect("page");

@@ -158,7 +158,7 @@ fn a_function_behind_an_unadvertised_token_is_refused_by_name() {
             format!(r#"{set_at} (param "expected" (option $value)) (param "compare" (option string)) {written}"#),
             false,
         ),
-        ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#), false),
+        ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#), true),
         ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#), false),
     ];
     for (interface, function, signature, provided) in cases {

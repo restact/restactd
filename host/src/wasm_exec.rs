@@ -5814,17 +5814,15 @@ impl rest_act::plugin::object::Host for HostState {
 
     fn query_select(
         &mut self,
-        _prefix: String,
-        _order_by: Option<String>,
-        _descending: bool,
-        _predicate: Option<(String, String)>,
-        _limit: u32,
-        _cursor: Option<rest_act::plugin::object::QueryCursor>,
-        _properties: Vec<String>,
+        prefix: String,
+        order_by: Option<String>,
+        descending: bool,
+        predicate: Option<(String, String)>,
+        limit: u32,
+        cursor: Option<rest_act::plugin::object::QueryCursor>,
+        properties: Vec<String>,
     ) -> wasmtime::Result<rest_act::plugin::object::QueryPage> {
-        // The page has no error variant, so the refusal ends the invocation, as a refused `query` does.
-        let InvocationError { code, message } = unsupported_function("object.query-select");
-        Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Refused { code, detail: message })))
+        self.query_rows(prefix, order_by, descending, predicate, limit, cursor, Some(properties))
     }
 
     fn query(
@@ -5836,12 +5834,39 @@ impl rest_act::plugin::object::Host for HostState {
         limit: u32,
         cursor: Option<rest_act::plugin::object::QueryCursor>,
     ) -> wasmtime::Result<rest_act::plugin::object::QueryPage> {
+        self.query_rows(prefix, order_by, descending, predicate, limit, cursor, None)
+    }
+}
+
+impl HostState {
+    /// The body of `query` and `query-select`; `properties` is the selection as the guest gave it.
+    #[allow(clippy::too_many_arguments)]
+    fn query_rows(
+        &mut self,
+        prefix: String,
+        order_by: Option<String>,
+        descending: bool,
+        predicate: Option<(String, String)>,
+        limit: u32,
+        cursor: Option<rest_act::plugin::object::QueryCursor>,
+        properties: Option<Vec<String>>,
+    ) -> wasmtime::Result<rest_act::plugin::object::QueryPage> {
         // ADR-0071, feature `verb-object-query`. Deny-by-default on the `object` grant,
         // exactly as `shape`/`shape-at` do (an empty page, not an error — a read-denied
         // result is indistinguishable from an empty one throughout this interface).
         if !self.effective.data {
             return Ok(empty_query_page());
         }
+        // Counted as given, before the set drops repeats.
+        if properties.as_ref().is_some_and(|p| p.len() > MAX_OBJECT_KEYS) {
+            return Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Refused {
+                code: "invalid-input".to_string(),
+                detail: format!("at most {MAX_OBJECT_KEYS} properties may be selected"),
+            })));
+        }
+        // A reserved name is never carried in a selected row.
+        let select: Option<std::collections::BTreeSet<String>> =
+            properties.map(|p| p.into_iter().filter(|name| !is_reserved_property(name)).collect());
         // Before the grammar check and the cursor: a cursor is bound to the prefix without the '/'.
         let prefix = strip_leading_slash(prefix);
         // A prefix the listing refuses fails the call whatever the cursor holds, so it is judged before the
@@ -5870,23 +5895,20 @@ impl rest_act::plugin::object::Host for HostState {
         // foreign ones) — `shape`/`shape-at` set that precedent, and a page assembled
         // half from committed rows and half from in-flight ones would have no coherent
         // ordering or cursor. A verb needing its own in-flight value uses `get`.
-        let (rows, next) = self
-            .ctx
-            .verb_query(
-                &prefix,
-                order_by.as_deref(),
-                descending,
-                predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
-                limit,
-                token,
-                &self.principal,
-                self.wall.deadline,
-                data::verb_page_bytes(
-                    self.script_heap.map_or(self.max_memory, |heap| heap.min(self.max_memory)),
-                    self.page_divisor,
-                ),
-            )
-            .map_err(wasmtime::Error::new)?;
+        let order_by = order_by.as_deref();
+        let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
+        let (who, deadline) = (&self.principal, self.wall.deadline);
+        let bytes = data::verb_page_bytes(
+            self.script_heap.map_or(self.max_memory, |heap| heap.min(self.max_memory)),
+            self.page_divisor,
+        );
+        let page = match &select {
+            None => self.ctx.verb_query(&prefix, order_by, descending, predicate, limit, token, who, deadline, bytes),
+            Some(names) => self
+                .ctx
+                .verb_query_select(&prefix, order_by, descending, predicate, limit, token, who, deadline, bytes, names),
+        };
+        let (rows, next) = page.map_err(wasmtime::Error::new)?;
         Ok(rest_act::plugin::object::QueryPage {
             objects: rows
                 .into_iter()

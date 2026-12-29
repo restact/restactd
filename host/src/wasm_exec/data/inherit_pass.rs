@@ -62,10 +62,11 @@ pub(super) enum Projection<'a> {
     All,
     /// Every name, each value `null`.
     Names,
-    /// The `returned` members, and `filter`'s until the filter has been applied.
+    /// The `returned` members, and `filter`'s and `order`'s until the row has its place.
     Only {
         returned: &'a std::collections::BTreeSet<String>,
         filter: Option<&'a str>,
+        order: Option<&'a str>,
     },
 }
 
@@ -74,7 +75,9 @@ impl Projection<'_> {
     pub(super) fn lists(&self, name: &str) -> bool {
         match self {
             Self::All | Self::Names => true,
-            Self::Only { returned, filter } => returned.contains(name) || *filter == Some(name),
+            Self::Only { returned, filter, order } => {
+                returned.contains(name) || *filter == Some(name) || *order == Some(name)
+            }
         }
     }
 
@@ -87,11 +90,13 @@ impl Projection<'_> {
         }
     }
 
-    /// Drops the member kept for the filter alone.
+    /// Drops the members kept for the filter and the order alone.
     pub(super) fn after_filter(&self, members: &mut crate::store::Attrs) {
-        if let Self::Only { returned, filter: Some(key) } = self {
-            if !returned.contains(*key) {
-                members.remove(*key);
+        if let Self::Only { returned, filter, order } = self {
+            for key in filter.iter().chain(order) {
+                if !returned.contains(*key) {
+                    members.remove(*key);
+                }
             }
         }
     }

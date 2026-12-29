@@ -134,6 +134,7 @@ fn page(
             l,
             a.max_reads,
             None,
+            None,
         )
         .expect("page")
 }
@@ -410,6 +411,7 @@ fn a_placed_query_counts_ancestor_reads_per_group_of_rows() {
                 10_000,
                 &ReadLimits::default(),
                 max_reads,
+                None,
                 None,
             )
         };

@@ -306,6 +306,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `atomic-conditional`: a component importing `query` cannot LINK on an older
         // host, so the capability must be advertised in its own right.
         "verb-object-query",
+        // `object.query-select` (ADR-0071 C1): a component importing it cannot LINK on an older host.
+        "verb-object-query-select",
         // Verb self-path (ADR-0080): the `object.path` capability method (and its
         // `obj.path()` script binding) — the CONCRETE path of the bound object the
         // verb was invoked on, so a verb can address its own object without the
