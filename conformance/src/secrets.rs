@@ -1077,7 +1077,7 @@ fn object_apart(v: &Vault) -> Result<(), String> {
         let r = v.at(v.ah, "PUT", &p, &[("if-match", tag)], Some(&json!({"value": v.value()}).to_string()))?;
         failed_precondition(&r, "If-Match with the tag of the object at the same path")?;
     }
-    status(&v.object(v.ah, "DELETE", &p, None)?, 204).map_err(|e| format!("deleting the object: {e}"))?;
+    succeeded(&v.object(v.ah, "DELETE", &p, None)?).map_err(|e| format!("deleting the object: {e}"))?;
     v.unchanged(&p, &before, "deleting the object at the same path")?;
     v.put_object(v.ah, &p, r#"{"note":"plain"}"#)?;
     status(&v.at(v.ah, "DELETE", &p, &[], None)?, 204).map_err(|e| format!("deleting the secret: {e}"))?;
@@ -1092,7 +1092,7 @@ fn object_apart(v: &Vault) -> Result<(), String> {
         .map_err(|e| format!("another principal's secret above it: {e}"))?;
     status(&v.object(v.bh, "PUT", &top, Some(r#"{"k":"v"}"#))?, 201)
         .map_err(|e| format!("another principal's object above it: {e}"))?;
-    status(&v.object(v.bh, "DELETE", &top, None)?, 204).map_err(|e| format!("deleting the object above it: {e}"))?;
+    succeeded(&v.object(v.bh, "DELETE", &top, None)?).map_err(|e| format!("deleting the object above it: {e}"))?;
     v.unchanged(&inner, &before, "an object above it")
 }
 
@@ -1661,7 +1661,7 @@ fn only_as_stored(v: &Vault, member: &str) -> Result<(), String> {
         "acl": {"read": ["public"], "write": ["owner"]},
     }]});
     let r = v.send(Some(v.ah), "PUT", &format!("/act/{carrier}/props"), &[JSON], Some(&decls.to_string()))?;
-    status(&r, 204).map_err(|e| format!("declaring `{member}`: {e}"))?;
+    succeeded(&r).map_err(|e| format!("declaring `{member}`: {e}"))?;
     v.put_object(v.ah, &object, r#"{"k":"v"}"#)?;
     v.made(&secret, &json!({"value": v.value()}))?;
     let shows = |what: &str, tag: &str| -> Result<(), String> {
