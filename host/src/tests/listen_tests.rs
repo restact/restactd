@@ -8,10 +8,11 @@
 //! in time run in real time with deadlines of at least 2 s.
 use crate::server::listen::{
     cap_below_limits_warning, headroom, nofile_plan, parse_deadline_ms, parse_max_connections,
-    parse_max_connections_per_source, parse_probe_bind, serve_listeners, serve_with_limits, source_key, ConnLimits,
-    ConnStats, Ended, RefusalLog, SendStallGuard, ShareGuard, ShareMap, DEFAULT_HEADER_READ_TIMEOUT_MS,
-    MAX_REQUEST_HEAD_BYTES,
+    parse_max_connections_per_source, parse_probe_bind, probe_limits, serve_listeners, serve_with_limits, source_key,
+    when_set, ConnLimits, ConnStats, Ended, RefusalLog, SendStallGuard, ShareGuard, ShareMap,
+    DEFAULT_HEADER_READ_TIMEOUT_MS, MAX_REQUEST_HEAD_BYTES,
 };
+use crate::server::serve::drain_deadline;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path, State};
 use axum::routing::{get, post};
@@ -358,6 +359,7 @@ fn limits(max: Option<usize>, header: Option<Duration>, send: Option<Duration>) 
         header_read: header,
         send_stall: send,
         head_bytes: MAX_REQUEST_HEAD_BYTES,
+        drain: None,
         send_buffer: None,
     }
 }
@@ -367,6 +369,8 @@ struct Srv {
     stats: Arc<ConnStats>,
     hooks: Arc<Hooks>,
     stop: Arc<Notify>,
+    /// Set `true` for the second signal.
+    hurry: watch::Sender<bool>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -376,10 +380,11 @@ async fn spawn_srv(l: ConnLimits) -> Srv {
     let (stats, hooks, stop) = (Arc::new(ConnStats::default()), Arc::new(Hooks::default()), Arc::new(Notify::new()));
     let (stats2, stop2) = (stats.clone(), stop.clone());
     let app = router(hooks.clone());
+    let (hurry, hurried) = watch::channel(false);
     let handle = tokio::spawn(async move {
-        serve_with_limits(listener, app, l, stats2, async move { stop2.notified().await }).await;
+        serve_with_limits(listener, app, l, stats2, async move { stop2.notified().await }, when_set(hurried)).await;
     });
-    Srv { addr, stats, hooks, stop, handle }
+    Srv { addr, stats, hooks, stop, hurry, handle }
 }
 
 /// A shutdown future that resolves once the watch holds `true`; the sender's drop also ends it.
@@ -967,6 +972,7 @@ async fn spawn_two(main: Side, probe: Side) -> Two {
                 default_limits(),
                 stats.clone(),
                 when_stopped(stop_tx.subscribe()),
+                std::future::pending(),
             )),
             Side::Fault(rx) => Box::pin(async move {
                 let _ = rx.await;
@@ -1339,5 +1345,178 @@ fn s6_a_refused_share_warning_cases() {
         s6_a_refused_source_holds_no_global_slot,
         s7_the_share_is_checked_before_the_global_permit,
         s8_the_share_warning_names_the_variable_and_never_the_peer,
+    );
+}
+
+// ---------------------------------------------------------------- the drain deadline
+
+const PARTIAL_HEAD: &[u8] = b"GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ";
+
+fn drain_limits(drain: Option<Duration>) -> ConnLimits {
+    ConnLimits { drain, ..default_limits() }
+}
+
+/// A connection that is part way through a request head, counted by the server.
+async fn partial_head(srv: &Srv) -> TcpStream {
+    let mut c = TcpStream::connect(srv.addr).await.unwrap();
+    c.write_all(PARTIAL_HEAD).await.unwrap();
+    poll_until("the connection counted", REAL_BOUND, || srv.stats.open() == 1).await;
+    // Let the server read the bytes before the signal.
+    sleep(Duration::from_millis(200)).await;
+    c
+}
+
+/// The loop returns within `bound` and leaves nothing open.
+async fn ends_within(srv: &mut Srv, bound: Duration, what: &str) {
+    timeout(bound, &mut srv.handle).await.unwrap_or_else(|_| panic!("{what}: still draining after {bound:?}")).unwrap();
+    assert!(srv.stats.finished(), "{what}");
+    assert_eq!(srv.stats.open(), 0, "{what}");
+}
+
+async fn still_draining(srv: &mut Srv, for_how_long: Duration, what: &str) {
+    assert!(timeout(for_how_long, &mut srv.handle).await.is_err(), "{what}: the loop returned early");
+    assert!(!srv.stats.finished(), "{what}");
+}
+
+async fn l26_a_partial_head_is_closed_at_the_drain_deadline() {
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        layer.clone(),
+    ));
+    let mut srv = spawn_srv(drain_limits(Some(Duration::from_secs(2)))).await;
+    let mut c = partial_head(&srv).await;
+    let peer = c.local_addr().unwrap();
+    let t0 = Instant::now();
+    srv.stop.notify_one();
+    still_draining(&mut srv, Duration::from_secs(1), "before the deadline").await;
+    read_until_closed(&mut c, REAL_BOUND).await;
+    assert!(t0.elapsed() >= Duration::from_secs(2), "closed before the deadline: {:?}", t0.elapsed());
+    ends_within(&mut srv, REAL_BOUND, "after the forced close").await;
+    let warns: Vec<_> = layer
+        .events()
+        .into_iter()
+        .filter(|e| e.target == crate::telemetry::facade::TARGET_CONNECTIONS && e.level == "WARN")
+        .collect();
+    assert_eq!(warns.len(), 1, "one warning for the forced close");
+    let all = warns[0].fields.values().cloned().collect::<Vec<_>>().join(" ");
+    assert!(all.contains("closing 1 connection"), "it counts what was closed: {all}");
+    assert!(!all.contains("127.0.0.1") && !all.contains(&peer.port().to_string()), "it names no peer: {all}");
+}
+
+async fn l27_a_client_that_stops_reading_is_closed_at_the_drain_deadline() {
+    let mut srv = spawn_srv(drain_limits(Some(Duration::from_secs(2)))).await;
+    let mut c = small_rcvbuf_client(srv.addr);
+    c.write_all(get_req("/big", "").as_bytes()).await.unwrap();
+    poll_until("/big entered", REAL_BOUND, || srv.hooks.big_entered.load(Ordering::SeqCst) == 1).await;
+    srv.stop.notify_one();
+    still_draining(&mut srv, Duration::from_secs(1), "while the response is stalled").await;
+    ends_within(&mut srv, REAL_BOUND, "a stalled reader").await;
+    drop(c);
+}
+
+async fn l28_a_request_released_before_the_deadline_is_delivered_and_ends_the_drain_early() {
+    let mut srv = spawn_srv(drain_limits(Some(Duration::from_secs(60)))).await;
+    let mut held = Conn::new(srv.addr).await;
+    held.send(get_req("/gate", "").as_bytes()).await;
+    poll_until("/gate entered", REAL_BOUND, || srv.hooks.gate_entered.load(Ordering::SeqCst) == 1).await;
+    srv.stop.notify_one();
+    still_draining(&mut srv, Duration::from_millis(500), "with a request in progress").await;
+    srv.hooks.release.notify_one();
+    let (head, body) = held.response().await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body.len(), 64);
+    ends_within(&mut srv, Duration::from_secs(5), "once the request finished").await;
+}
+
+async fn l29_the_second_signal_cuts_the_drain_short() {
+    let mut srv = spawn_srv(drain_limits(Some(Duration::from_secs(60)))).await;
+    let mut c = partial_head(&srv).await;
+    srv.stop.notify_one();
+    still_draining(&mut srv, Duration::from_millis(500), "after the first signal").await;
+    srv.hurry.send(true).unwrap();
+    read_until_closed(&mut c, Duration::from_secs(5)).await;
+    ends_within(&mut srv, Duration::from_secs(5), "after the second signal").await;
+}
+
+async fn l30_a_dropped_second_signal_sender_is_no_second_signal() {
+    let (tx, rx) = watch::channel(false);
+    drop(tx);
+    assert!(timeout(Duration::from_millis(300), when_set(rx)).await.is_err(), "a dropped sender resolved the wait");
+    let (tx, rx) = watch::channel(false);
+    tx.send(true).unwrap();
+    timeout(REAL_BOUND, when_set(rx)).await.expect("a set value resolves");
+
+    let mut srv = spawn_srv(drain_limits(Some(Duration::from_secs(60)))).await;
+    let _c = partial_head(&srv).await;
+    drop(std::mem::replace(&mut srv.hurry, watch::channel(false).0));
+    srv.stop.notify_one();
+    still_draining(&mut srv, Duration::from_secs(1), "with the second-signal sender gone").await;
+}
+
+async fn l31_an_idle_keep_alive_connection_still_closes_at_once() {
+    let mut srv = spawn_srv(drain_limits(Some(Duration::from_secs(60)))).await;
+    let mut c = Conn::new(srv.addr).await;
+    let (head, _) = c.get("/ok").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    srv.stop.notify_one();
+    read_until_closed(&mut c.s, Duration::from_secs(5)).await;
+    ends_within(&mut srv, Duration::from_secs(5), "with only an idle connection").await;
+}
+
+async fn l32_without_a_drain_deadline_the_loop_waits() {
+    let mut srv = spawn_srv(drain_limits(None)).await;
+    let mut held = Conn::new(srv.addr).await;
+    held.send(get_req("/gate", "").as_bytes()).await;
+    poll_until("/gate entered", REAL_BOUND, || srv.hooks.gate_entered.load(Ordering::SeqCst) == 1).await;
+    srv.stop.notify_one();
+    still_draining(&mut srv, Duration::from_secs(2), "with no deadline").await;
+    srv.hooks.release.notify_one();
+    let (head, _) = held.response().await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    ends_within(&mut srv, REAL_BOUND, "once the request finished").await;
+}
+
+/// The header deadline is off here, so only the probe listener's own drain can close the connection.
+async fn l33_the_probe_listeners_limits_bound_its_drain() {
+    let limits = ConnLimits { header_read: None, ..probe_limits(None) };
+    assert_eq!(limits.drain, Some(Duration::from_secs(5)));
+    let mut srv = spawn_srv(limits).await;
+    let _c = partial_head(&srv).await;
+    srv.stop.notify_one();
+    ends_within(&mut srv, REAL_BOUND, "a partial head on the probe listener").await;
+}
+
+fn p9_the_drain_deadline_is_the_request_timeout_and_five_seconds() {
+    assert_eq!(drain_deadline(60_000), Duration::from_secs(65));
+    assert_eq!(drain_deadline(1_000), Duration::from_secs(6));
+    assert_eq!(drain_deadline(0), Duration::from_secs(65), "with the timeout off its default stands in");
+}
+
+#[test]
+fn p9_drain_deadline_cases() {
+    crate::tests::test_support::run_cases!(p9_the_drain_deadline_is_the_request_timeout_and_five_seconds,);
+}
+
+#[test]
+fn l26_drain_deadline_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l26_a_partial_head_is_closed_at_the_drain_deadline,
+        l27_a_client_that_stops_reading_is_closed_at_the_drain_deadline,
+        l28_a_request_released_before_the_deadline_is_delivered_and_ends_the_drain_early,
+        l29_the_second_signal_cuts_the_drain_short,
+    );
+}
+
+#[test]
+fn l30_drain_signal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l30_a_dropped_second_signal_sender_is_no_second_signal,
+        l31_an_idle_keep_alive_connection_still_closes_at_once,
+        l32_without_a_drain_deadline_the_loop_waits,
+        l33_the_probe_listeners_limits_bound_its_drain,
     );
 }

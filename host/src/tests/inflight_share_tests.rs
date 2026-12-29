@@ -777,3 +777,90 @@ async fn n12_a_ping_that_panics_does_not_wedge_the_probe() {
     let r = at_once(spawn(&app, get_req("/readyz", None)), "the next probe").await;
     assert_eq!(r.status, StatusCode::OK, "the next probe pings again: {}", r.body);
 }
+
+// ---- the drain: no request starts once the host is stopping (ADR-0166) --------------------------
+
+/// The state with a stop signal the test holds.
+fn with_stop_signal(st: Arc<AppState>) -> (Arc<AppState>, tokio::sync::watch::Sender<bool>) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.draining = rx;
+    (Arc::new(st), tx)
+}
+
+fn open_host() -> Arc<AppState> {
+    build(Arc::new(MemStore::new()), Cfg { no_secret: true, ..Cfg::default() })
+}
+
+fn assert_stopping(r: &Resp, what: &str) {
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", r.body);
+    assert!(r.body.contains(r#""restact_code":"unavailable""#), "{what}: {}", r.body);
+    assert_eq!(r.headers.get(header::RETRY_AFTER).map(|v| v.to_str().unwrap()), Some("1"), "{what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waiting_for_a_permit_at_the_stop_is_refused_and_never_runs() {
+    let (st, stop) = with_stop_signal(open_host());
+    let gate = Gate::new();
+    let (app, available) = guard(small_app(&gate), &st, limits(1, None), false);
+    let holder = spawn(&app, get_req("/a", None));
+    wait_reached(&gate, 1).await;
+    let mut queued = spawn(&app, get_req("/b", None));
+    assert_still_waiting(&mut queued, "the second request with the only permit taken").await;
+    stop.send(true).unwrap();
+    let r = at_once(queued, "the waiting request once the stop begins").await;
+    assert_stopping(&r, "the waiting request");
+    gate.release_all();
+    finish(vec![holder], "the request that held a permit").await;
+    assert_eq!(gate.reached.load(Ordering::SeqCst), 1, "the refused request never ran");
+    assert_eq!(available().0, 1, "no permit leaked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_after_the_stop_is_refused_although_a_permit_is_free() {
+    let (st, stop) = with_stop_signal(open_host());
+    let gate = Gate::new();
+    gate.release_all();
+    let (app, available) = guard(small_app(&gate), &st, limits(4, None), false);
+    stop.send(true).unwrap();
+    let r = at_once(spawn(&app, get_req("/a", None)), "a request after the stop").await;
+    assert_stopping(&r, "a request after the stop");
+    assert_eq!(gate.reached.load(Ordering::SeqCst), 0, "it never ran");
+    assert_eq!(available().0, 4, "no permit leaked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stop_refuses_waiting_requests_behind_the_anonymous_share_too() {
+    let (st, stop) = with_stop_signal(authed());
+    let gate = Gate::new();
+    let (app, available) = guard(small_app(&gate), &st, limits(2, Some(1)), false);
+    let anon = spawn(&app, get_req("/a", None));
+    wait_reached(&gate, 1).await;
+    let alice = spawn(&app, get_req("/b", Some(&token("alice"))));
+    wait_reached(&gate, 2).await;
+    let mut bob = spawn(&app, get_req("/c", Some(&token("bob"))));
+    assert_still_waiting(&mut bob, "bob with every permit taken").await;
+    stop.send(true).unwrap();
+    assert_stopping(&at_once(bob, "bob once the stop begins").await, "bob");
+    let late = at_once(spawn(&app, get_req("/d", Some(&token("carol")))), "an authenticated latecomer").await;
+    assert_stopping(&late, "an authenticated latecomer");
+    let probe = at_once(spawn(&app, get_req("/healthz", None)), "a probe after the stop").await;
+    assert_stopping(&probe, "a probe after the stop, as without a share");
+    gate.release_all();
+    finish(vec![anon, alice], "the requests that held permits").await;
+    assert_eq!(gate.reached.load(Ordering::SeqCst), 2, "no refused request ran");
+    assert_eq!(available(), (2, 1), "nothing leaked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_with_the_cap_off_refuses_the_same_way() {
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let gate = Gate::new();
+    gate.release_all();
+    let app = small_app(&gate).layer(axum::middleware::from_fn_with_state(rx, inflight::refuse_while_draining));
+    finish(vec![spawn(&app, get_req("/a", None))], "before the stop").await;
+    stop.send(true).unwrap();
+    let r = at_once(spawn(&app, get_req("/b", None)), "after the stop").await;
+    assert_stopping(&r, "after the stop, cap off");
+    assert_eq!(gate.reached.load(Ordering::SeqCst), 1, "only the first ran");
+}
