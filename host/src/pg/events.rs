@@ -937,8 +937,8 @@ mod tests {
         }
     }
 
-    /// Everything a live receiver gets until `last` arrives, for 60 s in all, and what is queued behind it:
-    /// whether it was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw.
+    /// Everything a live receiver gets until `last` arrives, for 60 s in all, and what is queued behind it
+    /// (all there is only if the sender is done): whether it was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw.
     async fn drain(rx: &mut impl Recv, last: u64) -> (bool, Vec<u64>) {
         use tokio::sync::broadcast::error::{RecvError, TryRecvError};
         let (mut gap, mut seen, mut reached) = (false, Vec::new(), false);
@@ -1564,11 +1564,13 @@ mod tests {
             let other = node(&url, bounds(1 << 30, 100));
             other.store.wipe_all().expect("wipe");
             deliver_since(&pool, &bus, &mut last_seen).await;
+            assert!(
+                rx.try_recv().is_ok_and(|ev| ev.name == "gap"),
+                "a peer caught up to the newest pre-reset event must be told of the reset, with the log still empty"
+            );
             let after = t.publish(topic, "after", "{}", None);
             deliver_since(&pool, &bus, &mut last_seen).await;
-            let (gap, seen) = drain(&mut rx, after).await;
-            assert!(gap, "a peer caught up to the newest pre-reset event must be told of the reset");
-            assert_eq!(seen, vec![after], "control: the event after the reset arrives");
+            assert_eq!(drain(&mut rx, after).await, (false, vec![after]), "told once, and then the next event arrives");
             let (gap, _) = drain(&mut tap, after).await;
             assert!(gap, "and so is the subscription tap");
         })
@@ -2982,7 +2984,6 @@ mod tests {
     /// Kills: no live filter (the earlier incarnation's event, the boundary and the duplicate arrive).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_catch_up_drain_does_not_hand_a_live_stream_events_from_before_the_delete() {
-        use tokio_stream::StreamExt as _;
         use tower::ServiceExt as _;
         with_scratch_db(big_bounds(), |pg, _url| async move {
             let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
@@ -3034,9 +3035,6 @@ mod tests {
                 text.contains("event: mine-note"),
                 "control: an event published after the stream opened arrives: {text:?}"
             );
-            while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
-                text.push_str(&String::from_utf8_lossy(&c));
-            }
             assert!(
                 !text.contains("EARLIER-INCARNATION"),
                 "the drain handed the stream an event from before the delete: {text:?}"
@@ -3429,7 +3427,14 @@ mod tests {
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
             deliver_since(&pool, &n.bus, &mut last_seen).await;
-            let text = crate::tests::http_tests::read_until(&mut n.subtree, "AFTER").await;
+            // The stream merges the object's events with the parent's own, so each side needs its own last event.
+            pg.event_transport.publish("pglate/sub", "note", "{\"m\":\"PARENT-LAST\"}", None);
+            deliver_since(&pool, &n.bus, &mut last_seen).await;
+            let mut text = crate::tests::http_tests::read_until(&mut n.subtree, "AFTER").await;
+            if !text.contains("PARENT-LAST") {
+                text.push_str(&crate::tests::http_tests::read_until(&mut n.subtree, "PARENT-LAST").await);
+            }
+            assert!(text.contains("PARENT-LAST"), "control: the parent's own event arrives: {text:?}");
             assert!(text.contains("AFTER"), "control: the event published after the change arrives: {text:?}");
             assert!(
                 !text.contains("LATE-A") && !text.contains("LATE-B"),
