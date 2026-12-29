@@ -3297,11 +3297,12 @@ impl ExecCtx {
         drop(gate);
         // Asked for a refusal as for an answer; a store fault is returned at once.
         if let Some(turn) = turn.filter(|_| !matches!(pass, Err(PassError::Failed(_)))) {
-            // Every rule too, stored or not, and what its read lists take by `prop:`.
+            // A name stored here, and one looked for above with what its read lists take by `prop:` there. The rule
+            // of a name that is neither decides nothing.
             let held = stored.attrs.keys().chain(stored.left_out.0.keys()).map(String::as_str);
             let held = held.filter(|name| !is_reserved_property(name));
-            let judged_by = rules.iter().map(PropertyRule::name).chain(asked.iter().copied());
-            turn.check(object_path, held.chain(judged_by));
+            let above = wanted.iter().flat_map(|r| std::iter::once(r.name()).chain(r.read_prop_names()));
+            turn.check(object_path, held.chain(above));
         }
         let (inherited, hidden, listed) = match pass? {
             Pass::Denied { unresolvable, listed } => return Ok(Members::Denied { unresolvable, listed }),
