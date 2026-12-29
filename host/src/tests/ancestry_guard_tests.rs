@@ -1088,9 +1088,10 @@ async fn an_operator_write_dispatched_to_an_accessor_is_not_exempt() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let x = format!("{t}/5");
         seed(&st, &format!("{x}/c"), Some("alice"));
-        let r =
-            call(&st, "PATCH", &format!("/act/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#)
-                .await;
+        // The accessor is alice's, so the operator has to ask for it.
+        let signal = [(SIGNAL.0, "ancestor-claim, run-accessor")];
+        let r = call(&st, "PATCH", &format!("/act/{x}"), Some("op"), &signal, Some("application/json"), r#"{"k":"v"}"#)
+            .await;
         assert_claim(&r, &x, &format!("[{n}] an operator PATCH that dispatches to :set"));
     }
 }

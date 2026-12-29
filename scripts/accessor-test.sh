@@ -949,6 +949,90 @@ else
   say "skip: Python runner not built ($PYR)"
 fi
 
+# suite_operator <label> <binding>: an operator's object write asks before it runs an accessor somebody else owns
+# or wrote, and X-Restact-Operator-Exempt carries the choice. The host names `sub:op` in RESTACT_ADMIN_REOWN.
+XH=X-Restact-Operator-Exempt
+# op_asked <desc> <accessor> curl-args: 403 forbidden whose detail names the accessor.
+op_asked() {
+  local d="$1" w="$2" g c; shift 2; g="$(curl -gs -w '\n%{http_code}' "$@")"; c="${g##*$'\n'}"; g="${g%$'\n'*}"
+  if [ "$c" = 403 ] && printf '%s' "$g" | jq -e --arg n ":$w" '.restact_code == "forbidden" and (.detail | contains($n))' >/dev/null 2>&1
+  then ok "$d (403 names :$w)"; else bad "$d — wanted 403 forbidden naming ':$w', got $c $g"; fi
+}
+# op_object <desc> <path>: alice's object holding k=0, which bob and the operator may write and delete.
+op_object() {
+  code "$1" 201 -H "$(au_bearer alice)" -X PUT -H "$JA" \
+    -d '{"k":"0","$policy":{"read":["public"],"write":["owner","sub:bob","sub:op"],"delete":["owner","sub:bob","sub:op"]}}' "$B/act/$2"
+}
+# op_deploy <desc> <route> curl-args: alice deploys an action accessor.
+op_deploy() {
+  local d="$1" v="$2"; shift 2
+  code "$d" 201 -H "$(au_bearer alice)" -X POST "$@" "$B/act/modules?verb=$v&kind=action&exec=public&$WALL"
+}
+suite_operator() {
+  local m="$1" binding="$2" OPR ALICE BOB o
+  OPR="$(au_bearer op)"; ALICE="$(au_bearer alice)"; BOB="$(au_bearer bob)"
+  local CW=(-H 'Content-Type: application/wasm' --data-binary @"$OP") PUTV=(-X PUT --data-binary 'set k v')
+  say "[$m] an operator's object write and accessor verbs"
+  for o in opw/1 opw/2 opw/3 opw/4 opw/5; do op_object "[$m] alice creates $o" "$o"; done
+  for o in opw/1 opw/2 opw/3; do op_deploy "[$m] alice deploys $o:update (component)" "$o:update" "${CW[@]}"; done
+  op_deploy "[$m] alice deploys opw/4:delete (component)" opw/4:delete "${CW[@]}"
+
+  op_asked "[$m] operator PUT over alice's :update" update -H "$OPR" "${PUTV[@]}" "$B/act/opw/1"
+  op_asked "[$m] ... the ancestor-claim value alone makes no choice" update -H "$OPR" -H "$XH: ancestor-claim" "${PUTV[@]}" "$B/act/opw/1"
+  body "[$m] ... and nothing ran" '"k":"0"' "$B/act/opw/1"
+  body "[$m] control: bob's PUT runs the accessor" 'ok' -H "$BOB" "${PUTV[@]}" "$B/act/opw/1"
+  body "[$m] ... and writes" '"k":"v"' "$B/act/opw/1"
+  op_asked "[$m] operator DELETE over alice's :delete" delete -H "$OPR" -X DELETE "$B/act/opw/4"
+  code "[$m] ... the object stands" 200 "$B/act/opw/4"
+
+  code "[$m] skip-accessor from a writer" 403 -H "$BOB" -H "$XH: skip-accessor" "${PUTV[@]}" "$B/act/opw/2"
+  code "[$m] skip-accessor from the object's owner" 403 -H "$ALICE" -H "$XH: skip-accessor" "${PUTV[@]}" "$B/act/opw/2"
+  code "[$m] both values from the operator" 400 -H "$OPR" -H "$XH: run-accessor, skip-accessor" "${PUTV[@]}" "$B/act/opw/2"
+  code "[$m] both values from a writer" 403 -H "$BOB" -H "$XH: run-accessor, skip-accessor" "${PUTV[@]}" "$B/act/opw/2"
+  body "[$m] ... none of them ran the accessor or wrote" '"k":"0"' "$B/act/opw/2"
+  body "[$m] run-accessor runs it" 'ok' -H "$OPR" -H "$XH: run-accessor" "${PUTV[@]}" "$B/act/opw/2"
+  body "[$m] ... and writes" '"k":"v"' "$B/act/opw/2"
+  code "[$m] skip-accessor writes the stored object" 204 -H "$OPR" -H "$XH: skip-accessor" -X PUT -H "$JA" -d '{"k":"plain"}' "$B/act/opw/3"
+  body "[$m] ... as sent" '"k":"plain"' "$B/act/opw/3"
+  # A coupled binding's delete also removes the anchored verbs, which the operator has no authority over.
+  if [ "$binding" = strict ]; then
+    code "[$m] skip-accessor DELETE over alice's anchored verb" 403 -H "$OPR" -H "$XH: skip-accessor" -X DELETE "$B/act/opw/4"
+    code "[$m] ... the object stands" 200 "$B/act/opw/4"
+  else
+    code "[$m] skip-accessor DELETE removes the stored object" 204 -H "$OPR" -H "$XH: skip-accessor" -X DELETE "$B/act/opw/4"
+    code "[$m] ... it is gone" 404 "$B/act/opw/4"
+  fi
+  code "[$m] skip-accessor DELETE with no accessor is the plain delete" 204 -H "$OPR" -H "$XH: skip-accessor" -X DELETE "$B/act/opw/5"
+  for o in opw/3 opw/5; do
+    if grep -F "$o" "$LOG" | grep -q skip-accessor; then ok "[$m] the operator log names $o and the choice"
+    else bad "[$m] no operator log line naming $o and skip-accessor"; fi
+  done
+  if grep -F opw/2 "$LOG" | grep -q run-accessor; then ok "[$m] the operator log names run-accessor"
+  else bad "[$m] no operator log line naming opw/2 and run-accessor"; fi
+
+  local JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+  if [ ! -f "$JSR" ]; then
+    if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then bad "[$m] JS runner missing ($JSR)"; else say "[$m] skip: JS runner not built"; fi
+    return
+  fi
+  local JS=(-H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.set("ran","1"); return "ran"; }')
+  local name meth
+  for name in set:PATCH create:POST; do
+    meth="${name#*:}"; name="${name%:*}"; o="opj/$name"
+    op_object "[$m] alice creates $o" "$o"
+    code "[$m] alice deploys $o:$name (JS)" 201 -H "$ALICE" -X POST "${JS[@]}" "$B/act/modules?verb=$o:$name&kind=action&exec=public&lang=text/javascript&$WALL"
+    op_asked "[$m] operator $meth over alice's :$name" "$name" -H "$OPR" -X "$meth" -H "$JA" -d '{"k":"v"}' "$B/act/$o"
+    code "[$m] skip-accessor on $meth" 400 -H "$OPR" -H "$XH: skip-accessor" -X "$meth" -H "$JA" -d '{"k":"v"}' "$B/act/$o"
+    nbody "[$m] ... neither ran the accessor" '"ran"' "$B/act/$o"
+    body "[$m] run-accessor runs :$name" 'ran' -H "$OPR" -H "$XH: run-accessor" -X "$meth" -H "$JA" -d '{"k":"v"}' "$B/act/$o"
+    body "[$m] ... and it wrote" '"ran"' "$B/act/$o"
+  done
+}
+for binding in implicit strict; do
+  start_host RESTACT_JWT_SECRET="$JWT_KEY" RESTACT_ADMIN_REOWN=sub:op RESTACT_OBJECT_BINDING="$binding" && suite_operator "operator/in-process/$binding" "$binding"
+  start_host RESTACT_JWT_SECRET="$JWT_KEY" RESTACT_ADMIN_REOWN=sub:op RESTACT_OBJECT_BINDING="$binding" RESTACT_ISOLATION=process && suite_operator "operator/process/$binding" "$binding"
+done
+
 # Accessor dispatch can be disabled, falling back to stored data on the same routes.
 say "RESTACT_ACCESSOR_DISPATCH=off — CRUD always serves stored data"
 start_host RESTACT_ACCESSOR_DISPATCH=off || true

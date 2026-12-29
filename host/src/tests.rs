@@ -377,6 +377,9 @@ pub(crate) mod transport_guard_tests;
 pub(crate) mod ancestry_guard_tests;
 #[cfg(test)]
 pub(crate) mod anchor_delete_tests;
+/// An operator's object write asks before it runs another's accessor (ADR-0031).
+#[cfg(test)]
+mod operator_accessor_tests;
 /// A delete gives no object new readers, and replay stops where the readers change (ADR-0226).
 #[cfg(test)]
 mod handed_down_delete_tests;
