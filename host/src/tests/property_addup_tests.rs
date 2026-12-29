@@ -1356,11 +1356,15 @@ enum MidCall {
     SecondAdmits,
     /// The same, and it says `final` for a property that already has a value.
     SecondFinal,
+    /// The one declaration is removed, and none applies any more.
+    Removed,
 }
 
 async fn a_commit_checks_the_rules_in_force_then(atomic: bool) {
     let mut bad = Vec::new();
-    for change in [MidCall::Narrowed, MidCall::SecondExcludes, MidCall::SecondAdmits, MidCall::SecondFinal] {
+    for change in
+        [MidCall::Narrowed, MidCall::SecondExcludes, MidCall::SecondAdmits, MidCall::SecondFinal, MidCall::Removed]
+    {
         let (reached_tx, reached_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let gate = Arc::new((Mutex::new(reached_tx), Mutex::new(release_rx)));
@@ -1405,6 +1409,7 @@ async fn a_commit_checks_the_rules_in_force_then(atomic: bool) {
             let change_rules = async {
                 match change {
                     MidCall::Narrowed => fx.declare(LO, &s, vec![rule(&n, &PUBLIC, &OWNER)]).await,
+                    MidCall::Removed => fx.declare(LO, &s, Vec::new()).await,
                     MidCall::SecondExcludes => fx.declare(HI, &w, vec![rule(&n, &PUBLIC, &ADMIT_WIDE[..1])]).await,
                     MidCall::SecondAdmits => fx.declare(HI, &w, vec![rule(&n, &PUBLIC, &ADMIT_WIDE)]).await,
                     MidCall::SecondFinal => {
@@ -1421,6 +1426,7 @@ async fn a_commit_checks_the_rules_in_force_then(atomic: bool) {
                 MidCall::Narrowed | MidCall::SecondExcludes => StatusCode::FORBIDDEN,
                 MidCall::SecondFinal => StatusCode::CONFLICT,
                 MidCall::SecondAdmits => StatusCode::OK,
+                MidCall::Removed => StatusCode::SERVICE_UNAVAILABLE,
             };
             if wrote != matches!(change, MidCall::SecondAdmits) || status != want {
                 bad.push(format!("[{}] {change:?}: wrote={wrote} ({status})", fx.ctx));

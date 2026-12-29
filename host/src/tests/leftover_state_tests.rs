@@ -709,8 +709,9 @@ async fn more_state_rows_than_a_listing_page_are_cleared() {
     assert!(wrong.is_empty(), "state left at a pattern below the object is cleared:\n{}", wrong.join("\n"));
 }
 
-/// The frame's verb is gone by the time it commits: the shared value it wrote lands with its delete of the parent.
-async fn a_shared_write_that_lands_with_the_delete_is_kept() {
+/// The frame's verb is gone by the time it commits, so the shared value it wrote is refused. Its delete of the
+/// parent stays only at the conditional level, where it was made during the call.
+async fn a_shared_write_with_no_definition_left_is_refused() {
     for b in backends() {
         for (level, atomic) in LEVELS {
             let n = format!("{} {level}", b.name);
@@ -728,10 +729,10 @@ async fn a_shared_write_that_lands_with_the_delete_is_kept() {
             assert!(park.wait_reached(std::time::Duration::from_secs(60)), "[{n}] the hold did not fire");
             assert!(fx.exec.registry().remove_native(&def, "run"), "[{n}] control: the native was there");
             park.release();
-            let out = th.join().expect("invocation thread").unwrap_or_else(|e| panic!("[{n}] {e:?}"));
-            assert_eq!(String::from_utf8_lossy(&out), "ok\n1\nok", "[{n}]");
-            assert!(!fx.exists(&o), "[{n}] the parent is gone");
-            assert_eq!(fx.state(&def).get("cnt"), Some(&json!("3")), "[{n}] the write is kept: {:?}", fx.state(&def));
+            let out = th.join().expect("invocation thread");
+            assert!(matches!(out, Err(InvokeError::Busy { retry_after_secs: 1, .. })), "[{n}] {out:?}");
+            assert_eq!(fx.exists(&o), atomic, "[{n}] the parent");
+            assert_eq!(fx.state(&def).get("cnt"), None, "[{n}] nothing is stored: {:?}", fx.state(&def));
         }
     }
 }
@@ -835,7 +836,7 @@ cell!(leftover_state_repeated_delete, a_repeated_delete_clears_the_state_while_v
 cell!(leftover_state_repeated_delete_refused, a_refused_repeated_delete_clears_nothing_and_says_nothing_of_the_state);
 cell!(leftover_state_repeated_delete_native, a_repeated_delete_keeps_the_state_a_native_shares);
 cell!(leftover_state_many_rows, more_state_rows_than_a_listing_page_are_cleared);
-cell!(leftover_state_write_with_the_delete, a_shared_write_that_lands_with_the_delete_is_kept);
+cell!(leftover_state_write_with_the_delete, a_shared_write_with_no_definition_left_is_refused);
 cell!(leftover_state_unlisted, state_a_listing_misses_is_cleared_for_a_known_definition);
 cell!(leftover_state_another_handle, state_another_handle_stored_is_cleared);
 cell!(leftover_state_listing_deadline, a_listing_past_the_deadline_refuses_the_delete);

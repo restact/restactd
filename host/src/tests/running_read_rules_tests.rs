@@ -490,7 +490,8 @@ async fn a_running_verb_reads_its_own_writes_after_erase_and_verb_removal() {
             let ops = format!("set note mine\n{}\nget note\nset {MEMBER} own\nget {MEMBER}", fx.hold());
             let out = fx.held("bob", "run", &ops, || fx.erase_and_remove(&keep)).await;
             assert!(out[0] == "ok" && out[2] == "mine", "[{n}] a write made before the change reads back");
-            assert!(out[3] == "ok" && out[4] == "own", "[{n}] a write made after the change reads back");
+            // The declaration went during the call, so the write is refused and nothing of it reads back (ADR-0080).
+            assert!(out[3] == "ERR:unavailable" && out[4] == NONE, "[{n}] a write made after the change");
         }
     }
 }

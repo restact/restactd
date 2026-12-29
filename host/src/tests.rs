@@ -376,6 +376,9 @@ mod running_read_rules_moment_tests;
 mod running_read_rules_tests;
 #[cfg(test)]
 mod running_read_rules_turns_tests;
+// A running verb's write is judged by the declarations in force when it is stored.
+#[cfg(test)]
+pub(crate) mod running_write_rules_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]
 pub(crate) mod elevated_delete_tests;

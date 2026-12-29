@@ -16750,6 +16750,14 @@ mod tests {
         let scope = if shared { PropScope::Shared } else { PropScope::Instance };
         let dv = verb_owned_by("alice", acl_pdef("pub", scope, Subject::Public, Subject::Public));
         let (path, def) = ("things/f\nx", "defs/{id}");
+        // The commit merges a shared value only while a registered definition declares its name.
+        if shared {
+            exec.ctx.registry.insert(
+                def,
+                "edit",
+                verb_owned_by("alice", acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)),
+            );
+        }
         let mut d = super::load_object_snapshot(&exec.ctx, path, def, &dv, &alice());
         if shared {
             d.shared_attrs.insert("pub".into(), "x".into());
@@ -17428,6 +17436,12 @@ mod tests {
             put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+            // The commit merges a shared value only while a registered definition declares its name.
+            exec.ctx.registry.insert(
+                "m1/1",
+                "edit",
+                verb_with("carol", vec![acl_pdef("big", PropScope::Shared, Subject::Public, Subject::Public)]),
+            );
             d.shared_attrs.insert("big".into(), serde_json::Value::from("b".repeat(600_000)));
             d.wrote_shared.insert("big".into());
             let mut cur = exec.ctx.store.get_attrs("@shared/m1/1").unwrap_or_default();
@@ -17519,6 +17533,10 @@ mod tests {
                 put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
                 let name = prop.name.clone();
                 let bound_to_shared = key.starts_with('@');
+                // The commit merges a shared value only while a registered definition declares its name.
+                if bound_to_shared {
+                    exec.ctx.registry.insert("m1/1", "edit", verb_with("carol", vec![prop.clone()]));
+                }
                 let dv = verb_with("carol", vec![prop]);
                 let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
                 if bound_to_shared {
@@ -17579,6 +17597,12 @@ mod tests {
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
             d.instance_attrs.insert("ip".into(), "i".into());
             d.wrote_instance.insert("ip".into());
+            // The commit merges a shared value only while a registered definition declares its name.
+            exec.ctx.registry.insert(
+                "m1/1",
+                "edit",
+                verb_with("carol", vec![acl_pdef("sp", PropScope::Shared, Subject::Public, Subject::Public)]),
+            );
             d.shared_attrs.insert("sp".into(), "s".into());
             d.wrote_shared.insert("sp".into());
             let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
@@ -17600,6 +17624,12 @@ mod tests {
             put_protected(&exec, "m1/1", "alice", r#"{"read":["public"],"write":["public"]}"#, &[]);
             let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)]);
             let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+            // The commit merges a shared value only while a registered definition declares its name.
+            exec.ctx.registry.insert(
+                "m1/1",
+                "edit",
+                verb_with("carol", vec![acl_pdef("big", PropScope::Shared, Subject::Public, Subject::Public)]),
+            );
             d.shared_attrs.insert("big".into(), serde_json::Value::from("b".repeat(600_000)));
             d.wrote_shared.insert("big".into());
             let mut cur = exec.ctx.store.get_attrs("@shared/m1/1").unwrap_or_default();
