@@ -4,7 +4,8 @@
 //! The fixture is the one of `object_remove_tests`, with its native verbs replaced by an interpreter
 //! that also knows the two writes. Script lines, one result line each:
 //! `upd path name value`, `updif path name value expected compare` (`-` is none), `big|setbig path name`,
-//! `set name value`, `setat path name value`, `get name`, `getat path name`, `del`, `delat path`, `fail`.
+//! `set name value`, `setat path name value`, `get name`, `getat path name`, `rm name`, `rmat path name`, `del`,
+//! `delat path`, `fail`.
 //! The `vrw_` tests deploy `examples/obj-remove-probe` for the WIT imports.
 //! Every behaviour test loops `backends`. Process isolation is covered black-box.
 
@@ -12,7 +13,7 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -44,6 +45,8 @@ fn interpreter() -> NativeHandler {
                 "setat" => line_of(ctx.set_at(a(1), a(2), a(3))),
                 "get" => ctx.get(a(1)).unwrap().unwrap_or_else(|| "<none>".into()),
                 "getat" => ctx.get_at(a(1), a(2)).unwrap().unwrap_or_else(|| "<none>".into()),
+                "rm" => line_of(ctx.remove(a(1))),
+                "rmat" => line_of(ctx.remove_at(a(1), a(2))),
                 "del" => line_of(ctx.delete()),
                 "delat" => line_of(ctx.delete_at(a(1))),
                 "fail" => return Err(crate::InvocationError { code: "probe-failed".into(), message: "asked".into() }),
@@ -266,13 +269,13 @@ async fn a_compared_property_the_caller_may_not_read_is_never_compared() {
             "run",
             &home,
             &format!(
-                "updif {o} name x s secret\nupdif {o} name x wrong secret\nupdif {o} secret x s -\n\
-                 updif {o} secret t n name\nupd {o} secret u"
+                "updif {o} name x s secret\nupdif {o} name x wrong secret\nupdif {o} name x - secret\n\
+                 updif {o} secret x s -\nupdif {o} secret t n name\nupd {o} secret u"
             ),
         );
         assert_eq!(
             codes(&out),
-            ["precondition-failed", "precondition-failed", "precondition-failed", "ok", "ok"],
+            ["precondition-failed", "precondition-failed", "precondition-failed", "precondition-failed", "ok", "ok"],
             "[{n}] {out:?}"
         );
         assert_eq!(fx.members(&o).await, json!({"secret":"u","name":"n"}), "[{n}]");
@@ -722,6 +725,109 @@ async fn an_object_gone_before_the_commit_is_a_conflict_and_nothing_held_is_stor
     }
 }
 
+/// The swap commits at the call and takes the held value of the same name with it; the update still relied on the
+/// object.
+async fn a_held_update_the_calls_swap_took_over_still_conflicts_when_the_object_is_gone() {
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let o = fx.p("sw-own");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let ops = format!("upd {o} a 2\nupdif {o} a 3 1 -");
+        let ok = parked(&fx, &o, &ops, || async {}).await.expect("control: nothing is deleted");
+        assert_eq!(&ok[..2], ["ok", "ok"], "[{n}] control");
+        assert_eq!(fx.members(&o).await["a"], "3", "[{n}] control: the swapped value");
+        delete(&fx, &o).await;
+        fx.seed(&o, json!({"a":"1"})).await;
+
+        let res = parked(&fx, &o, &ops, || delete(&fx, &o)).await;
+        let e = invoke_error_to_ie(res.expect_err(&format!("[{n}] the call must fail")));
+        assert_eq!(e.code, "conflict", "[{n}] {}", e.message);
+        assert_no_object(&fx, &o, &n).await;
+    }
+}
+
+/// A later removal or delete of the frame's own does not take back what a held update relied on.
+async fn a_held_update_then_the_frames_own_removal_still_conflicts_when_the_object_is_gone() {
+    const BOB_DELETES: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"]}"#;
+    for (atomic, own) in HELD {
+        for b in backends() {
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (bound, far) = (fx.p("or-bound"), fx.p("or-far"));
+            let target = if own { &bound } else { &far };
+            let (rm, del) = if own {
+                ("rm a".to_string(), "del".to_string())
+            } else {
+                (format!("rmat {target} a"), format!("delat {target}"))
+            };
+            let upd = format!("upd {target} a 2");
+            for ops in [format!("{upd}\n{rm}"), format!("{rm}\n{upd}"), format!("{upd}\n{del}")] {
+                let n = format!("{} atomic={atomic} own={own} {ops:?}", b.name);
+                for p in [&bound, &far] {
+                    fx.seed_with_policy(p, json!({"a":"1"}), BOB_DELETES).await;
+                }
+                let ok = parked(&fx, &bound, &ops, || async {}).await.unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+                assert_eq!(&ok[..2], ["ok", "ok"], "[{n}] control");
+                for p in [&bound, &far] {
+                    if fx.stored(p).is_some() {
+                        delete(&fx, p).await;
+                    }
+                    fx.seed_with_policy(p, json!({"a":"1"}), BOB_DELETES).await;
+                }
+
+                let res = parked(&fx, &bound, &ops, || delete(&fx, target)).await;
+                let e = invoke_error_to_ie(res.expect_err(&format!("[{n}] the call must fail")));
+                assert_eq!(e.code, "conflict", "[{n}] {}", e.message);
+                assert_no_object(&fx, target, &n).await;
+                for p in [&bound, &far] {
+                    if fx.stored(p).is_some() {
+                        delete(&fx, p).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Over HTTP the conflict of a held update at the default level is `409`.
+async fn a_gone_object_answers_409_over_http() {
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let o = fx.p("st-own");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let park = fx.fault.park_next_get_attrs(&fx.gate());
+        let (st, uri) = (fx.st.clone(), format!("/act/{o}:run"));
+        let (bearer, ops) = (format!("Bearer {}", fx.bob), format!("upd {o} a 2\n{}", fx.gate_line()));
+        let call = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            rt.block_on(async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, bearer)
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from(ops))
+                    .expect("request");
+                let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            })
+        });
+        assert!(park.wait_reached(Duration::from_secs(60)), "[{n}] the hold did not fire");
+        delete(&fx, &o).await;
+        park.release();
+        let (status, problem) = call.join().expect("call thread");
+        assert_eq!(
+            (status, problem["restact_code"].as_str()),
+            (StatusCode::CONFLICT, Some("conflict")),
+            "[{n}] {problem}"
+        );
+        assert_no_object(&fx, &o, n).await;
+    }
+}
+
 async fn an_object_deleted_and_created_again_takes_the_held_write() {
     for (atomic, own) in HELD {
         for b in backends() {
@@ -826,6 +932,9 @@ fn gone_before_the_commit_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         an_object_gone_before_the_commit_is_a_conflict_and_nothing_held_is_stored,
+        a_held_update_the_calls_swap_took_over_still_conflicts_when_the_object_is_gone,
+        a_held_update_then_the_frames_own_removal_still_conflicts_when_the_object_is_gone,
+        a_gone_object_answers_409_over_http,
         an_object_deleted_and_created_again_takes_the_held_write,
         the_conflict_after_the_read_right_was_taken_away_names_nothing,
         a_racing_delete_never_leaves_an_object_made_by_the_update,
