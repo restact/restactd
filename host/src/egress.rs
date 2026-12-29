@@ -2356,12 +2356,13 @@ pub(crate) fn parse_destination(connector: &str, record: &crate::store::Attrs) -
             ),
         ));
     }
-    if port_s.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+    // `parse` also takes a sign and leading zeros.
+    let Some(port) = port_s.parse::<u16>().ok().filter(|p| *p > 0 && p.to_string() == port_s) else {
         return Err(invalid(
             "destination-port",
             format!("`destination.port` {port_s:?} is not a decimal string in 1-65535"),
         ));
-    }
+    };
     let host_l = host.to_ascii_lowercase();
     if is_address_spelling(&host_l) {
         return Err(invalid(
@@ -2381,11 +2382,7 @@ pub(crate) fn parse_destination(connector: &str, record: &crate::store::Attrs) -
             ),
         ));
     }
-    Ok(Destination {
-        host: host_l,
-        // Checked above; the parse cannot fail here.
-        port: port_s.parse::<u16>().unwrap_or_default(),
-    })
+    Ok(Destination { host: host_l, port })
 }
 
 /// Everything the host reads out of a connector record (D1), validated.
