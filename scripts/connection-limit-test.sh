@@ -922,6 +922,8 @@ boot_d() {
   if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
     cell K "$PORT" "$HOST"
     drained_exit K
+    [ "$(grep -cE '(^|[^0-9])1 accepted asynchronous operation\(s\) waiting to start at the stop; the host needs up to 65 s' "$LOG")" = 1 ] \
+      && ok "K one warning at the signal counts the waiting operation and names the wait" || bad "K no single warning at the signal counts the waiting operation"
     [ "$(unstarted_lines)" = 0 ] && ok "K no log line counts an operation that did not run" || bad "K a log line counts an operation that did not run"
     if run_host "$@"; then
       holds "[$label] K the running operation's write is there" /act/drainfx/3 '"done"'

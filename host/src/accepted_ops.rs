@@ -40,6 +40,11 @@ impl AcceptedOps {
         open.then(|| Accepted { ops: self.clone(), started: AtomicBool::new(false) })
     }
 
+    /// How many accepted operations have not started yet.
+    pub(crate) fn waiting(&self) -> usize {
+        self.counts.borrow().waiting
+    }
+
     /// Wait until every accepted operation has ended. `quiet` resolves once no request can make another one. At
     /// `start_until`, or when `second` resolves, the ones that have not started are closed out; the wait then goes on
     /// until those are settled and the running ones have ended. `closed_out` is told at once how many there are, because

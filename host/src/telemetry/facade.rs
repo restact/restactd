@@ -1688,11 +1688,11 @@ pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// Under the default filter (`restact.` at info) these lines print.
 pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
 /// `server/serve.rs`'s process-lifecycle notices: one line for the first shutdown signal, one for the second
-/// (`shutdown_signals`), and a warning that counts the accepted operations a stop did not start. Never guest- or
-/// caller-authored.
+/// (`shutdown_signals`), and two warnings that count the accepted operations waiting at a stop and those it did not
+/// start. Never guest- or caller-authored.
 ///
-/// **body exported: path-free** (ADR-0100 D6; THREE production sites in `host/src/server/serve.rs`: two INFO string
-/// literals with no interpolation and one WARN literal whose only interpolation is that count). Listed in [`EXPORT_BODY_TARGETS`] below.
+/// **body exported: path-free** (ADR-0100 D6; FOUR production sites in `host/src/server/serve.rs`: two INFO string
+/// literals with no interpolation and two WARN literals that interpolate only a count and the configured wait). Listed in [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// `server/listen.rs`'s connection events: the throttled warnings (connection cap reached, per-source
 /// share reached, send buffer not set), the warning that counts what a bounded stop closed, and the debug line

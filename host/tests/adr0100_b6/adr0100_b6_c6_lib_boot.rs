@@ -1728,6 +1728,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/server/serve.rs",
+        fragment: "{waiting} accepted asynchronous operation(s) waiting to start at the stop; the host needs up to {wait_secs} s to run or settle them, and a host killed sooner can lose them",
+        level: "warn",
+        target: "TARGET_LIFECYCLE",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/server/serve.rs",
         fragment: "{unstarted} accepted asynchronous operation(s) had not started at the stop and will not run; the host settles each as failed and releases its Idempotency-Key",
         level: "warn",
         target: "TARGET_LIFECYCLE",
@@ -1759,8 +1766,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c6_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        21,
-        "(The unstarted operations' line added one, 20 to 21.) (The second shutdown signal's line added one, 19 to 20.) (The stripe-seed fatal pair added two, 17 to 19.) (restact#415: the three OIDC error/warning sites became one `fatal: OIDC configuration: \
+        22,
+        "(The unstarted operations' two lines added two, 20 to 22.) (The second shutdown signal's line added one, 19 to 20.) (The stripe-seed fatal pair added two, 17 to 19.) (restact#415: the three OIDC error/warning sites became one `fatal: OIDC configuration: \
          {{e}}` refusal, so 19 became 17.) The \
          pin file's own header table names 16 converted sites for cluster 6 (19 raw \
          `eprintln!` occurrences minus the P allowlist line minus the two pre-init-reachable \

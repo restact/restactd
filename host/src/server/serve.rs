@@ -1341,8 +1341,14 @@ pub(crate) async fn serve(
     // Beside the connections' drain, not after it: a slow client must not extend the time in which operations start.
     let window =
         start_window(request_timeout_ms, env_u64("RESTACT_MAX_VERB_WALL_MS", wasm_exec::DEFAULT_MAX_VERB_WALL_MS));
+    let wait_secs = drain_deadline(request_timeout_ms).as_millis().div_ceil(1000);
     let operations = async {
         let signalled = stopped.await.unwrap_or_else(|_| tokio::time::Instant::now());
+        // A supervisor with a short grace period kills the host before the line below, so the first signal says it too.
+        let waiting = accepted_ops.waiting();
+        if waiting > 0 {
+            tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{waiting} accepted asynchronous operation(s) waiting to start at the stop; the host needs up to {wait_secs} s to run or settle them, and a host killed sooner can lose them");
+        }
         let quiet = async {
             let _ = served.await;
         };
