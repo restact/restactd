@@ -55,12 +55,14 @@ fn interpreter() -> NativeHandler {
     })
 }
 
-/// `secret` is writable by anyone and readable by alice alone.
+/// `secret` and `sealed` are writable by anyone and readable by alice alone; `sealed` is `final`.
 fn props(child: bool) -> Vec<PropertyDef> {
     let mut v = declared(child);
-    let mut secret = pdef("secret", PropScope::Instance, false, false, None, Subject::Public);
-    secret.acl.read = vec![Subject::Sub("alice".into())];
-    v.push(secret);
+    for (name, final_) in [("secret", false), ("sealed", true)] {
+        let mut p = pdef(name, PropScope::Instance, final_, false, None, Subject::Public);
+        p.acl.read = vec![Subject::Sub("alice".into())];
+        v.push(p);
+    }
     v
 }
 
@@ -474,6 +476,81 @@ async fn runs_as_owner_writes_with_the_owners_authority() {
     }
 }
 
+/// Authority first, then `final`: a writer who may not read the object is told a final property is set, on the
+/// own and another path, at the call and where the write is held. One who may neither write nor read is not.
+async fn a_set_final_property_is_named_to_a_writer_who_may_not_read() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (own, other, unset, closed) = (fx.p("fw-own"), fx.p("fw-other"), fx.p("fw-unset"), fx.p("fw-closed"));
+            fx.seed_with_policy(&own, json!({"once":"v","a":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&other, json!({"once":"v"}), DROP_BOX).await;
+            fx.seed_with_policy(&unset, json!({"a":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&closed, json!({"once":"v"}), OWNER_ONLY).await;
+            for p in [&own, &other] {
+                for op in ["upd {p} once w", "setat {p} once w"] {
+                    fx.refused(&own, &op.replace("{p}", p), StatusCode::CONFLICT, "property-final").await;
+                }
+            }
+            fx.refused(&own, "set once w", StatusCode::CONFLICT, "property-final").await;
+            assert_eq!(fx.members(&own).await, json!({"once":"v","a":"1"}), "[{n}] nothing written");
+            assert_eq!(fx.members(&other).await, json!({"once":"v"}), "[{n}] nothing written");
+            for (at, op) in [
+                (&closed, "upd {p} once w"),
+                (&own, "upd {p} once w"),
+                (&closed, "setat {p} once w"),
+                (&own, "setat {p} once w"),
+                (&closed, "set once w"),
+            ] {
+                let out = fx.run("bob", "run", at, &op.replace("{p}", &closed));
+                assert_eq!(codes(&out), ["not-found"], "[{n}] neither write nor read, {op}: {out:?}");
+            }
+            assert_eq!(fx.members(&closed).await, json!({"once":"v"}), "[{n}] nothing written");
+            assert_eq!(fx.run("bob", "run", &own, &format!("upd {unset} once first")), ["ok"], "[{n}]");
+            assert_eq!(fx.members(&unset).await, json!({"once":"first","a":"1"}), "[{n}] never written: written");
+        }
+    }
+}
+
+/// The withheld comparison comes between authority and `final`: unreadable, the compared property is never
+/// compared; readable, a set `final` property is named although the written one may not be read.
+async fn update_at_if_withholds_the_comparison_before_final() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let (home, hidden, seen) = (fx.p("uf-home"), fx.p("uf-hidn"), fx.p("uf-seen"));
+        let members = json!({"once":"v","sealed":"v","k":"1"});
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed_with_policy(&hidden, members.clone(), DROP_BOX).await;
+        fx.seed_with_policy(&seen, members.clone(), OPEN).await;
+        let unmet = [
+            (&hidden, "updif {p} once w v -"),
+            (&hidden, "updif {p} once w - -"),
+            (&hidden, "updif {p} once w 1 k"),
+            (&seen, "updif {p} sealed w v -"),
+        ];
+        let named =
+            [(&seen, "updif {p} once w v -"), (&seen, "updif {p} once w 1 k"), (&seen, "updif {p} sealed w 1 k")];
+        for (p, op) in unmet {
+            for at in [p, &home] {
+                let out = fx.run("bob", "run", at, &op.replace("{p}", p));
+                assert_eq!(codes(&out), ["precondition-failed"], "[{n}] at {at}, {op}: {out:?}");
+            }
+        }
+        for (p, op) in named {
+            for at in [p, &home] {
+                fx.refused(at, &op.replace("{p}", p), StatusCode::CONFLICT, "property-final").await;
+            }
+        }
+        for p in [&hidden, &seen] {
+            assert_eq!(fx.members(p).await, members, "[{n}] {p}: nothing written");
+        }
+    }
+}
+
 #[test]
 fn set_at_refusal_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -484,6 +561,8 @@ fn set_at_refusal_cases() {
         a_declared_write_acl_final_and_the_size_cap_hold,
         a_write_scope_refuses_both_outside_it,
         runs_as_owner_writes_with_the_owners_authority,
+        a_set_final_property_is_named_to_a_writer_who_may_not_read,
+        update_at_if_withholds_the_comparison_before_final,
     );
 }
 

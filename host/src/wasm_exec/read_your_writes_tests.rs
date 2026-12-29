@@ -1236,6 +1236,10 @@ fn a_set_final_property_is_named_to_a_writer_who_may_not_read() {
         json!({"op": "remove", "name": "value"}),
         set_at("t/p", "w"),
         json!({"op": "remove-at", "path": "t/p", "name": "value"}),
+        json!({"op": "update-at", "value": "w"}),
+        json!({"op": "update-at", "path": "t/p", "value": "w"}),
+        // The comparison a non-reader is withheld comes before `final`.
+        json!({"op": "update-at-if", "path": "t/p", "value": "w", "expected": "v"}),
     ];
     for (leg, level) in matrix(&BOTH) {
         for writer in [true, false] {
@@ -1250,9 +1254,15 @@ fn a_set_final_property_is_named_to_a_writer_who_may_not_read() {
                     r.seed(path, json!({"value": "v", "$policy": policy}));
                 }
                 let out = r.exec.invoke("t/o:run", None, &who("bob"), serde_json::to_vec(&[op]).unwrap());
+                let swap = op["op"] == "update-at-if";
+                if swap && level == ATOMIC {
+                    continue;
+                }
                 match out {
-                    Err(InvokeError::PropertyFinal(_)) if writer => {}
-                    Err(InvokeError::Remote { status: 409, ref code, .. }) if writer && code == "property-final" => {}
+                    Err(InvokeError::PropertyFinal(_)) if writer && !swap => {}
+                    Err(InvokeError::Remote { status: 409, ref code, .. })
+                        if writer && !swap && code == "property-final" => {}
+                    Ok(b) if writer && swap && b.starts_with(b"ERR:precondition-failed:") => {}
                     Ok(b) if !writer && b.starts_with(b"ERR:not-found:") => {}
                     other => f.0.push(format!("{at}: {:?}", other.map(|b| String::from_utf8_lossy(&b).into_owned()))),
                 }
