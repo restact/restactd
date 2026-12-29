@@ -379,6 +379,13 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/COMP-04" Core "Composition";
     "OPT/COMP-05" Core "Composition";
     "OPT/COMP-06" Core "Composition";
+    "OPT/COMPLIMIT-FITS" Core "Composition";
+    "OPT/COMPLIMIT-FUEL" Core "Composition";
+    "OPT/COMPLIMIT-INVALID" Core "Composition";
+    "OPT/COMPLIMIT-LAST" Core "Composition";
+    "OPT/COMPLIMIT-OWN" Core "Composition";
+    "OPT/COMPLIMIT-PASSED-ON" Core "Composition";
+    "OPT/COMPLIMIT-TIME" Core "Composition";
     "OPT/COND-01" Core "Consistency";
     "OPT/COND-02" Core "Consistency";
     "OPT/COND-03" Core "Consistency";
