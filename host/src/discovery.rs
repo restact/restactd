@@ -318,6 +318,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // and SDK's bindings of them). Its own token for the same reason as `object-self-path`:
         // a component importing `remove` cannot LINK on an older host.
         "object-remove",
+        // `object.update-at` / `update-at-if` (ADR-0230): a write that needs a stored object, advertised at every
+        // consistency level. A component importing them cannot LINK on an older host.
+        "object-update",
         // `set-subject` / `set-subject-at` (ADR-0173 D7): a component importing them cannot LINK on an older host.
         "object-set-subject",
         // Data-plane property removal: a `null` member in a `PUT /act/<obj>` body removes

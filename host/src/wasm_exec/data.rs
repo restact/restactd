@@ -5519,7 +5519,7 @@ impl ExecCtx {
         expected: Option<serde_json::Value>,
         principal: &Principal,
         pending: u64,
-    ) -> std::result::Result<Option<Attrs>, InvokeError> {
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         let pre = WritePrecondition::Cas { compare: name.to_string(), expected, called: "set-at-if" };
         self.object_cas_at(path, name, value, pre, principal, pending, false)
     }
@@ -5536,7 +5536,7 @@ impl ExecCtx {
         expected: Option<serde_json::Value>,
         compare: Option<&str>,
         principal: &Principal,
-    ) -> std::result::Result<Option<Attrs>, InvokeError> {
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         let compare = compare.unwrap_or(name);
         if compare != name {
             // Refused as `name` is; the write core judges `name` itself.
@@ -5559,7 +5559,7 @@ impl ExecCtx {
         principal: &Principal,
         pending: u64,
         never_creates: bool,
-    ) -> std::result::Result<Option<Attrs>, InvokeError> {
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         self.refuse_foreign_name(path, name)?;
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);

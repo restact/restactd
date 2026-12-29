@@ -4647,14 +4647,9 @@ impl HostState {
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
                 self.ctx.object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
             }
-            Swap::Update { compare } => self.ctx.object_update_at_if(
-                &path,
-                &name,
-                value.clone(),
-                expected,
-                compare.as_deref(),
-                &self.principal,
-            ),
+            Swap::Update { compare } => {
+                self.ctx.object_update_at_if(&path, &name, value.clone(), expected, compare.as_deref(), &self.principal)
+            }
         };
         let row = swapped.map_err(|e| self.write_error(e))?;
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
@@ -5216,7 +5211,9 @@ fn write_after_delete_refusal() -> InvocationError {
 enum Swap {
     Set,
     /// `update-at-if`: never creates, and may compare another property.
-    Update { compare: Option<String> },
+    Update {
+        compare: Option<String>,
+    },
 }
 
 impl Swap {
@@ -5676,25 +5673,37 @@ impl rest_act::plugin::object::Host for HostState {
         trap_on_probe_timeout(r)
     }
 
-    // Not advertised, and refused at upload (`deploy.rs`, `UNSUPPORTED_FUNCTIONS`); a script runner still imports it.
     fn update_at(
         &mut self,
-        _path: String,
-        _name: String,
-        _value: PropertyValue,
+        path: String,
+        name: String,
+        value: PropertyValue,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
-        Ok(Err(unsupported_function("object.update-at")))
+        let path = strip_leading_slash(path);
+        let _probe = write_probe_scope(self.wall.deadline);
+        let r = match value_in(value) {
+            Ok(value) => self.write_at(path, name, value, false, true),
+            Err(e) => Err(invoke_error_to_ie(e)),
+        };
+        trap_on_probe_timeout(r)
     }
 
     fn update_at_if(
         &mut self,
-        _path: String,
-        _name: String,
-        _value: PropertyValue,
-        _expected: Option<PropertyValue>,
-        _compare: Option<String>,
+        path: String,
+        name: String,
+        value: PropertyValue,
+        expected: Option<PropertyValue>,
+        compare: Option<String>,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
-        Ok(Err(unsupported_function("object.update-at-if")))
+        let path = strip_leading_slash(path);
+        let _probe = write_probe_scope(self.wall.deadline);
+        let r = (|| {
+            let value = value_in(value).map_err(invoke_error_to_ie)?;
+            let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
+            self.swap_at(path, name, value, expected, Swap::Update { compare })
+        })();
+        trap_on_probe_timeout(r)
     }
 
     fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
