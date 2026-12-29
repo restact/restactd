@@ -712,7 +712,8 @@ def op_running(port, label, obj, bound=60):
     start (mark), because the host's index of paths can miss one a running worker creates; values are read each time."""
     t0 = time.monotonic(); page = b""
     while time.monotonic() - t0 < bound:
-        _, _, page = request(port, "GET", "/act?prefix=drainrun&filter=started=yes")
+        st, _, page = request(port, "GET", "/act?prefix=drainrun/&filter=started=yes")
+        if not st.startswith("http/1.1 200"): bad(f"{label} the listing of drainrun answered {st}"); return False
         if f'"drainrun/{obj}"'.encode() in page: return True
         time.sleep(0.05)
     bad(f"{label} the operation on drainfx/{obj} did not start within {bound} s ({page[:200]!r})")
@@ -930,7 +931,7 @@ boot_d() {
     fi
   fi
   # J: what a running respond-async operation leaves behind. Operations are in memory on this store.
-  if start_host "$@" && deploy_probe && deploy_burn; then
+  if start_host RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
     : >"$HOLDOUT"
     python3 "$CELLS" J "$PORT" "$HOST" >"$HOLDOUT" 2>&1 || bad "cell J exited non-zero"
     local op; op="$(awk '/^OPERATION / {print $2}' "$HOLDOUT")"

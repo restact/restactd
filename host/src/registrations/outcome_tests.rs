@@ -438,6 +438,7 @@ async fn an_over_quota_firing_is_skipped_quota_and_leaves_the_failure_count() {
     assert_eq!(v["lastError"]["code"], "quota", "{v}");
     assert_eq!(v["lastError"]["at"], 1020, "{v}");
     assert_eq!(failures(&v), 1, "skipped leaves the streak where it was: {v}");
+    assert_eq!(fx.st.regs.firings_waiting(), 0, "neither a firing that ran nor a refused one is left in the count");
 }
 
 #[tokio::test]
