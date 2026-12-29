@@ -6,7 +6,7 @@
 # The `llm` capability end to end against a stub `anthropic-messages/v1` provider on loopback (ADR-0095): what a
 # completion reports when the provider's reply holds blocks that are not text. No real provider and no real key.
 #
-# The host has HS256 auth, a file secrets mount, the connector prefix and a loopback egress allowlist entry. The stub
+# The host has HS256 auth, a file secrets backend, the connector prefix and a loopback egress allowlist entry. The stub
 # picks its reply by the last user message. Per tier, a JavaScript verb and a Python verb deployed with `llm=allow`:
 #   text       one text block                            -> dropped-content false, stop-reason end
 #   tool       text, tool_use, text                      -> dropped-content true, the text blocks joined, stop-reason other
@@ -30,7 +30,7 @@ JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 SECRET="llm-suite-secret-$$-padding-to-32-bytes"
 PROVIDER_CRED="llm-suite-fixture-credential"
-CONN=ws/1/connectors/llm; KEYREF=ws/1/secrets/llmkey
+CONN=ws/1/connectors/llm; KEYREF=ws/1/llmkey
 # shellcheck disable=SC2016  # `$policy` is a literal member name
 OWN='"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}'
 PASS=0; FAIL=0; SKIPPED=0; HOST=; STUB=; run_dir_init llm; LOG="$RUN_DIR/host.log"; SEEN="$RUN_DIR/stub.log"
@@ -103,7 +103,7 @@ STUB_PORT="$(head -1 "$RUN_DIR/stub.port")"
 say "Start the host (in-process)"
 mkdir -m 700 "$RUN_DIR/sec"; printf '{}' >"$RUN_DIR/sec/secrets.json"; chmod 600 "$RUN_DIR/sec/secrets.json"
 env RESTACT_DATA_DIR="$RUN_DIR/data" RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" \
-  RESTACT_SECRETS_URL="file:$RUN_DIR/sec/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+  RESTACT_SECRETS_URL="file:$RUN_DIR/sec/secrets.json" \
   RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' RESTACT_EGRESS_ALLOW="localhost:$STUB_PORT" RESTACT_EGRESS_ALLOW_LOOPBACK=1 \
   ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
@@ -123,8 +123,7 @@ chk_code "budget state" "$(code -X PUT -H "$JA" "$B/act/ws/1/budget/state" \
   -d '{'"$OWN"',"totals":"{\"periodStart\":\"0\",\"nextLedgerSeq\":\"1\"}"}')" 201
 chk_code "connector" "$(code -X PUT -H "$JA" "$B/act/$CONN" \
   -d '{'"$OWN"',"kind":"llm","provider":"anthropic-messages/v1","destination":"{\"host\":\"localhost\",\"port\":\"'"$STUB_PORT"'\",\"tls\":\"required\"}","secretRefs":"[\"'"$KEYREF"'\"]","models":"{\"default\":\"stub-model\",\"allowed\":[\"stub-model\"]}","budget":"ws/1/budget"}')" 201
-chk_code "credential reference" "$(code -X PUT -H "$JA" "$B/act/$KEYREF" -d '{'"$OWN"',"connectors":"[\"'"$CONN"'\"]"}')" 201
-chk_code "credential sealed" "$(code -X POST -H "$JA" "$B/act/$KEYREF:seal" -d '{"value":"'"$PROVIDER_CRED"'"}')" 200
+chk_code "credential" "$(code -X PUT -H "$JA" "$B/secrets/$KEYREF" -d '{'"$OWN"',"connectors":["'"$CONN"'"],"value":"'"$PROVIDER_CRED"'"}')" 201
 
 field() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get(sys.argv[2]); print(json.dumps(v))' "$RUN_DIR/out" "$1" 2>/dev/null || echo "unreadable: $(head -c 300 "$RUN_DIR/out")"; }
 
@@ -164,7 +163,7 @@ EOF
   reply "$t" tool "before after" true other
   reply "$t" cut "before after" true max-tokens
   want="$(printf '/v1/messages %s cred-ok\n' text tool cut)"
-  chk "[$t] the provider saw the three calls, each with the sealed credential" "$(cat "$SEEN")" "$want"
+  chk "[$t] the provider saw the three calls, each with the stored credential" "$(cat "$SEEN")" "$want"
   chk_code "[$t] without llm=allow the call is refused" "$(code -X POST --data-binary text "$B/act/llmt/$t:nogrant")" 403
   chk "[$t] and the provider is not called" "$(cat "$SEEN")" "$want"
 done

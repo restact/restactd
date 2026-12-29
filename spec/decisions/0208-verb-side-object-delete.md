@@ -47,7 +47,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - `NativeCtx` gains the four methods (ADR-0052), and both script runners and `restact-sdk` expose them; the script tiers get `remove-bytes`
     although `set-bytes` is exempt for them.
 - **D2. One delete body.**
-  - The data-plane `DELETE`, the secrets mount delete and every verb delete run `object_delete_locked`.
+  - The data-plane `DELETE` and every verb delete run `object_delete_locked`.
   - Its `cascade: bool` becomes a mode:
     - `None`: the data plane under `implicit`, and every verb under `implicit`;
     - `Cascade`: the data plane under a coupled mode, unchanged;
@@ -67,7 +67,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
     answers `409` (ADR-0217).
 - **D4. Check order.** Each step answers as the data plane's equivalent:
   1. the `object` grant (`forbidden`), then function purity (`forbidden-side-effect`);
-  2. for `delete-at`: the path cap, then addressability (`forbidden` for empty, `@`, or a secrets-mount path);
+  2. for `delete-at`: the path cap, then addressability (`forbidden` for empty or `@`);
   3. the invocation write scope (ADR-0187);
   4. a path this frame already deleted (`not-found`);
   5. under the object lock: existence (`not-found`); delete authority and anchor authority (`forbidden`, or

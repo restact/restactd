@@ -62,10 +62,7 @@ const CELLS: &[Cell] = &[
     ("a_lookup_can_be_tested_without_a_server", tested_alone),
     ("two_lookups_refuse_boot", || refuses_boot("2", &[])),
     ("a_lookup_beside_the_servers_own_secrets_refuses_boot", || {
-        refuses_boot(
-            "1",
-            &[("RESTACT_SECRETS_URL", "file:/nonexistent/secrets.json"), ("RESTACT_SECRETS_MOUNT", "s/{n}")],
-        );
+        refuses_boot("1", &[("RESTACT_SECRETS_URL", "file:/nonexistent/secrets.json")]);
     }),
     ("an_allowlist_without_any_lookup_refuses_boot", || {
         refuses_boot("0", &[("RESTACT_EGRESS_ALLOW", "a.example:443"), ("RESTACT_EGRESS_CONNECTOR_PREFIX", "c")]);

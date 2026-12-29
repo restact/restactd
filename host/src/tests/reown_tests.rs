@@ -199,7 +199,7 @@ fn seeded() -> (Arc<dyn Store>, InProcessCoordinator) {
     for (p, o) in [
         ("ws/a/y", Some("bob")),
         ("ws/a", Some("bob")),
-        ("ws/a/s/k", Some("bob")),
+        ("@secrets/ws/a/s/k", Some("bob")),
         ("ws/a/x", Some("carol")),
         ("ws/ab", Some("bob")),
     ] {
@@ -209,14 +209,13 @@ fn seeded() -> (Arc<dyn Store>, InProcessCoordinator) {
     (store, co)
 }
 
-fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
+fn run_orders_verbs_then_objects_keeps_secrets_and_calls_on_item_after_commit() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
     let env = Env {
         store: store.as_ref(),
         coordinator: &co,
         verbs: &mover,
-        secrets_mount: Some("ws/{ws}/s/{n}"),
         updated_by: "restactd:reown",
         lock_anchors: false,
         mark: crate::replay_floor::MarkSource::None,
@@ -240,35 +239,11 @@ fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
     })
     .expect("run");
     assert_eq!(seen, ["verb ws/a:b", "verb ws/a:z", "object ws/a", "object ws/a/y"]);
-    assert_eq!((prog.verbs.len(), prog.objects, prog.secret_slots), (2, 2, 1));
-    assert_eq!(owner(store.as_ref(), "ws/a/s/k"), "bob", "the slot stays");
+    assert_eq!((prog.verbs.len(), prog.objects, prog.secrets), (2, 2, 1));
+    assert_eq!(owner(store.as_ref(), "@secrets/ws/a/s/k"), "bob", "a secret stays");
     assert_eq!(owner(store.as_ref(), "ws/ab"), "bob", "a sibling prefix stays");
     assert_eq!(owner(store.as_ref(), "ws/a/x"), "carol");
     assert_eq!(*mover.calls.borrow(), ["ws/a:b", "ws/a:z"]);
-}
-
-/// Only the slot itself is skipped: an object stored below one moves like any other (restactd#2531).
-fn an_object_below_a_slot_moves_with_its_subtree() {
-    let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    for p in ["ws/a/s/k", "ws/a/s/k/deep"] {
-        put_obj(store.as_ref(), p, Some("bob"));
-    }
-    let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
-    let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env {
-        store: store.as_ref(),
-        coordinator: &co,
-        verbs: &mover,
-        secrets_mount: Some("ws/{ws}/s/{n}"),
-        updated_by: "op",
-        lock_anchors: false,
-        mark: crate::replay_floor::MarkSource::None,
-    };
-    let mut prog = Progress::default();
-    run(&env, &req("bob", "alice", "ws/a", true, false), &mut prog, &mut |_| Ok(())).expect("run");
-    assert_eq!((prog.objects, prog.secret_slots), (1, 1));
-    assert_eq!(owner(store.as_ref(), "ws/a/s/k/deep"), "alice");
-    assert_eq!(owner(store.as_ref(), "ws/a/s/k"), "bob", "the slot stays");
 }
 
 fn a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover() {
@@ -278,7 +253,6 @@ fn a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover() {
         store: store.as_ref(),
         coordinator: &co,
         verbs: &mover,
-        secrets_mount: Some("ws/{ws}/s/{n}"),
         updated_by: "op",
         lock_anchors: false,
         mark: crate::replay_floor::MarkSource::None,
@@ -291,13 +265,13 @@ fn a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover() {
         Ok(())
     })
     .expect("run");
-    assert_eq!((n, prog.verbs.len(), prog.objects, prog.secret_slots), (4, 2, 2, 1));
+    assert_eq!((n, prog.verbs.len(), prog.objects, prog.secrets), (4, 2, 2, 1));
     assert!(mover.calls.borrow().is_empty());
     assert_eq!(owner(store.as_ref(), "ws/a"), "bob");
     assert_eq!(store.deployment("ws/a:b").unwrap().unwrap().owner, "bob");
     let body = prog.body(&r);
     assert_eq!(body["dryRun"], true);
-    assert_eq!(body["skipped"]["secretSlots"], 1);
+    assert_eq!(body["skipped"]["secrets"], 1);
 }
 
 fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
@@ -314,7 +288,6 @@ fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
         store: store.as_ref(),
         coordinator: &co,
         verbs: &mover,
-        secrets_mount: None,
         updated_by: "op",
         lock_anchors: false,
         mark: crate::replay_floor::MarkSource::None,
@@ -326,9 +299,9 @@ fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
     assert_eq!((prog.verbs.len(), prog.objects), (1, 1));
     assert_eq!(
         prog.audit_message("op", &r, true),
-        "warning: admin reown by 'op': 'bob' -> 'alice' at 'ws/a' (subtree=true): 1 verbs, 1 objects, 0 secret slots skipped (stopped part-way)"
+        "warning: admin reown by 'op': 'bob' -> 'alice' at 'ws/a' (subtree=true): 1 verbs, 1 objects, 0 secrets skipped (stopped part-way)"
     );
-    assert!(prog.audit_message("op", &r, false).ends_with("0 secret slots skipped"));
+    assert!(prog.audit_message("op", &r, false).ends_with("0 secrets skipped"));
     fault.heal();
     let mut again = Progress::default();
     run(&env, &r, &mut again, &mut |_| Ok(())).expect("retry finishes");
@@ -349,7 +322,6 @@ fn an_on_item_error_stops_the_run_after_the_committed_item() {
         store: store.as_ref(),
         coordinator: &co,
         verbs: &mover,
-        secrets_mount: None,
         updated_by: "op",
         lock_anchors: false,
         mark: crate::replay_floor::MarkSource::None,
@@ -379,7 +351,6 @@ fn an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move() {
             store: store.as_ref(),
             coordinator: &co,
             verbs: &mover,
-            secrets_mount: None,
             updated_by: "op",
             lock_anchors: false,
             mark: crate::replay_floor::MarkSource::None,
@@ -438,7 +409,6 @@ fn run_while_anchor_held(lock_anchors: bool, until_done: bool) -> (String, Strin
         store: store.as_ref(),
         coordinator: &co,
         verbs: &mover,
-        secrets_mount: None,
         updated_by: "op",
         lock_anchors,
         mark: crate::replay_floor::MarkSource::None,
@@ -538,8 +508,7 @@ fn reown_rules_selection_and_move_object_owner_cases() {
 #[test]
 fn reown_run_ordering_dry_run_and_error_stopping_cases() {
     crate::tests::test_support::run_cases!(
-        run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit,
-        an_object_below_a_slot_moves_with_its_subtree,
+        run_orders_verbs_then_objects_keeps_secrets_and_calls_on_item_after_commit,
         a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover,
         a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so,
         the_audit_message_escapes_every_field,

@@ -118,7 +118,7 @@ tell an object from its subtree and creating from updating, and is designed with
 - The three advisory members reuse the enforcing decision functions on one ancestor snapshot, so the answer cannot drift
   from the gates.
 - The answer covers the object-level policy only. A request can still be refused by a declared member's `acl` or `final`,
-  a precondition, a quota, the `strict`-mode delete cascade, the ancestor-creation guard, a secrets-mount or
+  a precondition, a quota, the `strict`-mode delete cascade, the ancestor-creation guard, a
   connector-prefix rule, or an accessor verb serving that method.
 - Both executor backends and every store run the same parent-side code; there is no worker frame or wire change.
 

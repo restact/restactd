@@ -4156,13 +4156,9 @@ mod tests {
             assert_eq!(got.len(), 2, "fixture: the rows are held");
             let mut pc = conn(&url).await;
             let now = crate::store::now_unix() as i64;
-            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 3600, 0).await });
-            let waited = tokio::time::timeout(Duration::from_secs(2), &mut prune).await;
-            held.rollback().await.expect("release");
-            if waited.is_err() {
-                prune.await.expect("prune task");
-            }
-            assert!(waited.is_ok(), "prune_tick waited more than 2s on rows another transaction holds");
+            let prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 3600, 0).await });
+            let (waited, _) = crate::pg::test_support::waited_on_held_rows(held, prune).await;
+            assert!(!waited, "prune_tick waited on rows another transaction holds");
             let cleared: Vec<i64> = sqlx::query_scalar(
                 "SELECT seq FROM event_log WHERE pre_delete_read IS NULL AND seq = ANY($1) ORDER BY seq",
             )

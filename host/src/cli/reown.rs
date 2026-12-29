@@ -7,7 +7,7 @@
 //! event.
 //!
 //! The order, each step before everything after it: the values (exit 2), the confirmation rule
-//! (exit 2), the secrets mount (exit 2), the store target, the restore marker (exit 1), the store
+//! (exit 2), the store target, the restore marker (exit 1), the store
 //! root (exit 2), then the lock (a real move) or the connection, and the run.
 
 use std::io::{IsTerminal, Write};
@@ -35,7 +35,6 @@ pub(super) struct Args {
     pub(super) dry_run: bool,
     pub(super) yes: bool,
     pub(super) json: bool,
-    pub(super) no_secrets: bool,
 }
 
 /// Every `restactd reown: ` line on stderr: a note, a refusal or a failure.
@@ -70,41 +69,6 @@ impl MoveVerb for StoreVerbs<'_> {
                 self.coordinator.notify_registry_change(route);
                 Some(Ok(outcome))
             }
-        }
-    }
-}
-
-/// ADR-0131 D5: the mount in effect. `None` means `--no-secrets` declared none.
-fn secrets_mount(no_secrets: bool) -> Result<Option<String>, Failure> {
-    let url = crate::env_opt("RESTACT_SECRETS_URL");
-    let mount = crate::env_opt("RESTACT_SECRETS_MOUNT");
-    if no_secrets {
-        let set: Vec<&str> = [("RESTACT_SECRETS_URL", &url), ("RESTACT_SECRETS_MOUNT", &mount)]
-            .iter()
-            .filter(|(_, v)| v.is_some())
-            .map(|(k, _)| *k)
-            .collect();
-        if !set.is_empty() {
-            return Err(fail(
-                2,
-                format!(
-                    "--no-secrets declares that the server runs without a secrets mount, but {} is set",
-                    set.join(" and ")
-                ),
-            ));
-        }
-        note("--no-secrets declared that the server runs without a secrets mount; no secret slot is skipped");
-        return Ok(None);
-    }
-    match crate::secrets::mount_pattern_for_command(url.as_deref(), mount.as_deref()) {
-        Err(e) => Err(fail(2, e)),
-        Ok(None) => Err(fail(
-            2,
-            "no secrets mount is configured; set RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT as the server has them, or pass --no-secrets if the server runs without one",
-        )),
-        Ok(Some(m)) => {
-            note(&format!("secrets mount in effect: {}", escape_field(&m)));
-            Ok(Some(m))
         }
     }
 }
@@ -233,14 +197,12 @@ fn execute(args: &Args) -> Result<(), Failure> {
             ),
         ));
     }
-    let mount = secrets_mount(args.no_secrets)?;
     let opened = open_store(args.dry_run)?;
     let verbs = StoreVerbs { store: opened.store.as_ref(), coordinator: opened.coordinator.as_ref() };
     let env = Env {
         store: opened.store.as_ref(),
         coordinator: opened.coordinator.as_ref(),
         verbs: &verbs,
-        secrets_mount: mount.as_deref(),
         updated_by: ACTOR,
         // Locks only when nodes can differ (PostgreSQL): the CLI cannot know the servers' binding. On Fs the data-dir lock excludes servers.
         lock_anchors: opened.coordinator.spans_nodes(),
@@ -294,7 +256,7 @@ fn execute(args: &Args) -> Result<(), Failure> {
     if let Some(e) = failure {
         return Err(fail(1, e));
     }
-    if prog.verbs.is_empty() && prog.objects == 0 && prog.secret_slots == 0 {
+    if prog.verbs.is_empty() && prog.objects == 0 && prog.secrets == 0 {
         note(&format!(
             "nothing matched: no verb or object under {} is owned by {}",
             escape_field(&args.path),
@@ -306,7 +268,7 @@ fn execute(args: &Args) -> Result<(), Failure> {
         out_line(&body.to_string()).map_err(|e| fail(1, e))?;
     } else {
         let l = format!(
-            "done from={} to={} path={} subtree={} dry-run={} verbs={} objects={} secret-slots-skipped={}",
+            "done from={} to={} path={} subtree={} dry-run={} verbs={} objects={} secrets-skipped={}",
             escape_field(&args.from),
             escape_field(&args.to),
             escape_field(&args.path),
@@ -314,7 +276,7 @@ fn execute(args: &Args) -> Result<(), Failure> {
             args.dry_run,
             prog.verbs.len(),
             prog.objects,
-            prog.secret_slots
+            prog.secrets
         );
         out_line(&l).map_err(|e| fail(1, e))?;
     }

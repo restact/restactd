@@ -12,7 +12,7 @@ use crate::executors::Executor;
 use crate::store::{Attrs, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, call, code, uniq};
-use crate::tests::secret_seal_tests::who;
+use crate::tests::secrets_rig::who;
 use crate::wasm_exec::WasmtimeExecutor;
 
 /// A token holding U+0000 as a JSON escape, which the text's own bytes do not show.

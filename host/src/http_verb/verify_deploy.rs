@@ -1,4 +1,4 @@
-//! The deploy-time checks of a verify secret reference, in the draft's order (ADR-0161 D22).
+//! The deploy-time checks of a verify secret, in the draft's order (ADR-0161 D22).
 
 use axum::http::StatusCode;
 
@@ -27,10 +27,7 @@ fn shown(reference: &str) -> String {
 }
 
 fn forbidden(code: &'static str, detail: String) -> Refusal {
-    // Only the reference's own path is named: the other rules depend on what the reference holds or who may read it.
-    let cause =
-        if code == crate::egress::SECRET_NOT_MOUNT { ParamCause::Sent(&["verify_secret"]) } else { ParamCause::NONE };
-    Refusal { status: StatusCode::FORBIDDEN, code, detail, cause }
+    Refusal { status: StatusCode::FORBIDDEN, code, detail, cause: ParamCause::NONE }
 }
 
 /// Run the secret checks for the verify gate `v` of `route` owned by `owner`, as the deployer: may they use the
@@ -44,12 +41,11 @@ pub(crate) fn check_secret(
     deployer: &Principal,
 ) -> Result<Vec<String>, Refusal> {
     let reference = v.secret.as_str();
-    let named = reference.strip_prefix('/').unwrap_or(reference);
-    if matches!(source, SecretSource::Embedder(_)) && !crate::egress::valid_object_path(named) {
+    if !crate::wasm_exec::secret_records::valid_name(reference) {
         return Err(Refusal {
             status: StatusCode::BAD_REQUEST,
             code: "invalid-input",
-            detail: format!("verify_secret: {} is not the path of a secret", shown(reference)),
+            detail: format!("verify_secret: {} is not the name of a secret", shown(reference)),
             cause: ParamCause::Sent(&["verify_secret"]),
         });
     }
@@ -73,7 +69,7 @@ pub(crate) fn check_secret(
     }
     let mut warnings = Vec::new();
     if granted.several_routes {
-        warnings.push("the secret reference lists more than one route in its `verifiers` member; a delivery signed with this secret is accepted once at each listed route".to_string());
+        warnings.push("the secret lists more than one route in its `verifiers` member; a delivery signed with this secret is accepted once at each listed route".to_string());
     }
     Ok(warnings)
 }
@@ -136,10 +132,6 @@ fn refused(reference: &str, route: &str, owner: &str, refused: Refused) -> Refus
         cause: ParamCause::NONE,
     };
     match refused {
-        Refused::NotMount => forbidden(
-            crate::egress::SECRET_NOT_MOUNT,
-            format!("{shown} is not a canonical path under the configured secrets mount; rule secret-not-mount"),
-        ),
         // A store fault is `unavailable`, not the refusal the check gives a record it could not see.
         Refused::Fault(InvokeError::Unavailable(detail)) => unavailable(detail),
         Refused::Fault(_) | Refused::NoValue | Refused::Failed => {
@@ -147,19 +139,19 @@ fn refused(reference: &str, route: &str, owner: &str, refused: Refused) -> Refus
         }
         Refused::Denied => forbidden(
             crate::egress::SECRET_DENIED,
-            format!("no secret reference readable at {shown} for this principal; rule secret-denied"),
+            format!("no secret readable at {shown} for this principal; rule secret-denied"),
         ),
         Refused::NotBound(NotBound::Malformed(why)) => forbidden(
             crate::egress::SECRET_NOT_BOUND,
-            format!("the secret reference {shown}: {why}; set it to a JSON array holding {}; rule secret-not-bound", entry()),
+            format!("the secret {shown}: {why}; set it to a JSON array holding {}; rule secret-not-bound", entry()),
         ),
         Refused::NotBound(NotBound::Unlisted) => forbidden(
             crate::egress::SECRET_NOT_BOUND,
-            format!("the secret reference {shown} does not list this route and owner in its `verifiers` member; add {}; rule secret-not-bound", entry()),
+            format!("the secret {shown} does not list this route and owner in its `verifiers` member; add {}; rule secret-not-bound", entry()),
         ),
         Refused::NotBound(NotBound::ByLookup) => forbidden(
             crate::egress::SECRET_NOT_BOUND,
-            format!("the secret reference {shown} may not verify deliveries for this route and owner; rule secret-not-bound"),
+            format!("the secret {shown} may not verify deliveries for this route and owner; rule secret-not-bound"),
         ),
     }
 }

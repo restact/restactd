@@ -519,9 +519,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         }
         exec.set_ancestry_guard(ancestry_guard);
         exec.set_object_binding(object_binding);
-        // The worker holds neither the egress nor the secrets settings; the parent's resolved values are
-        // the only source, so a verb's writes meet the same born-governed and mount rules as in process.
-        exec.adopt_worker_hand_over(req.egress_connector_prefix.clone(), req.secrets_mount_pattern.clone());
+        // The worker holds no egress setting; the parent's resolved prefix is the only source, so a verb's writes
+        // meet the same born-governed rule as in process.
+        exec.adopt_worker_hand_over(req.egress_connector_prefix.clone());
         if let Some(f) = &req.advertised_features {
             exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
         }
@@ -531,7 +531,6 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         builder.apply(&exec);
         // The parent's list, never this build's: the hooks run there.
         exec.set_site_checks(checks);
-        exec.pin_configured_secret_seal();
         // Capture events the verb publishes (guest event.publish or host
         // auto-publish during the invoke) so they can be forwarded to the parent's
         // SSE bus — the worker's own bus is ephemeral (ADR-0039).

@@ -151,7 +151,7 @@ fn an_undrawn_character_is_refused_and_its_neighbours_are_not() {
     // White space and a format character are named the same way.
     for c in undrawn.into_iter().chain([0x00A0, 0x3000, 0x200B]) {
         let e = refused(&at(c), stock(), &format!("U+{c:04X}"));
-        assert!(e.contains("invisible") && e.contains(&format!("zq\\u{{{c:x}}}x")), "U+{c:04X}: {e}");
+        assert!(e.contains("invisible") && e.contains(&format!("zq\\u{{{c:04x}}}x")), "U+{c:04X}: {e}");
     }
     for c in allowed {
         assert!(matches!(build(&at(c), stock()), Ok(Some(_))), "U+{c:04X}");

@@ -42,8 +42,8 @@ then `put_object`) silently overwrites a concurrent manager's change.
 
 Where a tag is made or compared: the JSON `GET` (`data_plane.rs`), the
 binary `GET`, the write preconditions (`current_etag` and
-`check_http_preconditions` in `wasm_exec/data.rs`, used by `PUT`, `DELETE`, the blob `PUT` and the
-secrets mount), and the budget ledger's internal `WritePrecondition::IfMatch` (`check_precondition`,
+`check_http_preconditions` in `wasm_exec/data.rs`, used by `PUT`, `DELETE`, the blob `PUT` and
+`/secrets`), and the budget ledger's internal `WritePrecondition::IfMatch` (`check_precondition`,
 `budget.rs`). Out of scope: the
 verb tier's `set-at-if` (a property compare-and-swap that refuses `$` names), the output tags of
 functions and `get`/`list` accessors, the `:verb/*` facet tags (ADR-0108), and the listing (no
@@ -103,11 +103,11 @@ Four facts shape the design:
   holding the old type should be invalidated); that member costs nothing. Because the basis also
   holds the readable members, a member write on a binary object changes its tag too, closing a lost
   update that a content-hash tag would have (and that a budget `state` holding `$blob` would
-  otherwise hit). No in-repo client derives a tag from bytes. A secrets-mount slot keeps the JSON
-  basis and keeps refusing `If-Match` (ADR-0061).
+  otherwise hit). No in-repo client derives a tag from bytes. A secret's tag is computed over its members, `$owner` and `$policy`, under
+  its record's key, so it equals no object's tag (ADR-0087).
 - **D6 — One computation, one snapshot.** `ExecCtx` computes every object tag. `current_etag(path,
   principal, stored)` stays the single entry point (`None` when nothing is stored or the caller may
-  not read; the binary basis when `$blob` is stored off the secrets mount; else the readable map).
+  not read; the binary basis when `$blob` is stored; else the readable map).
   `object_get_repr` returns the tag inside `ObjectRepr::Json` and `ObjectRepr::Binary`, computed
   from the attributes it loaded, so the body and the tag of one `GET` describe the same state (a
   second read for the tag could pair a body with a later tag). The budget ledger's
@@ -219,7 +219,7 @@ No registry row changes: `conditional-requests` and `binary-values` already say 
   write-time predicates would silently drop coverage.
 - **A revision nonce stamped on every `$owner`/`$policy` write.** No key and no oracle. Lost: every
   path that writes those members (the data plane, both reown doors through each store's
-  `put_attrs_owner_move`, the secrets-mount birth policy) must stamp it, a missed path silently reopens the bug, and it
+  `put_attrs_owner_move`, a secret's birth policy) must stamp it, a missed path silently reopens the bug, and it
   is the stored-id machinery D11 declines.
 - **Fold `$provenance` into the basis.** Readers can already read it, so no key. Lost: its `at` has
   one-second resolution, so a policy write in the same second, by the same subject as the last

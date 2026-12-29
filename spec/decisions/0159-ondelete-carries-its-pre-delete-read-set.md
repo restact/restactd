@@ -40,8 +40,8 @@ attributes on the event and having every gate re-resolve the policy from them ha
    and the `onDelete` would reach a principal who could not read the object an instant before it went.
    Subscription and subtree deliveries run on other tasks after the lock is released, so the window is
    real on Mem and Fs too.
-3. **Retention.** A snapshot is every attribute of the deleted object: content, owner, policy and
-   any secret-mount metadata. Rings would keep it in memory until eviction, which ADR-0083 excludes, and
+3. **Retention.** A snapshot is every attribute of the deleted object: content, owner and
+   policy. Rings would keep it in memory until eviction, which ADR-0083 excludes, and
    carrying it across PostgreSQL would write deleted content into the shared log.
 
 ## Decisions
@@ -200,8 +200,8 @@ modes.
 
 ## Alternatives considered
 
-1. **Carry the full attributes across PostgreSQL.** It writes deleted content, owner and secret-mount
-   metadata into the shared log and its backups until trimmed, multiplies row size, and keeps the live
+1. **Carry the full attributes across PostgreSQL.** It writes deleted content and its owner
+   into the shared log and its backups until trimmed, multiplies row size, and keeps the live
    anchor walk. It fails the data-minimisation test outright.
 2. **Carry a governance subset** (`$owner`, `$policy`, the values `prop:` matchers read). Smaller, but
    the gate still walks the anchor at delivery, with problem 2's widening, store reads for every

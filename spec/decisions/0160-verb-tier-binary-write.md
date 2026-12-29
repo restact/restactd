@@ -52,8 +52,7 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   blob write.
   - `forbidden` without the `object` grant; `forbidden-side-effect` from a `function`, before anything
     else is checked.
-  - `invalid-input` for a NUL in the path, a secrets-mount path (a binary value is never stored there,
-    whoever asks) and a bad media type (D2).
+  - `invalid-input` for a NUL in the path and a bad media type (D2).
   - `forbidden` for a path that does not address an object (empty, or in the reserved `@` namespace) and
     for the reserved delegation paths, at both consistency levels, whether or not a record exists there.
     This is the code the draft gives the first case.

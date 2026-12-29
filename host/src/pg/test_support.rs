@@ -407,10 +407,11 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
         let deleted: i64 = sqlx::query_scalar(
             "WITH gone AS (DELETE FROM object_attrs WHERE starts_with(object_path, $1) OR object_path = ANY($2) \
              OR starts_with(object_path, '@replay-floor/' || $1) \
+             OR starts_with(object_path, '@secrets/' || $1) \
              RETURNING object_path, CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END AS owner), \
              by_owner AS (SELECT owner, count(*) AS n FROM gone WHERE owner IS NOT NULL GROUP BY owner), \
              credit AS (UPDATE object_counts c SET n = GREATEST(c.n - b.n, 0) FROM by_owner b WHERE c.owner = b.owner RETURNING 1) \
-             SELECT count(*) FROM gone WHERE starts_with(object_path, $1)",
+             SELECT count(*) FROM gone WHERE starts_with(object_path, $1) OR starts_with(object_path, '@secrets/' || $1)",
         )
         .bind(&tag)
         .bind(&also)
@@ -420,7 +421,8 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
         // Only the tag counts: a sibling test may write an `also` path again between the two statements.
         let left: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM object_attrs \
-             WHERE starts_with(object_path, $1) OR starts_with(object_path, '@replay-floor/' || $1)",
+             WHERE starts_with(object_path, $1) OR starts_with(object_path, '@replay-floor/' || $1) \
+             OR starts_with(object_path, '@secrets/' || $1)",
         )
         .bind(&tag)
         .fetch_one(&pool)
@@ -428,6 +430,32 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
         .map_err(io)?;
         Ok((deleted, left))
     })
+}
+
+/// Whether `work` waited for a row `held` locks, and what it returned. The server says who waits, so a slow machine
+/// is not taken for a wait; the 60 s bound work stuck on anything else.
+pub(crate) async fn waited_on_held_rows<T>(
+    mut held: sqlx::Transaction<'_, sqlx::Postgres>,
+    work: tokio::task::JoinHandle<T>,
+) -> (bool, T) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut waited = false;
+    while !waited && !work.is_finished() && std::time::Instant::now() < deadline {
+        // A wait for a held row is one for its holder's transaction. Another test's wait for the table is not.
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' \
+             AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
+        )
+        .fetch_one(&mut *held)
+        .await
+        .expect("read the lock waits");
+        waited = waiting > 0;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let stuck = !waited && !work.is_finished();
+    held.rollback().await.expect("release the held rows");
+    assert!(!stuck, "the work neither finished nor waited for a held row in 60 s");
+    (waited, work.await.expect("the work held against the rows"))
 }
 
 /// Reserve, and make the thread's scope, `nodes` backends plus `lockers` raw connections.

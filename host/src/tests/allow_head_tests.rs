@@ -136,20 +136,15 @@ async fn a_python_function_path_names_and_serves_head() {
     assert_allow(&st, "py:fn", "GET, HEAD, OPTIONS").await;
 }
 
-/// A state whose objects have the given accessors, natively registered at `acc/{id}` and `sec/{id}`; `sec` is the
-/// secrets mount.
+/// A state whose objects have the given accessors, natively registered at `acc/{id}`.
 fn state_with_accessors(accessors: &[(&str, VerbKind)]) -> Arc<AppState> {
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
     for (name, kind) in accessors {
-        for object in ["acc/{id}", "sec/{id}"] {
-            let handler: NativeHandler = Arc::new(|_ctx| Ok(b"native".to_vec()));
-            let spec = NativeVerbSpec::new(*kind, Policy::default_for("anonymous"));
-            exec.register_native_verb(&format!("{object}:{name}"), spec, handler);
-        }
+        let handler: NativeHandler = Arc::new(|_ctx| Ok(b"native".to_vec()));
+        let spec = NativeVerbSpec::new(*kind, Policy::default_for("anonymous"));
+        exec.register_native_verb(&format!("acc/{{id}}:{name}"), spec, handler);
     }
-    let mut st = mk_state(Arc::new(exec), None, Default::default());
-    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some("sec/{id}".to_string());
-    st
+    mk_state(Arc::new(exec), None, Default::default())
 }
 
 /// `OPTIONS` and the `405` to each of `refused` name the same methods, with `HEAD` right after `GET`.
@@ -183,13 +178,6 @@ async fn a_set_or_update_accessor_adds_patch_and_head_stays() {
         let st = state_with_accessors(&[(name, VerbKind::Action)]);
         assert_object_allow(&st, "acc/1", "GET, HEAD, PUT, PATCH, DELETE, OPTIONS", &["POST"]).await;
     }
-}
-
-/// Guard: a mount path ignores the accessors and still names `HEAD`.
-#[tokio::test]
-async fn a_secrets_mount_path_names_head_and_no_accessor_method() {
-    let st = state_with_accessors(&[("create", VerbKind::Action), ("set", VerbKind::Action)]);
-    assert_object_allow(&st, "sec/1", "GET, HEAD, PUT, DELETE, OPTIONS", &["POST", "PATCH"]).await;
 }
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";

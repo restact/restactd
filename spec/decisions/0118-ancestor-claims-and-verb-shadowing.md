@@ -160,15 +160,14 @@ The defender is the owner of an existing object, plus every visitor who acts on 
       `RESTACT_ISOLATION=process`: a verb-tier `set-at` and a bound `set` above a foreign object
       each return 409, at both consistency levels.
   - **Sites.** It applies at every creating site: the write paths ADR-0085 D3 names, which
-    are the data plane and `set-at`, the binary write, the mount's `seal`, a buffered `set-at`, and the
+    are the data plane and `set-at`, the binary write, the creation of a secret, a buffered `set-at`, and the
     commit of a bound `object.set` and of an atomic invocation.
   - **What counts as creating.** A creating write is one where the object had no stored state before this
     write. Each creating site computes that value once, under the object lock, as `fresh.is_empty()`. That is
     the local it already uses to stamp `$owner` and provenance (`data.rs:1279`/`:1375`, `:1462`;
     `wasm_exec.rs:879`, `:1160`), and the site passes that same local to the creation-admission function as
     `creates`. The guard never derives creation for itself, whether from `$owner` absence or any other test.
-    The mount's `seal` passes its own test: sealing a slot that has no owner is a rotation and adds no
-    `$owner` (ADR-0111 D1). Test: A-engineer-3's cell, an update to an existing ownerless object that has a
+    A secret passes whether its record exists: only objects below its name count, never other secrets (ADR-0087). Test: A-engineer-3's cell, an update to an existing ownerless object that has a
     foreign descendant succeeds, at each of the five sites.
   - **One admission function.** Every creating site calls one engine creation-admission function
     with an explicit origin (D1). A later parent-authority rule (H2) plugs into the same function.

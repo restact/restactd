@@ -31,7 +31,7 @@ model {
     postgres = softwareSystem "PostgreSQL" "Optional shared storage for objects, blobs and verb deployments." { #External }
     origins = softwareSystem "External HTTP services" "Services that verbs can reach through a configured connector." { #External }
     otel = softwareSystem "OTLP collector" "Receives traces and metrics when telemetry is enabled." { #External }
-    secrets = softwareSystem "Secrets store" "OpenBao or a mounted directory holds credentials for outbound requests." { #External }
+    secrets = softwareSystem "Secrets store" "OpenBao or a local file holds credentials for outbound requests." { #External }
     conformance = softwareSystem "Conformance suite" "Checks the features the server advertises." { #External }
 
     restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." { #Focus
@@ -48,6 +48,7 @@ model {
             egress = component "egress" "The mediated outbound call (feature mediated-egress)." "Rust module" { #HostHttpSurface }
             events = component "events" "In-memory event bus for server-initiated events." "Rust module" { #HostHttpSurface }
             http_util = component "http_util" "HTTP response and error builders." "Rust module" { #HostHttpSurface }
+            invisible = component "invisible" "Characters that a reader of a log line or a terminal does not see." "Rust module" { #HostHttpSurface }
             invoke = component "invoke" "Verb invocation, idempotency, and asynchronous operations." "Rust module" { #HostHttpSurface }
             lib = component "lib" "REST:ACT reference host, as a library." "Rust module" { #HostHttpSurface }
             management = component "management" "The management plane: verb upload + verb-property CRUD." "Rust module" { #HostHttpSurface }
@@ -151,6 +152,7 @@ model {
             history = component "history" "A verb's deployment history (GET ROUTE:VERB/history, feature verb-history) and the rollback --to target resolver." "Rust module"
             host = component "host" "The HTTP client for one host: all traffic to that host goes through it." "Rust module"
             http_verb = component "http_verb" "HTTP-shaped verbs in the client core: whose error an HTTP answer is, and the discovery lookup it needs." "Rust module"
+            invisible = component "invisible" "Characters that a reader of a log line or a terminal does not see." "Rust module"
             main = component "main" "Entry point: parses arguments, resolves the target and runs the command." "Rust module"
             ops = component "ops" "The history, rollback, events tail and admin commands." "Rust module"
             output = component "output" "Cleans server-supplied text before it reaches a terminal." "Rust module"
@@ -369,7 +371,7 @@ model {
     restactd.host.management -> restactd.host.policy "uses" #Minor
     restactd.host.management -> restactd.host.registry "uses"
     restactd.host.management -> restactd.host.wasm_exec "uses"
-    restactd.host.management -> restactd.host.write_rules "uses"
+    restactd.host.management -> restactd.host.write_rules "uses" #Minor
     restactd.host.mcp_facet -> restactd.host.app_state "uses" #Minor
     restactd.host.mcp_facet -> restactd.host.auth "uses" #Minor
     restactd.host.mcp_facet -> restactd.host.data_plane "uses" #Minor
@@ -457,7 +459,6 @@ model {
     restactd.host.secret_lookup -> restactd.host.wasm_exec "uses" #Minor
     restactd.host.secrets -> restactd.host.boot_error "uses" #Minor
     restactd.host.secrets -> restactd.host.policy "uses" #Minor
-    restactd.host.secrets -> restactd.host.store "uses" #Minor
     restactd.host.secrets_openbao -> restactd.host.secrets "uses" #Minor
     restactd.host.seed -> restactd.host.ancestry_guard "uses" #Minor
     restactd.host.seed -> restactd.host.app_state "uses" #Minor
@@ -470,10 +471,14 @@ model {
     restactd.host.server -> restactd.host.boot_error "uses"
     restactd.host.server -> restactd.host.compile_child "uses" #Minor
     restactd.host.server -> restactd.host.edge_auth "uses" #Minor
+    restactd.host.server -> restactd.host.http_util "uses"
     restactd.host.server -> restactd.host.lib "uses" #Minor
+    restactd.host.server -> restactd.host.object_list "uses" #Minor
+    restactd.host.server -> restactd.host.preconditions "uses" #Minor
     restactd.host.server -> restactd.host.query_params "uses" #Minor
     restactd.host.server -> restactd.host.response_budget "uses" #Minor
     restactd.host.server -> restactd.host.telemetry "uses"
+    restactd.host.server -> restactd.host.wasm_exec "uses"
     restactd.host.shared_state -> restactd.host.app_state "uses" #Minor
     restactd.host.shared_state -> restactd.host.failure "uses" #Minor
     restactd.host.shared_state -> restactd.host.sync "uses" #Minor
@@ -481,6 +486,7 @@ model {
     restactd.host.site_checks -> restactd.host.auth "uses" #Minor
     restactd.host.site_checks -> restactd.host.frames "uses"
     restactd.host.site_checks -> restactd.host.http_verb "uses" #Minor
+    restactd.host.site_checks -> restactd.host.invisible "uses" #Minor
     restactd.host.site_checks -> restactd.host.process_exec "uses" #Minor
     restactd.host.site_checks -> restactd.host.registry "uses" #Minor
     restactd.host.site_checks -> restactd.host.store "uses" #Minor
@@ -519,7 +525,7 @@ model {
     restactd.host.wasm_exec -> restactd.host.registry "uses"
     restactd.host.wasm_exec -> restactd.host.reown "uses" #Minor
     restactd.host.wasm_exec -> restactd.host.replay_floor "uses"
-    restactd.host.wasm_exec -> restactd.host.secrets "uses"
+    restactd.host.wasm_exec -> restactd.host.secrets "uses" #Minor
     restactd.host.wasm_exec -> restactd.host.site_checks "uses" #Minor
     restactd.host.wasm_exec -> restactd.host.store "uses"
     restactd.host.wasm_exec -> restactd.host.sync "uses" #Minor
@@ -534,7 +540,6 @@ model {
     restactd.host.write_rules -> restactd.host.management "uses" #Minor
     restactd.host.write_rules -> restactd.host.policy "uses" #Minor
     restactd.host.write_rules -> restactd.host.registry "uses" #Minor
-    restactd.host.write_rules -> restactd.host.secrets "uses" #Minor
     restactd.host.write_scope -> restactd.host.lib "uses" #Minor
 
     cli.core.client -> cli.core.exit "uses"
@@ -694,7 +699,6 @@ views {
         include restactd.host.registry
         include restactd.host.replay_floor
         include restactd.host.secret_lookup
-        include restactd.host.secrets
         include restactd.host.server
         include restactd.host.shared_state
         include restactd.host.site_checks
@@ -702,7 +706,6 @@ views {
         include restactd.host.telemetry
         include restactd.host.wasm_exec
         include restactd.host.webhook_replay
-        include restactd.host.write_rules
         exclude * -> * where tag is #Minor
         autoLayout LeftRight
     }
@@ -726,47 +729,47 @@ views {
 
     view HostHttpSurface2 of restactd.host {
         title "HTTP surface (2 of 3)"
-        description "Modules from egress through read_limiter and their dependencies."
+        description "Modules from egress through principal_inflight and their dependencies."
         include restactd.host.compile_cache
         include restactd.host.egress
         include restactd.host.events
         include restactd.host.grants
         include restactd.host.http_util
         include restactd.host.http_verb
+        include restactd.host.invisible
         include restactd.host.invoke
         include restactd.host.lib
         include restactd.host.llm
         include restactd.host.management
         include restactd.host.object_list
         include restactd.host.principal_inflight
-        include restactd.host.read_limiter
         include restactd.host.registrations
         include restactd.host.registry
+        include restactd.host.server
         include restactd.host.wasm_exec
-        include restactd.host.write_rules
         exclude restactd.host.compile_cache -> restactd.host.wasm_exec
         exclude restactd.host.http_util -> restactd.host.wasm_exec
         exclude restactd.host.http_verb -> restactd.host.http_util
-        exclude restactd.host.http_verb -> restactd.host.write_rules
         exclude restactd.host.lib -> restactd.host.registry
+        exclude restactd.host.lib -> restactd.host.server
         exclude restactd.host.lib -> restactd.host.wasm_exec
         exclude restactd.host.llm -> restactd.host.http_verb
         exclude restactd.host.llm -> restactd.host.wasm_exec
         exclude restactd.host.principal_inflight -> restactd.host.http_verb
         exclude restactd.host.registrations -> restactd.host.invoke
         exclude restactd.host.registry -> restactd.host.wasm_exec
+        exclude restactd.host.server -> restactd.host.lib
+        exclude restactd.host.server -> restactd.host.object_list
         exclude restactd.host.wasm_exec -> restactd.host.http_util
-        exclude restactd.host.write_rules -> restactd.host.lib
-        exclude restactd.host.write_rules -> restactd.host.management
-        exclude restactd.host.write_rules -> restactd.host.registry
         autoLayout LeftRight
     }
 
     view HostHttpSurface3 of restactd.host {
         title "HTTP surface (3 of 3)"
-        description "Modules from registrations through write_scope and their dependencies."
+        description "Modules from read_limiter through write_scope and their dependencies."
         include restactd.host.http_util
         include restactd.host.http_verb
+        include restactd.host.read_limiter
         include restactd.host.registrations
         include restactd.host.replay_floor
         include restactd.host.response_budget
@@ -801,7 +804,7 @@ views {
         include restactd.host.registrations
         include restactd.host.registry
         include restactd.host.replay_floor
-        include restactd.host.secrets
+        include restactd.host.server
         include restactd.host.site_checks
         include restactd.host.store
         include restactd.host.telemetry
@@ -814,7 +817,6 @@ views {
         exclude restactd.host.compile_cache -> restactd.host.telemetry
         exclude restactd.host.compile_cache -> restactd.host.wasm_exec
         exclude restactd.host.egress -> restactd.host.auth
-        exclude restactd.host.egress -> restactd.host.secrets
         exclude restactd.host.egress -> restactd.host.store
         exclude restactd.host.executors -> restactd.host.auth
         exclude restactd.host.executors -> restactd.host.policy
@@ -822,9 +824,9 @@ views {
         exclude restactd.host.executors -> restactd.host.store
         exclude restactd.host.frames -> restactd.host.http_verb
         exclude restactd.host.frames -> restactd.host.process_exec
+        exclude restactd.host.frames -> restactd.host.server
         exclude restactd.host.frames -> restactd.host.site_checks
         exclude restactd.host.http_verb -> restactd.host.auth
-        exclude restactd.host.http_verb -> restactd.host.secrets
         exclude restactd.host.http_verb -> restactd.host.telemetry
         exclude restactd.host.management -> restactd.host.executors
         exclude restactd.host.management -> restactd.host.policy
@@ -844,8 +846,6 @@ views {
         exclude restactd.host.registry -> restactd.host.auth
         exclude restactd.host.registry -> restactd.host.store
         exclude restactd.host.replay_floor -> restactd.host.store
-        exclude restactd.host.secrets -> restactd.host.policy
-        exclude restactd.host.secrets -> restactd.host.store
         exclude restactd.host.site_checks -> restactd.host.auth
         exclude restactd.host.site_checks -> restactd.host.http_verb
         exclude restactd.host.site_checks -> restactd.host.process_exec
@@ -1045,13 +1045,6 @@ views {
         include restactd.host.request
         include restactd.host.runner_pin
         include restactd.host.secrets
-        include restactd.host.wasm_exec
-        exclude restactd.host.preconditions -> restactd.host.wasm_exec
-        exclude restactd.host.quota -> restactd.host.wasm_exec
-        exclude restactd.host.reown -> restactd.host.wasm_exec
-        exclude restactd.host.wasm_exec -> restactd.host.page_token
-        exclude restactd.host.wasm_exec -> restactd.host.quota
-        exclude restactd.host.wasm_exec -> restactd.host.reown
         autoLayout LeftRight
     }
 
@@ -1059,7 +1052,7 @@ views {
         title "Support (4 of 4)"
         description "Modules from secrets_openbao through write_rules and their dependencies."
         include restactd.host.boot_error
-        include restactd.host.management
+        include restactd.host.http_util
         include restactd.host.pg
         include restactd.host.process_exec
         include restactd.host.secrets_openbao
@@ -1073,16 +1066,17 @@ views {
         include restactd.host.wasi_limits
         include restactd.host.wasm_exec
         include restactd.host.write_rules
+        exclude restactd.host.http_util -> restactd.host.wasm_exec
         exclude restactd.host.pg -> restactd.host.sync
         exclude restactd.host.pg -> restactd.host.wasm_exec
-        exclude restactd.host.seed -> restactd.host.management
         exclude restactd.host.seed -> restactd.host.store
         exclude restactd.host.seed -> restactd.host.wasm_exec
         exclude restactd.host.store -> restactd.host.sync
         exclude restactd.host.store -> restactd.host.wasm_exec
+        exclude restactd.host.sub_tokens -> restactd.host.http_util
+        exclude restactd.host.wasm_exec -> restactd.host.http_util
         exclude restactd.host.wasm_exec -> restactd.host.sync
         exclude restactd.host.wasm_exec -> restactd.host.wasi_limits
-        exclude restactd.host.write_rules -> restactd.host.management
         autoLayout LeftRight
     }
 
