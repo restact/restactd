@@ -1160,13 +1160,15 @@ async fn a_listing_of_secrets_loads_whole_records() {
         let store = FaultStore::new(b.store.clone());
         store.leave_out_unasked();
         let r = rig_with(Opts { store: Some(store.clone()), ..Opts::default() }, |_| {});
-        let lists = json!({"value": CANARY, "connectors": ["ws/connectors/pay"], "verifiers": ["hooks/pay:recv"]});
+        let (connectors, verifiers) =
+            (json!(["ws/connectors/pay"]), json!([{"route": "hooks/pay:recv", "owner": "alice"}]));
+        let lists = json!({"value": CANARY, "connectors": connectors, "verifiers": verifiers});
         let res = send(&r, secret_req(NAME, lists)).await;
         assert!(res.status.is_success(), "{}: {} {}", b.name, res.status, res.text);
         store.take_loads();
         let listed = send(&r, Req::new("GET", "/secrets").by("alice")).await;
         let want = json!([{
-            "name": NAME, "version": version(&r, NAME), "connectors": ["ws/connectors/pay"], "verifiers": ["hooks/pay:recv"],
+            "name": NAME, "version": version(&r, NAME), "connectors": connectors, "verifiers": verifiers,
         }]);
         assert_eq!(listed.json["secrets"], want, "{}: {}", b.name, listed.text);
         let loads = store.take_loads();
