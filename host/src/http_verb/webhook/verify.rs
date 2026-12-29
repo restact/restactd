@@ -10,6 +10,7 @@ use super::schemes::{self, Parsed, Reason, Scheme};
 use crate::quota::QuotaClock;
 use crate::secret_lookup::{self, Granted, SecretLookup, SecretRequest, SecretSource, SecretUse};
 use crate::sync::LockExt;
+use crate::telemetry::instruments;
 use crate::webhook_replay::{FullScope, ReplayId, Retention, HOST_CAP_VAR, OWNER_CAP_VAR};
 use axum::body::Bytes;
 use axum::http::StatusCode;
@@ -29,6 +30,100 @@ const UNAVAILABLE: &str = "this route cannot verify deliveries right now; try ag
 const GITHUB_RETENTION_SECS: u64 = 72 * 3600;
 const TIMESTAMP_RETENTION_SECS: u64 = 360;
 
+/// Every `reason` of a delivery: the draft's closed set of audit reasons, and `NoReason` where it has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AuditReason {
+    NoReason,
+    TooLarge,
+    WrongRoute,
+    MissingHeader,
+    MalformedHeader,
+    StaleTimestamp,
+    FutureTimestamp,
+    Mismatch,
+    NotBound,
+    SecretDenied,
+    SecretUnavailable,
+    KeyTooShort,
+    OwnerChanged,
+    Replay,
+    InFlight,
+    GuardFull,
+    Quota,
+    RateLimited,
+}
+
+impl AuditReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoReason => "none",
+            Self::TooLarge => "too-large",
+            Self::WrongRoute => "wrong-route",
+            Self::MissingHeader => "missing-header",
+            Self::MalformedHeader => "malformed-header",
+            Self::StaleTimestamp => "stale-timestamp",
+            Self::FutureTimestamp => "future-timestamp",
+            Self::Mismatch => "mismatch",
+            Self::NotBound => "not-bound",
+            Self::SecretDenied => "secret-denied",
+            Self::SecretUnavailable => "secret-unavailable",
+            Self::KeyTooShort => "key-too-short",
+            Self::OwnerChanged => "owner-changed",
+            Self::Replay => "replay",
+            Self::InFlight => "in-flight",
+            Self::GuardFull => "guard-full",
+            Self::Quota => "quota",
+            Self::RateLimited => "rate-limited",
+        }
+    }
+
+    /// A sender can trigger these for free (steps 1 to 4), so their lines are rate-limited.
+    pub(crate) const fn is_free(self) -> bool {
+        matches!(
+            self,
+            Self::TooLarge
+                | Self::WrongRoute
+                | Self::MissingHeader
+                | Self::MalformedHeader
+                | Self::StaleTimestamp
+                | Self::FutureTimestamp
+        )
+    }
+}
+
+impl From<Reason> for AuditReason {
+    fn from(r: Reason) -> Self {
+        match r {
+            Reason::MissingHeader => Self::MissingHeader,
+            Reason::MalformedHeader => Self::MalformedHeader,
+            Reason::StaleTimestamp => Self::StaleTimestamp,
+            Reason::FutureTimestamp => Self::FutureTimestamp,
+            Reason::Mismatch => Self::Mismatch,
+            Reason::KeyTooShort => Self::KeyTooShort,
+        }
+    }
+}
+
+/// What became of a delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryOutcome {
+    Accepted,
+    Refused,
+    Released,
+    Unknown,
+}
+
+impl DeliveryOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Refused => "refused",
+            Self::Released => "released",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// A refused delivery: the answer and the audit reason from the draft's closed set.
 #[derive(Debug)]
 pub(crate) struct Refused {
@@ -36,19 +131,19 @@ pub(crate) struct Refused {
     pub(crate) code: &'static str,
     pub(crate) detail: String,
     /// The audit reason (draft, "Failures and audit").
-    pub(crate) reason: &'static str,
+    pub(crate) reason: AuditReason,
     /// `owner` or `host`, on a `guard-full` refusal.
     pub(crate) scope: Option<&'static str>,
     /// Step 5's `503` carries `Retry-After: 1`.
     pub(crate) retry_after: bool,
 }
 
-fn refused(status: StatusCode, code: &'static str, detail: String, reason: &'static str) -> Refused {
+fn refused(status: StatusCode, code: &'static str, detail: String, reason: AuditReason) -> Refused {
     Refused { status, code, detail, reason, scope: None, retry_after: false }
 }
 
 /// Step 5's refusal: one status, one detail and one header whatever failed.
-pub(crate) fn unavailable(reason: &'static str) -> Refused {
+pub(crate) fn unavailable(reason: AuditReason) -> Refused {
     Refused {
         retry_after: true,
         ..refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", UNAVAILABLE.to_string(), reason)
@@ -61,7 +156,7 @@ pub(crate) fn guard_unavailable() -> Refused {
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
         "the replay guard could not record this delivery; retry later".to_string(),
-        "guard-full",
+        AuditReason::GuardFull,
     );
     Refused { retry_after: true, ..r }
 }
@@ -75,7 +170,7 @@ pub(crate) fn claim_not_admitted(account_share: bool) -> Refused {
             StatusCode::TOO_MANY_REQUESTS,
             "quota",
             "the owner's webhook account has too many deliveries starting on this node; retry shortly".to_string(),
-            "quota",
+            AuditReason::Quota,
         )
     } else {
         refused(
@@ -83,14 +178,14 @@ pub(crate) fn claim_not_admitted(account_share: bool) -> Refused {
             "unavailable",
             "this node is starting too many deliveries (its claim capacity, not the replay guard); retry later"
                 .to_string(),
-            "guard-full",
+            AuditReason::GuardFull,
         )
     };
     Refused { retry_after: true, ..r }
 }
 
 /// `403 signature-invalid`, the draft's detail and one reason (steps 4 and 6).
-fn signature_invalid(why: &str, reason: &'static str) -> Refused {
+fn signature_invalid(why: &str, reason: AuditReason) -> Refused {
     refused(StatusCode::FORBIDDEN, "signature-invalid", format!("{SIGNED_ONLY}: {why}"), reason)
 }
 
@@ -101,7 +196,7 @@ pub(crate) fn check_size(len: usize, cap: usize) -> Result<(), Refused> {
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload-too-large",
             format!("the delivery is larger than the {cap} bytes this server verifies"),
-            "too-large",
+            AuditReason::TooLarge,
         ));
     }
     Ok(())
@@ -114,7 +209,7 @@ pub(crate) fn check_route(requested: &str, defining: Option<&str>) -> Result<(),
     if own {
         return Ok(());
     }
-    Err(refused(StatusCode::FORBIDDEN, "forbidden", OWN_ROUTE_ONLY.to_string(), "wrong-route"))
+    Err(refused(StatusCode::FORBIDDEN, "forbidden", OWN_ROUTE_ONLY.to_string(), AuditReason::WrongRoute))
 }
 
 /// Step 4: the scheme's header fields, read from the raw map (none for an entry that carries no
@@ -125,13 +220,13 @@ pub(crate) fn parse_fields(
     now_secs: i64,
 ) -> Result<Parsed, Refused> {
     let empty = axum::http::HeaderMap::new();
-    schemes::parse(scheme, headers.unwrap_or(&empty), now_secs).map_err(|r| signature_invalid(r.as_str(), r.as_str()))
+    schemes::parse(scheme, headers.unwrap_or(&empty), now_secs).map_err(|r| signature_invalid(r.as_str(), r.into()))
 }
 
 /// Step 5, first: the owner is still who accepted the deliveries.
 pub(crate) fn check_accepted_by(decl: &crate::http_verb::VerifyDecl, owner: &str) -> Result<(), Refused> {
     if decl.accepted_by != owner {
-        return Err(unavailable("owner-changed"));
+        return Err(unavailable(AuditReason::OwnerChanged));
     }
     Ok(())
 }
@@ -182,9 +277,9 @@ fn delivery_request<'a>(
 fn lookup_refused(r: secret_lookup::Refused) -> Refused {
     use secret_lookup::Refused as L;
     unavailable(match r {
-        L::NotMount | L::NotBound(_) => "not-bound",
-        L::Denied => "secret-denied",
-        L::Fault(_) | L::NoValue | L::Failed => "secret-unavailable",
+        L::NotMount | L::NotBound(_) => AuditReason::NotBound,
+        L::Denied => AuditReason::SecretDenied,
+        L::Fault(_) | L::NoValue | L::Failed => AuditReason::SecretUnavailable,
     })
 }
 
@@ -206,8 +301,7 @@ pub(crate) struct Key {
 fn decode(scheme: Scheme, resolved: &ResolvedKey) -> Result<Key, Refused> {
     match schemes::decode_key(scheme, resolved.key.expose_bytes()) {
         Ok(bytes) => Ok(Key { bytes, resolved_at: resolved.resolved_at }),
-        Err(r @ Reason::KeyTooShort) => Err(unavailable(r.as_str())),
-        Err(_) => Err(unavailable("key-too-short")),
+        Err(_) => Err(unavailable(AuditReason::KeyTooShort)),
     }
 }
 
@@ -340,8 +434,8 @@ async fn mac_once(
     .await;
     match joined {
         Ok(Ok(mac)) => Ok(mac),
-        Ok(Err(_)) => Err(signature_invalid("does not match", "mismatch")),
-        Err(_) => Err(unavailable("secret-unavailable")),
+        Ok(Err(_)) => Err(signature_invalid("does not match", AuditReason::Mismatch)),
+        Err(_) => Err(unavailable(AuditReason::SecretUnavailable)),
     }
 }
 
@@ -362,9 +456,9 @@ pub(crate) async fn check_signature(
     let first = mac_once(gate, owner, key, parsed, body).await;
     let Some((cache, id)) = kept else { return first };
     match first {
-        Err(first) if first.reason == "mismatch" => match cache.refresh(owner, id, stale).await {
+        Err(first) if first.reason == AuditReason::Mismatch => match cache.refresh(owner, id, stale).await {
             RefreshOutcome::Refreshed(newer) => mac_once(gate, owner, decode(scheme, &newer)?, parsed, body).await,
-            RefreshOutcome::RateLimited => Err(signature_invalid("does not match", "rate-limited")),
+            RefreshOutcome::RateLimited => Err(signature_invalid("does not match", AuditReason::RateLimited)),
             RefreshOutcome::Mismatch => Err(first),
         },
         other => other,
@@ -404,7 +498,10 @@ pub(crate) fn guard_full(scope: FullScope) -> Refused {
             ("host", format!("this server's replay guard is full; the server operator can raise {HOST_CAP_VAR}"))
         }
     };
-    Refused { scope: Some(name), ..refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail, "guard-full") }
+    Refused {
+        scope: Some(name),
+        ..refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail, AuditReason::GuardFull)
+    }
 }
 
 /// The audit counter's name (draft, "Audit"): `scheme`, `outcome` and `reason`, and no route, whose
@@ -413,16 +510,50 @@ pub(crate) const DELIVERIES_COUNTER: &str = concat!("restact", ".webhook.deliver
 /// Audit lines of steps 1 to 4 that the limiter withheld.
 pub(crate) const AUDIT_DROPPED_COUNTER: &str = concat!("restact", ".webhook.audit.dropped");
 
-pub(crate) fn delivery_labels(scheme: &str, outcome: &str, reason: &str) -> [(&'static str, String); 3] {
-    [("scheme", scheme.to_string()), ("outcome", outcome.to_string()), ("reason", reason.to_string())]
-}
+/// Every `outcome` the counter records.
+pub(crate) const OUTCOMES: &[&str] = &[
+    DeliveryOutcome::Accepted.as_str(),
+    DeliveryOutcome::Refused.as_str(),
+    DeliveryOutcome::Released.as_str(),
+    DeliveryOutcome::Unknown.as_str(),
+];
+/// Every `reason` the counter records.
+pub(crate) const REASONS: &[&str] = &[
+    AuditReason::NoReason.as_str(),
+    AuditReason::TooLarge.as_str(),
+    AuditReason::WrongRoute.as_str(),
+    AuditReason::MissingHeader.as_str(),
+    AuditReason::MalformedHeader.as_str(),
+    AuditReason::StaleTimestamp.as_str(),
+    AuditReason::FutureTimestamp.as_str(),
+    AuditReason::Mismatch.as_str(),
+    AuditReason::NotBound.as_str(),
+    AuditReason::SecretDenied.as_str(),
+    AuditReason::SecretUnavailable.as_str(),
+    AuditReason::KeyTooShort.as_str(),
+    AuditReason::OwnerChanged.as_str(),
+    AuditReason::Replay.as_str(),
+    AuditReason::InFlight.as_str(),
+    AuditReason::GuardFull.as_str(),
+    AuditReason::Quota.as_str(),
+    AuditReason::RateLimited.as_str(),
+];
+/// The `reason`s of withheld audit lines: those `is_free` names, the only ones limited.
+pub(crate) const FREE_REASONS: &[&str] = &[
+    AuditReason::TooLarge.as_str(),
+    AuditReason::WrongRoute.as_str(),
+    AuditReason::MissingHeader.as_str(),
+    AuditReason::MalformedHeader.as_str(),
+    AuditReason::StaleTimestamp.as_str(),
+    AuditReason::FutureTimestamp.as_str(),
+];
 
-/// The reasons a sender can trigger for free (steps 1 to 4); their lines are rate-limited.
-fn is_free_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "too-large" | "wrong-route" | "missing-header" | "malformed-header" | "stale-timestamp" | "future-timestamp"
-    )
+pub(crate) fn delivery_labels(
+    scheme: &str,
+    outcome: DeliveryOutcome,
+    reason: AuditReason,
+) -> [(&'static str, String); 3] {
+    [("scheme", scheme.to_string()), ("outcome", outcome.as_str().to_string()), ("reason", reason.as_str().to_string())]
 }
 
 /// Lines per reason per window for steps 1 to 4: enough to see a pattern, too few to fill a log.
@@ -440,21 +571,29 @@ pub(crate) fn record(
     limiter: &AuditLimiter,
     route: &str,
     scheme: &str,
-    outcome: &str,
-    reason: &str,
+    outcome: DeliveryOutcome,
+    reason: AuditReason,
     scope: Option<&str>,
 ) {
-    crate::telemetry::metrics::add_counter(DELIVERIES_COUNTER, 1, &delivery_labels(scheme, outcome, reason));
-    if outcome == "accepted" {
+    crate::telemetry::metrics::add_counter(
+        &instruments::WEBHOOK_DELIVERIES,
+        1,
+        &delivery_labels(scheme, outcome, reason),
+    );
+    if outcome == DeliveryOutcome::Accepted {
         return;
     }
-    if is_free_reason(reason) && !limiter.admit(reason) {
+    if reason.is_free() && !limiter.admit(reason) {
         return;
     }
     let route = crate::egress::escape_field(route);
     // A delivery with no draft reason (an unknown outcome, a verb's own failure) names its outcome instead,
     // so the line never carries a reason outside the draft's closed set.
-    let what = if reason == "none" { format!("outcome={outcome}") } else { format!("reason={reason}") };
+    let what = if reason == AuditReason::NoReason {
+        format!("outcome={}", outcome.as_str())
+    } else {
+        format!("reason={}", reason.as_str())
+    };
     match scope {
         Some(scope) => {
             tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: {what} scheme={scheme} route={route} scope={scope}")
@@ -471,7 +610,7 @@ pub(crate) struct AuditLimiter {
     max: u32,
     window: Duration,
     clock: Arc<dyn QuotaClock>,
-    seen: Mutex<HashMap<String, (Instant, u32)>>,
+    seen: Mutex<HashMap<AuditReason, (Instant, u32)>>,
     dropped: AtomicU64,
 }
 
@@ -487,10 +626,10 @@ impl AuditLimiter {
     }
 
     /// Whether a line for `reason` may be written now.
-    pub(crate) fn admit(&self, reason: &str) -> bool {
+    pub(crate) fn admit(&self, reason: AuditReason) -> bool {
         let now = self.clock.now();
         let mut seen = self.seen.lock_safe();
-        let slot = seen.entry(reason.to_string()).or_insert((now, 0));
+        let slot = seen.entry(reason).or_insert((now, 0));
         if now.saturating_duration_since(slot.0) >= self.window {
             *slot = (now, 0);
         }
@@ -499,7 +638,8 @@ impl AuditLimiter {
             return true;
         }
         self.dropped.fetch_add(1, Ordering::Relaxed);
-        crate::telemetry::metrics::add_counter(AUDIT_DROPPED_COUNTER, 1, &[("reason", reason.to_string())]);
+        let labels = [("reason", reason.as_str().to_string())];
+        crate::telemetry::metrics::add_counter(&instruments::WEBHOOK_AUDIT_DROPPED, 1, &labels);
         false
     }
 
