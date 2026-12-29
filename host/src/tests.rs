@@ -578,13 +578,6 @@ pub(crate) mod http_verb_verify_deploy_tests;
 #[cfg(test)]
 pub(crate) mod webhook_verify_tests;
 
-// #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
-#[cfg(test)]
-pub(crate) mod object_read_tier_tests;
-#[cfg(test)]
-pub(crate) mod requires_features_1159_tests;
-#[cfg(test)]
-pub(crate) mod requires_invoke_paths_tests;
 /// restactd#1099 (ADR-0157): binary writes publish lifecycle events and fire hooks.
 #[cfg(test)]
 pub(crate) mod binary_reaction_tests;
@@ -607,6 +600,13 @@ pub(crate) mod compile_cache_tests;
 pub(crate) mod invocation_memory_tests;
 #[cfg(test)]
 pub(crate) mod link_at_deploy_tests;
+#[cfg(test)]
+pub(crate) mod object_read_tier_tests;
+/// #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
+#[cfg(test)]
+pub(crate) mod requires_features_1159_tests;
+#[cfg(test)]
+pub(crate) mod requires_invoke_paths_tests;
 /// restactd#1816: a worker's restore reads no deployed code it does not run; every writer records the kind.
 #[cfg(test)]
 pub(crate) mod restore_blob_read_tests;
