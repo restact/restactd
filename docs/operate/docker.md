@@ -94,16 +94,19 @@ docker run --rm -v restact-data:/data busybox:1.38.0@sha256:850f8d5ddea5167d5818
 The image's entrypoint is `restactd`, so its other commands run as `docker run --rm <image> <command>`. To snapshot a stopped host's volume, or restore one, use a one-off container on the same volume while the server's container is stopped; the data directory is locked while a server runs. The full procedure, including a running host, is in [Backup and restore](storage.md#backup-and-restore).
 
 ```sh
+docker stop -t 75 restactd
 docker run --rm -v restact-data:/data restactd:dev checkpoint
 ```
 
 To restore, set `SNAPSHOT` to the full path printed by the checkpoint
 command, for example `SNAPSHOT=/data/snapshots/checkpoint-1792512000-0`.
-Confirm it’s the backup you want before running the restore.
+Confirm it’s the backup you want before running the restore. The last line
+starts the server again; run it after a checkpoint too.
 
 ```sh
 docker run --rm -v restact-data:/data restactd:dev restore \
   --from "${SNAPSHOT:?Set SNAPSHOT to the checkpoint path}"
+docker start restactd
 ```
 
 If the volume holds data that has never had an identity key, create the key once before you start the host, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. If the key is missing, for example after a restore onto a new volume, put your backup of `identity.key` in the volume's root instead. Otherwise the host refuses to start.
