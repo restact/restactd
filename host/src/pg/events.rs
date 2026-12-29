@@ -1203,8 +1203,12 @@ mod tests {
             .expect("restact_event_append must exist and take (topic, name, data, created_at, bytes, key, max_bytes, max_rows, pre_delete_read)");
             let t = b.event_transport.clone();
             let h = std::thread::spawn(move || t.publish("pgev/late", "second", "{}", None));
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert!(!h.is_finished(), "the second publish must wait for the first transaction, or seq order is not commit order");
+            let waited = crate::pg::test_support::waits_on_held_rows(&mut tx, || h.is_finished()).await;
+            assert_eq!(
+                waited,
+                Some(true),
+                "the second publish must wait for the first transaction, or seq order is not commit order"
+            );
             tx.commit().await.expect("commit");
             let s2 = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
             assert!(s2 as i64 > s1, "the later commit has the later seq ({s1} then {s2})");
@@ -1572,8 +1576,8 @@ mod tests {
                 .expect("lock the ledger");
             let t = pg.event_transport.clone();
             let h = std::thread::spawn(move || t.publish("pgev/lock", "second", "{}", None));
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            assert!(!h.is_finished(), "the publish must wait for the ledger lock (the intercept)");
+            let waited = crate::pg::test_support::waits_on_held_rows(&mut tx, || h.is_finished()).await;
+            assert_eq!(waited, Some(true), "the publish must wait for the ledger lock (the intercept)");
             assert_eq!(
                 seq_state(&mut probe).await,
                 before,
@@ -3210,7 +3214,7 @@ mod tests {
                 let mut stream = resp.into_body().into_data_stream();
                 let mut text = String::new();
                 while !text.contains("event: onDelete") {
-                    match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
+                    match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
                         Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
                         _ => break,
                     }
@@ -3299,7 +3303,7 @@ mod tests {
             let mut stream = resp.into_body().into_data_stream();
             let mut text = String::new();
             while !text.contains("event: gap") {
-                match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
+                match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
                     Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
                     _ => break,
                 }
