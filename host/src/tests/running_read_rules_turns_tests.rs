@@ -1,5 +1,5 @@
 //! A running verb's own `get` reads the store again after each declaration change, and after three changes in a row
-//! the call is refused `unavailable`, whatever its code does with a failed read.
+//! refused `unavailable`: a native verb is told so, as for a store fault, and a script's call ends with it.
 
 use std::time::Duration;
 
@@ -75,6 +75,8 @@ async fn call(fx: &Fx, verb: &str, input: String, keep: &str, case: &Own) -> (Go
             let text = String::from_utf8_lossy(&bytes);
             if text.contains(VALUE) {
                 Got::Value
+            } else if text.contains("ERR:unavailable") {
+                Got::Unavailable
             } else if text.contains(NONE) {
                 Got::Nothing
             } else {
@@ -97,7 +99,6 @@ fn judge(wrong: &mut Vec<String>, backend: &str, case: &Own, (out, made, read): 
     }
 }
 
-/// The script's native verb answers successfully after a failed read, so the refusal is the host's.
 #[tokio::test]
 async fn a_native_verbs_own_get_is_refused_after_three_changes_in_a_row() {
     let mut wrong = Vec::new();
