@@ -684,8 +684,9 @@ def cell_G(port, pid, pause, path):
 
 def cell_J(port, pid):
     """A respond-async action that is still running at the signal: the host exits once it ends."""
-    # More than a second of work on a fast machine, and well under the verb's 30 s on a slow one.
-    loc = start_op(port, "J", "2", b"multi\nsetat drainrun/2 started yes\ncall drainburn:run burn 4000000000\nset async done")
+    if not mark(port, "J", "2"): return
+    # Seconds of work on a fast machine, and well under the verb's 30 s on a slow one.
+    loc = start_op(port, "J", "2", b"multi\nsetat drainrun/2 started yes\ncall drainburn:run burn 12000000000\nset async done")
     if not (loc and op_running(port, "J", "2") and op_pending(port, "J", loc)): return
     print(f"OPERATION {loc}", flush=True)
     t0 = sigterm(pid)
@@ -699,12 +700,19 @@ def start_op(port, label, obj, body):
     if st.startswith("http/1.1 202") and loc: return loc[0]
     bad(f"{label} the asynchronous start on drainfx/{obj} failed: {st}")
 
+def mark(port, label, obj):
+    st = put(port, f"/act/drainrun/{obj}", b'{"started":"no"}')
+    if (st or "").startswith("HTTP/1.1 2"): return True
+    bad(f"{label} could not create drainrun/{obj}: {st}")
+    return False
+
 def op_running(port, label, obj, bound=60):
-    """Wait for the object the operation on drainfx/OBJ writes first: `done` is false while it waits to start as well.
-    A listing takes no permit, so it answers while the operation holds the only one."""
+    """Wait for what the operation on drainfx/OBJ writes first: `done` is false while it waits to start as well.
+    A listing takes no permit, so it answers while the operation holds the only one. The object exists before the
+    start (mark), because the host's index of paths can miss one a running worker creates; values are read each time."""
     t0 = time.monotonic(); page = b""
     while time.monotonic() - t0 < bound:
-        _, _, page = request(port, "GET", "/act?prefix=drainrun")
+        _, _, page = request(port, "GET", "/act?prefix=drainrun&filter=started=yes")
         if f'"drainrun/{obj}"'.encode() in page: return True
         time.sleep(0.05)
     bad(f"{label} the operation on drainfx/{obj} did not start within {bound} s ({page[:200]!r})")
@@ -717,6 +725,7 @@ def op_pending(port, label, loc):
 
 def two_ops(port, label):
     """RESTACT_MAX_WASM_INFLIGHT=1: the first operation runs with the only permit, the second has not started."""
+    if not mark(port, label, "3"): return False
     first = start_op(port, label, "3", b"multi\nsetat drainrun/3 started yes\ncall drainburn:run burn 12000000000\nset first done")
     if not (first and op_running(port, label, "3")): return False
     second = start_op(port, label, "4", b"set second done")
