@@ -431,17 +431,19 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
 }
 
 /// Runs `work` to its end while `held` keeps its rows locked: whether a statement waited for one of those rows,
-/// and what `work` returned. The server says who waits, so a slow machine is not taken for a wait. A wait ends
-/// at once, with `held` rolled back, so `work` finishes either way.
+/// and what `work` returned. The server says who waits, so a slow machine is not taken for a wait. `held` is
+/// rolled back when a wait shows, and before the panic for work that does neither in 60 s (it may wait for the
+/// table lock of `held`), so a failure cannot hang the suite.
 pub(crate) async fn waited_on_held_rows<T>(
     mut held: sqlx::Transaction<'_, sqlx::Postgres>,
     work: tokio::task::JoinHandle<T>,
 ) -> (bool, T) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut waited = false;
-    while !waited && !work.is_finished() {
-        // A wait for a held row is one for its transaction, or for the row behind another waiter.
+    while !waited && !work.is_finished() && std::time::Instant::now() < deadline {
+        // A wait for a held row is one for its holder's transaction. Another test's wait for the table is not.
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid', 'tuple') \
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' \
              AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
         )
         .fetch_one(&mut *held)
@@ -450,7 +452,9 @@ pub(crate) async fn waited_on_held_rows<T>(
         waited = waiting > 0;
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    let stuck = !waited && !work.is_finished();
     held.rollback().await.expect("release the held rows");
+    assert!(!stuck, "the work neither finished nor waited for a held row in 60 s");
     (waited, work.await.expect("the work held against the rows"))
 }
 
