@@ -12,7 +12,7 @@ summary: >-
 release, with sealed subjects to follow · **Date:** 2026-11-18 ·
 **Amends:** ADR-0173 (narrows D7; D11 is restated in the Context below, and ADR-0173 itself is not edited) · **Feature token:** none · **Driven by:** restactd#1654 · **Relates to:** ADR-0027,
 ADR-0109, ADR-0116, restactd#1495. No `wit/`, x-restact schema or registry change. The Objects draft's consent clause
-(stackumi/restact#177) permits the rule and states it; see D9.
+(restact/restact#177) permits the rule and states it; see D9.
 
 ## Context
 ADR-0173 made `caller.subject()` pairwise so a verb's author cannot tell who a caller is. D7 added `set-subject` and
@@ -100,7 +100,7 @@ stored-value channel only; the others D11 lists stay open.
 - The gate keeps the subject out of stored values only. A write's real subject still reaches an owner's lifecycle
   hook as input, a subscription's delivery and SSE event payloads, because the merged Events draft requires event
   payloads to name the writer by real subject. A verb owner who registers a hook on an object a caller writes learns
-  the caller's subject without any `set-subject` call. The draft's `sealed-subjects` feature, with stackumi/restact#175's
+  the caller's subject without any `set-subject` call. The draft's `sealed-subjects` feature, with restact/restact#175's
   pairwise writer for verbs, would close the part delivered to verbs; restactd does not implement it yet. SSE
   payloads to clients stay open.
 - A caller who holds the scope can still be revealed to any verb that can read what it stored (D11 of ADR-0173).

@@ -17,10 +17,10 @@ ADR-0164 (the compile child, its scheduler and the artifact cap) and ADR-0119 (t
 
 **Amends** four earlier decisions:
 
-- ADR-0022 item 8 (lazy compilation): a component the cache once held and let go is a reload, which no longer takes
+- ADR-0022 item 8 (lazy compilation): a component the cache once held and let go is a reload, which does not take
   the lazy first-use priority when it must compile (D6);
 - ADR-0047, the operator reset: it drops every unpinned entry and ghost and keeps the pinned runners and the disk
-  cache, where it kept every compiled `InstancePre` (D5);
+  cache (D5);
 - ADR-0119 D4, the entry format: the sealed entry carries the component's census under the tag, behind a new header
   (D1);
 - ADR-0164, in two places: a reload's class, and the shared ring item that replaces single-flight leadership for
@@ -33,8 +33,8 @@ can ask for.
 ## Context
 
 The executor keeps every component it loads in `pre_cache`, a map from sha to the linked `InstancePre`. A deploy
-inserts its component and a first invocation inserts one. Nothing
-removes an entry: not a delete, not a code replace, and not the operator reset, which ADR-0047 keeps whole on purpose.
+inserts its component and a first invocation inserts one. Without a bound nothing
+would remove an entry, whatever the deployed set does.
 
 After ADR-0164 an accepted artifact is at most 64 MiB, and a 1.3 KB upload with 64 sparse memories still reaches that.
 The copy-on-write memory images Wasmtime builds at first instantiation add up to the same again. So one deploy of a
@@ -81,7 +81,7 @@ The image is the length of `Component::image_range()`. The terms are:
 
 The counted items are the component's census. They are read from the compiled form, not the upload, because
 Wasmtime's heap follows what its translation builds: the inliner copies an exported instance's items once for every
-name it is exported under, at every level, ignores an export's type ascription, records an instantiation argument
+name it is exported under, at every level, records an instantiation argument
 whole, adds an initializer for every instantiation, and fuses adapter modules the upload never declares. So a 2 KB
 upload can hold about 970,000 export leaves. After the compile, in the process that compiled, the census takes the
 `.wasmtime.info` section out of the serialized artifact and decodes it as
@@ -132,9 +132,9 @@ paid by the metadata the image term leaves over. The census code destructures th
 matches every enum they reach with no wildcard arm, and types every binding whose length it counts, so a field or
 variant a Wasmtime upgrade adds, or a counted field whose type changes, fails the build until it is placed. The
 component-level type tables keep their fields private, so they are counted by their encoded size, which follows any
-table an upgrade adds; `ModuleTypes`, `CompiledFunctionsTable`, `StringPool` and `WasmFuncType` also keep private
+table an upgrade adds; `ModuleTypes`, `CompiledFunctionsTable`, `ModuleExports`, `StringPool` and `WasmFuncType` also keep private
 fields, counted through public lengths or bounded by the table, and a collection an upgrade adds inside one of them is
-caught by the full-size charge test, not the build. By that classification nothing in Wasmtime 50.0.1 that grows with the input is uncounted, so the
+caught by the full-size charge test, not the build. By that classification nothing in Wasmtime 52.0.1 that grows with the input is uncounted, so the
 charge needs no refusal cap beyond the ceiling. Memory a call's instantiation builds belongs to the call, not to the
 entry.
 
@@ -255,7 +255,7 @@ from costing live entries a reload.
 
 **D6 — Ghosts tell a reload from a first use, and reloads that compile take a ring turn.**
 
-*Amended by ADR-0180 (2026-11-18):* under process isolation a worker never compiles and holds no cache key. It asks the
+*Under process isolation* (ADR-0180) a worker never compiles and holds no cache key. It asks the
 server for each component, the server derives the ask's class (first use or reload) and ring key itself, and the server
 runs the compile this decision describes. The worker opens the answer with the same census admit as an in-process open,
 and charges its own loaded-component cache from the census inside the entry, under the bound the request carries.
@@ -295,6 +295,9 @@ the deploy class, as one ring item shared by every key that waits on it:
   held it got its answer without spending a turn.
 - A waiter that gives up by ADR-0164's wait rule leaves the item, except that one waiting on a compile already running
   waits up to its deadline. A key whose last waiter left drops it from its FIFO.
+- ADR-0164's wait rule applies to reloads, which wait until the deadline less the CPU limit or for half of the time
+  left, whichever is longer. The waiters hold no component bytes: the one picked to run reads the stored component once
+  it has the slot. A read that fails is the answer of every waiter on that run, and is not remembered.
 
 Five rules settle the pick and the failures:
 
@@ -331,9 +334,8 @@ the census in the sealed entry it opens, so it charges a sha exactly what the pa
 stats accessor for tests reports retained and pinned bytes, entries, ghosts, `Weak`s, saturation, evictions, first
 loads, revives, reload opens and reload compiles. Logs carry one warning at saturation and a debug line per eviction,
 naming the key's class (principal, anonymous or host), never the subject. A deploy charged
-above the ceiling answers `400 invalid-component` with D1's detail; a lazy compile refused for the charge logs as
-ADR-0164's lazy refusal does (`class=refused origin=lazy`). A reload that waits too long answers ADR-0164's existing busy `503`, and a refused reload its
-existing lazy `500` or `503`. Amended 2026-11-19 (#1611): a component refused for the charge, at a deploy or at a first-use
+above the ceiling answers `400 invalid-component` with D1's detail; a reload that waits too long answers ADR-0164's existing busy `503`, and a refused reload its
+existing lazy `500` or `503`. A component refused for the charge, at a deploy or at a first-use
 load (in process or in a child), logs one line, `compile refused: class=refused reason=charge origin=<deploy|load>
 sha256=<12 hex> charge=<bytes> ceiling=<bytes>`, in place of the lazy refusal's `origin=lazy` line; a repeat answered
 from the refusal cache logs nothing.
@@ -406,12 +408,11 @@ is no interim version that evicts without them.
 - **Check the ceiling after `open` returns.** The parent would build an over-ceiling entry's heap before refusing it.
   Lost to the admit closure.
 - **Count what the upload declares, before the compile.** Wasmtime's inliner copies an exported instance's items once
-  per name at every level, ignores ascription, and adds initializers and adapter modules, so a syntactic count misses
+  per name at every level and adds initializers and adapter modules, so a syntactic count misses
   most of what a hostile component builds. Mirroring the inliner would be a second implementation that has to agree
   with Wasmtime's on every shape and every upgrade. Lost to reading Wasmtime's output.
-- **Walk the component's public type for export leaves.** The inliner records an export's definition, not its declared
-  type, so an instance exported as `(instance)` hides every leaf the load builds; the type also shows no initializers
-  and no adapters. Lost.
+- **Walk the component's public type for export leaves.** The type shows neither the initializers nor the adapter
+  modules the load builds. Lost.
 - **A refusal cap on export leaves and instantiations.** It needs the expanded counts anyway, and refuses by count
   rather than by memory. Lost to the ceiling.
 - **Charge the metadata section's length times one ratio.** The ratio must cover the worst structure per encoded byte;
@@ -470,13 +471,11 @@ is no interim version that evicts without them.
   (a dense memory image at 0.999, long export names at 0.74). A tiny component's heap is 27,232 B to 31,328 B, under the
   64 KiB base. Real components: every example and both runners measure 0.36 to 0.56 of their charge, the Python runner
   highest.
-- The reset no longer keeps uploads loaded. In process, the reseeded built-in verbs and any verb deployed after the
-  reset are warmed by their deploys, so nothing is slower; under isolation the parent never warmed uploads. ADR-0047's
-  "the content-addressed `InstancePre`/wasmtime compile caches" surviving becomes the runners and the disk cache
-  surviving.
-- ADR-0164's scheduler gains a second kind of item, which sits in several FIFOs at once.
+- The reset keeps the runners and the disk cache, not loaded uploads. In process, the reseeded built-in verbs and any verb deployed after the
+  reset are warmed by their deploys, so nothing is slower; under isolation the parent never warms uploads.
+- ADR-0164's scheduler has a second kind of item, which sits in several FIFOs at once.
 - The registry scans for the shas a removal leaves unreferenced, on every insert-replace and removal path.
-- A worker's cache can now evict within a large tree, which costs that tree disk opens.
+- A worker's cache can evict within a large tree, which costs that tree disk opens.
 - A process's loaded-component memory is the bound, plus the pinned runners, plus what running calls still hold after
   eviction: at most one copy of each component on a running stack while its `Weak` is kept. The operator's performance
   guide states this.
@@ -504,8 +503,9 @@ is no interim version that evicts without them.
 3. **Reload opens are not charged.** A principal calling more than its share of its own verbs in rotation makes the host
    open and verify up to 64 MiB per call, costing CPU and disk bandwidth without fuel, bounded by the per-principal
    wasm cap. Each open also reads the sealed file into a transient buffer of up to 64 MiB, freed when the open returns.
-4. **The disk compile cache has no runtime bound yet** (restactd#1406). Until it does, a full disk makes artifact
-   writes fail and turns later reloads into compiles, which stay in the ring but are slow. Once its bound evicts, a
+4. **A reload can find its artifact gone.** A full disk makes artifact
+   writes fail and turns later reloads into compiles, which stay in the ring but are slow. The disk cache's own bound
+   (ADR-0172) evicts the least recently used artifacts, never a runner's, so a
    deploy flood can push a victim's artifact off the disk, and the victim's next reload compiles, no later than its own
    ring turn.
 5. **Ghost saturation** takes first-use priority away from new shas until the next reset or restart. Reaching it costs
@@ -523,7 +523,7 @@ is no interim version that evicts without them.
 8. **Heap the census does not count.** A Wasmtime upgrade's structural changes fail the build, the lock test or the
    strict decode, and an item past its coefficient's headroom fails the scaled charge test. What remains is a collection inside a type with private fields (D1 names them), a cost
    only full size shows, or a structure an upgrade adds to what the load builds beyond the decode. The charge test
-   covers every field and every expansion at the upload cap on Wasmtime 50.0.1, and runs at full size again with each
+   covers every field and every expansion at the upload cap on Wasmtime 52.0.1, and runs at full size again with each
    upgrade.
 9. **The fit is for 64-bit glibc Linux.** Another allocator or architecture has twice the measured heap as headroom,
    and no measurement.
@@ -531,11 +531,6 @@ is no interim version that evicts without them.
     stored component whose new charge exceeds the ceiling answers ADR-0164's stored-component `500` at its next load
     until its owner deploys something smaller. Only a hostile shape or one within a few KiB of the ceiling can be in
     that position.
-11. **A reload costs one blob read and hash per waiting caller** (restactd#1573), where ADR-0164's single-flight paid
-    once per component. It is latency and CPU inside the per-invocation memory envelope, not a memory bound.
-12. **An isolation parent that waited for a compile slot does not re-check the disk cache** (restactd#1577), so it can
-    recompile an entry a worker has just written. A wasted compile, bounded by the compile slots; it predates this
-    decision and matters more now that the parent's lazy path is the norm under isolation.
 
 ## References
 
@@ -553,9 +548,9 @@ is no interim version that evicts without them.
   `scripts/compile-ceiling-test.sh`.
 - `docs/configuration.md`, `docs/operate/performance.md`,
   `docs/architecture/subsystems/restact-execution-engine.md`.
-- Wasmtime 50.0.1: `Component::image_range`, the copy-on-write memory images (`vm/cow.rs`), `ModuleInner::drop` and
-  `purge_module`, `Component::from_parts`. `wasmtime-environ` 50.0.1: `component::ComponentArtifacts`,
+- Wasmtime 52.0.1: `Component::image_range`, the copy-on-write memory images (`vm/cow.rs`), `ModuleInner::drop` and
+  `purge_module`, `Component::from_parts`. `wasmtime-environ` 52.0.1: `component::ComponentArtifacts`,
   `obj::ELF_WASMTIME_INFO`, the inliner (`component/translate/inline.rs`, `component/dfg.rs`,
-  `component/translate.rs`) and table initialization (`compile/module_environ.rs`). wasmparser 0.261's limits
+  `component/translate.rs`) and table initialization (`compile/module_environ.rs`). wasmparser 0.264's limits
   (`limits.rs`).
 

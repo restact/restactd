@@ -1,13 +1,11 @@
 # Run with Docker
 
-The repository's `Dockerfile` builds restactd, the example verbs and both scripting-tier runners into a small non-root image. This page covers building it, running it, persisting data, and a single-node deployment with authentication and TLS.
-
-Releases publish images to `ghcr.io/stackumi/restactd` (see [Released images](#released-images)). You can also build the image from a checkout of the repository.
+The repository's `Dockerfile` builds a small non-root image with restactd, the example verbs and both scripting runners. For a prebuilt image from `ghcr.io/restact/restactd`, go to [Released images](#released-images). To build from a checkout, start here.
 
 ## Build the image
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/restact/restactd
 cd restactd
 make docker-build IMAGE=restactd   # tags restactd:dev, with the JavaScript and Python tiers
 ```
@@ -24,26 +22,41 @@ The Dockerfile also takes `--build-arg WITH_OPENBAO=true` to compile the OpenBao
 
 ## Released images
 
-Releases publish two images to `ghcr.io/stackumi/restactd`, built from the release binaries rather than from source.
+Releases publish two images to `ghcr.io/restact/restactd`, built from the release binaries rather than from source.
 
 | Flavour | Tags | Contents |
 |---|---|---|
 | slim | `X.Y.Z`, `X.Y`, `latest` | Without PostgreSQL. It refuses to start with `RESTACT_DATABASE_URL` set and names the `-full` image. |
 | full | `X.Y.Z-full`, `X.Y-full`, `full` | Adds the PostgreSQL, OpenBao and OpenTelemetry features. |
 
-A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours run as uid 65532, keep data in `/data`, and install `restactd` at `/usr/local/bin/restactd` with the JavaScript and Python runners under `/usr/local/share/restactd/runners/`. They carry no `/app` directory, site or docs content. The third-party licence notices for the image are at `/usr/local/share/doc/restactd/THIRD-PARTY-LICENSES.txt`.
+A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours run as uid 65532, keep data in `/data`, and install `restactd` at `/usr/local/bin/restactd` with the JavaScript and Python runners under `/usr/local/share/restactd/runners/`, and the editor type files for JavaScript and Python verbs under `/usr/local/share/restactd/types/`. They carry no `/app` directory, site or docs content. The third-party licence notices for the image are at `/usr/local/share/doc/restactd/THIRD-PARTY-LICENSES.txt`.
 
-Pin the image you deploy by digest, not by tag, so a re-pushed `latest` or `X.Y` cannot change what runs. The release notes list the digest of each image; the registry gives the same value:
+Pin the image by digest so a change to a tag can’t change what you deploy.
+Set `VERSION` to the image tag from
+[GitHub Releases](https://github.com/restact/restactd/releases), omitting the
+leading `v`. For example, `VERSION=0.1.0-rc.3` selects the slim image of release
+`v0.1.0-rc.3`. Inspect your chosen tag.
 
 ```sh
-VERSION=0.1.0                            # the release you want
-docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/stackumi/restactd@sha256:<digest>
+docker buildx imagetools inspect "ghcr.io/restact/restactd:${VERSION:?Set VERSION to a published image tag}"
 ```
 
-`gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners` checks an image's build provenance.
+Set `DIGEST` to the full top-level digest from the output or the release
+notes, including the `sha256:` prefix. Set `SECRET` to your HS256 signing
+secret. For a local test, generate one with `SECRET=$(openssl rand -base64 48)`.
+This authenticated example uses a separate data volume.
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-auth-data:/data \
+  -e RESTACT_JWT_SECRET="${SECRET:?Set SECRET to your signing secret}" \
+  "ghcr.io/restact/restactd@${DIGEST:?Set DIGEST including the sha256 prefix}"
+```
+
+`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance. For a release later than v0.1.0-rc.1, add `--predicate-type https://cyclonedx.org/bom` to check its SBOM, which lists the Rust crates and the Debian packages in the image.
 
 ## Run it
+
+This local test runs the image you built without enabling authentication. It publishes the port on loopback.
 
 ```sh
 docker run -d --name restactd -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 restactd:dev
@@ -67,20 +80,35 @@ The image sets these variables:
 
 It sets no authentication and does not set `RESTACT_ALLOW_UNAUTHENTICATED_BIND`, so a run with neither refuses to start.
 
-The container runs as uid and gid 65532 on a distroless base with no shell. A fresh, empty named volume (`-v restact-data:/data`) inherits the right ownership, because Docker copies it only into an empty volume. A bind mount (`-v ./data:/data`), or a named volume that already holds files owned by another uid, must be owned by uid 65532, or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory. Fix a bind mount with `sudo chown -R 65532:65532 ./data` and a named volume, which needs no shell in the image, with:
+The container runs as uid and gid 65532 on a distroless base with no shell. If the data directory isn't writable, the container refuses to start. It never falls back to memory.
+
+- A fresh, empty named volume (`-v restact-data:/data`) inherits the right ownership. Docker only copies ownership into an empty volume.
+- For a bind mount (`-v ./data:/data`) or a named volume containing files owned by another uid, make sure uid 65532 owns the data. For the bind mount, run `sudo chown -R 65532:65532 ./data`.
+
+To fix the named volume, use a separate container so the restactd image doesn't need a shell.
 
 ```sh
-docker run --rm -v restact-data:/data busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4 chown -R 65532:65532 /data
+docker run --rm -v restact-data:/data busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 chown -R 65532:65532 /data
 ```
 
 The image's entrypoint is `restactd`, so its other commands run as `docker run --rm <image> <command>`. To snapshot a stopped host's volume, or restore one, use a one-off container on the same volume while the server's container is stopped; the data directory is locked while a server runs. The full procedure, including a running host, is in [Backup and restore](storage.md#backup-and-restore).
 
 ```sh
 docker run --rm -v restact-data:/data restactd:dev checkpoint
-docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshots/<name>
 ```
 
-A volume that holds data from before pairwise caller identity needs its key once, before the first start of this version, or `RESTACT_IDENTITY_DISCLOSE_REAL=1`; the host refuses to boot otherwise. Run it as a one-off container, or as a Job on Kubernetes (exit `3` means a key already exists, so it can run on every deploy). Back up `identity.key` from the volume's root apart from checkpoints, which carry only its id. See [The identity key](storage.md#the-identity-key).
+To restore, set `SNAPSHOT` to the full path printed by the checkpoint
+command, for example `SNAPSHOT=/data/snapshots/checkpoint-1792512000-0`.
+Confirm it’s the backup you want before running the restore.
+
+```sh
+docker run --rm -v restact-data:/data restactd:dev restore \
+  --from "${SNAPSHOT:?Set SNAPSHOT to the checkpoint path}"
+```
+
+If the volume contains data from before pairwise caller identity, create its key once before starting this version or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. Otherwise the host refuses to start.
+
+Run the key creation command in a one-off container or a Kubernetes Job. You can run it on every deploy because exit `3` means the key already exists. Back up `identity.key` from the volume's root separately. Checkpoints carry only its ID. See [The identity key](storage.md#the-identity-key).
 
 ```sh
 docker run --rm -v restact-data:/data restactd:dev identity-key create
@@ -98,7 +126,7 @@ The host rejects any request whose `Host` header is not `localhost`, `127.0.0.1`
 The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use:
 
 ```sh
-SECRET=$(openssl rand -base64 32)   # restactd token mint signs tokens with it
+SECRET=$(openssl rand -base64 48)   # restactd token mint signs tokens with it
 docker run -d -p 8080:8080 -v restact-data:/data \
   -e RESTACT_JWT_SECRET="$SECRET" \
   -e RESTACT_ALLOWED_HOSTS=restact.example.com,restactd \
@@ -109,17 +137,17 @@ List the public name your clients use and any in-network service name. `/healthz
 
 ### Configure with environment variables
 
-Pass any variable from the [configuration reference](../configuration.md) with `-e` or `--env-file`. The built-in website and playground are off by default; `make docker-run` turns them on with `RESTACT_BUILTIN_SITE=1` (plus `RESTACT_EXAMPLES=1` for the example content), which you should leave off in production. The image itself seeds no example content.
+Pass any variable from the [configuration reference](../configuration.md) with `-e` or `--env-file`. For local development, `make docker-run` sets `RESTACT_SEED_DIRS=/app/examples:/app/docs` for example content and `RESTACT_CORS_ALLOW_ORIGIN` for the playground's origin. Leave both off in production. The locally built image includes the bundles and seeds nothing until you name them. See [Seed content at startup](../seeding.md).
 
 `make docker-run` runs the image in the foreground on port `PORT` (default `127.0.0.1:8080`) with the volume `DATA_VOL`; `make docker-stop` removes the container.
 
 ### Debug a running container
 
-The runtime image has no shell and no package manager, so `docker exec <container> sh` fails. The restactd commands still work, because the entrypoint binary is in the image:
+The runtime image has no shell and no package manager, so `docker exec <container> sh` fails. You can still run the `restactd` binary directly. Set `CONTAINER` to the name or ID from `docker ps`, for example `CONTAINER=restactd`.
 
 ```sh
-docker exec <container> restactd token mint --sub alice --ttl 1h
-docker exec <container> restactd healthcheck --ready
+docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd token mint --sub alice --ttl 1h
+docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd healthcheck --ready
 ```
 
 `token mint` reads `RESTACT_JWT_SECRET` from the container's environment.
@@ -127,8 +155,8 @@ docker exec <container> restactd healthcheck --ready
 To get a shell beside a running container, start a throwaway one that shares its process and network namespaces:
 
 ```sh
-docker run --rm -it --pid=container:<container> --network=container:<container> \
-  busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+docker run --rm -it --pid="container:${CONTAINER:?Set CONTAINER to the container name or ID}" --network="container:$CONTAINER" \
+  busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
 ```
 
 For a shell inside the image itself, `make docker-build-debug` builds a local-only variant, `$(IMAGE):dev-debug` (`restactd:dev-debug` with this page's `IMAGE=restactd`), on the distroless `debug-nonroot` base, which adds busybox. It is never published; use it on a workstation only:
@@ -211,7 +239,7 @@ restact.example.com {
 Create the secret and start the stack:
 
 ```sh
-echo "RESTACT_JWT_SECRET=$(openssl rand -base64 32)" > .env
+echo "RESTACT_JWT_SECRET=$(openssl rand -base64 48)" > .env
 chmod 600 .env
 docker compose up -d --build
 ```

@@ -7,7 +7,7 @@ summary: >-
 ---
 # ADR-0027 — Caller-identity capability (the ambient `identity` interface)
 
-Amended by [ADR-0173](0173-pairwise-caller-identity.md): Sub-decision 1 is superseded for the identifier and claims: a verb reads a pairwise subject by default, `claim()` is withheld except operator-listed names, and the interface stays ambient; roles, scopes and groups keep this record's reasoning.
+See also [ADR-0173](0173-pairwise-caller-identity.md): Sub-decision 1 is superseded for the identifier and claims: a verb reads a pairwise subject by default, `claim()` is withheld except operator-listed names, and the interface stays ambient; roles, scopes and groups keep this record's reasoning.
 
 ## Context
 
@@ -37,7 +37,9 @@ interface identity {
 ```
 
 The fields mirror what the canonical subject matchers (`sub:`/`role:`/`scope:`/`group:`/`claim:`,
-ADR-0020/ADR-0032) consume, so a verb sees the same identity the ACL engine does. The interface also
+ADR-0020/ADR-0032) consume, but on a pairwise host (the
+default, [ADR-0173](0173-pairwise-caller-identity.md)) `subject()` is a keyed name per verb owner and
+`claim()` is withheld except operator-listed names. The interface also
 carries `invoker` (a deploy-time `?invoker=1` grant, ADR-0084) (the one grant-gated function) and `actor`
 (ADR-0109 D11; ambient, no deploy grant, discloses only the actor id);
 "no grant" below describes the six functions above plus `actor`.
@@ -56,7 +58,8 @@ per-property ACL** — the same posture as `host.log`.
   is an explicit egress path that can carry a prompt to a third party; no ADR re-evaluates identity
   gating for it, so a verb granted `llm` may place identity in a prompt.
 - **Consistency down the tree.** The `Principal` flows unchanged through composition, so a composed
-  sub-verb reads the same caller as the root. Exceptions: a `runs_as=owner` frame (ADR-0044) reads the
+  sub-verb reads the same caller as the root (on a pairwise host, under the name its own owner
+  gets). Exceptions: a `runs_as=owner` frame (ADR-0044) reads the
   owner, and a lifecycle hook (ADR-0039) reads the registrant, not the visitor.
 
 A verb still *imports* the interface to call it, so `identity` is visible in the verb's capability
@@ -81,7 +84,7 @@ already-fixed caller*. Should an egress path make that calculus change, gating i
 
 Because identity is ambient, every script gets `caller` with no grant.
 
-### Addendum — `groups()`
+### `groups()`
 
 ADR-0032 added `Principal.groups` (a `groups` JWT claim on the HS256/OIDC paths +
 `RESTACT_TRUSTED_GROUPS_HEADER` on the forwarded-header path) for the `group:` policy matcher;

@@ -1,7 +1,7 @@
 //! REST:ACT reference host, as a library.
 //!
 //! restactd serves the REST:ACT protocol: sandboxed WebAssembly verbs invoked as
-//! `GET /v1/<obj>:<function>` and `POST /v1/<obj>:<action>`, over objects that are also plain
+//! `GET /act/<obj>:<function>` and `POST /act/<obj>:<action>`, over objects that are also plain
 //! `GET`/`PUT` nouns. The `restactd` binary is a thin wrapper over this crate, so an
 //! application can embed the same host and add its own verbs and routes.
 //!
@@ -23,20 +23,20 @@
 //! between 0.x releases.
 //!
 //! Configuration is by `RESTACT_*` environment variables, listed in
-//! <https://github.com/stackumi/restactd/blob/main/docs/configuration.md>.
+//! <https://github.com/restact/restactd/blob/main/docs/configuration.md>.
 #![warn(missing_docs)]
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
 pub use boot_error::BootError;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
-pub use policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
 pub use page_token::PageTokenError;
+pub use policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
 pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
 // The struct itself: bindgen's world alias cannot carry a doc comment.
 pub use wasm_exec::rest_act::plugin::types::InvocationError;
-pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, SubjectForm, VerbKind};
+pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, Shadow, SubjectForm, VerbKind};
 
 pub(crate) use executors::Executor;
 
@@ -44,31 +44,33 @@ pub use custom_routes::{RouteContext, RouteError, RouteExecutor, RouteHandler, R
 
 mod admin;
 mod admin_reown;
-mod reown;
-mod replay_floor;
 mod ancestry_audit;
 mod ancestry_guard;
-mod strict_json;
 mod app_state;
 mod auth;
 mod body_budget;
-mod response_budget;
-mod unread_body;
 mod boot_error;
 mod bootstrap;
-// ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
+mod reown;
+mod replay_floor;
+mod response_budget;
+mod strict_json;
+mod unread_body;
+mod write_scope;
+// ADR-0095 D6: the budget plane over the `<b>/state.totals`
 // envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
 // discipline, the fold, and the grid-aligned rollover. Self-contained: wired
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod canonical_json;
 // The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
+mod checkpoint;
+mod civil;
+mod claim_limiter;
+mod compile_cache;
 #[allow(dead_code)]
 mod cron;
 mod verb_schema;
-mod checkpoint;
-mod claim_limiter;
-mod compile_cache;
 // The serving path installs the child compile mode in the deploy-path change; until then only tests build it.
 #[allow(dead_code)]
 mod compile_child;
@@ -77,19 +79,20 @@ mod coordinator;
 mod data_plane;
 mod datadir_lock;
 mod delegation;
-mod provenance;
 mod discovery;
+mod provenance;
 // ADR-0094: the mediated outbound call — the `RouteContext::mediated_call`
 // surface, connector-record validation, and the D8 boot interlock/config.
 mod egress;
 mod events;
 mod identity;
 // The parent-worker query/answer frame layer; wired in when the worker channel lands.
+mod executors;
+mod failure;
 #[cfg_attr(not(test), allow(dead_code))]
 mod frames;
 mod keyfile;
-mod executors;
-// ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).
+// ADR-0109 D1/D2: delegation grants API (`/act/tokens/grants`).
 mod grants;
 // ADR-0100 D6 (stage A): the guest-log limiter (process ceiling + per-tenant
 // token bucket + the per-(tenant, route) drop marker) behind `wasm_exec.rs`'s
@@ -108,6 +111,7 @@ mod llm;
 mod management;
 mod mcp_facet;
 mod object_list;
+mod object_log;
 mod origin_guard;
 mod page_token;
 mod phase_timing;
@@ -115,8 +119,11 @@ mod preconditions;
 /// restact#1026: per-principal in-flight wasm cap.
 mod principal_inflight;
 mod read_limiter;
+mod refused_subjects;
+mod seed;
 #[cfg(test)]
 mod tests;
+mod write_rules;
 
 mod oidc;
 mod openapi_doc;
@@ -124,13 +131,14 @@ mod openapi_doc;
 mod pg;
 mod policy;
 mod process_exec;
+mod query_params;
 mod quota;
 mod registrations;
 mod registry;
 mod request;
 // The `SecretsBackend` trait + file backend (ADR-0087 D1/D2/D4): `put`/`delete`/
 // `ping`/`label` are live production callers now (the mediated mount,
-// `wasm_exec::data`'s `secret_mount_put`/`secret_mount_delete`, tranche c).
+// `wasm_exec::data`'s `secret_seal`/`secret_mount_delete`).
 // `meta`/`resolve` stay genuinely uncalled in production — `resolve()` is
 // host-internal-only for the future egress ADR's point-of-use resolution (no
 // caller exists at this rev, by design), and `meta()` has no caller because the
@@ -151,15 +159,16 @@ mod secrets;
 #[allow(dead_code)]
 mod secrets_openbao;
 mod shared_state;
-mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+mod ureq_tls;
 mod webhook_replay;
 mod webhook_replay_fs;
 
 #[doc(hidden)]
 pub mod cli;
+pub mod site_checks;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
 /// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
 /// (D1): an embedder that prints its own boot diagnostics before calling
@@ -194,9 +203,7 @@ use axum::{
 use serde::Deserialize;
 
 use auth::AuthError;
-use coordinator::{
-    wants_cross_process_locks, Coordinator, FileLockCoordinator, InProcessCoordinator,
-};
+use coordinator::{wants_cross_process_locks, Coordinator, FileLockCoordinator, InProcessCoordinator};
 use events::EventTransport;
 use policy::ObjectBinding;
 use quota::Quotas;
@@ -204,26 +211,24 @@ use registry::VerbInfo;
 use shared_state::{InProcessSharedState, SharedState};
 use store::{FsStore, MemStore, Store};
 use wasm_exec::{
-    is_addressable_object_path, path_cap_detail, MAX_OBJECT_PATH_BYTES, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
+    is_addressable_object_path, path_cap_detail, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
+    MAX_OBJECT_PATH_BYTES,
 };
 // `Principal`, `Executor`, `Policy`, `Limits`, `VerbKind` reach this module via the
 // public re-exports near the top (the embedding surface) — not re-imported here.
 
 use bootstrap::bootstrap_all;
 use http_util::{
-    empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
-    not_allowed, octet_response, options_response, problem, problem_value,
+    empty_response, etag_response, healthz, invoke_error_parts, invoke_error_to_problem, json_response, not_allowed,
+    not_found, octet_response, options_response, problem, problem_naming, problem_value,
 };
-use site::healthz;
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
-// and the `handle_v1` dispatcher reference them by name.
+// and the `handle_act` dispatcher reference them by name.
 use app_state::AppState;
 use data_plane::{data_plane_op, meta_op, options_data_plane};
 use discovery::discovery;
-use invoke::{
-    cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async,
-};
+use invoke::{cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async};
 use management::{options_for, property_op, upload_module, with_allow_on_405};
 use object_list::list_objects_op;
 
@@ -233,9 +238,9 @@ use object_list::list_objects_op;
 #[cfg(test)]
 pub(crate) use invoke::operation_json;
 #[cfg(test)]
-pub(crate) use management::parse_kind;
-#[cfg(test)]
 pub(crate) use shared_state::OperationView;
+#[cfg(test)]
+pub(crate) use write_rules::parse_kind;
 
 // Every item in the modules below is reachable as `crate::<name>`; they open with `use crate::*;`.
 pub(crate) use boot::*;
@@ -265,7 +270,7 @@ const DEPLOY_FUEL: u64 = 50_000_000;
 /// Collects host EXTENSIONS to register before serving — the embedding seam
 /// (ADR-0052). Native (host-implemented) verbs are applied to the executor in BOTH the
 /// parent and each isolation worker (every process calls `configure_host`), so they
-/// resolve identically everywhere. Custom HTTP routes (non-`/v1`, e.g. WebFinger /
+/// resolve identically everywhere. Custom HTTP routes (non-`/act`, e.g. WebFinger /
 /// ActivityPub surfaces) are mounted only in the parent's router. A downstream binary
 /// that embeds the host swaps in its own builder. `Clone` is cheap — the handlers are
 /// `Arc`s — and lets the isolation worker re-apply the same native verbs.
@@ -273,34 +278,22 @@ const DEPLOY_FUEL: u64 = 50_000_000;
 pub struct HostBuilder {
     native_verbs: Vec<(String, wasm_exec::NativeVerbSpec, wasm_exec::NativeHandler)>,
     routes: Vec<RouteSpec>,
-    /// Paths `register_route` refused (at or under `/v1`); `serve()` stops on any.
+    /// Paths `register_route` refused (at or under `/act`); `serve()` stops on any.
     rejected_routes: Vec<String>,
-    // ADR-0106 D1: `#[derive(Default)]` gives `false` — no built-in site — which is
-    // the correct default under the ruling. `with_builtin_site()` below flips it;
-    // `build_router_with` (`server/router.rs`) merges the site block + `repo_doc` fallback only
-    // when it's set, and `serve()` reads it via `builtin_site()` before building the
-    // router.
-    builtin_site: bool,
     // Subject prefixes the embedder reserves against external identity sources
     // (restact#325); validated and merged with the environment's in `serve()`.
     reserved_prefixes: Vec<String>,
     // The binary re-executed as the compile child (ADR-0164 D1); `None` is the running binary.
     compile_child_exe: Option<std::path::PathBuf>,
+    // In registration order; `serve()` validates and freezes them (ADR-0221).
+    site_checks: Vec<site_checks::Registration>,
+    site_check_time_ms: u32,
 }
 
 impl HostBuilder {
     /// An empty builder: no native verbs, no custom routes, no reserved subject prefixes.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Mount the reference host's built-in static site AND its repo-doc fallback
-    /// (ADR-0106 D1). Chainable, consuming and idempotent, like
-    /// [`HostBuilder::register_route`]. There is no disabling counterpart: off is
-    /// the default, so nothing needs to turn the site off again.
-    pub fn with_builtin_site(mut self) -> Self {
-        self.builtin_site = true;
-        self
     }
 
     /// Reserve a subject prefix: a subject from OIDC or the trusted identity
@@ -325,12 +318,6 @@ impl HostBuilder {
         self
     }
 
-    /// Read the switch (ADR-0106 D7) — used by `serve()` to choose the router it
-    /// builds, and by tests to assert the default builder's state.
-    pub(crate) fn builtin_site(&self) -> bool {
-        self.builtin_site
-    }
-
     /// Register a native verb (ADR-0052) at `route`.
     pub fn register_native_verb(
         mut self,
@@ -345,17 +332,12 @@ impl HostBuilder {
     /// Register a custom HTTP route (ADR-0052 Phase 2) at `path` for `method` — one of
     /// `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`. The path is an axum route
     /// pattern — `/.well-known/webfinger` or `/users/{id}` — so an embedder can mount
-    /// federation surfaces beside `/v1`; a `path` at or under `/v1` would shadow the
+    /// federation surfaces beside `/act`; a `path` at or under `/act` would shadow the
     /// object plane, so it is recorded and the host refuses to start. A `method` that is unparseable OR that the
     /// router can't dispatch (e.g. `CONNECT`/`TRACE`/an extension method, which have no
     /// `axum` `MethodFilter`) is warned to stderr and the route is **skipped** — never
     /// silently downgraded to another method.
-    pub fn register_route(
-        mut self,
-        method: &str,
-        path: impl Into<String>,
-        handler: RouteHandler,
-    ) -> Self {
+    pub fn register_route(mut self, method: &str, path: impl Into<String>, handler: RouteHandler) -> Self {
         let parsed = match Method::from_bytes(method.to_ascii_uppercase().as_bytes()) {
             Ok(m) => m,
             Err(_) => {
@@ -381,15 +363,76 @@ impl HostBuilder {
             return self;
         }
         let path = path.into();
-        // A route at or under `/v1` would shadow the object plane. It is recorded
+        // A route at or under `/act` would shadow the object plane. It is recorded
         // here and the host refuses to start (see `check_routes`), so a dropped
         // route's path never silently becomes an ordinary object path.
-        if path == "/v1" || path.starts_with("/v1/") {
+        if path == "/act" || path.starts_with("/act/") {
             self.rejected_routes.push(path);
             return self;
         }
         self.routes.push(RouteSpec { method: parsed, path, handler });
         self
+    }
+
+    /// Extra time for the site checks, 0 (the default) to 30,000 ms; more stops the host at startup. A stored read and a
+    /// listing page each have it on top of their 2,000 ms, and the checks of a called verb may run this long past its
+    /// wall limit, as may the commit of a checked answer of an action or an HTTP verb. It never passes the wall of a calling verb or
+    /// the request's deadline, and neither a guest nor a preparation gets any of it. A waiting caller keeps its wasm permit and slot that much longer, and a
+    /// listing holds its blocking-read permit while its checks run. Without registrations it does nothing.
+    pub fn site_check_time_ms(mut self, ms: u32) -> Self {
+        self.site_check_time_ms = ms;
+        self
+    }
+
+    /// Judge every result the hook can see at the addresses `scope` covers (ADR-0221). All covering checks must accept.
+    ///
+    /// `revision` names this version of the rule and its settings; change it whenever either changes. The host refuses to
+    /// start on an invalid registration, and under `RESTACT_ISOLATION=process` on scope names too long in all to hand a worker.
+    /// Every kind of result is judged unless [`site_checks::Hook::skip`] names it.
+    ///
+    /// The hook runs on the call's own thread, or under `RESTACT_ISOLATION=process` on a thread of the server's process
+    /// while the worker waits (ADR-0229). It may block, but its time counts against the call's limit and nothing
+    /// interrupts it. Do not call this server from a hook. A stored read gives its checks 2,000 ms in all, within what the
+    /// request has left. A listing with a filter or a mask judges the members of each covered object, with 2,000 ms of hook
+    /// time for one page. [`Self::site_check_time_ms`] adds to both, and lets the check of a call run past its limit.
+    pub fn register_site_check(
+        mut self,
+        scope: site_checks::Scope,
+        revision: impl Into<String>,
+        hook: impl Into<site_checks::Hook>,
+    ) -> Self {
+        self.site_checks.push(site_checks::Registration::check(scope, revision.into(), hook.into()));
+        self
+    }
+
+    /// Prepare each call of the function at `route` (`"club/rules:plan"`) and below, and judge its answer with the
+    /// predicate the preparation returns. One preparation per route.
+    ///
+    /// The target must be an uploaded function, not an HTTP verb, that runs as its caller and answers `application/json`;
+    /// any other call there is refused before it runs. Over `:get`, a plain read of stored data is refused too, and a
+    /// listing withholds its values. `None` refuses the call. If the hook replaces the input, tell callers
+    /// that theirs is ignored.
+    pub fn register_site_prepare<F, P>(
+        mut self,
+        route: impl Into<String>,
+        revision: impl Into<String>,
+        prepare: F,
+    ) -> Self
+    where
+        F: Fn(&mut site_checks::PrepareCall<'_>) -> P + Send + Sync + 'static,
+        P: site_checks::IntoPreparation,
+    {
+        self.site_checks.push(site_checks::Registration::prepare(route.into(), revision.into(), prepare));
+        self
+    }
+
+    /// `Err` naming a native verb whose `invoker_via` the policy endpoint would refuse; `serve()` turns it into a
+    /// fatal startup error.
+    pub(crate) fn check_native_verbs(&self) -> Result<(), String> {
+        for (route, spec, _) in &self.native_verbs {
+            policy::parse_invoker_via(&spec.invoker_via).map_err(|e| format!("the native verb {route}: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Apply the native-verb registrations to `exec` (does not consume the routes,
@@ -407,7 +450,7 @@ impl HostBuilder {
             return Ok(());
         }
         Err(format!(
-            "register_route: {} is at or under /v1, which is the object plane; mount custom routes beside /v1",
+            "register_route: {} is at or under /act, which is the object plane; mount custom routes beside /act",
             self.rejected_routes.join(", ")
         ))
     }
@@ -419,9 +462,7 @@ impl HostBuilder {
 }
 
 /// Run the host with the stock extension set (`configure_host` — the native demo
-/// verbs gated by `RESTACT_DEMO_NATIVE`, otherwise nothing; the built-in static
-/// site + repo-doc fallback gated by `RESTACT_BUILTIN_SITE`, ADR-0106, otherwise
-/// off). The `restactd` binary's entry point.
+/// verbs gated by `RESTACT_DEMO_NATIVE`, otherwise nothing). The `restactd` binary's entry point.
 ///
 /// A boot refusal or a failure comes back as a [`BootError`]; this never ends the process. Map it
 /// with `fn main() -> ExitCode` (see [`BootError`]), not by returning the `Result` from `main`,
@@ -459,7 +500,7 @@ pub fn run_default() -> Result<(), BootError> {
 ///             Ok(b"[]".to_vec())
 ///         }),
 ///     )
-///     // A custom HTTP route mounted beside `/v1` (e.g. WebFinger).
+///     // A custom HTTP route mounted beside `/act` (e.g. WebFinger).
 ///     .register_route(
 ///         "GET",
 ///         "/.well-known/webfinger",
@@ -528,14 +569,13 @@ pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // returns: a worker that ever built an exporter (D2 forbids it) then
     // flushes it and is caught by D2's worker pin instead of hiding the
     // export.
-    let telemetry_guard =
-        match crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
-            Ok(guard) => guard,
-            Err(e) => {
-                eprintln!("fatal: telemetry initialization failed: {e}");
-                return Err(BootError::refused(format!("telemetry initialization failed: {e}")));
-            }
-        };
+    let telemetry_guard = match crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("fatal: telemetry initialization failed: {e}");
+            return Err(BootError::refused(format!("telemetry initialization failed: {e}")));
+        }
+    };
     // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation in
     // isolation and exits, writing only its response to stdout. Fully synchronous (no
     // reactor); it registers the builder's native verbs into its own executor.

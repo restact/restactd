@@ -8,7 +8,7 @@ summary: >-
 ## Context
 
 REST:ACT makes an application's **functionality** mutable by an untrusted client or agent: upload a
-sandboxed verb and a new function (`GET /v1/library:booksBySeries`) exists over HTTP — capability-
+sandboxed verb and a new function (`GET /act/library:booksBySeries`) exists over HTTP — capability-
 confined, fuel-metered, run-as-caller ([ADR-0003](0003-untrusted-upload-trust-model.md),
 [ADR-0008](0008-execution-identity-runs-as-caller.md), [ADR-0023](0023-object-data-capability.md)).
 It has had **no** answer for the **presentation layer**. A verb can rewrite the *data* a client
@@ -58,8 +58,8 @@ lifecycle-hook verbs are tagged ([ADR-0031](0031-object-policy-inheritance-acces
 `application/vnd.restact.ui+json` carries a **UI document**: `{ "type": "page", ... }` at the root,
 a tree of nodes each with a `type` from a fixed catalog. String fields are plain text; there is
 **no raw-HTML or script node**, so the vocabulary is closed by construction. The normative
-catalog and node shapes live in [`spec/presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) and
-[`spec/registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md) ([ADR-0114](0114-presentation-verbs-normative.md)).
+catalog and node shapes live in [`spec/presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) and
+[`spec/registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md) ([ADR-0114](0114-presentation-verbs-normative.md)).
 
 The catalog is the **trust boundary**. The catalog is enforced by the
 **trusted client renderer**: it maps each node `type` to DOM/native widgets, **escaping every string**
@@ -76,22 +76,23 @@ interfaces. The host adds, additively:
 
 - a **`presentation-verbs`** token in `service.features` (discovery), announcing that the deployment
   endorses the UI-document + catalog contract; and
-- a **`role: "view"`** field on a verb descriptor whose `produces == "application/vnd.restact.ui+json"`
+- a **`role: "view"`** field on a `kind=function` verb descriptor whose `produces` is the UI type
+  ([compared by type and subtype](#what-counts-as-the-ui-type))
   and whose name is not a reserved accessor/lifecycle name (`host/src/discovery.rs`,
   `verb_descriptor_json_inner`). The x-restact schema admits `role: "view"` on the application-verb
   branch.
 
 A client discovers views by reading the discovery document: any verb with `role == "view"` (or,
-equivalently, `produces == application/vnd.restact.ui+json`) whose route has no `{id}` template is a
+failing that, any function whose `produces` is the UI type) whose route has no `{id}` template is a
 top-level view; a templated one (`library/book/{id}:detailView`) is a per-object representation. The
 client therefore has **no hard-coded knowledge of the application** — it builds its navigation and
 render targets from discovery, so deploying a new view verb makes a new view appear with **no client
 change**. This is the observable payoff: an agent changes both functionality (a new function/action)
-and presentation (a new view, or a new field in a view) purely by `POST /v1/modules`.
+and presentation (a new view, or a new field in a view) purely by `POST /act/modules`.
 
 ### Representation negotiation
 
-`Accept`-based negotiation of the response `Content-Type` is today exposed only to **native** verbs
+`Accept`-based negotiation of the response `Content-Type` is exposed only to **native** verbs
 ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md), `host/src/request.rs`); an uploaded
 verb is locked to its deploy-time `produces`. A presentation verb therefore commits to
 `application/vnd.restact.ui+json` at deploy. Serving both a UI document and, say, `text/html` from one
@@ -105,3 +106,13 @@ object uses **two verb names** (`:detailView` and `:renderHTML`), or a bare-obje
 - **Normativity.** The catalog and media type are normative and registered ([ADR-0114](0114-presentation-verbs-normative.md)); the hosts need no protocol change beyond stamping `produces` and `nosniff`. The two discovery additions are optional advertising, and a client can fall back to the `produces` media type alone.
 - **Multi-client reach is bounded by catalog awareness.** A REST:ACT-native, catalog-aware client renders any view. A *fixed* third-party client (a stock Mastodon app) has no extension point, cannot be structurally reshaped, and is out of scope; views target catalog-aware clients.
 - **Out of scope here:** a gated `request` WIT interface so an *uploaded* view can negotiate representation (#231). Targeted live view invalidation is [ADR-0083](0083-targeted-live-view-invalidation.md).
+
+## What counts as the UI type
+
+`produces` (and, on a host with HTTP
+verbs, each `http_produces` entry) is the UI type when its type and subtype are `application/vnd.restact.ui+json`,
+compared case-insensitively and ignoring parameters (RFC 9110, Section 8.3.1). Discovery tags `role: "view"` only on a
+`kind=function` verb whose name is not reserved and whose `produces` is the UI type so compared. A deploy, through
+`POST /act/modules` or a seed manifest, refuses an action that declares the UI type with `400` `invalid-input`
+naming the parameter, so an action is never a view. A client that keys on `produces` instead of `role` compares it
+the same way and treats no non-function as a view.

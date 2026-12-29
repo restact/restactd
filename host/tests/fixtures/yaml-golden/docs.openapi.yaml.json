@@ -73,7 +73,7 @@
         "type": "object"
       },
       "RestactObjectPolicy": {
-        "description": "An object's effective object-level policy (ADR-0031), returned by GET /v1/<obj>?meta=policy. Each dimension is a list of canonical subject tokens (public / owner / sub: / role: / scope: / claim:); defaults are filled for any dimension $policy left unset.",
+        "description": "An object's effective object-level policy (ADR-0031), returned by GET /act/<obj>?meta=policy. Each dimension is a list of canonical subject tokens (public / owner / sub: / role: / scope: / claim:); defaults are filled for any dimension $policy left unset.",
         "properties": {
           "delete": {
             "items": {
@@ -84,6 +84,35 @@
           "owner": {
             "description": "The recorded $owner the `owner` matcher resolves against.",
             "type": "string"
+          },
+          "publish": {
+            "description": "Who may publish to the object's topic (ADR-0223): a subject token, a code: token, or a code entry narrowed by a verb route or a principal. The effective view shows the host default where no list governs, and omits it while eventing is disabled; raw=1 shows only a stored list.",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "principal": {
+                      "type": "string"
+                    },
+                    "verb": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "type": "array"
           },
           "read": {
             "items": {
@@ -311,7 +340,7 @@
         }
       ]
     },
-    "/v1": {
+    "/act": {
       "get": {
         "operationId": "listObjects",
         "parameters": [
@@ -342,7 +371,7 @@
                 "schema": {
                   "properties": {
                     "nextPageToken": {
-                      "description": "Present only when more readable objects remain; pass it as pageToken to fetch the next page. Absent on the final page (never a silent truncation).",
+                      "description": "Present only when more objects remain; pass it as pageToken to fetch the next page. Absent on the final page (never a silent truncation).",
                       "type": "string"
                     },
                     "objects": {
@@ -353,14 +382,13 @@
                             "type": "string"
                           },
                           "properties": {
-                            "description": "Count of caller-readable properties on the object. Always at least one — an object with no caller-readable members is omitted from the listing.",
-                            "minimum": 1,
+                            "description": "Count of caller-readable properties on the object. Absent for an object the caller may list but not read.",
+                            "minimum": 0,
                             "type": "integer"
                           }
                         },
                         "required": [
-                          "path",
-                          "properties"
+                          "path"
                         ],
                         "type": "object"
                       },
@@ -374,13 +402,13 @@
                 }
               }
             },
-            "description": "The readable object collection (a page of it)."
+            "description": "The object collection the caller may list (a page of it)."
           }
         },
-        "summary": "List the objects that have stored data and are readable by the caller."
+        "summary": "List the objects that have stored data and that the caller may list."
       }
     },
-    "/v1/docs/{id}": {
+    "/act/docs/{id}": {
       "delete": {
         "operationId": "deleteDoc",
         "responses": {
@@ -474,7 +502,7 @@
         "summary": "Merge string-valued members (the owner may also set the reserved $policy)."
       }
     },
-    "/v1/docs/{id}:archive": {
+    "/act/docs/{id}:archive": {
       "parameters": [
         {
           "$ref": "#/components/parameters/DocId"
@@ -503,7 +531,7 @@
         }
       }
     },
-    "/v1/docs/{id}:summarize": {
+    "/act/docs/{id}:summarize": {
       "parameters": [
         {
           "$ref": "#/components/parameters/DocId"
@@ -634,7 +662,7 @@
         }
       }
     },
-    "/v1/docs/{id}:wordCount": {
+    "/act/docs/{id}:wordCount": {
       "get": {
         "operationId": "wordCount",
         "responses": {

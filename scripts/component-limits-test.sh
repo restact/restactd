@@ -216,7 +216,7 @@ cached() {
 RESP="$WORK/resp"
 # req <method> <url> <file> -> sets CODE and BODY
 req() {
-  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X "$1" -H 'Content-Type: application/wasm' --data-binary "@$3" "$B/v1/$2")"
+  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X "$1" -H 'Content-Type: application/wasm' --data-binary "@$3" "$B/act/$2")"
   BODY="$(cat "$RESP")"
 }
 rcode() { printf '%s' "$BODY" | python3 -I -c 'import sys,json; print(json.load(sys.stdin).get("restact_code",""))' 2>/dev/null; }
@@ -275,7 +275,7 @@ matrix() { # matrix <label> [KEY=VAL env...]
   # one function type, so `fN` adds N+1 to the count.
   fx build "$DEMO" "$WORK/at.wasm" f49;   accepted "[$p] POST at the limit ($LIMIT functions)" POST "modules?verb=cl:at&kind=action&$WALL" "$WORK/at.wasm" 201
   fx build "$DEMO" "$WORK/over.wasm" f50; refused  "[$p] POST at the limit + 1" POST "modules?verb=cl:over&kind=action&$WALL" "$WORK/over.wasm" $((LIMIT + 1)) "$LIMIT"
-  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X POST --data-binary 'count a b c' "$B/v1/cl:over")"
+  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X POST --data-binary 'count a b c' "$B/act/cl:over")"
   [ "$CODE" = 404 ] && ok "[$p] the refused upload deployed nothing" || bad "[$p] the refused verb is reachable ($CODE)"
 
   # The replacement path: PUT :verb/code onto a deployed verb.
@@ -322,7 +322,7 @@ matrix() { # matrix <label> [KEY=VAL env...]
 
   # Negative: a refusal is free of side effects and does not poison the host; a verb that is
   # already deployed keeps answering after the refused replacement.
-  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X POST --data-binary 'count a b c' "$B/v1/cl:at")"
+  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X POST --data-binary 'count a b c' "$B/act/cl:at")"
   [ "$CODE" = 200 ] && ok "[$p] the verb kept serving after the refused replacement" || bad "[$p] the verb stopped serving ($CODE)"
 }
 
@@ -365,16 +365,16 @@ default_limit() { # a host with the setting unset applies the built-in default
     case "$ex" in */js_runner.wasm|*/py_runner.wasm|*/netizen.wasm) continue;; esac
     # The HTTP examples import the request interface, which only an http=true deploy accepts.
     local http=""
-    case "$ex" in */http_probe.wasm|*/http_probe_gated.wasm|*/http_sdk.wasm) http="&http=true";; esac
+    case "$ex" in */http_probe.wasm|*/http_probe_gated.wasm|*/http_probe_query.wasm|*/http_sdk.wasm) http="&http=true";; esac
     n=$((n + 1))
     req POST "modules?verb=ex/$n:op&kind=action$http&$WALL" "$ex"
     [ "$CODE" = 201 ] || { nbad=$((nbad + 1)); bad "[$p] example $ex did not deploy under the default: $CODE: $(printf '%.200s' "$BODY")"; }
   done
   [ "$n" -gt 0 ] && [ "$nbad" = 0 ] && ok "[$p] $n example verbs deploy under the default"
   # The runners register at boot under the default (their verbs are accepted only when they did).
-  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "js"; }' "$B/v1/modules?verb=cl:js&kind=action&lang=text/javascript&$WALL")"
+  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "js"; }' "$B/act/modules?verb=cl:js&kind=action&lang=text/javascript&$WALL")"
   [ "$CODE" = 201 ] && ok "[$p] the JavaScript runner registers under the default (a JS verb deploys)" || bad "[$p] a JS verb did not deploy under the default: $CODE: $(cat "$RESP")"
-  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i): return "py"' "$B/v1/modules?verb=cl:py&kind=action&lang=text/x-python&$WALL")"
+  CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i): return "py"' "$B/act/modules?verb=cl:py&kind=action&lang=text/x-python&$WALL")"
   [ "$CODE" = 201 ] && ok "[$p] the Python runner registers under the default (a Python verb deploys)" || bad "[$p] a Python verb did not deploy under the default: $CODE: $(cat "$RESP")"
   grep -Eq 'javascript: .*sha256' "$LOG" && grep -Eq 'python: .*sha256' "$LOG" && ok "[$p] both runners are on the boot line" || bad "[$p] a runner is not on the boot line (see $LOG)"
 }

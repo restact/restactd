@@ -12,8 +12,8 @@
  * plugin's behaviour, not a guarantee.) The built page always carries the figure, cached or not, so
  * reading it back is the one source that cannot disagree with the link.
  *
- * IT PARSES MARKUP, which no other site-authored step does — but only this build's own output, at
- * build time, never anything a viewer's browser runs (docs-site/README.md, "Diagrams").
+ * IT PARSES MARKUP, which no other site-authored step does — but only pages this site's own build or
+ * dev server produced, never anything a viewer's browser runs (docs-site/README.md, "Diagrams").
  *
  * WHY `astro:build:generated`. starlight-links-validator checks every link — these included — in
  * ITS `astro:build:done` hook, against the files in the output directory. `build:generated` runs
@@ -30,8 +30,11 @@
  * `viewBox` instead, which is what "full size" means for a vector the reader can then zoom. Nothing
  * else is touched: the drawing's own corrections and backdrop already travel inside the `<svg>`.
  *
- * In `astro dev` this hook does not run, so the links 404 there; `pnpm run build && pnpm run
- * preview` shows them working.
+ * IN `astro dev` the build hook does not run, so a dev-only middleware answers the same URLs: it takes
+ * the page named by the request's Referer (path and query only, http or https), fetches that page
+ * from the dev server's own bound address with a short timeout, and lifts the file out of it with
+ * the function above. A request with no usable Referer gets a plain-text 404 naming
+ * `make docs-site-preview`.
  */
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -108,11 +111,99 @@ const htmlFiles = (dir) =>
     .filter((d) => d.isFile() && d.name.endsWith('.html'))
     .map((d) => path.join(d.parentPath, d.name));
 
+/**
+ * The dev server's answer to a diagram URL. `address()` is the dev server's own origin
+ * (`http://127.0.0.1:4321`, or '' before it listens); `fetchImpl` is only swapped by the self-test.
+ * @param {string} base
+ * @param {() => string} address
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number, maxBytes?: number }} [opts]
+ * @returns {(req: any, res: any, next: () => void) => void}
+ */
+export const devMiddleware = (base, address, opts = {}) => {
+  const { fetchImpl = fetch, timeoutMs = 5000, maxBytes = 16 * 1024 * 1024 } = opts;
+  return (req, res, next) => {
+    // Vite may or may not have stripped the base from the URL by the time a setup middleware sees it.
+    const tail = `/${DIAGRAM_DIR}/`;
+    const url = String(req.url ?? '').split('?')[0];
+    if (!url.startsWith(tail) && !url.startsWith(base.replace(/\/$/, '') + tail)) return next();
+    const name = url.slice(url.lastIndexOf('/') + 1);
+    const fail = (/** @type {string} */ why) => {
+      res.statusCode = 404;
+      res.setHeader('content-type', 'text/plain; charset=utf-8');
+      res.end(`${why}\nThe full-size diagram files are written by a build. Run \`make docs-site-preview\` to see them.\n`);
+    };
+    if (!NAME_RE.test(name)) return fail('Not a diagram file name.');
+    const origin = address();
+    if (!origin) return fail('The dev server has no address yet.');
+    /** @type {URL} */
+    let page;
+    try {
+      const ref = new URL(String(req.headers.referer ?? ''));
+      if (ref.protocol !== 'http:' && ref.protocol !== 'https:') throw new Error('scheme');
+      // Only the Referer's path and query are kept; the host always comes from the server itself.
+      page = new URL(`${ref.pathname}${ref.search}`, origin);
+      if (page.origin !== new URL(origin).origin) throw new Error('origin');
+    } catch {
+      return fail('No page to read this diagram from.');
+    }
+    const gone = new AbortController();
+    res.on?.('close', () => {
+      if (!res.writableEnded) gone.abort();
+    });
+    const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), gone.signal]);
+    fetchImpl(page, { signal })
+      .then(async (r) => {
+        if (!r.ok) return '';
+        // Read as a stream and stop at the cap, so a chunked body is bounded too.
+        const reader = r.body?.getReader();
+        if (!reader) return '';
+        const chunks = [];
+        let size = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > maxBytes) {
+            await reader.cancel();
+            return '';
+          }
+          chunks.push(value);
+        }
+        return Buffer.concat(chunks).toString('utf8');
+      })
+      .then((html) => {
+        const hit = html ? diagramFilesFromHtml(html).find(([n]) => n === name) : undefined;
+        if (!hit) return fail('The page that linked here does not carry this diagram.');
+        res.statusCode = 200;
+        res.setHeader('content-type', 'image/svg+xml');
+        res.end(hit[1]);
+      })
+      .catch(() => {
+        if (!gone.signal.aborted) fail('Could not read the page that linked here.');
+      });
+  };
+};
+
 /** @returns {import('astro').AstroIntegration} */
 export default function diagramFiles() {
+  let base = '/';
   return {
     name: 'restactd:diagram-files',
     hooks: {
+      'astro:config:setup': ({ config }) => {
+        base = config.base;
+      },
+      'astro:server:setup': ({ server }) => {
+        server.middlewares.use(
+          devMiddleware(base, () => {
+            const a = server.httpServer?.address();
+            if (!a || typeof a !== 'object') return '';
+            // A wildcard bind is reached through its loopback; an IPv6 literal needs brackets.
+            const host = a.address === '::' ? '::1' : a.address === '0.0.0.0' ? '127.0.0.1' : a.address;
+            return `http://${host.includes(':') ? `[${host}]` : host}:${a.port}`;
+          }),
+        );
+      },
       'astro:build:generated': ({ dir, logger }) => {
         const root = fileURLToPath(dir);
         const out = path.join(root, DIAGRAM_DIR);

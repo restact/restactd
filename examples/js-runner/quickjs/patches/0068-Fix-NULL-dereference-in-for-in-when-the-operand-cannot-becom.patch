@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 22:07:05 +0400
+Subject: [PATCH] Fix NULL dereference in for-in when the operand cannot become
+ an object
+
+build_for_in_iterator converts a primitive operand with JS_ToObjectFree and did not look
+at the result. When the conversion failed it went on with JS_EXCEPTION: stored it in the
+iterator, walked its "prototype chain" (JS_GetPrototype answers null for it) and read
+p->fast_array through the NULL object pointer of that value.
+
+The conversion fails when the wrapper object cannot be allocated, and the crash needs the
+two small allocations after it to succeed, which is the normal case under a heap cap
+because JS_ToObjectFree releases the operand first: a for-in over a temporary string on a
+full heap is enough. It also fails with a TypeError for a value that is neither a
+primitive nor an object; for-in over such a value now throws that error instead of
+crashing.
+
+The exception is returned right after the conversion: nothing is allocated yet and the
+operand has been released. Applies to this tree unchanged.
+
+Backported from TelegramMessenger/quickjs ec27050 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/ec2705030dfef48843a7e10748320847857a26c0
+License: MIT
+---
+ quickjs.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 951540b..46b7723 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -18091,6 +18091,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
+     tag = JS_VALUE_GET_TAG(obj);
+     if (tag != JS_TAG_OBJECT && tag != JS_TAG_NULL && tag != JS_TAG_UNDEFINED) {
+         obj = JS_ToObjectFree(ctx, obj);
++        if (JS_IsException(obj))
++            return JS_EXCEPTION;
+     }
+ 
+     it = js_malloc(ctx, sizeof(*it));
+-- 
+2.56.1

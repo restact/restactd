@@ -11,7 +11,8 @@ use crate::compile_child::{failure, ChildConfig, Class, PANIC_OOM_MARKER};
 
 fn runner_json() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/wasm-runner/wasm-runner.json");
-    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).expect("JSON")
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+        .expect("JSON")
 }
 
 /// The sentence restactd's compile child gives a memory breach, with its ceiling filled in.
@@ -27,8 +28,17 @@ fn served_default_mb() -> u64 {
 #[test]
 fn restactds_default_compile_ceiling_is_the_compilers_declared_maximum() {
     let mem_mb = served_default_mb();
-    assert_eq!(ChildConfig::new(PathBuf::from("restactd")).limits().0, mem_mb, "the two restactd defaults must not part");
-    assert_eq!(mem_mb << 20, runner_json()["limits"]["compiler_max_memory"].as_u64().expect("limits.compiler_max_memory is in wasm-runner.json"));
+    assert_eq!(
+        ChildConfig::new(PathBuf::from("restactd")).limits().0,
+        mem_mb,
+        "the two restactd defaults must not part"
+    );
+    assert_eq!(
+        mem_mb << 20,
+        runner_json()["limits"]["compiler_max_memory"]
+            .as_u64()
+            .expect("limits.compiler_max_memory is in wasm-runner.json")
+    );
 }
 
 #[test]
@@ -53,7 +63,11 @@ fn the_runners_trap_statuses_are_restactds_deploy_and_recompile_statuses() {
 #[test]
 fn the_runners_markers_include_the_one_restactds_panic_hook_matches() {
     let markers = runner_json()["validate_trap"]["markers"].clone();
-    assert!(markers.as_array().expect("validate_trap.markers is in wasm-runner.json").iter().any(|m| m == PANIC_OOM_MARKER));
+    assert!(markers
+        .as_array()
+        .expect("validate_trap.markers is in wasm-runner.json")
+        .iter()
+        .any(|m| m == PANIC_OOM_MARKER));
 }
 
 /// The crash answer is the runner's `other` and `recompile` text, byte for byte.

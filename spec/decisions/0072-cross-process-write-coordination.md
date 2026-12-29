@@ -10,7 +10,7 @@ summary: >-
 
 - Feature tokens: none added or withdrawn by this ADR. `atomic-conditional` stays advertised
   unconditionally; `object-cas` is withdrawn at `RESTACT_CONSISTENCY=atomic-invocation` by
-  ADR-0046's amendment, which this ADR does not touch.
+  ADR-0046, which this ADR does not touch.
 - Env flags: none added. Selection derives from `RESTACT_ISOLATION` / `RESTACT_WORKER` /
   `RESTACT_DATA_DIR`.
 
@@ -171,12 +171,10 @@ Every object write on a filesystem-backed host under process isolation (data pla
 Multiple hosts over one filesystem data dir: D-4 removes torn writes and D-1 spans processes on one
 machine, but cross-host coordination is the PostgreSQL backend's.
 
-## Amendment (2026-11-04, restactd#956): the stripe hash is keyed
+## The stripe hash is keyed (restactd#956)
 
-Accepted 2026-11-10 by Chris Byrd.
-
-D-1's shared `stripe_index` was an unkeyed hash, so every host mapped a storage key to the same
-stripe. A caller who can create objects could choose keys that land on one stripe and slow every
+With an unkeyed hash, D-1's shared `stripe_index` would map a storage key to the same stripe on every
+host, and a caller who can create objects could choose keys that land on one stripe and slow every
 write that shares it. That is contention, not deadlock: the sorted, deduped acquisition order is
 unchanged.
 

@@ -1,0 +1,78 @@
+/* Light fallback. The head script resolves the saved or system theme before first paint. */
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+  --brand: #2349ed;
+  --brand-tint: #e8eeff;
+  --on-brand: #ffffff;
+  --ground: #ffffff;
+  --band: #f5f7fc; /* the footer band */
+  --surface: #ffffff;
+  --surface-2: #e8eeff;
+  --raised: #ffffff;
+  --sunk: #f5f7fb; /* code blocks */
+  --sunk-head: #eff2f8; /* strip above a code block, tab bars */
+  --hair: #e5e8ef;
+  --line: #d5dae5;
+  --line-strong: #a5adbd;
+  --ink: #10131c;
+  --ink-2: #3e4759;
+  --ink-3: #596375;
+  --signal: #2349ed;
+  --signal-hover: #1030b7;
+  --on-signal: #ffffff;
+  --selection: #d5e0ff;
+  --action: #9c3f16;
+  --good: #1b6e45;
+  --warn: #855400;
+  --danger: #b02a24;
+  --venn: rgb(35 73 237 / 0.06);
+  --bar-1: #3e4759;
+  --bar-2: #596375;
+  --bar-3: #8b9799;
+  --bar-4: #a5adbd;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --brand: #3458eb;
+  --brand-tint: #212e51;
+  --on-brand: #ffffff;
+  --ground: #10131c;
+  --band: #0c0f18;
+  --surface: #171c29;
+  --surface-2: #212d4c;
+  --raised: #171c29;
+  --sunk: #0b0f18;
+  --sunk-head: #151a28;
+  --hair: #262e40;
+  --line: #323c51;
+  --line-strong: #566078;
+  --ink: #f3f5ff;
+  --ink-2: #c4ccde;
+  --ink-3: #a3aec6;
+  --signal: #92abff;
+  --signal-hover: #becdff;
+  --on-signal: #10131c;
+  --selection: #2b407c;
+  --action: #ea9067;
+  --good: #6fcf9d;
+  --warn: #e6ad5c;
+  --danger: #ef8a83;
+  --venn: rgb(146 171 255 / 0.07);
+  --bar-1: #c4ccde;
+  --bar-2: #a3aec6;
+  --bar-3: #5b7174;
+  --bar-4: #566078;
+}
+
+:root {
+  --font-sans: 'Public Sans Variable', 'Public Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --gutter: clamp(20px, 5vw, 72px);
+  --measure: 1200px;
+  --header-h: 80px;
+}
+@media (max-width: 1150px) {
+  :root { --header-h: 68px; }
+}

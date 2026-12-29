@@ -5,7 +5,8 @@ use std::time::Duration;
 
 /// Parse `<n><unit>`. Zero, overflow and more than u32::MAX seconds are errors; the caller applies its own upper bound.
 pub(super) fn parse(flag: &str, raw: &str) -> Result<Duration, String> {
-    let bad = || format!("{flag} must be a whole number and a unit, one of s, m, h, d (for example 90s or 12h), got {raw:?}");
+    let bad =
+        || format!("{flag} must be a whole number and a unit, one of s, m, h, d (for example 90s or 12h), got {raw:?}");
     let (digits, mult): (&str, u64) = if let Some(d) = raw.strip_suffix('s') {
         (d, 1)
     } else if let Some(d) = raw.strip_suffix('m') {
@@ -43,21 +44,7 @@ mod tests {
         assert_eq!(parse("--ttl", "5m").unwrap().as_secs(), 300);
         assert_eq!(parse("--ttl", "2h").unwrap().as_secs(), 7200);
         assert_eq!(parse("--ttl", "30d").unwrap().as_secs(), 2_592_000);
-        for bad in [
-            "",
-            "0",
-            "0s",
-            "5",
-            "s",
-            "-5m",
-            "+5m",
-            "1.5h",
-            "5 m",
-            "forever",
-            "5\u{e9}",
-            "\u{e9}",
-            "5m\u{e9}",
-        ] {
+        for bad in ["", "0", "0s", "5", "s", "-5m", "+5m", "1.5h", "5 m", "forever", "5\u{e9}", "\u{e9}", "5m\u{e9}"] {
             assert!(parse("--ttl", bad).is_err(), "{bad:?}");
         }
     }

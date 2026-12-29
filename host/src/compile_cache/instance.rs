@@ -57,7 +57,8 @@ impl Instance {
         let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let slots = slots_root.join(&id);
         mkdir(&slots)?;
-        let alive = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(slots.join("alive"))?;
+        let alive =
+            OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(slots.join("alive"))?;
         flock(&alive, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
         Ok(Instance { slots, _alive: alive })
     }
@@ -79,9 +80,10 @@ fn sweep(slots_root: &Path) {
         }
         let dir = e.path();
         let alive = dir.join("alive");
-        let old = std::fs::metadata(&alive).or_else(|_| std::fs::metadata(&dir)).and_then(|m| m.modified()).is_ok_and(|t| {
-            SystemTime::now().duration_since(t).is_ok_and(|age| age > SWEEP_AGE)
-        });
+        let old = std::fs::metadata(&alive)
+            .or_else(|_| std::fs::metadata(&dir))
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| SystemTime::now().duration_since(t).is_ok_and(|age| age > SWEEP_AGE));
         if !old {
             continue;
         }

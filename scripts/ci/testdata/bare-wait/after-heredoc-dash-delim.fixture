@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+cat <<END-X
+body
+END-X
+wait # OFFENSE

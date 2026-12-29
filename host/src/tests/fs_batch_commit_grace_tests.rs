@@ -55,7 +55,14 @@ fn wrapper(dir: &Path, name: &str, pause_dir: Option<&Path>) -> PathBuf {
         .map(|p| format!("RESTACT_TEST_FS_BATCH_PAUSE_DIR='{}'\nexport RESTACT_TEST_FS_BATCH_PAUSE_DIR\n", p.display()))
         .unwrap_or_default();
     let script = dir.join(name);
-    std::fs::write(&script, format!("#!/bin/sh\nRESTACT_CONSISTENCY='atomic-invocation'\nexport RESTACT_CONSISTENCY\n{arm}exec '{}' \"$@\"\n", host.display())).unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nRESTACT_CONSISTENCY='atomic-invocation'\nexport RESTACT_CONSISTENCY\n{arm}exec '{}' \"$@\"\n",
+            host.display()
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
 }
@@ -65,7 +72,10 @@ const MID: &str = "fsgrace/mid";
 const Z1: &str = "fsgrace/z1";
 
 fn executor(dir: &Path) -> Option<(ProcessExecutor, Arc<dyn Store>)> {
-    let js = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let js = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(js_runner) = std::fs::read(js) else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
         return None;
@@ -80,7 +90,9 @@ fn executor(dir: &Path) -> Option<(ProcessExecutor, Arc<dyn Store>)> {
     pe.with_test_compile_child();
     pe.set_worker_timeout_ms(KILL_MS);
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-    let src = format!(r#"function invoke(i){{ obj.setAt("{A1}","k","new"); obj.setAt("{MID}","k","new"); obj.setAt("{Z1}","k","new"); return "ok"; }}"#);
+    let src = format!(
+        r#"function invoke(i){{ obj.setAt("{A1}","k","new"); obj.setAt("{MID}","k","new"); obj.setAt("{Z1}","k","new"); return "ok"; }}"#
+    );
     pe.deploy_source("fsgrace:go", src.as_bytes(), js_opts()).expect("deploy");
     Some((pe, store))
 }
@@ -92,7 +104,10 @@ fn seed(store: &Arc<dyn Store>) {
 }
 
 fn values(store: &Arc<dyn Store>) -> Vec<Option<String>> {
-    [A1, MID, Z1].iter().map(|p| store.get_attrs(p).unwrap().get("k").and_then(|v| v.as_str().map(str::to_string))).collect()
+    [A1, MID, Z1]
+        .iter()
+        .map(|p| store.get_attrs(p).unwrap().get("k").and_then(|v| v.as_str().map(str::to_string)))
+        .collect()
 }
 
 #[test]
@@ -101,7 +116,8 @@ fn fsg_control_without_a_pause_the_worker_commit_lands_all_three_objects() {
     let Some((mut pe, store)) = executor(dir.path()) else { return };
     seed(&store);
     pe.set_exe(wrapper(dir.path(), "worker-ok.sh", None));
-    pe.invoke("fsgrace:go", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).unwrap_or_else(|e| panic!("control: the commit must succeed: {e:?}"));
+    pe.invoke("fsgrace:go", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+        .unwrap_or_else(|e| panic!("control: the commit must succeed: {e:?}"));
     assert_eq!(values(&store), vec![Some("new".into()); 3], "control: all three objects landed");
 }
 
@@ -115,7 +131,9 @@ fn fsg_a_worker_parked_inside_its_commit_past_the_kill_deadline_never_leaves_a_t
     pe.set_exe(wrapper(dir.path(), "worker-parked.sh", Some(&pause)));
 
     let started = Instant::now();
-    let runner = std::thread::spawn(move || pe.invoke("fsgrace:go", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).map(|_| ()));
+    let runner = std::thread::spawn(move || {
+        pe.invoke("fsgrace:go", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).map(|_| ())
+    });
 
     // The intercept must fire: a worker that never reaches the commit would pass the all-or-none check vacuously.
     let reached = pause.join("reached");
@@ -142,7 +160,10 @@ fn fsg_a_worker_parked_inside_its_commit_past_the_kill_deadline_never_leaves_a_t
 #[test]
 fn fsg_a_commit_request_the_parent_does_not_grant_discards_the_set_as_a_known_failure() {
     // The same refusal serves a late answer, an unreadable one and a dead channel: the worker writes nothing.
-    let js = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let js = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(js_runner) = std::fs::read(js) else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
         return;
@@ -154,11 +175,17 @@ fn fsg_a_commit_request_the_parent_does_not_grant_discards_the_set_as_a_known_fa
     let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
     inner.set_atomic_invocation(true);
     inner.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-    let src = format!(r#"function invoke(i){{ obj.setAt("{A1}","k","new"); obj.setAt("{MID}","k","new"); obj.setAt("{Z1}","k","new"); return "ok"; }}"#);
+    let src = format!(
+        r#"function invoke(i){{ obj.setAt("{A1}","k","new"); obj.setAt("{MID}","k","new"); obj.setAt("{Z1}","k","new"); return "ok"; }}"#
+    );
     inner.deploy_source("fsgrace:go", src.as_bytes(), js_opts()).expect("deploy");
 
-    crate::frames::tests_refusal::refuse_next(crate::frames::FrameError::Malformed("the parent refused the commit as past its deadline"));
-    let (out, unknown) = crate::worker::run_in_request_context(|| inner.invoke("fsgrace:go", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()));
+    crate::frames::tests_refusal::refuse_next(crate::frames::FrameError::Malformed(
+        "the parent refused the commit as past its deadline",
+    ));
+    let (out, unknown) = crate::worker::run_in_request_context(|| {
+        inner.invoke("fsgrace:go", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+    });
     assert!(out.is_err(), "the refused commit fails the call: {out:?}");
     assert_eq!(values(&store), vec![Some("v0".to_string()); 3], "nothing was written");
     assert!(!unknown, "a refusal before any write is a known failure");

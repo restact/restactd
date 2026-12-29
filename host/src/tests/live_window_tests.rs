@@ -70,7 +70,11 @@ fn lag_then_tail(got: &[Got], published: usize, last: u64) -> (u64, usize) {
     assert!(tail.windows(2).all(|w| w[1] == w[0] + 1), "the tail is contiguous and in order: {tail:?}");
     assert_eq!(tail.last().copied(), Some(last), "the tail ends at the newest event");
     // The window holds about W / 16.5 KiB events; the exact count depends only on the allocation allowance.
-    assert!((14..=16).contains(&tail.len()), "the window kept {} events of {EVENT_DATA} data bytes in W = {W}", tail.len());
+    assert!(
+        (14..=16).contains(&tail.len()),
+        "the window kept {} events of {EVENT_DATA} data bytes in W = {W}",
+        tail.len()
+    );
     (*n, tail.len())
 }
 
@@ -201,7 +205,8 @@ async fn u12_a_delete_keeps_its_read_set_and_the_window_charges_for_it() {
     use crate::policy::{PreDeleteRead, ReadAtom::Sub};
     let bus = bus();
     let mut rx = bus.subscribe_subtree("ws/w1");
-    let set = std::sync::Arc::new(PreDeleteRead::from_atoms((0..100).map(|i| Sub(format!("subject-{i:05}"))).collect()));
+    let set =
+        std::sync::Arc::new(PreDeleteRead::from_atoms((0..100).map(|i| Sub(format!("subject-{i:05}"))).collect()));
 
     let b0 = bus.live_bytes();
     let plain = bus.publish("ws/w1/e", "onDelete", "{}");
@@ -232,7 +237,12 @@ async fn u12_an_evicted_signal_and_an_evicted_delete_are_counted_in_one_lag() {
     let mut subtree = bus.subscribe_subtree("ws/w2");
     bus.signal_topic_gap("g");
     bus.publish("g", "say", "{}");
-    bus.publish_delete("ws/w2/d", "onDelete", "{}", std::sync::Arc::new(PreDeleteRead::from_atoms(vec![Sub("alice".into())])));
+    bus.publish_delete(
+        "ws/w2/d",
+        "onDelete",
+        "{}",
+        std::sync::Arc::new(PreDeleteRead::from_atoms(vec![Sub("alice".into())])),
+    );
     flood(&bus, "z");
 
     assert_eq!(drain(|| exact.try_recv()), vec![Got::Lag(2)], "the signal and the event are one lag of two");

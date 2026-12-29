@@ -15,6 +15,11 @@ sources:
   - path: host/src/wasm_exec/component_charge.rs
   - path: host/src/wasm_exec/pre_cache.rs
   - path: host/src/registry.rs
+  - path: host/src/registry/property_rule.rs
+  - path: host/src/site_checks.rs
+  - path: host/src/site_checks/registry.rs
+  - path: host/src/site_checks/judge.rs
+  - path: host/src/site_checks/prepare.rs
   - path: wit/world.wit
   - path: wit/types.wit
   - path: wit/host.wit
@@ -27,34 +32,106 @@ sources:
   - path: spec/decisions/0002-rust-wasmtime-reference-impl.md
   - path: spec/decisions/0024-js-scripting-embed-interpret.md
   - path: spec/decisions/0052-native-verbs-and-embedding-api.md
+  - path: spec/decisions/0196-lent-authority-runs-only-owner-written-code.md
+  - path: spec/decisions/0197-lent-authority-reaches-only-owners-its-lender-chose.md
   - path: host/src/identity.rs
+  - path: host/src/write_scope.rs
 ---
 
 # Execution engine: one wasip2 component path for every verb
 
-Every uploaded verb is a **wasip2 component**. `host/src/wasm_exec.rs` binds ONE superset WIT world
-with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm-http-handler`, `path: "wit"`, the packaged copy at `host/wit/`); Wasmtime
-only links the imports a component actually declares, so deny-by-default falls out of the linker
-for free. The WIT contract lives in `wit/` (`make check-host-wit` keeps `host/wit/` identical to it) and holds the frozen `rest-act:plugin@0.1.0` package (ADR-0116): `wit/world.wit`
-holds the two worlds and is not edited, `wit/types.wit`, `wit/host.wit` and `wit/compose.wit` their interfaces, and each later capability is added
-additively in its own file (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`, `wit/http.wit`); an addition needs a maintainer's approval.
+Every uploaded verb runs through a **wasip2 component**. In `host/src/wasm_exec.rs` the host
+binds a single superset WIT world with `wasmtime::component::bindgen!`
+(`plugin-object-compose-event-llm-http-handler`, `path: "wit"`, the packaged copy at `host/wit/`).
+Wasmtime links only the imports each component declares, so undeclared interfaces are unavailable
+by default.
 
-The engine's entry points are `invoke_core` (the single route-resolution step, `resolve_route_def`,
-which answers `verb-not-deployed` when no verb is deployed at the route, then `invoke_core_resolved`,
-then a per-frame rewrite: an error from a verb that ran is never `verb-not-deployed`, it is answered
-`not-found`, and a host-reserved code a verb may not raise survives only if the host minted it in this tree, else it is `invalid-input` naming the code; ADR-0147), `invoke_core_resolved` (execute-policy check against the real caller, the required-features refusal (`501 unsupported-feature` for a verb requiring a token the server does not advertise, from the set the host gives the executor), the `runs_as=owner`
-switch AFTER those checks, limits, then dispatch — component or native) and `run_tree`
-(one composition tree under one shared fuel budget, and the tree's record of the codes the host minted: `TreeScope` makes it the thread's current record so `ie` can note every error the host hands a guest, and the root judges its result against it). A root (a request or a lifecycle hook) enters `run_tree` with the definition it resolved and checked, and `run_tree` calls `invoke_core_resolved` with it, so a root's run never re-resolves its route; only composed sub-invocations resolve through `invoke_core`. `build_linker` wraps `compose.invoke` by hand
-rather than through bindgen so the host can read the calling frame's live fuel and boundary-debit the
-shared pool at each compose call (C3, ADR-0022). It also shadows the two `monotonic-clock` subscribe functions so a wait on a WASI clock is cut to the frame's wall-clock deadline: time a verb spends sleeping or waiting on a WASI clock counts against its wall-clock limit. The wall-clock deadline is one instant for the whole composition tree, created by `run_tree` from the root verb's limit (a tree started inside another, a lifecycle hook fired by a write in that tree, is also capped by that tree's deadline: `DeadlineScope` makes the deadline the thread's current one, as `TreeScope` does for the record) and started when the root frame is armed (so a wasm root's compile and snapshot load don't spend it, and under process isolation, where the root frame is armed inside the worker, neither does worker start-up; the parent kills a worker that runs past `RESTACT_WORKER_TIMEOUT_MS`, counted from when it has its request), carried in `HostState`: each frame arms the lesser of its own limit and what remains, and a frame that would start after it returns a timeout. Epoch interruption only fires inside guest code, so `instantiate_and_call` also judges a frame at return: an `Ok` that arrives past the frame's armed deadline (its own limit or the tree's remainder, whichever armed) becomes a timeout before the frame's buffered writes commit, and an error keeps its own code. Native verbs arm no wall and are not judged. `clocks.rs` also caps a `wasi:random` call, `instantiate_and_call` caps the live component handles per verb store, and the linker shadows `wasi:io/streams` `write`, `check-write`, `blocking-write-and-flush`, the zero-fill and splice forms, and `wasi:io/poll.poll` so the guest's list length is checked before it is lifted into host memory. Those caps and the table-element cap are the `RESTACT_WASI_MAX_*` and `RESTACT_WASM_MAX_TABLE_ELEMENTS` settings (`wasi_limits.rs`, defaults 64 KiB, 10,000, 10,000, 64 KiB, 4096 bytes and 100,000), parsed once at boot into `ExecCtx` and handed to each isolation worker by its parent. `HostState` is the per-store state carrying the
-principal, the frame's verb kind and the per-invocation object buffer; `ExecCtx` is the shared,
-cheap-to-clone context (engine, linker, `InstancePre` cache keyed by content hash, registry).
+The WIT contract lives in `wit/`. The `make check-host-wit` check keeps `host/wit/` identical
+to it. The `rest-act:plugin@0.1.0` package is frozen (ADR-0116): `wit/world.wit` is not edited,
+and an addition needs a maintainer's approval. The two worlds in `wit/world.wit` use the interfaces
+in `wit/types.wit`, `wit/host.wit` and `wit/compose.wit`. Each additional capability has its
+own file (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`, `wit/http.wit`).
 
-**Restore fences a verb whose code cannot be read.** `index_one` in `wasm_exec/lifecycle.rs` indexes each stored record at boot, on `reload_all` and in a worker's restore. When the code blob read fails or the blob is missing, the record is still inserted, as a fenced entry (`DeployedVerb::code_fault`, `ReadError` or `Missing`). It keeps its property declarations, policy, rank and paused flag, so `resolve_property` and route resolution decide as they did before the fault; only `is_component` is unknown, so the retired-core check is skipped. A reload never replaces a live entry with a fenced one, and a fenced entry never counts as the same code, so a later reload re-reads the blob and lifts the fence. `invoke_core_resolved` refuses a fenced route right after the execute check: `ReadError` is `Busy` (503 with `Retry-After: 1`), `Missing` is `Unavailable` (503, no retry hint), through `code_fault_error`. `set_properties` reads the code before it stores the record, so a property write to a fenced verb is refused the same way and stores nothing. A failed `deployments()` list is different: a server role refuses to boot (`load_from_store`), and a worker records `restore_fault` on the executor, whose `restore_refusal` answers every invoke, data-plane operation and `restactd audit` run with `Busy`. A failed admin reset sets it too, when the wipe and the follow-up list both fail; a successful reset or a `reload_all` clears it. The router's `restore_guard` turns `restore_refusal` into one `503` for every route except the probes, discovery, `/openapi.json` and `/admin/reset`, so a listing, a subscribe, a management read or write and `/mcp` cannot answer from an empty registry; the object write and read primitives of the executor refuse as well. `ProcessExecutor` forwards the refusal from its inner executor.
+**Route resolution and dispatch.** The engine has three entry points.
+
+- `invoke_core` resolves the route once through `resolve_route_def`. If the route has no
+  deployed verb, it returns `verb-not-deployed`. Otherwise it calls `invoke_core_resolved`
+  and checks the error on return from each frame. A verb that ran cannot return
+  `verb-not-deployed` to the caller. That error becomes `not-found`. A reserved error code
+  a verb may not raise survives only if the host issued it in this call tree. Otherwise
+  the result is `invalid-input` naming the code (ADR-0147).
+- `invoke_core_resolved` checks the real caller's execute permission, then the features the
+  verb requires. If the server's advertised set passed to the executor lacks a required
+  token, the host returns `501 unsupported-feature`. For lent authority, it checks the
+  owner first. A non-switching, non-native verb must belong to the lender or to the owner
+  pinned for the call edge in `DeploymentRecord.call_owners` or `RegistrationRecord.target_owner`
+  (ADR-0197). Next it checks the writer. Below an authority switch, below a hook's root or
+  in a firing, the host refuses a non-native verb whose owner did not write the current
+  code with full authority (ADR-0196). Only then can `runs_as=owner` switch the principal.
+  For a scoped tree (ADR-0187), the host first checks the owner in the record. If the owner
+  differs from the scoping caller, it returns `forbidden` before reading the delegation
+  stamp. The engine then applies limits and dispatches to a component or native verb.
+- `run_tree` manages a composition tree's shared fuel budget and records the codes the host
+  issued. `TreeScope` makes that record current on the thread. Each time the host gives a
+  guest an error code a verb may not raise, `ie` records it. The root checks its result
+  against that record.
+
+A root request or lifecycle hook enters `run_tree` with a definition it has already resolved
+and checked. `run_tree` passes that definition directly to `invoke_core_resolved`. Only
+composed calls resolve through `invoke_core`.
+
+**Fuel and deadlines.** `build_linker` wraps `compose.invoke` by hand, outside bindgen, so the host
+can read the calling frame's live fuel and debit the shared pool at each call boundary (C3, ADR-0022).
+It also overrides both `monotonic-clock` subscribe functions to stop a WASI clock wait at
+the frame's deadline. Sleeping and waiting count toward the wall-clock limit.
+
+The whole tree shares one deadline. `run_tree` sets it from the root verb's limit when the
+root frame is armed. A tree started inside another, such as a lifecycle hook fired by a write,
+also inherits the outer deadline as a cap. `DeadlineScope` makes the deadline current on the
+thread, just as `TreeScope` does for the error record.
+
+Compilation and snapshot loading for a Wasm root happen before the deadline starts. Under
+process isolation, the root frame is armed inside the worker, so worker startup is excluded
+too. The parent separately kills a worker that exceeds `RESTACT_WORKER_TIMEOUT_MS`, measured
+from when the worker has its request. The tree deadline travels in `HostState`. Each frame
+uses the shorter of its own limit and the remaining time. A frame that would start past the
+deadline returns a timeout.
+
+Epoch interruption works only inside guest code, so `instantiate_and_call` also checks the
+frame on return. A late `Ok` or guest error becomes a timeout before buffered writes commit.
+A trap or limit keeps its own code, including a script runner's trap or limit.
+
+Native frames use the same deadline helper (`frame_deadline_ticks`). The return check in
+`invoke_native` also runs before commit. A call to the store, bus, another verb or outside work
+(`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `delete`, `delete_at`, `publish`, `compose`,
+`block_on`) that starts past the deadline gets `timeout`. Bound writes only fill the buffer.
+Any return past the deadline or after a refusal becomes a timeout, even if the handler
+returned an error. The host cannot stop native code, so the reply waits for the handler
+to return.
+
+**Other resource limits.** `clocks.rs` caps a `wasi:random` call. `instantiate_and_call` limits
+live component handles per verb store. The linker overrides `wasi:io/streams` `write`,
+`check-write`, `blocking-write-and-flush`, the zero-fill and splice forms, and `wasi:io/poll.poll`
+to check the guest's list length before lifting it into host memory. The settings for these
+limits and the table-element cap are `RESTACT_WASI_MAX_*` and `RESTACT_WASM_MAX_TABLE_ELEMENTS`
+(`wasi_limits.rs`, defaults 64 KiB, 10,000, 10,000, 64 KiB, 4096 bytes and 100,000). At startup
+the parent parses them once into `ExecCtx` and passes them to each isolation worker.
+
+`HostState` holds the principal, verb kind and per-invocation object buffer for one store.
+`ExecCtx` is the shared context. It is cheap to clone and contains the engine, linker,
+`InstancePre` cache keyed by content hash and registry.
+
+**What the runtime says about a failure is kept apart from the answer** (ADR-0214, `host/src/failure.rs`). A trap or an uncaught script exception becomes a `Failure`: the kind, the message and position, the failed verb's route and code hash, its owner and whether it ran on lent authority. Every caller's `detail`, a calling verb's included, is a fixed sentence; the runtime's text goes to `restact_failure`, which the HTTP surface adds only for a credential that may replace that code, and to the host's log when a hook or a firing failed.
+
+**Restore fences a verb whose code cannot be read.** `index_one` in `wasm_exec/lifecycle.rs` indexes each stored record at boot, on `reload_all` and in a worker's restore. When the code blob read fails or the blob is missing, the record is still inserted, as a fenced entry (`DeployedVerb::code_fault`, `ReadError` or `Missing`). It keeps its property declarations, policy, rank and paused flag, so `resolve_property` and route resolution decide as they did before the fault; only `is_component` is unknown, so the retired-core check is skipped. A reload never replaces a live entry with a fenced one, and a fenced entry never counts as the same code, so a later reload re-reads the blob and lifts the fence. `invoke_core_resolved` refuses a fenced route right after the execute check: `ReadError` is `Busy` (503 with `Retry-After: 1`), `Missing` is `Unavailable` (503, no retry hint), through `code_fault_error`. `set_properties` reads the code before it stores the record, so a property write to a fenced verb is refused the same way and stores nothing. A failed `deployments()` list is different: a server role refuses to boot (`load_from_store`), and a worker marks the list unread on its `Registry`, so its `restore_refusal` answers every invoke, data-plane operation and `restactd audit` run with `Busy`. A record whose `kind` (its history entries included) is neither `function` nor `action` fails the list like any other malformed field: `VerbKind::parse` is the one reading, shared with the upload and the seed, the error holds no stored text, and a `restact.guest.wasm` line names the route, field and value (ADR-0100 D10). The same state word on the `Registry` holds an epoch that is odd from an admin reset's registry clear until its wipe ends (`Registry::rebuild`), and `restore_refusal` answers then too. A failed admin reset leaves the list unread when the wipe and the follow-up list both fail, as does a clear or a wipe that panics; a successful reset or a `reload_all` clears it. A failed wipe whose error says the objects are removed (`store::objects_are_gone`, filesystem store) also resets the event bus before the refusal lifts, ending open streams; one that removed no object keeps the history. The router's `restore_guard` turns `restore_refusal` into one `503` for every route except the probes, discovery, `/openapi.json` and `/admin/reset`, so a listing, a subscribe, a management read or write and `/mcp` cannot answer from an empty registry; the object write and read primitives of the executor refuse as well. A read that judges stored objects runs inside `Registry::judged`, which compares the state before and after it, so a read that overlaps the clear or the wipe answers `503` with `Retry-After` (`host/tests/static_guards/reset_read_sites.rs` lists those reads); `reload_all` advances the epoch when it drops an entry. `ProcessExecutor` forwards the refusal from its inner executor.
 
 **An isolation worker fences at invoke, not at restore.** Every call's worker restores the registry (`StoreRole::IsolationWorker`, built by `worker.rs` alone), and reading each deployed blob there made the call's cost follow the number of distinct deployed components. A record carries `DeploymentRecord.component`, set by the host at every write of code (`commit_wasm`, `commit_source`: deploy, `:code` replacement, rollback, script verbs, boot deploys) and carried unchanged by policy, props, reown and restore writes. In that role `index_one` indexes a record with `component` set, or with a `source_sha256`, without reading its blob, so a fault in code that is not run fences nothing. `invoke_core_resolved` checks the code a frame runs right after the `code_fault` check (`ExecCtx::unchecked_code_fault`), on every frame, hook and firing, through a per-invocation `BlobMemo` on `ExecCtx`: one read per distinct blob per invocation. Absent or damaged (integrity or size) code is `Missing`, a transient read error is `ReadError`, and readable bytes that are not a component, for a record with no source binding, are `Missing`; each is handled as a fenced entry is (`mark_store_fault`, the same 503s) and logged with the restore's warning text, once per route and blob. A record written before the field is read at restore as on every other node, and its verdict seeds the memo. The server's boot and reload paths keep fencing at restore. A `component` claim over bytes that are not a component fails closed at invoke; a store edit can make the record say so, but not make a core module run.
 
-**The registry indexes its entries.** `registry.rs` keeps the entries in write order and, beside them, a path trie per verb name (a literal child map plus a wildcard child; each node holds the uploaded and the native-default entry at that path) and a count of the uploaded entries running each sha. An insert, `uploaded_sha`, `is_fenced_at`, `resolve_exact` and a removal walk one path, and `resolve` walks the trie literal-first from the root once per ancestor level (each level costs at most one lookup per segment of the deployed paths it meets, never a pass over the entries), so none of them scans the entries and a restore of N records is O(N). `resolve_property`, `effective_properties`, `resolvable_verbs`, `matching_routes` and `property_conflict` scan, because they select by something other than `(verb, path)`.
+**The record names who wrote what.** Three principals, `code_written_by`, `declarations_written_by` and `props_written_by`, record who last wrote a verb's code, its deployed declarations and its data-property declarations. Each is refreshed by every such write (`DeploymentRecord::apply_writers`; `set_properties` sets the last), carried by policy and reown writes, and read at index time as `DeployedVerb.owner_authored` (ADR-0191 D7). A write whose read of the existing record fails is refused `503` and records nothing.
+
+**Declarations of one property add up** (ADR-0220). `resolve_property` and `effective_properties` make one pass over the entries under one read lock and return a `PropertyRule` (`registry/property_rule.rs`): all declarations at the nearest level that declares the name. The rule answers whether a principal is admitted, whether the value is write-once and where it lives, so no call site can judge only one of them. A frame loads its pattern's shared state at its start, or when it first meets a rule that stores its value there, whichever verb of the pattern declares it. No rule crosses to an isolation worker, which resolves from its own registry.
+
+**The registry indexes its entries.** `registry.rs` keeps the entries in write order and, beside them, a path trie per verb name (a literal child map plus a wildcard child; each node holds the uploaded and the native entry at that path), a count of the uploaded entries running each sha, the stamps of the uploads dormant at a native's key (skipped by listings, kept by property resolution) and a per-verb-name count of the natives that deny shadowing (so a write of another name skips the shadow walk). An insert, `uploaded_sha`, `is_fenced_at`, `resolve_exact` and a removal walk one path, and `resolve` walks the trie literal-first from the root once per ancestor level (each level costs at most one lookup per segment of the deployed paths it meets, never a pass over the entries), so none of them scans the entries and a restore of N records is O(N). `rules_if_shared_at` and `native_shares_at`, which ask whether a definition at one path declares a `shared` property, walk that path once per verb name. Beside the trie is one optional pinned slot, for the server's `seal` verb at the secrets mount's exact depth (`pin_seal`, set by the server and by each worker from the mount pattern): it answers on those paths, no other definition of the name resolves at any path while it is set, it survives a registry clear, and a stored upload of the name stays dormant. `resolve_property`, `effective_properties`, `declarations_named_under` (the declarations of one property name whose pattern can cover a row under a query prefix, which decide whether an ordered query places each row), `resolvable_verbs`, `matching_routes` and `overlapping_declarations` scan, because they select by something other than `(verb, path)`. `set_properties` compares a verb's declarations with every other declaration whose pattern can match the same paths (ADR-0220); on PostgreSQL it reads the uploaded ones from the store, since the registry may lag a peer.
 
 The loaded-component cache (`ExecCtx::pre_cache`, policy in `wasm_exec/pre_cache.rs`) is byte-bounded by `RESTACT_LOADED_COMPONENTS_MAX_BYTES`, each entry charged what `component_charge.rs` computes for its compiled image and census. An entry is charged to the key of the principal whose action loaded it: the deployer for a deploy's warm entry, the request's principal for a load during a call (composed callees and the hooks its writes fire included, through the thread's `LoadKeyScope`, outermost scope wins), a schedule's or subscription's registrant for a firing, and a host key for the bootstrap; an anonymous caller is one key. A miss is classified as a first use, a revive of a value a call still held, or a reload of a ghost; the counters (`CacheStats`, read by the tests through `loaded_stats`) record each, and eviction, reload opens and reload compiles. Boot logs `loaded components: up to N bytes per process; runners pinned: M bytes` once the runners register; evictions log at debug with the sha, charge and key class, never the subject. When the last route referencing a sha is deleted, replaced or resynced away, `registry.rs` reports the sha and the executor drops its entry, leaving a ghost; `reset` drops every unpinned entry and ghost. A script runner's registration pins its sha for its language (never evicted, not counted), and re-registration or withdrawal unpins it. Evicted and dropped values are dropped after the cache's mutex is released (ADR-0168). Under process isolation the parent's executor does not warm the cache on deploy (`warm_on_deploy`), so it retains only the hooks a data-plane write fires, under the writer's key; each worker builds its cache with the bound carried in `WireRequest::loaded_components_max_bytes` (unchecked, so it may sit below the boot floor), and `worker_command` removes the variable from its environment.
 
@@ -65,8 +142,30 @@ with the `Executor` trait impl in `executor_impl.rs` and pure helpers in `types.
 component (`examples/js-runner/`, `examples/py-runner/`, outside the workspace and outside the
 graph) interprets the stored source under the same limits (ADR-0024/0025). Native verbs
 (ADR-0052) are a `DeployedVerb` kind dispatched to a host fn through `wasm_exec/native.rs`'s
-`NativeCtx` (`get`/`set`/`get_at`/`set_at` read a non-string as canonical text; the `*_value` siblings carry typed `serde_json::Value`s, ADR-0136), and an uploaded verb at the same key shadows them (`registry.rs` `Node::best`: a literal child before a wildcard at each segment, and at one path the uploaded slot before the native one; `most_specific` ranks property resolution only).
+`NativeCtx` (`get`/`set`/`get_at`/`set_at` read a non-string as canonical text; the `*_value` siblings carry typed `serde_json::Value`s, ADR-0136), and an upload at a more specific route shadows one only if its `NativeVerbSpec` opted in with `Shadow::Allow` (`registry.rs` `Node::best`: a literal child before a wildcard at each segment, and at one path the native slot before the uploaded one, so a record stored at a native's exact key is dormant). Management refuses a write at a native's own route and, under `Shadow::Deny`, a definition that would win over it (`Registry::native_conflict`), before any store read.
 
 Each frame's `identity` answers are derived from the frame's verb owner and runs-as subject (`host/src/identity.rs`,
-ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` follows the same rule. `actor()` reads the fixed string `delegated` unless the operator discloses, and needs no key.
+ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` follows the same rule. Whether a frame may read `invoker()` at all is one more host-set bit, passed down on composition like `owner_chain` below; without it, or without the grant, the read traps the frame with `forbidden` (ADR-0084). `actor()` reads the fixed string `delegated` unless the operator discloses, and needs no key.
 Native verbs read the same values through `NativeCtx`, over the native verb's own owner, through the same helpers on `HostState`; a keyless read fails the frame with `internal`. The real identity is available only through its `real_*` accessors. Each frame also carries an `owner_chain` bit, set by the host when every frame from the root runs as its verb's owner and passed down on composition; `set-subject` and `set-subject-at`, in every tier and in `NativeCtx`, consult it in `HostState::subject_consent` before storing a real subject.
+
+**A refused write of a declared property ends its frame** (ADR-0020, ADR-0024). `HostState.property_refusal` latches the
+first refusal by a declared property's `acl` or `final`, and `open_after_refusal` then refuses the frame's later writes,
+`compose` and `publish` (`llm.complete` writes nothing and still runs). When the guest returns, the frame drops the writes, events and hooks it still holds and answers
+with the latched refusal; a trap, timeout or limit wins over it. Native verbs follow the same rule in `invoke_native`.
+Site checks judge that refusal like any error the verb raised (ADR-0221).
+
+**The invocation write scope** (ADR-0187, `host/src/write_scope.rs`) is one host-computed value per call tree: `run_tree` builds a `TreeWriteScope` (the request's parsed field and the root principal's real subject) from the thread-local hand-off the request path sets around `Executor::invoke`, and it rides every frame beside `invoker` and `actor`, passed unchanged down composition and never a field of `Principal`, so no verb can widen, replace or drop it. A lifecycle hook, a schedule or subscription firing and a worker's own hooks enter `run_tree` with `None`: the registrant's authority is not bounded by someone else's request. Every write a frame makes goes through `HostState::scope_refusal` (the `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, `delete`, `delete-at`, `set-bytes*`, `remove-bytes*` and `set-subject*` imports, `NativeCtx`'s wrappers of them, and `event.publish`) into `data::write_scope_refusal`, beside `write_stateless_refusal`: it is pure, decides from the target's path alone (a `shared`-scoped member's target is the definition object it is declared on, resolved from the registry), and runs before anything stored at the target is read, so an existing, an absent and an unreadable object answer alike. `publish` asks it before the event is charged, buffered or retained. The commit re-asks it for every written key (`recheck_write_scope` in `persist_object_data_checked`, before any lock) as a backstop for a missed site. The request's own data-plane write is decided in the dispatcher by the same predicate, `WriteScope::contains`. The scope crosses to an isolation worker in `WireRequest.write_scope` (see `executor-backends`) and an asynchronous operation captures it at start, so both enforce it as the request did. Verb writes also pass `ExecCtx::write_path_refusal`, which refuses a path below a secrets mount path (restactd#2531) ahead of `write_stateless_refusal`, reading nothing stored.
+
+**Site checks judge a frame's result (ADR-0221).** An embedder's rules are frozen at boot into `site_checks::registry::SiteRegistry`
+(`None` with no registration, and nothing else runs). `invoke_core_resolved` looks up the covering rules by the called route,
+never the definition, runs preparations after the component load and before fuel is reserved, and judges the function's answer, the action's answer, the HTTP verb's answer or the
+raised error once, after the frame ends and before its writes commit; `invoke_native` does the same for a native. A stored
+object read plainly runs no frame, so the data plane (`data_plane_op`) judges the bytes it sends, and the page loop of
+`wasm_exec/data.rs` judges the members of each covered row of a listing that filters on or returns values, under one time
+bound per page (`PageChecks`). An event runs no frame either: the streams in `sse.rs` judge each one per subscriber
+(`Judge::of_event`), after the read gate. Nothing else is judged at the
+HTTP, MCP or operation edge, so every way out of a frame must pass the judge. A covered frame also cuts the tree's
+record of host-minted codes back when it ends (`CoveredRecord`), so nothing its code chose stays attested. `TreeDeadline` tracks
+the earliest wall of the running frames, which bounds preparation and hook time; the hooks on a frame's result may also
+run the site's extra time past that frame's own wall, never past a wall around it or the request's deadline.
+The commit of an accepted action or HTTP answer runs to the same end (`extend_commit`), while the trees it starts are capped by the deadline without it (`handed_down`).

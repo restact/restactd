@@ -18,9 +18,7 @@ use restact_sdk::{caller, export_verb, object, publish, Error, ErrorExt, Payload
 struct ObjProbe;
 
 fn bad_command() -> Error {
-    Error::invalid_input(
-        "commands: set|get|setat|getat|shape|path|bytes|query|whoami|anon|roles|groups|publish",
-    )
+    Error::invalid_input("commands: set|get|setat|getat|shape|path|bytes|query|whoami|anon|roles|groups|publish")
 }
 
 /// The value text of either kind (string text raw, other JSON in canonical form).

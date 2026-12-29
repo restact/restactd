@@ -24,6 +24,8 @@
 //!   setbytes-trap <ct> <text...>       -> set-bytes, THEN the invocation fails (code `probe-trap`)
 //!   setbytesat-trap <path> <ct> <text...> -> set-bytes-at, THEN the invocation fails
 //!   setbytes-spin <ct> <text...>       -> set-bytes, THEN spin until the host kills the invocation (#722)
+//!   rmbytesat <path>                   -> object::remove-bytes-at(path)    -> "ok"
+//!   delat <path>                       -> object::delete-at(path)          -> "ok"
 //!   trap                               -> the invocation fails (code `probe-trap`)
 //!   <JSON object payload>              -> a lifecycle hook (#722): runs the bound object's `hook-ops`
 //!                                        property as a `multi` script, `;;` separating the lines
@@ -35,6 +37,7 @@
 //! The `call` form lets a test compose two object-mutating verbs to prove the
 //! component data path never deadlocks (no store lock is held across a nested
 //! invocation).
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 
@@ -71,12 +74,7 @@ fn err(code: &str, msg: &str) -> InvocationError {
 
 /// Render an object-shape (ADR-0033) into a deterministic, test-assertable line.
 fn fmt_shape(s: &object::ObjectShape) -> String {
-    format!(
-        "props=[{}] children=[{}] verbs=[{}]",
-        s.properties.join(","),
-        s.children.join(","),
-        s.verbs.join(",")
-    )
+    format!("props=[{}] children=[{}] verbs=[{}]", s.properties.join(","), s.children.join(","), s.verbs.join(","))
 }
 
 /// A content type argument: `-` is empty; otherwise as [`pct`].
@@ -293,9 +291,17 @@ impl Guest for Component {
                     Err(e) => format!("ERR:{}:{}", e.code, e.message).into_bytes(),
                 })
             }
+            "rmbytesat" => {
+                object::remove_bytes_at(rest.trim()).map_err(rethrow)?;
+                Ok(b"ok".to_vec())
+            }
+            "delat" => {
+                object::delete_at(rest.trim()).map_err(rethrow)?;
+                Ok(b"ok".to_vec())
+            }
             _ => Err(err(
                 "invalid-input",
-                "commands: set|get|getat|setat|setj|setatj|gett|getatt|cas|qry|shape|shapeat|bytes|bytesat|bytestext|bytesattext|setbytes|setbytesat|setbytesn|setbytes-trap|setbytesat-trap|setbytes-spin|trap|multi|call|call-catch",
+                "commands: set|get|getat|setat|setj|setatj|gett|getatt|cas|qry|shape|shapeat|bytes|bytesat|bytestext|bytesattext|setbytes|setbytesat|setbytesn|setbytes-trap|setbytesat-trap|setbytes-spin|rmbytesat|delat|trap|multi|call|call-catch",
             )),
         }
     }

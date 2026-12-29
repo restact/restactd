@@ -87,6 +87,11 @@ pub mod host {
     pub fn log(level: LogLevel, message: &str) {
         super::rec("host::log", vec![format!("{level:?}"), message.to_string()]);
     }
+    /// The API root the double reports; `/act` unless a test sets one.
+    pub fn api_root() -> String {
+        super::rec("host::api_root", vec![]);
+        super::text().unwrap_or_else(|| "/act".to_string())
+    }
 }
 
 pub mod compose {
@@ -167,6 +172,14 @@ pub mod request {
         rec("request::header", vec![name.to_string()]);
         failure().map_or_else(|| Ok(text()), Err)
     }
+    pub fn query(name: &str) -> Result<Option<String>, InvocationError> {
+        rec("request::query", vec![name.to_string()]);
+        failure().map_or_else(|| Ok(text()), Err)
+    }
+    pub fn query_all(name: &str) -> Result<Vec<String>, InvocationError> {
+        rec("request::query_all", vec![name.to_string()]);
+        failure().map_or_else(|| Ok(text().into_iter().collect()), Err)
+    }
 }
 
 pub mod response {
@@ -220,6 +233,22 @@ pub mod object {
         rec("object::remove_at", vec![path.to_string(), name.to_string()]);
         unit()
     }
+    pub fn delete() -> Result<(), InvocationError> {
+        rec("object::delete", vec![]);
+        unit()
+    }
+    pub fn delete_at(path: &str) -> Result<(), InvocationError> {
+        rec("object::delete_at", vec![path.to_string()]);
+        unit()
+    }
+    pub fn remove_bytes() -> Result<(), InvocationError> {
+        rec("object::remove_bytes", vec![]);
+        unit()
+    }
+    pub fn remove_bytes_at(path: &str) -> Result<(), InvocationError> {
+        rec("object::remove_bytes_at", vec![path.to_string()]);
+        unit()
+    }
     pub fn set_subject(name: &str) -> Result<(), InvocationError> {
         rec("object::set_subject", vec![name.to_string()]);
         unit()
@@ -236,8 +265,16 @@ pub mod object {
         rec("object::set_at", vec![path.to_string(), name.to_string(), pv(value)]);
         unit()
     }
-    pub fn set_at_if(path: &str, name: &str, value: &PropertyValue, expected: Option<&PropertyValue>) -> Result<(), InvocationError> {
-        rec("object::set_at_if", vec![path.to_string(), name.to_string(), pv(value), expected.map_or_else(|| "<none>".to_string(), pv)]);
+    pub fn set_at_if(
+        path: &str,
+        name: &str,
+        value: &PropertyValue,
+        expected: Option<&PropertyValue>,
+    ) -> Result<(), InvocationError> {
+        rec(
+            "object::set_at_if",
+            vec![path.to_string(), name.to_string(), pv(value), expected.map_or_else(|| "<none>".to_string(), pv)],
+        );
         unit()
     }
     pub fn shape() -> ObjectShape {
@@ -295,6 +332,7 @@ mod pins {
     }
 
     pin!(fn(real::host::LogLevel, &str); real::host::log, dbl::host::log);
+    pin!(fn() -> String; real::host::api_root, dbl::host::api_root);
     pin!(fn(&str, &[u8]) -> Result<Vec<u8>, E>; real::compose::invoke, dbl::compose::invoke);
     pin!(fn(&str, &str, &str) -> Result<(), E>; real::event::publish, dbl::event::publish);
     pin!(fn(&real::llm::CompletionRequest) -> Result<real::llm::Completion, E>; real::llm::complete, dbl::llm::complete);
@@ -309,6 +347,8 @@ mod pins {
     pin!(fn() -> real::identity::SubjectForm; real::identity::subject_kind, dbl::identity::subject_kind);
     pin!(fn() -> String; real::request::method, dbl::request::method);
     pin!(fn(&str) -> Result<Option<String>, E>; real::request::header, dbl::request::header);
+    pin!(fn(&str) -> Result<Option<String>, E>; real::request::query, dbl::request::query);
+    pin!(fn(&str) -> Result<Vec<String>, E>; real::request::query_all, dbl::request::query_all);
     pin!(fn(u16) -> Result<(), E>; real::response::set_status, dbl::response::set_status);
     pin!(fn(&str, &str) -> Result<(), E>; real::response::set_header, dbl::response::set_header);
     pin!(fn(&str) -> Result<(), E>; real::response::set_content_type, dbl::response::set_content_type);
@@ -317,6 +357,10 @@ mod pins {
     pin!(fn(&str, &real::object::PropertyValue) -> Result<(), E>; real::object::set, dbl::object::set);
     pin!(fn(&str) -> Result<(), E>; real::object::remove, dbl::object::remove);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::remove_at, dbl::object::remove_at);
+    pin!(fn() -> Result<(), E>; real::object::delete, dbl::object::delete);
+    pin!(fn(&str) -> Result<(), E>; real::object::delete_at, dbl::object::delete_at);
+    pin!(fn() -> Result<(), E>; real::object::remove_bytes, dbl::object::remove_bytes);
+    pin!(fn(&str) -> Result<(), E>; real::object::remove_bytes_at, dbl::object::remove_bytes_at);
     pin!(fn(&str) -> Result<(), E>; real::object::set_subject, dbl::object::set_subject);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::set_subject_at, dbl::object::set_subject_at);
     pin!(fn(&str, &str) -> Option<real::object::PropertyValue>; real::object::get_at, dbl::object::get_at);

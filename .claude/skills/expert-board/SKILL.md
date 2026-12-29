@@ -28,8 +28,9 @@ for routine reviews, which `code-reviewer` owns.
 1. Identify the **target document** and the **supporting materials** (for a research-backed
    proposal, the sibling research notes; always include `CLAUDE.md` and anything the target
    cites as load-bearing).
-2. Create the board directory next to the target: `<target-dir>/board/` (if occupied by a
-   prior run, `board-YYYY-MM-DD/`).
+2. Create the board directory in the untracked scratch area: `.superpowers/board/<target-slug>/`
+   (never beside the target; board transcripts are not committed). All `board/` paths below are
+   relative to it. If occupied by a prior run, add `-YYYY-MM-DD` to the slug.
 3. Write `board/charge.md`: the target and materials list; the **motions** — the discrete
    decisions actually up for a vote (draw them from the target's key decisions and open
    items; 5–12 motions is the workable range; number them M1, M2, …); any questions the maintainer

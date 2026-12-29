@@ -68,7 +68,12 @@ struct Counts {
 }
 
 fn counts(f: &FaultStore) -> Counts {
-    Counts { list: f.list_objects_calls(), query: f.query_calls(), children: f.object_children_calls(), gets: f.get_attrs_log().len() }
+    Counts {
+        list: f.list_objects_calls(),
+        query: f.query_calls(),
+        children: f.object_children_calls(),
+        gets: f.get_attrs_log().len(),
+    }
 }
 
 /// 30 children of `p`, three grandchildren each: the shape of `p` as alice, and what it cost.
@@ -115,13 +120,23 @@ fn shape_cost_does_not_list_the_store() {
         seed_all(&b.store, outside(1_000, big));
         let (big_children, big) = measure(&fault, &exec, &p);
 
-        for (label, children, c) in [("1,000 outside", &small_children, &small), ("large outside", &big_children, &big)] {
+        for (label, children, c) in [("1,000 outside", &small_children, &small), ("large outside", &big_children, &big)]
+        {
             assert_eq!(children, &want, "{}: {label}: the thirty children, in path order", b.name);
             assert_eq!(c.list, 0, "{}: {label}: shape must not list the whole store", b.name);
             assert_eq!(c.query, 0, "{}: {label}: shape must not run a store-wide query", b.name);
-            assert!(c.children >= 1, "{}: {label}: the children listing was never used, so the counts prove nothing", b.name);
+            assert!(
+                c.children >= 1,
+                "{}: {label}: the children listing was never used, so the counts prove nothing",
+                b.name
+            );
             assert!(c.children <= 2, "{}: {label}: {} children pages for thirty children", b.name, c.children);
-            assert!(c.gets <= 1 + 30 + ANCESTOR_SLACK, "{}: {label}: {} record reads for thirty children", b.name, c.gets);
+            assert!(
+                c.gets <= 1 + 30 + ANCESTOR_SLACK,
+                "{}: {label}: {} record reads for thirty children",
+                b.name,
+                c.gets
+            );
         }
         assert_eq!(
             (small.list, small.query, small.children, small.gets),
@@ -188,7 +203,12 @@ fn shape_cost_past_its_deadline_reads_nothing() {
         let before = counts(&fault);
         let r = exec.ctx().object_shape_checked_until(&p, &who("alice"), Some(Instant::now()));
         let after = counts(&fault);
-        assert!(matches!(r, Err(InvokeError::Timeout)), "{}: want Err(Timeout), got {:?}", b.name, r.map(|s| s.children));
+        assert!(
+            matches!(r, Err(InvokeError::Timeout)),
+            "{}: want Err(Timeout), got {:?}",
+            b.name,
+            r.map(|s| s.children)
+        );
         assert_eq!(after.gets, before.gets, "{}: no record may be read past the deadline", b.name);
         assert_eq!(after.children, before.children, "{}: no children page may be fetched past the deadline", b.name);
         assert_eq!(after.list, before.list, "{}: no store listing past the deadline", b.name);
@@ -267,7 +287,12 @@ fn shape_cost_stops_at_the_deadline_between_children() {
         assert!(matches!(r, Err(InvokeError::Timeout)), "{}: want Err(Timeout), got {r:?}", b.name);
         let after_held: Vec<&String> = log.iter().filter(|k| k.starts_with(&format!("{p}/c")) && **k > held).collect();
         assert!(after_held.is_empty(), "{}: children read after the deadline: {after_held:?}", b.name);
-        assert!(fault.object_children_calls() <= 1, "{}: {} children pages fetched", b.name, fault.object_children_calls());
+        assert!(
+            fault.object_children_calls() <= 1,
+            "{}: {} children pages fetched",
+            b.name,
+            fault.object_children_calls()
+        );
     }
 }
 

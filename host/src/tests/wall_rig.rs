@@ -13,7 +13,6 @@
 
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,7 +25,7 @@ use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::FsStore;
 use crate::tests::grants_tests::token;
-use crate::tests::wasi_wall_tests::{bounded, wait_opts, MARGIN};
+use crate::tests::wasi_wall_tests::{bounded, setup, wait_opts, MARGIN};
 use crate::wasm_exec::{DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
 pub(crate) const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
@@ -80,8 +79,9 @@ impl Drop for FifoGuard {
 
 /// Replace the state file of each of `paths` with a FIFO. Returns the first one's saved bytes.
 pub(crate) fn swap_for_fifos(dir: &Path, paths: &[String]) -> Vec<u8> {
-    let saved = std::fs::read(state_file(dir, &paths[0]))
-        .unwrap_or_else(|e| panic!("the state file of {} is not where the filesystem store keeps it ({e}): the rig is stale", paths[0]));
+    let saved = std::fs::read(state_file(dir, &paths[0])).unwrap_or_else(|e| {
+        panic!("the state file of {} is not where the filesystem store keeps it ({e}): the rig is stale", paths[0])
+    });
     for p in paths {
         let f = state_file(dir, p);
         std::fs::remove_file(&f).unwrap_or_else(|e| panic!("remove {}: {e}", f.display()));
@@ -91,10 +91,10 @@ pub(crate) fn swap_for_fifos(dir: &Path, paths: &[String]) -> Vec<u8> {
     saved
 }
 
-/// Write `bytes` into `path`'s FIFO `WRITE_FIRST_AFTER_OPEN` after a reader opens it; the flag is set
-/// once they are in. Keyed to the reader, not the clock, so a slow worker start cannot put the wall
+/// Write `bytes` into `path`'s FIFO `WRITE_FIRST_AFTER_OPEN` after a reader opens it; `wrote` is set to the
+/// instant they go in. Keyed to the reader, not the clock, so a slow worker start cannot put the wall
 /// after the write.
-pub(crate) fn write_first_later(dir: &Path, path: &str, bytes: Vec<u8>, wrote: Arc<AtomicBool>) {
+pub(crate) fn write_first_later(dir: &Path, path: &str, bytes: Vec<u8>, wrote: Arc<Written>) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let f = state_file(dir, path);
@@ -102,9 +102,15 @@ pub(crate) fn write_first_later(dir: &Path, path: &str, bytes: Vec<u8>, wrote: A
         // A non-blocking write open fails with ENXIO until a reader has the FIFO open.
         let give_up = Instant::now() + Duration::from_secs(30);
         let mut w = loop {
-            match std::fs::OpenOptions::new().write(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(&f) {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+                .open(&f)
+            {
                 Ok(w) => break w,
-                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error()) && Instant::now() < give_up => {
+                Err(e)
+                    if e.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error()) && Instant::now() < give_up =>
+                {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Err(e) => panic!("open fifo {}: {e}", f.display()),
@@ -114,8 +120,9 @@ pub(crate) fn write_first_later(dir: &Path, path: &str, bytes: Vec<u8>, wrote: A
         // larger than the pipe waits for the reader instead of failing with EAGAIN.
         rustix::fs::fcntl_setfl(&w, rustix::fs::OFlags::empty()).expect("clear O_NONBLOCK");
         std::thread::sleep(WRITE_FIRST_AFTER_OPEN);
+        // Stamped first, so the caller never reads it unset after the bytes are in; the margin only gets stricter.
+        let _ = wrote.set(Instant::now());
         w.write_all(&bytes).expect("write fifo");
-        wrote.store(true, Ordering::SeqCst);
     });
 }
 
@@ -145,10 +152,15 @@ pub(crate) struct Rig {
     pub(crate) fifos: Vec<String>,
 }
 
-pub(crate) type Outcome = (Result<Vec<u8>, InvokeError>, Duration, bool);
+/// When the first FIFO's bytes went in, once they have.
+pub(crate) type Written = std::sync::OnceLock<Instant>;
 
-/// Deploy the verb, run it on the FIFO rig and return what it answered, how long it took, and
-/// whether the first write fired (the read was held, not skipped).
+/// What the verb answered, how long the call took, and how long it ran on after the first FIFO's bytes
+/// went in (`None`: never written, so no read was held).
+pub(crate) type Outcome = (Result<Vec<u8>, InvokeError>, Duration, Option<Duration>);
+
+/// Deploy the verb, run it on the FIFO rig and return its [`Outcome`]. Building the executors, the runner
+/// and the deploy is a [`setup`] phase: under load a cold runner compile alone can outlast the hang guard.
 pub(crate) fn run_rig(rig: Rig) -> Option<Outcome> {
     let js = rig.js_source.is_some();
     let wasm = if js { None } else { Some(probe_wasm()?) };
@@ -167,53 +179,76 @@ pub(crate) fn run_rig(rig: Rig) -> Option<Outcome> {
     let d = dir.path().to_path_buf();
     let Rig { what, js_source, input, seed, fifos, .. } = rig;
     let out = bounded(what, move |_rt| {
-        let seeder = Arc::new(WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap())).unwrap());
-        let exec: Arc<dyn Executor> = if let Some(bin) = bin {
-            let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap())).unwrap();
-            let mut pe = ProcessExecutor::new(inner, Some(d.to_str().unwrap().to_string())).unwrap();
-            pe.set_confinement(None);
-            use crate::store::Store;
-            FsStore::open(crate::store::fs_store_root(&d)).unwrap().page_token_key(&[7u8; 32]).unwrap();
-            pe.with_test_compile_child();
-            pe.set_exe(bin);
-            pe.set_worker_timeout_ms(10_000);
-            if let Some(r) = &runner {
-                pe.register_script_runtime("text/javascript", r).expect("register js runner");
-            }
-            Arc::new(pe)
-        } else {
-            if let Some(r) = &runner {
-                seeder.register_script_runtime("text/javascript", r).expect("register js runner");
-            }
-            seeder.clone()
-        };
-        seed(&seeder, &d);
-        match (&wasm, js_source) {
-            (Some(w), _) => exec.deploy("wl:rig", w, opts(false)).expect("deploy obj-probe"),
-            (None, Some(src)) => exec.deploy_source("wl:rig", src.as_bytes(), opts(true)).expect("deploy js"),
-            (None, None) => unreachable!("a cell without a wasm verb names a script"),
-        };
+        let exec = setup(|| {
+            let seeder = Arc::new(
+                WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap())).unwrap(),
+            );
+            let exec: Arc<dyn Executor> = if let Some(bin) = bin {
+                let inner =
+                    WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap())).unwrap();
+                let mut pe = ProcessExecutor::new(inner, Some(d.to_str().unwrap().to_string())).unwrap();
+                pe.set_confinement(None);
+                use crate::store::Store;
+                FsStore::open(crate::store::fs_store_root(&d)).unwrap().page_token_key(&[7u8; 32]).unwrap();
+                pe.with_test_compile_child();
+                pe.set_exe(bin);
+                // Longer than the hang guard: a worker that ignores the wall fails the cell instead of ending in the kill's Timeout.
+                pe.set_worker_timeout_ms(30_000);
+                if let Some(r) = &runner {
+                    pe.register_script_runtime("text/javascript", r).expect("register js runner");
+                }
+                Arc::new(pe)
+            } else {
+                if let Some(r) = &runner {
+                    seeder.register_script_runtime("text/javascript", r).expect("register js runner");
+                }
+                seeder.clone()
+            };
+            seed(&seeder, &d);
+            match (&wasm, js_source) {
+                (Some(w), _) => exec.deploy("wl:rig", w, opts(false)).expect("deploy obj-probe"),
+                (None, Some(src)) => exec.deploy_source("wl:rig", src.as_bytes(), opts(true)).expect("deploy js"),
+                (None, None) => unreachable!("a cell without a wasm verb names a script"),
+            };
+            exec
+        });
         let saved = swap_for_fifos(&d, &fifos);
-        let wrote = Arc::new(AtomicBool::new(false));
+        let wrote = Arc::new(Written::new());
         write_first_later(&d, &fifos[0], saved, wrote.clone());
         let t = Instant::now();
         let r = exec.invoke("wl:rig", Some(VerbKind::Action), &alice(), input.to_vec());
-        (r, t.elapsed(), wrote.load(Ordering::SeqCst))
+        let end = Instant::now();
+        (r, end - t, wrote.get().map(|w| end.saturating_duration_since(*w)))
     });
     Some(out)
 }
 
 /// The call answered `Timeout` after the held read came back and well before the never-written
-/// FIFOs could have let it finish.
+/// FIFOs could have let it finish. The margin runs from the held read's release, past the wall by then:
+/// a worker's start and the runner's instantiation come before the wall starts, so they are not the
+/// wall's to bound, and a loaded machine stretches them.
 pub(crate) fn assert_ends_at_wall(what: &str, out: Outcome) {
-    let (r, took, wrote) = out;
-    assert!(wrote, "{what}: the read of the first FIFO was never held, so the rig proved nothing");
-    assert!(took >= Duration::from_millis(500), "{what}: ended after {took:?}, before the first FIFO was written, so no read was held");
+    let (r, took, after_write) = out;
+    let after_write = after_write
+        .unwrap_or_else(|| panic!("{what}: the read of the first FIFO was never held, so the rig proved nothing"));
+    assert!(
+        took >= Duration::from_millis(500),
+        "{what}: ended after {took:?}, before the first FIFO was written, so no read was held"
+    );
     assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: want Err(Timeout), got {r:?}");
-    assert!(took < MARGIN, "{what}: ended after {took:?}, the wall limit is 300 ms");
+    assert!(
+        after_write < MARGIN,
+        "{what}: ended {after_write:?} after the held read was released, past its 300 ms wall"
+    );
 }
 
-pub(crate) async fn http(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> (StatusCode, serde_json::Value, String) {
+pub(crate) async fn http(
+    st: &Arc<crate::app_state::AppState>,
+    method: &str,
+    uri: &str,
+    ctype: &str,
+    body: Vec<u8>,
+) -> (StatusCode, serde_json::Value, String) {
     let req = Request::builder()
         .method(method)
         .uri(uri)
@@ -240,11 +275,11 @@ fn wall_rig_write_waits_for_a_late_reader_and_holds_after_its_open() {
     std::fs::create_dir_all(f.parent().unwrap()).unwrap();
     assert!(std::process::Command::new("mkfifo").arg(&f).status().expect("mkfifo").success());
     let saved = b"{\"k\":\"saved\"}".to_vec();
-    let wrote = Arc::new(AtomicBool::new(false));
+    let wrote = Arc::new(Written::new());
     write_first_later(dir.path(), &path, saved.clone(), wrote.clone());
 
     std::thread::sleep(Duration::from_millis(100));
-    assert!(!wrote.load(Ordering::SeqCst), "the write fired with no reader on the FIFO");
+    assert!(wrote.get().is_none(), "the write fired with no reader on the FIFO");
 
     let (tx, rx) = std::sync::mpsc::channel();
     let rf = f.clone();
@@ -258,6 +293,9 @@ fn wall_rig_write_waits_for_a_late_reader_and_holds_after_its_open() {
     });
     let (got, after_open) = rx.recv_timeout(Duration::from_secs(5)).expect("the late reader never got the bytes");
     assert_eq!(got, saved, "the late reader got something other than the saved bytes");
-    assert!(after_open >= WRITE_FIRST_AFTER_OPEN, "the bytes arrived {after_open:?} after the reader's open, before the wall could have passed");
-    assert!(wrote.load(Ordering::SeqCst), "the written flag was not set once the bytes were in");
+    assert!(
+        after_open >= WRITE_FIRST_AFTER_OPEN,
+        "the bytes arrived {after_open:?} after the reader's open, before the wall could have passed"
+    );
+    assert!(wrote.get().is_some(), "the write instant was not set when the bytes went in");
 }

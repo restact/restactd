@@ -1,22 +1,35 @@
 # Tutorial: build a small app
 
-You will build a link shelf: a shared collection of bookmarks that two users add to, click through and search. Along the way you store object data, write verbs that act on it, query a collection, turn on authentication so callers cannot overwrite each other, and react to new links with a lifecycle hook. Plan on about 30 minutes.
+In about 30 minutes you'll build a shared collection of bookmarks called a link shelf.
+Alice and Bob can both add links and search by tag. You'll give Bob a way to count
+a visit to Alice's link while keeping the URL under her control. A lifecycle hook
+will record the newest link in a feed.
 
-You need a running restactd with the JavaScript runner (see [Install](install.md)) and `curl`. If you have not yet deployed a verb, do the [Quickstart](quickstart.md) first.
+You'll need [restactd with the JavaScript runner](install.md), `curl` and `openssl`.
+If you're coming from the [Quickstart](quickstart.md), stop its server with
+Ctrl-C. This tutorial starts its own server with authentication.
 
 ## 1. Start a host with authentication
 
-A shared app needs to know who is calling. Start the host with a signing secret for HS256 bearer tokens and a data directory, from the repository root:
+A shared app needs to know who is calling. From the repository root, start
+the server with a signing secret for HS256 bearer tokens and a fresh data
+directory. If you installed a release, work in an empty directory and replace
+`cargo run -p restactd` with `restactd`.
 
 ```bash
-RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes RESTACT_DATA_DIR=./shelf-data cargo run -p restactd
+SECRET=$(openssl rand -base64 48)
+echo "$SECRET"
+RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR=./shelf-data cargo run -p restactd
 ```
 
-That secret is a placeholder. For anything beyond this walkthrough, generate one with `openssl rand -base64 32`; the host refuses to start with a secret shorter than 32 bytes.
+The host requires a secret of at least 32 bytes. Leave the server running in this terminal. Copy the secret printed by the shell for step 2 and keep it private. Anyone with this secret can sign tokens for either user.
 
-Two things change when authentication is on. Anonymous callers can read but cannot deploy verbs or write data, and the host defaults to strict object binding, which means you must create an object before you deploy a verb on it. The tutorial uses both.
+With authentication on, anonymous callers can still read public data and
+invoke public verbs. They can't deploy code or write objects directly. The
+server also defaults to strict object binding, so create an object before
+deploying a verb on it.
 
-In a second terminal, also at the repository root, make a directory for the rest of the steps:
+In a second terminal, start in the same directory and make a folder for the rest of the steps.
 
 ```sh
 mkdir link-shelf && cd link-shelf
@@ -24,10 +37,10 @@ mkdir link-shelf && cd link-shelf
 
 ## 2. Make two users
 
-restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. `restactd token mint` signs a token with the same secret. It reads `RESTACT_JWT_SECRET` from its own environment, so export the secret in the `link-shelf` terminal first. In a checkout, as in step 1, run it through cargo. The manifest path points cargo back at the repository root, one level above `link-shelf`:
+restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. `restactd token mint` signs a token with the same secret. It reads `RESTACT_JWT_SECRET` from its own environment, so export it in the `link-shelf` terminal, giving it the secret printed in step 1. In a checkout, as in step 1, run it through cargo. The manifest path points cargo back at the repository root, one level above `link-shelf`:
 
 ```sh
-export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+export RESTACT_JWT_SECRET='<the secret printed in step 1>'
 ALICE=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub alice --ttl 1h)
 BOB=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --ttl 1h)
 ```
@@ -39,7 +52,7 @@ ALICE=$(restactd token mint --sub alice --ttl 1h)
 BOB=$(restactd token mint --sub bob --ttl 1h)
 ```
 
-The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open. In a new shell, `cd` to `link-shelf` and run all three lines again, because the new shell has no exported secret.
+The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open. In a new shell, `cd` to `link-shelf`, export `RESTACT_JWT_SECRET` again with the same secret, and re-run the two mint lines.
 
 ## 3. Store links as object data
 
@@ -47,31 +60,34 @@ An object is a path with data attached. Start with the collection root `links`, 
 
 ```sh
 curl -i -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"title":"Link shelf"}' localhost:8080/v1/links
+  --data '{"title":"Link shelf","$policy":{"read":["public"],"inherit":["read"]}}' localhost:8080/act/links
 
 curl -i -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   --data '{"title":"The Rust Book","url":"https://doc.rust-lang.org/book/","tag":"rust"}' \
-  localhost:8080/v1/links/rust-book
+  localhost:8080/act/links/rust-book
 ```
 
 Each creates its object and returns `201 Created`. Read the link back as Bob:
 
 ```sh
-curl -H "Authorization: Bearer $BOB" localhost:8080/v1/links/rust-book
+curl -H "Authorization: Bearer $BOB" localhost:8080/act/links/rust-book
 ```
 
 ```json
 {"tag":"rust","title":"The Rust Book","url":"https://doc.rust-lang.org/book/"}
 ```
 
-Anyone can read an object's properties by default. The first writer owns the object and is the only one who can change it. Check that Bob cannot overwrite Alice's link, and that an anonymous caller cannot write at all:
+A new object is private to its first writer. Here `links` says that anyone may
+read it and what is below it, so Bob can read this link, and only Alice can
+change it. Check that Bob can't overwrite Alice's link and
+an anonymous caller can't create a link with `PUT`.
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' \
-  --data '{"title":"mine"}' localhost:8080/v1/links/rust-book
+  --data '{"title":"mine"}' localhost:8080/act/links/rust-book
 
 curl -i -X PUT -H 'Content-Type: application/json' \
-  --data '{"title":"anon"}' localhost:8080/v1/links/anon
+  --data '{"title":"anon"}' localhost:8080/act/links/anon
 ```
 
 ```json
@@ -86,7 +102,7 @@ www-authenticate: Bearer
 {"detail":"authentication required to mutate on this server","restact_code":"unauthorized","restact_verb":"","status":401,"title":"Unauthorized","type":"about:blank"}
 ```
 
-A property can hold any JSON value, so the click count in the next step is stored as a number.
+The title, URL and tag are strings. In the next step you'll add a numeric property for the click count.
 
 ## 4. Count clicks with an action
 
@@ -98,7 +114,7 @@ cat > visit.js <<'EOF'
 function invoke(input) {
   const url = obj.get("url");
   if (!url) throw new Error("this link has no url");
-  const clicks = (obj.get("clicks") ?? 0) + 1;
+  const clicks = Number(obj.get("clicks") ?? 0) + 1;
   obj.set("clicks", clicks);
   return { url, clicks };
 }
@@ -109,18 +125,24 @@ Alice deploys it. Two extra parameters decide who can call it and as whom it run
 
 ```sh
 curl -g -X POST -H "Authorization: Bearer $ALICE" --data-binary @visit.js \
-  'localhost:8080/v1/modules?verb=links/{id}:visit&kind=action&lang=text/javascript&runs_as=owner&exec=public'
+  'localhost:8080/act/modules?verb=links/{id}:visit&kind=action&lang=text/javascript&runs_as=owner&exec=public'
 ```
 
-Every deploy answers `201 Created` with a small JSON object (`verb`, `kind`, `sha256`, `imports`), which the tutorial does not repeat.
+Each successful deploy in this tutorial returns `201 Created` and a JSON
+object with `verb`, `kind`, `sha256`, `imports` and `warnings`. The `warnings`
+array is empty when the server has no warnings to report.
 
-A new verb is private to its owner. `exec=public` lets anyone call it. Normally a verb runs with its caller's authority and so cannot write an object the caller does not own, which would stop Bob from bumping Alice's counter. `runs_as=owner` makes this one verb run with its owner's authority instead. That is a deliberate widening you opt into per verb; the default stays run-as-the-caller.
+A new verb is private to its owner by default. `exec=public` lets anyone
+call `visit`. That alone wouldn't let Bob change Alice's counter, because
+verbs normally run as the caller. With `runs_as=owner`, the server runs
+`visit` as Alice, the verb's owner. Bob can now count a visit while Alice
+keeps control of the link.
 
 Bob and an anonymous caller can both click:
 
 ```sh
-curl -X POST -H "Authorization: Bearer $BOB" localhost:8080/v1/links/rust-book:visit
-curl -X POST localhost:8080/v1/links/rust-book:visit
+curl -X POST -H "Authorization: Bearer $BOB" localhost:8080/act/links/rust-book:visit
+curl -X POST localhost:8080/act/links/rust-book:visit
 ```
 
 ```json
@@ -131,7 +153,7 @@ curl -X POST localhost:8080/v1/links/rust-book:visit
 The count is now part of the object's data, readable with a plain `GET`:
 
 ```sh
-curl localhost:8080/v1/links/rust-book
+curl localhost:8080/act/links/rust-book
 ```
 
 ```json
@@ -140,7 +162,7 @@ curl localhost:8080/v1/links/rust-book
 
 ## 5. Search the collection
 
-A function bound to `links` can read every object under the prefix `links/` in one call with `obj.query`. It returns an ordered, filtered page of objects, limited to what the caller may read:
+Bind a search function to `links`. It fetches one page of objects under `links/` with `obj.query`, sorted by title and optionally filtered by tag. The server includes only objects the caller can read.
 
 ```sh
 cat > search.js <<'EOF'
@@ -160,27 +182,30 @@ function invoke(input) {
 }
 EOF
 curl -X POST -H "Authorization: Bearer $ALICE" --data-binary @search.js \
-  'localhost:8080/v1/modules?verb=links:search&kind=function&lang=text/javascript&exec=public'
+  'localhost:8080/act/modules?verb=links:search&kind=function&lang=text/javascript&exec=public'
 ```
 
 It is a function because it only reads, so you call it with `GET`:
 
 ```sh
-curl localhost:8080/v1/links:search
+curl localhost:8080/act/links:search
 ```
 
 ```json
 [{"id":"rust-book","title":"The Rust Book","url":"https://doc.rust-lang.org/book/","tag":"rust","clicks":2}]
 ```
 
-`orderBy` and `predicate` run in the store. A page holds at most 1000 objects, and a longer result carries a `cursor` to pass back as `cursor` in the next call. With this many links one page is enough.
+The store applies `orderBy` and `predicate`. A page can hold up to 1000 objects, but this function asks for at most 50 and returns only the first page. For a larger collection, read the page's `cursor` and pass it as `cursor` in the next call.
 
 > [!TIP]
 > Name verbs that are not accessors with care. `get`, `list`, `set`, `create`, `update` and `delete` are reserved names that the host dispatches on plain reads and writes of an object. That is why this verb is `search`, not `list`.
 
 ## 6. Let users add links as themselves
 
-A direct `PUT` stores whatever the client sends and records no author. A verb can validate the input and stamp the caller's name on the link. Inside a verb, `obj.setSubject(name)` stores the caller's real subject in a property, and `obj.setAt` writes to another object *as the caller*. (`caller.subject()` is an opaque per-owner identifier by default, not the login name; see [Authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller).)
+Alice wants each link to show who added it. Have `add` check the input,
+write the link with `obj.setAt`, then record the caller's real subject with
+`obj.setSubjectAt`. By default, [`caller.subject()`](../guides/authentication.md#what-a-verb-sees-of-the-caller)
+would give the verb an opaque identifier specific to its owner.
 
 ```sh
 cat > add.js <<'EOF'
@@ -197,20 +222,33 @@ function invoke(input) {
 }
 EOF
 curl -X POST -H "Authorization: Bearer $ALICE" --data-binary @add.js \
-  'localhost:8080/v1/modules?verb=links:add&kind=action&lang=text/javascript&exec=public'
+  'localhost:8080/act/modules?verb=links:add&kind=action&lang=text/javascript&exec=public'
 ```
 
-This verb does not set `runs_as=owner`, so it runs as whoever calls it. Storing the caller's real name is something the caller has to agree to, so a token whose holder allows it carries the `identity:disclose` scope. Without it the call is refused. Mint Bob a new token with `--scope identity:disclose` added to the command from step 2, and he adds two links. From a checkout, run the mint through cargo as step 2 shows (`cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --scope identity:disclose --ttl 1h`); with an installed `restactd`:
+`add` keeps the default of running as the caller. For Alice's verb to record
+Bob's real subject, Bob needs to consent with the `identity:disclose` scope.
+From a checkout, mint a new token in the `link-shelf` terminal.
+
+```sh
+BOB=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --scope identity:disclose --ttl 1h)
+```
+
+With an installed binary, use this command instead.
 
 ```sh
 BOB=$(restactd token mint --sub bob --scope identity:disclose --ttl 1h)
+```
+
+Add two links as Bob.
+
+```sh
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"axum","title":"Axum","url":"https://docs.rs/axum","tag":"rust"}' \
-  localhost:8080/v1/links:add
+  localhost:8080/act/links:add
 
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"docs-rs","title":"docs.rs","url":"https://docs.rs","tag":"tools"}' \
-  localhost:8080/v1/links:add
+  localhost:8080/act/links:add
 ```
 
 ```json
@@ -223,19 +261,21 @@ Bob now owns those two objects. Because the verb runs as Bob, it cannot be used 
 ```sh
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"rust-book","url":"https://evil.example"}' \
-  localhost:8080/v1/links:add
+  localhost:8080/act/links:add
 ```
 
 ```json
 {"detail":"may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":":add","status":403,"title":"Forbidden","type":"about:blank"}
 ```
 
-The same write check that blocked Bob's direct `PUT` in step 3 applies inside the verb. A verb can never do more than its caller. See [Identity and authority](../concepts/identity-and-authority.md).
+The server checks Bob's permissions inside `add` just as it did for his direct
+`PUT` in step 3. In step 4, `visit` could change the counter because Alice
+explicitly chose `runs_as=owner` for that action. See [Identity and authority](../concepts/identity-and-authority.md).
 
 Search again, filtering on a tag. `input` is a query parameter; `--data-urlencode` with `-G` encodes it:
 
 ```sh
-curl -G --data-urlencode 'input={"tag":"rust"}' localhost:8080/v1/links:search
+curl -G --data-urlencode 'input={"tag":"rust"}' localhost:8080/act/links:search
 ```
 
 ```json
@@ -248,27 +288,30 @@ A lifecycle hook is a verb with a reserved name that the host calls after a writ
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"title":"Latest link"}' localhost:8080/v1/feed
+  --data '{"title":"Latest link","$policy":{"read":["public"]}}' localhost:8080/act/feed
 
 cat > oncreate.js <<'EOF'
 // links/{id}:onCreate  runs after a new link object is first written
 function invoke(event) {
   obj.setAt("feed", "latest", event);
-  return "ok";
+  return { ok: true };
 }
 EOF
 curl -g -X POST -H "Authorization: Bearer $ALICE" --data-binary @oncreate.js \
-  'localhost:8080/v1/modules?verb=links/{id}:onCreate&kind=action&lang=text/javascript'
+  'localhost:8080/act/modules?verb=links/{id}:onCreate&kind=action&lang=text/javascript'
 ```
 
-A hook runs with its owner's authority, not the writer's. That is why Alice's hook can write to `feed`, which Bob does not own. The writer's identity arrives in the event payload for information only. Bob adds one more link:
+The hook runs as Alice, its owner, so it can write to her `feed`. The event
+identifies the writer in `subject`, which is `null` for an anonymous write.
+Only a delegated write includes an `actor` field. These fields describe the
+write and grant no permissions. Bob adds one more link with his own token.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"tokio","title":"Tokio","url":"https://tokio.rs","tag":"rust"}' \
-  localhost:8080/v1/links:add
-curl localhost:8080/v1/feed
-curl localhost:8080/v1/links/tokio
+  localhost:8080/act/links:add
+curl localhost:8080/act/feed
+curl localhost:8080/act/links/tokio
 ```
 
 ```json
@@ -277,7 +320,7 @@ curl localhost:8080/v1/links/tokio
 {"addedBy":"bob","tag":"rust","title":"Tokio","url":"https://tokio.rs"}
 ```
 
-Hooks are synchronous and best-effort: if a hook fails, the write that triggered it is kept. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
+The server waits for the hook to finish. If it fails, the write that triggered it still stands. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
 
 ## What you built
 

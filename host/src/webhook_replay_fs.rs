@@ -78,10 +78,30 @@ impl ReplayLog {
         }
         let live = table.accepted_records(now);
         if bytes.is_empty() && live.is_empty() {
-            return Ok(Self { dir: root.to_path_buf(), path, tmp, file: None, records: 0, dirty: true, broken: false, #[cfg(test)] fault: Default::default() });
+            return Ok(Self {
+                dir: root.to_path_buf(),
+                path,
+                tmp,
+                file: None,
+                records: 0,
+                dirty: true,
+                broken: false,
+                #[cfg(test)]
+                fault: Default::default(),
+            });
         }
         let file = Some(rewrite(root, &path, &tmp, &live)?);
-        Ok(Self { dir: root.to_path_buf(), path, tmp, file, records: live.len(), dirty: false, broken: false, #[cfg(test)] fault: Default::default() })
+        Ok(Self {
+            dir: root.to_path_buf(),
+            path,
+            tmp,
+            file,
+            records: live.len(),
+            dirty: false,
+            broken: false,
+            #[cfg(test)]
+            fault: Default::default(),
+        })
     }
 
     /// Append the accepted identity and `fdatasync` before returning; compact when the file is twice its live size.
@@ -94,7 +114,11 @@ impl ReplayLog {
         #[cfg(not(test))]
         let injected = false;
         if let (false, Some(file)) = (self.dirty, self.file.as_mut()) {
-            let wrote = if injected { Err(io::Error::other("injected write fault")) } else { file.write_all(&encode(id, &owner, retain_until)).and_then(|()| file.sync_data()) };
+            let wrote = if injected {
+                Err(io::Error::other("injected write fault"))
+            } else {
+                file.write_all(&encode(id, &owner, retain_until)).and_then(|()| file.sync_data())
+            };
             match wrote {
                 Ok(()) => self.records += 1,
                 Err(e) => {

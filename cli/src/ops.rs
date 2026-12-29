@@ -6,15 +6,14 @@
 
 use crate::client::{CliError, Opts};
 use crate::commands::{
-    ask, header_ok, need_terminal, print_json, read_discovery, unsupported, unsupported_on_absent,
-    Ctx,
+    ask, header_ok, is_lost_code, need_terminal, print_json, read_discovery, unsupported, unsupported_on_absent, Ctx,
 };
 use crate::out;
 use clap::{Args, Subcommand};
 use restact::cmdargs::{data_url_path, route_url_path};
 use restact::exit;
 use restact::history::{History, TargetError};
-use restact::output::{json_text, sanitize_line, sanitize_text};
+use restact::output::{json_text, sanitize_line, sanitize_text, utc_date_time};
 use restact::sse::{is_event_stream, SseError, SseParser};
 use serde_json::{json, Value};
 use std::io::Write as _;
@@ -91,35 +90,11 @@ async fn gate(cx: &Ctx<'_>, token: &str) -> Result<(), CliError> {
     if doc.service.has_feature(token) {
         Ok(())
     } else {
-        Err(unsupported(format!(
-            "this server does not advertise {token}"
-        )))
+        Err(unsupported(format!("this server does not advertise {token}")))
     }
 }
 
 // ---- history -----------------------------------------------------------------------------
-
-/// `unix` as `YYYY-MM-DD HH:MM:SS` in UTC.
-fn utc(unix: u64) -> String {
-    let days = (unix / 86_400) as i64;
-    let rem = unix % 86_400;
-    // Civil date from a day count (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
-}
 
 fn short(h: &str) -> String {
     sanitize_line(&h.chars().take(16).collect::<String>())
@@ -145,9 +120,7 @@ fn history_table(h: &History) -> String {
         short(h.current_display_hash()),
         cell(h.current_kind.as_deref()),
         cell(h.current_deployed_by.as_deref()),
-        h.current_deployed_at_unix
-            .map(|u| format!(" since {}", utc(u)))
-            .unwrap_or_default()
+        h.current_deployed_at_unix.map(|u| format!(" since {}", utc_date_time(u))).unwrap_or_default()
     ));
     for (i, e) in h.entries.iter().enumerate() {
         t.push_str(&format!(
@@ -156,31 +129,19 @@ fn history_table(h: &History) -> String {
             short(e.display_hash()),
             cell(e.kind.as_deref()),
             cell(e.deployed_by.as_deref()),
-            e.superseded_at_unix
-                .map(utc)
-                .unwrap_or_else(|| "-".to_string())
+            e.superseded_at_unix.map(utc_date_time).unwrap_or_else(|| "-".to_string())
         ));
     }
     t
 }
 
 async fn read_history(cx: &Ctx<'_>, base: &str) -> Result<(History, Value), CliError> {
-    let reply = cx
-        .client
-        .get(&format!("{base}/history"))
-        .await
-        .map_err(|e| {
-            unsupported_on_absent(
-                e,
-                "the verb is not there, or the server names its history differently",
-            )
+    let reply =
+        cx.client.get(&format!("{base}/history")).await.map_err(|e| {
+            unsupported_on_absent(e, "the verb is not there, or the server names its history differently")
         })?;
-    let h = History::parse(&reply.body).map_err(|_| {
-        CliError::transport(format!(
-            "{} did not return a verb history document",
-            cx.client.base()
-        ))
-    })?;
+    let h = History::parse(&reply.body)
+        .map_err(|_| CliError::transport(format!("{} did not return a verb history document", cx.client.base())))?;
     let v = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     Ok((h, v))
 }
@@ -203,9 +164,8 @@ pub async fn history(cx: &Ctx<'_>, a: &HistoryArgs) -> Result<(), CliError> {
 /// is refused before a request is made.
 fn check_to_form(to: &str) -> Result<(), CliError> {
     let digits = to.bytes().all(|b| b.is_ascii_digit());
-    let ok = !to.is_empty()
-        && ((to.len() <= 3 && digits)
-            || (to.len() >= 4 && to.bytes().all(|b| b.is_ascii_hexdigit())));
+    let ok =
+        !to.is_empty() && ((to.len() <= 3 && digits) || (to.len() >= 4 && to.bytes().all(|b| b.is_ascii_hexdigit())));
     if ok {
         Ok(())
     } else {
@@ -226,18 +186,24 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
     }
     check_to_form(&a.to)?;
     gate(cx, "verb-history").await?;
-    // The code tag is read first, so any change after it makes the rollback a 412.
-    let code = cx.client.get(&format!("{base}/code")).await.map_err(|e| {
-        unsupported_on_absent(
-            e,
-            "the verb is not there, or the server names its code differently",
-        )
-    })?;
-    let etag = code.etag.filter(|t| !t.is_empty()).ok_or_else(|| {
-        unsupported("the server sent no ETag for the verb's code (it should advertise verb-conditional-requests), and rollback needs the code ETag for its race check")
-    })?;
-    header_ok("ETag", &etag)
-        .map_err(|_| CliError::transport("the server sent an ETag restact cannot send back"))?;
+    // The code tag is read first, so any change after it makes the rollback a 412. Lost code has no tag, and a
+    // rollback is one of its repairs. A read that meets a replacement can miss the code once, so it is read again.
+    let code_url = format!("{base}/code");
+    let mut code = cx.client.get(&code_url).await;
+    if code.as_ref().is_err_and(is_lost_code) {
+        code = cx.client.get(&code_url).await;
+    }
+    let lost = code.as_ref().is_err_and(is_lost_code);
+    let etag = match code {
+        Ok(code) => code.etag.filter(|t| !t.is_empty()).ok_or_else(|| {
+            unsupported("the server sent no ETag for the verb's code (it should advertise verb-conditional-requests), and rollback needs the code ETag for its race check")
+        })?,
+        Err(_) if lost => "*".to_string(),
+        Err(e) => {
+            return Err(unsupported_on_absent(e, "the verb is not there, or the server names its code differently"))
+        }
+    };
+    header_ok("ETag", &etag).map_err(|_| CliError::transport("the server sent an ETag restact cannot send back"))?;
     let (h, _) = read_history(cx, &base).await?;
     let entry = h.resolve(&a.to).map_err(|e| {
         let why = match e {
@@ -250,13 +216,15 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
         };
         CliError::usage(format!("--to {}: {why}", sanitize_line(&a.to)))
     })?;
+    // A native verb answers the code read the same way, but has no history to get here with.
+    if lost {
+        eprintln!(
+            "warning: the stored code is lost on the server, so there is no version to compare: restact cannot detect a change made by someone else during this rollback"
+        );
+    }
     if !a.yes {
         ask(
-            &format!(
-                "Roll {} back to {}?",
-                sanitize_line(&a.route),
-                short(entry.display_hash())
-            ),
+            &format!("Roll {} back to {}?", sanitize_line(&a.route), short(entry.display_hash())),
             "not confirmed; nothing was rolled back",
         )?;
     }
@@ -291,11 +259,7 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
             "status": reply.status,
         }));
     } else {
-        out(&format!(
-            "rolled {} back to {}\n",
-            sanitize_line(&a.route),
-            short(entry.display_hash())
-        ));
+        out(&format!("rolled {} back to {}\n", sanitize_line(&a.route), short(entry.display_hash())));
     }
     Ok(())
 }
@@ -304,24 +268,12 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
 
 /// The server's JSON answer, else a small document naming the status.
 fn reply_json(body: &[u8], status: u16) -> Value {
-    serde_json::from_slice(body)
-        .unwrap_or_else(|_| json!({ "status": status, "bytes": body.len() }))
+    serde_json::from_slice(body).unwrap_or_else(|_| json!({ "status": status, "bytes": body.len() }))
 }
 
-async fn admin_post(
-    cx: &Ctx<'_>,
-    path: &str,
-    body: Option<Vec<u8>>,
-) -> Result<(u16, Value), CliError> {
-    let headers = if body.is_some() {
-        vec![("Content-Type", "application/json".to_string())]
-    } else {
-        Vec::new()
-    };
-    let reply = cx
-        .client
-        .request("POST", path, Opts { headers, body, ..Default::default() })
-        .await?;
+async fn admin_post(cx: &Ctx<'_>, path: &str, body: Option<Vec<u8>>) -> Result<(u16, Value), CliError> {
+    let headers = if body.is_some() { vec![("Content-Type", "application/json".to_string())] } else { Vec::new() };
+    let reply = cx.client.request("POST", path, Opts { headers, body, ..Default::default() }).await?;
     Ok((reply.status, reply_json(&reply.body, reply.status)))
 }
 
@@ -353,23 +305,12 @@ pub async fn admin(cx: &Ctx<'_>, c: &AdminCmd) -> Result<(), CliError> {
                     .and_then(Value::as_str)
                     .map(sanitize_line)
                     .unwrap_or_else(|| "(unnamed)".to_string());
-                let ms = v
-                    .get("durationMs")
-                    .and_then(Value::as_u64)
-                    .map(|m| format!(" ({m} ms)"))
-                    .unwrap_or_default();
+                let ms = v.get("durationMs").and_then(Value::as_u64).map(|m| format!(" ({m} ms)")).unwrap_or_default();
                 out(&format!("checkpoint {snap}{ms}\n"));
             }
             Ok(())
         }
-        AdminCmd::Reown {
-            from,
-            to,
-            path,
-            subtree,
-            dry_run,
-            yes,
-        } => {
+        AdminCmd::Reown { from, to, path, subtree, dry_run, yes } => {
             if !dry_run && !yes {
                 need_terminal(format!(
                     "refusing to move ownership from {} to {} without confirmation: pass --yes when stdin is not a terminal, or --dry-run to see the plan",
@@ -383,9 +324,7 @@ pub async fn admin(cx: &Ctx<'_>, c: &AdminCmd) -> Result<(), CliError> {
                     &format!(
                         "Move what {} owns{} to {}?",
                         sanitize_line(from),
-                        path.as_deref()
-                            .map(|p| format!(" under {}", sanitize_line(p)))
-                            .unwrap_or_default(),
+                        path.as_deref().map(|p| format!(" under {}", sanitize_line(p))).unwrap_or_default(),
                         sanitize_line(to)
                     ),
                     "not confirmed; nothing was moved",
@@ -416,29 +355,14 @@ fn reown_plan(v: &Value, dry_run: bool) -> String {
     let dry = v.get("dryRun").and_then(Value::as_bool).unwrap_or(dry_run);
     let mut t = format!(
         "{} from {} to {}, path {}{}\n",
-        if dry {
-            "plan (nothing changed)"
-        } else {
-            "moved"
-        },
+        if dry { "plan (nothing changed)" } else { "moved" },
         s("from"),
         s("to"),
         s("path"),
-        if v.get("subtree").and_then(Value::as_bool).unwrap_or(false) {
-            " (subtree)"
-        } else {
-            ""
-        }
+        if v.get("subtree").and_then(Value::as_bool).unwrap_or(false) { " (subtree)" } else { "" }
     );
-    t.push_str(&format!(
-        "objects: {}\n",
-        v.get("objects").and_then(Value::as_u64).unwrap_or(0)
-    ));
-    let verbs = v
-        .get("verbs")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    t.push_str(&format!("objects: {}\n", v.get("objects").and_then(Value::as_u64).unwrap_or(0)));
+    let verbs = v.get("verbs").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     t.push_str(&format!("verbs: {}\n", verbs.len()));
     for e in verbs.iter().take(100) {
         let flag = |k: &str, label: &str| {
@@ -457,10 +381,7 @@ fn reown_plan(v: &Value, dry_run: bool) -> String {
         ));
     }
     if verbs.len() > 100 {
-        t.push_str(&format!(
-            "  ... and {} more (see --json)\n",
-            verbs.len() - 100
-        ));
+        t.push_str(&format!("  ... and {} more (see --json)\n", verbs.len() - 100));
     }
     if let Some(sk) = v.get("skipped").and_then(Value::as_object) {
         for (k, n) in sk {
@@ -468,11 +389,7 @@ fn reown_plan(v: &Value, dry_run: bool) -> String {
                 Value::String(x) => x.clone(),
                 other => other.to_string(),
             };
-            t.push_str(&format!(
-                "skipped {}: {}\n",
-                sanitize_line(k),
-                sanitize_line(&n)
-            ));
+            t.push_str(&format!("skipped {}: {}\n", sanitize_line(k), sanitize_line(&n)));
         }
     }
     t
@@ -498,17 +415,9 @@ fn write_stdout(s: &str) -> bool {
 
 fn event_line(json: bool, id: Option<&str>, event: &str, data: &str) -> String {
     if json {
-        format!(
-            "{}\n",
-            json_text(&json!({ "id": id, "event": event, "data": data }), false)
-        )
+        format!("{}\n", json_text(&json!({ "id": id, "event": event, "data": data }), false))
     } else {
-        format!(
-            "{}  {}  {}\n",
-            sanitize_line(id.unwrap_or("-")),
-            sanitize_line(event),
-            sanitize_text(data)
-        )
+        format!("{}  {}  {}\n", sanitize_line(id.unwrap_or("-")), sanitize_line(event), sanitize_text(data))
     }
 }
 
@@ -536,8 +445,7 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
     }
     let path = data_url_path(&a.path).map_err(CliError::usage)?;
     if let Some(after) = &a.after {
-        if after.is_empty() || after.len() > MAX_AFTER || !after.bytes().all(|b| b.is_ascii_digit())
-        {
+        if after.is_empty() || after.len() > MAX_AFTER || !after.bytes().all(|b| b.is_ascii_digit()) {
             return Err(CliError::usage("--after takes an event id made of digits"));
         }
     }
@@ -551,27 +459,18 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
     let mut opened = false;
     loop {
         if !first {
-            let backoff = retry_ms
-                .saturating_mul(1u64 << barren.min(5))
-                .min(MAX_RETRY_MS);
+            let backoff = retry_ms.saturating_mul(1u64 << barren.min(5)).min(MAX_RETRY_MS);
             tokio::time::sleep(Duration::from_millis(backoff)).await;
         }
         first = false;
         let mut headers = vec![("Accept", "text/event-stream".to_string())];
         if let Some(c) = &cursor {
             if header_ok("Last-Event-ID", c).is_err() {
-                return Err(CliError::new(
-                    exit::FAILED,
-                    "the server sent an event id restact cannot send back",
-                ));
+                return Err(CliError::new(exit::FAILED, "the server sent an event id restact cannot send back"));
             }
             headers.push(("Last-Event-ID", c.clone()));
         }
-        let mut resp = match cx
-            .client
-            .open_stream(&path, &headers, idle, is_event_stream, "text/event-stream")
-            .await
-        {
+        let mut resp = match cx.client.open_stream(&path, &headers, idle, is_event_stream, "text/event-stream").await {
             Ok(r) => r,
             Err(e) if e.exit == exit::TRANSPORT && opened => {
                 barren += 1;
@@ -597,20 +496,12 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
                 Ok(Err(_)) | Ok(Ok(None)) => break,
                 Ok(Ok(Some(chunk))) => {
                     let events = parser.feed(&chunk).map_err(|SseError::EventTooLarge| {
-                        CliError::transport(format!(
-                            "an event is larger than --max-bytes ({} bytes)",
-                            cx.max_bytes
-                        ))
+                        CliError::transport(format!("an event is larger than --max-bytes ({} bytes)", cx.max_bytes))
                     })?;
                     // Only a printed event counts; a frame that just moves the cursor does not.
                     delivered |= !events.is_empty();
                     for ev in events {
-                        if !write_stdout(&event_line(
-                            cx.json,
-                            ev.id.as_deref(),
-                            &ev.event,
-                            &ev.data,
-                        )) {
+                        if !write_stdout(&event_line(cx.json, ev.id.as_deref(), &ev.event, &ev.data)) {
                             return Ok(());
                         }
                     }
@@ -630,9 +521,7 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
         } else {
             barren += 1;
             if barren >= MAX_BARREN {
-                return Err(CliError::transport(
-                    "the server keeps closing the event stream without sending anything",
-                ));
+                return Err(CliError::transport("the server keeps closing the event stream without sending anything"));
             }
         }
     }

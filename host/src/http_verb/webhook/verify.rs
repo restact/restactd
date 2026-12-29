@@ -10,8 +10,8 @@ use super::schemes::{self, Parsed, Reason, Scheme};
 use crate::quota::QuotaClock;
 use crate::sync::LockExt;
 use crate::webhook_replay::{FullScope, ReplayId, Retention, HOST_CAP_VAR, OWNER_CAP_VAR};
-use axum::http::StatusCode;
 use axum::body::Bytes;
+use axum::http::StatusCode;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,7 +48,21 @@ fn refused(status: StatusCode, code: &'static str, detail: String, reason: &'sta
 
 /// Step 5's refusal: one status, one detail and one header whatever failed.
 pub(crate) fn unavailable(reason: &'static str) -> Refused {
-    Refused { retry_after: true, ..refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", UNAVAILABLE.to_string(), reason) }
+    Refused {
+        retry_after: true,
+        ..refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", UNAVAILABLE.to_string(), reason)
+    }
+}
+
+/// Step 7's refusal when the guard's store does not answer: nothing runs, and no first delivery is attested.
+pub(crate) fn guard_unavailable() -> Refused {
+    let r = refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the replay guard could not record this delivery; retry later".to_string(),
+        "guard-full",
+    );
+    Refused { retry_after: true, ..r }
 }
 
 /// A delivery the claim limiter did not admit (ADR-0183), refused before anything was claimed: the owner's
@@ -56,9 +70,20 @@ pub(crate) fn unavailable(reason: &'static str) -> Refused {
 /// the node's claim capacity, not the replay guard, so no variable is named.
 pub(crate) fn claim_not_admitted(account_share: bool) -> Refused {
     let r = if account_share {
-        refused(StatusCode::TOO_MANY_REQUESTS, "quota", "the owner's webhook account has too many deliveries starting on this node; retry shortly".to_string(), "quota")
+        refused(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota",
+            "the owner's webhook account has too many deliveries starting on this node; retry shortly".to_string(),
+            "quota",
+        )
     } else {
-        refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "this node is starting too many deliveries (its claim capacity, not the replay guard); retry later".to_string(), "guard-full")
+        refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "this node is starting too many deliveries (its claim capacity, not the replay guard); retry later"
+                .to_string(),
+            "guard-full",
+        )
     };
     Refused { retry_after: true, ..r }
 }
@@ -83,7 +108,8 @@ pub(crate) fn check_size(len: usize, cap: usize) -> Result<(), Refused> {
 
 /// Step 2: the request reaches the verb at the route it is defined at, not by inheritance.
 pub(crate) fn check_route(requested: &str, defining: Option<&str>) -> Result<(), Refused> {
-    let own = defining.is_some_and(|d| crate::registry::canonical_route(d) == crate::registry::canonical_route(requested));
+    let own =
+        defining.is_some_and(|d| crate::registry::canonical_route(d) == crate::registry::canonical_route(requested));
     if own {
         return Ok(());
     }
@@ -92,7 +118,11 @@ pub(crate) fn check_route(requested: &str, defining: Option<&str>) -> Result<(),
 
 /// Step 4: the scheme's header fields, read from the raw map (none for an entry that carries no
 /// request, so the facet gets `missing-header`).
-pub(crate) fn parse_fields(scheme: Scheme, headers: Option<&axum::http::HeaderMap>, now_secs: i64) -> Result<Parsed, Refused> {
+pub(crate) fn parse_fields(
+    scheme: Scheme,
+    headers: Option<&axum::http::HeaderMap>,
+    now_secs: i64,
+) -> Result<Parsed, Refused> {
     let empty = axum::http::HeaderMap::new();
     schemes::parse(scheme, headers.unwrap_or(&empty), now_secs).map_err(|r| signature_invalid(r.as_str(), r.as_str()))
 }
@@ -103,12 +133,13 @@ type Listed = Vec<(String, String)>;
 /// Step 5 up to the key: the owner is still who accepted the deliveries, the reference is a canonical
 /// path under the mount, the owner may read it and its `verifiers` member lists this route and owner.
 /// `read` is the owner's own read of the reference, so a reference it cannot read answers as an absent one.
-pub(crate) fn check_reference(
+/// Its `Err` is a store fault.
+pub(crate) fn check_reference<E>(
     mount: Option<&str>,
     decl: &crate::http_verb::VerifyDecl,
     route: &str,
     owner: &str,
-    read: impl FnOnce(&str) -> Option<crate::store::Attrs>,
+    read: impl FnOnce(&str) -> Result<Option<crate::store::Attrs>, E>,
 ) -> Result<(), Refused> {
     if decl.accepted_by != owner {
         return Err(unavailable("owner-changed"));
@@ -118,7 +149,8 @@ pub(crate) fn check_reference(
     if !canonical || !mount.is_some_and(|m| crate::secrets::mount_matches(m, reference)) {
         return Err(unavailable("not-bound"));
     }
-    let Some(record) = read(reference) else { return Err(unavailable("secret-denied")) };
+    let read = read(reference).map_err(|_| unavailable("secret-unavailable"))?;
+    let Some(record) = read else { return Err(unavailable("secret-denied")) };
     let listed: Listed = crate::http_verb::verify_deploy::listed(&record).unwrap_or_default();
     let route = crate::registry::canonical_route(route);
     if !listed.iter().any(|(r, o)| crate::registry::canonical_route(r) == route && o == owner) {
@@ -151,7 +183,12 @@ fn decode(scheme: Scheme, resolved: &ResolvedKey) -> Result<Key, Refused> {
 }
 
 /// Step 5's key: from the cache or one resolve, then the 16-byte floor.
-pub(crate) async fn resolve_key(cache: &KeyCache, owner: OwnerTag, reference: &str, scheme: Scheme) -> Result<Key, Refused> {
+pub(crate) async fn resolve_key(
+    cache: &KeyCache,
+    owner: OwnerTag,
+    reference: &str,
+    scheme: Scheme,
+) -> Result<Key, Refused> {
     let resolved = cache.lookup(owner, reference).await.map_err(|r: KeyRefusal| unavailable(r.audit_reason()))?;
     decode(scheme, &resolved)
 }
@@ -209,7 +246,12 @@ impl Drop for MacPermit {
 impl MacGate {
     pub(crate) fn new(total: usize) -> MacGate {
         let total = total.max(1);
-        let inner = GateInner { total, owner_cap: (total / 2).max(1), st: Mutex::new(GateState { free: total, held: HashMap::new() }), freed: tokio::sync::Notify::new() };
+        let inner = GateInner {
+            total,
+            owner_cap: (total / 2).max(1),
+            st: Mutex::new(GateState { free: total, held: HashMap::new() }),
+            freed: tokio::sync::Notify::new(),
+        };
         MacGate { inner: Arc::new(inner) }
     }
 
@@ -254,7 +296,13 @@ impl MacGate {
 
 /// One MAC on a blocking thread, the permit moving into the closure so the thread count stays
 /// bounded after the request gives up.
-async fn mac_once(gate: &MacGate, owner: OwnerTag, key: Key, parsed: &Arc<Parsed>, body: &Bytes) -> Result<[u8; 32], Refused> {
+async fn mac_once(
+    gate: &MacGate,
+    owner: OwnerTag,
+    key: Key,
+    parsed: &Arc<Parsed>,
+    body: &Bytes,
+) -> Result<[u8; 32], Refused> {
     let permit = gate.acquire(owner).await;
     let (parsed, body) = (parsed.clone(), body.clone());
     let joined = tokio::task::spawn_blocking(move || {
@@ -319,8 +367,13 @@ pub(crate) fn retention(parsed: &Parsed) -> Retention {
 /// Step 7's refusal when the guard cannot record another identity; the detail names the scope's variable.
 pub(crate) fn guard_full(scope: FullScope) -> Refused {
     let (name, detail) = match scope {
-        FullScope::Owner => ("owner", format!("the replay guard for this route's owner is full; the server operator can raise {OWNER_CAP_VAR}")),
-        FullScope::Host => ("host", format!("this server's replay guard is full; the server operator can raise {HOST_CAP_VAR}")),
+        FullScope::Owner => (
+            "owner",
+            format!("the replay guard for this route's owner is full; the server operator can raise {OWNER_CAP_VAR}"),
+        ),
+        FullScope::Host => {
+            ("host", format!("this server's replay guard is full; the server operator can raise {HOST_CAP_VAR}"))
+        }
     };
     Refused { scope: Some(name), ..refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail, "guard-full") }
 }
@@ -337,7 +390,10 @@ pub(crate) fn delivery_labels(scheme: &str, outcome: &str, reason: &str) -> [(&'
 
 /// The reasons a sender can trigger for free (steps 1 to 4); their lines are rate-limited.
 fn is_free_reason(reason: &str) -> bool {
-    matches!(reason, "too-large" | "wrong-route" | "missing-header" | "malformed-header" | "stale-timestamp" | "future-timestamp")
+    matches!(
+        reason,
+        "too-large" | "wrong-route" | "missing-header" | "malformed-header" | "stale-timestamp" | "future-timestamp"
+    )
 }
 
 /// Lines per reason per window for steps 1 to 4: enough to see a pattern, too few to fill a log.
@@ -351,7 +407,14 @@ pub(crate) fn default_audit_limiter() -> AuditLimiter {
 
 /// Count a delivery's outcome, and write its audit line unless the limiter withholds it. The line names
 /// the reason, the scheme and the route; never the signature, the key, its length or the content.
-pub(crate) fn record(limiter: &AuditLimiter, route: &str, scheme: &str, outcome: &str, reason: &str, scope: Option<&str>) {
+pub(crate) fn record(
+    limiter: &AuditLimiter,
+    route: &str,
+    scheme: &str,
+    outcome: &str,
+    reason: &str,
+    scope: Option<&str>,
+) {
     crate::telemetry::metrics::add_counter(DELIVERIES_COUNTER, 1, &delivery_labels(scheme, outcome, reason));
     if outcome == "accepted" {
         return;
@@ -364,8 +427,12 @@ pub(crate) fn record(limiter: &AuditLimiter, route: &str, scheme: &str, outcome:
     // so the line never carries a reason outside the draft's closed set.
     let what = if reason == "none" { format!("outcome={outcome}") } else { format!("reason={reason}") };
     match scope {
-        Some(scope) => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: {what} scheme={scheme} route={route} scope={scope}"),
-        None => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: {what} scheme={scheme} route={route}"),
+        Some(scope) => {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: {what} scheme={scheme} route={route} scope={scope}")
+        }
+        None => {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: {what} scheme={scheme} route={route}")
+        }
     }
 }
 

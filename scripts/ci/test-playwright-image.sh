@@ -41,5 +41,12 @@ done
 for v in DOCS_SITE DOCS_BASE; do
   case "$cmd" in *" -e $v "*) echo "ok   - the image build forwards $v" ;; *) echo "FAIL - the image build does not forward $v"; fail=1 ;; esac
 done
+# The release ref (DOCS_REF) reaches only the host-side content sync, so the image-mode recipe must run the sync on the
+# host before the container build and must not run it inside the container.
+plan="$(make -n -C "$root" docs-site DOCS_SITE_IN_IMAGE=1 2>/dev/null)"
+sync_at="$(printf '%s\n' "$plan" | grep -n 'pnpm run sync' | head -1 | cut -d: -f1)"
+run_at="$(printf '%s\n' "$plan" | grep -n -- '-w ' | head -1 | cut -d: -f1)"
+if [ -n "$sync_at" ] && [ -n "$run_at" ] && [ "$sync_at" -lt "$run_at" ]; then echo "ok   - the content sync runs on the host before the container build"; else echo "FAIL - the content sync does not run on the host before the container build (sync at plan line '$sync_at', container build at '$run_at')"; fail=1; fi
+case "$cmd" in *sync*) echo "FAIL - the container build runs the content sync"; fail=1 ;; *) echo "ok   - the container build does not run the content sync" ;; esac
 "$guard"; [ $? -eq 0 ] && echo "ok   - the tree" || { echo "FAIL - the tree"; fail=1; }
 exit "$fail"

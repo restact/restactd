@@ -1,32 +1,51 @@
-//! The /v1 dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
+//! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
+use crate::query_params::{builtin_refusal, property_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
 use crate::*;
 
-/// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
+/// The query names `GET /act` takes.
+const LISTING_PARAMS: [&str; 6] = ["prefix", "pageSize", "pageToken", "filter", "readMask", "read_mask"];
+
+/// The part of an object path's query refusal that needs no look at what is there, so every path answers
+/// alike (ADR-0216). An event stream and a `?meta=` read take only their own names; anything else is
+/// judged later, apart from `access_token` and `_` names.
+fn object_query_refusal(stream: bool, facet: Option<&str>, query: &ParsedQuery) -> Option<QueryRefusal> {
+    match (stream, facet) {
+        (true, _) => builtin_refusal(&["scope", "after"], "an event stream takes only scope and after", query),
+        (false, Some("policy")) => builtin_refusal(&["meta", "raw"], "?meta=policy takes only meta and raw", query),
+        (false, Some(_)) => builtin_refusal(&["meta"], "this ?meta= read takes only meta", query),
+        (false, None) => request_only_refusal(query),
+    }
+}
+
+/// `GET /act`: list the caller's readable objects (the noun collection; ADR-0028),
 /// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
-/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0038 — and
+/// `?filter=key=value` (AIP-160) and `?readMask=a,b` (AIP-161) — ADR-0038 — and
 /// `?prefix=<P/>` (empty or ending in `/`; feature `object-listing-prefix`, ADR-0028).
-/// Mirrors the data-plane arm of `handle_v1` — authenticate, then run the listing
+/// Mirrors the data-plane arm of `handle_act` — authenticate, then run the listing
 /// (which does synchronous FsStore I/O) off the async runtime thread.
 ///
 /// ADR-0100 B3: a standalone route (not nested under
-/// `handle_v1`), so — now that `http.server` is router-wide — it mints its
-/// OWN `restact.auth` span here, matching `handle_v1`'s pattern.
+/// `handle_act`), so — now that `http.server` is router-wide — it mints its
+/// OWN `restact.auth` span here, matching `handle_act`'s pattern.
 pub(crate) async fn list_objects_handler(
     state: State<Arc<AppState>>,
     params: Query<HashMap<String, String>>,
+    raw_query: axum::extract::RawQuery,
+    deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     headers: HeaderMap,
 ) -> Response {
     use tracing::Instrument as _;
     let auth_span = telemetry::facade::auth_span();
-    list_objects_handler_inner(state, params, headers)
-        .instrument(auth_span)
-        .await
+    let deadline = deadline.map(|axum::Extension(d)| d.0);
+    list_objects_handler_inner(state, params, raw_query, deadline, headers).instrument(auth_span).await
 }
 
 async fn list_objects_handler_inner(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    deadline: Option<std::time::Instant>,
     headers: HeaderMap,
 ) -> Response {
     // ADR-0109 D5: the listing is a read, allowed to a read-only grant.
@@ -34,37 +53,52 @@ async fn list_objects_handler_inner(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    // ADR-0100 C.8 (D8 (iii)): `GET /v1`'s own deciding resolution.
-    telemetry::decide_graft(
-        headers.get("traceparent").and_then(|v| v.to_str().ok()),
-        !principal.is_anonymous(),
-    );
+    // ADR-0100 C.8 (D8 (iii)): `GET /act`'s own deciding resolution.
+    telemetry::decide_graft(headers.get("traceparent").and_then(|v| v.to_str().ok()), !principal.is_anonymous());
     // ADR-0092 D4/D5: the unscoped collection listing has no per-object prefix
     // to confine a sub-token to — refused outright (see `sub_tokens`'s module doc).
-    if let Some(resp) = sub_tokens::deny_unscoped(&principal, "/v1") {
+    if let Some(resp) = sub_tokens::deny_unscoped(&principal, "/act") {
+        return resp;
+    }
+    let who = principal.label().to_string();
+    // Refused before any value is read and before the read permit (ADR-0216).
+    let query = ParsedQuery::parse(raw_query.as_deref().unwrap_or(""));
+    let takes = "the listing takes prefix, pageSize, pageToken, filter and readMask";
+    if let Some(r) = builtin_refusal(&LISTING_PARAMS, takes, &query) {
+        let resp = http_util::query_param_problem("", &r);
+        access_log("GET", "/act", &who, resp.status());
         return resp;
     }
     let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
     let page_token = params.get("pageToken").cloned();
-    let prefix = params.get("prefix").cloned();
-    // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0038).
+    // One leading '/' is not part of the prefix, so the page token is bound to the value without it.
+    let prefix = params.get("prefix").map(|p| crate::wasm_exec::without_leading_slash(p).to_string());
+    // AIP-160 `filter=` and AIP-161 `readMask=` query refinement (ADR-0038).
     let filter = params.get("filter").cloned();
-    let read_mask = params
-        .get("read_mask")
-        .or_else(|| params.get("readMask"))
-        .cloned();
-    let who = principal.label().to_string();
+    // `read_mask` is an accepted alias. Two different values have no safe winner, so the request is refused.
+    let read_mask = match (params.get("readMask"), params.get("read_mask")) {
+        (Some(mask), Some(alias)) if mask != alias => {
+            let detail = "readMask and read_mask differ; send one of them";
+            let resp = problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), "");
+            access_log("GET", "/act", &who, resp.status());
+            return resp;
+        }
+        (mask, alias) => mask.or(alias).cloned(),
+    };
     // ADR-0175: the read permit is taken before the hop and moves into the blocking task, so a dropped
     // request leaves it with the running read. `run_blocking_read` carries the span and the dispatch.
     let permit = match state.acquire_read(&principal, "").await {
         Ok(p) => p,
         Err(resp) => {
-            access_log("GET", "/v1", &who, resp.status());
+            access_log("GET", "/act", &who, resp.status());
             return resp;
         }
     };
+    // A listing that returns or filters on values a rule covers is for one caller (ADR-0221 D11).
+    let covered = (filter.is_some() || read_mask.is_some())
+        && state.site_checks.as_deref().is_some_and(|c| c.reaches_listing(prefix.as_deref().unwrap_or("")));
     let st = state.clone();
-    let resp = invoke::run_blocking_read(permit, move || {
+    let mut resp = invoke::run_blocking_read(permit, move || {
         list_objects_op(
             &st,
             &principal,
@@ -73,6 +107,7 @@ async fn list_objects_handler_inner(
             filter.as_deref(),
             read_mask.as_deref(),
             prefix.as_deref(),
+            deadline,
         )
     })
     .await
@@ -80,15 +115,18 @@ async fn list_objects_handler_inner(
         problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
-            format!("object-listing task failed: {j}"),
+            crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "object-listing", j).to_string(),
             "",
         )
     });
-    access_log("GET", "/v1", &who, resp.status());
+    if covered {
+        keep_from_shared_caches(&mut resp);
+    }
+    access_log("GET", "/act", &who, resp.status());
     resp
 }
 
-/// Thin `HEAD` wrapper (L11): `/v1/{*path}` registers `HEAD` alongside the
+/// Thin `HEAD` wrapper (L11): `/act/{*path}` registers `HEAD` alongside the
 /// other methods so a plain in-scope GET-equivalent read is reachable by
 /// HEAD too (including for a sub-token, whose confinement gate treats GET and
 /// HEAD identically — see `sub_tokens::enforce_object_scope`). HEAD is
@@ -98,32 +136,79 @@ async fn list_objects_handler_inner(
 /// here at the very end, mirroring ordinary HTTP HEAD semantics (RFC 9110
 /// §9.3.2: "identical to GET except no response content"). A non-HEAD
 /// request passes straight through unchanged.
-pub(crate) async fn handle_v1(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_act(
     method: Method,
     state: State<Arc<AppState>>,
-    path: Path<String>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
     params: Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
     deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
-    body: Bytes,
+    write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
+    http_util::RequestBody(body): http_util::RequestBody,
 ) -> Response {
     use tracing::Instrument as _;
+    // A path the extractor cannot read (not valid UTF-8 once decoded) is the client's mistake: a problem
+    // body, not the extractor's plain-text rejection, for every method alike.
+    let path = match path {
+        Ok(p) => p,
+        Err(rejection) => return http_util::unreadable_path_problem("object path", &rejection),
+    };
+    // ADR-0187: a verb-property route has no rule for the field, so it is refused; the other two shapes read it, and
+    // from here on their response echoes it (a 401, 403 or 404 included).
+    let write_scope = write_scope.map(|e| e.0);
+    if let Some(ws) = &write_scope {
+        if act_shape(&path) == ActShape::Property {
+            return crate::write_scope::refuse_route();
+        }
+        ws.applied();
+    }
+    let write_scope = write_scope.map(|ws| ws.scope);
     let is_head = method == Method::HEAD;
     let eff_method = if is_head { Method::GET } else { method };
+    let covered = state.site_checks.as_deref().is_some_and(|checks| site_covered(checks, &path, &eff_method));
     // ADR-0100 D4: the ONE `restact.auth` span for this request, entered
     // around the whole dispatch (not just the `authenticate_request` call)
     // so it's the ambient parent for whatever `restact.invoke`/`restact.worker`
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    let resp = handle_v1_inner(eff_method, is_head, state, path, params, headers, deadline.map(|d| d.0), body)
-        .instrument(auth_span)
-        .await;
+    // `Some` for a read of a bare object, holding whether its caller is signed in.
+    let mut object_read = None;
+    let cache_state = state.0.clone();
+    let mut resp = handle_act_inner(
+        eff_method,
+        is_head,
+        state,
+        path,
+        params,
+        raw_query,
+        uri,
+        headers,
+        deadline.map(|d| d.0),
+        write_scope,
+        body,
+        &mut object_read,
+    )
+    .instrument(auth_span)
+    .await;
+    if covered {
+        keep_from_shared_caches(&mut resp);
+    }
+    if let Some(signed_in) = object_read {
+        data_plane::mark_object_read(&cache_state, &mut resp, signed_in);
+    }
     if is_head {
         use http_body::Body as _;
         let (mut parts, body) = resp.into_parts();
         // The length the GET would have had (RFC 9110 §9.3.2); axum would otherwise measure the emptied body.
-        if let (Some(n), false) = (body.size_hint().exact(), parts.headers.contains_key(axum::http::header::CONTENT_LENGTH)) {
+        if let (Some(n), false, false) = (
+            body.size_hint().exact(),
+            parts.headers.contains_key(axum::http::header::CONTENT_LENGTH),
+            crate::server::middleware::is_bodyless(parts.status),
+        ) {
             parts.headers.insert(axum::http::header::CONTENT_LENGTH, n.into());
         }
         Response::from_parts(parts, Body::empty())
@@ -132,48 +217,168 @@ pub(crate) async fn handle_v1(
     }
 }
 
-/// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
+/// Whether a site check covers what `/act/{path}` addresses, whatever the request then gets (ADR-0221 D11).
+fn site_covered(checks: &crate::site_checks::registry::SiteRegistry, path: &str, method: &Method) -> bool {
+    let path = crate::registry::join_verb_alias(path);
+    match act_shape(&path) {
+        ActShape::Invoke => checks.covering(&path, false).is_some(),
+        ActShape::Data => checks.marks_private(&path, accessor_for_method(method).map_or(&[], |(_, names)| names)),
+        ActShape::Property => false,
+    }
+}
+
+/// What a check accepted was accepted for one caller, so a shared cache must not hand it to another.
+fn keep_from_shared_caches(resp: &mut Response) {
+    use axum::http::{header::CACHE_CONTROL, HeaderValue};
+    let mut directives =
+        resp.headers().get_all(CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
+    if !directives.any(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "no-store" | "private")) {
+        resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    }
+}
+
+/// The dispatcher's own route.
+pub(crate) const ACT_ROUTE: &str = "/act/{*path}";
+
+/// The noun of an item route (`/act/<noun>/{id}`) whose id starts with `:`. `/a/:x` is the route `/a:x`, so such a
+/// request names a verb of the noun, not an item.
+fn verb_alias_noun(req: &axum::extract::Request) -> Option<&str> {
+    let matched = req.extensions().get::<axum::extract::MatchedPath>()?;
+    let noun = matched.as_str().strip_prefix("/act/")?.strip_suffix("/{id}")?;
+    let id = req.uri().path().strip_prefix("/act/")?.strip_prefix(noun)?.strip_prefix('/')?;
+    (id.starts_with(':') || id.get(..3).is_some_and(|c| c.eq_ignore_ascii_case("%3a"))).then_some(noun)
+}
+
+/// The route that answers `req`: the one axum matched, or the dispatcher's for a verb alias at an item route.
+pub(crate) fn answering_route(req: &axum::extract::Request) -> Option<&str> {
+    if verb_alias_noun(req).is_some() {
+        return Some(ACT_ROUTE);
+    }
+    req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str())
+}
+
+/// Add the item route `path` (`/act/<noun>/{id}`), which matches before the dispatcher's, and hand the dispatcher
+/// every verb alias that reaches it. The hand-over wraps `items` from outside: inside it, axum would put the item
+/// route's `Allow` on a verb's answer.
+pub(crate) fn with_item_route(
+    router: axum::Router<Arc<AppState>>,
+    state: &Arc<AppState>,
+    path: &str,
+    items: axum::routing::MethodRouter<Arc<AppState>>,
+) -> axum::Router<Arc<AppState>> {
+    let alias = axum::middleware::from_fn_with_state(state.clone(), verb_alias_or_item);
+    router.route_service(path, tower::Layer::layer(&alias, items.with_state(state.clone())))
+}
+
+async fn verb_alias_or_item(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::extract::{OriginalUri, RawQuery};
+    let Some(noun) = verb_alias_noun(&req).map(str::to_string) else { return next.run(req).await };
+    let dispatch = move |method: Method,
+                         state: State<Arc<AppState>>,
+                         id: Result<Path<String>, axum::extract::rejection::PathRejection>,
+                         params: Query<HashMap<String, String>>,
+                         raw_query: RawQuery,
+                         uri: OriginalUri,
+                         headers: HeaderMap,
+                         deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
+                         write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
+                         body: http_util::RequestBody| {
+        let path = id.map(|Path(id)| Path(format!("{noun}/{id}")));
+        handle_act(method, state, path, params, raw_query, uri, headers, deadline, write_scope, body)
+    };
+    axum::handler::Handler::call(dispatch, req, state).await
+}
+
+/// How `/act/{*path}` reads a decoded tail; the one classification `handle_act` (the write-scope check) and
+/// [`handle_act_inner`] (its branch) both follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActShape {
+    /// A bare object path: the data plane (read, write, subscribe, accessor dispatch).
+    Data,
+    /// `<obj>:<verb>`: an invocation.
+    Invoke,
+    /// `<obj>:<verb>/<property>` (or a nested verb, which is refused): the management plane.
+    Property,
+}
+
+pub(crate) fn act_shape(decoded: &str) -> ActShape {
+    let path = crate::registry::join_verb_alias(decoded);
+    match path.rsplit_once(':') {
+        None => ActShape::Data,
+        Some((obj, rest)) if obj.contains(':') || rest.contains('/') => ActShape::Property,
+        Some(_) => ActShape::Invoke,
+    }
+}
+
+/// What a canonical path (`a:x`, not `a/:x`) is refused with for its spelling alone, in the core draft's order: the
+/// arguments of [`problem`]. `/act` and the `/mcp` call tools both ask it first. Nothing after the last `:` is judged,
+/// and no detail repeats the path.
+pub(crate) fn path_refusal(path: &str) -> Option<(StatusCode, &'static str, String, &str)> {
+    let (obj, has_verb) = path.rsplit_once(':').map_or((path, false), |(o, _)| (o, true));
+    let invalid = |detail: String| Some((StatusCode::BAD_REQUEST, "invalid-input", detail, ""));
+    let dotted = |p: &str| p.split('/').any(|seg| seg == "." || seg == "..");
+    // The second reading finds the `..` of `a/..:x:y`, which the first sees as the segment `..:x`.
+    if dotted(obj) || path.split_once(':').is_some_and(|(first, _)| dotted(first)) {
+        return invalid("object path has a '.' or '..' segment".into());
+    }
+    if obj.len() > MAX_OBJECT_PATH_BYTES {
+        return invalid(path_cap_detail());
+    }
+    if has_verb && obj.split('/').any(|seg| seg.starts_with('@')) {
+        return invalid("object path uses the reserved '@' namespace".into());
+    }
+    if obj.contains(':') {
+        let detail = "nested verb-property addressing is not yet supported".into();
+        return Some((StatusCode::NOT_IMPLEMENTED, "unsupported-feature", detail, path));
+    }
+    None
+}
+
+/// The bound `?meta=access` puts on `write`, `delete` and `manage` (ADR-0201): may this request's credential and
+/// write scope change `path` at all. It asks the write paths' own predicates; `PUT` stands for any change.
+fn access_bound_admits_change(
+    state: &AppState,
+    principal: &Principal,
+    deleg: &Option<delegation::Delegation>,
+    write_scope: Option<&crate::write_scope::WriteScope>,
+    path: &str,
+) -> bool {
+    !state.is_anonymous_under_auth(principal)
+        && delegation::deny_change(deleg, &Method::PUT, path).is_none()
+        && write_scope.is_none_or(|ws| crate::write_scope::admits_write(ws, path))
+}
+
+/// Dispatcher for `/act/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
 #[allow(clippy::too_many_arguments)]
-async fn handle_v1_inner(
+async fn handle_act_inner(
     method: Method,
     is_head: bool,
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
     Query(params): Query<HashMap<String, String>>,
+    raw_query: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     deadline: Option<crate::compile_cache::sched::RequestDeadline>,
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     body: Bytes,
+    object_read: &mut Option<bool>,
 ) -> Response {
     // `/a/:x` is the route `/a:x`: rewritten first, so every later check and log sees one spelling.
     let path = crate::registry::join_verb_alias(&path).into_owned();
-    // An object path with a `.` or `..` segment is not addressable: refused before any other
-    // outcome (the 404 of an unknown verb, PATCH's 405, OPTIONS' 204). The detail does not echo
-    // the path. A `:verb` request is judged on the object part only.
-    let obj_part = path.rsplit_once(':').map_or(path.as_str(), |(o, _)| o);
-    if obj_part.split('/').any(|seg| seg == "." || seg == "..") {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            "object path has a '.' or '..' segment".into(),
-            "",
-        );
+    // Before any other outcome: the 404 of an unknown verb, PATCH's 405, OPTIONS' 204.
+    if let Some((status, code, detail, verb)) = path_refusal(&path) {
+        return problem(status, code, detail, verb);
     }
-    if obj_part.len() > MAX_OBJECT_PATH_BYTES {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", path_cap_detail(), "");
-    }
-    if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            "object path uses the reserved '@' namespace".into(),
-            "",
-        );
-    }
-    let (obj, rest) = match path.rsplit_once(':') {
-        Some(x) => x,
-        None => {
+    let (obj, rest) = match (act_shape(&path), path.rsplit_once(':')) {
+        (ActShape::Invoke | ActShape::Property, Some(x)) => x,
+        _ => {
             // No `:verb` → the bare object path is the data plane (the noun;
             // ADR-0023). With accessor dispatch (ADR-0031) a CRUD request may be
             // mediated by a defined accessor verb; otherwise GET reads the object's
@@ -181,16 +386,27 @@ async fn handle_v1_inner(
             if method == Method::OPTIONS {
                 return options_data_plane(&state, &path);
             }
+            // An event stream sets its own caching fields.
+            let wants_sse = method == Method::GET && wants_event_stream(&headers) && state.events_enabled;
+            if method == Method::GET && !wants_sse {
+                *object_read = Some(false);
+            }
             let (principal, deleg) = match authenticate_request(&state, &headers).await {
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
+            if let Some(signed_in) = object_read {
+                *signed_in = principal.subject.is_some();
+            }
             // ADR-0100 C.8 (D8 (iii)): the data plane's own deciding
             // resolution.
             telemetry::decide_graft(
                 headers.get("traceparent").and_then(|v| v.to_str().ok()),
                 !principal.is_anonymous(),
             );
+            // Below a secrets mount path the path alone refuses a write, so no other reading of the body answers
+            // first (restactd#2531).
+            let below_mount = crate::secrets::is_below_mount_path(&state, &path);
             // A JSON body that repeats a member name is refused after authentication
             // (an anonymous mutation is a 401 first, body unparsed) and before any
             // authority or lookup decision.
@@ -198,30 +414,24 @@ async fn handle_v1_inner(
                 if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                     return resp;
                 }
-                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path) {
+                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path).filter(|_| !below_mount)
+                {
                     return resp;
                 }
             }
             // Classified up front (before the sub-token gate below needs
-            // them) so the v1 confinement amendment can refuse SSE/`?meta=`
+            // them) so ADR-0092 D4 can refuse SSE/`?meta=`
             // reads STRUCTURALLY rather than relying on the branches further
             // down to individually remember to check `sub_scope`.
-            let wants_sse =
-                method == Method::GET && wants_event_stream(&headers) && state.events_enabled;
             let wants_meta_facet = method == Method::GET && params.contains_key("meta");
-            // ADR-0092 D4 (v1-amended): a path-scoped sub-token's ENTIRE
+            // ADR-0092 D4: a path-scoped sub-token's ENTIRE
             // authority is a direct GET/HEAD read of the stored
             // representation of an in-scope object — checked before anything
             // else can run. See `sub_tokens`'s module doc for the full
             // enforcement-scope rationale.
-            if let Some(resp) = sub_tokens::enforce_object_scope(
-                &principal,
-                &method,
-                &path,
-                wants_sse,
-                wants_meta_facet,
-                &path,
-            ) {
+            if let Some(resp) =
+                sub_tokens::enforce_object_scope(&principal, &method, &path, wants_sse, wants_meta_facet, &path)
+            {
                 return resp;
             }
             // ADR-0109 D5: a read-only grant admits only `GET`/`HEAD` here, decided
@@ -241,6 +451,33 @@ async fn handle_v1_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
+            // ADR-0187: the request's own write is outside the scope. Decided from the path alone, after the gates above
+            // and before any stored state is read, so an existing, an absent and an unreadable object answer alike,
+            // and whether or not an accessor would then have served the request.
+            if let Some(ws) =
+                write_scope.as_deref().filter(|_| matches!(method, Method::PUT | Method::PATCH | Method::DELETE))
+            {
+                if let Some(resp) = crate::write_scope::refuse_own_write(ws, &path) {
+                    access_log(method.as_str(), &format!("/act/{path}"), principal.label(), resp.status());
+                    return resp;
+                }
+            }
+            let mut query = ParsedQuery::parse(raw_query.as_deref().unwrap_or(""));
+            // Only a DELETE takes `_cascade`; it leaves the query here, so no accessor sees it (ADR-0219).
+            let cascade_param = match method {
+                Method::DELETE => query.take_refuse_cascade(),
+                _ => Ok(false),
+            };
+            let query = Arc::new(query);
+            // The facet the meta branch below serves, so a repeated `meta` is judged by that value.
+            let facet = params.get("meta").filter(|_| method == Method::GET);
+            let bad_cascade = cascade_param.as_ref().err().cloned();
+            if let Some(r) = bad_cascade.or_else(|| object_query_refusal(wants_sse, facet.map(String::as_str), &query))
+            {
+                let resp = http_util::query_param_problem(&path, &r);
+                access_log(method.as_str(), &format!("/act/{path}"), principal.label(), resp.status());
+                return resp;
+            }
             // Event subscription (ADR-0039): a GET on the bare object path with
             // `Accept: text/event-stream` tails that topic's events over SSE
             // instead of returning the JSON representation — content negotiation
@@ -256,17 +493,21 @@ async fn handle_v1_inner(
                 // value (or absence) keeps today's exact-topic-only behavior —
                 // byte-identical for a client that never sends the parameter.
                 let subtree_scope = params.get("scope").map(String::as_str) == Some("subtree");
-                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers), is_head).await;
-                access_log(
-                    "GET-SSE",
-                    &format!("/v1/{path}"),
-                    principal.label(),
-                    resp.status(),
-                );
+                let resp = sse_subscribe(
+                    &state,
+                    &path,
+                    &principal,
+                    last_id,
+                    subtree_scope,
+                    Preconditions::any_header(&headers),
+                    is_head,
+                )
+                .await;
+                access_log("GET-SSE", &format!("/act/{path}"), principal.label(), resp.status());
                 return resp;
             }
             let who = principal.label().to_string();
-            // Object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>` reads
+            // Object metadata channel (ADR-0031): `GET /act/<obj>?meta=<facet>` reads
             // object-level info kept OUT of the representation (today `?meta=policy`,
             // the manage-gated `$policy` read-back). Checked before accessor dispatch
             // so a deployed `:get` accessor can't shadow it, and so it never collides
@@ -277,33 +518,35 @@ async fn handle_v1_inner(
                     let (p2, facet2) = (path.clone(), facet.clone());
                     // `?meta=policy&raw=1` returns the STORED policy (ADR-0034);
                     // default returns the effective (defaults-filled) policy.
-                    let raw = params
-                        .get("raw")
-                        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-                        .unwrap_or(false);
+                    let raw = params.get("raw").map(|v| matches!(v.as_str(), "1" | "true" | "yes")).unwrap_or(false);
                     let pre = Preconditions::from_headers_deferred(&headers);
+                    let may_change = facet == "access"
+                        && access_bound_admits_change(&state, &principal, &deleg, write_scope.as_deref(), &path);
                     // ADR-0175: the permit is taken before the hop; `run_blocking_read` carries the span.
                     let permit = match state.acquire_read(&principal, &path).await {
                         Ok(p) => p,
                         Err(resp) => {
-                            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                            access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                             return resp;
                         }
                     };
-                    let resp = invoke::run_blocking_read(permit, move || meta_op(&st, &p2, &facet2, &principal, raw))
+                    let resp = invoke::run_blocking_read(permit, move || {
+                        meta_op(&st, &p2, &facet2, &principal, raw, may_change)
+                    })
                     .await
                     .unwrap_or_else(|j| {
                         problem(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "internal",
-                            format!("meta task failed: {j}"),
+                            crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "meta", path, j)
+                                .to_string(),
                             &path,
                         )
                     });
-                    // The facet has no entity-tag, so a tag list never matches and `*`
-                    // sees it exist. Evaluated only on a served facet: the manage / read
-                    // gate inside `meta_op` has already answered anyone it refuses.
-                    let resp = if resp.status() == StatusCode::OK {
+                    // The other facets have no entity-tag, so a tag list never matches and `*` sees
+                    // them exist; a refused caller was already answered inside `meta_op`. `access` is
+                    // no-store and takes no precondition (ADR-0201 D4).
+                    let resp = if resp.status() == StatusCode::OK && facet != "access" {
                         match pre.evaluate_read(None) {
                             Ok(()) => resp,
                             Err(preconditions::ReadPrecondition::Invalid(m)) => {
@@ -312,15 +555,17 @@ async fn handle_v1_inner(
                             Err(preconditions::ReadPrecondition::Failed) => problem(
                                 StatusCode::PRECONDITION_FAILED,
                                 "precondition-failed",
-                                format!("If-Match did not match ?meta={facet} of /v1/{path}"),
+                                format!("If-Match did not match ?meta={facet} of /act/{path}"),
                                 &path,
                             ),
-                            Err(preconditions::ReadPrecondition::NotModified) => empty_response(StatusCode::NOT_MODIFIED),
+                            Err(preconditions::ReadPrecondition::NotModified) => {
+                                empty_response(StatusCode::NOT_MODIFIED)
+                            }
                         }
                     } else {
                         resp
                     };
-                    access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                    access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                     return resp;
                 }
             }
@@ -331,7 +576,7 @@ async fn handle_v1_inner(
             // policy governs (the object-level override). Dispatch fires only when an
             // accessor is actually deployed, so default deployments are unchanged.
             //
-            // NEVER for a sub-scoped principal (v1 amendment): dispatching to an
+            // NEVER for a sub-scoped principal (ADR-0092 D4): dispatching to an
             // accessor is VERB invocation, which is refused for a sub-token
             // unconditionally — an in-scope GET always falls through to the raw
             // stored-representation read below instead.
@@ -340,7 +585,13 @@ async fn handle_v1_inner(
             // guest holds a slot's value and the visible surface is the native one,
             // so an accessor deployed at the slot pattern or at an ancestor is not
             // consulted and the data plane serves the request.
-            if state.accessor_dispatch && principal.sub_scope.is_none() && !crate::secrets::is_mount_path(&state, &path) {
+            // Nor may an accessor receive a body sent below a slot.
+            let unwritable = below_mount && matches!(method, Method::PUT | Method::PATCH | Method::POST);
+            if state.accessor_dispatch
+                && principal.sub_scope.is_none()
+                && !crate::secrets::is_mount_path(&state, &path)
+                && !unwritable
+            {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
                     // DEPLOYED (ancestry walk) handles the request (ADR-0031/ADR-0037).
@@ -348,19 +599,29 @@ async fn handle_v1_inner(
                     // (collection enumeration); PATCH prefers `:set` (partial/property
                     // write) then `:update` (full replace — back-compat). All candidates
                     // for a method share `kind`, so the response handling is uniform.
-                    let resolved = candidates.iter().find_map(|name| {
+                    let note = invoke::lookup_note(&state);
+                    let resolved = candidates.iter().enumerate().find_map(|(i, name)| {
                         let route = format!("{path}:{name}");
-                        state.exec.resolve_kind(&route).map(|_| route)
+                        state.exec.resolve_kind(&route).map(|_| (i, route))
                     });
-                    if let Some(route) = resolved {
+                    #[cfg(test)]
+                    crate::tests::lookup_during_reset_tests::looked_up(&path);
+                    // A candidate passed over is a miss too.
+                    if resolved.as_ref().is_none_or(|(i, _)| *i > 0) {
+                        if let Some(resp) = invoke::miss_response(&state, note, &path) {
+                            access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
+                            return resp;
+                        }
+                    }
+                    if let Some((_, route)) = resolved {
                         // A write an accessor serves can't honour a precondition (the
                         // accessor, not the host, decides what is stored), and a request
                         // that carries one must not be run as if it were unconditional:
                         // refuse it before the accessor runs. No store is read, so every
                         // backend and both executors agree.
                         if kind == VerbKind::Action && Preconditions::any_header(&headers) {
-                            let resp = precondition_refused(&format!("/v1/{path}"), &route);
-                            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                            let resp = precondition_refused(&format!("/act/{path}"), &route);
+                            access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                             return resp;
                         }
                         let resp = match kind {
@@ -368,7 +629,7 @@ async fn handle_v1_inner(
                                 // Mirror the verb GET input rule: the body, or `?input=`, never both.
                                 if params.contains_key("input") && !body.is_empty() {
                                     let resp = both_inputs_refused(&route);
-                                    access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                                    access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                                     return resp;
                                 }
                                 let input = match params.get("input") {
@@ -377,30 +638,89 @@ async fn handle_v1_inner(
                                 };
                                 let pre = Preconditions::from_headers_deferred(&headers);
                                 // An HTTP accessor sees the request's own method and answers with its own response (ADR-0161 D15).
-                                if invoke::is_http_route(&state, &route) {
-                                    invoke::invoke_http_function(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
-                                } else {
-                                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0))
+                                match invoke::is_http_route(&state, &route) {
+                                    Err(e) => http_util::invoke_error_to_problem(&route, e),
+                                    Ok(true) => {
+                                        invoke::invoke_http_function(
+                                            &state,
+                                            &route,
+                                            crate::http_verb::frame::HttpEntry::accessor(method.as_str())
+                                                .with_query(query.clone()),
+                                            principal,
+                                            input,
+                                            pre,
+                                            collect_request_headers(&headers, &deleg),
+                                            deleg.clone(),
+                                            write_scope.clone(),
+                                            deadline.map(|d| d.0),
+                                        )
                                         .await
+                                    }
+                                    Ok(false) => {
+                                        invoke_op(
+                                            &state,
+                                            &route,
+                                            VerbKind::Function,
+                                            principal,
+                                            input,
+                                            pre,
+                                            collect_request_headers(&headers, &deleg),
+                                            deleg.clone(),
+                                            write_scope.clone(),
+                                            deadline.map(|d| d.0),
+                                            query.clone(),
+                                            true,
+                                        )
+                                        .await
+                                    }
                                 }
                             }
                             VerbKind::Action => {
                                 let idem = match invoke::idempotency_key(&headers, &route) {
                                     Ok(k) => k,
                                     Err(resp) => {
-                                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                                        access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                                         return *resp;
                                     }
                                 };
-                                if invoke::is_http_route(&state, &route) {
-                                    invoke::invoke_http_action(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
-                                } else {
-                                    invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
+                                match invoke::is_http_route(&state, &route) {
+                                    Err(e) => http_util::invoke_error_to_problem(&route, e),
+                                    Ok(true) => {
+                                        invoke::invoke_http_action(
+                                            &state,
+                                            &route,
+                                            crate::http_verb::frame::HttpEntry::accessor(method.as_str())
+                                                .with_query(query.clone()),
+                                            principal,
+                                            idem,
+                                            body,
+                                            collect_request_headers(&headers, &deleg),
+                                            deleg.clone(),
+                                            write_scope.clone(),
+                                            deadline.map(|d| d.0),
+                                        )
+                                        .await
+                                    }
+                                    Ok(false) => {
+                                        invoke_action(
+                                            &state,
+                                            &route,
+                                            principal,
+                                            idem,
+                                            body,
+                                            collect_request_headers(&headers, &deleg),
+                                            deleg.clone(),
+                                            write_scope.clone(),
+                                            deadline.map(|d| d.0),
+                                            query.clone(),
+                                        )
+                                        .await
+                                    }
                                 }
                             }
                         };
                         let resp = accessor_undeployed_to_not_found(resp, &route);
-                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                        access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                         // Returning HERE (an accessor served the CRUD request) means the
                         // data-plane mutation path (`data_plane_op` below, which fires
                         // `publish_write_event`/`fire_write_hook`/`on_object_delete`) is bypassed, so the HTTP
@@ -425,22 +745,31 @@ async fn handle_v1_inner(
             // malformed value is carried down and refused with a 400 only after
             // the caller's authority is established (RFC 9110 13.2.1), so a
             // caller without authority gets the 403/404 it would get anyway.
+            let refuse_cascade = cascade_param.unwrap_or(false);
             let pre = if matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE) {
-                Preconditions::from_headers_deferred(&headers)
+                let mut pre = Preconditions::from_headers_deferred(&headers);
+                pre.refuse_cascade = refuse_cascade;
+                // These take no parameter at all. Carried with the headers, so the refusal waits for the
+                // caller's authority and a hidden object answers as an absent one (ADR-0216).
+                if let Some(r) = builtin_refusal(&[], "an object takes no query parameters", &query) {
+                    pre.invalid = Some(r.detail);
+                    pre.refused_parameter = Some(r.parameter);
+                }
+                pre
             } else {
                 Preconditions::default()
             };
             // A repeated Content-Type is read first-wins by `HeaderMap::get`, so a filter
             // keyed on the last or joined value would see a different type than the host
             // acts on (#660). Refuse it here, after the same auth/M3/accessor steps.
-            if method == Method::PUT && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
+            if method == Method::PUT && !below_mount && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
                 let resp = problem(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "invalid-input",
                     "the request carries more than one Content-Type; send exactly one".into(),
                     &path,
                 );
-                access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
                 return resp;
             }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
@@ -449,7 +778,7 @@ async fn handle_v1_inner(
             let slot = match state.principal_inflight.try_acquire(&state, &principal, &path) {
                 Ok(s) => s,
                 Err(r) => {
-                    access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
+                    access_log(method.as_str(), &format!("/act/{path}"), &who, r.status());
                     return r;
                 }
             };
@@ -467,22 +796,15 @@ async fn handle_v1_inner(
                 problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    format!("data-plane task failed: {j}"),
+                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "data-plane", path, j)
+                        .to_string(),
                     &path,
                 )
             });
-            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+            access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
             return resp;
         }
     };
-    if obj.contains(':') {
-        return problem(
-            StatusCode::NOT_IMPLEMENTED,
-            "unsupported-feature",
-            "nested verb-property addressing is not yet supported".into(),
-            &path,
-        );
-    }
     let (verb, property) = match rest.split_once('/') {
         Some((v, p)) => (v, Some(p.to_string())),
         None => (rest, None),
@@ -499,10 +821,60 @@ async fn handle_v1_inner(
     };
     // ADR-0100 C.8 (D8 (iii)): the verb/management arm's own deciding
     // resolution.
-    telemetry::decide_graft(
-        headers.get("traceparent").and_then(|v| v.to_str().ok()),
-        !principal.is_anonymous(),
-    );
+    telemetry::decide_graft(headers.get("traceparent").and_then(|v| v.to_str().ok()), !principal.is_anonymous());
+    // ADR-0087: the mount's `seal` is answered apart, ahead of everything that reads a body as a verb's input.
+    if property.is_none() && verb == "seal" && crate::secrets::is_mount_path(&state, obj) {
+        let request = crate::server::seal::SealRequest {
+            method: &method,
+            object_path: obj,
+            route: &route,
+            principal,
+            delegated: deleg.is_some(),
+            params: &params,
+            headers: &headers,
+            deadline: deadline.map(|d| d.0),
+            write_scope: write_scope.as_deref(),
+        };
+        return crate::server::seal::answer(&state, request, body).await;
+    }
+    // ADR-0052: a write at a native verb's route, or one that would override it, is refused here, before the
+    // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota. It reads the
+    // store only for a `props` write that may open a closed rule under a reserved name. An anonymous caller on an
+    // authenticated host is 401 first, as everywhere.
+    if let Some(prop) = property.as_deref() {
+        if let Some(resp) =
+            management::native_property_refusal(&state, &principal, deleg.is_some(), &route, prop, &method)
+        {
+            // The sub-token and delegation refusals below decide on the credential alone and keep their codes.
+            if let Some(r) = deny_anonymous_mutation(&state, &principal, &method)
+                .or_else(|| sub_tokens::deny_unscoped(&principal, &route))
+                .or_else(|| delegation::deny_change(&deleg, &method, &route))
+            {
+                return r;
+            }
+            // A write that only opens the closed rules of a reserved-name verb the caller can remove goes on.
+            let opens = prop == "props"
+                && method == Method::PUT
+                && management::may_open_under_reserved_name(&state, &route)
+                && {
+                    // ADR-0175: the permit is taken before the hop.
+                    let permit = match state.acquire_read(&principal, &route).await {
+                        Ok(p) => p,
+                        Err(resp) => return resp,
+                    };
+                    let (st, who, at, sent) = (state.clone(), principal.clone(), route.clone(), body.clone());
+                    let delegated = deleg.is_some();
+                    invoke::run_blocking_read(permit, move || {
+                        management::opens_reserved_verb(&st, &who, delegated, &at, &sent)
+                    })
+                    .await
+                    .unwrap_or(false)
+                };
+            if !opens {
+                return resp;
+            }
+        }
+    }
     // A JSON body that repeats a member name is refused after authentication (an
     // anonymous mutation is a 401 first, body unparsed) and before any authority or
     // lookup decision.
@@ -521,7 +893,7 @@ async fn handle_v1_inner(
             return resp;
         }
     }
-    // ADR-0092 D4 (v1-amended): a path-scoped sub-token has NO authority on
+    // ADR-0092 D4: a path-scoped sub-token has NO authority on
     // this arm at all — verb invocation (function via GET or action via
     // POST) and every management-plane property read/write
     // (`:verb/code|policy|props|history`) are refused unconditionally,
@@ -540,10 +912,19 @@ async fn handle_v1_inner(
     if let Some(resp) = delegation::deny_change(&deleg, &method, &route) {
         return resp;
     }
+    // The name is reserved and this is not the mount: no input is read and nothing is stored, only the
+    // access log's line is written (ADR-0087).
+    if property.is_none() && registry::is_reserved_name(state.secrets_mount.is_some(), verb) {
+        let resp = problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), &route);
+        log_invocation_access(method.as_str(), &route, principal.label(), resp.status());
+        return resp;
+    }
 
     // The 405 sites below (a wrong-method invocation, a method the property does
     // not support) all get the OPTIONS method set as `Allow`.
     let allow_prop = property.clone();
+    // The query is decoded once. A property route reads it only to refuse it.
+    let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
     let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
@@ -553,23 +934,18 @@ async fn handle_v1_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
-            // `PUT :verb/code` takes no query parameter, so any is unknown.
-            if prop == "code" && method == Method::PUT {
-                if let Some(name) = params.keys().min() {
-                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
-                }
+            // No property defines a parameter. Ignored, `_cascade` would let a DELETE of the code remove a verb for a
+            // client that asked to keep it (ADR-0219).
+            if let Some(r) = property_refusal(&query) {
+                let r = if prop == "code" && method == Method::PUT { r.escaped() } else { r };
+                return http_util::query_param_problem(&route, &r);
             }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
             // async runtime thread like the data plane / invoke handlers (perf-F5).
             let st = state.clone();
-            let (r2, pr, h2, m2, dg) = (
-                route.clone(),
-                principal.clone(),
-                headers.clone(),
-                method.clone(),
-                deleg.clone(),
-            );
+            let (r2, pr, h2, m2, dg) =
+                (route.clone(), principal.clone(), headers.clone(), method.clone(), deleg.clone());
             // ADR-0100 D4 "the one non-obvious wiring step" (see `invoke.rs`'s
             // `run_wasm_blocking` doc comment): carry both the span and the dispatch
             // across the thread hop, or `object_binding_gate`'s `restact.policy` span
@@ -580,7 +956,7 @@ async fn handle_v1_inner(
             // restact#491 / ADR-0123: the three writes that re-validate a source verb hold an
             // in-flight wasm permit like an invocation. It is taken HERE, before the blocking
             // task takes the per-verb lock, so the order (permit, then lock) matches
-            // `POST /v1/modules`; a bounded wait, then 503 + Retry-After.
+            // `POST /act/modules`; a bounded wait, then 503 + Retry-After.
             let validates = matches!(
                 (prop.as_str(), &method),
                 ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST)
@@ -600,7 +976,10 @@ async fn handle_v1_inner(
                 crate::compile_cache::ChargeHandle::new(move |fuel| exec.quota_debit(&tenant, fuel))
             };
             let planned = if validates {
-                management::plan_property_write(&state, &route, &prop, &method, &principal, &deleg, &headers, &body, deadline, &charge).await
+                management::plan_property_write(
+                    &state, &route, &prop, &method, &principal, &deleg, &headers, &body, deadline, &charge,
+                )
+                .await
             } else {
                 None
             };
@@ -628,7 +1007,9 @@ async fn handle_v1_inner(
                 charge.mark_inline();
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
-                    property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body, planned)
+                    crate::wasm_exec::on_blocking_pool(|| {
+                        property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body, planned)
+                    })
                 })
             };
             let joined = match (permit, read_permit) {
@@ -636,18 +1017,24 @@ async fn handle_v1_inner(
                 (None, Some(rp)) => invoke::run_blocking_read(rp, run).await,
                 (None, None) => tokio::task::spawn_blocking(run).await,
             };
-            joined
-                .unwrap_or_else(|j| {
-                    problem(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal",
-                        format!("management task failed: {j}"),
-                        &route,
-                    )
-                })
+            joined.unwrap_or_else(|j| {
+                problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "management", route, j)
+                        .to_string(),
+                    &route,
+                )
+            })
         }
         None => match method {
             Method::GET => {
+                // `access_token` and a `_` name are refused whatever the verb is, so before it resolves.
+                if let Some(r) = crate::query_params::request_only_refusal(&query) {
+                    let resp = http_util::query_param_problem(&route, &r);
+                    log_invocation_access("GET", &route, principal.label(), resp.status());
+                    return resp;
+                }
                 // A function reads its input from the request body, but a browser
                 // cannot attach a body to a GET (the Fetch standard forbids it).
                 // The query `?input=…` carries it instead — and, being part of the
@@ -669,26 +1056,82 @@ async fn handle_v1_inner(
                 // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
-                let resp = if invoke::is_http_route(&state, &route) {
-                    invoke::invoke_http_function(&state, &route, invoke::route_entry(&state, "GET", &headers), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
+                let http = match invoke::is_http_route(&state, &route) {
+                    Ok(http) => http,
+                    Err(e) => {
+                        let resp = http_util::invoke_error_to_problem(&route, e);
+                        log_invocation_access("GET", &route, &who, resp.status());
+                        return resp;
+                    }
+                };
+                #[cfg(test)]
+                crate::tests::lookup_during_reset_tests::looked_up(&route);
+                let resp = if http {
+                    invoke::invoke_http_function(
+                        &state,
+                        &route,
+                        invoke::route_entry(&state, "GET", &uri, &headers).with_query(query.clone()),
+                        principal,
+                        input,
+                        pre,
+                        collect_request_headers(&headers, &deleg),
+                        deleg.clone(),
+                        write_scope.clone(),
+                        deadline.map(|d| d.0),
+                    )
+                    .await
                 } else {
-                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
+                    invoke_op(
+                        &state,
+                        &route,
+                        VerbKind::Function,
+                        principal,
+                        input,
+                        pre,
+                        collect_request_headers(&headers, &deleg),
+                        deleg.clone(),
+                        write_scope.clone(),
+                        deadline.map(|d| d.0),
+                        query.clone(),
+                        false,
+                    )
+                    .await
                 };
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
             }
             Method::POST => {
+                if let Some(r) = crate::query_params::request_only_refusal(&query) {
+                    let resp = http_util::query_param_problem(&route, &r);
+                    log_invocation_access("POST", &route, principal.label(), resp.status());
+                    return resp;
+                }
                 // An action's writes are buffered and committed by the verb, not
                 // checked against a stored tag, so a precondition on it can't be
                 // honoured: refuse it rather than run the action unconditionally.
-                if Preconditions::any_header(&headers)
-                    && state.exec.resolve_kind(&route) == Some(VerbKind::Action)
-                {
-                    return precondition_refused(&format!("/v1/{route}"), &route);
+                if Preconditions::any_header(&headers) {
+                    let note = invoke::lookup_note(&state);
+                    match state.exec.resolve_kind(&route) {
+                        Some(VerbKind::Action) => return precondition_refused(&format!("/act/{route}"), &route),
+                        Some(VerbKind::Function) => {}
+                        None => {
+                            if let Some(resp) = invoke::miss_response(&state, note, &route) {
+                                log_invocation_access("POST", &route, principal.label(), resp.status());
+                                return resp;
+                            }
+                        }
+                    }
                 }
                 // The cap is a validity check on the header, so it holds in async mode too.
                 // A verify-gated route ignores the header (draft, "Idempotency-Key"), so a malformed one is no refusal.
-                let ignore_key = invoke::verify_gate(&state, &route).is_some();
+                let ignore_key = match invoke::verify_gate(&state, &route) {
+                    Ok(gate) => gate.is_some(),
+                    Err(e) => {
+                        let resp = http_util::invoke_error_to_problem(&route, e);
+                        log_invocation_access("POST", &route, principal.label(), resp.status());
+                        return resp;
+                    }
+                };
                 let idem = match invoke::idempotency_key(&headers, &route) {
                     _ if ignore_key => None,
                     Ok(k) => k,
@@ -698,11 +1141,33 @@ async fn handle_v1_inner(
                     }
                 };
                 // An HTTP verb answers with its own response, so `Prefer: respond-async` is ignored (ADR-0161 D14).
-                if invoke::is_http_route(&state, &route) {
+                let http = match invoke::is_http_route(&state, &route) {
+                    Ok(http) => http,
+                    Err(e) => {
+                        let resp = http_util::invoke_error_to_problem(&route, e);
+                        log_invocation_access("POST", &route, principal.label(), resp.status());
+                        return resp;
+                    }
+                };
+                #[cfg(test)]
+                crate::tests::lookup_during_reset_tests::looked_up(&route);
+                if http {
                     let who = principal.label().to_string();
-                    let resp = invoke::invoke_http_action(&state, &route, invoke::route_entry(&state, "POST", &headers), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await;
+                    let resp = invoke::invoke_http_action(
+                        &state,
+                        &route,
+                        invoke::route_entry(&state, "POST", &uri, &headers).with_query(query.clone()),
+                        principal,
+                        idem,
+                        body,
+                        collect_request_headers(&headers, &deleg),
+                        deleg.clone(),
+                        write_scope.clone(),
+                        deadline.map(|d| d.0),
+                    )
+                    .await;
                     log_invocation_access("POST", &route, &who, resp.status());
-                    return resp;
+                    return with_allow_on_405(&state, &route, None, resp);
                 }
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers
@@ -722,14 +1187,51 @@ async fn handle_v1_inner(
                     // carrying the RESPONSE the caller received (202, or a
                     // quota/saturation refusal), same as a synchronous call.
                     let who = principal.label().to_string();
-                    let resp = start_async(&state, &route, principal, body, deleg.as_ref().map(|d| d.actor.clone()), idem).await;
+                    let resp = start_async(
+                        &state,
+                        &route,
+                        principal,
+                        body,
+                        deleg.clone(),
+                        write_scope.clone(),
+                        idem,
+                        query.clone(),
+                    )
+                    .await;
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
                 let who = principal.label().to_string();
-                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await;
+                let resp = invoke_action(
+                    &state,
+                    &route,
+                    principal,
+                    idem,
+                    body,
+                    collect_request_headers(&headers, &deleg),
+                    deleg.clone(),
+                    write_scope.clone(),
+                    deadline.map(|d| d.0),
+                    query.clone(),
+                )
+                .await;
                 log_invocation_access("POST", &route, &who, resp.status());
                 resp
+            }
+            // The status is the one every method gets here; the detail says nothing of the verb.
+            Method::PUT => {
+                let note = invoke::lookup_note(&state);
+                let (status, code) = match state.exec.resolve_kind(&route) {
+                    Some(_) => (StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed"),
+                    None => match invoke::miss_response(&state, note, &route) {
+                        Some(resp) => return resp,
+                        None => (StatusCode::NOT_FOUND, "not-found"),
+                    },
+                };
+                let detail =
+                    "PUT on a verb's address does nothing: create a verb with POST /act/modules, and edit the \
+                              code of one with PUT on its /code";
+                problem(status, code, detail.into(), &route)
             }
             _ => problem(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -783,9 +1285,7 @@ pub(crate) fn collect_request_headers(
         // bearer to replay, so `Authorization` is withheld from the request
         // context (a native verb's `NativeCtx::header` reads only this).
         .filter(|(k, _)| deleg.is_none() || !delegation::withheld_header(k.as_str()))
-        .filter_map(|(k, v)| {
-            v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
-        })
+        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.to_string())))
         .collect()
 }
 
@@ -849,7 +1349,10 @@ mod accessor_undeployed_tests {
     async fn a_deployed_accessors_own_not_found_is_untouched_byte_for_byte() {
         for body in [
             // Its own `not-found`, and a body that merely mentions the absent-route code.
-            http_util::invoke_error_to_problem("r", wasm_exec::InvokeError::Guest { code: "not-found".into(), message: "mine".into() }),
+            http_util::invoke_error_to_problem(
+                "r",
+                wasm_exec::InvokeError::Guest { code: "not-found".into(), message: "mine".into() },
+            ),
             http_util::problem(StatusCode::NOT_FOUND, "not-found", "restact_code verb-not-deployed".into(), "r"),
         ] {
             // Rebuild from the original parts so the response extensions (the marker) survive.
@@ -878,5 +1381,38 @@ mod accessor_undeployed_tests {
         let src = include_str!("dispatch.rs");
         // Two occurrences: the call site, and this literal.
         assert_eq!(src.matches("let resp = accessor_undeployed_to_not_found(resp, &route);").count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod shared_cache_tests {
+    use axum::http::{header::CACHE_CONTROL, HeaderValue};
+    use axum::response::Response;
+
+    fn after(values: &[&'static str]) -> Vec<String> {
+        let mut resp = Response::new(axum::body::Body::empty());
+        for v in values {
+            resp.headers_mut().append(CACHE_CONTROL, HeaderValue::from_static(v));
+        }
+        super::keep_from_shared_caches(&mut resp);
+        resp.headers().get_all(CACHE_CONTROL).iter().map(|v| v.to_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn what_a_shared_cache_may_keep_is_replaced() {
+        for values in
+            [&[][..], &["public"][..], &["public, max-age=60"][..], &["max-age=60"][..], &["public", "max-age=1"][..]]
+        {
+            assert_eq!(after(values), ["private, no-cache"], "{values:?}");
+        }
+    }
+
+    #[test]
+    fn private_and_no_store_are_left_alone() {
+        for values in
+            [&["private"][..], &["no-store"][..], &["Private, max-age=60"][..], &["max-age=0", "no-store"][..]]
+        {
+            assert_eq!(after(values), values, "{values:?}");
+        }
     }
 }

@@ -6,18 +6,59 @@
 //! backward-compat the serde derives provide is preserved). Result ordering matches
 //! the other stores (`ORDER BY` the key) so the rebuilt registry is deterministic.
 
-use std::collections::BTreeMap;
 use crate::store::AttrsExt;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::store::{
-    page_from_sorted, sha256_hex, Cursor, DeploymentRecord, GrantActor, GrantRecord, Query,
-    Probe, QueryRow, RegistrationRecord, Store,
+    deadline_check, page_from_sorted, prefix_upper_bound, row_parsed_size, sha256_hex, sort_value, Cursor,
+    DeclaredName, DeploymentRecord, GrantActor, GrantRecord, PageKey, Probe, Query, QueryRow, RegistrationRecord,
+    Store, StoredDeclarations, UnknownKind, ORDER_KEY_PREFIX_BYTES,
 };
+use futures_util::TryStreamExt;
+use sqlx::Row;
 
 use super::{to_io, PgBackend};
+
+/// The most records one declaration read holds at once. A row of [`DECLARATIONS_SQL`] is at most about
+/// 100 KB (256 names of 256 bytes).
+const DECLARATION_BATCH: usize = 64;
+
+/// The members of a record a declaration read needs, as one [`DeclarationRow`]. `jsonb_to_record`
+/// decompresses the record once, and a `strict` path raises on a declaration without the member it names.
+const DECLARATIONS_SQL: &str = "SELECT jsonb_build_object(
+    'route', r.route,
+    'owner', r.owner,
+    'read', r.read,
+    'names', jsonb_path_query_array(r.data_properties, 'strict $[*].name'),
+    'scopes', jsonb_path_query_array(r.data_properties, 'strict $[*].scope'))
+    FROM deployments AS t,
+    LATERAL jsonb_to_record(t.record) AS r(route jsonb, owner jsonb, read jsonb, data_properties jsonb)
+    WHERE t.route = ANY($1)";
+
+/// Every member is required, so a row that lacks one is an error and never reads as declaring nothing.
+#[derive(serde::Deserialize)]
+struct DeclarationRow {
+    route: String,
+    owner: String,
+    #[serde(deserialize_with = "crate::store::de_string_or_vec")]
+    read: Vec<String>,
+    names: Vec<String>,
+    scopes: Vec<String>,
+}
+
+/// A record of another shape than the declaration read expects is the error any unreadable record is; a
+/// data exception (SQLSTATE class 22) is how the query says so.
+fn map_declaration_query_err(e: sqlx::Error) -> io::Error {
+    match &e {
+        sqlx::Error::Database(db) if db.code().is_some_and(|c| c.starts_with("22")) => {
+            io::Error::other("invalid deployments record (schema mismatch)")
+        }
+        _ => to_io(e),
+    }
+}
 
 /// ADR-0100 D10: `deployments()`/
 /// `deployment()` deserialize a stored `jsonb` row via `serde_json::from_value`.
@@ -36,9 +77,7 @@ use super::{to_io, PgBackend};
 /// only, and never touches an actual `sqlx` query-execution error (the
 /// `.map_err(to_io)` calls around the `SELECT`s above are untouched).
 ///
-/// Kept as the two `deployments()`/`deployment()` call sites' OWN mapper,
-/// UNCHANGED (R2-m2 keeps its fixed "invalid deployments record" text
-/// exactly as is -- deployments really is the right noun there). See
+/// The reads of a whole record call it through [`map_deployment_row_err_naming`]. See
 /// [`map_stored_row_err`] for the sibling used by every OTHER
 /// `serde_json::from_value` call site in this file.
 fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
@@ -47,6 +86,18 @@ fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
     } else {
         to_io(e)
     }
+}
+
+/// [`map_deployment_row_err`] with the operator's next step, naming the record on the guest log when its kind is what
+/// was refused. Call it outside the store's future, so the line is logged on the caller's thread.
+fn map_deployment_row_err_naming(e: serde_json::Error, found: Option<UnknownKind>) -> io::Error {
+    io::Error::other(match UnknownKind::refusal(&e, || found) {
+        Some(detail) => format!(
+            "invalid deployments record: {detail}; set that record's kind to 'function' or 'action', or restore \
+             deployments from a backup"
+        ),
+        None => format!("{}; restore deployments from a backup", map_deployment_row_err(e)),
+    })
 }
 
 /// A database whose last migration predates `identity_mode` says to run a node once, not "relation does not exist".
@@ -142,22 +193,44 @@ pub(super) struct BuiltQuery {
     pub binds: Vec<BindValue>,
 }
 
-/// The exclusive upper end of the byte range holding every string that starts with `prefix`
-/// (ADR-0028 amendment L7): drop trailing U+10FFFF characters, then replace the last
-/// remaining char with the next Unicode scalar value (skipping the surrogate gap). `None`
-/// when the prefix is empty or nothing is left, meaning the range has no upper end.
-pub(super) fn prefix_upper_bound(prefix: &str) -> Option<String> {
-    let mut chars: Vec<char> = prefix.chars().collect();
-    while chars.last() == Some(&'\u{10FFFF}') {
-        chars.pop();
-    }
-    let last = chars.pop()?;
-    let next = match last as u32 {
-        0xD7FF => '\u{E000}',
-        n => char::from_u32(n + 1)?,
+/// The first statement of a load asks for this many records, and each later one for twice the one before.
+const FIRST_STATEMENT: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static STATEMENT_SIZES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many paths each load statement of this thread asked for, since the last call.
+#[cfg(test)]
+pub(crate) fn take_statement_sizes() -> Vec<usize> {
+    STATEMENT_SIZES.with(|s| s.take())
+}
+
+/// The records of `$1`, in its order; a path with no record has no row. Each record is looked up by key after
+/// the order is fixed, so no sort carries it.
+const LOAD_SQL: &str = "SELECT k.object_path, o.attrs FROM unnest($1::text[]) WITH ORDINALITY AS k(object_path, n) \
+    JOIN LATERAL (SELECT attrs FROM object_attrs a WHERE a.object_path = k.object_path OFFSET 0) o ON true ORDER BY k.n";
+
+/// One row of the property-order key statement. A string past the bound comes as its prefix and digest.
+fn page_key(row: &sqlx::postgres::PgRow) -> io::Result<PageKey> {
+    let path: String = row.try_get(0).map_err(to_io)?;
+    let rank: i32 = row.try_get(1).map_err(to_io)?;
+    let rank = u8::try_from(rank).map_err(io::Error::other)?;
+    let value = match rank {
+        1 => {
+            let head: String = row.try_get(2).map_err(to_io)?;
+            head[..head.floor_char_boundary(ORDER_KEY_PREFIX_BYTES)].to_string()
+        }
+        2 | 3 => {
+            let v: Option<serde_json::Value> = row.try_get(4).map_err(to_io)?;
+            sort_value(v.as_ref()).1
+        }
+        _ => String::new(),
     };
-    chars.push(next);
-    Some(chars.into_iter().collect())
+    let digest: Option<Vec<u8>> = row.try_get(3).map_err(to_io)?;
+    let digest = digest.map(<[u8; 32]>::try_from).transpose().map_err(|_| io::Error::other("sort key digest"))?;
+    Ok(PageKey { path, rank, value, digest })
 }
 
 /// Build the SQL for [`PgStore::query`]. Every comparison and ordering is BYTEWISE
@@ -165,6 +238,12 @@ pub(super) fn prefix_upper_bound(prefix: &str) -> Option<String> {
 /// the in-memory and filesystem stores produce and the prefix range is served by
 /// `object_attrs_path_pattern` even under a generic plan (restact#378).
 pub(super) fn build_query(q: &Query) -> BuiltQuery {
+    build_select(q, None)
+}
+
+/// [`build_query`], or with `keys_of` the statement of [`PgStore::page_keys`] for a page of that many rows
+/// (`q.limit` being what to fetch): the same rows in the same order, as keys instead of records.
+fn build_select(q: &Query, keys_of: Option<usize>) -> BuiltQuery {
     let mut binds: Vec<BindValue> = Vec::new();
     let ph = |binds: &mut Vec<BindValue>, v: BindValue| -> String {
         binds.push(v);
@@ -172,7 +251,8 @@ pub(super) fn build_query(q: &Query) -> BuiltQuery {
     };
     // The operator tokens are constants chosen by `q.descending`.
     let (lt, gt) = if q.descending { ("~>~", "~<~") } else { ("~<~", "~>~") };
-    let mut sql = String::from("SELECT object_path, attrs FROM object_attrs WHERE true");
+    // The clauses after `WHERE true`.
+    let mut sql = String::new();
     if !q.prefix.is_empty() {
         let lo = ph(&mut binds, BindValue::Text(q.prefix.clone()));
         sql.push_str(&format!(" AND object_path ~>=~ {lo}"));
@@ -211,8 +291,7 @@ pub(super) fn build_query(q: &Query) -> BuiltQuery {
         let parsed = serde_json::from_str::<serde_json::Value>(v)
             .ok()
             .and_then(|p| crate::canonical_json::normalize_value(p).ok())
-            .and_then(|p| crate::canonical_json::canonical_json(&p).ok())
-            .and_then(|b| String::from_utf8(b).ok());
+            .map(|p| crate::canonical_json::canonical_json(&p));
         match parsed {
             Some(pj) => {
                 let pp = ph(&mut binds, BindValue::Text(pj));
@@ -259,6 +338,25 @@ pub(super) fn build_query(q: &Query) -> BuiltQuery {
         let l = ph(&mut binds, BindValue::Int(q.limit as i64));
         sql.push_str(&format!(" LIMIT {l}"));
     }
+    let columns = match (keys_of, &ord_k) {
+        (None, _) => "object_path, attrs".to_string(),
+        (Some(_), None) => "object_path".to_string(),
+        (Some(_), Some((kj, _))) => format!(
+            "object_path, {rank} AS r, {txt} AS t, (CASE WHEN jsonb_typeof({kj}) IN ('number', 'boolean') THEN {kj} END) AS v"
+        ),
+    };
+    let mut sql = format!("SELECT {columns} FROM object_attrs WHERE true{sql}");
+    if let (Some(page), Some(_)) = (keys_of, &ord_k) {
+        // Cut after the sort and the limit. The whole string comes back for the page's last row only.
+        let max = ORDER_KEY_PREFIX_BYTES;
+        let last = ph(&mut binds, BindValue::Int(page as i64));
+        sql = format!(
+            "SELECT object_path, r, left(t, {max}), \
+             CASE WHEN octet_length(t) > {max} THEN sha256(convert_to(t, 'UTF8')) END, v, \
+             CASE WHEN n = {last} AND octet_length(t) > {max} THEN t END \
+             FROM (SELECT s.*, row_number() OVER () AS n FROM ({sql}) s) w ORDER BY n"
+        );
+    }
     BuiltQuery { sql, binds }
 }
 
@@ -297,6 +395,28 @@ pub(crate) const ROW_CHARGE_SQL: &str = "CASE WHEN jsonb_typeof(attrs->'$owner')
       AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$' \
      THEN (attrs->>'$blob-size')::bigint ELSE 0 END";
 
+/// Deletes one row and credits its owner. Both changes are CTEs because PostgreSQL locks a prepared statement's
+/// top-level table before those of its CTEs, and the row's table comes first in the reset's `TRUNCATE`.
+/// `ON CONFLICT` also reaches a counts row committed while the delete waited, which an `UPDATE` misses.
+/// `held` reads the tally from the locked row, since a plain read sees it as it was before the wait. The
+/// `INSERT` names `held` in its `WHERE` so that the read comes before the change.
+pub(super) fn delete_attrs_sql() -> String {
+    format!(
+        "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
+         RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
+                   ({ROW_CHARGE_SQL}) AS charge), \
+         held AS (SELECT n, bytes FROM object_counts WHERE owner = (SELECT owner FROM gone) FOR UPDATE), \
+         credit AS (INSERT INTO object_counts AS c (owner, n, bytes) \
+                    SELECT owner, 0, 0 FROM gone WHERE owner IS NOT NULL AND (SELECT count(*) FROM held) >= 0 \
+                    ON CONFLICT (owner) DO UPDATE SET n = GREATEST(c.n - 1, 0), \
+                           bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
+                    RETURNING (SELECT n FROM held) AS n, \
+                              (SELECT bytes FROM held) AS bytes, \
+                              (SELECT charge FROM gone) AS charge) \
+         SELECT n, bytes, charge FROM credit"
+    )
+}
+
 /// A `host_keys.key` value as 32 bytes (the table's CHECK already guarantees the length).
 fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
     let mut out = zeroize::Zeroizing::new([0u8; 32]);
@@ -308,6 +428,25 @@ fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
 }
 
 impl PgStore {
+    /// The routes a declaration read visits, listed from the route index alone.
+    fn declaration_routes(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        let mut routes = Vec::new();
+        if prefixes.is_empty() {
+            let pool = self.backend.pool();
+            routes = self.backend.block(async move {
+                sqlx::query_scalar::<_, String>("SELECT route FROM deployments ORDER BY route USING ~<~")
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)
+            })?;
+        }
+        for prefix in prefixes {
+            routes.extend(self.deployment_routes(prefix, None)?);
+        }
+        routes.retain(|r| keep(r));
+        Ok(routes)
+    }
+
     /// A `host_keys` row by name, `None` when absent.
     fn load_host_key(&self, name: &'static str) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
         let pool = self.backend.pool();
@@ -344,7 +483,11 @@ impl PgStore {
     }
 
     /// [`Self::from_backend_with_object_cap`] with the per-owner stored-bytes cap too.
-    pub(crate) fn from_backend_with_caps(backend: Arc<PgBackend>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Self {
+    pub(crate) fn from_backend_with_caps(
+        backend: Arc<PgBackend>,
+        object_cap: Option<u64>,
+        storage_cap: Option<u64>,
+    ) -> Self {
         Self {
             backend,
             object_cap,
@@ -366,7 +509,12 @@ impl PgStore {
     /// (each skipped when `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
     /// on each other in a cycle), and only then are the rows upserted. A refusal rolls back with
     /// nothing written.
-    fn write_rows(&self, writes: &[(String, crate::store::Attrs)], caps: (Option<u64>, Option<u64>)) -> io::Result<()> {
+    fn write_rows(
+        &self,
+        writes: &[(String, crate::store::Attrs)],
+        deletes: &[String],
+        caps: (Option<u64>, Option<u64>),
+    ) -> io::Result<()> {
         let (cap, storage_cap) = caps;
         // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
         // Each row: path, owner, the bytes it charges that owner (ADR-0152 D1), the value.
@@ -374,15 +522,18 @@ impl PgStore {
             .iter()
             .map(|(k, a)| {
                 let charge = i64::try_from(crate::store::row_charge(a)).unwrap_or(i64::MAX);
-                serde_json::to_value(a).map(|v| (k.clone(), a.str_of("$owner").map(String::from), charge, v)).map_err(to_io)
+                serde_json::to_value(a)
+                    .map(|v| (k.clone(), a.str_of("$owner").map(String::from), charge, v))
+                    .map_err(to_io)
             })
             .collect::<io::Result<_>>()?;
         let pool = self.backend.pool();
-        self.backend.block(async move {
+        let deletes: Vec<String> = deletes.to_vec();
+        let drifted = self.backend.block(async move {
             // A repeat write by the owner the row already has moves no count: one statement, no
             // transaction. The WHERE is judged on the locked row, so a racing owner change makes
             // it match nothing and the write falls through to the full path below.
-            if let [(key, owner, charge, value)] = rows.as_slice() {
+            if let ([(key, owner, charge, value)], true) = (rows.as_slice(), deletes.is_empty()) {
                 // The old row must charge the same bytes too, else the owner's tally moves.
                 let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE object_attrs SET attrs = $2 \
@@ -397,19 +548,27 @@ impl PgStore {
                 .await
                 .map_err(map_blob_write_err)?;
                 if updated.rows_affected() == 1 {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
+            let mut drifted = false;
             let mut tx = pool.begin().await.map_err(to_io)?;
-            let keys: Vec<String> = rows.iter().map(|(k, _, _, _)| k.clone()).collect();
+            let keys: Vec<String> = rows.iter().map(|(k, _, _, _)| k.clone()).chain(deletes.iter().cloned()).collect();
             // A path with no row yet has nothing to lock, so a racing creator could slip in between the
             // read below and the upsert and hand the trigger an old blob that was not locked here. These
             // transaction locks, in hash order and before anything else, keep creators of a path in turn.
+            // A deleted shared-scope row needs none: it has no owner and no blob to miscount, its writers hold
+            // the anchor's coordinator lock, and one delete can remove many (the lock table is server-wide).
+            let locked: Vec<&String> = rows
+                .iter()
+                .map(|(k, _, _, _)| k)
+                .chain(deletes.iter().filter(|k| !k.starts_with("@shared/")))
+                .collect();
             sqlx::query(
                 "SELECT pg_advisory_xact_lock($2, h) FROM \
                  (SELECT DISTINCT hashtext(k) AS h FROM unnest($1::text[]) k ORDER BY 1) s",
             )
-            .bind(&keys)
+            .bind(&locked)
             .bind(PATH_LOCK_CLASS)
             .fetch_all(&mut *tx)
             .await
@@ -447,6 +606,12 @@ impl PgStore {
                 moves.push((old, new.clone()));
                 held.insert(key.clone(), new);
             }
+            // A deletion is a write of no row: the owner's count and bytes fall in the same step.
+            for key in &deletes {
+                let old = held.get(key).cloned().flatten();
+                moves.push((old, None));
+                held.insert(key.clone(), None);
+            }
             let deltas = crate::store::owner_charge_deltas(
                 moves.iter().map(|(o, n)| (o.as_ref().map(|(s, b)| (s.as_str(), *b)), n.as_ref().map(|(s, b)| (s.as_str(), *b)))),
             );
@@ -461,12 +626,17 @@ impl PgStore {
                     if cap_i.is_some_and(|c| *dn > c) {
                         return Err(crate::store::object_quota_error(owner));
                     }
-                    let applied: Option<i64> = sqlx::query_scalar(
-                        "INSERT INTO object_counts AS c (owner, n, bytes) \
-                         SELECT $1, GREATEST($2, 0), GREATEST($3, 0) WHERE $5::bigint IS NULL OR $3 <= $5 \
+                    // One dimension may fall while the other rises, so `held` gives the locked tally for the
+                    // drift warning, as below; the INSERT names it so that it is read before the change.
+                    let applied: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+                        "WITH held AS (SELECT n, bytes FROM object_counts WHERE owner = $1 FOR UPDATE) \
+                         INSERT INTO object_counts AS c (owner, n, bytes) \
+                         SELECT $1, GREATEST($2, 0), GREATEST($3, 0) \
+                         WHERE ($5::bigint IS NULL OR $3 <= $5) AND (SELECT count(*) FROM held) >= 0 \
                          ON CONFLICT (owner) DO UPDATE SET n = GREATEST(c.n + $2, 0), bytes = GREATEST(c.bytes + $3, 0) \
                          WHERE ($4::bigint IS NULL OR $2 <= 0 OR c.n + $2 <= $4) \
-                           AND ($5::bigint IS NULL OR $3 <= 0 OR c.bytes + $3 <= $5) RETURNING c.n",
+                           AND ($5::bigint IS NULL OR $3 <= 0 OR c.bytes + $3 <= $5) \
+                         RETURNING (SELECT n FROM held), (SELECT bytes FROM held)",
                     )
                     .bind(owner)
                     .bind(*dn)
@@ -476,7 +646,9 @@ impl PgStore {
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(to_io)?;
-                    if applied.is_none() {
+                    if let Some((n, b)) = applied {
+                        drifted |= n.is_some_and(|n| n + *dn < 0) || b.is_some_and(|b| b.saturating_add(db) < 0);
+                    } else {
                         // Exact when the conflict branch refused (it holds the row lock); when the INSERT's
                         // own filter refused, bytes alone exceed the cap and this read only names the dimension.
                         let cur: Option<(i64, i64)> =
@@ -494,12 +666,12 @@ impl PgStore {
                     }
                 } else {
                     // The clamp at zero keeps a drifted tally from going negative; it is logged
-                    // because it means the tally had already drifted (a recount repairs it).
+                    // because it means the tally had already drifted (a recount repairs it). `held` is the
+                    // locked row: a plain read would see the tally from before a wait for another node.
                     let before: Option<(i64, i64)> = sqlx::query_as(
-                        "UPDATE object_counts c SET n = GREATEST(c.n + $2, 0), bytes = GREATEST(c.bytes + $3, 0) \
-                         WHERE c.owner = $1 \
-                         RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner), \
-                                   (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner)",
+                        "WITH held AS (SELECT n, bytes FROM object_counts WHERE owner = $1 FOR UPDATE) \
+                         UPDATE object_counts c SET n = GREATEST(c.n + $2, 0), bytes = GREATEST(c.bytes + $3, 0) \
+                         FROM held WHERE c.owner = $1 RETURNING held.n, held.bytes",
                     )
                     .bind(owner)
                     .bind(*dn)
@@ -507,9 +679,7 @@ impl PgStore {
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(to_io)?;
-                    if before.is_some_and(|(n, b)| n + *dn < 0 || b.saturating_add(db) < 0) {
-                        warn_count_drift();
-                    }
+                    drifted |= before.is_some_and(|(n, b)| n + *dn < 0 || b.saturating_add(db) < 0);
                 }
             }
             // The blob rows go last (rows, then owner counts, then blobs) and in sha order, in one
@@ -539,9 +709,21 @@ impl PgStore {
                 .await
                 .map_err(map_blob_write_err)?;
             }
+            // The trigger credits each deleted row's blob, as the row's own `DELETE` does.
+            if !deletes.is_empty() {
+                sqlx::query("DELETE FROM object_attrs WHERE object_path = ANY($1)")
+                    .bind(&deletes)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+            }
             tx.commit().await.map_err(to_io)?;
-            Ok(())
-        })
+            Ok(drifted)
+        })?;
+        if drifted {
+            warn_count_drift();
+        }
+        Ok(())
     }
 }
 
@@ -626,11 +808,11 @@ pub(crate) async fn delete_pins_in(
         .bind(scope)
         .bind(tree)
         .bind(shas),
-        PinSelector::Expired { cutoff } => sqlx::query_scalar(
-            "DELETE FROM blob_pins WHERE pinned_at < $1 AND sha256 = ANY($2) RETURNING sha256",
-        )
-        .bind(cutoff)
-        .bind(shas),
+        PinSelector::Expired { cutoff } => {
+            sqlx::query_scalar("DELETE FROM blob_pins WHERE pinned_at < $1 AND sha256 = ANY($2) RETURNING sha256")
+                .bind(cutoff)
+                .bind(shas)
+        }
     };
     q.fetch_all(&mut **tx).await
 }
@@ -675,7 +857,11 @@ async fn release_kill_point(
 ) -> io::Result<()> {
     let armed = {
         let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_some_and(|(p, _)| *p == point) { g.take() } else { None }
+        if g.as_ref().is_some_and(|(p, _)| *p == point) {
+            g.take()
+        } else {
+            None
+        }
     };
     let Some((_, kill)) = armed else { return Ok(()) };
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(conn).await.map_err(to_io)?;
@@ -687,7 +873,7 @@ async fn release_kill_point(
 fn warn_count_drift() {
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_STORE_PG,
-        "warning: an owner's object count was already at zero when a row was removed; the tally has drifted and a recount repairs it"
+        "warning: an owner's object count or stored bytes were already too low when a row was removed; the tally has drifted and a recount repairs it"
     );
 }
 
@@ -777,15 +963,26 @@ impl Store for PgStore {
             .await
             .map_err(to_io)?;
             // Content-addressed: write-once. Identical bytes already present → no-op.
-            sqlx::query(
-                "INSERT INTO blobs (sha256, bytes) VALUES ($1, $2) ON CONFLICT (sha256) DO NOTHING",
-            )
-            .bind(&sha)
-            .bind(&bytes)
-            .execute(&mut *tx)
-            .await
-            .map_err(to_io)?;
+            sqlx::query("INSERT INTO blobs (sha256, bytes) VALUES ($1, $2) ON CONFLICT (sha256) DO NOTHING")
+                .bind(&sha)
+                .bind(&bytes)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
             tx.commit().await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn repair_code_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        if !crate::store::blob_is_damaged(self, sha256, bytes)? {
+            return Ok(());
+        }
+        let pool = self.backend.pool();
+        let (sha, bytes) = (sha256.to_string(), bytes.to_vec());
+        self.backend.block(async move {
+            let update = sqlx::query("UPDATE blobs SET bytes = $2 WHERE sha256 = $1").bind(sha).bind(bytes);
+            update.execute(&pool).await.map_err(to_io)?;
             Ok(())
         })
     }
@@ -796,7 +993,7 @@ impl Store for PgStore {
         let bytes = bytes.to_vec();
         let (scope, tree) = (pin.scope.clone(), pin.tree.clone());
         self.backend.block(async move {
-            // Under the blob's row lock: pin it, then write the bytes if absent, so a reclaim that
+            // Under the blob's row lock: pin it, then write the bytes if absent or damaged, so a reclaim that
             // takes the lock first leaves nothing to find and one that takes it later sees the pin.
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query(
@@ -818,12 +1015,20 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await
             .map_err(to_io)?;
-            sqlx::query("INSERT INTO blobs (sha256, bytes) VALUES ($1, $2) ON CONFLICT (sha256) DO NOTHING")
-                .bind(&sha)
-                .bind(&bytes)
-                .execute(&mut *tx)
-                .await
-                .map_err(to_io)?;
+            // The stored bytes are hashed in the database, so checking them never sends them here. Bytes that do
+            // not hash to the name replace nothing.
+            sqlx::query(
+                "INSERT INTO blobs (sha256, bytes) VALUES ($1, $2) \
+                 ON CONFLICT (sha256) DO UPDATE SET bytes = EXCLUDED.bytes \
+                 WHERE (octet_length(blobs.bytes) <> octet_length(EXCLUDED.bytes) \
+                        OR encode(sha256(blobs.bytes), 'hex') <> EXCLUDED.sha256) \
+                   AND encode(sha256(EXCLUDED.bytes), 'hex') = EXCLUDED.sha256",
+            )
+            .bind(&sha)
+            .bind(&bytes)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
             tx.commit().await.map_err(to_io)?;
             Ok(())
         })
@@ -860,7 +1065,11 @@ impl Store for PgStore {
             #[cfg(test)]
             release_kill_point(&kill, ReleaseKillPoint::AfterReclaim, &mut tx).await?;
             tx.commit().await.map_err(to_io)?;
-            crate::telemetry::facade::record_blob_reclaimed("pg", crate::telemetry::facade::BlobReclaimPath::Release, &freed);
+            crate::telemetry::facade::record_blob_reclaimed(
+                "pg",
+                crate::telemetry::facade::BlobReclaimPath::Release,
+                &freed,
+            );
             Ok(freed)
         })
     }
@@ -928,12 +1137,8 @@ impl Store for PgStore {
         let max = i64::try_from(max).unwrap_or(i64::MAX);
         self.backend.block(async move {
             // One statement, so the size and the bytes are one snapshot; an oversize row is never sent.
-            let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(BLOB_BOUNDED_SQL)
-            .bind(&key)
-            .bind(max)
-            .fetch_optional(&pool)
-            .await
-            .map_err(to_io)?;
+            let row: Option<(i64, Option<Vec<u8>>)> =
+                sqlx::query_as(BLOB_BOUNDED_SQL).bind(&key).bind(max).fetch_optional(&pool).await.map_err(to_io)?;
             match row {
                 None => Ok(BlobRead::Missing),
                 Some((len, None)) => Ok(BlobRead::TooLarge { len: u64::try_from(len).unwrap_or(u64::MAX) }),
@@ -970,19 +1175,16 @@ impl Store for PgStore {
 
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
         let pool = self.backend.pool();
-        self.backend.block(async move {
-            // Sorted by route: a deterministic rebuild order (matches FsStore/MemStore).
-            let rows: Vec<serde_json::Value> =
-                sqlx::query_scalar("SELECT record FROM deployments ORDER BY route")
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(to_io)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for v in rows {
-                out.push(serde_json::from_value(v).map_err(map_deployment_row_err)?);
-            }
-            Ok(out)
-        })
+        // Sorted by route: a deterministic rebuild order (matches FsStore/MemStore).
+        let rows: Vec<serde_json::Value> = self.backend.block(async move {
+            sqlx::query_scalar("SELECT record FROM deployments ORDER BY route").fetch_all(&pool).await.map_err(to_io)
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for v in rows {
+            let found = UnknownKind::in_record(&v);
+            out.push(serde_json::from_value(v).map_err(|e| map_deployment_row_err_naming(e, found))?);
+        }
+        Ok(out)
     }
 
     fn deployments_anchored_under(&self, prefix: &str) -> io::Result<Vec<DeploymentRecord>> {
@@ -1002,8 +1204,8 @@ impl Store for PgStore {
         let (Some(colon_hi), Some(slash_hi)) = (prefix_upper_bound(&colon), prefix_upper_bound(&slash)) else {
             return Ok(Vec::new());
         };
-        self.backend.block(async move {
-            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        let rows: Vec<serde_json::Value> = self.backend.block(async move {
+            sqlx::query_scalar(
                 "SELECT record FROM deployments \
                  WHERE (route ~>=~ $1 AND route ~<~ $2) OR (route ~>=~ $3 AND route ~<~ $4) \
                  ORDER BY route",
@@ -1014,13 +1216,14 @@ impl Store for PgStore {
             .bind(&slash_hi)
             .fetch_all(&pool)
             .await
-            .map_err(to_io)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for v in rows {
-                out.push(serde_json::from_value(v).map_err(map_deployment_row_err)?);
-            }
-            Ok(out)
-        })
+            .map_err(to_io)
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for v in rows {
+            let found = UnknownKind::in_record(&v);
+            out.push(serde_json::from_value(v).map_err(|e| map_deployment_row_err_naming(e, found))?);
+        }
+        Ok(out)
     }
 
     fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
@@ -1064,6 +1267,31 @@ impl Store for PgStore {
         })
     }
 
+    fn visit_declarations(
+        &self,
+        prefixes: &[String],
+        keep: &dyn Fn(&str) -> bool,
+        visit: &mut dyn FnMut(StoredDeclarations),
+    ) -> io::Result<()> {
+        for batch in self.declaration_routes(prefixes, keep)?.chunks(DECLARATION_BATCH) {
+            let pool = self.backend.pool();
+            let batch = batch.to_vec();
+            let rows = self.backend.block(async move {
+                sqlx::query_scalar::<_, serde_json::Value>(DECLARATIONS_SQL)
+                    .bind(&batch)
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(map_declaration_query_err)
+            })?;
+            for row in rows {
+                let row: DeclarationRow = serde_json::from_value(row).map_err(map_deployment_row_err)?;
+                let declared = row.names.into_iter().zip(row.scopes).map(|(name, scope)| DeclaredName { name, scope });
+                visit(StoredDeclarations::new(row.route, row.owner, &row.read, declared.collect()));
+            }
+        }
+        Ok(())
+    }
+
     fn lifecycle_hook_owners(&self) -> io::Result<std::collections::HashSet<String>> {
         // Reads the partial index `deployments_hook_routes` (migration 0008): only hook routes.
         let pool = self.backend.pool();
@@ -1087,29 +1315,27 @@ impl Store for PgStore {
         // fetches one row instead of scanning + deserializing the whole table per node.
         let pool = self.backend.pool();
         let route = route.to_string();
-        self.backend.block(async move {
-            let row: Option<serde_json::Value> =
-                sqlx::query_scalar("SELECT record FROM deployments WHERE route = $1")
-                    .bind(&route)
-                    .fetch_optional(&pool)
-                    .await
-                    .map_err(to_io)?;
-            match row {
-                Some(v) => Ok(Some(serde_json::from_value(v).map_err(map_deployment_row_err)?)),
-                None => Ok(None),
+        let row: Option<serde_json::Value> = self.backend.block(async move {
+            sqlx::query_scalar("SELECT record FROM deployments WHERE route = $1")
+                .bind(&route)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)
+        })?;
+        match row {
+            Some(v) => {
+                let found = UnknownKind::in_record(&v);
+                Ok(Some(serde_json::from_value(v).map_err(|e| map_deployment_row_err_naming(e, found))?))
             }
-        })
+            None => Ok(None),
+        }
     }
 
     fn delete_deployment(&self, route: &str) -> io::Result<()> {
         let pool = self.backend.pool();
         let route = route.to_string();
         self.backend.block(async move {
-            sqlx::query("DELETE FROM deployments WHERE route = $1")
-                .bind(&route)
-                .execute(&pool)
-                .await
-                .map_err(to_io)?;
+            sqlx::query("DELETE FROM deployments WHERE route = $1").bind(&route).execute(&pool).await.map_err(to_io)?;
             Ok(())
         })
     }
@@ -1158,11 +1384,11 @@ impl Store for PgStore {
     }
 
     fn put_attrs(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
-        self.write_rows(&[(object_path.to_string(), attrs.clone())], (self.object_cap, self.storage_cap))
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], &[], (self.object_cap, self.storage_cap))
     }
 
     fn put_attrs_owner_move(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
-        self.write_rows(&[(object_path.to_string(), attrs.clone())], (None, None))
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], &[], (None, None))
     }
 
     /// The whole write set commits in ONE transaction (review C1): all-or-nothing on a
@@ -1175,32 +1401,35 @@ impl Store for PgStore {
         if writes.is_empty() {
             return Ok(());
         }
-        self.write_rows(writes, (self.object_cap, self.storage_cap))
+        self.write_rows(writes, &[], (self.object_cap, self.storage_cap))
+    }
+
+    /// The writes and the deletions in ONE transaction: the deleted rows go with the writes, and the counts
+    /// and blob references move with them, as a lone `delete_attrs` moves them.
+    fn put_delete_batch(&self, writes: &[(String, crate::store::Attrs)], deletes: &[String]) -> io::Result<()> {
+        if writes.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        self.write_rows(writes, deletes, (self.object_cap, self.storage_cap))
     }
 
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let pool = self.backend.pool();
         let key = object_path.to_string();
-        self.backend.block(async move {
-            // One statement: the row goes and its owner's count and bytes are credited together.
-            let before: Option<(i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
-                 RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
-                           ({ROW_CHARGE_SQL}) AS charge) \
-                 UPDATE object_counts c SET n = GREATEST(c.n - 1, 0), bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
-                 WHERE c.owner = (SELECT owner FROM gone) \
-                 RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner), \
-                           (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner), (SELECT charge FROM gone)"
-            )))
-            .bind(&key)
-            .fetch_optional(&pool)
-            .await
-            .map_err(to_io)?;
-            if before.is_some_and(|(n, b, c)| n < 1 || b < c) {
-                warn_count_drift();
-            }
-            Ok(())
-        })
+        let drifted = self.backend.block(async move {
+            // The "before" values are absent for a counts row this statement stored or could not see at its start.
+            let before: Option<(Option<i64>, Option<i64>, i64)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(delete_attrs_sql()))
+                    .bind(&key)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            Ok(before.is_some_and(|(n, b, c)| n.is_some_and(|n| n < 1) || b.is_some_and(|b| b < c)))
+        })?;
+        if drifted {
+            warn_count_drift();
+        }
+        Ok(())
     }
 
     fn object_cap(&self) -> Option<u64> {
@@ -1272,9 +1501,7 @@ impl Store for PgStore {
         self.backend.block(async move {
             // The path IS the key, so no separate index table is needed; sorted bytewise.
             let rows: Vec<String> =
-                sqlx::query_scalar(
-                    "SELECT object_path FROM object_attrs ORDER BY object_path USING ~<~",
-                )
+                sqlx::query_scalar("SELECT object_path FROM object_attrs ORDER BY object_path USING ~<~")
                     .fetch_all(&pool)
                     .await
                     .map_err(to_io)?;
@@ -1282,12 +1509,7 @@ impl Store for PgStore {
         })
     }
 
-    fn probe_foreign_descendant(
-        &self,
-        prefix: &str,
-        owner: Option<&str>,
-        bound: usize,
-    ) -> io::Result<Probe> {
+    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<Probe> {
         crate::store::check_probe_prefix(prefix)?;
         crate::store::check_probe_deadline()?;
         if bound == 0 {
@@ -1299,15 +1521,14 @@ impl Store for PgStore {
         let owner = owner.map(str::to_string);
         let bound = i64::try_from(bound).unwrap_or(i64::MAX);
         self.backend.block(async move {
-            let row: Option<(i64, bool, String, Option<String>)> =
-                sqlx::query_as(PROBE_FOREIGN_DESCENDANT_SQL)
-                    .bind(&lo)
-                    .bind(&hi)
-                    .bind(owner.as_deref())
-                    .bind(bound)
-                    .fetch_optional(&pool)
-                    .await
-                    .map_err(to_io)?;
+            let row: Option<(i64, bool, String, Option<String>)> = sqlx::query_as(PROBE_FOREIGN_DESCENDANT_SQL)
+                .bind(&lo)
+                .bind(&hi)
+                .bind(owner.as_deref())
+                .bind(bound)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?;
             Ok(match row {
                 None => Probe::None,
                 Some((_, true, path, owner)) => Probe::Foreign { path, owner },
@@ -1381,17 +1602,14 @@ impl Store for PgStore {
             // AND value, both cursor components, the limit) reaches Postgres through
             // `query.bind(..)`, never through the string. No caller-controlled byte is
             // interpolated, so there is nothing here to escape.
-            let mut query = sqlx::query_as::<_, (String, serde_json::Value)>(
-                sqlx::AssertSqlSafe(built.sql),
-            );
+            let mut query = sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(built.sql));
             for b in built.binds {
                 query = match b {
                     BindValue::Text(t) => query.bind(t),
                     BindValue::Int(n) => query.bind(n),
                 };
             }
-            let raw: Vec<(String, serde_json::Value)> =
-                query.fetch_all(&pool).await.map_err(to_io)?;
+            let raw: Vec<(String, serde_json::Value)> = query.fetch_all(&pool).await.map_err(to_io)?;
             let rows: Vec<QueryRow> = raw
                 .into_iter()
                 .map(|(path, v)| {
@@ -1406,6 +1624,114 @@ impl Store for PgStore {
                 .collect::<io::Result<_>>()?;
             Ok(page_from_sorted(rows, &q))
         })
+    }
+
+    fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+        if query_matches_nothing(q) {
+            return Ok((Vec::new(), None));
+        }
+        deadline_check(q.deadline)?;
+        let pool = self.backend.pool();
+        let (limit, ordered) = (q.limit, q.order_by.is_some());
+        let mut fetch = q.clone();
+        if fetch.limit > 0 {
+            fetch.limit = fetch.limit.saturating_add(1);
+        }
+        let built = build_select(&fetch, Some(limit));
+        self.backend.block(async move {
+            // Audit of `built.sql`: as in `query`; the key columns add only constants and placeholders.
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(built.sql));
+            for b in built.binds {
+                query = match b {
+                    BindValue::Text(t) => query.bind(t),
+                    BindValue::Int(n) => query.bind(n),
+                };
+            }
+            let rows = query.fetch_all(&pool).await.map_err(to_io)?;
+            let mut keys = rows
+                .iter()
+                .map(|row| match ordered {
+                    true => page_key(row),
+                    false => Ok(PageKey::cut(row.try_get(0).map_err(to_io)?, 1, "")),
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            if limit == 0 || keys.len() <= limit {
+                return Ok((keys, None));
+            }
+            keys.truncate(limit);
+            let mut next = None;
+            if let (Some(last), Some(row)) = (keys.last(), rows.get(limit - 1)) {
+                next = Some(if ordered {
+                    let whole: Option<String> = row.try_get(5).map_err(to_io)?;
+                    Cursor::with_rank(whole.unwrap_or_else(|| last.value.clone()), last.path.clone(), last.rank)
+                } else {
+                    Cursor::new(last.path.clone(), last.path.clone())
+                });
+            }
+            Ok((keys, next))
+        })
+    }
+
+    fn load_rows(
+        &self,
+        paths: &[String],
+        max_bytes: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
+        let asked: Vec<String> = paths.iter().filter(|p| !has_nul(p)).cloned().collect();
+        let mut rows: Vec<QueryRow> = Vec::new();
+        let mut held = 0usize;
+        let mut size = FIRST_STATEMENT;
+        let mut rest = asked.as_slice();
+        while !rest.is_empty() && held <= max_bytes {
+            deadline_check(deadline)?;
+            let (ask, after) = rest.split_at(size.min(rest.len()));
+            rest = after;
+            #[cfg(test)]
+            STATEMENT_SIZES.with_borrow_mut(|s| s.push(ask.len()));
+            let ask = ask.to_vec();
+            let pool = self.backend.pool();
+            let (got, total, failed) = self.backend.block(async move {
+                let mut stream = sqlx::query(LOAD_SQL).bind(ask).fetch(&pool);
+                let (mut got, mut held, mut failed) = (Vec::new(), held, None);
+                // The statement is read to its end, so the connection goes back clean; a row past the
+                // limit is neither decoded nor kept.
+                while let Some(row) = stream.try_next().await.map_err(to_io)? {
+                    if held > max_bytes || failed.is_some() {
+                        continue;
+                    }
+                    let path: String = row.try_get(0).map_err(to_io)?;
+                    let attrs = row
+                        .try_get(1)
+                        .map_err(to_io)
+                        .and_then(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object")));
+                    match attrs {
+                        Ok(attrs) => {
+                            held = held.saturating_add(row_parsed_size(&attrs));
+                            got.push(QueryRow { path, attrs });
+                        }
+                        Err(e) => failed = Some((path, e)),
+                    }
+                }
+                Ok((got, held, failed))
+            })?;
+            rows.extend(got);
+            held = total;
+            size = size.saturating_mul(2);
+            if let Some((path, e)) = failed {
+                return match paths.iter().position(|p| *p == path) {
+                    Some(at) if at > 0 => Ok((rows, at)),
+                    _ => Err(e),
+                };
+            }
+        }
+        let covered = match rows.last() {
+            Some(last) if held > max_bytes => {
+                paths.iter().position(|p| *p == last.path).map_or(paths.len(), |at| at + 1)
+            }
+            _ => paths.len(),
+        };
+        Ok((rows, covered))
     }
 
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
@@ -1573,11 +1899,7 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         let id = id.to_string();
         self.backend.block(async move {
-            sqlx::query("DELETE FROM registrations WHERE id = $1")
-                .bind(&id)
-                .execute(&pool)
-                .await
-                .map_err(to_io)?;
+            sqlx::query("DELETE FROM registrations WHERE id = $1").bind(&id).execute(&pool).await.map_err(to_io)?;
             Ok(())
         })
     }
@@ -1704,18 +2026,16 @@ impl Store for PgStore {
             // from the caller's earlier read (X1). The `exchanged_at` COLUMN is the
             // source of truth and is set once.
             let mut tx = pool.begin().await.map_err(to_io)?;
-            let row: Option<(serde_json::Value, Option<i64>)> = sqlx::query_as(
-                "SELECT record, exchanged_at FROM grants WHERE id = $1 FOR UPDATE",
-            )
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(to_io)?;
+            let row: Option<(serde_json::Value, Option<i64>)> =
+                sqlx::query_as("SELECT record, exchanged_at FROM grants WHERE id = $1 FOR UPDATE")
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
             let Some((value, exchanged_at)) = row else {
                 return Ok(None);
             };
-            let mut g: GrantRecord =
-                serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
+            let mut g: GrantRecord = serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
             g.exchanged_at = exchanged_at.map(|v| v as u64);
             if !g.apply_exchange(now, rotation.as_ref()) {
                 return Ok(None);
@@ -1755,8 +2075,7 @@ impl Store for PgStore {
             let Some((id, value, exchanged_at)) = row else {
                 return Ok(None);
             };
-            let before: GrantRecord =
-                serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
+            let before: GrantRecord = serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
             let mut after = before.clone();
             after.exchanged_at = exchanged_at.map(|v| v as u64);
             after.pending_code = None;
@@ -1777,18 +2096,16 @@ impl Store for PgStore {
         let (id, secret_hash) = (id.to_string(), secret_hash.to_string());
         self.backend.block(async move {
             let mut tx = pool.begin().await.map_err(to_io)?;
-            let row: Option<(serde_json::Value, Option<i64>)> = sqlx::query_as(
-                "SELECT record, exchanged_at FROM grants WHERE id = $1 FOR UPDATE",
-            )
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(to_io)?;
+            let row: Option<(serde_json::Value, Option<i64>)> =
+                sqlx::query_as("SELECT record, exchanged_at FROM grants WHERE id = $1 FOR UPDATE")
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
             let Some((value, exchanged_at)) = row else {
                 return Ok(false);
             };
-            let mut g: GrantRecord =
-                serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
+            let mut g: GrantRecord = serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
             g.exchanged_at = exchanged_at.map(|v| v as u64);
             if !g.apply_initial_secret(now, &secret_hash) {
                 return Ok(false);
@@ -1819,8 +2136,7 @@ impl Store for PgStore {
                     .await
                     .map_err(to_io)?;
             row.map(|(v, ex)| {
-                let mut g: GrantRecord =
-                    serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant"))?;
+                let mut g: GrantRecord = serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant"))?;
                 g.exchanged_at = ex.map(|v| v as u64);
                 Ok(g)
             })
@@ -1831,10 +2147,7 @@ impl Store for PgStore {
     fn delete_all_grants(&self) -> io::Result<()> {
         let pool = self.backend.pool();
         self.backend.block(async move {
-            sqlx::query("DELETE FROM grants")
-                .execute(&pool)
-                .await
-                .map_err(to_io)?;
+            sqlx::query("DELETE FROM grants").execute(&pool).await.map_err(to_io)?;
             Ok(())
         })
     }
@@ -1853,13 +2166,12 @@ impl Store for PgStore {
             // of the row (an exchange, a revocation): the fields a patch does not
             // own are taken from the locked row, never from an earlier read.
             let mut tx = pool.begin().await.map_err(to_io)?;
-            let row: Option<(serde_json::Value, Option<i64>)> = sqlx::query_as(
-                "SELECT record, exchanged_at FROM grants WHERE id = $1 FOR UPDATE",
-            )
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(to_io)?;
+            let row: Option<(serde_json::Value, Option<i64>)> =
+                sqlx::query_as("SELECT record, exchanged_at FROM grants WHERE id = $1 FOR UPDATE")
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
             let Some((value, exchanged_at)) = row else {
                 return Ok(None);
             };
@@ -1885,13 +2197,8 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         self.backend.block(async move {
             let rows: Vec<serde_json::Value> =
-                sqlx::query_scalar("SELECT record FROM grants ORDER BY id")
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(to_io)?;
-            rows.into_iter()
-                .map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant")))
-                .collect()
+                sqlx::query_scalar("SELECT record FROM grants ORDER BY id").fetch_all(&pool).await.map_err(to_io)?;
+            rows.into_iter().map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant"))).collect()
         })
     }
 
@@ -1908,9 +2215,7 @@ impl Store for PgStore {
                     .fetch_all(&pool)
                     .await
                     .map_err(to_io)?;
-            rows.into_iter()
-                .map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant")))
-                .collect()
+            rows.into_iter().map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant"))).collect()
         })
     }
 
@@ -1927,9 +2232,7 @@ impl Store for PgStore {
                     .fetch_all(&pool)
                     .await
                     .map_err(to_io)?;
-            rows.into_iter()
-                .map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant")))
-                .collect()
+            rows.into_iter().map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant"))).collect()
         })
     }
 
@@ -1948,9 +2251,7 @@ impl Store for PgStore {
             .fetch_all(&pool)
             .await
             .map_err(to_io)?;
-            rows.into_iter()
-                .map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant")))
-                .collect()
+            rows.into_iter().map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant"))).collect()
         })
     }
 
@@ -1958,11 +2259,7 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         let id = id.to_string();
         self.backend.block(async move {
-            sqlx::query("DELETE FROM grants WHERE id = $1")
-                .bind(&id)
-                .execute(&pool)
-                .await
-                .map_err(to_io)?;
+            sqlx::query("DELETE FROM grants WHERE id = $1").bind(&id).execute(&pool).await.map_err(to_io)?;
             Ok(())
         })
     }
@@ -1993,8 +2290,10 @@ impl Store for PgStore {
                 .await
                 .map_err(to_io)?;
             let reset_at = top.max(trimmed_to).max(floor);
+            // TRUNCATE locks the tables in the order listed, so the order is the writers' own: a row before its
+            // counts, and `blob_refs` after both row tables (whose triggers write it) but before the pins and bytes.
             sqlx::query(
-                "TRUNCATE blobs, blob_refs, blob_pins, deployments, object_attrs, object_counts, registrations, grants, \
+                "TRUNCATE object_attrs, object_counts, deployments, blob_refs, blob_pins, blobs, registrations, grants, \
                  idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors",
             )
             .execute(&mut *tx)
@@ -2069,7 +2368,8 @@ impl Store for PgStore {
                 .await
                 .map_err(mode_table_err)?;
             got.map(|m| {
-                crate::identity::IdentityMode::parse(&m).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
+                crate::identity::IdentityMode::parse(&m)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
             })
             .transpose()
         })
@@ -2096,8 +2396,12 @@ impl Store for PgStore {
                 .execute(&pool)
                 .await
                 .map_err(mode_table_err)?;
-            let recorded: String = sqlx::query_scalar("SELECT mode FROM identity_mode WHERE id = 1").fetch_one(&pool).await.map_err(mode_table_err)?;
-            crate::identity::IdentityMode::parse(&recorded).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
+            let recorded: String = sqlx::query_scalar("SELECT mode FROM identity_mode WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .map_err(mode_table_err)?;
+            crate::identity::IdentityMode::parse(&recorded)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
         })
     }
 
@@ -2106,7 +2410,8 @@ impl Store for PgStore {
         // managed snapshots) that is far better than copying state through the host.
         // The file-copy checkpoint (ADR-0048) is an FsStore affordance; refuse here
         // rather than silently producing an empty/partial snapshot.
-        Err(io::Error::other(
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
             "checkpoint is not supported for the postgresql backend; use the database's own \
              snapshot/backup tooling (pg_dump, WAL archiving, or a managed snapshot)",
         ))
@@ -2122,7 +2427,31 @@ impl Store for PgStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{map_deployment_row_err, map_stored_row_err};
+    use super::{map_deployment_row_err, map_deployment_row_err_naming, map_stored_row_err, UnknownKind};
+
+    /// The deployment reads add the next step, and still echo nothing that is stored.
+    #[test]
+    fn map_deployment_row_err_naming_says_what_to_do() {
+        let parse = |field: &str, v: serde_json::Value| {
+            let mut rec = serde_json::json!({"route": "SENTINEL:go", "kind": "action", "sha256": "z", "fuel": 1,
+                "memory_bytes": 1, "wall_clock_ms": 1});
+            rec[field] = v;
+            let found = UnknownKind::in_record(&rec);
+            let e = serde_json::from_value::<crate::store::DeploymentRecord>(rec).map(drop).expect_err("malformed");
+            map_deployment_row_err_naming(e, found).to_string()
+        };
+        assert_eq!(
+            parse("fuel", serde_json::json!("SENTINEL")),
+            "invalid deployments record (schema mismatch); restore deployments from a backup"
+        );
+        let kind = parse("kind", serde_json::json!("SENTINEL"));
+        assert!(kind.starts_with("invalid deployments record: "), "{kind}");
+        assert!(
+            kind.ends_with("; set that record's kind to 'function' or 'action', or restore deployments from a backup"),
+            "{kind}"
+        );
+        assert!(!kind.contains("SENTINEL"), "{kind}");
+    }
 
     /// ADR-0100 D10: a `Category::Data`
     /// error never echoes the offending scalar. Exercised directly against the
@@ -2217,11 +2546,7 @@ mod tests {
             let e = serde_json::from_value::<Probe>(v.clone())
                 .err()
                 .unwrap_or_else(|| panic!("{label}: must fail to parse"));
-            assert_eq!(
-                e.classify(),
-                serde_json::error::Category::Data,
-                "{label}: wrong error category"
-            );
+            assert_eq!(e.classify(), serde_json::error::Category::Data, "{label}: wrong error category");
             let io_err = map_deployment_row_err(e);
             assert_eq!(
                 io_err.to_string(),
@@ -2259,8 +2584,7 @@ mod tests {
     /// precedent for "production code only".
     fn production_src() -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/store.rs");
-        let full_src = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let full_src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let mut production = String::with_capacity(full_src.len());
         let lines: Vec<&str> = full_src.lines().collect();
         let mut in_test_mod = false;
@@ -2271,8 +2595,7 @@ mod tests {
                 }
                 continue;
             }
-            let next_is_mod_tests =
-                lines.get(i + 1).is_some_and(|n| n.trim_start() == "mod tests {");
+            let next_is_mod_tests = lines.get(i + 1).is_some_and(|n| n.trim_start() == "mod tests {");
             if line.trim() == "#[cfg(test)]" && next_is_mod_tests {
                 in_test_mod = true;
                 continue;
@@ -2302,18 +2625,13 @@ mod tests {
         const NEEDLE: &str = "from_value";
         let mut out = Vec::new();
         for (idx, _) in production.match_indices(NEEDLE) {
-            let before_is_ident = production[..idx]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let before_is_ident =
+                production[..idx].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
             if before_is_ident {
                 continue;
             }
             let after = &production[idx + NEEDLE.len()..];
-            let is_ident_continuation = after
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let is_ident_continuation = after.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_');
             if is_ident_continuation {
                 continue;
             }
@@ -2393,45 +2711,41 @@ mod tests {
                 .next()
                 .map(|(fn_idx, _)| {
                     let after = &production[fn_idx + "    fn ".len()..];
-                    after
-                        .split(['(', '<'])
-                        .next()
-                        .unwrap_or("")
-                        .trim()
+                    after.split(['(', '<']).next().unwrap_or("").trim()
                 })
                 .unwrap_or("<unknown>");
             let (expect_mapper, forbid, require): (&str, &[&str], &[&str]) = match enclosing_fn {
-                "deployments" | "deployment" | "deployments_anchored_under" => {
+                "deployments" | "deployment" | "deployments_anchored_under" | "visit_declarations" => {
                     ("map_deployment_row_err", &["\"object\"", "\"registration\""], &[])
                 }
-                "get_attrs" | "query" => ("map_stored_row_err", &[], &["\"object\""]),
+                "get_attrs" | "query" | "load_rows" => ("map_stored_row_err", &[], &["\"object\""]),
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
-                "grants" | "grant" | "grants_of_subject" | "grants_for_actor" | "exchanged_grants_for_actor" | "patch_grant_fields" | "record_exchange" | "consume_client_code" | "set_initial_secret" => {
-                    ("map_stored_row_err", &["\"object\"", "\"registration\""], &["\"grant\""])
-                }
+                "grants"
+                | "grant"
+                | "grants_of_subject"
+                | "grants_for_actor"
+                | "exchanged_grants_for_actor"
+                | "patch_grant_fields"
+                | "record_exchange"
+                | "consume_client_code"
+                | "set_initial_secret" => ("map_stored_row_err", &["\"object\"", "\"registration\""], &["\"grant\""]),
                 other => panic!(
                     "unexpected enclosing fn {other:?} for a from_value call -- this test's \
                      per-site table needs a new arm: {stmt:?}"
                 ),
             };
             if !stmt.contains(expect_mapper) {
-                wrong.push(format!(
-                    "fn {enclosing_fn}: expected `{expect_mapper}`, statement was {stmt:?}"
-                ));
+                wrong.push(format!("fn {enclosing_fn}: expected `{expect_mapper}`, statement was {stmt:?}"));
                 continue;
             }
             for f in forbid {
                 if stmt.contains(f) {
-                    wrong.push(format!(
-                        "fn {enclosing_fn}: must never pass {f} as its kind: {stmt:?}"
-                    ));
+                    wrong.push(format!("fn {enclosing_fn}: must never pass {f} as its kind: {stmt:?}"));
                 }
             }
             for r in require {
                 if !stmt.contains(r) {
-                    wrong.push(format!(
-                        "fn {enclosing_fn}: must pass {r} as its kind: {stmt:?}"
-                    ));
+                    wrong.push(format!("fn {enclosing_fn}: must pass {r} as its kind: {stmt:?}"));
                 }
             }
         }
@@ -2442,7 +2756,7 @@ mod tests {
         );
     }
 
-    // ---- restact#378 / #456: byte-order range scan and keyset (ADR-0028 amendment L7) ----
+    // ---- restact#378 / #456: byte-order range scan and keyset (ADR-0028 L7) ----
 
     use super::{build_query, prefix_upper_bound, BindValue};
     use crate::store::{Cursor, Query};
@@ -2462,11 +2776,7 @@ mod tests {
             ("\u{10FFFF}\u{10FFFF}", None),
         ];
         for (input, want) in cases {
-            assert_eq!(
-                prefix_upper_bound(input).as_deref(),
-                *want,
-                "prefix_upper_bound({input:?})"
-            );
+            assert_eq!(prefix_upper_bound(input).as_deref(), *want, "prefix_upper_bound({input:?})");
         }
     }
 
@@ -2517,19 +2827,12 @@ mod tests {
             let c_range = sql.contains("COLLATE \"C\"");
             assert!(range || c_range, "{label}: prefix must be a byte range: {sql}");
             let dir = if q.descending { "USING ~>~" } else { "USING ~<~" };
-            assert!(
-                sql.contains(dir) || sql.contains("COLLATE \"C\""),
-                "{label}: bytewise order expected: {sql}"
-            );
+            assert!(sql.contains(dir) || sql.contains("COLLATE \"C\""), "{label}: bytewise order expected: {sql}");
             assert!(
                 !sql.contains(") > (") && !sql.contains(") < ("),
                 "{label}: no row comparison (it uses the database collation): {sql}"
             );
-            assert_eq!(
-                built.binds.len(),
-                highest_placeholder(sql),
-                "{label}: a placeholder per bind: {sql}"
-            );
+            assert_eq!(built.binds.len(), highest_placeholder(sql), "{label}: a placeholder per bind: {sql}");
             // The prefix range itself: the lower bound is the prefix, the upper bound is
             // `prefix_upper_bound(prefix)`, each bound by placeholder.
             let bind_text = |n: usize| match &built.binds[n - 1] {
@@ -2539,12 +2842,8 @@ mod tests {
             let after = |op: &str| -> usize {
                 let at = sql.find(op).unwrap_or_else(|| panic!("{label}: no {op}: {sql}"));
                 let rest = sql[at + op.len()..].trim_start();
-                let digits: String = rest
-                    .strip_prefix('$')
-                    .unwrap()
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
+                let digits: String =
+                    rest.strip_prefix('$').unwrap().chars().take_while(|c| c.is_ascii_digit()).collect();
                 digits.parse().unwrap()
             };
             let lo = after("object_path ~>=~");
@@ -2623,9 +2922,7 @@ mod tests {
         );
         sqlx::raw_sql(sqlx::AssertSqlSafe(seed)).execute(&mut *conn).await?;
         sqlx::raw_sql("ANALYZE object_attrs").execute(&mut *conn).await?;
-        sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan")
-            .execute(&mut *conn)
-            .await?;
+        sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan").execute(&mut *conn).await?;
         sqlx::raw_sql("SET LOCAL enable_seqscan = off").execute(&mut *conn).await?;
         let mut plans = Vec::new();
         for (i, q) in queries.iter().enumerate() {
@@ -2635,14 +2932,11 @@ mod tests {
             let lits: Vec<String> = built.binds.iter().map(sql_literal).collect();
             let prepare = format!("PREPARE {name}({}) AS {}", types.join(", "), built.sql);
             sqlx::raw_sql(sqlx::AssertSqlSafe(prepare)).execute(&mut *conn).await?;
-            let explain =
-                format!("EXPLAIN (FORMAT JSON) EXECUTE {name}({})", lits.join(", "));
+            let explain = format!("EXPLAIN (FORMAT JSON) EXECUTE {name}({})", lits.join(", "));
             let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain)).fetch_all(&mut *conn).await?;
             let plan: serde_json::Value = rows[0].try_get(0)?;
             plans.push(plan);
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DEALLOCATE {name}")))
-                .execute(&mut *conn)
-                .await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DEALLOCATE {name}"))).execute(&mut *conn).await?;
         }
         Ok(plans)
     }
@@ -2653,8 +2947,7 @@ mod tests {
     /// key with a `Filter`.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_lp_prefix_range_keeps_the_index_under_a_generic_plan() {
-        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
-        else {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
             assert!(
                 std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
                 "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
@@ -2671,10 +2964,7 @@ mod tests {
         let tag = format!(
             "lp{}x{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         );
         let ws = format!("{tag}/ws/");
         let qa = Query { prefix: ws.clone(), limit: 51, ..Default::default() };
@@ -2684,12 +2974,7 @@ mod tests {
             cursor: Some(Cursor::new(format!("{tag}/ws/1"), format!("{tag}/ws/1"))),
             ..Default::default()
         };
-        let qc = Query {
-            prefix: ws.clone(),
-            order_by: Some("k".to_string()),
-            limit: 51,
-            ..Default::default()
-        };
+        let qc = Query { prefix: ws.clone(), order_by: Some("k".to_string()), limit: 51, ..Default::default() };
         for (label, q) in [("a", &qa), ("b", &qb), ("c", &qc)] {
             assert!(
                 matches!(build_query(q).binds.last(), Some(BindValue::Int(51))),
@@ -2760,15 +3045,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_lp_children_page_uses_the_parent_index() {
         use sqlx::Row;
-        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
-        else {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
             assert!(
                 std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
                 "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
             );
-            eprintln!(
-                "SKIP pg_lp_children_page_uses_the_parent_index: RESTACT_DATABASE_URL unset"
-            );
+            eprintln!("SKIP pg_lp_children_page_uses_the_parent_index: RESTACT_DATABASE_URL unset");
             return;
         };
         let _lockers = with_lockers();
@@ -2776,10 +3058,7 @@ mod tests {
         let tag = format!(
             "lc{}x{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         );
         let parent = format!("{tag}/x");
         let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
@@ -2798,9 +3077,7 @@ mod tests {
             );
             sqlx::raw_sql(sqlx::AssertSqlSafe(seed)).execute(&mut conn).await?;
             sqlx::raw_sql("ANALYZE object_attrs").execute(&mut conn).await?;
-            sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan")
-                .execute(&mut conn)
-                .await?;
+            sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan").execute(&mut conn).await?;
             sqlx::raw_sql("SET LOCAL enable_seqscan = off").execute(&mut conn).await?;
             let name = format!("lc_{}", tag.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -2809,9 +3086,7 @@ mod tests {
             )))
             .execute(&mut conn)
             .await?;
-            let explain = format!(
-                "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {name}('{parent}', '{parent}/', 100)"
-            );
+            let explain = format!("EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {name}('{parent}', '{parent}/', 100)");
             let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain)).fetch_all(&mut conn).await?;
             let plan: serde_json::Value = rows[0].try_get(0)?;
             Ok::<_, sqlx::Error>(plan)
@@ -2821,16 +3096,12 @@ mod tests {
         let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
         let plan = result.expect("seed + explain");
 
-        let root = plan
-            .get(0)
-            .and_then(|p| p.get("Plan"))
-            .unwrap_or_else(|| panic!("unexpected EXPLAIN shape: {plan}"));
+        let root =
+            plan.get(0).and_then(|p| p.get("Plan")).unwrap_or_else(|| panic!("unexpected EXPLAIN shape: {plan}"));
         let mut nodes = Vec::new();
         plan_nodes(root, &mut nodes);
-        let scans: Vec<_> = nodes
-            .iter()
-            .filter(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs"))
-            .collect();
+        let scans: Vec<_> =
+            nodes.iter().filter(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs")).collect();
         assert_eq!(scans.len(), 1, "one object_attrs node: {plan}");
         let scan = scans[0];
         let kind = scan["Node Type"].as_str().unwrap_or("");
@@ -2862,37 +3133,23 @@ mod tests {
     /// property value broken by path, and nothing outside the prefix.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_lp_desc_property_order_pages_exactly_once() {
-        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
-        else {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
             assert!(
                 std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
                 "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
             );
-            eprintln!(
-                "SKIP pg_lp_desc_property_order_pages_exactly_once: RESTACT_DATABASE_URL unset"
-            );
+            eprintln!("SKIP pg_lp_desc_property_order_pages_exactly_once: RESTACT_DATABASE_URL unset");
             return;
         };
         let pg = lp_connect(&url);
         let tag = format!(
             "lpd{}x{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         );
         let attrs = |k: &str| crate::store::Attrs::from([("k".to_string(), k.into())]);
         // (path suffix, k): two rows share k = "d", two share "a".
-        let rows = [
-            ("r1", "b"),
-            ("r2", "d"),
-            ("r3", "a"),
-            ("r4", "c"),
-            ("r5", "d"),
-            ("r6", "e"),
-            ("r7", "a"),
-        ];
+        let rows = [("r1", "b"), ("r2", "d"), ("r3", "a"), ("r4", "c"), ("r5", "d"), ("r6", "e"), ("r7", "a")];
         let mut written: Vec<String> = Vec::new();
         // Outside the prefix and highest-valued: a sibling after the range, and a row
         // at exactly the exclusive upper bound (must be excluded).
@@ -2912,14 +3169,17 @@ mod tests {
             let mut got = Vec::new();
             let mut cursor = None;
             for _ in 0..20 {
-                let (page, next) = pg.store.query(&Query {
-                    prefix: format!("{tag}/"),
-                    order_by: Some("k".to_string()),
-                    descending: true,
-                    limit: 2,
-                    cursor: cursor.take(),
-                    ..Default::default()
-                }).map_err(io)?;
+                let (page, next) = pg
+                    .store
+                    .query(&Query {
+                        prefix: format!("{tag}/"),
+                        order_by: Some("k".to_string()),
+                        descending: true,
+                        limit: 2,
+                        cursor: cursor.take(),
+                        ..Default::default()
+                    })
+                    .map_err(io)?;
                 if page.len() > 2 {
                     return Err(format!("page over the limit: {}", page.len()));
                 }
@@ -2952,10 +3212,7 @@ mod tests {
         format!(
             "{kind}{}x{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         )
     }
 
@@ -2980,11 +3237,7 @@ mod tests {
     }
 
     /// Seed `paths` (each with `owner`), run `f`, always delete them again.
-    fn with_rows<R>(
-        pg: &crate::pg::PgBackends,
-        rows: &[(String, Option<&str>)],
-        f: impl FnOnce() -> R,
-    ) -> R {
+    fn with_rows<R>(pg: &crate::pg::PgBackends, rows: &[(String, Option<&str>)], f: impl FnOnce() -> R) -> R {
         for (p, o) in rows {
             pg.store.put_attrs(p, &owned(*o)).unwrap();
         }
@@ -3099,15 +3352,10 @@ mod tests {
         let Some(url) = ancestry_url("pg_a_ancestry_bound_and_internal_keys") else { return };
         let pg = lp_connect(&url);
         let x = format!("{}/ws", ancestry_tag("anc"));
-        let own: Vec<(String, Option<&str>)> =
-            (0..6).map(|i| (format!("{x}/a{i}"), Some("alice"))).collect();
-        let got = with_rows(&pg, &own, || {
-            pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap()
-        });
+        let own: Vec<(String, Option<&str>)> = (0..6).map(|i| (format!("{x}/a{i}"), Some("alice"))).collect();
+        let got = with_rows(&pg, &own, || pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap());
         assert!(matches!(got, Probe::BoundReached), "{got:?}");
-        let got = with_rows(&pg, &own[..4], || {
-            pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap()
-        });
+        let got = with_rows(&pg, &own[..4], || pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap());
         assert!(matches!(got, Probe::None), "{got:?}");
     }
 
@@ -3118,11 +3366,8 @@ mod tests {
         };
         let pg = lp_connect(&url);
         let x = format!("{}/ws", ancestry_tag("anc"));
-        let own: Vec<(String, Option<&str>)> =
-            (0..5).map(|i| (format!("{x}/a{i}"), Some("alice"))).collect();
-        let got = with_rows(&pg, &own, || {
-            pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap()
-        });
+        let own: Vec<(String, Option<&str>)> = (0..5).map(|i| (format!("{x}/a{i}"), Some("alice"))).collect();
+        let got = with_rows(&pg, &own, || pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap());
         assert!(matches!(got, Probe::BoundReached), "{got:?}");
     }
 
@@ -3133,9 +3378,7 @@ mod tests {
         let Some(url) = ancestry_url("pg_a_ancestry_bench") else { return };
         let pg = lp_connect(&url);
         let x = format!("{}/ws", ancestry_tag("anb"));
-        let own: Vec<(String, Option<&str>)> = (0..10_000)
-            .map(|i| (format!("{x}/a{i:05}"), Some("alice")))
-            .collect();
+        let own: Vec<(String, Option<&str>)> = (0..10_000).map(|i| (format!("{x}/a{i:05}"), Some("alice"))).collect();
         with_rows(&pg, &own, || {
             let t = std::time::Instant::now();
             let p = pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap();
@@ -3172,18 +3415,11 @@ mod tests {
             sqlx::raw_sql("ANALYZE object_attrs").execute(&mut conn).await?;
             let mut plans = Vec::new();
             for mode in ["force_custom_plan", "force_generic_plan"] {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET plan_cache_mode = {mode}")))
-                    .execute(&mut conn)
-                    .await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET plan_cache_mode = {mode}"))).execute(&mut conn).await?;
                 let name = format!("anp_{}", mode);
-                let prepare = format!(
-                    "PREPARE {name}(text, text, text, bigint) AS {}",
-                    PROBE_FOREIGN_DESCENDANT_SQL
-                );
+                let prepare = format!("PREPARE {name}(text, text, text, bigint) AS {}", PROBE_FOREIGN_DESCENDANT_SQL);
                 sqlx::raw_sql(sqlx::AssertSqlSafe(prepare)).execute(&mut conn).await?;
-                let explain = format!(
-                    "EXPLAIN (FORMAT JSON) EXECUTE {name}('{x}/', '{x}0', 'alice', 100)"
-                );
+                let explain = format!("EXPLAIN (FORMAT JSON) EXECUTE {name}('{x}/', '{x}0', 'alice', 100)");
                 let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain)).fetch_all(&mut conn).await?;
                 let plan: serde_json::Value = rows[0].try_get(0)?;
                 plans.push((mode, plan));
@@ -3196,10 +3432,7 @@ mod tests {
             let root = plan.get(0).and_then(|p| p.get("Plan")).expect("plan shape");
             let mut nodes = Vec::new();
             plan_nodes(root, &mut nodes);
-            assert!(
-                !nodes.iter().any(|n| n["Node Type"] == "Seq Scan"),
-                "({mode}) seq scan: {plan}"
-            );
+            assert!(!nodes.iter().any(|n| n["Node Type"] == "Seq Scan"), "({mode}) seq scan: {plan}");
             let scan = nodes
                 .iter()
                 .find(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs"))
@@ -3341,9 +3574,11 @@ mod tests {
         let _lockers = with_lockers();
         let schema = format!("oc9_{}", ancestry_tag("s"));
         let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
-        conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
-            .await
-            .unwrap();
+        conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA {schema}; SET search_path TO {schema};"
+        ))))
+        .await
+        .unwrap();
         let outcome = async {
             conn.execute(sqlx::raw_sql(
                 "CREATE TABLE object_attrs (object_path text PRIMARY KEY, attrs jsonb NOT NULL);
@@ -3356,16 +3591,16 @@ mod tests {
             ))
             .await
             .map_err(|e| format!("seeding the rows: {e}"))?;
-            conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(migration.clone()))).await.map_err(|e| format!("the migration: {e}"))?;
+            conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(migration.clone())))
+                .await
+                .map_err(|e| format!("the migration: {e}"))?;
             let rows = sqlx::query("SELECT owner, n FROM object_counts ORDER BY owner")
                 .fetch_all(&mut conn)
                 .await
                 .map_err(|e| format!("reading object_counts: {e}"))?;
-            let got: Vec<(String, i64)> =
-                rows.iter().map(|r| (r.get::<String, _>(0), r.get::<i64, _>(1))).collect();
-            let negative = sqlx::query("INSERT INTO object_counts (owner, n) VALUES ('neg', -1)")
-                .execute(&mut conn)
-                .await;
+            let got: Vec<(String, i64)> = rows.iter().map(|r| (r.get::<String, _>(0), r.get::<i64, _>(1))).collect();
+            let negative =
+                sqlx::query("INSERT INTO object_counts (owner, n) VALUES ('neg', -1)").execute(&mut conn).await;
             Ok::<_, String>((got, negative.is_err()))
         }
         .await;
@@ -3491,6 +3726,246 @@ mod tests {
         ob::s13_stress(vec![ob_store(&url, None, None), ob_store(&url, None, None)], 4, 150, &ancestry_tag("ob13"));
     }
 
+    /// A delete that waited for an owner change credits the new owner, also when that change stored the
+    /// owner's first counts row: the row is newer than the snapshot the delete's statement began with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_delete_credits_an_owner_whose_first_counts_row_it_waited_for() {
+        let Some(url) = oc_url("pg_ob_delete_credits_an_owner_whose_first_counts_row_it_waited_for") else { return };
+        // A database of its own, so only this test's delete can be the backend seen waiting below.
+        let mut units = crate::pg::test_support::reserve(crate::pg::test_support::POOLS_WEIGHT + 3);
+        let drop_unit = units.split(1);
+        let _units = crate::pg::test_support::scope(units);
+        let (url, _drop) = crate::pg::test_support::scratch_database(&url, "pgob", drop_unit).await;
+        let tag = ancestry_tag("ob16");
+        let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
+        let path = format!("{tag}/a1");
+        let s = ob_store(&url, None, None);
+        ob::put(&*s, &tag, &path, "b1", &alice, 10).unwrap();
+        ob::stage(&*s, &tag, "b2");
+        let moved = serde_json::to_value(ob::brow(&tag, "b2", Some(&bob), 47.into())).unwrap();
+
+        // The other node's owner change, held open with every row it writes already written.
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        sqlx::query("BEGIN").execute(&mut other).await.unwrap();
+        sqlx::query("UPDATE object_counts SET n = 0, bytes = 0 WHERE owner = $1")
+            .bind(&alice)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO object_counts (owner, n, bytes) VALUES ($1, 1, 47)")
+            .bind(&bob)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE object_attrs SET attrs = $2 WHERE object_path = $1")
+            .bind(&path)
+            .bind(&moved)
+            .execute(&mut other)
+            .await
+            .unwrap();
+
+        let (deleter, target) = (s.clone(), path.clone());
+        let delete = std::thread::spawn(move || deleter.delete_attrs(&target));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' \
+                 AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
+            )
+            .fetch_one(&mut other)
+            .await
+            .unwrap();
+            if blocked > 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline && !delete.is_finished(), "the delete never waited");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        sqlx::query("COMMIT").execute(&mut other).await.unwrap();
+        delete.join().expect("the delete thread").expect("the delete");
+
+        assert!(s.get_attrs(&path).unwrap().is_empty(), "the row is gone");
+        for owner in [&alice, &bob] {
+            ob::assert_bytes(&*s, owner, 0, "no row is left");
+            assert_eq!(s.owner_object_count(owner).unwrap(), 0, "no row is left: count of {owner}");
+        }
+        crate::tests::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
+    }
+
+    /// The drift warning is judged on the tally the removal changed, not on the one it saw before it waited for
+    /// another node's transaction: silent when the tally counts the row, logged when it does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_the_drift_warning_judges_the_tally_a_removal_waited_for() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        struct Case {
+            name: &'static str,
+            /// The other node moves the object to bob while the removal waits; otherwise it is bob's from the start.
+            moved: bool,
+            /// Bob's count and bytes when the removal starts, and as the other node commits them.
+            tally: [(i64, i64); 2],
+            batch: bool,
+            warns: bool,
+            /// The bytes of each object the removal deletes, and of each one the same batch writes for bob.
+            deletes: &'static [i64],
+            writes: &'static [i64],
+        }
+        let case =
+            |name, moved, tally, batch, warns| Case { name, moved, tally, batch, warns, deletes: &[10], writes: &[] };
+        let swap =
+            |name, deletes, writes, tally, warns| Case { deletes, writes, ..case(name, false, tally, true, warns) };
+        const NONE: (i64, i64) = (0, 0);
+        const COUNTED: (i64, i64) = (1, 10);
+        const FEW_BYTES: (i64, i64) = (1, 9);
+        let cases = [
+            case("moved, counted", true, [NONE, COUNTED], false, false),
+            case("moved, not counted", true, [COUNTED, NONE], false, true),
+            case("lowered to zero", false, [COUNTED, NONE], false, true),
+            case("raised from zero", false, [NONE, COUNTED], false, false),
+            case("bytes lowered", false, [COUNTED, FEW_BYTES], false, true),
+            case("bytes raised", false, [FEW_BYTES, COUNTED], false, false),
+            case("batch, moved, counted", true, [NONE, COUNTED], true, false),
+            case("batch, lowered to zero", false, [COUNTED, NONE], true, true),
+            case("batch, raised from zero", false, [NONE, COUNTED], true, false),
+            case("batch, bytes lowered", false, [COUNTED, FEW_BYTES], true, true),
+            case("batch, bytes raised", false, [FEW_BYTES, COUNTED], true, false),
+            swap("more bytes, count lowered", &[10, 10], &[50], [(2, 20), (0, 20)], true),
+            swap("more bytes, count raised", &[10, 10], &[50], [(0, 20), (2, 20)], false),
+            swap("more objects, bytes lowered", &[50], &[10, 10], [(1, 50), (1, 0)], true),
+            swap("more objects, bytes raised", &[50], &[10, 10], [(1, 0), (1, 50)], false),
+        ];
+        let Some(url) = oc_url("pg_oc_the_drift_warning_judges_the_tally_a_removal_waited_for") else { return };
+        // A database of its own, so only this test's removal can be the backend seen waiting below.
+        let mut units = crate::pg::test_support::reserve(crate::pg::test_support::POOLS_WEIGHT + 3);
+        let drop_unit = units.split(1);
+        let _units = crate::pg::test_support::scope(units);
+        let (url, _drop) = crate::pg::test_support::scratch_database(&url, "pgoc", drop_unit).await;
+        let s = oc_store(&url, None);
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        let tag = ancestry_tag("oc17");
+        const SET_TALLY: &str = "INSERT INTO object_counts (owner, n, bytes) VALUES ($1, $2, $3) \
+             ON CONFLICT (owner) DO UPDATE SET n = EXCLUDED.n, bytes = EXCLUDED.bytes";
+        let mut wrong = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            let (alice, bob) = (format!("alice{i}"), format!("bob{i}"));
+            let paths: Vec<String> = (0..c.deletes.len()).map(|k| format!("drift{i}/{k}")).collect();
+            for (path, bytes) in paths.iter().zip(c.deletes) {
+                ob::put(&*s, &tag, path, "b", if c.moved { &alice } else { &bob }, *bytes as u64).unwrap();
+            }
+            let row = |bytes: i64| ob::brow(&tag, "b", Some(&bob), bytes.into());
+            let writes: Vec<_> =
+                c.writes.iter().enumerate().map(|(k, bytes)| (format!("drift{i}/new{k}"), row(*bytes))).collect();
+            let [before, after] = c.tally;
+            sqlx::query(SET_TALLY).bind(&bob).bind(before.0).bind(before.1).execute(&mut other).await.unwrap();
+
+            sqlx::query("BEGIN").execute(&mut other).await.unwrap();
+            if c.moved {
+                sqlx::query("UPDATE object_attrs SET attrs = $2 WHERE object_path = $1")
+                    .bind(&paths[0])
+                    .bind(serde_json::to_value(row(c.deletes[0])).unwrap())
+                    .execute(&mut other)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(SET_TALLY).bind(&bob).bind(after.0).bind(after.1).execute(&mut other).await.unwrap();
+
+            let layer = crate::telemetry::test_capture::CaptureLayer::new();
+            let (remover, targets, batch, seen) = (s.clone(), paths.clone(), c.batch, layer.clone());
+            let removal = std::thread::spawn(move || {
+                let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(seen));
+                if batch {
+                    remover.put_delete_batch(&writes, &targets)
+                } else {
+                    remover.delete_attrs(&targets[0])
+                }
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' \
+                     AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
+                )
+                .fetch_one(&mut other)
+                .await
+                .unwrap();
+                if blocked > 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline && !removal.is_finished(),
+                    "{}: the removal never waited",
+                    c.name
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            sqlx::query("COMMIT").execute(&mut other).await.unwrap();
+            removal.join().expect("the removal thread").expect("the removal");
+
+            assert!(paths.iter().all(|p| s.get_attrs(p).unwrap().is_empty()), "{}: the rows are gone", c.name);
+            let left = |tally: i64, added: i64, removed: i64| (tally + added - removed).max(0) as u64;
+            let count = left(after.0, c.writes.len() as i64, c.deletes.len() as i64);
+            assert_eq!(s.owner_object_count(&bob).unwrap(), count, "{}: the stored count", c.name);
+            ob::assert_bytes(&*s, &bob, left(after.1, c.writes.iter().sum(), c.deletes.iter().sum()), c.name);
+            let warned = layer.all_text().contains("the tally has drifted");
+            if warned != c.warns {
+                wrong.push(format!("{}: warned {warned}", c.name));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// The server's lock table is shared by every node, so a delete must not fill it with one lock for each
+    /// shared-scope row it removes: only the object's own path is locked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_a_batch_takes_no_path_lock_for_the_shared_rows_it_deletes() {
+        let Some(url) = oc_url("pg_ob_a_batch_takes_no_path_lock_for_the_shared_rows_it_deletes") else { return };
+        let _units = with_lockers();
+        let path = format!("{}/o", ancestry_tag("ob15"));
+        let s = ob_store(&url, None, None);
+        let row = crate::store::Attrs::from_iter([("n".to_string(), 1.into())]);
+        let mut rows = vec![(path.clone(), row.clone())];
+        rows.extend((0..40).map(|i| (format!("@shared/{path}/{{id}}/{i}"), row.clone())));
+        s.put_attrs_batch(&rows).unwrap();
+        let paths: Vec<String> = rows.into_iter().map(|(p, _)| p).collect();
+
+        // Hold the object's row, so the batch stops with every path lock it takes already held.
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        sqlx::query("BEGIN").execute(&mut other).await.unwrap();
+        sqlx::query("SELECT 1 FROM object_attrs WHERE object_path = $1 FOR UPDATE")
+            .bind(&path)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        let (deleter, gone) = (s.clone(), paths.clone());
+        let delete = std::thread::spawn(move || deleter.put_delete_batch(&[], &gone));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let held: i64 = loop {
+            // `objsubid = 2` is the two-key form of an advisory lock.
+            let (blocked, held): (i64, i64) = sqlx::query_as(
+                "SELECT count(DISTINCT w.pid), \
+                   (SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2 \
+                    AND l.classid::bigint = $1 AND l.pid = ANY (array_agg(w.pid))) \
+                 FROM pg_locks w WHERE NOT w.granted AND w.locktype = 'transactionid' \
+                 AND pg_backend_pid() = ANY (pg_blocking_pids(w.pid))",
+            )
+            .bind(i64::from(super::PATH_LOCK_CLASS))
+            .fetch_one(&mut other)
+            .await
+            .unwrap();
+            if blocked > 0 {
+                break held;
+            }
+            assert!(std::time::Instant::now() < deadline && !delete.is_finished(), "the batch never waited");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        sqlx::query("COMMIT").execute(&mut other).await.unwrap();
+        delete.join().expect("the delete thread").expect("the batch");
+
+        assert_eq!(held, 1, "the object's path alone is locked");
+        for p in &paths {
+            assert!(s.get_attrs(p).unwrap().is_empty(), "{p} is gone");
+        }
+    }
+
     /// A recount rebuilds the bytes from the rows: drift in either direction is repaired.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_ob_recount_repairs_bytes_drift() {
@@ -3538,13 +4013,16 @@ mod tests {
         let earlier: Vec<String> =
             files.iter().filter(|(n, _)| *n < 18).map(|(_, p)| std::fs::read_to_string(p).unwrap()).collect();
         let t = ancestry_tag("ob11");
-        let (h1, h2) = (crate::tests::blob_gc_tests::sc::blob(&t, "h1"), crate::tests::blob_gc_tests::sc::blob(&t, "h2"));
+        let (h1, h2) =
+            (crate::tests::blob_gc_tests::sc::blob(&t, "h1"), crate::tests::blob_gc_tests::sc::blob(&t, "h2"));
         let schema = format!("ob11_{}", t.to_lowercase());
         let _units = raw_units(1);
         let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
-        conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
-            .await
-            .unwrap();
+        conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA {schema}; SET search_path TO {schema};"
+        ))))
+        .await
+        .unwrap();
         let outcome = async {
             for (i, sql) in earlier.iter().enumerate() {
                 conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone())))
@@ -3601,16 +4079,19 @@ mod tests {
                 .await
                 .map_err(|e| format!("reading after the old-node upsert: {e}"))?;
             let after: Vec<(String, i64)> = after.iter().map(|r| (r.get(0), r.get(1))).collect();
-            let negative = conn
-                .execute(sqlx::raw_sql("INSERT INTO object_counts (owner, n, bytes) VALUES ('neg', 0, -1)"))
-                .await;
+            let negative =
+                conn.execute(sqlx::raw_sql("INSERT INTO object_counts (owner, n, bytes) VALUES ('neg', 0, -1)")).await;
             Ok::<_, String>((got, old_node, after, negative.is_err()))
         }
         .await;
         let _ = conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))).await;
         let (got, old_node, after, negative_refused) = outcome.expect("migration run");
         let seeded = |v: &[(String, i64)], o: &str| v.iter().find(|(k, _)| k == o).map(|(_, b)| *b);
-        assert_eq!(seeded(&got, "alice"), Some(150), "alice: 100 + \"50\"; \"1e3\" and the JSON row charge nothing: {got:?}");
+        assert_eq!(
+            seeded(&got, "alice"),
+            Some(150),
+            "alice: 100 + \"50\"; \"1e3\" and the JSON row charge nothing: {got:?}"
+        );
         assert_eq!(seeded(&got, "bob"), Some(7), "bob: {got:?}");
         assert_eq!(got.len(), 2, "an ownerless row seeds no owner: {got:?}");
         old_node.expect("an older node's INSERT (owner, n) ON CONFLICT must keep working after 0018");
@@ -3727,29 +4208,44 @@ mod tests {
         let obj = format!("{tag}/one");
         let route = format!("{obj}:v");
         let (store, exec) = setup_on(oc_store(&url, None));
-        exec.object_put(&obj, &principal("alice"), [("k".to_string(), serde_json::json!("v"))].into_iter().collect(), None)
-            .expect("seed on postgres");
-        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
-            // Control: healthy, a non-owner is refused 403 and the owner proceeds.
-            match object_binding_gate(binding, &*exec, &principal("bob"), &route, true) {
-                GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "{binding:?} control"),
-                other => panic!("{binding:?} control: {other:?}"),
-            }
-            assert!(matches!(object_binding_gate(binding, &*exec, &principal("alice"), &route, true), GateDecision::Proceed));
-            store.fail_get_attrs(&obj);
-            let before = store.injected();
-            for who in ["bob", "alice"] {
-                match object_binding_gate(binding, &*exec, &principal(who), &route, true) {
-                    GateDecision::Reject { status, detail, .. } => {
-                        assert_eq!(status.as_u16(), 503, "{binding:?} {who}: {detail}");
-                        assert!(!detail.contains("injected"), "the store error text must not reach the client: {detail}");
-                    }
-                    other => panic!("{binding:?} {who}: a store read error must refuse 503, got {other:?}"),
-                }
-            }
-            assert!(store.injected() > before, "{binding:?}: the injected get_attrs fault never fired");
-            store.heal();
+        exec.object_put(
+            &obj,
+            &principal("alice"),
+            [
+                ("k".to_string(), serde_json::json!("v")),
+                (
+                    "$policy".to_string(),
+                    serde_json::json!(r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            None,
+        )
+        .expect("seed on postgres");
+        let binding = ObjectBinding::Strict;
+        // Control: healthy, a non-owner is refused 403 and the owner proceeds.
+        match object_binding_gate(binding, &*exec, &principal("bob"), &route, true) {
+            GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "control"),
+            other => panic!("control: {other:?}"),
         }
+        assert!(matches!(
+            object_binding_gate(binding, &*exec, &principal("alice"), &route, true),
+            GateDecision::Proceed
+        ));
+        store.fail_get_attrs(&obj);
+        let before = store.injected();
+        for who in ["bob", "alice"] {
+            match object_binding_gate(binding, &*exec, &principal(who), &route, true) {
+                GateDecision::Reject { status, detail, .. } => {
+                    assert_eq!(status.as_u16(), 503, "{who}: {detail}");
+                    assert!(!detail.contains("injected"), "the store error text must not reach the client: {detail}");
+                }
+                other => panic!("{who}: a store read error must refuse 503, got {other:?}"),
+            }
+        }
+        assert!(store.injected() > before, "the injected get_attrs fault never fired");
+        store.heal();
         let a = store.get_attrs(&obj).expect("healed read");
         assert_eq!(a.get("$owner").and_then(|v| v.as_str()), Some("alice"), "ownership intact, nothing re-created");
     }
@@ -3791,7 +4287,11 @@ mod tests {
             Ok(out) => panic!("a store error loading the bound object must fail the invocation, the verb saw {out:?}"),
         }
         assert!(store.injected() > before, "the injected get_attrs fault never fired");
-        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), runs, "the verb must not run on a snapshot it could not load");
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            runs,
+            "the verb must not run on a snapshot it could not load"
+        );
         store.heal();
         assert_eq!(run(&exec, &obj).expect("healed"), "hello|5");
     }

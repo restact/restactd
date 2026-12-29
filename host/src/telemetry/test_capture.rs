@@ -193,9 +193,7 @@ where
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let mut visitor = FieldVisitor::default();
         attrs.record(&mut visitor);
-        let parent = ctx
-            .span(id)
-            .and_then(|s| s.parent().map(|p| p.id().into_u64()));
+        let parent = ctx.span(id).and_then(|s| s.parent().map(|p| p.id().into_u64()));
         let mut inner = self.0.lock().expect("capture mutex");
         inner.spans.push(CapturedSpan {
             name: attrs.metadata().name().to_string(),

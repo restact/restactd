@@ -28,7 +28,7 @@ License: MIT
  1 file changed, 82 insertions(+), 3 deletions(-)
 
 diff --git a/libregexp.c b/libregexp.c
-index 53d350e..8736854 100644
+index 7788091..658e43a 100644
 --- a/libregexp.c
 +++ b/libregexp.c
 @@ -105,6 +105,8 @@ typedef struct {
@@ -40,7 +40,7 @@ index 53d350e..8736854 100644
      union {
          char error_msg[TMP_BUF_SIZE];
          char tmp_buf[TMP_BUF_SIZE];
-@@ -1791,6 +1793,77 @@ static int re_parse_captures(REParseState *s, int *phas_named_captures,
+@@ -1793,6 +1795,77 @@ static int re_parse_captures(REParseState *s, int *phas_named_captures,
      }
  }
  
@@ -118,7 +118,7 @@ index 53d350e..8736854 100644
  static int re_count_captures(REParseState *s)
  {
      if (s->total_capture_count < 0) {
-@@ -2097,7 +2170,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
+@@ -2099,7 +2172,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
          case 'k':
              {
                  const uint8_t *p1;
@@ -127,7 +127,7 @@ index 53d350e..8736854 100644
                  bool is_forward;
                  
                  p1 = p;
-@@ -2123,7 +2196,9 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
+@@ -2125,7 +2198,9 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                  if (n == 0) {
                      /* no capture name parsed before, try to look
                         after (inefficient, but hopefully not common */
@@ -138,7 +138,7 @@ index 53d350e..8736854 100644
                      if (n == 0) {
                          if (s->is_unicode || re_has_named_captures(s))
                              return re_parse_error(s, "group name not defined");
-@@ -2138,7 +2213,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
+@@ -2140,7 +2215,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                  /* emit back references to all the captures indexes matching the group name */
                  re_emit_op_u8(s, REOP_back_reference + 2 * is_backward_dir + s->ignore_case, n);
                  if (is_forward) {
@@ -147,7 +147,7 @@ index 53d350e..8736854 100644
                  } else {
                      find_group_name(s, s->u.tmp_buf, true);
                  }
-@@ -2607,6 +2682,8 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
+@@ -2609,6 +2684,8 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
  
      dbuf_init2(&s->byte_code, opaque, lre_bytecode_realloc);
      dbuf_init2(&s->group_names, opaque, lre_realloc);
@@ -156,7 +156,7 @@ index 53d350e..8736854 100644
  
      dbuf_put_u16(&s->byte_code, re_flags); /* first element is the flags */
      dbuf_putc(&s->byte_code, 0); /* second element is the number of captures */
-@@ -2628,6 +2705,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
+@@ -2630,6 +2707,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
      error:
          dbuf_free(&s->byte_code);
          dbuf_free(&s->group_names);
@@ -164,7 +164,7 @@ index 53d350e..8736854 100644
          js__pstrcpy(error_msg, error_msg_size, s->u.error_msg);
          *plen = 0;
          return NULL;
-@@ -2668,6 +2746,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
+@@ -2670,6 +2748,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
                  lre_get_flags(s->byte_code.buf) | LRE_FLAG_NAMED_GROUPS);
      }
      dbuf_free(&s->group_names);
@@ -173,5 +173,4 @@ index 53d350e..8736854 100644
  #ifdef DUMP_REOP
      lre_dump_bytecode(s->byte_code.buf, s->byte_code.size);
 -- 
-2.56.0
-
+2.56.1

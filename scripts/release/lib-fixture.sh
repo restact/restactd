@@ -65,7 +65,7 @@ fx_pins() { # REPO TAG REV X86_LINUX ARM_LINUX ARM_DARWIN : a pins commit on mai
 fx_tree() { # DIR WS_VERSION KIND : a lockstep workspace the real bump-version.sh --check accepts
   local d="$1" v="$2" kind="$3" s="0.1.0" c lk
   mkdir -p "$d/host/cwasm/src" "$d/host/src" "$d/conformance/src" "$d/cli/src" "$d/sdk/rust/src" "$d/scripts/release" \
-    "$d/examples/word-count-sdk" "$d/examples/summarize-sdk" "$d/examples/clock-probe-sdk" "$d/examples/obj-probe-sdk" "$d/examples/bytes-sdk" "$d/examples/http-sdk"
+    "$d/examples/word-count-sdk" "$d/examples/summarize-sdk" "$d/examples/clock-probe-sdk" "$d/examples/obj-probe-wscope-sdk" "$d/examples/obj-probe-sdk" "$d/examples/bytes-sdk" "$d/examples/http-sdk"
   for c in host/cwasm host conformance cli sdk/rust; do : > "$d/$c/src/lib.rs"; done
   cat > "$d/Cargo.toml" <<TOML
 [workspace]
@@ -118,7 +118,7 @@ LOCK
   fx_pins_file "$d/$FX_PINS_REL" "" "" "" "" ""
   printf '[package]\nname = "restact-sdk"\nversion = "%s"\nedition = "2021"\n' "$s" > "$d/sdk/rust/Cargo.toml"
   printf '# Changelog\n\n## [Unreleased]\n\n- An SDK entry.\n' > "$d/sdk/rust/CHANGELOG.md"
-  for lk in sdk/rust examples/word-count-sdk examples/summarize-sdk examples/clock-probe-sdk examples/obj-probe-sdk examples/bytes-sdk examples/http-sdk; do
+  for lk in sdk/rust examples/word-count-sdk examples/summarize-sdk examples/clock-probe-sdk examples/obj-probe-wscope-sdk examples/obj-probe-sdk examples/bytes-sdk examples/http-sdk; do
     printf 'version = 4\n\n[[package]]\nname = "restact-sdk"\nversion = "%s"\n' "$s" > "$d/$lk/Cargo.lock"
   done
 }

@@ -1,7 +1,8 @@
 //! restactd#937: a U+0000 in a READ-side parameter answers the same on every store (ADR-0140, the
 //! maintainer ruling of 2026-11-05: PostgreSQL answers it with an empty page, like Mem and Fs).
 //! No stored path, key or value holds U+0000, so such a parameter matches nothing: an empty page
-//! for the query surfaces and "unknown grant" for a token-exchange `subject_token`.
+//! for the query surfaces (a query PREFIX with U+0000 is refused as invalid-input, like any prefix the
+//! listing refuses) and "unknown grant" for a token-exchange `subject_token`.
 //!
 //! Every name starts `nul_937_` (the CI postgres step filters on it). Each cell loops
 //! [`backends`] (Mem, Fs and, under `--features postgres` with `RESTACT_DATABASE_URL`, PostgreSQL).
@@ -18,8 +19,8 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::tests::grants_tests::{backends, call, state_on, token, uniq};
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, call, state_on, token, uniq};
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
@@ -39,15 +40,18 @@ fn principal(sub: &str) -> Principal {
 }
 
 async fn put(st: &Arc<AppState>, tok: &str, path: &str, body: Value) {
-    let r = call(st, "PUT", &format!("/v1/{path}"), Some(tok), Some(body)).await;
+    let r = call(st, "PUT", &format!("/act/{path}"), Some(tok), Some(body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "seed {path}: {}", r.text);
 }
 
 fn paths(j: &Value) -> Vec<String> {
-    j["objects"].as_array().map(|a| a.iter().filter_map(|o| o["path"].as_str().map(String::from)).collect()).unwrap_or_default()
+    j["objects"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|o| o["path"].as_str().map(String::from)).collect())
+        .unwrap_or_default()
 }
 
-// ---- GET /v1?filter= ------------------------------------------------------------------------
+// ---- GET /act?filter= ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
@@ -60,7 +64,7 @@ async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
         put(&st, &alice, &format!("{t}/a"), json!({"color": "red", "$policy": pol})).await;
 
         // Control: a clean filter on the same store finds the object.
-        let ok = call(&st, "GET", &format!("/v1?prefix={t}/&filter=color%3Dred"), Some(&alice), None).await;
+        let ok = call(&st, "GET", &format!("/act?prefix={t}/&filter=color%3Dred"), Some(&alice), None).await;
         assert_eq!(ok.status, StatusCode::OK, "[{n}] control: {}", ok.text);
         assert_eq!(paths(&ok.json), vec![format!("{t}/a")], "[{n}] control finds the object: {}", ok.text);
 
@@ -71,13 +75,19 @@ async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
             ("key and value", "co%00lor=re%00d"),
             ("value only, empty rest", "color=%00"),
         ] {
-            let r = call(&st, "GET", &format!("/v1?prefix={t}/&filter={f}"), Some(&alice), None).await;
-            assert_eq!(r.status, StatusCode::OK, "[{n}] filter {what}: expected an empty 200 page, got {}: {}", r.status, r.text);
+            let r = call(&st, "GET", &format!("/act?prefix={t}/&filter={f}"), Some(&alice), None).await;
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "[{n}] filter {what}: expected an empty 200 page, got {}: {}",
+                r.status,
+                r.text
+            );
             assert!(paths(&r.json).is_empty(), "[{n}] filter {what}: a NUL parameter matches nothing: {}", r.text);
             assert!(r.json.get("nextPageToken").is_none(), "[{n}] filter {what}: no continuation: {}", r.text);
         }
         // Without a prefix too (the whole-store listing path).
-        let r = call(&st, "GET", "/v1?filter=co%00lor%3Dred", Some(&alice), None).await;
+        let r = call(&st, "GET", "/act?filter=co%00lor%3Dred", Some(&alice), None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] filter key, no prefix: {}", r.text);
         assert!(paths(&r.json).is_empty(), "[{n}] filter key, no prefix: {}", r.text);
     }
@@ -95,7 +105,9 @@ fn query_handler() -> NativeHandler {
         let order = (a(2) != "-").then(|| a(2));
         let pred = (a(4) != "-").then(|| (a(4), a(5)));
         let line = match ctx.query(a(1), order, a(3) == "desc", pred, 50, None) {
-            Ok((objs, next)) => format!("OK:{}:{}", objs.iter().map(|o| o.path.clone()).collect::<Vec<_>>().join(","), next.is_some()),
+            Ok((objs, next)) => {
+                format!("OK:{}:{}", objs.iter().map(|o| o.path.clone()).collect::<Vec<_>>().join(","), next.is_some())
+            }
             Err(InvocationError { code, message }) => format!("ERR:{code}:{message}"),
         };
         Ok(line.into_bytes())
@@ -103,7 +115,7 @@ fn query_handler() -> NativeHandler {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() {
+async fn nul_937_native_query_with_u0000_answers_the_same_on_every_store() {
     for b in backends() {
         let n = b.name;
         let store: Arc<dyn Store> = b.store.clone();
@@ -113,7 +125,11 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
         s.granted_data = true;
         exec.register_native_verb(&format!("{root}/{{id}}:find"), s, query_handler());
         let exec = Arc::new(exec);
-        let st = crate::tests::http_tests::mk_state(exec.clone(), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(
+            exec.clone(),
+            Some(crate::tests::grants_tests::SECRET.to_vec()),
+            Default::default(),
+        );
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store.clone();
         let st = Arc::new(st);
@@ -139,10 +155,15 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
             ("predicate key", format!("q {pre} - asc co\0lor red")),
             ("predicate value", format!("q {pre} - asc color re\0d")),
             ("order-by and predicate value", format!("q {pre} ra\0nk asc color re\0d")),
-            ("prefix", format!("q {root}\0/ - asc - -")),
         ] {
             assert_eq!(run(line), empty, "[{n}] native query {what}: an empty page, as Mem and Fs answer");
         }
+        // A prefix with U+0000 is outside the listing grammar: refused with the rule text on every store.
+        let refused = run(format!("q {root}\0/ - asc - -"));
+        assert!(
+            refused.starts_with("ERR:invalid-input:prefix cannot begin any object path"),
+            "[{n}] native query prefix: refused as invalid-input, got {refused}"
+        );
         // An order-by key no object holds only orders (it does not filter): Mem and Fs answer the
         // same page as for any other absent key, and so must PostgreSQL.
         let absent = run(format!("q {pre} rankx asc - -"));
@@ -151,7 +172,11 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
             ("order-by", format!("q {pre} ra\0nk asc - -")),
             ("order-by descending", format!("q {pre} ra\0nk desc - -")),
         ] {
-            assert_eq!(run(line), absent, "[{n}] native query {what}: answers as an absent order key, as Mem and Fs do");
+            assert_eq!(
+                run(line),
+                absent,
+                "[{n}] native query {what}: answers as an absent order key, as Mem and Fs do"
+            );
         }
     }
 }
@@ -174,12 +199,13 @@ async fn exchange(st: &Arc<AppState>, subject_token: &str, actor_tok: &str, n: u
         .finish();
     let mut req = Request::builder()
         .method("POST")
-        .uri("/v1/tokens/exchange")
+        .uri("/act/tokens/exchange")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(body))
         .expect("request");
     // A source address unique to this call keeps the per-source failure limiter out of the picture.
-    req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 93, 7, n as u8], 41_000 + n as u16))));
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 93, 7, n as u8], 41_000 + n as u16))));
     let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -217,7 +243,11 @@ async fn nul_937_exchange_subject_token_with_u0000_is_an_unknown_grant_on_every_
         .enumerate()
         {
             let (s, j, t) = exchange(&st, sub, &bob_tok, 10 + i as u32).await;
-            assert_eq!((s, &j["error"]), (us, &uj["error"]), "[{n}] {what}: must answer as an unknown grant (invalid_grant), got {s}: {t}");
+            assert_eq!(
+                (s, &j["error"]),
+                (us, &uj["error"]),
+                "[{n}] {what}: must answer as an unknown grant (invalid_grant), got {s}: {t}"
+            );
             assert!(!t.contains('\0'), "[{n}] {what}: never echo the value: {t:?}");
         }
     }

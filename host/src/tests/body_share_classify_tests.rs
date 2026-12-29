@@ -88,10 +88,14 @@ async fn k3_a_valid_hs256_token_is_its_subject() {
 async fn k4_an_hs256_token_the_chain_would_refuse_is_anonymous() {
     let st = state(Cfg::default());
     let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
-    let alg_none = format!("{}.{}.", b64(r#"{"alg":"none","typ":"JWT"}"#), b64(&json!({"sub": "alice", "exp": FAR}).to_string()));
+    let alg_none =
+        format!("{}.{}.", b64(r#"{"alg":"none","typ":"JWT"}"#), b64(&json!({"sub": "alice", "exp": FAR}).to_string()));
     for (name, tok) in [
         ("expired", hs(json!({"sub": "alice", "exp": 1000}))),
-        ("wrong secret", crate::auth::mint_hs256(&json!({"sub": "alice", "exp": FAR}), b"another-secret-0123456789abcdef")),
+        (
+            "wrong secret",
+            crate::auth::mint_hs256(&json!({"sub": "alice", "exp": FAR}), b"another-secret-0123456789abcdef"),
+        ),
         ("alg none", alg_none),
         ("no subject", hs(json!({"exp": FAR}))),
     ] {
@@ -124,8 +128,15 @@ async fn k5_a_subject_the_rules_refuse_is_anonymous() {
         assert!(classify(&st, false, &bearer(&token(sub))).await.is_none(), "{sub:?}");
         assert!(classify(&st, true, &bearer(&token(sub))).await.is_none(), "{sub:?} while delegation is recognised");
     }
-    assert!(classify(&st, true, &bearer(&token("client:x"))).await.is_none(), "client: is reserved while delegation is recognised");
-    assert_eq!(who(&classify(&st, false, &bearer(&token("client:x"))).await), subject("client:x"), "control: not reserved otherwise");
+    assert!(
+        classify(&st, true, &bearer(&token("client:x"))).await.is_none(),
+        "client: is reserved while delegation is recognised"
+    );
+    assert_eq!(
+        who(&classify(&st, false, &bearer(&token("client:x"))).await),
+        subject("client:x"),
+        "control: not reserved otherwise"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -144,7 +155,10 @@ async fn k7_a_delegated_token_is_its_subject_and_actor_without_a_grant_read() {
     let v = classify(&st, true, &bearer(&t)).await;
     assert_eq!(who(&v), Some(("alice".to_string(), Some("client:abc".to_string()))), "no grant exists in the store");
     assert!(classify(&st, false, &bearer(&t)).await.is_none(), "delegation not recognised");
-    assert!(classify(&st, true, &bearer(&delegated("anonymous", "client:abc", FAR))).await.is_none(), "subject anonymous");
+    assert!(
+        classify(&st, true, &bearer(&delegated("anonymous", "client:abc", FAR))).await.is_none(),
+        "subject anonymous"
+    );
     assert!(classify(&st, true, &bearer(&delegated("alice", "client:abc", 1000))).await.is_none(), "expired");
 }
 
@@ -152,19 +166,30 @@ async fn k7_a_delegated_token_is_its_subject_and_actor_without_a_grant_read() {
 async fn k8_the_trusted_header_follows_the_chains_order_and_rules() {
     let st = state(Cfg { trusted: trusted_x_user(), reserved_prefixes: "agent:", ..Cfg::default() });
     assert_eq!(who(&classify(&st, false, &headers(&[(TRUSTED, "alice")])).await), subject("alice"));
-    let with_delegated = headers(&[(TRUSTED, "alice"), ("authorization", &format!("Bearer {}", delegated("alice", "client:abc", FAR)))]);
-    assert!(classify(&st, true, &with_delegated).await.is_none(), "a delegated bearer beside the proxy's identity is refused");
+    let with_delegated =
+        headers(&[(TRUSTED, "alice"), ("authorization", &format!("Bearer {}", delegated("alice", "client:abc", FAR)))]);
+    assert!(
+        classify(&st, true, &with_delegated).await.is_none(),
+        "a delegated bearer beside the proxy's identity is refused"
+    );
     assert!(classify(&st, false, &headers(&[(TRUSTED, "agent:x")])).await.is_none(), "reserved prefix");
     assert!(classify(&st, false, &headers(&[(TRUSTED, "a:b")])).await.is_none(), "colon");
     let empty_then_bearer = headers(&[(TRUSTED, ""), ("authorization", &format!("Bearer {}", token("bob")))]);
-    assert_eq!(who(&classify(&st, false, &empty_then_bearer).await), subject("bob"), "an empty header falls through to a valid bearer");
+    assert_eq!(
+        who(&classify(&st, false, &empty_then_bearer).await),
+        subject("bob"),
+        "an empty header falls through to a valid bearer"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn k9_an_oidc_token_is_its_subject_only_when_it_verifies_and_passes_the_subject_rules() {
     let key = OidcKey::generate();
     let st = state(Cfg { oidc: Some(key.jwks.clone()), reserved_prefixes: "agent:", ..Cfg::default() });
-    assert_eq!(who(&classify(&st, false, &bearer(&key.token("alice@example.com"))).await), subject("alice@example.com"));
+    assert_eq!(
+        who(&classify(&st, false, &bearer(&key.token("alice@example.com"))).await),
+        subject("alice@example.com")
+    );
     let now = crate::store::now_unix();
     let mut damaged = key.token("alice@example.com");
     let last = damaged.pop().unwrap();
@@ -179,7 +204,11 @@ async fn k9_an_oidc_token_is_its_subject_only_when_it_verifies_and_passes_the_su
     ] {
         assert!(classify(&st, false, &bearer(&tok)).await.is_none(), "{name}");
     }
-    assert_eq!(who(&classify(&st, false, &bearer(&token("bob"))).await), subject("bob"), "an HS256 token on the OIDC header falls through to HS256");
+    assert_eq!(
+        who(&classify(&st, false, &bearer(&token("bob"))).await),
+        subject("bob"),
+        "an HS256 token on the OIDC header falls through to HS256"
+    );
 }
 
 /// Every K1-K9 credential, as request headers.
@@ -189,7 +218,8 @@ fn cases(key: &OidcKey) -> Vec<(&'static str, HeaderMap)> {
     let last = damaged.pop().unwrap();
     damaged.push(if last == 'A' { 'B' } else { 'A' });
     let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
-    let alg_none = format!("{}.{}.", b64(r#"{"alg":"none","typ":"JWT"}"#), b64(&json!({"sub": "alice", "exp": FAR}).to_string()));
+    let alg_none =
+        format!("{}.{}.", b64(r#"{"alg":"none","typ":"JWT"}"#), b64(&json!({"sub": "alice", "exp": FAR}).to_string()));
     let dele = delegated("alice", "client:abc", FAR);
     let bearer_hdr = |tok: &str| format!("Bearer {tok}");
     vec![
@@ -200,7 +230,10 @@ fn cases(key: &OidcKey) -> Vec<(&'static str, HeaderMap)> {
         ("bare", headers(&[("authorization", "junk")])),
         ("hs alice", bearer(&token("alice"))),
         ("hs expired", bearer(&hs(json!({"sub": "alice", "exp": 1000})))),
-        ("hs wrong secret", bearer(&crate::auth::mint_hs256(&json!({"sub": "alice", "exp": FAR}), b"another-secret-0123456789abcdef"))),
+        (
+            "hs wrong secret",
+            bearer(&crate::auth::mint_hs256(&json!({"sub": "alice", "exp": FAR}), b"another-secret-0123456789abcdef")),
+        ),
         ("hs alg none", bearer(&alg_none)),
         ("hs no subject", bearer(&hs(json!({"exp": FAR})))),
         ("hs anonymous", bearer(&token("anonymous"))),
@@ -208,7 +241,10 @@ fn cases(key: &OidcKey) -> Vec<(&'static str, HeaderMap)> {
         ("hs client", bearer(&token("client:x"))),
         ("hs reserved prefix", bearer(&token("agent:x"))),
         ("hs colon", bearer(&token("a:b"))),
-        ("sub-token", bearer(&hs(json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "k/", "exp": FAR})))),
+        (
+            "sub-token",
+            bearer(&hs(json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "k/", "exp": FAR}))),
+        ),
         ("delegated, no grant", bearer(&dele)),
         ("delegated anonymous", bearer(&delegated("anonymous", "client:abc", FAR))),
         ("delegated expired", bearer(&delegated("alice", "client:abc", 1000))),
@@ -221,14 +257,30 @@ fn cases(key: &OidcKey) -> Vec<(&'static str, HeaderMap)> {
         ("oidc alice", bearer(&key.token("alice@example.com"))),
         ("oidc bad signature", bearer(&damaged)),
         ("oidc wrong audience", bearer(&key.token_with("alice", json!({"aud": "someone-else"})))),
-        ("oidc expired", bearer(&key.token_with("alice", json!({"exp": now - 3600, "nbf": now - 7200, "iat": now - 7200})))),
+        (
+            "oidc expired",
+            bearer(&key.token_with("alice", json!({"exp": now - 3600, "nbf": now - 7200, "iat": now - 7200}))),
+        ),
         ("oidc delegated audience", bearer(&key.token_with("alice", json!({"aud": crate::auth::DELEGATED_AUD})))),
         ("oidc reserved prefix", bearer(&key.token("agent:x"))),
         ("oidc colon", bearer(&key.token("a:b"))),
         ("oidc no subject", bearer(&key.token_with("alice", json!({"sub": null})))),
-        ("delegated, no act", bearer(&hs(json!({"sub": "alice", "aud": crate::auth::DELEGATED_AUD, "grant": "g-none", "exp": FAR})))),
-        ("delegated, no grant claim", bearer(&hs(json!({"sub": "alice", "aud": crate::auth::DELEGATED_AUD, "act": {"sub": "client:abc"}, "exp": FAR})))),
-        ("delegated, no subject", bearer(&hs(json!({"aud": crate::auth::DELEGATED_AUD, "act": {"sub": "client:abc"}, "grant": "g-none", "exp": FAR})))),
+        (
+            "delegated, no act",
+            bearer(&hs(json!({"sub": "alice", "aud": crate::auth::DELEGATED_AUD, "grant": "g-none", "exp": FAR}))),
+        ),
+        (
+            "delegated, no grant claim",
+            bearer(&hs(
+                json!({"sub": "alice", "aud": crate::auth::DELEGATED_AUD, "act": {"sub": "client:abc"}, "exp": FAR}),
+            )),
+        ),
+        (
+            "delegated, no subject",
+            bearer(&hs(
+                json!({"aud": crate::auth::DELEGATED_AUD, "act": {"sub": "client:abc"}, "grant": "g-none", "exp": FAR}),
+            )),
+        ),
     ]
 }
 
@@ -258,7 +310,12 @@ async fn k10_the_classifier_never_outranks_the_chain() {
         ("delegation off", Box::new(|_| Cfg { off: true, trusted: trusted_x_user(), ..Cfg::default() })),
         (
             "oidc, hs256 and reserved prefixes",
-            Box::new(|k| Cfg { oidc: Some(k.jwks.clone()), trusted: trusted_x_user(), reserved_prefixes: "agent:", ..Cfg::default() }),
+            Box::new(|k| Cfg {
+                oidc: Some(k.jwks.clone()),
+                trusted: trusted_x_user(),
+                reserved_prefixes: "agent:",
+                ..Cfg::default()
+            }),
         ),
     ];
     let mut divergences = 0;
@@ -277,18 +334,34 @@ async fn k10_the_classifier_never_outranks_the_chain() {
                 match chain {
                     Ok((p, _, _)) => match p.subject.as_deref() {
                         Some(s) if s != "anonymous" && p.sub_scope.is_none() => {
-                            assert_eq!(class.as_ref().map(|v| v.subject.as_str()), Some(s), "{what}: the chain authenticated {s}");
+                            assert_eq!(
+                                class.as_ref().map(|v| v.subject.as_str()),
+                                Some(s),
+                                "{what}: the chain authenticated {s}"
+                            );
                         }
-                        _ => assert!(class.is_none(), "{what}: the chain saw an anonymous or confined caller, the classifier gave {:?}", who(&class)),
+                        _ => assert!(
+                            class.is_none(),
+                            "{what}: the chain saw an anonymous or confined caller, the classifier gave {:?}",
+                            who(&class)
+                        ),
                     },
                     Err(_) if rec && is_delegated_without_grant_check(&st, &h) => {
                         let c = crate::edge_auth::bearer_token(&h)
-                            .and_then(|t| crate::auth::verified_delegated_claims(t, SECRET, crate::store::now_unix(), None))
+                            .and_then(|t| {
+                                crate::auth::verified_delegated_claims(t, SECRET, crate::store::now_unix(), None)
+                            })
                             .expect("a verified delegated token");
-                        assert_eq!(who(&class), Some((c.sub.expect("sub"), c.act_sub)), "{what}: the documented divergence is the token's own subject and actor");
+                        assert_eq!(
+                            who(&class),
+                            Some((c.sub.expect("sub"), c.act_sub)),
+                            "{what}: the documented divergence is the token's own subject and actor"
+                        );
                         divergences += 1;
                     }
-                    Err(_) => assert!(class.is_none(), "{what}: the chain refused, the classifier gave {:?}", who(&class)),
+                    Err(_) => {
+                        assert!(class.is_none(), "{what}: the chain refused, the classifier gave {:?}", who(&class))
+                    }
                 }
             }
         }
@@ -303,7 +376,16 @@ async fn k10_the_classifier_never_outranks_the_chain() {
 fn p1_the_classifier_functions_never_touch_the_chain_or_log() {
     let src = include_str!("../edge_auth.rs");
     let lines: Vec<&str> = src.lines().collect();
-    let forbidden = ["authenticate_request", "authenticate_in_span", "reserve_subject", "record_auth", "tracing::", ".store", ".verify(", "jwk_for_kid("];
+    let forbidden = [
+        "authenticate_request",
+        "authenticate_in_span",
+        "reserve_subject",
+        "record_auth",
+        "tracing::",
+        ".store",
+        ".verify(",
+        "jwk_for_kid(",
+    ];
     let mut found = 0;
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_start();

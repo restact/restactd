@@ -114,6 +114,22 @@ for badn in 0.0.0-nightly.garbage 0.0.0-nightly.2026111 0.0.0-nightly.20261112.0
   c="$(rc "$tg" --flavour slim)"
   grep -q '^FAIL - version token' "$tmp/out" && ok "[$badn] is not a nightly: a binary printing 0.0.0 fails the version token" || bad "[$badn] must not be treated as a nightly (the token must equal the full version): $(grep -i 'version token' "$tmp/out" | head -2)"
 done
+# A nightly of a release candidate is <X.Y.Z-rc.N>.nightly.<D>[.N], and its binary is stamped X.Y.Z-rc.N.
+for rn in 0.1.0-rc.1.nightly.20261112 0.1.0-rc.1.nightly.20261112.2; do
+  c="$(rc "$(mk "rc$rn" "$rn" none 0.1.0-rc.1)" --flavour slim)"
+  grep -q '^ok   - version token is 0\.1\.0-rc\.1$' "$tmp/out" && ok "[$rn] expects the version token 0.1.0-rc.1" || bad "[$rn] must expect the version token 0.1.0-rc.1: $(grep -i 'version token' "$tmp/out" | head -2)"
+done
+for rep in 0.1.0 0.1.0-rc.1.nightly.20261112; do
+  c="$(rc "$(mk "rcrep$rep" 0.1.0-rc.1.nightly.20261112 none "$rep")" --flavour slim)"
+  grep -q '^FAIL - version token.*(want 0\.1\.0-rc\.1)$' "$tmp/out" && ok "an rc nightly binary reporting $rep fails, wanting 0.1.0-rc.1" || bad "an rc nightly binary reporting $rep must fail, wanting 0.1.0-rc.1: $(grep -i 'version token' "$tmp/out" | head -2)"
+done
+# Malformed rc nightlies expect the whole version: the binary reports what a loose match would strip it to.
+for badn in 0.0.0-rc.1.nightly.garbage 0.0.0-rc.1.nightly.2026111 0.0.0-rc.1.nightly.20261112.0 0.0.0-rc.1.nightly.20261112.01 0.0.0-rc.01.nightly.20261112 \
+            0.0.0-rc.nightly.20261112 0.0.0-rc.1.2.nightly.20261112 0.0.0-beta.1.nightly.20261112 0.0.0-rc.1-nightly.20261112; do
+  rep="${badn%%.nightly.*}"; rep="${rep%-nightly.*}"
+  c="$(rc "$(mk "badrc$badn" "$badn" none "$rep")" --flavour slim)"
+  grep -q '^FAIL - version token' "$tmp/out" && ok "[$badn] is not a nightly: a binary printing $rep fails the version token" || bad "[$badn] must not be treated as a nightly: $(grep -i 'version token' "$tmp/out" | head -2)"
+done
 # the existing shapes keep their token: a final version is itself, a -dev version reports dev
 td="$(mk devtar 0.1.0-dev none dev abc123f)"
 c="$(rc "$td" --flavour slim)"

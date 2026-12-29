@@ -3,7 +3,7 @@
 #
 # Contract pinned here:
 #   notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim sha256:HEX --image-full sha256:HEX]
-#            [--repo OWNER/REPO]                                 (default stackumi/restactd)
+#            [--repo OWNER/REPO]                                 (default restact/restactd)
 #   Writes the GitHub Release body (Markdown) to stdout. The CHANGELOG is the one in the tree the
 #   script lives in (<root>/CHANGELOG.md): the `## [X.Y.Z]` section for a final tag, the
 #   `## [Unreleased]` section for a candidate. FILE is the runners' SHA256SUMS (`sha256sum` format).
@@ -83,16 +83,24 @@ want  "the downloads name the runners tarball" "restactd-runners-v0.1.0.tar.gz"
 want  "the downloads name the docs tarball" "restactd-docs-v0.1.0.tar.gz"
 if printf '%s\n' "$OUT" | grep -F 'restactd-docs-v0.1.0.tar.gz' | grep -q 'restact\.org/docs'; then ok "the docs tarball row says it is the documentation site as static files for restact.org/docs"; else bad "the docs tarball row says it is for restact.org/docs"; fi
 want  "the downloads name checksums.txt" "checksums.txt"
+for p in restactd restactd-full restact restact-conformance js-runner py-runner wasm-runner; do want "the downloads name $p-v0.1.0.cdx.json" "| \`$p-v0.1.0.cdx.json\` |"; done
+CDX="--repo restact/restactd --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom"
+want  "the SBOM verify line names a file that has an SBOM" "gh attestation verify restactd-v0.1.0-x86_64-unknown-linux-gnu.tar.gz $CDX"
+wantnot "no SBOM verify line covers every archive" "gh attestation verify <archive> $CDX"
+want  "the page says which files have no SBOM attestation" "The runners and docs tarballs have none"
+want  "the page says a runner's SBOM is checked against its .wasm file" "\`.wasm\` file"
+want  "the slim image's SBOM has a verify line" "gh attestation verify oci://ghcr.io/restact/restactd:0.1.0 $CDX"
+want  "the full image's SBOM has a verify line" "gh attestation verify oci://ghcr.io/restact/restactd:0.1.0-full $CDX"
 if printf '%s\n' "$OUT" | grep -F 'Each archive unpacks to' | grep -qF 'THIRD-PARTY-LICENSES.txt'; then ok "the layout line names THIRD-PARTY-LICENSES.txt"; else bad "the layout line names THIRD-PARTY-LICENSES.txt" "line: $(printf '%s\n' "$OUT" | grep -F 'Each archive unpacks to')"; fi
 if printf '%s\n' "$OUT" | grep -F 'restactd-runners-v0.1.0.tar.gz' | grep -qF 'THIRD-PARTY-LICENSES.txt'; then ok "the runners row names THIRD-PARTY-LICENSES.txt"; else bad "the runners row names THIRD-PARTY-LICENSES.txt" "row: $(printf '%s\n' "$OUT" | grep -F 'restactd-runners-v0.1.0.tar.gz')"; fi
 hasre 'postgres' && ok "the notes say which flavour carries PostgreSQL" || bad "the notes never say which flavour carries PostgreSQL"
 want  "the verification line: sha256sum -c" "sha256sum -c"
 want  "the verification line: gh attestation verify" "gh attestation verify"
-want  "the file verification names the repository" "stackumi/restactd"
-want  "the slim image is pullable by version" "ghcr.io/stackumi/restactd:0.1.0"
-want  "the full image is pullable by version" "ghcr.io/stackumi/restactd:0.1.0-full"
-want  "the image verification uses the oci reference" "oci://ghcr.io/stackumi/restactd:0.1.0"
-want  "the -full image gets its own verify line" "gh attestation verify oci://ghcr.io/stackumi/restactd:0.1.0-full"
+want  "the file verification names the repository" "restact/restactd"
+want  "the slim image is pullable by version" "ghcr.io/restact/restactd:0.1.0"
+want  "the full image is pullable by version" "ghcr.io/restact/restactd:0.1.0-full"
+want  "the image verification uses the oci reference" "oci://ghcr.io/restact/restactd:0.1.0"
+want  "the -full image gets its own verify line" "gh attestation verify oci://ghcr.io/restact/restactd:0.1.0-full"
 want  "the verify lines refuse a self-hosted-runner attestation" "--deny-self-hosted-runners"
 n_verify="$(printf '%s\n' "$OUT" | grep -c 'gh attestation verify')"
 n_deny="$(printf '%s\n' "$OUT" | grep 'gh attestation verify' | grep -c -- '--deny-self-hosted-runners')"
@@ -116,13 +124,38 @@ notes "$R" --tag v0.1.0-rc.1 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM
 [ "$RC" -eq 0 ] && ok "a candidate tag exits 0" || bad "a candidate tag exits 0" "rc=$RC stderr=[$ERR]"
 want    "a candidate's notes come from [Unreleased]" "FIXTURE-ENTRY-UNRELEASED"
 want    "the candidate assets carry the candidate version" "restactd-v0.1.0-rc.1-x86_64-unknown-linux-gnu.tar.gz"
-want    "the candidate slim image tag" "ghcr.io/stackumi/restactd:0.1.0-rc.1"
-want    "the candidate full image tag" "ghcr.io/stackumi/restactd:0.1.0-rc.1-full"
+want    "the candidate slim image tag" "ghcr.io/restact/restactd:0.1.0-rc.1"
+want    "the candidate full image tag" "ghcr.io/restact/restactd:0.1.0-rc.1-full"
 # A candidate publishes no floating tag, so the notes must not point a reader at one.
 wantnot "a candidate never advertises :latest" "restactd:latest"
 wantnot "a candidate never advertises :0.1" "restactd:0.1 "
 wantnot "a candidate never advertises :full" "restactd:full"
 hasre 'pre-?release|candidate|release candidate' && ok "a candidate's notes say it is a prerelease" || bad "a candidate's notes never say it is a prerelease"
+
+# ---- a changelog that does not fit on a GitHub Release page (at most 125,000 characters) ---------------
+long_repo() { # NAME ADDED-LINES CHANGED-LINES -> a candidate repo with that many long entries per section
+  R="$(fx_repo "$TMP" "$1" 0.1.0-rc.1 rc)"
+  {
+    printf '# Changelog\n\n## [Unreleased]\n\nFIXTURE-INTRO text.\n\n### Upgrading\n\n- FIXTURE-UPGRADE step.\n\n### Changed\n\n'
+    awk -v n="$3" 'BEGIN { for (i = 1; i <= n; i++) printf "- FIXTURE-CHANGED-%d %0900d\n", i, 0 }'
+    printf '\n### Added\n\n'
+    awk -v n="$2" 'BEGIN { for (i = 1; i <= n; i++) printf "- FIXTURE-ADDED-%d %0900d\n", i, 0 }'
+    printf '\n### Fixed\n\n- FIXTURE-FIXED entry.\n'
+  } > "$R/CHANGELOG.md"
+  notes "$R" --tag v0.1.0-rc.1 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
+}
+long_repo long 100 40
+[ "$RC" -eq 0 ] && ok "a changelog over the page limit exits 0" || bad "a changelog over the page limit exits 0" "rc=$RC stderr=[$ERR]"
+[ "${#OUT}" -lt 125000 ] && ok "the page stays under GitHub's limit" || bad "the page stays under GitHub's limit" "${#OUT} bytes"
+wantnot "the longest section leaves the page" "FIXTURE-ADDED-1 "
+want    "its heading stays" "### Added"
+want    "and links to the changelog at the tag" "https://github.com/restact/restactd/blob/v0.1.0-rc.1/CHANGELOG.md"
+for s in FIXTURE-INTRO FIXTURE-UPGRADE "FIXTURE-CHANGED-40 " FIXTURE-FIXED "## Downloads"; do want "the rest stays on the page: $s" "$s"; done
+long_repo fits 20 20
+want    "a changelog that fits is printed whole" "FIXTURE-ADDED-20 "
+wantnot "and has no link in place of a section" "blob/v0.1.0-rc.1/CHANGELOG.md"
+long_repo both 150 150
+[ "$RC" -eq 1 ] && [ -z "$OUT" ] && ok "a changelog still too long without its longest section is refused" || bad "a changelog still too long without its longest section is refused" "rc=$RC, ${#OUT} bytes on stdout"
 
 # ---- the WebAssembly runner pair ------------------------------------------------------------------
 R="$(fx_repo "$TMP" wasm 0.1.0 final)"
@@ -208,7 +241,7 @@ wantnot "--no-images has no Images section" "## Images"
 want    "--no-images keeps the archive verify line" "gh attestation verify <archive>"
 want    "--no-images keeps the runner hashes" "$JS"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
-want    "without --no-images the image section is unchanged" "ghcr.io/stackumi/restactd:0.1.0-full"
+want    "without --no-images the image section is unchanged" "ghcr.io/restact/restactd:0.1.0-full"
 
 # ---- the compatibility baseline ---------------------------------------------------------------------
 REV=e4d8db703deddfa01042eb0fbcce2fdedbb1bd81
@@ -219,7 +252,7 @@ digest_of() { # the documented recipe, computed independently of notes.sh
 }
 R="$(fx_repo "$TMP" base 0.1.0 final)"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
-want "the baseline names the protocol revision" "- Protocol revision: stackumi/restact@$REV"
+want "the baseline names the protocol revision" "- Protocol revision: restact/restact@$REV"
 want "the baseline names the WIT package" "- WIT package: rest-act:plugin@0.1.0"
 want "the baseline carries the WIT digest, computed independently from the fixture's wit/" "- WIT digest: sha256:$(digest_of "$R")"
 want "the baseline names the conformance version" "- Conformance: restact-conformance 0.1.0"

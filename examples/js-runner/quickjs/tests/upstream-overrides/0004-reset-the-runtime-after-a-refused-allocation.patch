@@ -1,0 +1,71 @@
+Restates upstream's api-test.c for patch 0102. Not part of the vendored series: scripts/quickjs-upstream-test.sh
+applies it to the scratch clone after the series, and nothing under rquickjs-sys/ sees it.
+
+After a refused allocation the runtime stops: every native call returns the uncatchable interrupted error and no script
+runs. Several tests lift their memory limit and carry on with the same runtime to read the error or to measure what is
+left, as an embedder serving another call on that runtime would. They now start that call with JS_ResetStopping, which
+the series adds beside JS_HasHeapRefused and the restactd runner never calls (it serves one call per runtime).
+
+diff --git i/api-test.c w/api-test.c
+index 44538f9..e55f8fa 100644
+--- i/api-test.c
++++ w/api-test.c
+@@ -9,6 +9,10 @@
+ #include "quickjs-libc.h"
+ #include "cutils.h"
+ 
++/* The series stops a runtime after a refused allocation (patch 0102); a test that carries on with the runtime after
++   lifting its limit says so, as an embedder serving another call would. */
++void JS_ResetStopping(JSRuntime *rt);
++
+ static JSRuntime *new_runtime(void)
+ {
+     JSRuntime *rt = JS_NewRuntime();
+@@ -1113,6 +1117,7 @@ static void backtrace_oom_callsite_array(void)
+         JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+         ret = JS_Call(ctx, func, JS_UNDEFINED, 0, NULL);
+         JS_SetMemoryLimit(rt, 0);
++        JS_ResetStopping(rt);
+         JS_FreeValue(ctx, ret);
+         JS_FreeValue(ctx, JS_GetException(ctx));
+     }
+@@ -1155,6 +1160,7 @@ static void large_allocation_accounting(void)
+                     "}");
+     assert(JS_IsException(ret));
+     JS_SetMemoryLimit(rt, 0);
++    JS_ResetStopping(rt);
+     JS_ComputeMemoryUsage(rt, &after);
+     assert(after.malloc_size - before.malloc_size < (int64_t)(8 * block_size));
+ 
+@@ -1196,6 +1202,7 @@ static void backtrace_oom_current_exception(void)
+     exception = JS_GetException(ctx);
+     JS_FreeValue(ctx, exception);
+     JS_SetMemoryLimit(rt, 0);
++    JS_ResetStopping(rt);
+ 
+     JS_FreeContext(ctx);
+     JS_FreeRuntime(rt);
+@@ -1234,6 +1241,7 @@ static void proxy_own_keys_huge_length(void)
+     JS_FreeCString(ctx, str);
+     JS_FreeValue(ctx, exception);
+     JS_SetMemoryLimit(rt, 0);
++    JS_ResetStopping(rt);
+ 
+     JS_FreeContext(ctx);
+     JS_FreeRuntime(rt);
+@@ -2317,6 +2325,7 @@ static void new_context_low_memory(void)
+         all++;
+     }
+     JS_SetMemoryLimit(rt, 0);
++    JS_ResetStopping(rt);
+     JS_FreeRuntime(rt);
+     assert(ok > 0);     // expect some successes...
+     assert(ok < all);   // ...but not all
+@@ -2351,6 +2360,7 @@ static void json_stringify_oom(void)
+         JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+         ret = JS_Call(ctx, func, JS_UNDEFINED, 0, NULL);
+         JS_SetMemoryLimit(rt, 0);
++        JS_ResetStopping(rt);
+         JS_FreeValue(ctx, ret);
+         JS_FreeValue(ctx, JS_GetException(ctx));
+     }

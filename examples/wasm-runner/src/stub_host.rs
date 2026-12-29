@@ -49,6 +49,18 @@ macro_rules! trap_interfaces {
             fn remove_at(&mut self, _: String, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
                 $crate::stub_host::never()
             }
+            fn delete(&mut self) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
+            fn delete_at(&mut self, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
+            fn remove_bytes(&mut self) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
+            fn remove_bytes_at(&mut self, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
             fn set_subject(&mut self, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
                 $crate::stub_host::never()
             }
@@ -138,6 +150,9 @@ impl host::Host for StubHost {
     fn log(&mut self, _: types::LogLevel, _: String) -> wasmtime::Result<()> {
         never()
     }
+    fn api_root(&mut self) -> wasmtime::Result<String> {
+        never()
+    }
 }
 
 impl compose::Host for StubHost {
@@ -151,6 +166,12 @@ impl request::Host for StubHost {
         never()
     }
     fn header(&mut self, _: String) -> wasmtime::Result<Result<Option<String>, types::InvocationError>> {
+        never()
+    }
+    fn query(&mut self, _: String) -> wasmtime::Result<Result<Option<String>, types::InvocationError>> {
+        never()
+    }
+    fn query_all(&mut self, _: String) -> wasmtime::Result<Result<Vec<String>, types::InvocationError>> {
         never()
     }
 }

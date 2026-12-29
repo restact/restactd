@@ -135,6 +135,7 @@ impl Fx {
     fn add(&mut self, kind: &str, owner: &str, target: &str, topic: Option<&str>) -> String {
         self.n += 1;
         let rec = RegistrationRecord {
+            target_owner: None,
             id: format!("{}-{}-{owner}", if kind == "schedule" { "sch" } else { "sub" }, self.n),
             kind: kind.to_string(),
             owner: owner.to_string(),
@@ -168,7 +169,13 @@ impl Fx {
     }
     fn deliver(&self, topic: &str, seq: u64) -> tokio::task::JoinHandle<usize> {
         let st = self.st.clone();
-        let ev = crate::events::Event { seq, topic: topic.to_string(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+        let ev = crate::events::Event {
+            seq,
+            topic: topic.to_string(),
+            name: "onChange".into(),
+            data: "{}".into(),
+            ..Default::default()
+        };
         tokio::spawn(async move { crate::registrations::deliver_event(&st, &ev).await })
     }
 }
@@ -203,14 +210,31 @@ async fn a_slow_schedule_target_does_not_delay_another_owners_schedule() {
     let t0 = Instant::now();
     let sweep = fx.sweep();
     let probe = fx.probe.clone();
-    wait_until("every other owner's schedule fired", 20, || (0..OTHERS).all(|i| !probe.runs_of(&format!("bob{i}")).is_empty())).await;
+    wait_until("every other owner's schedule fired", 20, || {
+        (0..OTHERS).all(|i| !probe.runs_of(&format!("bob{i}")).is_empty())
+    })
+    .await;
     for i in 0..OTHERS {
         let r = &fx.probe.runs_of(&format!("bob{i}"))[0];
-        assert!(r.start.duration_since(t0) < WITHIN, "bob{i}'s schedule started {:?} after the sweep began, behind alice's slow target", r.start.duration_since(t0));
+        assert!(
+            r.start.duration_since(t0) < WITHIN,
+            "bob{i}'s schedule started {:?} after the sweep began, behind alice's slow target",
+            r.start.duration_since(t0)
+        );
     }
-    assert!(fx.probe.inflight.load(Ordering::SeqCst) >= 1, "alice's slow target is not in flight: the sweep was not contended");
-    assert!(fx.probe.runs_of("alice").iter().all(|r| r.end.duration_since(t0) > WITHIN), "alice's slow target ended before the others started");
-    assert_eq!(tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("sweep returns").unwrap(), 8, "the sweep reports every claimed firing");
+    assert!(
+        fx.probe.inflight.load(Ordering::SeqCst) >= 1,
+        "alice's slow target is not in flight: the sweep was not contended"
+    );
+    assert!(
+        fx.probe.runs_of("alice").iter().all(|r| r.end.duration_since(t0) > WITHIN),
+        "alice's slow target ended before the others started"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("sweep returns").unwrap(),
+        8,
+        "the sweep reports every claimed firing"
+    );
     wait_until("all of alice's firings ran", 20, || probe.runs_of("alice").len() == 4).await;
 }
 
@@ -232,10 +256,17 @@ async fn a_slow_subscription_target_does_not_delay_another_owners_delivery() {
     let t0 = Instant::now();
     let delivery = fx.deliver(topic, 1);
     let probe = fx.probe.clone();
-    wait_until("every other owner's subscription fired", 20, || (0..OTHERS).all(|i| !probe.runs_of(&format!("bob{i}")).is_empty())).await;
+    wait_until("every other owner's subscription fired", 20, || {
+        (0..OTHERS).all(|i| !probe.runs_of(&format!("bob{i}")).is_empty())
+    })
+    .await;
     for i in 0..OTHERS {
         let r = &fx.probe.runs_of(&format!("bob{i}"))[0];
-        assert!(r.start.duration_since(t0) < WITHIN, "bob{i}'s delivery started {:?} after the event, behind alice's slow target", r.start.duration_since(t0));
+        assert!(
+            r.start.duration_since(t0) < WITHIN,
+            "bob{i}'s delivery started {:?} after the event, behind alice's slow target",
+            r.start.duration_since(t0)
+        );
     }
     assert_eq!(tokio::time::timeout(Duration::from_secs(30), delivery).await.expect("delivery returns").unwrap(), 8);
     wait_until("all of alice's deliveries ran", 20, || probe.runs_of("alice").len() == 4).await;
@@ -262,7 +293,10 @@ async fn one_owners_firings_never_overlap() {
         assert!(w[1].start >= w[0].end, "alice's firings overlapped: {w:?}");
     }
     let bob = &fx.probe.runs_of("bob")[0];
-    assert!(alice.iter().any(|a| a.start < bob.end && bob.start < a.end), "bob's firing never overlapped alice's: firings are not concurrent across owners");
+    assert!(
+        alice.iter().any(|a| a.start < bob.end && bob.start < a.end),
+        "bob's firing never overlapped alice's: firings are not concurrent across owners"
+    );
 }
 
 /// One subscription receiving three events sees them in sequence order, and the delivery calls
@@ -277,7 +311,11 @@ async fn one_subscriptions_deliveries_keep_event_order() {
     for seq in 1..=3 {
         assert_eq!(fx.deliver(topic, seq).await.unwrap(), 1);
     }
-    assert!(t0.elapsed() < Duration::from_millis(600), "the delivery calls took {:?}: they waited on the 300 ms targets", t0.elapsed());
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "the delivery calls took {:?}: they waited on the 300 ms targets",
+        t0.elapsed()
+    );
     let probe = fx.probe.clone();
     wait_until("three deliveries ran", 20, || probe.total() == 3).await;
     let seqs: Vec<Option<u64>> = fx.probe.runs_of("alice").iter().map(|r| r.seq).collect();
@@ -340,7 +378,13 @@ async fn a_full_owner_queue_drops_the_new_firing_not_the_old() {
     let st = fx.st.clone();
     let driver = tokio::spawn(async move {
         for seq in 1..=70u64 {
-            let ev = crate::events::Event { seq, topic: topic.to_string(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+            let ev = crate::events::Event {
+                seq,
+                topic: topic.to_string(),
+                name: "onChange".into(),
+                data: "{}".into(),
+                ..Default::default()
+            };
             crate::registrations::deliver_event(&st, &ev).await;
         }
     });
@@ -439,14 +483,23 @@ async fn a_firing_queued_for_a_deleted_registration_does_not_run() {
         let st = st.clone();
         tokio::spawn(async move {
             for (topic, seq) in [(t1, 1u64), (t2, 2)] {
-                let ev = crate::events::Event { seq, topic: topic.to_string(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+                let ev = crate::events::Event {
+                    seq,
+                    topic: topic.to_string(),
+                    name: "onChange".into(),
+                    data: "{}".into(),
+                    ..Default::default()
+                };
                 crate::registrations::deliver_event(&st, &ev).await;
             }
         })
     };
     let st2 = st.clone();
     let vid = victim.clone();
-    wait_until("the victim's delivery was claimed and queued behind the held firing", 3, move || st2.regs.sub_last_fired.lock().unwrap().contains_key(&vid)).await;
+    wait_until("the victim's delivery was claimed and queued behind the held firing", 3, move || {
+        st2.regs.sub_last_fired.lock().unwrap().contains_key(&vid)
+    })
+    .await;
     let held = fx.probe.clone();
     wait_until("the blocker holds alice's slot", 3, move || held.inflight.load(Ordering::SeqCst) == 1).await;
     // DELETE as the handler does it: store row and live entry.

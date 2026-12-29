@@ -33,8 +33,11 @@ fn state() -> (Arc<AppState>, Arc<FaultStore>) {
     let alice = registrant_principal("alice");
     exec.object_put("acl", &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None)
         .expect("seed acl object");
-    exec.object_put("doc", &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None)
-        .expect("seed doc object");
+    let doc = std::collections::BTreeMap::from([
+        ("k".to_string(), Value::from("v")),
+        ("$policy".to_string(), Value::from(r#"{"read":["public"]}"#)),
+    ]);
+    exec.object_put("doc", &alice, doc, None).expect("seed doc object");
     let policy = Policy {
         owner: "alice".into(),
         read: vec![Subject::parse_verb("owner")],
@@ -63,7 +66,11 @@ fn state() -> (Arc<AppState>, Arc<FaultStore>) {
         stamp: Default::default(),
     };
     exec.deploy("gate:run", &crate::tests::link_at_deploy_tests::verb_component(""), opts).expect("deploy gate:run");
-    let state = crate::tests::http_tests::with_mcp_enabled(crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default()));
+    let state = crate::tests::http_tests::with_mcp_enabled(crate::tests::http_tests::mk_state(
+        Arc::new(exec),
+        None,
+        Default::default(),
+    ));
     (state, store)
 }
 
@@ -75,7 +82,8 @@ async fn send(state: &Arc<AppState>, req: Request<Body>) -> (StatusCode, Value) 
 }
 
 async fn tool(state: &Arc<AppState>, name: &str, arguments: Value) -> Value {
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let body =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
     let req = Request::builder()
         .method("POST")
         .uri("/mcp")
@@ -155,7 +163,7 @@ async fn openapi_reads_the_store_off_the_runtime_thread() {
 }
 
 /// A secrets backend that holds nothing: the pipeline refuses before it needs a key.
-struct NoSecrets;
+pub(super) struct NoSecrets;
 
 impl crate::secrets::SecretsBackend for NoSecrets {
     fn put(&self, _: &str, _: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
@@ -185,10 +193,15 @@ async fn webhook_execute_policy_reads_the_store_off_the_runtime_thread() {
     let store = FaultStore::new(Arc::new(MemStore::new()) as Arc<dyn Store>);
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let alice = registrant_principal("alice");
-    exec.object_put("acl", &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None).expect("seed acl object");
+    exec.object_put("acl", &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None)
+        .expect("seed acl object");
     let opts = DeployOptions {
         http: Some(crate::http_verb::HttpDecl {
-            verify: Some(crate::http_verb::VerifyDecl { scheme: "github".into(), secret: "ws/1/secrets/k".into(), accepted_by: "alice".into() }),
+            verify: Some(crate::http_verb::VerifyDecl {
+                scheme: "github".into(),
+                secret: "ws/1/secrets/k".into(),
+                accepted_by: "alice".into(),
+            }),
             ..Default::default()
         }),
         kind: VerbKind::Action,
@@ -220,13 +233,21 @@ async fn webhook_execute_policy_reads_the_store_off_the_runtime_thread() {
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], true));
-    st.webhook_keys = Some(crate::http_verb::webhook::keys::KeyCache::new(Arc::new(NoSecrets), Arc::new(crate::quota::InstantClock)));
+    st.webhook_keys =
+        Some(crate::http_verb::webhook::keys::KeyCache::new(Arc::new(NoSecrets), Arc::new(crate::quota::InstantClock)));
     let st = Arc::new(st);
-    assert!(crate::invoke::verify_gate(&st, "hook:recv").is_some(), "setup: the verb is verify-gated");
+    assert!(matches!(crate::invoke::verify_gate(&st, "hook:recv"), Ok(Some(_))), "setup: the verb is verify-gated");
 
     store.record_reads();
-    let req = Request::builder().method("POST").uri("/v1/hook:recv").header(header::HOST, "localhost").body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/act/hook:recv")
+        .header(header::HOST, "localhost")
+        .body(Body::empty())
+        .unwrap();
     let (status, v) = send(&st, req).await;
     assert!(!status.is_server_error(), "{status} {v}");
-    assert_off_runtime(&store, std::thread::current().id(), "webhook execute policy", |op, p| op == "get_attrs" && p == "acl");
+    assert_off_runtime(&store, std::thread::current().id(), "webhook execute policy", |op, p| {
+        op == "get_attrs" && p == "acl"
+    });
 }

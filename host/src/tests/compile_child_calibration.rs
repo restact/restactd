@@ -90,7 +90,8 @@ fn measure(name: &str, path: &Path, parallel: bool) {
     println!("CAL {name} counted_units={}", counted_units(&bytes));
     let before = children_cpu_seconds();
     let t = Instant::now();
-    let entry = run(&bytes, 1024, 120, parallel).unwrap_or_else(|c| panic!("{name} did not compile at 1024 MiB: {c:?}"));
+    let entry =
+        run(&bytes, 1024, 120, parallel).unwrap_or_else(|c| panic!("{name} did not compile at 1024 MiB: {c:?}"));
     let wall = t.elapsed();
     let cpu = children_cpu_seconds() - before;
     let mem = bisect_memory(&bytes, parallel);
@@ -110,7 +111,12 @@ fn measure(name: &str, path: &Path, parallel: bool) {
 fn compile_child_calibration_figures() {
     let t = Instant::now();
     let p = probe(&exe(), ProbeMode::Loose).expect("probe");
-    println!("CAL baseline_kib={} probe_roundtrip={:.3}s fingerprint={}", p.baseline_kib, t.elapsed().as_secs_f64(), p.fingerprint.is_some());
+    println!(
+        "CAL baseline_kib={} probe_roundtrip={:.3}s fingerprint={}",
+        p.baseline_kib,
+        t.elapsed().as_secs_f64(),
+        p.fingerprint.is_some()
+    );
     let root = repo();
     let py = root.join("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm");
     let js = root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");

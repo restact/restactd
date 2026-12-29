@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:15:15 +0400
+Subject: [PATCH] Do not run a GC cycle while the out of memory exception is
+ created
+
+JS_RunGC is not reentrant. free_zero_refcount and gc_free_cycles run the finalizers with
+the object being finalized still on rt->gc_zero_ref_count_list or rt->tmp_obj_list. A
+collection that starts there walks and reinitializes those lists: its last step releases
+every block on gc_zero_ref_count_list, the object under the finalizer included, and it
+leaves rt->gc_phase reset, so the outer free goes on writing to freed memory and frees the
+object again. js_trigger_gc is called by every object allocation, so one object created by
+a finalizer above the GC threshold is enough; no finalizer of the engine creates an object,
+but a class finalizer of the embedder may.
+
+The second path to the same state is a failed allocation. JS_ThrowOutOfMemory builds an
+InternalError, and JS_NewObjectFromShape calls js_trigger_gc first, so above the threshold a
+full collection started inside whichever js_malloc or js_realloc had just failed, although
+the callers of the raw allocators rely on them never collecting. The worst caller is
+free_object: reset_weak_ref queues the cleanup job of a FinalizationRegistry while the
+target is being freed, and when that allocation failed the nested collection released
+everything on gc_zero_ref_count_list, the target included, and free_object then wrote to it
+and freed it a second time. A script sets both conditions under a heap cap: strings never
+pass js_trigger_gc, so one large string takes the heap over the threshold without a
+collection, and dropping the last reference to a registered target does the rest.
+
+js_trigger_gc now returns, where it would collect, while rt->in_out_of_memory is set or
+rt->gc_phase is not JS_GC_PHASE_NONE. The next object allocation outside the free collects
+as before. The test sits inside the branch that collects, so an allocation below the GC
+threshold pays nothing for it.
+
+Two fork commits, one function: the guard against collecting while the out of memory
+exception is created, and the guard against collecting while objects are freed, which
+closes the same path from the finalizer side.
+
+Backported from TelegramMessenger/quickjs 4322ed3 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/4322ed3b2702f34301ed21ae4dc1bc3dd0638b04
+Backported from TelegramMessenger/quickjs 81226e0 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/81226e0350f37c1318257c4ecee5ff4e8eeecc69
+License: MIT
+---
+ quickjs.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 8a394ef..b04de68 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1736,6 +1736,9 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
+                 rt->malloc_gc_threshold);
+ #endif
+     if (force_gc) {
++        /* a failed allocation or a finalizer is no place to collect: the caller can be free_object() */
++        if (rt->in_out_of_memory || rt->gc_phase != JS_GC_PHASE_NONE)
++            return;
+ #ifdef ENABLE_DUMPS // JS_DUMP_GC
+         if (check_dump_flag(rt, JS_DUMP_GC)) {
+             printf("GC: size=%zd\n", rt->malloc_state.malloc_size);
+-- 
+2.56.1

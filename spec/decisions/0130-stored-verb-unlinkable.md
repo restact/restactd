@@ -17,9 +17,9 @@ does not link at deploy and runner registration. Sits beside
 ## Context
 
 A host upgrade can remove or change a function that a stored component imports. Boot indexes stored
-verbs from their records without compiling, so the verb stays listed. The first call then failed at
-instantiation, surfaced as a guest trap, and every later call compiled and linked it again.
-The caller learned nothing, the operator saw nothing, and nothing said the fix is a redeploy.
+verbs from their records without compiling, so the verb stays listed. Without this decision the first call
+fails at instantiation, surfaces as a guest trap, and every later call compiles and links it again.
+The caller learns nothing, the operator sees nothing, and nothing says the fix is a redeploy.
 
 ## Decisions
 

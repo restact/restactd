@@ -207,9 +207,9 @@ pub fn write_zeroes(method: &str, n: u64) -> Vec<u8> {
 }
 
 
-/// `wasi:io/poll.poll` over `k` copies of ONE borrow, issued by a nested component. A borrow slot is
-/// not charged against the store's handle cap (wasmtime `resource_lend` leaves the counter alone for a
-/// borrow), so the stock lift is bounded only by hostcall fuel; the host's `poll` shadow is the guard.
+/// `wasi:io/poll.poll` over `k` copies of ONE borrow, issued by a nested component. Each copy is a
+/// lend charged against the store's handle cap as it is lifted, after the stock lift has reserved the
+/// whole list; the host's `poll` shadow bounds the list before that reservation.
 /// The outer component makes a pollable and lends it to the inner one, which builds the list.
 pub fn nested_poll(k: u32) -> Vec<u8> {
     component(

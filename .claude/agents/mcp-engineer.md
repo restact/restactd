@@ -24,7 +24,7 @@ surface, conventions) and overrides anything here that disagrees.
 - **Every route or object path put in a URL goes through the one route builder** (`cli/src/mcp/route.rs`, over the shared `cli/src/route.rs`);
   a refused route is never encoded.
 - Gated tools are checked at call time as well as in `tools/list`; new gates default closed.
-- Not rustfmt-formatted (workspace rule) — never run `cargo fmt` (`rustfmt.toml` disables it).
+- Run `cargo fmt` before you commit; `make fmt-check` (a static gate) fails on unformatted code.
 - **Comments say why, briefly.** A comment states what the code can't show, in a line or two, and links the ADR
   when one holds the reasoning. No history ("previously", "before this change"), no stage, round or
   review-finding labels (`C.7a`, `fix round 1`, `SEC-H1`), and one line per dependency in a manifest. Keep the why of a
@@ -56,11 +56,9 @@ surface, conventions) and overrides anything here that disagrees.
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
-  is a `gh issue create -R stackumi/restactd` with labels (exactly one type: `bug enhancement
+  is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
-  native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
-  `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.
-  `DEFERRED.md` is a frozen stub.
+  native links (sub-issue, blocked-by). Never mint a `D-` id; a fix closes its issue with `Closes #n`.
 
 Report: summarize what you did, test commands run and their results, and any concerns. Never claim
 done with failing tests.

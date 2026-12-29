@@ -47,8 +47,8 @@ pub fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
-#[path = "bound_port.rs"]
-mod bound_port;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
+use crate::{bound_port, drained, shared_compile_cache};
 #[path = "worker_parent.rs"]
 pub mod worker_parent;
 #[allow(unused_imports)]
@@ -196,7 +196,7 @@ fn capture_stdout(child: &mut Child) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinH
 }
 
 pub struct HostProc {
-    pub child: Child,
+    pub child: KillOnDrop,
     pub base: String,
     log: Arc<Mutex<Vec<u8>>>,
     reader: Option<std::thread::JoinHandle<()>>,
@@ -241,13 +241,20 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let (log, reader) = capture(&mut child);
         let (stdout_log, stdout_reader) = capture_stdout(&mut child);
-        // Own the child from here on (restact#544): a panic below unwinds through this
-        // struct's `Drop`, which kills and reaps exactly this pid, so a boot that times out
-        // leaves no orphan holding the descriptors (a `flock`, say) it inherited.
-        let mut h = Self { child, base: String::new(), log, reader: Some(reader), stdout_reader: Some(stdout_reader), data: None };
+        // A panic below unwinds through this struct's `Drop`, which kills and reaps exactly this pid, so a boot
+        // that times out leaves no orphan holding the descriptors (a `flock`, say) it inherited.
+        let mut h = Self {
+            child,
+            base: String::new(),
+            log,
+            reader: Some(reader),
+            stdout_reader: Some(stdout_reader),
+            data: None,
+        };
         let port = bound_port::wait_for_bound_port(&mut h.child, &stdout_log, &h.log, Duration::from_secs(45));
         h.base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
@@ -265,6 +272,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
         h
     }
 
@@ -278,11 +286,7 @@ impl HostProc {
 
     /// `kill -TERM <pid>` — by PID, never by name (never `pkill`).
     pub fn sigterm(&self) {
-        let st = Command::new("kill")
-            .arg("-TERM")
-            .arg(self.pid().to_string())
-            .status()
-            .expect("run kill -TERM");
+        let st = Command::new("kill").arg("-TERM").arg(self.pid().to_string()).status().expect("run kill -TERM");
         assert!(st.success(), "kill -TERM {} failed: {st}", self.pid());
     }
 
@@ -292,9 +296,7 @@ impl HostProc {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(st) = self.child.try_wait().expect("try_wait") {
-                if let Some(r) = self.reader.take() {
-                    let _ = r.join();
-                }
+                drained::finish(&mut self.reader, &self.log, "stderr");
                 return Some(st);
             }
             if Instant::now() > deadline {
@@ -305,11 +307,7 @@ impl HostProc {
     }
 
     pub fn put(&self, path: &str, body: &str) -> u16 {
-        status_of(
-            http().put(&format!("{}{path}", self.base))
-                .header("Content-Type", "application/json")
-                .send(body),
-        )
+        status_of(http().put(&format!("{}{path}", self.base)).header("Content-Type", "application/json").send(body))
     }
 
     pub fn get(&self, path: &str) -> u16 {
@@ -321,20 +319,23 @@ impl HostProc {
     }
 
     pub fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
-        let req = http().post(&format!("{}/v1/modules", self.base))
+        let req = http()
+            .post(&format!("{}/act/modules", self.base))
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
+        // A publishing fixture holds `event` only when the deployment names it.
+        let req = if kind == "action" { req.query("event", "allow") } else { req };
         status_of(req.send(src))
     }
 
     /// A few data-plane requests, each of which mints an `http.server` root
     /// span (plus `restact.auth` / `restact.store.op` children).
     pub fn drive_traffic(&self, tag: &str) {
-        let path = format!("/v1/c7a-traffic/{tag}");
+        let path = format!("/act/c7a-traffic/{tag}");
         let put = self.put(&path, r#"{"a":"1"}"#);
         assert!(
             (200..300).contains(&put),
@@ -380,7 +381,9 @@ pub fn spawn_expect_exit(extra_env: &[(&str, &str)], timeout: Duration) -> (Stri
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restactd");
+    // A refusal never warms the cache, so the lock is only held for the boot attempt.
+    let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (log, reader) = capture(&mut child);
     // Drained for the whole spawn even though this function never reads it
     // back: `base_command` pipes stdout (for `start_in`'s boot-line read),
@@ -413,8 +416,7 @@ pub fn js_runner_path() -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let default =
-        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     default.exists().then_some(default)
 }
 
@@ -437,12 +439,7 @@ pub fn require_js_runner() -> Option<PathBuf> {
 
 /// The 1-minute load average, or `None` if unreadable.
 pub fn loadavg1() -> Option<f64> {
-    std::fs::read_to_string("/proc/loadavg")
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+    std::fs::read_to_string("/proc/loadavg").ok()?.split_whitespace().next()?.parse().ok()
 }
 
 /// Every `fatal:`-opened line.

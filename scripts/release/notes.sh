@@ -3,7 +3,7 @@
 # The GitHub Release body writer (restact#485 T10; design release.md 7.4).
 #
 #   notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE --wasm-runner-sums FILE [--image-slim sha256:HEX --image-full sha256:HEX]
-#            [--repo OWNER/REPO]                                   (default stackumi/restactd)
+#            [--repo OWNER/REPO]                                   (default restact/restactd)
 #            [--no-images]           nothing was pushed: omit the image section and the image verify lines
 #            [--dispatch]            a workflow_dispatch rehearsal: `## [X.Y.Z]` when non-empty, else `## [Unreleased]`
 #
@@ -25,7 +25,7 @@ usage() {
   exit 2
 }
 
-TAG="" SUMS="" WSUMS="" SLIM="" FULL="" REPO="stackumi/restactd" HAVE_SLIM=0 HAVE_FULL=0 DISPATCH=0 NO_IMAGES=0
+TAG="" SUMS="" WSUMS="" SLIM="" FULL="" REPO="restact/restactd" HAVE_SLIM=0 HAVE_FULL=0 DISPATCH=0 NO_IMAGES=0
 while [ $# -gt 0 ]; do
   if [ "$1" = --dispatch ]; then DISPATCH=1; shift; continue; fi
   if [ "$1" = --no-images ]; then NO_IMAGES=1; shift; continue; fi
@@ -95,6 +95,23 @@ if [ "$DISPATCH" = 1 ]; then
 fi
 printf '%s' "$BODY" | grep -q '[^[:space:]]' || die "CHANGELOG.md has no non-empty [$SECTION] section"
 
+# GitHub refuses a Release body over 125,000 characters. The fixed parts below take about 6,000, so past BODY_MAX the longest
+# section is replaced by a link to the changelog at the tag.
+BODY_MAX=115000
+if [ "${#BODY}" -gt "$BODY_MAX" ]; then
+  BODY="$(printf '%s\n' "$BODY" | awk -v url="https://github.com/$REPO/blob/$TAG/CHANGELOG.md" '
+    /^### / { n++ }
+    { line[NR] = $0; sec[NR] = n + 0; if (n) size[n] += length($0) + 1 }
+    END {
+      for (i = 1; i <= n; i++) if (size[i] > size[big]) big = i
+      for (i = 1; i <= NR; i++) {
+        if (!big || sec[i] != big) print line[i]
+        else if (line[i] ~ /^### /) printf "%s\n\nThis section is too long for this page. Read it in [CHANGELOG.md](%s).\n\n", line[i], url
+      }
+    }')"
+  [ "${#BODY}" -le "$BODY_MAX" ] || die "the [$SECTION] section of CHANGELOG.md is too long for a GitHub Release, even without its longest part"
+fi
+
 # The compatibility baseline: what this release was built and checked against. Every input is committed in the tree.
 REV_FILE="$ROOT/release/protocol-revision"
 [ -f "$REV_FILE" ] || die "release/protocol-revision does not exist"
@@ -137,6 +154,12 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   done
   printf '| `restactd-runners-%s.tar.gz` | the JavaScript, Python and WebAssembly runner components, with `LICENSE` and `THIRD-PARTY-LICENSES.txt` |\n' "$TAG"
   printf '| `restactd-docs-%s.tar.gz` | the documentation site as static files, for restact.org/docs |\n' "$TAG"
+  for p in restactd restactd-full restact restact-conformance; do
+    printf '| `%s-%s.cdx.json` | the CycloneDX SBOM of the `%s` archives |\n' "$p" "$TAG" "$p"
+  done
+  for p in js-runner py-runner wasm-runner; do
+    printf '| `%s-%s.cdx.json` | the CycloneDX SBOM of the %s component |\n' "$p" "$TAG" "$p"
+  done
   printf '| `checksums.txt` | SHA-256 of every file above |\n\n'
   if [ "$HAVE_SLIM" = 1 ]; then
     printf 'Only the `restactd-full` archives and the `-full` image carry PostgreSQL support.\n\n'
@@ -144,7 +167,7 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
     printf 'Only the `restactd-full` archives carry PostgreSQL support.\n\n'
   fi
   printf '## Compatibility baseline\n\n'
-  printf -- '- Protocol revision: stackumi/restact@%s\n' "$PROTO_REV"
+  printf -- '- Protocol revision: restact/restact@%s\n' "$PROTO_REV"
   printf -- '- WIT package: %s\n' "$WIT_PKG"
   printf -- '- WIT digest: sha256:%s\n' "$WIT_DIGEST"
   printf -- '- Conformance: restact-conformance %s\n' "$VERSION"
@@ -152,16 +175,24 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'
   printf 'gh attestation verify <archive> --repo %s --deny-self-hosted-runners\n' "$REPO"
   if [ "$HAVE_SLIM" = 1 ]; then
-    printf 'gh attestation verify oci://ghcr.io/stackumi/restactd:%s --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
-    printf 'gh attestation verify oci://ghcr.io/stackumi/restactd:%s-full --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
+    printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
+    printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s-full --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
+  fi
+  printf '```\n\n'
+  printf 'Each SBOM is attested to what it describes: a `restactd`, `restactd-full`, `restact` or `restact-conformance` archive, or a runner component'"'"'s `.wasm` file from the runners tarball. The runners and docs tarballs have none. For example:\n\n'
+  printf '```sh\ngh attestation verify restactd-%s-x86_64-unknown-linux-gnu.tar.gz --repo %s --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom\n' "$TAG" "$REPO"
+  if [ "$HAVE_SLIM" = 1 ]; then
+    for sfx in "" -full; do
+      printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s%s --repo %s --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom\n' "$VERSION" "$sfx" "$REPO"
+    done
   fi
   printf '```\n\n'
   printf '## Runner hashes\n\n```\n%s  js_runner.wasm\n%s  py_runner.wasm\n%s  wasm_compiler.wasm\n%s  wasm_runner.wasm\n```\n\n' "$JS" "$PY" "$WC" "$WR"
   printf 'The WebAssembly runner pair is pinned by the sha256 of its `SHA256SUMS`:\n\n```\n%s\n```\n\n' "$WPIN"
   if [ "$HAVE_SLIM" = 1 ]; then
     printf '## Images\n\n'
-    printf -- '- `ghcr.io/stackumi/restactd:%s` (%s)\n' "$VERSION" "$SLIM"
-    printf -- '- `ghcr.io/stackumi/restactd:%s-full` (%s)\n\n' "$VERSION" "$FULL"
+    printf -- '- `ghcr.io/restact/restactd:%s` (%s)\n' "$VERSION" "$SLIM"
+    printf -- '- `ghcr.io/restact/restactd:%s-full` (%s)\n\n' "$VERSION" "$FULL"
     if [ "$PRE" = 0 ]; then
       MM="${VERSION%.*}"
       printf 'A final release is also published as `:%s`, `:latest`, `:%s-full` and `:full`.\n\n' "$MM" "$MM"

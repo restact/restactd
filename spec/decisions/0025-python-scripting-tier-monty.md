@@ -4,12 +4,14 @@ amends: [10]
 summary: >-
   Python verbs are interpreted like JS: a second trusted shared runner component (`examples/py-runner/`)
   embeds the pure-Rust `monty` interpreter under `text/x-python`, reusing the ADR-0024 frame and seam with
-  no host mechanism change. There is no Python preamble; `log`/`compose`/`publish` are external
+  no host mechanism change. There is no Python preamble; `log`/`api_root`/`compose`/`publish` are external
   functions and `obj`/`caller` are host dataclasses.
 ---
 # ADR-0025 — Python scripting tier: a second embed-and-interpret runner (monty)
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
+See also [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
+
+See also [ADR-0193](0193-startup-seeding.md) (D1): the example Python verbs are seed content from `examples/playground/examples/` ([ADR-0194](0194-no-builtin-site.md)), applied through `RESTACT_SEED_DIRS`; the host builds none of them.
 
 
 ## Context
@@ -67,7 +69,7 @@ accepted, with the mitigations in that sub-decision.
    synchronous JS globals, the Python runner drives monty's iterative execution: `MontyRun::start(…)`
    runs until the VM hits an external function and yields `RunProgress::FunctionCall`, at which point
    the runner dispatches to the matching frozen WIT import and resumes in place —
-   `log()` → `host.log`; `compose(verb, input)` → `compose.invoke`; `publish(...)` →
+   `log()` → `host.log`; `api_root()` → `host.api-root`; `compose(verb, input)` → `compose.invoke`; `publish(...)` →
    `event.publish`; `obj.get/set/get_at` (and the later object methods) → the gated `object` interface
    ([ADR-0023](0023-object-data-capability.md)); `caller.*` → the ambient `identity` interface
    ([ADR-0027](0027-caller-identity-capability.md)) — looping until `RunProgress::Complete`. No snapshot is serialized (monty's `postcard` snapshots target
@@ -76,7 +78,7 @@ accepted, with the mitigations in that sub-decision.
    through; dict/list is JSON-serialized; `None` is an empty body). A host capability error surfaces as
    a catchable Python exception, an uncaught one as a structured invocation error — identical
    semantics to ADR-0024, gated by the **same** per-verb `allowed_calls` + declared-property ACLs +
-   capability grants + verb policy. There is **no injected Python preamble**: `log`/`compose`/`publish` are bare external functions (coercion done host-side), `obj` and `caller` are host-provided
+   capability grants + verb policy. There is **no injected Python preamble**: `log`/`api_root`/`compose`/`publish` are bare external functions (coercion done host-side), `obj` and `caller` are host-provided
    dataclasses whose method calls dispatch back to the WIT imports, and `def invoke(input)` is driven
    by appending a trailing `invoke(__restact_input)` expression so monty's implicit module return
    carries the result. Deep recursion surfaces as a catchable `RecursionError`.
@@ -96,7 +98,7 @@ accepted, with the mitigations in that sub-decision.
    frozen `rest-act:plugin@0.1.0` package is untouched — *how the host assembles the guest's bytes* is
    a host-layer concern ([ADR-0021](0021-query-string-function-input.md)). The runner targets the
    superset world (`plugin-object-compose-event-llm`) like the JS runner. Its only host-interface footprint beyond
-   that world is `wasi:cli/*`, `wasi:io/*`, and `wasi:random/*` (entropy for the VM's hashing) — which
+   that world is `wasi:cli/*`, `wasi:io/*`, and `wasi:random/*` (entropy for the VM's hashing and an unseeded `random`) — which
    the host **already** satisfies via `wasmtime_wasi::p2::add_to_linker_sync` with an authority-free
    empty `WasiCtx` and **already** allow-lists (`wasm_exec.rs`'s `ALLOWED_IMPORT_PREFIXES` includes
    `wasi:random/`). So the Python runner instantiates through the exact path the JS runner does, with
@@ -110,8 +112,8 @@ accepted, with the mitigations in that sub-decision.
    it lands, serve both runners identically.
 
 6. **monty joins the untrusted-code TCB; pin it and watch it.** `monty` is a fast-moving
-   interpreter, so the dependency is pinned to an exact version (originally a git commit; see the
-   2026-10-19 amendment below). Like the vendored QuickJS C behind `rquickjs`,
+   interpreter, so the dependency is pinned to an exact version
+   (see "The pinned monty" below). Like the vendored QuickJS C behind `rquickjs`,
    the embedded interpreter is the trusted computing base for untrusted Python, and the wasmtime
    sandbox + limits contain a VM bug to the guest. Two practical costs follow: API churn across
    monty bumps (the runner glue may break and must be re-pinned), and a new advisory-watch obligation
@@ -140,7 +142,8 @@ accepted, with the mitigations in that sub-decision.
   rayon); it builds to a `wasm32-wasip2` component unpatched.
 - The runner's host-import surface is `wasi:cli/*`, `wasi:io/*`, `wasi:random/*` and `wasi:clocks/*`
   (no filesystem or sockets), all provided and allow-listed by the host; the clocks are served coarse by
-  `verb_wasi_ctx`, and monty never reads them under the runner's `OsPolicy` (std links them).
+  `verb_wasi_ctx`. Under the runner's `OsPolicy` monty reads the wall clock and the random source through
+  them (see "The pinned monty" below); a sleep and `os.urandom` are refused.
 
 ## Consequences
 
@@ -152,12 +155,13 @@ accepted, with the mitigations in that sub-decision.
   `examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm`) and optional **`RESTACT_PY_RUNNER_SHA`**
   (sha256 pin; mismatch → refuse to register, Python tier stays off), mirroring the JS runner's
   configuration. Absent runner → the host starts **without** the Python tier (discovery omits it;
-  `text/x-python` uploads return `415`), exactly as for JS.
+  `text/x-python` uploads return `415`), exactly as for JS. A host that pins `RESTACT_PY_RUNNER_SHA` must re-pin
+  when the runner changes; the build script prints the new hash.
 - Host: a `bootstrap_py_runner`, one `register_script_runtime("text/x-python", …)` call, and the
   hard-coded `"text/javascript"` strings lifted to per-language constants. No change to `deploy_source`,
   framing, the data/compose plumbing, or the wasmtime linker.
 - Discovery advertises `text/x-python` in `acceptedSourceLanguages` once the runtime is registered; the
-  [source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md) gains a `text/x-python` row describing
+  [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md) gains a `text/x-python` row describing
   host-interpretation by the embedded monty runner (chosen to match the registry's existing `text/x-rust`
   `x-` convention; there is no IANA-registered `text/python`).
 
@@ -167,51 +171,50 @@ In-runner static type checking is out of scope (the type checker is not in the w
 parse-only validation is the contract, consistent with ADR-0024.
 
 
-## Amendments
+## The pinned monty (restact#208, restactd#2199)
 
-- 2026-10-19 (restact#208): monty is now the published crate, pinned `monty = "=1.1.0"` with
-  `monty-types` and `monty-alloc` at the same exact version, replacing the git rev; the Ruff git
-  fork is gone from the lock, so `deny.toml` no longer allows any git source. The memory limit
-  reads the allocator's live-byte count, so the runner installs `monty-alloc` as its global
-  allocator and records a baseline at run start (the soft limit is unchanged at 24 MiB).
-  monty no longer ships a JSON renderer for returned values; the runner renders the same
-  natural form itself, with a size and depth cap.
-  - Render caps: an integer over 14,000 bits is refused when rendered (the decimal
-    conversion is quadratic), so `return 2**14100` is a `script-error`; a value nested more
-    than 200 deep is refused, so a list nested 250 deep returned from `invoke` is a
-    `script-error`. The rendered document is capped at 16 MiB.
-  - Method calls on `obj`, `caller` and `llm` are routed by name and receiver; a method on the
-    wrong host object raises `AttributeError`. Their arguments are read strictly: a missing
-    or wrongly typed argument (most take strings; `llm.complete` takes one dict, and `query`
-    also takes a bool, ints and a dict), an extra positional, an unknown keyword or an
-    argument given both ways is `invalid-input`. A required argument may not be `None`; the
-    optional arguments of `query` and `set_at_if` read `None` as left out.
-    `compose` and `publish` read theirs the same way, except that the trailing `input` and
-    `data` may be left out (they read as empty); a given one must be a string.
-  - `eval()` and `exec()` stay available and are documented. They run inside the same VM,
-    under the same limits and name resolution, so they add no reach beyond the script itself;
-    the docs warn against passing caller input to them, since that hands the caller code
-    execution under the verb's authority, including `runs_as=owner`.
-  - The `BlueOak-1.0.0` license (minicbor, via monty-types) is accepted in `deny.toml`, and the
-    wider language monty 1.1.0 implements (classes, `%` and `str.format`, `collections`,
-    `itertools`, `functools`, `time`, seeded `random`) is accepted. The runner stays on `=1.1.0`
-    (superseded by the 2026-10-28 amendment below).
-- 2026-10-28: the runner moves to monty `=1.4.0`, with `monty-types`, `monty-alloc` and `monty-macros` at
-  the same exact version (monty requires `monty-macros` with a caret range, so it is pinned too), and
-  `scripts/build-py-runner.sh` builds with `--locked`. The 5-day minor cooldown was waived to 2 days
-  as a one-off. Also decided:
-  - The wider pure surface is accepted: `hashlib` (without `file_digest`/`scrypt`), the `os.path`
-    string functions, `csv`, `bisect`, `tomllib`, `match` statements, dataclass `field` and `decimal`.
-    `yield` and the other statements monty 1.4.0 refuses at parse (`del`, `yield from`, class
-    inheritance and metaclasses, method decorators, `async for`/`async with`, async
-    comprehensions, `try*`, t-strings) are still refused at upload.
-  - An unknown import is a catchable `ModuleNotFoundError`. The runner resumes only
-    `OsFunctionCall::Import`, answering with `on_no_handler()`; every other OS call, including any
-    variant a later monty adds, keeps the uncatchable `unsupported operation (os/filesystem)` abort.
-  - The runner's import list is unchanged. `eval`/`exec` are unchanged.
-  - The py-runner `cargo deny` step is scoped to `wasm32-wasip2` and `x86_64-unknown-linux-gnu`, and
-    the `atomic-polyfill` advisory ignore is removed, since it is gated out of both.
-  Operators who pin `RESTACT_PY_RUNNER_SHA` must re-pin; the build script prints the new hash.
+The runner builds with the published `monty = "=1.4.0"`, with `monty-types`, `monty-alloc` and
+`monty-macros` at the same exact version (monty requires `monty-macros` with a caret range, so it is
+pinned too), and `scripts/build-py-runner.sh` builds with `--locked`. `deny.toml` allows no git
+source. The memory limit reads the allocator's live-byte count, so the runner installs `monty-alloc`
+as its global allocator and records a baseline at run start; the soft limit is 24 MiB. monty ships no
+JSON renderer for returned values, so the runner renders the natural form itself, with a size and
+depth cap.
+
+- Render caps: an integer over 14,000 bits is refused when rendered (the decimal conversion is
+  quadratic), so `return 2**14100` is a `script-error`; a value nested more than 200 deep is refused,
+  so a list nested 250 deep returned from `invoke` is a `script-error`. The rendered document is
+  capped at 16 MiB.
+- Method calls on `obj`, `caller` and `llm` are routed by name and receiver; a method on the wrong
+  host object raises `AttributeError`. Their arguments are read strictly: a missing or wrongly typed
+  argument (most take strings; `llm.complete` takes one dict, and `query` also takes a bool, ints and
+  a dict), an extra positional, an unknown keyword or an argument given both ways is `invalid-input`.
+  A required argument may not be `None`; the optional arguments of `query` and `set_at_if` read
+  `None` as left out. `compose` and `publish` read theirs the same way, except that the trailing
+  `input` and `data` may be left out (they read as empty); a given one must be a string.
+- `eval()` and `exec()` are available and documented. They run inside the same VM, under the same
+  limits and name resolution, so they add no reach beyond the script itself; the docs warn against
+  passing caller input to them, since that hands the caller code execution under the verb's
+  authority, including `runs_as=owner`.
+- The `BlueOak-1.0.0` license (minicbor, via monty-types) is accepted in `deny.toml`.
+- The accepted language surface includes classes, `%` and `str.format`, `collections`, `itertools`,
+  `functools`, `time`, seeded `random`, `hashlib` (without `file_digest`/`scrypt`), the `os.path`
+  string functions, `csv`, `bisect`, `tomllib`, `match` statements, dataclass `field` and `decimal`.
+  `yield` and the other statements monty refuses at parse (`del`, `yield from`, class inheritance and
+  metaclasses, method decorators, `async for`/`async with`, async comprehensions, `try*`, t-strings)
+  are refused at upload.
+- An unknown import is a catchable `ModuleNotFoundError`. The runner resumes only
+  `OsFunctionCall::Import`, answering with `on_no_handler()`; every other OS call, including any
+  variant a later monty adds, keeps the uncatchable `unsupported operation (os/filesystem)` abort.
+- The py-runner `cargo deny` step is scoped to `wasm32-wasip2` and `x86_64-unknown-linux-gnu`.
+- A Python verb reads the wall clock and entropy a JavaScript verb does. The runner's `OsPolicy` sets
+  `DateTimeSource::System` and `RandomStart::System`, so `time.time()`, `datetime.datetime.now()` and
+  the other clock reads go to `wasi:clocks/wall-clock` (served coarse, to 1 ms; `time.monotonic`
+  follows it), and `random` without an explicit seed (the first draw, `random.seed()` and each
+  unseeded `random.Random()`) takes its state from `wasi:random` `get-random-u64`, the interfaces
+  QuickJS reads for `Date.now` and `Math.random`. The zone is UTC and `time.process_time()` is zero,
+  both set explicitly. A sleep suspends as an `OsCall` and is refused, because the host's epoch
+  deadline owns wall time, and so is `os.urandom`.
 
 [ADR-0003]: 0003-untrusted-upload-trust-model.md
 [ADR-0009]: 0009-layered-capability-interfaces.md

@@ -13,8 +13,11 @@
 //! creates and deletes (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`); its slot moves into the
 //! blocking store write the same way.
 //!
-//! A third, owned by the claim limiter, is a share of that limiter and waits for the principal's own
-//! slots up to a deadline ([`PrincipalInflight::acquire_until`], ADR-0183 D3); the other two never wait.
+//! Another holds one place per open event stream (`RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL` and
+//! `RESTACT_MAX_SSE_STREAMS_ANONYMOUS`); its slot lives in the stream.
+//!
+//! The last, owned by the claim limiter, is a share of that limiter and waits for the principal's own
+//! slots up to a deadline ([`PrincipalInflight::acquire_until`], ADR-0183 D3); the others never wait.
 //! A waiter queues on its key and a dropped slot passes straight to the oldest waiter of that key, so a drop
 //! wakes one task and never another principal's, and a principal's waiters are served in arrival order.
 use crate::app_state::AppState;
@@ -23,12 +26,13 @@ use crate::sync::LockExt;
 use axum::http::StatusCode;
 use axum::response::Response;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 /// The detail of the per-principal refusal, shared with the embedder seam.
-pub(crate) const QUOTA_DETAIL: &str = "too many of this caller's requests are running on this node; retry when one finishes";
+pub(crate) const QUOTA_DETAIL: &str =
+    "too many of this caller's requests are running on this node; retry when one finishes";
 
 /// Live per-principal counts plus the two caps. `None` = that bucket is not capped.
 pub(crate) struct PrincipalInflight {
@@ -53,18 +57,31 @@ struct Entry {
 }
 
 /// RAII slot: decrements on drop and removes the entry at zero, or passes itself to the key's oldest waiter.
-pub(crate) struct Slot {
+pub(crate) struct Slot(Arc<Counted>);
+
+struct Counted {
     owner: Arc<PrincipalInflight>,
     key: String,
     /// False for a slot whose count was already given back or handed on.
-    live: bool,
+    live: AtomicBool,
 }
 
-impl Drop for Slot {
+impl Drop for Counted {
     fn drop(&mut self) {
-        if self.live {
+        if *self.live.get_mut() {
             self.owner.release(&self.key);
         }
+    }
+}
+
+impl Slot {
+    fn new(owner: Arc<PrincipalInflight>, key: String) -> Self {
+        Self(Arc::new(Counted { owner, key, live: AtomicBool::new(true) }))
+    }
+
+    /// A share of the slot, which is given back when the last holder drops it.
+    pub(crate) fn share(&self) -> crate::invoke::Hold {
+        self.0.clone()
     }
 }
 
@@ -103,10 +120,10 @@ impl PrincipalInflight {
                 }
             };
             // The count stays with the new slot. A waiter that gave up hands it back, and the next one is tried.
-            let slot = Slot { owner: self.clone(), key: key.to_string(), live: true };
+            let slot = Slot::new(self.clone(), key.to_string());
             match waiter.send(slot) {
                 Ok(()) => return,
-                Err(mut unclaimed) => unclaimed.live = false,
+                Err(unclaimed) => unclaimed.0.live.store(false, Ordering::Relaxed),
             }
         }
     }
@@ -138,11 +155,7 @@ impl PrincipalInflight {
     }
 
     /// The slot decision without the HTTP response: `Err(())` = the principal is at its cap.
-    pub(crate) fn try_slot(
-        self: &Arc<Self>,
-        state: &AppState,
-        principal: &Principal,
-    ) -> Result<Option<Slot>, ()> {
+    pub(crate) fn try_slot(self: &Arc<Self>, state: &AppState, principal: &Principal) -> Result<Option<Slot>, ()> {
         self.take(self.cap_for(state, principal), principal.label().to_string())
     }
 
@@ -170,7 +183,12 @@ impl PrincipalInflight {
         }
     }
 
-    async fn wait_for(self: &Arc<Self>, cap: Option<u32>, key: String, deadline: tokio::time::Instant) -> Result<Option<Slot>, ()> {
+    async fn wait_for(
+        self: &Arc<Self>,
+        cap: Option<u32>,
+        key: String,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Slot>, ()> {
         let Some(cap) = cap else { return Ok(None) };
         let (id, mut rx) = {
             let mut m = self.map.lock_safe();
@@ -178,7 +196,7 @@ impl PrincipalInflight {
             if e.n < cap {
                 e.n += 1;
                 drop(m);
-                return Ok(Some(Slot { owner: self.clone(), key, live: true }));
+                return Ok(Some(Slot::new(self.clone(), key)));
             }
             let id = self.next_waiter.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
@@ -218,7 +236,7 @@ impl PrincipalInflight {
             }
             e.n += 1;
         }
-        Ok(Some(Slot { owner: self.clone(), key, live: true }))
+        Ok(Some(Slot::new(self.clone(), key)))
     }
 
     /// A verified delivery's slot, taken under the owner's webhook account key at the per-principal cap
@@ -287,7 +305,11 @@ pub(crate) fn parse_cap(raw: Option<&str>, var: &str, unit: &str, default: u32) 
 }
 
 fn effective_global(global: usize) -> usize {
-    if global == 0 { 256 } else { global }
+    if global == 0 {
+        256
+    } else {
+        global
+    }
 }
 
 /// Parse `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`. `global` is `RESTACT_MAX_WASM_INFLIGHT`
@@ -327,11 +349,64 @@ pub(crate) fn from_env(global: usize) -> Result<PrincipalInflight, String> {
     Ok(PrincipalInflight::new(cap, anon_cap))
 }
 
+/// The detail of the refusal at one account's share of the open event streams.
+const STREAMS_QUOTA_DETAIL: &str = "this account has too many event streams open on this node; close one and retry";
+/// The detail of the refusal at the anonymous callers' share of them.
+const STREAMS_ANONYMOUS_QUOTA_DETAIL: &str =
+    "too many event streams from unauthenticated callers are open on this node; retry later";
+
+/// The place in `shares` an event stream holds until it ends, or the `429` `quota` (`Retry-After: 1`).
+#[allow(clippy::result_large_err)]
+pub(crate) fn stream_slot(
+    shares: &Arc<PrincipalInflight>,
+    state: &AppState,
+    principal: &Principal,
+    topic: &str,
+) -> Result<Option<Slot>, Response> {
+    shares.try_slot(state, principal).map_err(|()| {
+        let detail = if principal.is_anonymous() { STREAMS_ANONYMOUS_QUOTA_DETAIL } else { STREAMS_QUOTA_DETAIL };
+        crate::http_util::problem(StatusCode::TOO_MANY_REQUESTS, "quota", detail.to_string(), topic)
+    })
+}
+
+/// Parse `RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL` and `RESTACT_MAX_SSE_STREAMS_ANONYMOUS` for a node limit of
+/// `node` streams, with the defaults and values of the wasm caps: a quarter and a half, from 256 when `node` is 0.
+fn parse_stream_shares(
+    per: Option<&str>,
+    anon: Option<&str>,
+    node: usize,
+) -> Result<(Option<u32>, Option<u32>), String> {
+    let part = |of: usize| (effective_global(node) / of).clamp(1, u32::MAX as usize) as u32;
+    Ok((
+        parse_cap(per, "RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL", "streams", part(4))?,
+        parse_cap(anon, "RESTACT_MAX_SSE_STREAMS_ANONYMOUS", "streams", part(2))?,
+    ))
+}
+
+/// Read both event-stream shares from the environment: the boot refusal for an unusable value, the boot line, and
+/// a warning when one account's share is not below the node limit `node` (0 = unbounded).
+pub(crate) fn streams_from_env(node: usize) -> Result<PrincipalInflight, String> {
+    let per = std::env::var_os("RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL").map(|v| v.to_string_lossy().into_owned());
+    let anon = std::env::var_os("RESTACT_MAX_SSE_STREAMS_ANONYMOUS").map(|v| v.to_string_lossy().into_owned());
+    let (cap, anon_cap) = parse_stream_shares(per.as_deref(), anon.as_deref(), node)?;
+    if let Some(c) = cap.filter(|c| node != 0 && *c as usize >= node) {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL={c} is not below RESTACT_MAX_SSE_STREAMS={node}; one account can hold every event stream");
+    }
+    let show = |c: Option<u32>| c.map_or_else(|| "off".to_string(), |n| n.to_string());
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_BOOT,
+        "event stream shares: per principal {}, anonymous (only when authentication is configured) {}",
+        show(cap),
+        show(anon_cap)
+    );
+    Ok(PrincipalInflight::new(cap, anon_cap))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::http_tests::{fresh_state, mk_state};
     use crate::store::MemStore;
+    use crate::tests::http_tests::{fresh_state, mk_state};
     use crate::wasm_exec::WasmtimeExecutor;
     use axum::http::StatusCode;
 
@@ -492,7 +567,10 @@ mod tests {
         }
         drop(held);
         let slot = waiter.await.unwrap().expect("the live waiter is served").expect("a capped principal gets a slot");
-        assert!(pi.try_acquire(&st, &p("alice"), "").is_err(), "the count moved to the waiter's slot, so alice is still at her cap");
+        assert!(
+            pi.try_acquire(&st, &p("alice"), "").is_err(),
+            "the count moved to the waiter's slot, so alice is still at her cap"
+        );
         drop(slot);
         assert_eq!(pi.live_keys(), 0, "the entry goes with the last slot");
     }
@@ -687,6 +765,26 @@ mod tests {
             assert!(e.contains("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL"), "{raw:?}: {e}");
             let e = parse_anonymous(Some(raw), 256).expect_err(raw);
             assert!(e.contains("RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS"), "{raw:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn stream_shares_default_to_a_quarter_and_a_half_of_the_node_limit() {
+        assert_eq!(parse_stream_shares(None, None, 256), Ok((Some(64), Some(128))));
+        assert_eq!(parse_stream_shares(None, None, 100), Ok((Some(25), Some(50))));
+        assert_eq!(parse_stream_shares(None, None, 1), Ok((Some(1), Some(1))));
+        assert_eq!(parse_stream_shares(None, None, 0), Ok((Some(64), Some(128))), "an unbounded node keeps the shares");
+        assert_eq!(parse_stream_shares(Some("7"), Some("9"), 0), Ok((Some(7), Some(9))));
+        assert_eq!(parse_stream_shares(Some("0"), Some("off"), 256), Ok((None, None)));
+    }
+
+    #[test]
+    fn a_junk_stream_share_is_an_error_naming_the_variable() {
+        for raw in ["", "-1", "x", "1.5"] {
+            let e = parse_stream_shares(Some(raw), None, 256).expect_err(raw);
+            assert!(e.contains("RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL"), "{raw:?}: {e}");
+            let e = parse_stream_shares(None, Some(raw), 256).expect_err(raw);
+            assert!(e.contains("RESTACT_MAX_SSE_STREAMS_ANONYMOUS"), "{raw:?}: {e}");
         }
     }
 }

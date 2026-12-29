@@ -68,7 +68,7 @@ The client never runs anything. A run belongs to the server: it is invoked throu
   are content: they render in every presentation, read-only in a viewing presentation, wherever
   `run` is. This keeps the consent surface beside Run in every mode, by
   the standard rather than by one client's choice.
-- [`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) §4's conformance requirements gain the
+- [`presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) §4's conformance requirements gain the
   matching MAY bullet.
 
 ### D3 — `output` is a read-only surface
@@ -94,7 +94,7 @@ The client never runs anything. A run belongs to the server: it is invoked throu
   embedded. `cell.run` is unaffected: an invoking `action` is content and renders unchanged.
 - This is an in-place amendment of a client obligation (precedents ADR-0074, ADR-0101 D4 and
   ADR-0105 D4); nothing on the wire differs.
-- [`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) §4's security model gains the matching
+- [`presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) §4's security model gains the matching
   bullet: the client never evaluates a cell's source, a cell runs only through `run`, and `output`
   wires no facet.
 
@@ -123,7 +123,7 @@ The client never runs anything. A run belongs to the server: it is invoked throu
   whether to emit `cell` needs a name for the clients that predate it.
 - **No discovery token.** A cell needs no server feature: it is client capability over ordinary
   rendering, the standing posture since v0.10. A `catalogVersion` discovery field remains deferred
-  ([`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) §7).
+  ([`presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) §7).
 - **No WIT, OpenAPI, host code or js-runner change.** The node count goes **40 → 41**.
 
 **Not changed:**
@@ -139,7 +139,7 @@ The client never runs anything. A run belongs to the server: it is invoked throu
 
 A pre-v0.20 client renders the whole node as the inert unknown-type placeholder, so the source, run
 control, status and output are all absent there. No field can soften that: such a client ignores
-every field of the node, and [`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) §4 forbids it to
+every field of the node, and [`presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) §4 forbids it to
 skip an unknown node and reparent its children. That rules out a `fallback` child.
 
 There is no catalog-version negotiation, so the server cannot choose a shape per client. An author
@@ -150,7 +150,7 @@ catalog.
 ## Registry text
 
 The registry text lives in:
-- [`spec/registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md):
+- [`spec/registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md):
   - the header's ADR list;
   - the typed-entry rule's appended `**Since v0.20**` sentence (D4);
   - the new **Authoring-material rule (Since v0.20)** bullet after the notification rule (D2);
@@ -160,9 +160,9 @@ The registry text lives in:
   - the `code` entry's non-normative paragraph (D1);
   - the `action` entry's carrier sentence (D4);
   - the new **`cell`** entry after `sandboxIframe` (D1–D4, D6).
-- [`spec/presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) §4: the conformance bullet (D2) and the
+- [`spec/presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) §4: the conformance bullet (D2) and the
   security-model bullet (D3).
-- [`spec/registries/fixtures/cell/`](https://github.com/stackumi/restact-specs/tree/main/registries/fixtures/cell/): a non-normative corpus and its
+- [`spec/registries/fixtures/cell/`](https://github.com/restact/restact/tree/main/registries/fixtures/cell/): a non-normative corpus and its
   format. Its 21 cases cover rendering order, the typed slots, the read-only output, including the
   collection controls, and the viewing presentation's omission set.
 

@@ -40,8 +40,9 @@ resolved values by its parent.
 Why these values: 64 KiB matches wasmtime-wasi's own read and permit size, and no verb needs more
 entropy or a larger single write per call (a larger payload is written in chunks). 4096 is the
 specification's number. 10,000 handles is far above what a verb uses and bounds the table to a few
-hundred KiB. The poll list has its own setting, defaulting to the handle default: borrowed pollables are not
-charged against the store's handle count, so a list can legitimately exceed a lowered handle cap. The
+hundred KiB. The poll list has its own setting, defaulting to the handle default: each borrowed pollable
+counts against the store's handle count only as it is lifted, after the stock lift has reserved the whole
+list, so the length check is what bounds that reservation. The
 table-element cap defaults to 100,000 and also sizes the pooling allocator's table slots; a component
 whose tables together exceed it fails to instantiate, so a value below what the
 JavaScript and Python runners declare (about 770 and 1,020 elements in all, measured) fails every call in that tier.

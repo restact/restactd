@@ -9,7 +9,8 @@
 # On success, and only then, prints two GITHUB_OUTPUT lines to stdout:
 #   version=X.Y.Z[-pre]
 #   prerelease=true|false
-# A nightly prints four: version=<workspace version>-nightly.D[.N], prerelease=true, tag=nightly-D[.N], skip=false.
+# A nightly prints four: version=X.Y.Z-nightly.D[.N] (from an X.Y.Z workspace) or X.Y.Z-rc.N.nightly.D[.N] (from an
+# X.Y.Z-rc.N one), prerelease=true, tag=nightly-D[.N], skip=false. Any other workspace label is refused.
 # Its tag is nightly-<date>, or nightly-<date>.N (N from 2) when a nightly for that date exists locally; only tags
 # of exactly that shape count. A nightly keeps the lockstep check and, for REF refs/heads/main (the only ref that
 # publishes), the ancestor-of-origin/main check; it skips the CHANGELOG check. With
@@ -83,7 +84,9 @@ VER_RE="^${NUM}\\.${NUM}\\.${NUM}(-${PREID}(\\.${PREID})*)?\$"
 if [ "$MODE" = --nightly ]; then
   WS="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p;}' "$ROOT/Cargo.toml" | head -n 1)"
   [ -n "$WS" ] || die "cannot read the workspace version from Cargo.toml"
-  [[ "$WS" =~ ^${NUM}\.${NUM}\.${NUM}$ ]] || die "a nightly needs a plain X.Y.Z workspace version (got $WS)"
+  [[ "$WS" =~ ^${NUM}\.${NUM}\.${NUM}(-rc\.${NUM})?$ ]] || die "a nightly needs an X.Y.Z or X.Y.Z-rc.N workspace version (got $WS)"
+  # After an rc label the join is a dot: "-nightly" would make the rc number alphanumeric, which sorts after rc.N+1.
+  case "$WS" in *-rc.*) JOIN=. ;; *) JOIN=- ;; esac
   CHECK_OUT="$("$ROOT/scripts/release/bump-version.sh" --check 2>&1)" || die "bump-version.sh --check failed: $(printf '%s' "$CHECK_OUT" | tr '\n' ' ')"
   notices_check
   if [ "$REF" = refs/heads/main ]; then
@@ -121,7 +124,7 @@ if [ "$MODE" = --nightly ]; then
   fi
   MAXN="$(printf '%s\n' "$TAGS" | awk -v d="$NDATE" '$1 == d && $2 > m { m = $2 } END { print m + 0 }')"
   if [ "$MAXN" -eq 0 ]; then NTAG="nightly-$NDATE"; else NTAG="nightly-$NDATE.$((MAXN + 1))"; fi
-  printf 'version=%s-nightly.%s\nprerelease=true\ntag=%s\nskip=false\n' "$WS" "${NTAG#nightly-}" "$NTAG"
+  printf 'version=%s%snightly.%s\nprerelease=true\ntag=%s\nskip=false\n' "$WS" "$JOIN" "${NTAG#nightly-}" "$NTAG"
   exit 0
 fi
 

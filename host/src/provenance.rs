@@ -12,7 +12,6 @@
 //! member `{subject, actor?, at}`. **No grant id is ever stored here** (callers
 //! pass the actor only), so the facet cannot disclose one.
 
-
 use serde_json::{json, Map, Value};
 
 /// The reserved attribute that holds the record. `$`-prefixed, so it is never
@@ -30,10 +29,7 @@ fn member(subject: Option<&str>, actor: Option<&str>) -> Value {
     if let Some(a) = actor {
         m.insert("actor".into(), json!(a));
     }
-    m.insert(
-        "at".into(),
-        json!(crate::secrets::rfc3339_utc(crate::store::now_unix())),
-    );
+    m.insert("at".into(), json!(crate::secrets::rfc3339_utc(crate::store::now_unix())));
     Value::Object(m)
 }
 
@@ -43,12 +39,7 @@ fn member(subject: Option<&str>, actor: Option<&str>) -> Value {
 /// when the write ran under one, else `None`. `created` is true when the write
 /// brought the object into existence: only then is `created` set (it is written
 /// once and never moves); `updated` is set on every write.
-pub(crate) fn stamp(
-    attrs: &mut crate::store::Attrs,
-    subject: Option<&str>,
-    actor: Option<&str>,
-    created: bool,
-) {
+pub(crate) fn stamp(attrs: &mut crate::store::Attrs, subject: Option<&str>, actor: Option<&str>, created: bool) {
     let mut rec = attrs
         .get(ATTR)
         .and_then(Value::as_str)

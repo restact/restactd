@@ -41,6 +41,7 @@ const PROBE_FDS: u64 = 9;
 const REFUSAL_LOG_SECS: u64 = 10;
 
 const MAX_CONNECTIONS_VAR: &str = "RESTACT_MAX_CONNECTIONS";
+const MAX_PER_SOURCE_VAR: &str = "RESTACT_MAX_CONNECTIONS_PER_SOURCE";
 const HEADER_VAR: &str = "RESTACT_HEADER_READ_TIMEOUT_MS";
 const SEND_VAR: &str = "RESTACT_SEND_TIMEOUT_MS";
 
@@ -54,6 +55,26 @@ pub(crate) fn parse_max_connections(raw: Option<&str>) -> Result<Option<usize>, 
     match crate::boot::parse_count_strict(MAX_CONNECTIONS_VAR, raw, DEFAULT_MAX_CONNECTIONS)? {
         0 => Ok(None),
         n => Ok(Some(n)),
+    }
+}
+
+/// `unset`, `off` or `0` no share; otherwise a whole number, at most the global cap when that is on (a larger
+/// share could never bind and is a typo).
+pub(crate) fn parse_max_connections_per_source(
+    raw: Option<&str>,
+    global: Option<usize>,
+) -> Result<Option<usize>, String> {
+    if raw.is_none() || raw.is_some_and(|r| r.trim() == "off") {
+        return Ok(None);
+    }
+    match crate::boot::parse_count_strict(MAX_PER_SOURCE_VAR, raw, 0)? {
+        0 => Ok(None),
+        n => match global {
+            Some(g) if n > g => Err(format!(
+                "{MAX_PER_SOURCE_VAR}={n} is above the connection cap of {g} ({MAX_CONNECTIONS_VAR}, {DEFAULT_MAX_CONNECTIONS} by default), so the share could never bind; refusing to start"
+            )),
+            _ => Ok(Some(n)),
+        },
     }
 }
 
@@ -179,7 +200,9 @@ fn apply_nofile_limit(cap: usize, headroom: u64) -> (usize, Vec<String>, Vec<Str
             Ok(()) => {
                 let old = read.current.map_or_else(|| "unlimited".to_string(), |v| v.to_string());
                 let hard = read.maximum.map_or_else(|| "unlimited".to_string(), |v| v.to_string());
-                infos.push(format!("open-file limit raised from {old} to {new} (hard limit {hard}) for {cap} connections"));
+                infos.push(format!(
+                    "open-file limit raised from {old} to {new} (hard limit {hard}) for {cap} connections"
+                ));
             }
             Err(e) => {
                 plan = nofile_plan(read.current, read.current, cap, headroom);
@@ -196,7 +219,11 @@ fn apply_nofile_limit(cap: usize, _headroom: u64) -> (usize, Vec<String>, Vec<St
 }
 
 /// A warning when the cap binds before the in-flight and SSE limits can fill; `0` is a limit that is off.
-pub(crate) fn cap_below_limits_warning(effective_cap: usize, max_inflight: usize, sse_streams: usize) -> Option<String> {
+pub(crate) fn cap_below_limits_warning(
+    effective_cap: usize,
+    max_inflight: usize,
+    sse_streams: usize,
+) -> Option<String> {
     let wanted = max_inflight.saturating_add(sse_streams);
     (effective_cap < wanted).then(|| {
         format!(
@@ -211,6 +238,8 @@ pub(crate) fn cap_below_limits_warning(effective_cap: usize, max_inflight: usize
 pub(crate) struct ConnLimits {
     /// `None` is no cap.
     pub max_connections: Option<usize>,
+    /// The most open connections one source may hold; `None` is no share (ADR-0166).
+    pub max_per_source: Option<usize>,
     pub header_read: Option<Duration>,
     pub send_stall: Option<Duration>,
     pub head_bytes: usize,
@@ -236,6 +265,7 @@ pub(crate) fn limits_from_env(
     probe: Option<SocketAddr>,
 ) -> Result<ConnLimits, String> {
     let configured = parse_max_connections(raw_env(MAX_CONNECTIONS_VAR).as_deref())?;
+    let max_per_source = parse_max_connections_per_source(raw_env(MAX_PER_SOURCE_VAR).as_deref(), configured)?;
     let header_read = parse_deadline_ms(HEADER_VAR, raw_env(HEADER_VAR).as_deref(), DEFAULT_HEADER_READ_TIMEOUT_MS)?;
     let send_stall = parse_deadline_ms(SEND_VAR, raw_env(SEND_VAR).as_deref(), DEFAULT_SEND_TIMEOUT_MS)?;
     let send_buffer = crate::response_budget::parse_send_buffer(raw_env(SEND_BUFFER_VAR).as_deref())?;
@@ -251,7 +281,8 @@ pub(crate) fn limits_from_env(
             None
         }
         Some(cap) => {
-            let (head, head_warnings) = headroom(process_isolation, u64::try_from(wasm_permits).unwrap_or(u64::MAX), probe.is_some());
+            let (head, head_warnings) =
+                headroom(process_isolation, u64::try_from(wasm_permits).unwrap_or(u64::MAX), probe.is_some());
             warnings.extend(head_warnings);
             let (effective, nofile_infos, nofile_warnings) = apply_nofile_limit(cap, head);
             infos.extend(nofile_infos);
@@ -302,20 +333,34 @@ pub(crate) fn limits_from_env(
         ms_text(send_stall),
         MAX_REQUEST_HEAD_BYTES,
     );
+    if let Some(n) = max_per_source {
+        tracing::info!(target: TARGET_BOOT, "{MAX_PER_SOURCE_VAR}={n}: one source (an IPv4 address, or an IPv6 /64) may hold at most {n} open connections");
+    }
     for line in infos {
         tracing::info!(target: TARGET_BOOT, "{line}");
     }
     for line in warnings {
         tracing::warn!(target: TARGET_BOOT, "{line}");
     }
-    Ok(ConnLimits { max_connections, header_read, send_stall, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer })
+    Ok(ConnLimits {
+        max_connections,
+        max_per_source,
+        header_read,
+        send_stall,
+        head_bytes: MAX_REQUEST_HEAD_BYTES,
+        send_buffer,
+    })
 }
 
 /// Sets `SO_SNDBUF` on an unconnected socket and reads it back, so a platform that cannot set it fails once at
 /// boot. Returns the kernel's value and a warning when it is below what the request should give: the request
 /// itself, or on Linux twice it (the kernel doubles it, silently capped by `net.core.wmem_max`).
 pub(crate) fn probe_send_buffer(want: usize) -> Result<(usize, Option<String>), String> {
-    let fatal = |e: io::Error| format!("{SEND_BUFFER_VAR}={want}: the kernel refused the send buffer on a test socket ({e}); refusing to start");
+    let fatal = |e: io::Error| {
+        format!(
+            "{SEND_BUFFER_VAR}={want}: the kernel refused the send buffer on a test socket ({e}); refusing to start"
+        )
+    };
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).map_err(fatal)?;
     sock.set_send_buffer_size(want).map_err(fatal)?;
     let got = sock.send_buffer_size().map_err(fatal)?;
@@ -339,7 +384,14 @@ pub(crate) fn apply_send_buffer(stream: &TcpStream, bytes: Option<usize>) -> io:
 /// The probe listener's fixed bounds: its own 8 connections, never counted in the main cap.
 pub(crate) fn probe_limits(send_buffer: Option<usize>) -> ConnLimits {
     let five = Some(Duration::from_secs(5));
-    ConnLimits { max_connections: Some(8), header_read: five, send_stall: five, head_bytes: 16 * 1024, send_buffer }
+    ConnLimits {
+        max_connections: Some(8),
+        max_per_source: None,
+        header_read: five,
+        send_stall: five,
+        head_bytes: 16 * 1024,
+        send_buffer,
+    }
 }
 
 /// The probe listener's address from the environment, or `None` when it is off.
@@ -387,6 +439,8 @@ pub(crate) struct ConnStats {
     refusals: RefusalLog,
     /// Connections reset because the send buffer could not be set, throttled apart from the cap's refusals.
     send_buffer_refusals: RefusalLog,
+    /// Connections reset by the per-source share, throttled apart from the global cap's line.
+    share_refusals: RefusalLog,
 }
 
 impl ConnStats {
@@ -417,6 +471,65 @@ impl OpenGuard {
 impl Drop for OpenGuard {
     fn drop(&mut self) {
         self.0.open.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// ------------------------------------------------------------ per-source share
+
+/// What counts as one source: an IPv4 address (an IPv4-mapped IPv6 one folds into it) or an IPv6 /64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SourceKey {
+    V4(std::net::Ipv4Addr),
+    V6Prefix(u64),
+}
+
+pub(crate) fn source_key(ip: std::net::IpAddr) -> SourceKey {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(a) => SourceKey::V4(a),
+        std::net::IpAddr::V6(a) => {
+            let o = a.octets();
+            SourceKey::V6Prefix(u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]))
+        }
+    }
+}
+
+/// Open connections per source; an entry is removed when its count reaches 0, so the map is bounded by the
+/// open connections. The lock is never held across an await.
+pub(crate) type ShareMap = Arc<std::sync::Mutex<std::collections::HashMap<SourceKey, usize>>>;
+
+/// One counted connection of a source, released on every exit path.
+pub(crate) struct ShareGuard {
+    map: ShareMap,
+    key: SourceKey,
+}
+
+impl ShareGuard {
+    /// `None` when the source already holds `max` connections.
+    pub(crate) fn try_take(map: &ShareMap, key: SourceKey, max: usize) -> Option<Self> {
+        let mut m = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Checked before the insert, so a refused source leaves no entry behind.
+        if m.get(&key).copied().unwrap_or(0) >= max {
+            return None;
+        }
+        *m.entry(key).or_insert(0) += 1;
+        Some(Self { map: map.clone(), key })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(map: &ShareMap) -> usize {
+        map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+}
+
+impl Drop for ShareGuard {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -467,7 +580,10 @@ impl<T: ResetOnClose> SendStallGuard<T> {
                 if sleep.as_mut().poll(cx).is_ready() {
                     self.stall = None;
                     self.io.reset_on_close();
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "send stalled: the client stopped reading")));
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "send stalled: the client stopped reading",
+                    )));
                 }
                 Poll::Pending
             }
@@ -492,7 +608,11 @@ impl<T: AsyncWrite + Unpin + ResetOnClose> AsyncWrite for SendStallGuard<T> {
         this.track(cx, r)
     }
 
-    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let r = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
         this.track(cx, r)
@@ -542,6 +662,7 @@ pub(crate) async fn serve_with_limits(
     // second copy of every body the response budget already charges (ADR-0169).
     builder.writev(true);
     let permits = limits.max_connections.map(|n| Arc::new(Semaphore::new(n)));
+    let shares: ShareMap = ShareMap::default();
     let mut make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
     let graceful = GracefulShutdown::new();
     tokio::pin!(shutdown);
@@ -562,6 +683,25 @@ pub(crate) async fn serve_with_limits(
                     () = tokio::time::sleep(Duration::from_secs(1)) => continue,
                 }
             }
+        };
+        // Before the global permit, so a source over its share never holds a slot the others could use.
+        let share = match limits.max_per_source {
+            None => None,
+            Some(max) => match ShareGuard::try_take(&shares, source_key(peer.ip()), max) {
+                Some(g) => Some(g),
+                None => {
+                    let _ = stream.set_zero_linger();
+                    drop(stream);
+                    stats.refused.fetch_add(1, Ordering::AcqRel);
+                    if let Some(n) = stats.share_refusals.note_now() {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_CONNECTIONS,
+                            "warning: per-source connection share reached ({MAX_PER_SOURCE_VAR}={max}): refused {n} connection(s) since the last report"
+                        );
+                    }
+                    continue;
+                }
+            },
         };
         let permit = match &permits {
             None => None,
@@ -606,7 +746,7 @@ pub(crate) async fn serve_with_limits(
         let watcher = graceful.watcher();
         tokio::spawn(async move {
             // Dropped when the task ends, on every path: close, timeout, 431, stall, reset, panic.
-            let _hold = (permit, open);
+            let _hold = (permit, open, share);
             if let Err(e) = watcher.watch(conn).await {
                 tracing::debug!(target: crate::telemetry::facade::TARGET_CONNECTIONS, "connection ended: {e}");
             }

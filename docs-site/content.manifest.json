@@ -21,18 +21,25 @@
     "label": "Quickstart"
   },
   {
+    "src": "docs/start/coming-from-frameworks.md",
+    "slug": "start/coming-from-frameworks",
+    "group": "Get started",
+    "order": 35,
+    "label": "Coming from Express, FastAPI or Workers"
+  },
+  {
     "src": "docs/start/tutorial.md",
     "slug": "start/tutorial",
     "group": "Get started",
     "order": 40,
-    "label": "Tutorial: build a small app"
+    "label": "Build a shared bookmark app"
   },
   {
     "src": "docs/concepts/overview.md",
     "slug": "concepts/overview",
     "group": "Concepts",
     "order": 10,
-    "label": "The model in one page"
+    "label": "How REST:ACT works"
   },
   {
     "src": "docs/concepts/verbs-and-objects.md",
@@ -56,6 +63,13 @@
     "label": "Identity and authority"
   },
   {
+    "src": "docs/concepts/access-control.md",
+    "slug": "concepts/access-control",
+    "group": "Concepts",
+    "order": 45,
+    "label": "Access control"
+  },
+  {
     "src": "docs/concepts/discovery.md",
     "slug": "concepts/discovery",
     "group": "Concepts",
@@ -67,7 +81,7 @@
     "slug": "concepts/language-tiers",
     "group": "Concepts",
     "order": 60,
-    "label": "Language tiers"
+    "label": "Compare language support"
   },
   {
     "src": "docs/guides/javascript.md",
@@ -109,7 +123,7 @@
     "slug": "guides/composition",
     "group": "Guides",
     "order": 60,
-    "label": "Compose verbs"
+    "label": "Call one verb from another"
   },
   {
     "src": "docs/guides/lifecycle-hooks.md",
@@ -147,6 +161,13 @@
     "label": "Add authentication"
   },
   {
+    "src": "docs/guides/browser-apps.md",
+    "slug": "guides/browser-apps",
+    "group": "Guides",
+    "order": 105,
+    "label": "Use REST:ACT in a browser"
+  },
+  {
     "src": "docs/guides/ai-agents.md",
     "slug": "guides/ai-agents",
     "group": "Guides",
@@ -158,14 +179,14 @@
     "slug": "guides/agent-walkthrough",
     "group": "Guides",
     "order": 115,
-    "label": "Walkthrough: an agent and an object"
+    "label": "Call a verb over MCP"
   },
   {
     "src": "docs/guides/caller-walkthrough.md",
     "slug": "guides/caller-walkthrough",
     "group": "Guides",
     "order": 116,
-    "label": "Walkthrough: one verb, two callers"
+    "label": "One verb, two callers"
   },
   {
     "src": "docs/building-applications.md",
@@ -189,11 +210,18 @@
     "label": "Storage and scaling"
   },
   {
+    "src": "docs/seeding.md",
+    "slug": "operate/seeding",
+    "group": "Operate",
+    "order": 25,
+    "label": "Seed content at startup"
+  },
+  {
     "src": "docs/operate/observability.md",
     "slug": "operate/observability",
     "group": "Operate",
     "order": 30,
-    "label": "Observability"
+    "label": "Logs, metrics and traces"
   },
   {
     "src": "docs/operate/performance.md",
@@ -382,7 +410,7 @@
     "slug": "project/limits",
     "group": "Project",
     "order": 36,
-    "label": "Limits, and when not to use restactd"
+    "label": "Known limits and tradeoffs"
   },
   {
     "src": "CHANGELOG.md",

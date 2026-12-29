@@ -10,11 +10,12 @@
 //   edition = "2021"
 //
 //   [dependencies]
-//   restactd = { path = "../restactd/host" }   # or a rev-pinned git dep; NOT on crates.io
+//   restactd = { path = "../restactd/host" }   # sibling checkout
 //   serde_json   = "1"
 //
 // Run it exactly like the stock host — it inherits every RESTACT_* env var:
-//   RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes cargo run
+//   SECRET=$(openssl rand -base64 48)   # keep it: restactd token mint needs the same value
+//   RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET="$SECRET" cargo run
 //
 // Handlers here are CLOSURES passed to `Arc::new(...)`: the error type is inferred from the
 // `NativeHandler` alias and the `?` operator, which compiles against every restactd
@@ -48,7 +49,7 @@ fn main() -> std::process::ExitCode {
                 Ok(serde_json::to_vec(&serde_json::json!({ "count": n + 1 })).unwrap_or_default())
             }),
         )
-        // ── a custom route the /v1 protocol doesn't define: WebFinger ────────────────
+        // ── a custom route the /act protocol doesn't define: WebFinger ────────────────
         // The handler is a sync Fn(RouteContext) -> Result<RouteResponse, RouteError> run on
         // the blocking pool. Auth is the handler's own concern; this one is public.
         .register_route(

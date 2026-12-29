@@ -1,11 +1,14 @@
 ---
 status: accepted
 summary: >-
-  Schedules (interval-only) and topic subscriptions are owner-scoped registered resources (/v1/schedules, /v1/subscriptions) that fire a deployed action through the Executor under the registrant's subject-only authority and quota. Subscription topics are read-gated against the registrant (ADR-0110). Features schedules and verb-subscriptions.
+  Schedules (interval-only) and topic subscriptions are owner-scoped registered resources (/act/schedules, /act/subscriptions) that fire a deployed action through the Executor under the registrant's subject-only authority and quota. Subscription topics are read-gated against the registrant (ADR-0110). RESTACT_REGISTRATION_ALLOW limits who may create them. Features schedules, verb-subscriptions.
 ---
 # ADR-0045 — Schedules and topic subscriptions as registered resources
 
-Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): with `RESTACT_DISABLE_EVENTS` set, a delete still records its onDelete boundary when the filesystem durable log or PostgreSQL keeps the event history.
+See also [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a firing's target and what it composes run only code their owners wrote with full authority.
+See also [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): a registration records its target's owner at create, and a firing runs a target or composed verb only if its owner is the registrant or a recorded one.
+
+See also [ADR-0156](0156-deletion-floor-beyond-replay.md): with `RESTACT_DISABLE_EVENTS` set, a delete still records its onDelete boundary when the filesystem durable log or PostgreSQL keeps the event history.
 
 ## Context
 
@@ -24,11 +27,11 @@ resource* half, so ambient autonomous activity needs no external process. Recurr
 Owner-scoped top-level collections, following the async-operations precedent (NOT object-scoped —
 a registration binds to a *verb route*; object-scoping adds router complexity for nothing):
 
-- `POST /v1/schedules` `{"target":"npc:tick","intervalSeconds":60}` → `201` + id
-- `POST /v1/subscriptions` `{"topic":"rooms/tavern","target":"rooms/tavern:onSay","event":"say"?}`
+- `POST /act/schedules` `{"target":"npc:tick","intervalSeconds":60}` → `201` + id
+- `POST /act/subscriptions` `{"topic":"rooms/tavern","target":"rooms/tavern:onSay","event":"say"?}`
   (the optional `event` filters by event name; absent → every event on the topic)
-- `GET /v1/schedules` / `GET /v1/subscriptions` — the **caller's own** registrations only
-- `GET`/`DELETE /v1/{schedules,subscriptions}/{id}` — owner-scoped; anyone else (and a missing id)
+- `GET /act/schedules` / `GET /act/subscriptions` — the **caller's own** registrations only
+- `GET`/`DELETE /act/{schedules,subscriptions}/{id}` — owner-scoped; anyone else (and a missing id)
   gets `404` (absent-indistinguishable). Ids are counter + 128-bit-random (the operation-id rule).
 
 Static routes, so they shadow objects literally named `schedules`/`subscriptions` (the `modules`
@@ -47,12 +50,20 @@ precedent). One persisted record type (`RegistrationRecord`, `registrations.json
   denial-of-wallet floor. A subscription topic must be an addressable object path (or an `@host/…`
   topic, [ADR-0048](0048-durable-checkpoints-and-host-events.md)).
 - Per-tenant caps: `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` (default 32) → `429`.
-- Per-principal write cap (2026-11-19): at most `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (default 4; `0`/`off`
+- Per-principal write cap: at most `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (default 4; `0`/`off`
   disables; junk refuses boot) creates and deletes in flight per authenticated principal on a node; over it `429`
   `quota` with `Retry-After: 1`, nothing done. Firings take no slot.
 - M3: registration is a mutation — anonymous is refused `401` once any auth is configured.
-  (2026-11-04: on an auth-configured host an anonymous caller also owns no registrations: the
-  list is empty and an item `GET` is `404`, neither reading the registry.)
+  On an auth-configured host an anonymous caller also owns no registrations (the
+  list is empty and an item `GET` is `404`, neither reading the registry).
+- **Who may register:** `RESTACT_REGISTRATION_ALLOW` is one list for schedules and subscriptions, with the
+  matchers and the boot refusals of `RESTACT_CREATION_ALLOW`
+  ([ADR-0085](0085-governed-creation-gate.md) D8). When it is set, a create by a principal it does not
+  admit is `403` `forbidden`, `registering schedules and subscriptions is limited to the accounts the
+  operator allows (RESTACT_REGISTRATION_ALLOW)`, before the members of the body are checked and before a
+  write slot is taken. It is matched against the full principal of the request, so a role or group entry works. Unset,
+  every authenticated principal may register. An owner may always list, read and delete their own. There
+  is no feature token: the list changes who is admitted and not how a request is made.
 - **Topic read gate** ([ADR-0110](0110-verb-subscriptions-read-gate.md), feature
   `verb-subscriptions-read-gate`): registration refuses a topic the requester cannot read with
   `404 not-found` (`403 forbidden` when only the subject-only registrant is refused).
@@ -63,19 +74,25 @@ Both kinds fire **through the `Executor` seam** (`exec.invoke`, on the blocking 
 `wasm_limiter` permit like any HTTP invocation) — the load-bearing choice: authorization re-check,
 limits, **quota debit to the registrant** (the principal `invoke` meters), and **process isolation**
 (`RESTACT_ISOLATION=process` workers, captured-event republish) all apply with zero special-casing.
-Pre-gated on the registrant's quota; errors logged + swallowed (the hook precedent). The payload is
+Pre-gated on the registrant's quota; errors logged + swallowed (the hook precedent). A firing whose registrant the
+operator refuses ([ADR-0225](0225-an-operator-can-refuse-a-subject.md)) does not start: it is recorded as an `error` with
+the code `unavailable`, and the registration stays. The payload is
 host-constructed JSON (`{"event","schedule"/"subscription","target",…}` / the event's
 topic/name/data/seq) — informational, granting nothing. Under
 [ADR-0120](0120-event-and-hook-integrity.md) the delivered `data` carries the host's
 `$publisher` member, which can be trusted only when the target's execute policy keeps other callers
 from invoking it directly.
 
+`RESTACT_REGISTRATION_ALLOW` is not asked at a firing. A stored registration whose owner the list does
+not admit keeps firing until it is deleted. A firing carries a subject and no roles, groups, scopes or
+claims, so asking there would stop the registrations of everybody whom such an entry admits.
+
 - **Schedules:** a ~1s sweep loop (`fire_due_schedules`, spawned once at startup). Due rule:
   `last_fired + interval <= now` → fire once and set `last_fired = now` — persisted per firing, so
   a restart resumes the cadence with **at most one catch-up firing, never a burst** of missed
   intervals. The first firing is one interval after registration (registering is not itself an
-  invocation). Firings run in a bounded pool that is fair across owners (see the amendment
-  below).
+  invocation). Firings run in a bounded pool that is fair across owners (see the pool
+  section below).
 - **Subscriptions:** the event bus gains a **global tap** (a broadcast over every non-captured
   publish; worker-captured events reach it on parent republish, so isolation works for free). The
   delivery loop matches **exact topic** (+ the optional event-name filter; no ancestor-prefix
@@ -112,9 +129,9 @@ bounded amplification, owner-billed, kill-switchable; the registrant quota is th
 - Coverage: `scripts/schedule-test.sh` (black-box, both backends) and conformance
   `REG/SCHEDULE-CRUD` + `REG/SUBSCRIPTION-FIRES` gated on the tokens.
 
-## Amendment (2026-11-04): firings run in a bounded per-owner-fair pool
+## Firings run in a bounded per-owner-fair pool
 
-**Accepted 2026-11-05.** A serial sweep lets one owner's target that runs to its wall limit delay
+A serial sweep lets one owner's target that runs to its wall limit delay
 every other owner's firings and stall the subscription loop, so the event tap lags. The rule:
 
 - The loops reserve room, then claim synchronously (the schedule `last_fired` advance, and for a
@@ -136,7 +153,7 @@ every other owner's firings and stall the subscription loop, so the event tap la
   due, and a skipped subscription event records no min gap and takes no claim, so a peer with room
   can still take it.
 - A firing that is queued but has not started is lost on a crash or restart, as a firing in
-  progress is today.
+  progress is.
 - A firing re-checks that its registration still exists when it runs, so one deleted while queued
   does not run.
 

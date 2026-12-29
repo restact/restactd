@@ -8,8 +8,7 @@ struct WordCount;
 
 impl Verb for WordCount {
     fn invoke(input: Payload) -> Result<Payload, Error> {
-        let text =
-            String::from_utf8(input).map_err(|_| Error::invalid_input("input is not UTF-8"))?;
+        let text = String::from_utf8(input).map_err(|_| Error::invalid_input("input is not UTF-8"))?;
         log(LogLevel::Debug, "counting words (via restact-sdk)");
         Ok(text.split_whitespace().count().to_string().into_bytes())
     }

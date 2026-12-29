@@ -1,8 +1,10 @@
 //! Data-plane `If-Match` / `If-None-Match` handling: one parser and one value
-//! type shared by `GET`, `PUT` (JSON, binary and the secrets mount) and the
+//! type shared by `GET`, `PUT` (JSON and binary), `DELETE` (the secrets mount's included) and the
 //! executor write paths (RFC 9110 sections 8.8.3, 13.1.1, 13.1.2).
 
 use axum::http::{HeaderMap, HeaderName};
+
+use crate::wasm_exec::{InvokeError, MALFORMED_PRECONDITION};
 
 /// One entity-tag: `"opaque"` or `W/"opaque"`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,13 +36,13 @@ fn opaque_of(etag: &str) -> &str {
 
 impl EntityTags {
     /// Strong comparison (`If-Match`): `*` admits any current representation; a
-    /// tag list admits it when a non-weak member equals `etag`.
+    /// tag list admits it when `etag` is not weak and a non-weak member equals it.
     pub fn admits_strong(&self, etag: &str) -> bool {
         match self {
             EntityTags::Star => true,
             EntityTags::Tags(tags) => {
                 let o = opaque_of(etag);
-                tags.iter().any(|t| !t.weak && t.opaque == o)
+                !etag.starts_with("W/") && tags.iter().any(|t| !t.weak && t.opaque == o)
             }
         }
     }
@@ -57,10 +59,7 @@ impl EntityTags {
     }
 
     /// Parse the (possibly repeated) header `name`. `Ok(None)` when absent.
-    pub fn from_headers(
-        headers: &HeaderMap,
-        name: &HeaderName,
-    ) -> Result<Option<EntityTags>, InvalidPrecondition> {
+    pub fn from_headers(headers: &HeaderMap, name: &HeaderName) -> Result<Option<EntityTags>, InvalidPrecondition> {
         let mut joined: Vec<u8> = Vec::new();
         let mut seen = false;
         for v in headers.get_all(name) {
@@ -159,6 +158,11 @@ pub struct Preconditions {
     /// without authority gets `403` and never learns the header was bad
     /// (RFC 9110 13.2.1).
     pub invalid: Option<String>,
+    /// Set when the query is refused: the parameter's name. `invalid` then holds the refusal's detail, so it
+    /// is answered where a malformed header is, after the caller's authority (ADR-0216).
+    pub refused_parameter: Option<String>,
+    /// Set on an object `DELETE` that asks to remove no verb with it (`_cascade=refuse`, ADR-0219).
+    pub refuse_cascade: bool,
 }
 
 impl Preconditions {
@@ -168,6 +172,17 @@ impl Preconditions {
             if_match: EntityTags::from_headers(headers, &axum::http::header::IF_MATCH)?,
             if_none_match: EntityTags::from_headers(headers, &axum::http::header::IF_NONE_MATCH)?,
             invalid: None,
+            refused_parameter: None,
+            refuse_cascade: false,
+        })
+    }
+
+    /// The `400` this request carries, for a caller whose authority is established.
+    pub(crate) fn refusal(&self) -> Option<InvokeError> {
+        let detail = self.invalid.clone()?;
+        Some(match &self.refused_parameter {
+            Some(parameter) => InvokeError::BadParameter { parameter: parameter.clone(), detail },
+            None => InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail },
         })
     }
 
@@ -188,18 +203,15 @@ impl Preconditions {
         let tags = if t == "*" {
             EntityTags::Star
         } else {
-            EntityTags::Tags(vec![EntityTag {
-                weak: t.starts_with("W/"),
-                opaque: opaque_of(t).to_string(),
-            }])
+            EntityTags::Tags(vec![EntityTag { weak: t.starts_with("W/"), opaque: opaque_of(t).to_string() }])
         };
-        Preconditions { if_match: Some(tags), if_none_match: None, invalid: None }
+        Preconditions { if_match: Some(tags), ..Preconditions::default() }
     }
 
     /// `If-None-Match: *` alone.
     #[cfg(test)]
     pub(crate) fn create_only() -> Preconditions {
-        Preconditions { if_match: None, if_none_match: Some(EntityTags::Star), invalid: None }
+        Preconditions { if_none_match: Some(EntityTags::Star), ..Preconditions::default() }
     }
 
     /// True when either header is present, whatever its value.
@@ -208,7 +220,7 @@ impl Preconditions {
     }
 
     /// Evaluate both headers against the representation a read just produced.
-    /// `etag` is its strong tag, or `None` when the representation has none (a
+    /// `etag` is its tag, weak or strong, or `None` when the representation has none (a
     /// tag list then never matches; `*` still sees the representation exist).
     /// `If-Match` is checked first (RFC 9110 13.2.2), so a failed one is `412`
     /// even when `If-None-Match` would have answered `304`.
@@ -266,6 +278,14 @@ mod tests {
         let t = p(&[b"\"a\", W/\"b,c\"", b"\"d\""]).unwrap().unwrap();
         assert!(t.matches_weak("\"b,c\"") && t.matches_weak("\"a\"") && t.matches_weak("\"d\""));
         assert!(t.admits_strong("\"a\"") && !t.admits_strong("\"b,c\""));
+    }
+
+    #[test]
+    fn a_weak_current_tag_passes_only_star_in_if_match() {
+        let t = p(&[b"\"a\", W/\"a\""]).unwrap().unwrap();
+        assert!(t.admits_strong("\"a\"") && !t.admits_strong("W/\"a\""));
+        assert!(t.matches_weak("W/\"a\""));
+        assert!(EntityTags::Star.admits_strong("W/\"a\""));
     }
 
     #[test]

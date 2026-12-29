@@ -1,12 +1,13 @@
 # restact-cwasm
 
-An internal crate of [restactd](https://crates.io/crates/restactd), the REST:ACT reference host. It
-stores Wasmtime's compiled components on disk as sealed entries: each entry is HMAC-verified before
-it is deserialized, so a tampered or foreign file is refused instead of run (ADR-0119). It also marks the
-descriptors a process inherited close-on-exec at startup. The two reviewed `unsafe` sites in the workspace
-live here.
+[restactd](https://crates.io/crates/restactd), the REST:ACT reference host, uses this internal crate
+to cache compiled Wasmtime components on disk. Before deserializing a cache entry, the crate verifies
+its HMAC. This check rejects tampered or foreign files before they can run (ADR-0119).
 
-It is published only because restactd depends on it, at the exact same version. Its API is not
-stable and is not meant for use outside restactd.
+At startup the crate also marks inherited file descriptors as close-on-exec. These two tasks account
+for both reviewed `unsafe` sites in the workspace.
 
-Source and design notes: <https://github.com/stackumi/restactd>.
+We publish the crate because restactd depends on the exact same version. Its API is unstable
+and intended only for restactd.
+
+Source and design notes: <https://github.com/restact/restactd>.

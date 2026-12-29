@@ -1,19 +1,19 @@
 ---
 name: run-host
-description: Start, check, and stop a local restactd for manual testing (curl, the `restact mcp` bridge, a browser on the built-in site) without colliding with k3d's :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
+description: Start, check, and stop a local restactd for manual testing (curl, the `restact mcp` bridge, the playground in a browser) without colliding with another process on :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
 ---
 
 # run-host
 
 ## Start
 
-On pathfinder the k3d `dev` load balancer owns `:8080`, so a local host uses **`127.0.0.1:9180`**
-(free here; stackumi's dev stack uses 9080 and 8081–8215). Pick another free port if 9180 is
+A local host uses **`127.0.0.1:9180`** so it never collides with a default `:8080` host.
+Pick another free port if 9180 is
 taken — `lsof -iTCP:9180 -sTCP:LISTEN` first.
 
 ```sh
 cargo build -p restactd                       # or: make build
-RESTACT_BIND=127.0.0.1:9180 RESTACT_BUILTIN_SITE=1 sh -c \
+RESTACT_BIND=127.0.0.1:9180 sh -c \
   "echo \$\$ >$SCRATCHPAD/host-9180.pid; exec ./target/debug/restactd" >"$SCRATCHPAD/host-9180.log" 2>&1
 ```
 
@@ -27,10 +27,12 @@ notifies when it exits). Put the log in your scratchpad, not the repo. Common ad
   and object binding defaults to `strict` (ADR-0113).
 - `RESTACT_ISOLATION=process` — the process-isolation backend (needs a data dir or database URL). On macOS, or a kernel or
   container without Landlock, also set `RESTACT_WORKER_CONFINEMENT=off`, or the host refuses to start.
+- `RESTACT_SEED_DIRS=examples:docs` — seed the demo verbs, the sample JS/Python verbs and the docs pages (nothing is seeded without it; `docs/seeding.md`).
+- `RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160` — admit the playground (`make playground`, a static page on :9160) and point it at this host with `?host=http://127.0.0.1:9180`.
 - The JS/Python tiers turn on only if the runners are built (`make build-runners`); otherwise
   `PUT text/javascript` / `text/x-python` → 415.
 
-If the user wants to watch the output live (`HERDR_ENV=1`), open a sibling pane that tails the log,
+If the user wants to watch the output live (`HC_TERMINAL_ID` is set), open a sibling pane that tails the log,
 following the global Herdr rules, and close it when you're done.
 
 ## Check

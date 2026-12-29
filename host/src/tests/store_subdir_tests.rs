@@ -68,11 +68,19 @@ fn open_backends_keeps_every_store_file_under_store() {
         .filter(|p| !(p.starts_with("store/") || ["store/", "locks/", "locks/data-dir.lock"].contains(&p.as_str())))
         .collect();
     assert!(stray.is_empty(), "files outside store/: {stray:?}\nall: {all:?}");
-    for f in ["store/format.json", "store/grants.json", "store/objects.json", "store/page-token.key", "store/state/", "store/blobs/"] {
+    for f in [
+        "store/format.json",
+        "store/grants.json",
+        "store/objects.log",
+        "store/page-token.key",
+        "store/state/",
+        "store/blobs/",
+    ] {
         assert!(all.iter().any(|p| p == f), "{f} exists: {all:?}");
     }
-    let stamp: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join("store/format.json")).unwrap()).unwrap();
-    assert_eq!(stamp["format"], "restact-fsstore/2");
+    let stamp: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("store/format.json")).unwrap()).unwrap();
+    assert_eq!(stamp["format"], "restact-fsstore/3");
 }
 
 /// A data dir whose root holds the old layout's `format.json` refuses to boot, naming the layout and
@@ -85,7 +93,10 @@ fn open_backends_refuses_the_old_layout() {
     let r = crate::open_backends(None, Some(dir.path().to_str().unwrap()), None, None);
     let Err(e) = r else { panic!("the old layout was opened") };
     let msg = e.to_string().to_lowercase();
-    assert!(msg.contains("layout") && msg.contains("migrat"), "names the old layout and says nothing migrates it: {msg}");
+    assert!(
+        msg.contains("layout") && msg.contains("migrat"),
+        "names the old layout and says nothing migrates it: {msg}"
+    );
     assert!(!dir.path().join("store").exists(), "nothing is created under store/");
 }
 
@@ -104,7 +115,8 @@ fn any_top_level_store_entry_is_the_old_layout() {
                 "dir" => fs::create_dir(&p).unwrap(),
                 _ => std::os::unix::fs::symlink("/nonexistent-target", &p).unwrap(),
             }
-            let msg = crate::store::old_layout_refusal(dir.path()).unwrap_or_else(|| panic!("{name} as a {kind} at the root is the old layout"));
+            let msg = crate::store::old_layout_refusal(dir.path())
+                .unwrap_or_else(|| panic!("{name} as a {kind} at the root is the old layout"));
             assert!(msg.contains("nothing migrates"), "{name} {kind}: {msg}");
         }
     }
@@ -119,7 +131,7 @@ fn any_top_level_store_entry_is_the_old_layout() {
 #[test]
 fn a_data_dir_that_is_a_store_directory_says_so() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("format.json"), r#"{"format":"restact-fsstore/2","createdAt":1}"#).unwrap();
+    fs::write(dir.path().join("format.json"), r#"{"format":"restact-fsstore/3","createdAt":1}"#).unwrap();
     let msg = crate::store::old_layout_refusal(dir.path()).expect("refused");
     assert!(msg.contains("store directory"), "names the mistake: {msg}");
     assert!(msg.contains("parent"), "points at the parent as the data directory: {msg}");
@@ -144,7 +156,10 @@ fn a_path_under_a_linked_store_roots_target_is_under_the_store_root() {
     let real = data.join("elsewhere");
     fs::create_dir(&real).unwrap();
     std::os::unix::fs::symlink(&real, data.join("store")).unwrap();
-    assert!(crate::store::under_store_root(&real.join("snaps"), &data), "a canonical path under the link's target counts");
+    assert!(
+        crate::store::under_store_root(&real.join("snaps"), &data),
+        "a canonical path under the link's target counts"
+    );
     assert!(crate::store::under_store_root(&data.join("store/snaps"), &data));
     assert!(!crate::store::under_store_root(&data.join("snapshots"), &data));
 }
@@ -154,8 +169,11 @@ fn a_store_root_stamped_with_the_old_format_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("format.json"), r#"{"format":"restact-fsstore/1","createdAt":1}"#).unwrap();
     let e = FsStore::open(dir.path()).err().expect("a /1 stamp is a foreign format");
-    assert!(e.to_string().contains("restact-fsstore/2"), "names the format this host reads: {e}");
-    assert_eq!(fs::read_to_string(dir.path().join("format.json")).unwrap(), r#"{"format":"restact-fsstore/1","createdAt":1}"#);
+    assert!(e.to_string().contains("restact-fsstore/3"), "names the format this host reads: {e}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("format.json")).unwrap(),
+        r#"{"format":"restact-fsstore/1","createdAt":1}"#
+    );
 }
 
 #[test]
@@ -163,7 +181,7 @@ fn a_new_store_root_is_stamped_with_the_current_format() {
     let dir = tempfile::tempdir().unwrap();
     drop(FsStore::open(dir.path()).unwrap());
     let stamp: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join("format.json")).unwrap()).unwrap();
-    assert_eq!(stamp["format"], "restact-fsstore/2");
+    assert_eq!(stamp["format"], "restact-fsstore/3");
 }
 
 /// Makes `dir` read-only for the test's duration (restored on drop so the tempdir can be removed).

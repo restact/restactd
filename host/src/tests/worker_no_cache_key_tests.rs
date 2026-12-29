@@ -129,7 +129,13 @@ pub(crate) fn patching_worker(dir: &Path, host: &Path) -> (PathBuf, PathBuf) {
     let out = dir.join("patching-out");
     std::fs::create_dir_all(&out).unwrap();
     let exe = dir.join("patching-proxy.py");
-    script(&exe, &PROXY.replace("@OUT@", &out.to_string_lossy()).replace("@REAL@", &host.to_string_lossy()).replace("@ROOT@", ""));
+    script(
+        &exe,
+        &PROXY
+            .replace("@OUT@", &out.to_string_lossy())
+            .replace("@REAL@", &host.to_string_lossy())
+            .replace("@ROOT@", ""),
+    );
     (exe, out)
 }
 
@@ -159,10 +165,14 @@ impl Rig {
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(out.join("mode"), mode).unwrap();
         // 0700 like the real root, so a worker that still honoured a cache root would use it.
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(out.join("decoy")).unwrap();
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(out.join("decoy"))
+            .unwrap();
         let store = Arc::new(FsStore::open(fs_store_root(dir.path())).unwrap());
         let rootstr = dir.path().join("cc").to_string_lossy().into_owned();
-        let cfg = CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| rootstr.clone())).expect("not fatal").expect("enabled");
+        let cfg = CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| rootstr.clone()))
+            .expect("not fatal")
+            .expect("enabled");
         let root = cfg.root().to_path_buf();
         let mut inner = WasmtimeExecutor::new_with_compile_cache(store as Arc<dyn Store>, Some(cfg)).unwrap();
         let cache = inner.compile_cache_handle().expect("the cache is on");
@@ -172,7 +182,13 @@ impl Rig {
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         let proxy = dir.path().join("proxy.py");
-        script(&proxy, &PROXY.replace("@OUT@", &out.to_string_lossy()).replace("@REAL@", &host.to_string_lossy()).replace("@ROOT@", &root.to_string_lossy()));
+        script(
+            &proxy,
+            &PROXY
+                .replace("@OUT@", &out.to_string_lossy())
+                .replace("@REAL@", &host.to_string_lossy())
+                .replace("@ROOT@", &root.to_string_lossy()),
+        );
         pe.set_exe(proxy);
         pe.set_worker_timeout_ms(60_000);
         let route = format!("{}:run", crate::tests::grants_tests::uniq("nk").replace('-', ""));
@@ -185,7 +201,11 @@ impl Rig {
     }
 
     fn types(&self) -> Vec<u8> {
-        std::fs::read_to_string(self.out.join("types.log")).unwrap_or_default().lines().map(|l| l.trim().parse().unwrap()).collect()
+        std::fs::read_to_string(self.out.join("types.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect()
     }
 
     fn exit_status(&self) -> Option<i32> {
@@ -220,7 +240,8 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn is_internal(e: &InvokeError) -> bool {
-    matches!(e, InvokeError::Internal(_)) || matches!(e, InvokeError::Remote { status: 500, code, .. } if code == "internal")
+    matches!(e, InvokeError::Internal(_))
+        || matches!(e, InvokeError::Remote { status: 500, code, .. } if code == "internal")
 }
 
 #[test]
@@ -249,21 +270,33 @@ fn a_worker_never_writes_the_compile_cache_directory() {
     assert!(served.compiles >= 1, "the artifact server answered the worker's ask with a compile: {served:?}");
     assert!(r.out.join("request.json").exists(), "the proxy saw the request (the intercept fired)");
     assert!(!r.out.join("redirected").exists(), "no string of the request names the cache root");
-    let entries: Vec<PathBuf> = files_under(&r.root).into_iter().filter(|p| p.extension().is_some_and(|x| x == "cwasm")).collect();
-    assert!(!entries.is_empty(), "the verb's component has an entry in the parent's root (the miss happened there): {:?}", files_under(&r.root));
+    let entries: Vec<PathBuf> =
+        files_under(&r.root).into_iter().filter(|p| p.extension().is_some_and(|x| x == "cwasm")).collect();
+    assert!(
+        !entries.is_empty(),
+        "the verb's component has an entry in the parent's root (the miss happened there): {:?}",
+        files_under(&r.root)
+    );
     assert!(after.misses > before.misses, "the parent counted the miss: {before:?} -> {after:?}");
-    assert_eq!(after.refused_writes, before.refused_writes, "the parent's write of the entry was not refused: {after:?}");
+    assert_eq!(
+        after.refused_writes, before.refused_writes,
+        "the parent's write of the entry was not refused: {after:?}"
+    );
     assert!(r.types().contains(&1), "the worker asked the parent for its component: {:?}", r.types());
     assert!(r.types().contains(&3), "and replied after it was answered: {:?}", r.types());
     assert!(std::fs::read_dir(r.out.join("decoy")).unwrap().next().is_none(), "the worker wrote under a cache root");
     let refused: Vec<PathBuf> = files_under(&r.root.join("refused"));
     assert!(refused.is_empty(), "no refusal marker anywhere: {refused:?}");
     // Nothing holds a compile slot once the invocation ended, so a worker did not take one and leak it.
-    let slots: Vec<PathBuf> = files_under(&r.root).into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("compile-"))).collect();
+    let slots: Vec<PathBuf> = files_under(&r.root)
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("compile-")))
+        .collect();
     assert!(!slots.is_empty(), "the scan found the parent's compile slot files: {:?}", files_under(&r.root));
     for p in slots {
         let f = std::fs::OpenOptions::new().write(true).open(r.root.join(&p)).unwrap();
-        rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap_or_else(|e| panic!("{} is held after the invocation: {e}", p.display()));
+        rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .unwrap_or_else(|e| panic!("{} is held after the invocation: {e}", p.display()));
     }
 }
 
@@ -298,5 +331,8 @@ fn a_channel_less_worker_executor_refuses_to_compile() {
     let mut e = WasmtimeExecutor::new(store as Arc<dyn Store>).unwrap();
     e.compile_code(&wat_unique(7101)).unwrap_or_else(|e| panic!("control: a host executor compiles: {e:?}"));
     e.require_artifact_channel();
-    assert!(matches!(e.compile_code(&wat_unique(7101)), Err(crate::wasm_exec::DeployError::Internal(_))), "a worker never compiles");
+    assert!(
+        matches!(e.compile_code(&wat_unique(7101)), Err(crate::wasm_exec::DeployError::Internal(_))),
+        "a worker never compiles"
+    );
 }

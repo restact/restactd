@@ -2,6 +2,10 @@
 //! context before it hops to the blocking pool, and the blocking task keeps it until the read returns, so
 //! a client that disconnects cannot start reads faster than they finish. The limiter is per-node memory in
 //! the parent process, above the `Executor` seam; a worker never sees it.
+//!
+//! An event that a site check judges holds its permit until the hook returns (ADR-0221), so those checks have slots of
+//! their own: half the limit, and for anonymous callers also half their share, each at least 1. A slot is taken before
+//! the share slot and the node permit, so a stream that waits for one holds no read permit and no share slot.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,14 +24,21 @@ pub(crate) struct ReadLimiter {
     permits: Option<Arc<Semaphore>>,
     /// `None`: no anonymous share.
     share: Option<Arc<Semaphore>>,
+    /// The slots of checks on events. `None`: the limit is off.
+    checks: Option<Arc<Semaphore>>,
+    /// Those of anonymous callers. `None`: no anonymous share.
+    anonymous_checks: Option<Arc<Semaphore>>,
     wait: Duration,
 }
 
-/// Both slots a covered read holds. Constructible only through [`ReadLimiter::acquire`] or
-/// [`ReadLimiter::acquire_waiting`], and moved into the blocking closure so a dropped request cannot return either early.
+/// The slots a covered read holds. Constructible only through [`ReadLimiter::acquire`],
+/// [`ReadLimiter::acquire_waiting`] or [`ReadLimiter::acquire_for_check`], and moved into the blocking closure so a
+/// dropped request cannot return any early.
 pub(crate) struct ReadPermit {
     _slot: Option<OwnedSemaphorePermit>,
     _permit: Option<OwnedSemaphorePermit>,
+    /// The slots of a check on an event: the anonymous one, then the one all callers share.
+    _check: [Option<OwnedSemaphorePermit>; 2],
 }
 
 impl ReadLimiter {
@@ -37,10 +48,14 @@ impl ReadLimiter {
     }
 
     pub(crate) fn new(limit: Option<usize>, share: Option<usize>, wait: Duration) -> Self {
+        let half = |n: usize| Arc::new(Semaphore::new((n / 2).max(1)));
+        // With no limit there is no share to protect.
+        let share = limit.and(share);
         Self {
             permits: limit.map(|n| Arc::new(Semaphore::new(n))),
-            // With no limit there is no share to protect.
-            share: limit.and(share).map(|n| Arc::new(Semaphore::new(n))),
+            share: share.map(|n| Arc::new(Semaphore::new(n))),
+            checks: limit.map(half),
+            anonymous_checks: share.map(half),
             wait,
         }
     }
@@ -65,7 +80,7 @@ impl ReadLimiter {
             },
             None => None,
         };
-        Ok(ReadPermit { _slot: slot, _permit: permit })
+        Ok(ReadPermit { _slot: slot, _permit: permit, _check: [None, None] })
     }
 
     /// [`Self::acquire`] for a stream, which cannot answer `503` or `429` mid-body: it waits with no
@@ -82,7 +97,21 @@ impl ReadLimiter {
             Some(permits) => permits.clone().acquire_owned().await.ok(),
             None => None,
         };
-        ReadPermit { _slot: slot, _permit: permit }
+        ReadPermit { _slot: slot, _permit: permit, _check: [None, None] }
+    }
+
+    /// [`Self::acquire_waiting`] for an event that a site check judges. The anonymous slot comes first, so an anonymous
+    /// stream that waits holds no slot another caller needs.
+    pub(crate) async fn acquire_for_check(&self, anonymous: bool) -> ReadPermit {
+        let own = match (&self.anonymous_checks, anonymous) {
+            (Some(checks), true) => checks.clone().acquire_owned().await.ok(),
+            _ => None,
+        };
+        let shared = match &self.checks {
+            Some(checks) => checks.clone().acquire_owned().await.ok(),
+            None => None,
+        };
+        ReadPermit { _check: [own, shared], ..self.acquire_waiting(anonymous).await }
     }
 
     /// `(node permits free, share slots free)`.

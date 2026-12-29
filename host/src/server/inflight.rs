@@ -23,19 +23,17 @@ const SLOT_VAR: &str = "RESTACT_MAX_INFLIGHT_ANONYMOUS";
 #[derive(Clone, Debug)]
 pub(crate) struct CallerClass(pub(crate) Option<Verified>);
 
-/// The request cap, its anonymous share and whether CORS is configured.
+/// The request cap and its anonymous share.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InflightLimits {
     pub(crate) permits: usize,
     pub(crate) anonymous: Option<usize>,
-    pub(crate) cors: bool,
 }
 
 struct Shared {
     permits: Arc<Semaphore>,
     slots: Option<Arc<Semaphore>>,
     state: Arc<crate::AppState>,
-    cors: bool,
     grants_live: bool,
 }
 
@@ -63,7 +61,7 @@ pub(crate) fn layer(state: Arc<crate::AppState>, limits: InflightLimits, grants_
     // The share needs authentication: on an open host everyone is anonymous.
     let slots = limits.anonymous.filter(|_| state.auth_configured()).map(|n| Arc::new(Semaphore::new(n)));
     InflightLayer {
-        shared: Arc::new(Shared { permits: Arc::new(Semaphore::new(limits.permits)), slots, state, cors: limits.cors, grants_live }),
+        shared: Arc::new(Shared { permits: Arc::new(Semaphore::new(limits.permits)), slots, state, grants_live }),
     }
 }
 
@@ -118,12 +116,11 @@ async fn admit(shared: &Shared, req: &mut Request) -> Result<Held, Response> {
     if matches!(req.uri().path(), "/healthz" | "/readyz") {
         return Ok(Held { _slot: None, _permit: None });
     }
-    // With CORS configured the CORS layer answers a preflight itself, and a preflight never carries
-    // credentials, so classifying it would starve the request it asks about.
-    if shared.cors && req.method() == axum::http::Method::OPTIONS {
-        return Ok(Held { _slot: None, _permit: permit(shared).await });
-    }
-    let class = crate::with_delegation_recognised(shared.grants_live, crate::edge_auth::budget_class(&shared.state, req.headers())).await;
+    let class = crate::with_delegation_recognised(
+        shared.grants_live,
+        crate::edge_auth::budget_class(&shared.state, req.headers()),
+    )
+    .await;
     let anonymous = class.is_none();
     req.extensions_mut().insert(CallerClass(class));
     let slot = if anonymous {

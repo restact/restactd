@@ -11,6 +11,20 @@ HANDOFF_MAX_AGE=${HANDOFF_MAX_AGE:-1800} # a handoff older than this is stale (s
 # file-system status, while macOS's BSD stat rejects -c with no output and falls through.
 file_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 
+# newest_first DIR GLOB -> paths in DIR matching GLOB, newest mtime first. The stat dialect is probed once: a
+# fallback per call would mix two outputs when a file goes away in between.
+newest_first() {
+  local dir=$1 glob=$2
+  # shellcheck disable=SC2086 # the glob must expand
+  set -- "$dir"/$glob
+  [ -e "$1" ] || return 0
+  if stat -c %Y / >/dev/null 2>&1; then stat -c '%Y %n' -- "$@"; else stat -f '%m %N' -- "$@"; fi 2>/dev/null \
+    | sort -rn | cut -d' ' -f2-
+}
+
+# reverse [FILE] -> its lines, last first, read from the end. macOS has tail -r and no tac.
+reverse() { if tail -r /dev/null >/dev/null 2>&1; then tail -r "$@"; else tac "$@"; fi; }
+
 # handoff_for_session ROOT SESSION_ID -> prints the owning file's path, or nothing.
 handoff_for_session() {
   local root=$1 sid8=${2:0:8} f best="" best_m=0 m

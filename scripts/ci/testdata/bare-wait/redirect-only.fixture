@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+wait 2>/dev/null # OFFENSE

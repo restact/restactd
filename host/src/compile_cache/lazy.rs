@@ -1,11 +1,13 @@
 //! A stored component's first use compiles in the compile child, once per sha (ADR-0164 D3, D4).
 //!
 //! The executor calls [`Flights::join`] with no lock held: one caller per sha leads and compiles through
-//! [`LazyCompiler`], the rest wait for it up to their own deadline. Only outcomes that are true of the bytes pass
+//! [`LazyCompiler`], the rest wait for it: up to their give-up time while it waits for a compile slot, else up to
+//! their deadline. Only outcomes that are true of the bytes pass
 //! to followers; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower
 //! takes the lead.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,8 +18,8 @@ use wasmtime::Engine;
 use super::sched::{Joined, LazyNegativeCache, Lease, Remembered, Run, Scheduler};
 use super::{CompileCache, PendingEntry};
 use crate::compile_child::{ChildConfig, Class, CompileFailure, Refusal};
-use crate::wasm_exec::component_charge::{Census, CensusPolicy};
 use crate::sync::LockExt;
+use crate::wasm_exec::component_charge::{Census, CensusPolicy};
 
 /// The detail a refused or memory-capped stored component answers with.
 pub(crate) const STORED_DETAIL: &str = "the stored component could not be compiled within this host's compile limits";
@@ -40,7 +42,7 @@ impl LazyFailure {
         LazyFailure { class: Class::Refused, detail, retry_after: 0, charge: true }
     }
 
-    pub(super) fn busy() -> Self {
+    pub(crate) fn busy() -> Self {
         LazyFailure { class: Class::Busy, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false }
     }
 
@@ -82,6 +84,23 @@ fn cpu_detail(cpu_s: u32) -> String {
     format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
 }
 
+/// Why a stored component's bytes could not be had for a compile: the store's error, or `None` for a blob that is
+/// absent or is other bytes. Shared whole, so every waiter can still tell a damaged blob from a failing store.
+pub(crate) type ReadFault = Option<Arc<io::Error>>;
+
+/// What the store returned for the component named `digest`, checked against it.
+pub(crate) fn verified(read: io::Result<Option<Vec<u8>>>, digest: &[u8; 32]) -> Result<Vec<u8>, ReadFault> {
+    let bytes = read.map_err(|e| Some(Arc::new(e)))?;
+    bytes.filter(|b| Sha256::digest(b).as_slice() == digest).ok_or(None)
+}
+
+/// Why a first use has no component.
+pub(crate) enum Unbuilt<E> {
+    Failed(LazyFailure),
+    /// After a wait for the slot the component could not be read again, or other bytes came back (`None`).
+    Gone(Option<E>),
+}
+
 /// A compiled component, its census, the disk entry a child produced (unwritten), whether a disk entry was
 /// opened and nothing compiled, and the compile slot. The caller holds the slot until the entry is stored: freed
 /// earlier, a caller waiting on it misses the entry and compiles the sha again.
@@ -91,18 +110,20 @@ pub(crate) type Built = (Component, Census, Option<PendingEntry>, bool, Option<L
 pub(crate) enum Reloaded {
     Built(Box<Built>),
     Failed(LazyFailure),
-    /// Another waiter's run ended with an outcome true of the bytes.
+    /// What the shared run came to, another waiter's or this caller's own (its entry was already there, or the
+    /// component could not be read).
     Shared(Shared),
 }
 
-struct Probe {
+/// What a compile needs besides the bytes, once the disk entry is known to be missing.
+pub(crate) struct Probe {
     digest: [u8; 32],
     hex: String,
     entry_path: Option<std::path::PathBuf>,
     seen: super::Seen,
 }
 
-enum Prepared {
+pub(crate) enum Prepared {
     Opened(Built),
     Compile(Probe),
 }
@@ -150,7 +171,9 @@ pub(crate) struct LazyCompiler {
 fn block_on<F: std::future::Future>(fut: F) -> Option<F::Output> {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => Some(tokio::task::block_in_place(|| h.block_on(fut))),
+        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            Some(tokio::task::block_in_place(|| h.block_on(fut)))
+        }
         Ok(_) => None,
         Err(_) => tokio::runtime::Builder::new_current_thread().enable_time().build().ok().map(|rt| rt.block_on(fut)),
     }
@@ -185,8 +208,7 @@ impl LazyCompiler {
 
     /// The cheap steps of a compile: a verified cache entry opens, a remembered refusal answers, a spent deadline
     /// ends it. Otherwise what the slot-holding step needs.
-    fn prepare(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Prepared, LazyFailure> {
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
+    fn prepare(&self, digest: [u8; 32], deadline: Option<Instant>) -> Result<Prepared, LazyFailure> {
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let mut seen = super::Seen::Miss;
         let mut entry_path = None;
@@ -207,66 +229,123 @@ impl LazyCompiler {
         Ok(Prepared::Compile(Probe { digest, hex, entry_path, seen }))
     }
 
-    /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
-    /// child produced comes back unwritten so the caller stores it after dropping its own locks, then drops the
-    /// returned lease. The flag is true when a disk entry was opened and nothing compiled.
-    pub(crate) fn compile(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Built, LazyFailure> {
-        let probe = match self.prepare(bytes, deadline)? {
+    /// A first use of `bytes`: a verified cache entry, else a slot in the priority class and a child. A caller that
+    /// has to wait for the slot, until `give_up`, drops the bytes and takes them from `reread` after the grant
+    /// (ADR-0164 D4). `lead` tells the flight's followers which of the two it is doing. The entry a child produced
+    /// comes back unwritten so the caller stores it after dropping its own locks, then drops the returned lease.
+    /// The flag is true when a disk entry was opened and nothing compiled.
+    pub(crate) fn compile_first<E>(
+        &self,
+        bytes: Vec<u8>,
+        deadline: Option<Instant>,
+        give_up: Instant,
+        lead: Option<&Lead>,
+        reread: impl FnOnce() -> Result<Vec<u8>, E>,
+    ) -> Result<Built, Unbuilt<E>> {
+        let mut probe = match self.prepare(Sha256::digest(&bytes).into(), deadline).map_err(Unbuilt::Failed)? {
             Prepared::Opened(b) => return Ok(b),
             Prepared::Compile(p) => p,
         };
         let started = Instant::now();
-        let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        let Some(lease) = block_on(self.sched.acquire_lazy(deadline.map(left))).flatten() else {
-            return Err(self.no_slot(&probe, bytes.len(), started, deadline));
+        let (lease, held) = match self.sched.try_lazy() {
+            Some(lease) => (lease, Some(bytes)),
+            None => {
+                let len = bytes.len();
+                drop(bytes);
+                let wait = give_up.saturating_duration_since(Instant::now());
+                let lease = if wait.is_zero() {
+                    None
+                } else {
+                    if let Some(l) = lead {
+                        l.queued();
+                    }
+                    block_on(self.sched.acquire_first_use(wait)).flatten()
+                };
+                let Some(lease) = lease else {
+                    return Err(Unbuilt::Failed(self.no_slot(&probe, Some(len), started, deadline)));
+                };
+                (lease, None)
+            }
         };
-        self.compile_under(probe, bytes, deadline, lease, started)
+        if let Some(l) = lead {
+            l.compiling();
+        }
+        let bytes = match held {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = reread().map_err(|e| Unbuilt::Gone(Some(e)))?;
+                // The compile is for the digest probed above: other bytes must not be stored under it.
+                if Sha256::digest(&bytes).as_slice() != probe.digest {
+                    return Err(Unbuilt::Gone(None));
+                }
+                bytes
+            }
+        };
+        if let Some(b) = self.look_again(&mut probe) {
+            return Ok(b);
+        }
+        self.compile_under(probe, &bytes, deadline, lease, started).map_err(Unbuilt::Failed)
     }
 
-    /// A reload's disk open alone (the caller holds the sha's flight): `None` when the entry must be compiled.
-    pub(crate) fn open_reload(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Option<Built>, LazyFailure> {
-        Ok(match self.prepare(bytes, deadline)? {
-            Prepared::Opened(b) => Some(b),
-            Prepared::Compile(_) => None,
+    /// [`Self::compile_first`] for a caller that holds the bytes throughout.
+    #[cfg(test)]
+    pub(crate) fn compile(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Built, LazyFailure> {
+        let (give_up, reread) = (self.sched.give_up(deadline), || Ok::<_, LazyFailure>(bytes.to_vec()));
+        self.compile_first(bytes.to_vec(), deadline, give_up, None, reread).map_err(|e| match e {
+            Unbuilt::Failed(f) | Unbuilt::Gone(Some(f)) => f,
+            Unbuilt::Gone(None) => LazyFailure::busy(),
         })
     }
 
-    /// A reload (ADR-0168 D6): a verified cache entry opens, else the compile is the shared ring item for `sha`,
-    /// run in `key`'s turn. The run, when this caller had it, comes back to be finished once the entry is cached.
+    /// A reload's disk open alone (ADR-0168 D6). It needs only the digest: a verified entry answers without the
+    /// stored component.
+    pub(crate) fn open_reload(&self, digest: &[u8; 32], deadline: Option<Instant>) -> Result<Prepared, LazyFailure> {
+        self.prepare(*digest, deadline)
+    }
+
+    /// A reload that [`Self::open_reload`] found no entry for: the sha's shared ring item, run in `key`'s turn. The
+    /// run, when this caller had it, comes back to be finished once the entry is cached.
     pub(crate) fn compile_reload(
         &self,
-        bytes: &[u8],
+        mut probe: Probe,
         deadline: Option<Instant>,
-        sha: &str,
         key: &str,
         cached: &dyn Fn() -> bool,
+        load: &dyn Fn() -> io::Result<Option<Vec<u8>>>,
     ) -> (Reloaded, Option<Run>) {
-        let probe = match self.prepare(bytes, deadline) {
-            Ok(Prepared::Opened(b)) => return (Reloaded::Built(Box::new(b)), None),
-            Ok(Prepared::Compile(p)) => p,
-            Err(f) => return (Reloaded::Failed(f), None),
-        };
         let started = Instant::now();
-        match block_on(self.sched.join_reload(sha, key, deadline)) {
+        match block_on(self.sched.join_reload(&probe.hex, key, deadline)) {
             Some(Joined::Run(lease, run)) => {
+                // The lease drops first when a read panics: it wakes nobody itself, and the end of the run does.
+                let (run, lease) = (run, lease);
                 // A run that ended while this caller classified or queued has built it.
                 if cached() {
                     drop(lease);
                     return (Reloaded::Shared(Shared::Built), Some(run));
                 }
-                let out = match self.compile_under(probe, bytes, deadline, lease, started) {
-                    Ok(b) => Reloaded::Built(Box::new(b)),
-                    Err(f) => Reloaded::Failed(f),
+                if let Some(b) = self.look_again(&mut probe) {
+                    drop(lease);
+                    return (Reloaded::Built(Box::new(b)), Some(run));
+                }
+                let out = match verified(load(), &probe.digest) {
+                    Ok(bytes) => match self.compile_under(probe, &bytes, deadline, lease, started) {
+                        Ok(b) => Reloaded::Built(Box::new(b)),
+                        Err(f) => Reloaded::Failed(f),
+                    },
+                    Err(fault) => {
+                        drop(lease);
+                        Reloaded::Shared(Shared::Unread(fault))
+                    }
                 };
                 (out, Some(run))
             }
             Some(Joined::Shared(s)) => (Reloaded::Shared(s), None),
-            Some(Joined::Busy) | None => (Reloaded::Failed(self.no_slot(&probe, bytes.len(), started, deadline)), None),
+            Some(Joined::Busy) | None => (Reloaded::Failed(self.no_slot(&probe, None, started, deadline)), None),
         }
     }
 
     /// No slot in time: the request's deadline if it has passed, else busy.
-    fn no_slot(&self, probe: &Probe, bytes: usize, started: Instant, deadline: Option<Instant>) -> LazyFailure {
+    fn no_slot(&self, probe: &Probe, bytes: Option<usize>, started: Instant, deadline: Option<Instant>) -> LazyFailure {
         self.log(Class::Busy, &probe.hex, bytes, started, None);
         if deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()).is_zero()) {
             LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false }
@@ -275,18 +354,30 @@ impl LazyCompiler {
         }
     }
 
-    /// The compile itself, under the slot `lease`.
-    fn compile_under(&self, probe: Probe, bytes: &[u8], deadline: Option<Instant>, lease: Lease, started: Instant) -> Result<Built, LazyFailure> {
-        let Probe { digest, hex, entry_path, mut seen } = probe;
-        let tuple = self.tuple(&digest);
-        let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        // A deploy or another request may have stored the entry while this one waited for the slot.
-        if let (Some(path), Some(cache)) = (&entry_path, &self.cache) {
-            match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
-                Ok((c, census)) => return Ok((c, census, None, true, None)),
-                Err(s) => seen = s,
+    /// The disk entry once more, under the slot: a deploy or another request may have stored it during the wait.
+    fn look_again(&self, probe: &mut Probe) -> Option<Built> {
+        let (path, cache) = (probe.entry_path.as_ref()?, self.cache.as_ref()?);
+        match super::lookup_entry(&self.policy, cache, &self.engine, &probe.digest, path) {
+            Ok((c, census)) => Some((c, census, None, true, None)),
+            Err(s) => {
+                probe.seen = s;
+                None
             }
         }
+    }
+
+    /// The compile itself, under the slot `lease`, after [`Self::look_again`] found nothing.
+    fn compile_under(
+        &self,
+        probe: Probe,
+        bytes: &[u8],
+        deadline: Option<Instant>,
+        lease: Lease,
+        started: Instant,
+    ) -> Result<Built, LazyFailure> {
+        let Probe { digest, hex, entry_path, seen } = probe;
+        let tuple = self.tuple(&digest);
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
         let mut opts = self.cfg.drive_options();
         if let Some(d) = deadline {
             opts.deadline = opts.deadline.min(left(d));
@@ -306,8 +397,20 @@ impl LazyCompiler {
             }
         };
         let mut pending = None;
-        let cache_entry = self.cache.as_ref().zip(entry_path.as_ref()).map(|(c, p)| (&**c, p.as_path(), hex.as_str(), seen));
-        let out = super::child_compile(&self.policy, &self.cfg, cache_entry, fp, &self.engine, &digest, bytes, opts, None, Some(&mut pending));
+        let cache_entry =
+            self.cache.as_ref().zip(entry_path.as_ref()).map(|(c, p)| (&**c, p.as_path(), hex.as_str(), seen));
+        let out = super::child_compile(
+            &self.policy,
+            &self.cfg,
+            cache_entry,
+            fp,
+            &self.engine,
+            &digest,
+            bytes,
+            opts,
+            None,
+            Some(&mut pending),
+        );
         match out {
             Ok((c, census)) => {
                 self.negative.record_ok(tuple);
@@ -324,7 +427,7 @@ impl LazyCompiler {
             }
             Err(f) => {
                 let remembered = self.negative.record(tuple, f.class);
-                self.log(f.class, &hex, bytes.len(), started, f.status.as_deref());
+                self.log(f.class, &hex, Some(bytes.len()), started, f.status.as_deref());
                 let mut failure = self.failure_of(f);
                 // The refusal that creates a stored entry tells the caller how long it will last.
                 if let (Class::Cpu, Some(r)) = (failure.class, remembered) {
@@ -338,23 +441,30 @@ impl LazyCompiler {
     fn failure_of(&self, f: CompileFailure) -> LazyFailure {
         let (_, cpu_s, _) = self.cfg.limits();
         match f.class {
-            Class::Refused | Class::Memory => LazyFailure { class: f.class, detail: STORED_DETAIL.to_string(), retry_after: 0, charge: false },
+            Class::Refused | Class::Memory => {
+                LazyFailure { class: f.class, detail: STORED_DETAIL.to_string(), retry_after: 0, charge: false }
+            }
             Class::Cpu => LazyFailure { class: Class::Cpu, detail: cpu_detail(cpu_s), retry_after: 1, charge: false },
-            Class::Busy | Class::OomKilled => LazyFailure { class: f.class, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false },
-            Class::Deadline => LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false },
+            Class::Busy | Class::OomKilled => {
+                LazyFailure { class: f.class, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false }
+            }
+            Class::Deadline => {
+                LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false }
+            }
             _ => LazyFailure { class: f.class, detail: f.detail, retry_after: 0, charge: false },
         }
     }
 
     /// One warn line per outcome other than ok: no subject, route, stderr or engine text. `status` is the
-    /// child's own `sig:N` or `exit:N`.
-    fn log(&self, class: Class, hex: &str, bytes: usize, started: Instant, status: Option<&str>) {
+    /// child's own `sig:N` or `exit:N`. `bytes` is unknown to a reload that never got its turn.
+    fn log(&self, class: Class, hex: &str, bytes: Option<usize>, started: Instant, status: Option<&str>) {
         let (mem, cpu, _) = self.cfg.limits();
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_WASM,
-            "compile refused: class={} origin=lazy sha256={} bytes={bytes} limit_mb={mem} cpu_s={cpu} elapsed_ms={} status={}",
+            "compile refused: class={} origin=lazy sha256={} bytes={} limit_mb={mem} cpu_s={cpu} elapsed_ms={} status={}",
             class_name(class),
             &hex[..12],
+            bytes.map_or("unknown".to_string(), |n| n.to_string()),
             started.elapsed().as_millis(),
             status.unwrap_or("none")
         );
@@ -371,10 +481,18 @@ pub(crate) enum Shared {
     /// The component does not link; the message names the import.
     Link(String),
     Failed(LazyFailure),
+    /// The waiter that ran the reload could not read the stored component. True of the store at that moment, so it
+    /// answers the callers waiting on that run and is never remembered.
+    Unread(ReadFault),
 }
 
+/// Where a flight's leader is.
 enum State {
-    Running,
+    /// Reading and probing.
+    Opening,
+    /// Waiting for a compile slot.
+    Queued,
+    Compiling,
     Done(Option<Shared>),
 }
 
@@ -395,6 +513,8 @@ pub(crate) enum Role {
     Follower(Option<Shared>),
     /// The caller's own deadline ran out while it waited.
     TimedOut,
+    /// The caller's give-up time passed with the leader still waiting for a slot.
+    Busy,
 }
 
 /// The leader's duty to finish the flight; dropping it unfinished shares nothing, so a panic cannot strand followers.
@@ -406,6 +526,21 @@ pub(crate) struct Lead {
 }
 
 impl Lead {
+    /// The leader waits for a compile slot.
+    pub(crate) fn queued(&self) {
+        self.enter(State::Queued);
+    }
+
+    /// The leader has its slot.
+    pub(crate) fn compiling(&self) {
+        self.enter(State::Compiling);
+    }
+
+    fn enter(&self, state: State) {
+        *self.flight.state.lock_safe() = state;
+        self.flight.cv.notify_all();
+    }
+
     pub(crate) fn finish(mut self, outcome: Option<Shared>) {
         self.end(outcome);
     }
@@ -435,14 +570,15 @@ impl Shared {
 }
 
 impl Flights {
-    /// Lead the compile of `sha`, or wait for its leader until `deadline`.
-    pub(crate) fn join(self: &Arc<Self>, sha: &str, deadline: Option<Instant>) -> Role {
+    /// Lead the compile of `sha`, or wait for its leader until `deadline`; while the leader is queued for a slot,
+    /// only until `give_up` (ADR-0164 D4). A follower holds no waiting place.
+    pub(crate) fn join(self: &Arc<Self>, sha: &str, deadline: Option<Instant>, give_up: Option<Instant>) -> Role {
         let flight = {
             let mut map = self.map.lock_safe();
             match map.get(sha) {
                 Some(f) => f.clone(),
                 None => {
-                    let flight = Arc::new(Flight { state: Mutex::new(State::Running), cv: Condvar::new() });
+                    let flight = Arc::new(Flight { state: Mutex::new(State::Opening), cv: Condvar::new() });
                     map.insert(sha.to_string(), flight.clone());
                     return Role::Leader(Lead { flights: self.clone(), sha: sha.to_string(), flight, done: false });
                 }
@@ -450,21 +586,22 @@ impl Flights {
         };
         let mut st = flight.state.lock_safe();
         loop {
-            match &*st {
+            let until = match &*st {
                 State::Done(out) => return Role::Follower(out.clone()),
-                State::Running => {
-                    st = match deadline {
-                        None => flight.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
-                        Some(d) => {
-                            let left = d.saturating_duration_since(Instant::now());
-                            if left == Duration::ZERO {
-                                return Role::TimedOut;
-                            }
-                            flight.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0
-                        }
-                    };
+                State::Queued => give_up.or(deadline),
+                State::Opening | State::Compiling => deadline,
+            };
+            st = match until {
+                None => flight.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+                Some(until) => {
+                    let now = Instant::now();
+                    let left = until.saturating_duration_since(now);
+                    if left == Duration::ZERO {
+                        return if deadline.is_some_and(|d| d <= now) { Role::TimedOut } else { Role::Busy };
+                    }
+                    flight.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0
                 }
-            }
+            };
         }
     }
 }

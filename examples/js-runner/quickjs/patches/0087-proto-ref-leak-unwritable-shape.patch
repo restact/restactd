@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 22:05:08 +0400
+Subject: [PATCH] Drop the new prototype's reference when the shape cannot be
+ made writable
+
+When the new prototype of Object.setPrototypeOf, Reflect.setPrototypeOf or a __proto__ assignment is taken and the
+object's shared shape cannot be cloned for lack of memory, the function returned with its reference on the prototype
+still held, so the prototype stayed a root of the runtime and its realm was never freed. A script that fills the heap
+cap chooses when that clone fails. The patch releases the reference on that return. The fork's api-test case is not
+taken. quickjs-ng master (a36054a06) does not have this fix.
+
+Backported from TelegramMessenger/quickjs c35fdd9 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/c35fdd9200ec9b3eb8960e4c818fd6db65743faf
+License: MIT
+---
+ quickjs.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 7a76fd5..1f857ce 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -9865,8 +9865,11 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
+         js_dup(proto_val);
+     }
+ 
+-    if (js_shape_prepare_update(ctx, p, NULL))
++    if (js_shape_prepare_update(ctx, p, NULL)) {
++        if (proto)
++            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, proto));
+         return -1;
++    }
+     sh = p->shape;
+     if (sh->proto)
+         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
+-- 
+2.56.1

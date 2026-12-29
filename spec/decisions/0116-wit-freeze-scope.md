@@ -11,8 +11,6 @@ summary: >-
 # ADR-0116 — The WIT package freezes at outside adoption
 
 Decided 2026-10-17 (restactd #351).
-Revised 2026-10-23 (restactd #621).
-Revised 2026-11-24 (restactd #1795).
 
 Adoption: <date of the 0.1.0 tag>
 
@@ -74,7 +72,7 @@ against the new. The set covers:
 3. the Rust SDK and its vendored copy under `sdk/rust/wit/` (`make check-sdk-wit`), and the
    script-visible surface in `sdk/bindings.json` with the JS and Python stubs
    (`make check-verb-types`) when that surface changes;
-4. both runner components, `examples/js-runner` and `examples/py-runner`, rebuilt;
+4. the three runner components, `examples/js-runner`, `examples/py-runner` and `examples/wasm-runner`, rebuilt;
 5. every example and its committed bindings (`make check-bindings`);
 6. the conformance suite;
 7. the protocol draft and any registry row in restact-specs, through a restact-specs PR approved
@@ -83,8 +81,10 @@ against the new. The set covers:
 
 After such a change, a stored component verb must be rebuilt and redeployed if it imports a
 declaration the change touched; one that imports none of them keeps linking. A stored script verb
-keeps the runner blob it was deployed with (`host/src/wasm_exec/deploy.rs:707`), and both runners
-are built against the superset world `plugin-object-compose-event-llm`, so in practice every stored
+keeps the runner blob it was deployed with (`deploy_source_bound` in `host/src/wasm_exec/deploy.rs`
+keeps it across a policy-only rewrite, and `verb_pre` in `host/src/wasm_exec.rs` links it at invoke time),
+and both script runners are built against the superset world
+`plugin-object-compose-event-llm-http-handler`, so in practice every stored
 script verb must be redeployed to pick up the rebuilt runner. D4 says what happens to one that is
 not.
 
@@ -105,7 +105,7 @@ The reference host's behaviour, covered by tests on both executor backends:
   process-isolation worker reports the failure to its parent.
 - **Script verbs.** A script verb's record names the runner blob it was deployed with, so a stored
   JavaScript or Python verb keeps its old runner. After a breaking change that runner fails to link
-  until the verb's source is redeployed; rebinding such verbs is restact#517.
+  until the verb's source is redeployed; rebinding such verbs is restactd#517.
 
 ### D5. After adoption
 
@@ -142,23 +142,13 @@ This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Ot
   restact-specs PR merged in step.
 - Text that calls the WIT frozen today (`CLAUDE.md`, `host/CLAUDE.md`, the agent files,
   `docs/reference/wit.md`, the plugin cheat-sheets) is rewritten to this rule.
-- The freeze itself is [#627](https://github.com/stackumi/restactd/issues/627), a sub-issue of the
-  first-release checklist [#628](https://github.com/stackumi/restactd/issues/628). It records the
+- The freeze itself is [#798](https://github.com/restact/restactd/issues/798), a step of the
+  first-release runbook [#628](https://github.com/restact/restactd/issues/628). It records the
   adoption date here, adds a byte gate on `world.wit` and its `sdk/rust/wit/` copy, switches the
   docs to the post-adoption rule, and confirms that restact-specs' same-version rule binds.
-- The host's handling of a verb that no longer links (D4) needs the follow-ups below before
-  adoption, because after it a host upgrade is how outside verbs would meet a changed WIT.
-
-Follow-ups:
-
-1. [#625](https://github.com/stackumi/restactd/issues/625): refuse a component that does not link
-   against the host world at deploy and runner registration.
-2. [#626](https://github.com/stackumi/restactd/issues/626): report a stored verb that no longer
-   links, and stop recompiling it on every call.
-3. `docs/reference/wit.md` describes today's behaviour. The PRs that close #625 and #626 update it.
-4. A restact-specs clarification, which needs a maintainer's approval: the draft's "MUST NOT make a
-   breaking change under the same package version" binds from adoption, so that D3 does not
-   contradict it. #627 carries it.
+- A restact-specs clarification, which needs a maintainer's approval: the draft's "MUST NOT make a
+  breaking change under the same package version" binds from adoption, so that D3 does not
+  contradict it. #798 carries it.
 
 ## Channel reach
 
@@ -175,16 +165,13 @@ call the WIT frozen. A breaking change made under D3 reaches every channel and s
    `scripts/wit-freeze.lock`, written once at adoption, and `--freeze` refuses once the lock is
    real. Resetting or hand-editing the lock is caught only in review. Other files under `wit/` are
    covered only by the declaration gate and review.
-2. Until #625 and #626 land, a verb that no longer links is accepted, listed and answered with a
-   misleading `500`, and each call repeats the load, which on the in-process backend stalls every
-   other component and script verb call on the host.
-3. The draft's same-version rule and D3 disagree until #627 confirms the rule binds from adoption.
-4. How a host serves two package versions after adoption is not designed.
+2. The draft's same-version rule and D3 disagree until #798 confirms the rule binds from adoption.
+3. How a host serves two package versions after adoption is not designed.
 
-## Amendment (2026-11-24): a release candidate does not trigger adoption
+## A release candidate does not trigger adoption (restactd#1795)
 
-Chris ruled on restactd #1795 that a public release candidate does not start the freeze. D1 and the
-alternatives above name the first tag with no `-rc` suffix as the start. A
+A public release candidate does not start the freeze. "The first public release" in D1 and in the
+alternatives above means the first tag with no `-rc` suffix. A
 candidate's release notes say the package may still change, every release's notes record the
 protocol revision, the package name, a digest of the `wit/*.wit` files and the conformance version
 (`docs/project/releasing.md`), and the maintainer's earlier-declaration option is unchanged.

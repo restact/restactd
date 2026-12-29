@@ -109,7 +109,7 @@ def fetch(kind, name):
     url = {"crates": "https://crates.io/api/v1/crates/" + name,
            "npm": "https://registry.npmjs.org/" + urllib.parse.quote(name, safe="@"),
            "github": "https://api.github.com/repos/" + name + "/releases?per_page=60"}[kind]
-    hdr = {"User-Agent": "restact-pins-check (https://github.com/stackumi/restactd)"}
+    hdr = {"User-Agent": "restact-pins-check (https://github.com/restact/restactd)"}
     if kind == "github":
         hdr["Accept"] = "application/vnd.github+json"
         if os.environ.get("GITHUB_TOKEN"):

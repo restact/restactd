@@ -9,8 +9,8 @@
 //! call through the pure rules of `response.rs` (D11) and the whole response again when the root
 //! returns; the first refusal is sticky (D9).
 
-use super::webhook::account::CostAccount;
 use super::response::{self, AssembledResponse, RedirectGrant, ResponseRules};
+use super::webhook::account::CostAccount;
 use crate::request::RequestContext;
 use crate::wasm_exec::{InvokeError, VerbKind};
 
@@ -22,7 +22,7 @@ pub(crate) enum EntryKind {
     Route,
     /// An accessor a data-plane request dispatched to.
     Accessor,
-    /// The MCP facet's `invoke_verb`.
+    /// The MCP facet's `call_function` and `call_action`.
     Facet,
 }
 
@@ -52,19 +52,90 @@ pub(crate) struct HttpEntry {
     kind: EntryKind,
     request: Option<RouteRequest>,
     fields: Vec<(String, String)>,
+    /// The request's decoded query, held by a route or accessor entry until `extracted` selects the declared
+    /// pairs; the copy that travels no further holds none.
+    raw_query: Option<std::sync::Arc<crate::query_params::ParsedQuery>>,
+    /// The declared query pairs the root frame reads, in request order. Never the raw query (restactd#2206).
+    query: Vec<(String, String)>,
     /// Set by the parent after a delivery passed every verify step (ADR-0161 D18); consumed at the root.
     verified: bool,
+    /// The path and query of the request URL, which a route entry's relative `Location` resolves against.
+    target: String,
+    /// Who sent a verified delivery. Only site checks see it; the delivery runs as anonymous (ADR-0221 D5).
+    sender: Option<std::sync::Arc<crate::Principal>>,
 }
 
 impl HttpEntry {
     pub(crate) fn new(method: &str) -> Self {
-        Self { method: method.to_string(), cost_account: None, kind: EntryKind::Route, request: None, fields: Vec::new(), verified: false }
+        Self {
+            method: method.to_string(),
+            cost_account: None,
+            kind: EntryKind::Route,
+            request: None,
+            fields: Vec::new(),
+            raw_query: None,
+            query: Vec::new(),
+            verified: false,
+            target: String::new(),
+            sender: None,
+        }
+    }
+
+    /// The request's path and query as the client sent them (this host's base-URL prefix is empty, ADR-0163).
+    pub(crate) fn with_target(mut self, target: &str) -> Self {
+        self.target = target.to_string();
+        self
+    }
+
+    /// The path and query a route entry's request arrived with; empty for any other kind.
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// The path and query a relative `Location` resolves against in the entry's root frame: the request's own for a
+    /// route entry, else the URL a request to `route` would have. The isolation parent resolves with this value, the
+    /// unmasked form of its worker's.
+    pub(crate) fn frame_target(&self, route: &str) -> String {
+        if self.kind == EntryKind::Route {
+            self.target.clone()
+        } else {
+            route_target(route)
+        }
+    }
+
+    /// The request's decoded query, for `extracted` to admit (a route or accessor entry).
+    /// Any other entry sees no query, whatever the caller passes.
+    pub(crate) fn with_query(mut self, q: std::sync::Arc<crate::query_params::ParsedQuery>) -> Self {
+        if matches!(self.kind, EntryKind::Route | EntryKind::Accessor) {
+            self.raw_query = Some(q);
+        }
+        self
+    }
+
+    /// The declared pairs a worker's entry carries from the wire.
+    pub(crate) fn with_declared_query(mut self, pairs: &[(String, String)]) -> Self {
+        if matches!(self.kind, EntryKind::Route | EntryKind::Accessor) {
+            self.query = pairs.to_vec();
+        }
+        self
+    }
+
+    /// The request's decoded query while the entry still holds it: what a gate that answers without running the
+    /// verb admits against the record.
+    pub(crate) fn raw_query(&self) -> Option<&std::sync::Arc<crate::query_params::ParsedQuery>> {
+        self.raw_query.as_ref()
+    }
+
+    /// The declared query pairs a root frame reads, to ship to a worker.
+    pub(crate) fn query(&self) -> &[(String, String)] {
+        &self.query
     }
 
     /// A route entry carrying the request's raw header map for `extracted`.
     pub(crate) fn with_request(mut self, raw: &axum::http::HeaderMap, cfg: &super::HttpVerbsConfig) -> Self {
         if self.kind == EntryKind::Route {
-            self.request = Some(RouteRequest { raw: raw.clone(), ceiling: cfg.ceiling.clone(), deny: cfg.deny.clone() });
+            self.request =
+                Some(RouteRequest { raw: raw.clone(), ceiling: cfg.ceiling.clone(), deny: cfg.deny.clone() });
         }
         self
     }
@@ -95,10 +166,6 @@ impl HttpEntry {
         self.kind
     }
 
-    pub(crate) fn is_accessor(&self) -> bool {
-        self.kind == EntryKind::Accessor
-    }
-
     pub(crate) fn wire_kind(&self) -> &'static str {
         match self.kind {
             EntryKind::Route => "http",
@@ -112,14 +179,38 @@ impl HttpEntry {
         &self.fields
     }
 
-    /// A copy with the declared header fields selected from the raw request (ADR-0161 D12). Only a route
-    /// entry that carries a request extracts; the copy never holds the raw map, so it travels no further.
-    pub(crate) fn extracted(&self, decl: &super::HttpDecl) -> Result<Self, super::request::Refusal> {
+    /// A copy with the declared header fields selected from the raw request (ADR-0161 D12) and the query
+    /// admitted against the record, which refuses an undeclared name. `kind` is the record's. The copy never
+    /// holds the raw map or the raw query, so neither travels further.
+    pub(crate) fn extracted(&self, decl: &super::HttpDecl, kind: VerbKind) -> Result<Self, InvokeError> {
         let fields = match (self.kind, &self.request) {
             (EntryKind::Route, Some(r)) => super::request::extract(decl, &r.ceiling, &r.deny, &r.raw)?,
             _ => self.fields.clone(),
         };
-        Ok(Self { method: self.method.clone(), cost_account: self.cost_account.clone(), kind: self.kind, request: None, fields, verified: self.verified })
+        let query = match &self.raw_query {
+            Some(q) => crate::query_params::admit(kind, Some(decl), q)
+                .map_err(|r| InvokeError::BadParameter { parameter: r.parameter, detail: r.detail })?,
+            None => self.query.clone(),
+        };
+        Ok(Self { fields, query, ..self.unextracted() })
+    }
+
+    /// A copy that selected nothing: the entry for a caller the verb's execute policy does not admit, or a refused
+    /// extraction, so the raw request and query go no further.
+    pub(crate) fn unextracted(&self) -> Self {
+        let selects = matches!((self.kind, &self.request), (EntryKind::Route, Some(_)));
+        Self {
+            method: self.method.clone(),
+            cost_account: self.cost_account.clone(),
+            kind: self.kind,
+            request: None,
+            fields: if selects { Vec::new() } else { self.fields.clone() },
+            raw_query: None,
+            query: if self.raw_query.is_some() { Vec::new() } else { self.query.clone() },
+            verified: self.verified,
+            target: self.target.clone(),
+            sender: self.sender.clone(),
+        }
     }
 
     /// The request context the run's tree-wide collector holds: a route entry keeps the request's
@@ -145,6 +236,17 @@ impl HttpEntry {
         self.verified
     }
 
+    /// Record who sent a verified delivery, for site checks alone.
+    pub(crate) fn with_sender(mut self, sender: crate::Principal) -> Self {
+        self.sender = Some(std::sync::Arc::new(sender));
+        self
+    }
+
+    /// The sender of a verified delivery, if the edge recorded one.
+    pub(crate) fn sender(&self) -> Option<&std::sync::Arc<crate::Principal>> {
+        self.sender.as_ref()
+    }
+
     /// Bill `account` instead of the caller's own label.
     pub(crate) fn with_account(mut self, account: CostAccount) -> Self {
         self.cost_account = Some(account);
@@ -153,6 +255,11 @@ impl HttpEntry {
 
     pub(crate) fn method(&self) -> &str {
         &self.method
+    }
+
+    /// An accessor answering a `GET` of a bare object path.
+    pub(crate) fn is_bare_read(&self) -> bool {
+        self.kind == EntryKind::Accessor && self.method == "GET"
     }
 
     /// The entry's account, if the edge set one.
@@ -175,6 +282,14 @@ pub(crate) struct HttpOutcome {
     pub body: Vec<u8>,
 }
 
+/// The status and header fields of one answer, as a site check is shown them.
+pub(crate) struct HttpAnswer {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    /// The verb's own `Location` text, told only to the parent of a worker, which resolves it itself.
+    pub location: Option<String>,
+}
+
 /// What a deployed HTTP verb's record fixes for its responses: kind, accessor, redirect grant,
 /// the operator's listed origins and the content types it may set.
 #[derive(Clone, Debug)]
@@ -187,11 +302,28 @@ pub(crate) struct FrameRules {
     pub declared_types: Vec<String>,
     /// The request header names the record declares (lowercased).
     pub request_headers: Vec<String>,
+    /// The query parameter names the record declares, exact and case-sensitive.
+    pub request_query: Vec<String>,
+}
+
+/// A guest-supplied name as an error detail shows it: at most 64 bytes, on a char boundary.
+fn shown_name(name: &str) -> &str {
+    let mut end = name.len().min(64);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 impl FrameRules {
     fn as_rules<'a>(&'a self, listed: &'a [&'a str], declared: &'a [&'a str]) -> ResponseRules<'a> {
-        ResponseRules { kind: self.kind, accessor: self.verb_name.as_deref(), grant: self.grant, listed_origins: listed, declared_types: declared }
+        ResponseRules {
+            kind: self.kind,
+            accessor: self.verb_name.as_deref(),
+            grant: self.grant,
+            listed_origins: listed,
+            declared_types: declared,
+        }
     }
 }
 
@@ -212,6 +344,8 @@ pub(crate) enum HttpCall {
     SetHeader,
     SetContentType,
     RequestHeader,
+    RequestQuery,
+    RequestQueryAll,
 }
 
 impl Spelling {
@@ -229,6 +363,12 @@ impl Spelling {
             (Self::Python, SetContentType) => "response.set_content_type",
             (_, Method) => "request.method",
             (_, RequestHeader) => "request.header",
+            (Self::Component, RequestQuery) => "request.query",
+            (Self::Component, RequestQueryAll) => "request.query-all",
+            (Self::JavaScript, RequestQuery) => "request.query",
+            (Self::JavaScript, RequestQueryAll) => "request.queryAll",
+            (Self::Python, RequestQuery) => "request.query",
+            (Self::Python, RequestQueryAll) => "request.query_all",
         }
     }
 }
@@ -239,6 +379,8 @@ pub(crate) struct BufferedEvent {
     pub topic: String,
     pub name: String,
     pub data: String,
+    /// Set where nothing was stored at the topic: who to judge again after the commit (ADR-0223 D9).
+    pub second_look: Option<std::sync::Arc<crate::policy::Publishing>>,
 }
 
 /// The marks an HTTP frame takes when it starts, so a late publish is judged against the moment the
@@ -256,6 +398,8 @@ pub(crate) struct HttpFrame {
     root: bool,
     method: String,
     headers: Vec<(String, String)>,
+    /// The declared query pairs of the request; only a route or accessor root holds any.
+    query: Vec<(String, String)>,
     refusal: Option<String>,
     content_type: Option<String>,
     /// `None` for a verb deployed without `http=true`: its setters are refused.
@@ -269,13 +413,31 @@ pub(crate) struct HttpFrame {
     events: Vec<BufferedEvent>,
     /// Taken at frame start for a frame that may publish; `None` for one that cannot.
     marks: Option<FrameMarks>,
+    /// The path and query a relative `Location` resolves against: the request's own at a route entry's root,
+    /// else the URL a request to the frame's own route would have, with no query.
+    target: String,
+    /// Whether the frame sees the request (a route entry's root), so its target is the request's.
+    sees_request: bool,
 }
 
 impl HttpFrame {
     /// The root frame: the entry's request.
     pub(crate) fn root(entry: &HttpEntry) -> Self {
         let headers = if entry.kind == EntryKind::Route { entry.fields.clone() } else { Vec::new() };
-        Self { root: true, method: entry.method.clone(), headers, ..Self::blank() }
+        let query =
+            if matches!(entry.kind, EntryKind::Route | EntryKind::Accessor) { entry.query.clone() } else { Vec::new() };
+        let sees_request = entry.kind == EntryKind::Route;
+        let target = if sees_request { entry.target.clone() } else { String::new() };
+        Self { root: true, method: entry.method.clone(), headers, query, target, sees_request, ..Self::blank() }
+    }
+
+    /// The URL path a request to the frame's own route would have (`/act/<route>`), for a frame that sees
+    /// the synthetic request; a route entry's root keeps the request's own target.
+    pub(crate) fn with_route(mut self, route_path: &str) -> Self {
+        if !self.sees_request {
+            self.target = route_path.to_string();
+        }
+        self
     }
 
     /// Any other frame: the kind's method.
@@ -289,6 +451,7 @@ impl HttpFrame {
             root: false,
             method: String::new(),
             headers: Vec::new(),
+            query: Vec::new(),
             refusal: None,
             content_type: None,
             rules: None,
@@ -297,6 +460,8 @@ impl HttpFrame {
             sent_headers: Vec::new(),
             events: Vec::new(),
             marks: None,
+            target: String::new(),
+            sees_request: false,
         }
     }
 
@@ -340,6 +505,43 @@ impl HttpFrame {
         Some(InvokeError::Guest { code: code.to_string(), message: format!("the verb answered {status}") })
     }
 
+    /// The content type the verb set, if it set one.
+    pub(crate) fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+
+    /// What a site check is shown of an answer of type `media_type`: the status, and the header fields as they go
+    /// out (ADR-0221 D5). A composed frame's fields are not sent, so they are shown as set.
+    pub(crate) fn shown_answer(&self, media_type: Option<&str>) -> HttpAnswer {
+        let headers = if self.root {
+            let sent_as = media_type.unwrap_or("application/octet-stream");
+            let shown = |name: &str, value: &str| match name {
+                "content-disposition" => crate::http_util::sent_disposition(sent_as, value),
+                _ => value.to_string(),
+            };
+            self.sent_headers.iter().map(|(n, v)| (n.clone(), shown(n, v))).collect()
+        } else {
+            self.response_headers.clone()
+        };
+        HttpAnswer { status: self.status.unwrap_or(200), headers, location: None }
+    }
+
+    /// What a worker tells its parent of an answer: the fields as stored, which the parent builds the root's sent
+    /// fields from as it does the reply's.
+    pub(crate) fn told_answer(&self) -> HttpAnswer {
+        let (headers, location) = if self.root {
+            (self.sent_headers.clone(), self.location_text())
+        } else {
+            (self.response_headers.clone(), None)
+        };
+        HttpAnswer { status: self.status.unwrap_or(200), headers, location }
+    }
+
+    /// The verb's own text of its `Location`.
+    fn location_text(&self) -> Option<String> {
+        self.response_headers.iter().find(|(n, _)| n == "location").map(|(_, v)| v.clone())
+    }
+
     pub(crate) fn set_marks(&mut self, marks: FrameMarks) {
         self.marks = Some(marks);
     }
@@ -349,8 +551,14 @@ impl HttpFrame {
     }
 
     /// Hold an event the call checked, to publish after the commit (ADR-0161 D10).
-    pub(crate) fn buffer_event(&mut self, topic: String, name: String, data: String) {
-        self.events.push(BufferedEvent { topic, name, data });
+    pub(crate) fn buffer_event(
+        &mut self,
+        topic: String,
+        name: String,
+        data: String,
+        second_look: Option<std::sync::Arc<crate::policy::Publishing>>,
+    ) {
+        self.events.push(BufferedEvent { topic, name, data, second_look });
     }
 
     pub(crate) fn take_events(&mut self) -> Vec<BufferedEvent> {
@@ -366,16 +574,17 @@ impl HttpFrame {
         self.headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
     }
 
+    /// The values the request sent for the declared query parameter `name`, in request order.
+    fn query_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.query.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
     /// `request.header`: a declared name reads the pair the root frame was handed, or none (every other
     /// frame holds no pairs); any other name, and every name for a verb that is not an HTTP verb, is an
     /// error naming the call and the declaration it needs, never a request value (ADR-0161 D6, D12).
     pub(crate) fn call_header(&self, name: &str) -> Result<Option<String>, String> {
         let call = self.spelling.call(HttpCall::RequestHeader);
-        let mut end = name.len().min(64);
-        while !name.is_char_boundary(end) {
-            end -= 1;
-        }
-        let shown = &name[..end];
+        let shown = shown_name(name);
         match &self.rules {
             None => Err(format!("{call}('{shown}') is available only to a verb deployed with http=true that declares the header in request_headers")),
             Some(r) if !r.request_headers.iter().any(|d| d.eq_ignore_ascii_case(name)) => {
@@ -383,6 +592,29 @@ impl HttpFrame {
             }
             Some(_) => Ok(self.header(name).map(str::to_string)),
         }
+    }
+
+    /// `request.query` (`query-all` with `all`): the values of a declared parameter this frame was handed,
+    /// none when it saw no request or the request lacks the name. A name the verb did not declare, and every
+    /// name for a verb that is not an HTTP verb, is an error and never a request value (ADR-0161 D6).
+    fn query_read<'a>(&'a self, name: &'a str, all: bool) -> Result<impl Iterator<Item = &'a str>, String> {
+        let call = self.spelling.call(if all { HttpCall::RequestQueryAll } else { HttpCall::RequestQuery });
+        let shown = shown_name(name);
+        match &self.rules {
+            None => Err(format!("{call}('{shown}') is available only to a verb deployed with http=true that declares the parameter in request_query")),
+            Some(r) if !r.request_query.iter().any(|d| d == name) => {
+                Err(format!("{call}('{shown}') is available only to a verb that declares the parameter in request_query"))
+            }
+            Some(_) => Ok(self.query_values(name)),
+        }
+    }
+
+    pub(crate) fn call_query(&self, name: &str) -> Result<Option<String>, String> {
+        self.query_read(name, false).map(|mut v| v.next().map(str::to_string))
+    }
+
+    pub(crate) fn call_query_all(&self, name: &str) -> Result<Vec<String>, String> {
+        self.query_read(name, true).map(|v| v.map(str::to_string).collect())
     }
 
     /// Keep the first refusal; a later one never replaces it.
@@ -423,7 +655,8 @@ impl HttpFrame {
         let call = self.spelling.call(HttpCall::SetHeader);
         let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain(call)) };
         let (listed, declared) = (strs(&r.listed_origins), strs(&r.declared_types));
-        match response::validate_header(&r.as_rules(&listed, &declared), name, value) {
+        let base = response::LocationBase::Target(&self.target);
+        match response::validate_header_with(&r.as_rules(&listed, &declared), name, value, base) {
             Ok(_) => {
                 let lower = name.to_ascii_lowercase();
                 match self.response_headers.iter_mut().find(|(n, _)| *n == lower) {
@@ -432,9 +665,7 @@ impl HttpFrame {
                 }
                 Ok(())
             }
-            Err(e) => {
-                Err(self.reject(&format!("{call}('{}'): {}", response::printable(name), e.detail)))
-            }
+            Err(e) => Err(self.reject(&format!("{call}('{}'): {}", response::printable(name), e.detail))),
         }
     }
 
@@ -473,7 +704,11 @@ impl HttpFrame {
             content_type: self.content_type.as_deref(),
             body_len,
         };
-        match response::check_response(&r.as_rules(&listed, &declared), &resp) {
+        match response::check_response_with(
+            &r.as_rules(&listed, &declared),
+            &resp,
+            response::LocationBase::Target(&self.target),
+        ) {
             Ok(sent) => self.sent_headers = sent,
             Err(e) => self.refuse(&e.detail),
         }
@@ -494,7 +729,18 @@ impl HttpFrame {
             ctx.set_content_type(ct.clone());
         }
         ctx.set_http_response(self.status.unwrap_or(200), self.sent_headers.clone());
+        ctx.set_location_text(self.location_text());
     }
+}
+
+/// The path of the URL a request to `route` (decoded, as the registry holds it) would have. An object path may hold
+/// any character but an `@` segment, so `?`, `#`, `%` and `\` are escaped: left raw they would start a query, a
+/// fragment or an escape, and a relative `Location` would resolve against another URL than the client's.
+pub(crate) fn route_target(route: &str) -> String {
+    // The MCP resource-uri set plus what the WHATWG parser reads as a separator or rewrites.
+    const SET: &percent_encoding::AsciiSet =
+        &crate::mcp_facet::PATH_SET.add(b'\\').add(b'|').add(b'[').add(b']').add(b'^');
+    format!("/act/{}", percent_encoding::utf8_percent_encode(route, SET))
 }
 
 fn strs(v: &[String]) -> Vec<&str> {

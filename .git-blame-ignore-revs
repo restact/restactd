@@ -1,0 +1,6 @@
+# Commits that only reformat code. `git blame` skips them when this file is configured:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+# GitHub's blame view reads this file by itself.
+# scripts/format-once.sh appends one entry per format commit.
+# style: format the Rust code with rustfmt
+5baa2224b1777468b9446a9135e9aa0828958a0a

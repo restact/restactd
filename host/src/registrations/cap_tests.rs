@@ -41,7 +41,7 @@ fn state(store: Arc<dyn Store>) -> Arc<AppState> {
 async fn post(st: &Arc<AppState>, noun: &str, body: &Value) -> (StatusCode, axum::http::HeaderMap, Value) {
     let req = Request::builder()
         .method(Method::POST)
-        .uri(format!("/v1/{noun}"))
+        .uri(format!("/act/{noun}"))
         .header("host", "localhost")
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))

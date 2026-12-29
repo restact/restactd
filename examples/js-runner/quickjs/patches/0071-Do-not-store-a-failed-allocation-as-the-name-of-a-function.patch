@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:46:04 +0400
+Subject: [PATCH] Do not store a failed allocation as the name of a function
+
+JS_DefineObjectName and js_function_set_properties passed JS_AtomToString(name) straight to
+JS_DefinePropertyValue, which stores whatever it is given. For a function named by an
+integer property key, as in { 12: function () {} } or { 14: class {} }, the atom is a tagged
+integer and the string is allocated at that moment: when that failed, the marker became the
+value of name and the definition reported success. The statement stores the function before
+the next interrupt poll raises the pending out of memory error, and a later job reads f.name
+as an ordinary value: typeof gives "unknown" and a for-in loop over it dereferences a NULL
+object.
+
+JS_DefineObjectName now fails when the string cannot be created and both callers
+propagate that; js_function_set_properties returns nothing, so it leaves the name undefined
+with the error pending. Applies to this tree unchanged.
+
+Backported from TelegramMessenger/quickjs 1da9ee2 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/1da9ee2aa7c17ae1996625bc251aef241cea59a9
+License: MIT
+---
+ quickjs.c | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 980cbfc..683be20 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -7063,11 +7063,16 @@ JSValue JS_NewObject(JSContext *ctx)
+ static void js_function_set_properties(JSContext *ctx, JSValue func_obj,
+                                        JSAtom name, int len)
+ {
++    JSValue name_str;
++
+     /* ES6 feature non compatible with ES5.1: length is configurable */
+     JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_length, js_int32(len),
+                            JS_PROP_CONFIGURABLE);
+-    JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_name,
+-                           JS_AtomToString(ctx, name), JS_PROP_CONFIGURABLE);
++    name_str = JS_AtomToString(ctx, name);
++    if (JS_IsException(name_str))
++        return;
++    JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_name, name_str,
++                           JS_PROP_CONFIGURABLE);
+ }
+ 
+ static bool js_class_has_bytecode(JSClassID class_id)
+@@ -12814,11 +12819,16 @@ static bool js_object_has_name(JSContext *ctx, JSValue obj)
+ static int JS_DefineObjectName(JSContext *ctx, JSValue obj,
+                                JSAtom name, int flags)
+ {
++    JSValue name_str;
++
+     if (name != JS_ATOM_NULL
+     &&  JS_IsObject(obj)
+-    &&  !js_object_has_name(ctx, obj)
+-    &&  JS_DefinePropertyValue(ctx, obj, JS_ATOM_name, JS_AtomToString(ctx, name), flags) < 0) {
+-        return -1;
++    &&  !js_object_has_name(ctx, obj)) {
++        name_str = JS_AtomToString(ctx, name);
++        if (JS_IsException(name_str))
++            return -1;
++        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_name, name_str, flags) < 0)
++            return -1;
+     }
+     return 0;
+ }
+-- 
+2.56.1

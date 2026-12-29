@@ -87,8 +87,8 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     check_component_count(bytes, DEFAULT_MAX_COMPONENT_FUNCTIONS).map_err(|(_, e)| invalid(e))?;
     let walk = policy::walk(bytes)?;
     // restactd validates extern names (by compiling) before its allowlist quotes one. A name the
-    // cleaner would change is validated first, so an invalid one is refused in restactd's words and
-    // a valid one (`url=<...>`) reaches the allowlist; every other name keeps the allowlist's verdict.
+    // cleaner would change is validated first, so it is refused in restactd's words; every other name
+    // keeps the allowlist's verdict.
     let unclean = |s: &str| s.chars().any(is_unclean);
     if walk.imports.iter().any(|i| unclean(&i.name) || i.implements.as_deref().is_some_and(unclean)) {
         policy::validate_names(bytes)?;

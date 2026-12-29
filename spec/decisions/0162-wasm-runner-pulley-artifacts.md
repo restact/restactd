@@ -8,28 +8,14 @@ summary: >-
 ---
 # ADR-0162 — The wasm-runner: Pulley artifacts compiled at deploy, and the host contract (restactd#1262)
 
-**Status.** Accepted 2026-11-11; proposed 2026-11-10. Nathan Byrd's answers for restact-js on
-restactd#1262, posted 2026-11-11, decided M1 and Q1 to Q5 (see Questions decided). **Feature
+**Status.** Accepted 2026-11-11; proposed 2026-11-10. The answers for restact-js on
+restactd#1262 decided M1 and Q1 to Q5 (see Questions decided). **Feature
 token:** none; restactd serves nothing new. **Driven by:** restactd#1262 and the spike in
-restactd#1257; stackumi/restact-js#27, which runs uploaded components through the pinned runner;
-Chris Byrd's ruling of 2026-11-10 that this ships before the public release and that the `unsafe`
+restactd#1257; restact/restact-js#27, which runs uploaded components through the pinned runner;
+the requirement that this ships before the public release and that the `unsafe`
 deserialize gets a security review. **Amends:** none. It applies the order of ADR-0119 (verify, then
 deserialize) and its counted-allow guard, ADR-0024's runner frame and ADR-0147's runner-code rule,
-without changing them. **Amended** on 2026-11-13 by Christopher Byrd: D3, D12, D13 and the host
-contract's H6, H12 and H14, for the compiler build's declared maximum, with the sentences in D1, D11,
-D13, the Alternatives and Residual risk that depend on them. **Amended** on 2026-11-17: D2, VALIDATE's
-envelope is version 2 and adds the function list, with the host contract's H15 (requested by Nathan
-Byrd in restactd#1502). **Amended** on 2026-11-17: D1, D2, D3, D6, D7 and the host contract's H16 and H17,
-for frame mode `0x03`, in which the runtime build runs an HTTP verb (ADR-0161), with the Alternatives,
-Consequences and Residual risk that depend on them (requested by Nathan Byrd in restactd#1494 and
-restactd#1498; approved by Christopher Byrd, 2026-11-17).
-
-**Amended** on 2026-11-17: D1, D2, D6, D7 and the host contract's H5 and H11, with H18 and H19 new,
-so a host keeps one fuel budget for a composition tree. H19: a host may advertise `maxComputeUnits` only
-while it runs the H18 ledger and every frame that can join the tree draws from that one pool in one unit.
-The Alternatives, Consequences, Residual risk and References change with them; the header's version stays
-1 and the standard WIT is untouched (requested by Nathan Byrd in restactd#1503; approved by Christopher
-Byrd, 2026-11-17).
+without changing them.
 
 ## Context
 
@@ -82,7 +68,7 @@ workerd's, can stop a runaway instance.
   - Each import name is the full interface name as the component declares it, version included (for
     example `wasi:random/random@0.2.6`), in declaration order. A host with no component parser takes
     its grants from this list (H8).
-  - The envelope is version 2 (amended 2026-11-17, requested by Nathan Byrd in restactd#1502). After the import list
+  - The envelope is version 2. After the import list
     it carries a second list, `u32 LE count` then `u16 LE len | <import name>#<function>` per entry:
     each function an imported instance's type declares, in import order then declaration order. A host
     with no component parser applies the per-function feature tokens from it, for example refusing
@@ -112,8 +98,7 @@ workerd's, can stop a runaway instance.
   imported-function list read from Wasmtime's type; serialize; hash.
 - The refusals are restactd's: `invalid-component` and `disallowed-import`.
 - VALIDATE refuses restactd's compiled-unit count at its default (50,000) and the 2048 flattened-instance cap,
-  after the size cap and before compiling, from the same source file as restactd, by the maintainers' ruling
-  (Chris Byrd, 2026-11-11).
+  after the size cap and before compiling, from the same source file as restactd.
 - A compile that outgrows the compiler build's declared maximum (D12) is refused `invalid-component` with
   restactd's text at its default ceiling (H14). The two ceilings agree only away from the ceiling, because
   they bound different memory: restactd its compile child's data segment, the compiler its own linear
@@ -228,7 +213,7 @@ workerd's, can stop a runaway instance.
   - `403 disallowed-import`, "module imports forbidden interface '<name>'", when the host does not
     advertise `verb-http-handler`;
   - `400 invalid-input`, "the component imports <name> but is deployed without the http parameter
-    (http=true)", when the deploy does not declare `http`.
+    (http=true)", when the deploy neither declares `http` nor keeps a stored declaration.
 
   It applies the rule at every write that sets a verb's code or its `http` declaration.
 - H17 MUST send mode `0x03` for a verb whose record carries `http`, and `0x01` otherwise, on every entry
@@ -319,17 +304,17 @@ clocks must give identical bytes. Cross-host checks belong to consumers.
 - Linear memory never shrinks, so an instance's peak is the sum of what was live at once. A host that
   builds the frame in place holds the artifact three times (its frame, the runner's copy, Wasmtime's
   copy) and the input twice outside the inner memory.
-- The runtime build declares a maximum linear memory of 2112 MiB (amended 2026-11-11, Chris Byrd).
+- The runtime build declares a maximum linear memory of 2112 MiB.
   Inner memory is Wasmtime's `MallocMemory`, which doubles its capacity and copies on growth, so the
   last doubling holds the old and the new capacity and every earlier one at once: under 4 x the
   header's cap (2048 MiB at 512 MiB; the worst case, growth by `memory.size + 1` from one page,
   peaks at 2,046.9 MiB), plus the runner's own 64 MiB. A host may allow the header's full
   512 MiB, and a JavaScript host cannot cap an instance from outside, so this maximum and the
-  platform's own limit are what bound an escaped verb. On Node that is now 2112 MiB of the
-  runner's linear memory (was 576 MiB). The 4x peak applies at every header cap: at workerd's 32 MiB
+  platform's own limit are what bound an escaped verb. On Node that is 2112 MiB of the runner's linear memory. The 4x
+  peak applies at every header cap: at workerd's 32 MiB
   default, a verb restactd serves can need more than 128 MiB of the runner's linear memory before the
   JS heap is counted, which is over workerd's 128 MiB isolate limit.
-- The compiler build declares a maximum linear memory of 1024 MiB (amended on 2026-11-13 by Christopher Byrd).
+- The compiler build declares a maximum linear memory of 1024 MiB.
   That is restactd's default compile ceiling, so a compile restactd's default refuses for memory is
   refused here near the same point (D3). Its peak does not follow the component's size: nested
   `br_table`s that the count accepts reach 1,297 MiB at 75,216 bytes and 3,593 MiB at 133,834 bytes,
@@ -457,6 +442,14 @@ says so.
   world (for example a webhook interface) is not picked up on its own: it needs a line in that world,
   a forwarder in `forward.rs`, a link in `run.rs`, and a vector verdict, or a verb using it passes
   VALIDATE and traps at RUN.
+- The wasm-runner reads no clock during a run, and fuel exhaustion is a trap. A host that cannot preempt
+  it stops a run only by the fuel cap. Wasmtime charges a bulk memory or table operation after it runs,
+  and `memory.grow` one fuel per 64 KiB page while it zeroes its new region, and it charges instantiating a
+  memory nothing, so a frame runs beyond its fuel by zeroing the inner memory cap (512 MiB) once and then one
+  bulk operation. That host sizes its platform CPU limit for it (H6). On the release pair, on the machine of the
+  record, zeroing 512 MiB takes about a quarter of a second natively, on Node and on workerd, and zeroing it then
+  copying it about a third of a second; the times differ a lot between machines;
+  a fill or copy of the cap is charged about 5.4e8 fuel (`calibration/results.json` `bulk_ops`).
 
 ## Channel reach
 
@@ -505,8 +498,8 @@ Host-side and channel-neutral for restactd:
 ## References
 
 - restactd#1262, restactd#1257, restactd#1238, restactd#1494, restactd#1498, restactd#1484, restactd#1503,
-  stackumi/restact-js#27, stackumi/restact-js#2 (its ADR 0002), restact-js ADR 0003 and ADR 0011 section 4,
-  stackumi/restact#142 and #145
+  restact/restact-js#27, restact/restact-js#2 (its ADR 0002), restact-js ADR 0003 and ADR 0011 section 4,
+  restact/restact#142 and #145
 - ADR-0024, ADR-0082, ADR-0119, ADR-0147, ADR-0154, ADR-0161 (D3, D6, D8, D9, D11, D16, D23, D24)
 - The draft's §languages and Security Considerations
 - Wasmtime stability tiers and security policy (docs.wasmtime.dev)

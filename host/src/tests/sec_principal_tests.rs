@@ -10,7 +10,7 @@
 //!   `401` on EVERY authentication path, unconditionally (not only while delegation is
 //!   live, unlike `client:`), because an absent `$owner` resolves to "anonymous" and
 //!   `Subject::Owner` would otherwise match it. Near-misses stay ordinary subjects.
-//! * #275 -- `secret_mount_put` must not record an owner on an existing ownerless
+//! * #275 -- `secret_seal` must not record an owner on an existing ownerless
 //!   (legacy) mount slot (ADR-0111 D1: "No write records an owner on an existing
 //!   ownerless object").
 //!
@@ -19,8 +19,9 @@
 //! under plain `cargo test`. Every test name starts with `sp285_`, `sp276_` or
 //! `sp275_`.
 
-use std::path::PathBuf;
 use crate::store::AttrsExt;
+use crate::tests::test_support::seal;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -29,9 +30,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_exchange_tests::{xchg, ACCESS_TYPE};
-use crate::tests::grants_tests::{backends, call, create, token, uniq, Resp, SECRET};
 use crate::store::Store;
+use crate::tests::grants_exchange_tests::{xchg, ACCESS_TYPE};
+use crate::tests::grants_tests::{backends, backends_own_db, call, create, token, uniq, Resp, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 // ---- shared plumbing --------------------------------------------------------
@@ -46,7 +47,15 @@ async fn raw(router: axum::Router, req: Request<Body>) -> Resp {
 }
 
 /// A request through `router` with an optional bearer, extra headers and a typed body.
-pub(crate) async fn rq(router: axum::Router, method: &str, uri: &str, tok: Option<&str>, hs: &[(&str, &str)], ct: Option<&str>, body: &str) -> Resp {
+pub(crate) async fn rq(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    hs: &[(&str, &str)],
+    ct: Option<&str>,
+    body: &str,
+) -> Resp {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -126,26 +135,44 @@ fn refused(r: &Resp, what: &str) {
 /// spelling, and nothing is registered by a refused attempt.
 /// Red today: `is_operator` sees only a principal, and a delegated principal carries
 /// the grant subject's identity with no `sub_scope`, so it passes as the operator.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp285_a_delegated_operator_cannot_deploy_at_root_scope() {
     if !have_runner() {
         return;
     }
-    for b in backends() {
+    for b in backends_own_db().await {
         let n = b.name;
         let st = op_state(b.store.clone());
         // Control: the operator's own bearer deploys a root accessor (so a red run is
         // the delegation gap and not a broken harness).
-        let c = js(&st, "POST", "/v1/modules?verb=:list&lang=text/javascript&kind=function&exec=public", &token("ops"), SRC_A).await;
+        let c = js(
+            &st,
+            "POST",
+            "/act/modules?verb=:list&lang=text/javascript&kind=function&exec=public",
+            &token("ops"),
+            SRC_A,
+        )
+        .await;
         assert_eq!(c.status, StatusCode::CREATED, "[{n}] control: operator deploy: {}", c.text);
         // Control: the delegated token IS live and does act as ops (a data write succeeds).
         let dt = ops_delegated_write_token(&st).await;
         let obj = uniq("ws");
-        let w = jsn(&st, "PUT", &format!("/v1/{obj}"), &dt, r#"{"k":"v"}"#).await;
+        let w = jsn(&st, "PUT", &format!("/act/{obj}"), &dt, r#"{"k":"v"}"#).await;
         assert_eq!(w.status, StatusCode::CREATED, "[{n}] control: the write grant writes data: {}", w.text);
 
-        for (verb, kind) in [(":get", "function"), ("%7Bid%7D:get", "function"), (":onCreate", "action"), ("%7Bid%7D/x:onCreate", "action")] {
-            let r = js(&st, "POST", &format!("/v1/modules?verb={verb}&lang=text/javascript&kind={kind}&exec=public"), &dt, SRC_EVIL).await;
+        for (verb, kind) in [
+            (":get", "function"),
+            ("%7Bid%7D:get", "function"),
+            (":onCreate", "action"),
+            ("%7Bid%7D/x:onCreate", "action"),
+        ] {
+            let r = js(
+                &st,
+                "POST",
+                &format!("/act/modules?verb={verb}&lang=text/javascript&kind={kind}&exec=public"),
+                &dt,
+                SRC_EVIL,
+            )
+            .await;
             refused(&r, &format!("[{n}] delegated deploy of {verb}"));
         }
         let leaked: Vec<String> = st
@@ -163,20 +190,20 @@ async fn sp285_a_delegated_operator_cannot_deploy_at_root_scope() {
 /// `PUT :verb/code`, `POST :verb/rollback` and `PUT :verb/props` on a root verb the
 /// operator owns: the delegated token (the owner's subject, write grant) is refused
 /// and nothing changes; afterwards the operator's own bearer can still do each.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at_root_scope() {
     if !have_runner() {
         return;
     }
-    for b in backends() {
+    for b in backends_own_db().await {
         let n = b.name;
         let st = op_state(b.store.clone());
         let ops = token("ops");
-        let c = js(&st, "POST", "/v1/modules?verb=:list&lang=text/javascript&kind=function&exec=public", &ops, SRC_A).await;
+        let c = js(&st, "POST", "/act/modules?verb=:list&lang=text/javascript&kind=function&exec=public", &ops, SRC_A)
+            .await;
         assert_eq!(c.status, StatusCode::CREATED, "[{n}] setup v1: {}", c.text);
-        let c = js(&st, "PUT", "/v1/:list/code", &ops, SRC_B).await;
+        let c = js(&st, "PUT", "/act/:list/code", &ops, SRC_B).await;
         assert!(c.status.is_success(), "[{n}] control: operator PUT :code: {} {}", c.status, c.text);
-        let h = call(&st, "GET", "/v1/:list/history", Some(&ops), None).await;
+        let h = call(&st, "GET", "/act/:list/history", Some(&ops), None).await;
         let entry = h.json["history"][0].clone();
         assert!(entry["sha256"].is_string(), "[{n}] setup: the superseded version is in the history: {}", h.text);
         let mut rb = json!({"sha256": entry["sha256"]});
@@ -189,19 +216,41 @@ async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at
         let before_props = format!("{:?}", st.exec.verb_props(":list"));
 
         let dt = ops_delegated_write_token(&st).await;
-        let r = js(&st, "PUT", "/v1/:list/code", &dt, SRC_EVIL).await;
+        let r = js(&st, "PUT", "/act/:list/code", &dt, SRC_EVIL).await;
         refused(&r, &format!("[{n}] delegated PUT :list/code"));
-        let r = jsn(&st, "POST", "/v1/:list/rollback", &dt, &rb.to_string()).await;
+        let r = jsn(&st, "POST", "/act/:list/rollback", &dt, &rb.to_string()).await;
         refused(&r, &format!("[{n}] delegated POST :list/rollback"));
-        let r = jsn(&st, "PUT", "/v1/:list/props", &dt, r#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#).await;
+        let r = jsn(
+            &st,
+            "PUT",
+            "/act/:list/props",
+            &dt,
+            r#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#,
+        )
+        .await;
         refused(&r, &format!("[{n}] delegated PUT :list/props"));
-        assert_eq!(st.exec.verb_source(":list").expect("source").0, before_src, "[{n}] a refused delegated request changed the code");
-        assert_eq!(format!("{:?}", st.exec.verb_props(":list")), before_props, "[{n}] a refused delegated request changed the props");
+        assert_eq!(
+            st.exec.verb_source(":list").expect("source").0,
+            before_src,
+            "[{n}] a refused delegated request changed the code"
+        );
+        assert_eq!(
+            format!("{:?}", st.exec.verb_props(":list")),
+            before_props,
+            "[{n}] a refused delegated request changed the props"
+        );
 
         // The operator's own bearer is unaffected.
-        let r = jsn(&st, "POST", "/v1/:list/rollback", &ops, &rb.to_string()).await;
+        let r = jsn(&st, "POST", "/act/:list/rollback", &ops, &rb.to_string()).await;
         assert!(r.status.is_success(), "[{n}] control: operator rollback: {} {}", r.status, r.text);
-        let r = jsn(&st, "PUT", "/v1/:list/props", &ops, r#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#).await;
+        let r = jsn(
+            &st,
+            "PUT",
+            "/act/:list/props",
+            &ops,
+            r#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#,
+        )
+        .await;
         assert!(r.status.is_success(), "[{n}] control: operator root props: {} {}", r.status, r.text);
     }
 }
@@ -210,12 +259,11 @@ async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at
 /// gate, so it is the operator privilege alone. The verb is owned by carol, so the
 /// delegated token (subject ops) has no ordinary right to it; the operator's own bearer
 /// removes it (control), the delegated one does not.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
     if !have_runner() {
         return;
     }
-    for b in backends() {
+    for b in backends_own_db().await {
         let n = b.name;
         let st = op_state(b.store.clone());
         for route in [":set", ":create"] {
@@ -254,7 +302,7 @@ async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
             assert!(st.exec.verb_policy(route).is_some(), "[{n}] the plant is registered");
         }
         let dt = ops_delegated_write_token(&st).await;
-        let r = call(&st, "DELETE", "/v1/:set/code", Some(&dt), None).await;
+        let r = call(&st, "DELETE", "/act/:set/code", Some(&dt), None).await;
         assert!(
             matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
             "[{n}] delegated root DELETE: want a refusal, got {}: {}",
@@ -263,7 +311,7 @@ async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
         );
         assert!(st.exec.verb_policy(":set").is_some(), "[{n}] the delegated DELETE removed a root verb");
         // Control: the operator's own bearer removes the other one.
-        let r = call(&st, "DELETE", "/v1/:create/code", Some(&token("ops")), None).await;
+        let r = call(&st, "DELETE", "/act/:create/code", Some(&token("ops")), None).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: operator root DELETE: {}", r.text);
         assert!(st.exec.verb_policy(":create").is_none(), "[{n}] control: the operator's DELETE removed it");
     }
@@ -363,7 +411,14 @@ pub(crate) fn trusted_x_user() -> crate::auth::TrustedHeaders {
     crate::auth::TrustedHeaders { subject_header: Some("X-Forwarded-User".into()), ..Default::default() }
 }
 
-pub(crate) async fn stock(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, hs: &[(&str, &str)], body: Option<Value>) -> Resp {
+pub(crate) async fn stock(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    hs: &[(&str, &str)],
+    body: Option<Value>,
+) -> Resp {
     let (ct, body) = match body {
         Some(v) => (Some("application/json"), v.to_string()),
         None => (None, String::new()),
@@ -371,7 +426,7 @@ pub(crate) async fn stock(st: &Arc<AppState>, method: &str, uri: &str, tok: Opti
     rq(crate::build_router(st.clone(), Vec::new()), method, uri, tok, hs, ct, &body).await
 }
 
-/// `true` when the grants API is mounted (delegation live): the `GET /v1/tokens/grants`
+/// `true` when the grants API is mounted (delegation live): the `GET /act/tokens/grants`
 /// probe only exists then.
 pub(crate) fn grants_mounted(st: &Arc<AppState>) -> bool {
     st.delegation_enabled && st.jwt_secret.is_some()
@@ -382,25 +437,31 @@ pub(crate) fn grants_mounted(st: &Arc<AppState>) -> bool {
 pub(crate) async fn assert_probe_refused(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str, &str)], what: &str) {
     let obj = uniq("probe");
     if grants_mounted(st) {
-        let g = stock(st, "GET", "/v1/tokens/grants", tok, hs, None).await;
-        assert_eq!(g.status, StatusCode::UNAUTHORIZED, "{what}: GET /v1/tokens/grants: {}", g.text);
+        let g = stock(st, "GET", "/act/tokens/grants", tok, hs, None).await;
+        assert_eq!(g.status, StatusCode::UNAUTHORIZED, "{what}: GET /act/tokens/grants: {}", g.text);
     }
-    let p = stock(st, "PUT", &format!("/v1/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
+    let p = stock(st, "PUT", &format!("/act/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
     assert_eq!(p.status, StatusCode::UNAUTHORIZED, "{what}: PUT: {}", p.text);
-    let f = stock(st, "GET", &format!("/v1/{obj}?meta=provenance"), tok, hs, None).await;
+    let f = stock(st, "GET", &format!("/act/{obj}?meta=provenance"), tok, hs, None).await;
     assert_eq!(f.status, StatusCode::UNAUTHORIZED, "{what}: GET ?meta=provenance: {}", f.text);
 }
 
 /// The control: the same requests as an ordinary subject all succeed.
-pub(crate) async fn assert_probe_served(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str, &str)], subject: &str, what: &str) {
+pub(crate) async fn assert_probe_served(
+    st: &Arc<AppState>,
+    tok: Option<&str>,
+    hs: &[(&str, &str)],
+    subject: &str,
+    what: &str,
+) {
     let obj = uniq("probe");
     if grants_mounted(st) {
-        let g = stock(st, "GET", "/v1/tokens/grants", tok, hs, None).await;
-        assert_eq!(g.status, StatusCode::OK, "{what}: GET /v1/tokens/grants: {}", g.text);
+        let g = stock(st, "GET", "/act/tokens/grants", tok, hs, None).await;
+        assert_eq!(g.status, StatusCode::OK, "{what}: GET /act/tokens/grants: {}", g.text);
     }
-    let p = stock(st, "PUT", &format!("/v1/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
+    let p = stock(st, "PUT", &format!("/act/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
     assert_eq!(p.status, StatusCode::CREATED, "{what}: PUT: {}", p.text);
-    let f = stock(st, "GET", &format!("/v1/{obj}?meta=provenance"), tok, hs, None).await;
+    let f = stock(st, "GET", &format!("/act/{obj}?meta=provenance"), tok, hs, None).await;
     assert_eq!(f.status, StatusCode::OK, "{what}: provenance: {}", f.text);
     assert_eq!(f.json["created"]["subject"], json!(subject), "{what}: {}", f.text);
 }
@@ -408,7 +469,6 @@ pub(crate) async fn assert_probe_served(st: &Arc<AppState>, tok: Option<&str>, h
 /// HS256: a bearer with `sub: "anonymous"` is `401` and has no effect; alice is the
 /// control. The refusal body is byte-identical to the forged-signature `401` and does
 /// not say why (no oracle for the reservation).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle() {
     for b in backends() {
         let n = b.name;
@@ -418,10 +478,13 @@ async fn sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle() {
         assert_probe_refused(&st, Some(&token("anonymous")), &[], &format!("[{n}] hs256")).await;
 
         let now = crate::store::now_unix();
-        let forged = crate::auth::mint_hs256(&json!({"sub": "alice", "exp": now + 600}), b"not-the-host-secret-0123456789abcdef");
-        let ordinary = stock(&st, "GET", "/v1/tokens/grants", Some(&forged), &[], None).await;
+        let forged = crate::auth::mint_hs256(
+            &json!({"sub": "alice", "exp": now + 600}),
+            b"not-the-host-secret-0123456789abcdef",
+        );
+        let ordinary = stock(&st, "GET", "/act/tokens/grants", Some(&forged), &[], None).await;
         assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] control: {}", ordinary.text);
-        let r = stock(&st, "GET", "/v1/tokens/grants", Some(&token("anonymous")), &[], None).await;
+        let r = stock(&st, "GET", "/act/tokens/grants", Some(&token("anonymous")), &[], None).await;
         assert_eq!(r.text, ordinary.text, "[{n}] the refusal differs from the forged-signature 401");
         assert_eq!(r.json["restact_code"], json!("unauthorized"), "[{n}] {}", r.text);
         let low = r.text.to_lowercase();
@@ -433,7 +496,6 @@ async fn sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle() {
 
 /// The reservation is the exact, case-sensitive string `anonymous`, compared as the
 /// credential carries it: other subjects (including near-misses) stay ordinary.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_only_the_exact_subject_is_reserved() {
     for b in backends() {
         let n = b.name;
@@ -446,41 +508,50 @@ async fn sp276_only_the_exact_subject_is_reserved() {
 
 /// Unlike `client:`, the reservation does not depend on delegation being live: with
 /// `RESTACT_DELEGATION=off` and with no JWT secret (trusted header only) it still holds.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_the_reservation_holds_without_delegation() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { off: true, trusted: trusted_x_user(), ..Cfg::default() });
         assert_probe_served(&st, Some(&token("alice")), &[], "alice", &format!("[{n}] control (delegation off)")).await;
         assert_probe_refused(&st, Some(&token("anonymous")), &[], &format!("[{n}] hs256, delegation off")).await;
-        assert_probe_refused(&st, None, &[("X-Forwarded-User", "anonymous")], &format!("[{n}] header, delegation off")).await;
+        assert_probe_refused(&st, None, &[("X-Forwarded-User", "anonymous")], &format!("[{n}] header, delegation off"))
+            .await;
 
         let st = build(b.store.clone(), Cfg { no_secret: true, trusted: trusted_x_user(), ..Cfg::default() });
-        assert_probe_served(&st, None, &[("X-Forwarded-User", "alice")], "alice", &format!("[{n}] control (no secret)")).await;
-        assert_probe_refused(&st, None, &[("X-Forwarded-User", "anonymous")], &format!("[{n}] header, no secret")).await;
+        assert_probe_served(
+            &st,
+            None,
+            &[("X-Forwarded-User", "alice")],
+            "alice",
+            &format!("[{n}] control (no secret)"),
+        )
+        .await;
+        assert_probe_refused(&st, None, &[("X-Forwarded-User", "anonymous")], &format!("[{n}] header, no secret"))
+            .await;
     }
 }
 
 /// The path-scoped sub-token (an HS256 bearer whose `aud` is the sub-token audience) is
 /// an ordinary credential too.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_sub_token_with_anonymous_subject_is_refused() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg::default());
         let now = crate::store::now_unix();
         let mk = |sub: &str| {
-            crate::auth::mint_hs256(&json!({"sub": sub, "aud": crate::auth::SUBTOKEN_AUD, "prefix": "sp276/", "exp": now + 600}), SECRET)
+            crate::auth::mint_hs256(
+                &json!({"sub": sub, "aud": crate::auth::SUBTOKEN_AUD, "prefix": "sp276/", "exp": now + 600}),
+                SECRET,
+            )
         };
-        let ok = stock(&st, "GET", "/v1/sp276/x", Some(&mk("alice")), &[], None).await;
+        let ok = stock(&st, "GET", "/act/sp276/x", Some(&mk("alice")), &[], None).await;
         assert_ne!(ok.status, StatusCode::UNAUTHORIZED, "[{n}] control: {}", ok.text);
-        let r = stock(&st, "GET", "/v1/sp276/x", Some(&mk("anonymous")), &[], None).await;
+        let r = stock(&st, "GET", "/act/sp276/x", Some(&mk("anonymous")), &[], None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
     }
 }
 
 /// The trusted forwarded-identity header (value trimmed, as for `client:`).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_trusted_header_anonymous_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -489,17 +560,21 @@ async fn sp276_trusted_header_anonymous_subject_is_refused() {
         for v in ["anonymous", "  anonymous  "] {
             assert_probe_refused(&st, None, &[("X-Forwarded-User", v)], &format!("[{n}] header {v:?}")).await;
         }
-        let r = stock(&st, "GET", "/v1/tokens/grants", None, &[("X-Forwarded-User", "anonymous")], None).await;
-        assert!(!r.text.to_lowercase().contains("bearer"), "[{n}] the trusted-header refusal mentions a bearer: {}", r.text);
+        let r = stock(&st, "GET", "/act/tokens/grants", None, &[("X-Forwarded-User", "anonymous")], None).await;
+        assert!(
+            !r.text.to_lowercase().contains("bearer"),
+            "[{n}] the trusted-header refusal mentions a bearer: {}",
+            r.text
+        );
         // Near-miss stays ordinary.
-        assert_probe_served(&st, None, &[("X-Forwarded-User", "Anonymous")], "Anonymous", &format!("[{n}] near-miss")).await;
+        assert_probe_served(&st, None, &[("X-Forwarded-User", "Anonymous")], "Anonymous", &format!("[{n}] near-miss"))
+            .await;
     }
 }
 
 /// An OIDC-verified token whose subject claim is `anonymous`; the control is a token
 /// from the same (runtime-minted) key for another subject. The refusal body equals the
 /// invalid-token 401.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_oidc_anonymous_subject_is_refused() {
     let key = OidcKey::generate();
     let (alice, anon) = (key.token("alice@example.com"), key.token("anonymous"));
@@ -511,15 +586,14 @@ async fn sp276_oidc_anonymous_subject_is_refused() {
         let mut damaged = alice.clone();
         let last = damaged.pop().unwrap();
         damaged.push(if last == 'A' { 'B' } else { 'A' });
-        let ordinary = stock(&st, "GET", "/v1/tokens/grants", Some(&damaged), &[], None).await;
+        let ordinary = stock(&st, "GET", "/act/tokens/grants", Some(&damaged), &[], None).await;
         assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] oidc control: {}", ordinary.text);
-        let r = stock(&st, "GET", "/v1/tokens/grants", Some(&anon), &[], None).await;
+        let r = stock(&st, "GET", "/act/tokens/grants", Some(&anon), &[], None).await;
         assert_eq!(r.text, ordinary.text, "[{n}] oidc refusal body differs from the invalid-token 401");
     }
 }
 
-/// The remote MCP facet runs the same identity chain per tool call.
-#[tokio::test(flavor = "multi_thread")]
+/// The remote MCP facet runs the same identity chain.
 async fn sp276_mcp_facet_anonymous_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -538,24 +612,25 @@ async fn sp276_mcp_facet_anonymous_subject_is_refused() {
                     .body(Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_verbs", "arguments": {}}}).to_string()))
                     .unwrap();
                 let resp = crate::build_router(st, Vec::new()).oneshot(r).await.expect("response");
+                let (status, headers) = (resp.status(), resp.headers().clone());
                 let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                (text, json)
+                (status, headers, text, json)
             }
         };
-        let (t, c) = mcp(token("alice")).await;
+        let (_, _, t, c) = mcp(token("alice")).await;
         assert_eq!(c["result"]["isError"], json!(false), "[{n}] control: {t}");
-        let (t, r) = mcp(token("anonymous")).await;
-        assert_eq!(r["result"]["isError"], json!(true), "[{n}] {t}");
-        assert_eq!(r["result"]["structuredContent"]["restact_code"], json!("unauthorized"), "[{n}] {t}");
+        let (s, h, t, r) = mcp(token("anonymous")).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "[{n}] {t}");
+        assert!(h.contains_key(header::WWW_AUTHENTICATE), "[{n}] {h:?}");
+        assert_eq!(r["restact_code"], json!("unauthorized"), "[{n}] {t}");
     }
 }
 
 /// The exchange's `actor_token` is verified through the same chain, so an `anonymous`
 /// bearer cannot prove a principal actor. (If a grant naming `anonymous` as actor is
 /// itself refused at creation, that is a refusal too and the exchange is never reached.)
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_exchange_actor_token_with_anonymous_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -567,18 +642,29 @@ async fn sp276_exchange_actor_token_with_anonymous_subject_is_refused() {
         let ok = xchg(&st, g["id"].as_str().expect("id"), &token(&bob), ACCESS_TYPE).await;
         assert_eq!(ok.status, StatusCode::OK, "[{n}] control exchange: {}", ok.text);
 
-        let g = call(&st, "POST", "/v1/tokens/grants", Some(&alice), Some(json!({"actor": "anonymous", "read_only": true}))).await;
+        let g = call(
+            &st,
+            "POST",
+            "/act/tokens/grants",
+            Some(&alice),
+            Some(json!({"actor": "anonymous", "read_only": true})),
+        )
+        .await;
         assert_eq!(g.status, StatusCode::CREATED, "[{n}] grant creation: {}", g.text);
         let gid = g.json["id"].as_str().expect("id");
         let r = xchg(&st, gid, &token("anonymous"), ACCESS_TYPE).await;
-        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] an anonymous bearer proved a principal actor: {}", r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "[{n}] an anonymous bearer proved a principal actor: {}",
+            r.text
+        );
     }
 }
 
 /// A grant whose SUBJECT is `anonymous`, stored directly (the API would not mint one),
 /// exchanged by its actor: the delegated request is `401`, byte-identical to a delegated
 /// token whose grant is gone, and an ownerless object is unchanged.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_delegated_token_with_anonymous_grant_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -595,13 +681,13 @@ async fn sp276_delegated_token_with_anonymous_grant_subject_is_refused() {
         let mut m = std::collections::BTreeMap::new();
         m.insert("k".to_string(), serde_json::Value::from("legacy".to_string()));
         st.store.put_attrs(&obj, &m).expect("seed ownerless");
-        let put = stock(&st, "PUT", &format!("/v1/{obj}"), Some(&tok), &[], Some(json!({"k": "taken"}))).await;
+        let put = stock(&st, "PUT", &format!("/act/{obj}"), Some(&tok), &[], Some(json!({"k": "taken"}))).await;
         assert_eq!(put.status, StatusCode::UNAUTHORIZED, "[{n}] {}", put.text);
         assert_eq!(st.store.get_attrs(&obj).expect("attrs"), m, "[{n}] the ownerless object changed");
 
         // Same body as an invalid delegation: the grant removed.
         b.store.delete_grant(&g.id).expect("delete grant");
-        let gone = stock(&st, "PUT", &format!("/v1/{obj}"), Some(&tok), &[], Some(json!({"k": "taken"}))).await;
+        let gone = stock(&st, "PUT", &format!("/act/{obj}"), Some(&tok), &[], Some(json!({"k": "taken"}))).await;
         assert_eq!(gone.status, StatusCode::UNAUTHORIZED, "[{n}]");
         assert_eq!(put.text, gone.text, "[{n}] refusal differs from an invalid delegation");
     }
@@ -610,7 +696,6 @@ async fn sp276_delegated_token_with_anonymous_grant_subject_is_refused() {
 /// Fails closed outside the router task-local too: `authenticate_request_inner` refuses
 /// an `anonymous` bearer whether the router recognises delegation or not (the `client:`
 /// reservation is conditional on that; this one is not).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_reservation_is_unconditional_inside_and_outside_the_task_local() {
     use axum::http::HeaderMap;
     for b in backends() {
@@ -625,28 +710,40 @@ async fn sp276_reservation_is_unconditional_inside_and_outside_the_task_local() 
         let outside = crate::authenticate_request_inner(&st, &hdr("anonymous")).await;
         assert!(outside.is_err(), "[{n}] authenticated outside the task-local");
         for rec in [false, true] {
-            let r = crate::with_delegation_recognised(rec, crate::authenticate_request_inner(&st, &hdr("anonymous"))).await;
-            assert_eq!(r.err().map(|r| r.status()), Some(StatusCode::UNAUTHORIZED), "[{n}] delegation_recognised={rec}");
+            let r =
+                crate::with_delegation_recognised(rec, crate::authenticate_request_inner(&st, &hdr("anonymous"))).await;
+            assert_eq!(
+                r.err().map(|r| r.status()),
+                Some(StatusCode::UNAUTHORIZED),
+                "[{n}] delegation_recognised={rec}"
+            );
         }
     }
 }
 
 /// The reservation is a list/predicate, so #325 can add to it: nothing in these tests
 /// requires it to be a single constant, but `client:` must keep behaving as before.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_the_client_prefix_reservation_is_unchanged() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg::default());
         assert_probe_refused(&st, Some(&token("client:abc123")), &[], &format!("[{n}] client: still refused")).await;
         let off = build(b.store.clone(), Cfg { off: true, ..Cfg::default() });
-        let p = stock(&off, "PUT", &format!("/v1/{}", uniq("probe")), Some(&token("client:abc123")), &[], Some(json!({"k": "v"}))).await;
+        let p = stock(
+            &off,
+            "PUT",
+            &format!("/act/{}", uniq("probe")),
+            Some(&token("client:abc123")),
+            &[],
+            Some(json!({"k": "v"})),
+        )
+        .await;
         assert_eq!(p.status, StatusCode::CREATED, "[{n}] client: stays ordinary when delegation is off: {}", p.text);
     }
 }
 
 // =========================================================================
-// #275 -- secret_mount_put does not claim a legacy ownerless mount slot
+// #275 -- secret_seal does not claim a legacy ownerless mount slot
 // =========================================================================
 
 const MOUNT_PATTERN: &str = "ws/{ws}/secrets/{name}";
@@ -708,7 +805,6 @@ const PUBLIC_WRITE: &str = r#"{"read":["public"],"write":["public"],"delete":["o
 /// writer must not record the writer as owner (it is a rotation of an existing object,
 /// not a birth). Control: the same write on an OWNED slot leaves the owner alone (so a
 /// red run is the claim and not a broken harness).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot() {
     for b in backends() {
         let n = b.name;
@@ -720,13 +816,18 @@ async fn sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot() {
         seed(&st, &legacy, None, Some(PUBLIC_WRITE));
         assert_eq!(owner_of(&st, &legacy), None, "[{n}] the fixture is ownerless");
 
-        let r = call(&st, "PUT", &format!("/v1/{owned}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: a policy-admitted rotation of an owned slot: {}", r.text);
+        let (status, text) = seal(&st, Some(&token("carol")), &owned, "s3cret").await;
+        assert!(status.is_success(), "[{n}] control: a policy-admitted rotation of an owned slot: {}", text);
         assert_eq!(owner_of(&st, &owned).as_deref(), Some("alice"), "[{n}] control: the owner is unchanged");
 
-        let r = call(&st, "PUT", &format!("/v1/{legacy}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
-        assert!(!r.status.is_server_error(), "[{n}] {}: {}", r.status, r.text);
-        assert_eq!(owner_of(&st, &legacy), None, "[{n}] carol's value write claimed the ownerless slot (status {})", r.status);
+        let (status, text) = seal(&st, Some(&token("carol")), &legacy, "s3cret").await;
+        assert!(!status.is_server_error(), "[{n}] {status}: {text}");
+        assert_eq!(
+            owner_of(&st, &legacy),
+            None,
+            "[{n}] carol's value write claimed the ownerless slot (status {})",
+            status
+        );
     }
 }
 
@@ -734,7 +835,6 @@ async fn sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot() {
 /// `$policy`. The write may be admitted or refused, but it must never record the
 /// writer as the owner. (Expected fail-closed result: refused, because the owner-only
 /// restamp of a policy-less slot belongs to the slot's own owner and it has none.)
-#[tokio::test(flavor = "multi_thread")]
 async fn sp275_a_policy_less_ownerless_slot_is_not_claimed_either() {
     for b in backends() {
         let n = b.name;
@@ -742,25 +842,69 @@ async fn sp275_a_policy_less_ownerless_slot_is_not_claimed_either() {
         let ws = uniq("w");
         // carol owns a governing anchor, so her fill passes the write gates and reaches
         // the rule-2 owner check, which refuses (the slot has no owner to satisfy it).
-        seed(&st, &format!("ws/{ws}"), Some("carol"), Some(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":true}"#));
+        seed(
+            &st,
+            &format!("ws/{ws}"),
+            Some("carol"),
+            Some(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":true}"#),
+        );
         let legacy = format!("ws/{ws}/secrets/bare");
         seed(&st, &legacy, None, None);
-        let r = call(&st, "PUT", &format!("/v1/{legacy}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] {}", r.text);
-        assert!(r.text.contains("delete and recreate"), "[{n}] the refusal names the fix: {}", r.text);
-        assert_eq!(owner_of(&st, &legacy), None, "[{n}] carol claimed a policy-less ownerless slot (status {})", r.status);
+        let (status, text) = seal(&st, Some(&token("carol")), &legacy, "s3cret").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "[{n}] {}", text);
+        assert!(text.contains("delete and recreate"), "[{n}] the refusal names the fix: {}", text);
+        assert_eq!(
+            owner_of(&st, &legacy),
+            None,
+            "[{n}] carol claimed a policy-less ownerless slot (status {})",
+            status
+        );
     }
 }
 
 /// A true birth still records its creator as the owner (the fix must not break creation).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp275_a_fresh_slot_is_still_born_owned() {
     for b in backends() {
         let n = b.name;
         let st = secrets_state(b.store.clone());
         let fresh = format!("ws/{}/secrets/fresh", uniq("w"));
-        let r = call(&st, "PUT", &format!("/v1/{fresh}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        let (status, text) = seal(&st, Some(&token("carol")), &fresh, "s3cret").await;
+        assert!(status.is_success(), "[{n}] {status}: {text}");
         assert_eq!(owner_of(&st, &fresh).as_deref(), Some("carol"), "[{n}] a fresh slot records its creator");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sp285_delegated_operator_root_scope_refusals() {
+    crate::tests::test_support::run_async_cases!(
+        sp285_a_delegated_operator_cannot_deploy_at_root_scope,
+        sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at_root_scope,
+        sp285_a_delegated_operator_cannot_delete_a_root_verb,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sp276_anonymous_subject_reservation_across_all_carriers() {
+    crate::tests::test_support::run_async_cases!(
+        sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle,
+        sp276_only_the_exact_subject_is_reserved,
+        sp276_the_reservation_holds_without_delegation,
+        sp276_sub_token_with_anonymous_subject_is_refused,
+        sp276_trusted_header_anonymous_subject_is_refused,
+        sp276_oidc_anonymous_subject_is_refused,
+        sp276_mcp_facet_anonymous_subject_is_refused,
+        sp276_exchange_actor_token_with_anonymous_subject_is_refused,
+        sp276_delegated_token_with_anonymous_grant_subject_is_refused,
+        sp276_reservation_is_unconditional_inside_and_outside_the_task_local,
+        sp276_the_client_prefix_reservation_is_unchanged,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sp275_mediated_value_write_ownerless_and_fresh_slot_cases() {
+    crate::tests::test_support::run_async_cases!(
+        sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot,
+        sp275_a_policy_less_ownerless_slot_is_not_claimed_either,
+        sp275_a_fresh_slot_is_still_born_owned,
+    );
 }

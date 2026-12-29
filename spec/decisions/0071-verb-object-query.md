@@ -3,7 +3,7 @@ status: accepted
 summary: >-
   Verbs get object.query (feature verb-object-query): an ACL-filtered, cursor-paginated page of
   objects under a prefix with order-by, one equality predicate and a host-clamped per-call limit
-  (1000), the primitive GET /v1 uses. Pure read, committed state only. Its cursor and the GET /v1
+  (1000), the primitive GET /act uses. Pure read, committed state only. Its cursor and the GET /act
   pageToken are AEAD-sealed under a store-held key, bound to query and subject (restact#291).
   Wall-clock bounded.
 ---
@@ -37,12 +37,12 @@ layers the security model over it: candidates are addressability-checked and dro
 principal cannot read them, the predicate is applied to the **readable** map (so a denied property
 is no information-leak oracle), the batch is over-fetched so ACL drops never silently truncate a
 page, and a candidate-scan cap bounds the work with a continuation cursor. It is reachable from the
-HTTP plane (`GET /v1`, `object_list.rs`) and from native verbs
+HTTP plane (`GET /act`, `object_list.rs`) and from native verbs
 ([ADR-0052](0052-native-verbs-and-embedding-api.md)'s `NativeCtx::query`). What is missing is only
 the **uploaded**-verb reach: the ask is exposure, not construction.
 
 One naming hazard is load-bearing. The token `object-query` already exists: the HTTP plane's
-`filter=`/`read_mask=` grammar on `GET /v1`
+`filter=`/`read_mask=` grammar on `GET /act`
 ([ADR-0038](0038-object-collection-query.md)), advertised unconditionally. It cannot be reused for
 the verb tier, since a client gating on it would see it on hosts with no verb binding.
 
@@ -73,7 +73,8 @@ Semantics are exactly `query_objects`', with three explicit properties:
 - **ACL parity, neither attenuation nor widening.** Each row is filtered by the gate `get-at`
   applies: the whole-object `$policy` read (including ADR-0062's inherited anchors) and the
   per-property ACL, resolved against the runs-as-caller. `properties` is the readable map, exactly
-  what N `get-at` calls would have returned; the predicate runs after the ACL. The binding is an
+  what N `get-at` calls would have returned; the predicate runs after the ACL. An object whose policy has a
+  `list` is left out for a principal it does not admit ([ADR-0228](0228-a-separate-list-permission.md)). The binding is an
   **accelerator over reads the caller could already make**.
 - **A pure read.** Unlike `set-at`/`set-at-if`, `query` is not refused for `function` verbs; view
   verbs are functions and are the point.
@@ -123,10 +124,11 @@ runtime toggle because the per-verb `object` grant already gates the capability.
 
   A page crosses as `{ objects: [{ path, properties: {...}, orderValue }], cursor: {orderValue,
   path} | null }`, with `cursor` explicitly `null` at exhaustion so a page round-trips through
-  `JSON.stringify`. The cursor is opaque and sealed (see the amendment below): a verb threads back
+  `JSON.stringify`. The cursor is opaque and sealed ([below](#sealed-continuation-tokens-restact291)): a verb threads back
   the object it was handed, and one the host did not issue fails the invocation with `invalid-input`.
 - **Rust guest SDK** `restact_sdk::object::query(...)` plus `QueryPage`/`QueryObject`/`QueryCursor`.
-- **Python (monty) runner**: no `query` bridge (as with `get_bytes` and `set_at_if`).
+- **Python (monty) runner** `obj.query(prefix=..., order_by=..., descending=..., predicate=..., limit=...,
+  cursor=...)`, returning a page with `.objects` and `.cursor`.
 
 ### Usage guidance (non-normative)
 
@@ -151,9 +153,9 @@ performance capability.
   predicate, no ranges, no boolean composition, no numeric or collation-aware ordering). A verb that
   ignores the cursor sees at most 1000 rows, intentionally.
 - Coverage: `scripts/query-test.sh` (both backends, including ACL parity and no-oracle predicate
-  checks under HS256 auth) and the unit tests `verb_query_clamps_the_per_call_limit`,
+  checks under HS256 auth) and the unit cases `verb_query_clamps_the_per_call_limit`,
   `verb_query_acl_filters_for_a_non_owner_caller` and `verb_query_predicate_and_cursor_paginate` in
-  `wasm_exec/data.rs`. There is no conformance item: exercising the binding requires deploying a
+  `wasm_exec/data.rs`, run by `verb_query_acl_filters_cases` (and `set_at_if_retry_cases` for the retry cases). There is no conformance item: exercising the binding requires deploying a
   verb, and the suite cannot assume a scripting tier.
 
 ## Alternatives considered
@@ -173,36 +175,35 @@ performance capability.
 
 ## Channel reach
 
-Uploaded verbs in the JS tier and the Rust SDK; native verbs and the HTTP plane already had the
-primitive. Not the Python tier.
+Uploaded verbs in both script tiers and the Rust SDK, native verbs and the HTTP plane.
 
 ## Residual risk
 
 For rows, none beyond ACL parity with `get-at`: the binding reads only what the caller could
-already read. For the continuation cursor, see the amendment's residual risk.
+already read. For the continuation cursor, see the residual risk of sealed tokens.
 
-## Amendment (2026-10-19, restact#291): sealed continuation tokens
+## Sealed continuation tokens (restact#291)
 
 ### Context
 
 The query core (`ExecCtx::query_objects_capped`) emits a continuation position in two cases. After
 a full page it is the last row returned. When the per-request candidate-scan cap
 (`MAX_QUERY_SCAN`, 10 000) stops the scan, it is the last row *examined*, recorded before the ACL
-check, so it can be a row the caller cannot read. Both planes handed that position back verbatim:
-`object.query` as `query-cursor { order-value, path }`, `GET /v1` as a bare-path `nextPageToken`
-(restact#380). Paging a prefix full of unreadable objects disclosed one denied path, and its order
-value, per 10 000 rows scanned. The cursor also accepted any position a caller made up, which the
+check, so it can be a row the caller cannot read. Handed back verbatim (`query-cursor { order-value,
+path }` for `object.query`, a bare-path `nextPageToken` for `GET /act`, restact#380), that position would
+disclose, when paging a prefix full of unreadable objects, one denied path and its order value per
+10 000 rows scanned, and would accept any position a caller made up, which the
 draft already forbids clients to rely on (§Collections: a client MUST NOT construct or mutate a
 `pageToken`).
 
-Ruling: seal both with authenticated encryption under a key the host generates at first boot and
-keeps in the shared store; refuse a token the server did not issue with `invalid-input`; keep
-`query-cursor` as declared, so the only `wit/` change is its doc comment; no draft change.
+Both are sealed with authenticated encryption under a key the host generates at first boot and
+keeps in the shared store; a token the server did not issue is refused with `invalid-input`;
+`query-cursor` keeps its declaration, so the only `wit/` change is its doc comment; no draft change.
 
 ### Decisions
 
 **A1. One sealing layer, in the executor core.** Every consumer of the shared query takes and
-returns sealed tokens only: `GET /v1` and the host MCP facet's `list_objects` (both through
+returns sealed tokens only: `GET /act` and the host MCP facet's `list_objects` (both through
 `list_objects_op`), `object.query`, `NativeCtx::query`, and the embedding API's
 `Executor::query_objects`. The raw `(order_value, path)` position (`store::Cursor`) stays below the
 executor, where the stores need it, and leaves the crate-root re-export. The ACL loop is untouched.
@@ -210,33 +211,46 @@ executor, where the stores need it, and leaves the crate-root re-export. The ACL
 **A2. Primitive and format.** ChaCha20-Poly1305 (RFC 8439) from `ring` 0.17, taken as a direct
 dependency; `ring` is already compiled into every host build through `ureq` and `rustls`, so the
 dependency tree does not grow. A token is base64url without padding (URL-safe as issued) of
-`version 0x01 ‖ nonce(12) ‖ ciphertext ‖ tag(16)`, with a fresh random 96-bit nonce per token. The
-plaintext is `u32be(len(order_value)) ‖ order_value ‖ u32be(len(path)) ‖ path`, zero-padded to a
-multiple of 64 bytes. Under path order (effective `order_by` none) the order value is the path, so
+`version ‖ nonce(12) ‖ ciphertext ‖ tag(16)`, with a fresh random 96-bit nonce per token. New tokens
+carry version `0x02`, whose plaintext is `rank(1) ‖ u32be(len(order_value)) ‖ order_value ‖
+u32be(len(path)) ‖ path` (the one-byte type rank, 1 to 5, is ADR-0136 D4's), zero-padded to a multiple
+of 64 bytes. Tokens of pages that end at a cap carry version `0x03` (B3). Version `0x01`, the same
+plaintext without the rank, still opens (rank 1, a string order value). Under path order (effective `order_by` none) the order value is the path, so
 that field is left empty and opening restores it from the path; a non-empty one there is refused.
 The stored 32 bytes are the AEAD key, with no derivation step.
 
-Superseded in part by ADR-0135 D4: new tokens carry version `0x02`, whose plaintext prepends a one-byte type rank (1 to 5) before `u32be(len(order_value))`; the layout above is the `0x01` format, which still opens (rank 1, a string order value).
-
 **A3. What a token is bound to.** The AEAD's associated data is
 `"restact-page-token" ‖ version ‖ plane ‖ lp(prefix) ‖ opt(order_by) ‖ u8(descending) ‖
-opt(lp(key) ‖ lp(value)) ‖ opt(subject)`, where `lp` is a u32be length prefix and `opt` is `0x00`
-for none or `0x01` then the `lp` value.
+opt(lp(key) ‖ lp(value)) ‖ opt(subject) ‖ [0x01 when the ordering places rows per caller]`, where `lp` is a
+u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
 
-- `plane` is `0x01` for the listing (`GET /v1`, the MCP facet, `Executor::query_objects`) and
+- `plane` is `0x01` for the listing (`GET /act`, the MCP facet, `Executor::query_objects`) and
   `0x02` for the verb query (`object.query`, `NativeCtx::query`).
-- `order_by` is the *effective* ordering, after restact#261's fallback to path order, so a cursor
-  minted under property order is never resumed under path order. The listing's is always none.
-  A column orders a page only if the row filter could show it to this caller on every declaration
-  of that name: instance scope and a read ACL that statically admits the caller. Otherwise (a
-  `shared`-scope declaration, or a read ACL that needs the row or does not admit the caller) the
-  column is ignored: path order, and each row's order value is its path.
+- `order_by` is the *effective* ordering. A column orders a page by its stored values only if the row
+  filter could show it to this caller on every declaration of that name: instance scope and a read ACL
+  that statically admits the caller. The listing's is always none.
+  Otherwise (a `shared`-scope declaration, or a read ACL that needs the row or does not admit the
+  caller, or a secrets-mount `value`) each row is placed by what this caller may read on it, on Mem and
+  Fs: a row whose value the caller may read orders on its stored value (not an inherited one); any other
+  row orders as one where the column is absent, with the order value `text("")`. Rows with equal keys
+  order by path, and `descending` reverses the whole order, the path tie-break included. A hidden
+  row's place and order value depend on its path alone. Such an ordering is bound by the trailing
+  `0x01`, so a token minted under a static order, under path order, or under another caller's
+  placement is refused, and its sealed position is the effective key, never a stored value the caller
+  may not read. The first row of the order can be any row, so the prefix is examined in path order and
+  past the scan or ancestor-read bound the call fails `unsupported-feature` (`501`) rather than ending
+  a page whose cursor would point into an order not yet seen. PostgreSQL places rows the same way,
+  reading the prefix in path order in batches and keeping only the page's window, at most the page's size limit of
+  it (B4).
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
   running as the same owner.
-- Not bound: page size (`pageSize`/`limit` may change between pages, AIP-158), `read_mask`, scopes,
-  roles, groups, and time. There is no expiry. A token grants nothing: it positions a scan whose
+- Not bound: page size (`pageSize`/`limit` may change between pages, AIP-158), `read_mask`, and time.
+  Scopes, roles, groups and claims are bound only on a placed ordering, by a digest of them beside
+  the subject, because two credentials of one subject can read different rows there. A `claim:` matcher
+  can name any claim, so every claim counts except the registered ones a renewal changes (`exp`, `iat`,
+  `nbf`, `jti`, `auth_time`, `nonce`); a renewed token of the same user resumes the cursor. There is no expiry. A token grants nothing: it positions a scan whose
   rows are each re-checked against the presenting caller's current authority. The draft permits
   expiry without requiring it, and a resumable job may keep a cursor in object data between runs.
 
@@ -273,7 +287,7 @@ discovery field or OpenAPI document can reach it, and it is never logged.
 authentication: tampered, truncated, sealed under another key, or bound to another query, plane or
 subject) is one outcome with one message, so the response says nothing about which check failed.
 
-- **Data plane** (`GET /v1`, the MCP facet): `400` problem `invalid-input`, the status the draft
+- **Data plane** (`GET /act`, the MCP facet): `400` problem `invalid-input`, the status the draft
   gives a stale token. An empty `pageToken` still means the first page (AIP-158). A malformed
   `filter` is checked first and stays `400 invalid-filter`.
 - **Verb plane:** `object.query` has no error variant and its declaration stays as is, so a refused
@@ -286,7 +300,7 @@ subject) is one outcome with one message, so the response says nothing about whi
   comes first: without the `object` grant the page is empty whatever cursor is passed.
 - **Native verbs:** `NativeCtx::query` returns the refusal as `InvocationError { code:
   "invalid-input" }`.
-- Order in the core: the reserved-column check (an empty page, as today), then the effective
+- Order in the core: the reserved-column check (an empty page), then the effective
   ordering, then opening the token, then the scan.
 - A sealing failure (the random source failed) is a host error, `500` on either plane, never a raw
   position.
@@ -330,9 +344,9 @@ would only re-open the disclosure.
 ### Consequences
 
 - Clients that already treated the token as opaque are unaffected: restact-mcp, the JS and Rust SDK
-  round trips, the plugins. A client that built a `pageToken` now gets `400`. stackumi's sidecar
-  does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has no
-  `prefix` parameter. stackumi pins restactd by revision, so nothing breaks before it bumps; the
+  round trips, the plugins. A client that built a `pageToken` now gets `400`. A downstream
+  embedder does: it seeks `GET /act` by setting `pageToken` to a path prefix, because the listing has
+  no `prefix` parameter. It pins restactd by revision, so nothing breaks before it bumps; the
   replacement is undecided and tracked downstream.
 - A refused verb cursor is a trap the verb cannot catch (a composing parent can). A verb that keeps
   a cursor across invocations fails until the cursor is cleared if the key is regenerated (a
@@ -344,29 +358,30 @@ would only re-open the disclosure.
   order) seals to 124 characters, and each further 64 bytes adds about 86. No new size bound: the
   URI limit and guest memory already bound what arrives, and opening is linear.
 - Embedding API: `Executor::query_objects`, `WasmtimeExecutor::query_objects` and
-  `NativeCtx::query` take and return `String` tokens and can return a refusal; `Cursor` is no longer
+  `NativeCtx::query` take and return `String` tokens and can return a refusal; `Cursor` is not
   exported.
 - `http_tests::object_listing_paginates` stops pinning `nextPageToken == "a/2"` (that pinned the
   disclosure); the demo `sys:query` takes and returns a `cursor` string and `postgres-test.sh`
   follows.
-- Out of scope: `GET /v1/tokens/grants` pages only the caller's own grants, so its cursor has no
+- Out of scope: `GET /act/tokens/grants` pages only the caller's own grants, so its cursor has no
   ACL boundary to hide.
 - Both executor backends and all three stores share one sealing path; the stores differ only in
   where the 32 bytes live.
 
 ### Channel reach
 
-HTTP API: `GET /v1` (token format, `400`) and verb invocations (`422 invalid-input`). Host MCP
+HTTP API: `GET /act` (token format, `400`) and verb invocations (`422 invalid-input`). Host MCP
 facet: inherited through `list_objects_op`. restact-mcp bridge: forwards the token opaquely,
 unchanged. Plugins: the data-plane cheat-sheet says the token is server-issued and refused when
 built; `restact-embed-host`'s `hostbuilder.md` documents the new signatures. JS tier and Rust SDK:
-unchanged round trip. Python tier: no query bridge.
+unchanged round trip. Python tier: unchanged round trip.
 
 ### Residual risk
 
 - Count: a capped empty page still says "at least 10 000 candidates here that you cannot read".
-- Length: a token discloses, to within 64 bytes, the length of its position's path (path order)
-  or of its order value plus path (property order).
+- Length: the token of a full page discloses, to within 64 bytes, the length of its last returned row's
+  path (path order) or of its order value plus path (property order), all of which the caller has just
+  received. The token of a capped page has a fixed length.
 - Nonces: with random 96-bit nonces the chance of any collision after 2^32 tokens under one key is
   about 2^-33, and every caller sets its own issue rate (each page issues one). A collision gives
   the XOR of the two plaintexts and allows forgery under that nonce; with one of the two positions
@@ -384,7 +399,7 @@ unchanged round trip. Python tier: no query bridge.
 - Sessions of one subject share tokens regardless of scopes; rows are filtered for the session that
   presents the token.
 
-## Amendment (2026-11-17, restactd#1600): the invocation's wall clock
+## The invocation's wall clock (restactd#1600)
 
 A verb's `object.query` checks the invocation's wall-clock deadline before each store batch, the first
 included, and before each row's permission check. The query carries the deadline into the store, and the
@@ -392,10 +407,141 @@ Mem and Fs scans check it before each object read. Once it has passed, the invoc
 (504 at the root), as any overrun does. The call never returns a short page, and a JavaScript or Python verb
 cannot catch the error.
 
-- The accepted overrun is one store read plus one row's ancestor walk (memoised, bounded by path depth) on
-  every backend. On PostgreSQL the read is one batch round trip, which the `LIMIT` bounds.
-- `GET /v1`, the `/mcp` listing and the native `query` capability are unchanged: they pass no deadline.
+- The accepted overrun is one record read plus one row's ancestor walk (memoised, bounded by path depth) on
+  every backend. On PostgreSQL the read is one statement, for a page's keys or for a few records.
+- `GET /act` and the `/mcp` listing pass the request's deadline (B5). The native
+  `query` capability passes none.
 - No knob, feature token, `wit/` or spec change.
+
+## A refused prefix fails the invocation (restactd#2202)
+
+A verb's `object.query` fails the invocation with `invalid-input` (`422` at the root) on every prefix
+`GET /act` refuses: a non-empty prefix that does not end in `/`, or one no object path can begin with (a
+leading `/`, `//`, `.` or `..`, a segment that starts with `@`, U+0000). It replaces the empty page with no
+cursor. The check runs before anything is read, and the error text is the listing's own and never contains
+the prefix. The native `query` capability refuses the same way.
+
+- Deny-by-default still comes first: a verb without the `object` grant (the grant check) gets
+  an empty page whatever the prefix, so a verb without the grant learns nothing from `query`, not even
+  whether a prefix is valid.
+- An isolation worker reports the same `invalid-input` as the in-process executor.
+- No knob or feature token. The only `wit/` change is the doc comment of `query` (comment only); the spec
+  text for the prefix rule is in restact/restact.
+- [ADR-0028](0028-object-collection-listing.md) and [ADR-0140](0140-nul-refused-on-every-write-surface.md)
+  state the same rule.
+
+## Pages bounded by bytes (restactd#2360)
+
+A page of `object.query`, of the native `query` capability and of the object listing is bounded by bytes as well
+as by rows, and the host holds a few records at a time while it builds one. Where a page ends
+depends on the rows the caller receives and on two counts, not on the size of a row it may not read.
+
+**B1. What ends a page.** Rows are examined in the order of the query. A page ends at the first of these:
+
+- it holds `limit` rows and another readable row exists;
+- it holds at least one row, and the next readable row would take it past the page's size limit (B6);
+- 10,000 rows have been examined, or 20,000 ancestor reads counted;
+- no row is left.
+
+In every case but the last the page carries a token, so a page can be shorter than `limit` while rows remain.
+Page by the token, never by a short page. A row larger than the limit is returned on a page of its own.
+
+A row weighs the estimated in-memory size of what the page holds for it: the properties the caller may read
+(inherited values and used defaults included), its path, and its order value: the text of a string, and the
+estimated in-memory size of an array or object. The estimate is ADR-0136's parsed-size limit estimate, so Mem, Fs
+and PostgreSQL end a page at the same row. A row the caller may not read, and a property withheld from the caller,
+weigh nothing.
+
+**B2. How a page is built.** The store first returns the keys of the next rows (type rank, sort key, path), then
+the records behind them, up to 4 MiB at a time in path order and 16 MiB in property order, and at least one. The
+page loop judges each record, keeps what the caller may read and drops the rest. Where such a load ends is not
+visible.
+
+- A sort key longer than 1,024 bytes is held as its first 1,024 bytes and a SHA-256 digest. Two keys that share
+  those bytes are compared in full, by SQL on PostgreSQL and by reading the row again on Mem and Fs. The order
+  is unchanged: strings by all their bytes.
+- Ancestors are read after the rows they judge, in every load, and are shared between the rows of that load
+  only.
+- The ancestor-read count does not depend on what the host still holds. An ancestor that was read once for a
+  group of rows (max(2 x (limit + 1), 64)) and is read again only because its record was dropped is not
+  counted again.
+- Only the record that was loaded is judged and returned. A row deleted between the two steps, or whose order
+  property changed, is skipped. It counts as examined, and if it now sorts after the page's end a later
+  page returns it. Rows that did not change are neither lost nor repeated.
+
+**B3. Tokens of capped pages.** A page that ends at a full count or at its size limit carries the `0x02` token of
+ADR-0136 D4, whose position is the last row returned. A page that ends at one of the two caps carries a token of
+version `0x03`, whose position is the last row examined. Its plaintext is a flag byte, the type rank, the first
+1,024 bytes of the sort key, the key's digest when it was cut, and the path, zero-padded to 1,088 bytes in path
+order and 2,112 bytes in property order. All such tokens of one ordering have the same length, whatever row the
+page ended at. Binding, key and refusal are those of A3 to A5, and `0x01` and `0x02` tokens still open.
+
+When a `0x03` token holds a cut key, the next page reads that row again to continue right after it. If the row
+has changed or is gone, the page starts at the first row that shares the key's first 1,024 bytes. No row is
+skipped; rows sharing those bytes may be returned a second time.
+
+**B4. Placed ordering.** A query ordered by a property whose read access depends on the row keeps at most the
+page's size limit (B6) of readable rows while it examines the prefix. If more qualify, the page is shorter and
+carries a token at its last row, which is where a page of the same rows under an ordinary property ends. The `unsupported-feature`
+failure (`501`) is unchanged: it answers the two counts, never the bytes.
+
+**B5. The listing stops with its request.** `GET /act` and the `/mcp` listing pass the request's deadline
+(`RESTACT_REQUEST_TIMEOUT_MS`) to the scan. When it passes, the client receives `504` `timeout`, and
+the scan ends and returns its read permit. The native `query` capability passes no deadline.
+
+**B6. The size limit of a page.** The object listing and the native `query` capability end a page at 64 MiB. A
+verb's `query` ends it at a share of the memory the page has to fit in, and never above 64 MiB: a quarter of the
+script heap of 24 MiB (the verb's memory limit when that is lower) for a JavaScript verb, so 6 MiB; a twelfth of it
+for a Python verb, so 2 MiB, because the Python runner holds each value in several forms at once; and a quarter of
+the memory limit for a compiled verb, so 8 MiB at the default. The rest is for the copy that crosses into the guest,
+for values that take more room in a script engine than the estimate says, and for the verb's own data. The limit
+follows from the deployment, so it has no setting, and it is the same on both executor backends. It never makes a
+page empty: a page holds its first row whatever that weighs. A single row larger than the verb's memory still ends
+the verb with `memory-limit`.
+
+### Alternatives considered
+
+- **End the page after a fixed amount of examined data.** The simplest bound, and page ends would then tell a
+  caller how large the rows it may not read are.
+- **Count every ancestor read.** Same objection: large ancestors are dropped sooner and read more often, so
+  their size would move the page end.
+- **Order by the first 1,024 bytes of a string, then by path.** No digests and no second read, but it changes
+  the documented order.
+- **Fail a query whose rows are too large.** One large object would make a shared prefix unreadable for
+  everyone.
+- **Keep the full sort key in every token.** The length of a capped token would follow the value of a row the
+  caller may not read.
+
+### Consequences
+
+- A client that follows the token needs no change. One that takes a short page for the last one loses rows, as it
+  does at the two caps.
+- A verb that stops at a short page, or reads one page only, misses rows. A page can also be empty with a token, when
+  one of the two counts ended it.
+- An embedder's `query_objects` can return a short page with a token, also for `limit = 0`.
+- Property order reads every examined row twice, and an ancestor may be read more than once, so a query that runs
+  close to its deadline can pass it.
+- On PostgreSQL a page takes several short statements in place of one. Each is read to its end, so its
+  connection goes back to the pool clean.
+- Tokens of capped pages are about 1,490 characters in path order and 2,855 in property order.
+- Both executor backends run the same code. No knob, feature token, `wit/`, schema or draft change.
+
+### Residual risk
+
+- **Count.** Unchanged: a capped page says that 10,000 rows were examined, or 20,000 ancestor reads counted, and
+  that some of those rows may be unreadable.
+- **Time.** Unchanged: response time, the wall deadline and PostgreSQL's `statement_timeout` follow the work
+  done, and large rows take longer to read whether or not the caller may read them.
+- **Changed positions.** Rows can repeat after a capped page, as B3 describes, when the row it ended at has an
+  order value over 1,024 bytes and changes before the next page. That row may be one the caller may not read, so
+  a repeat can tell the caller that such a row changed. While it keeps changing, and enough rows share those
+  bytes, the walk may not move on.
+
+### Channel reach
+
+HTTP API: `GET /act` and verbs that call `object.query`. Host MCP facet: inherited through the listing. `restact
+mcp`: forwards tokens unread, no change. Plugins: the data-plane cheat-sheet says that a page may be short for
+any reason and that only a missing token ends the walk. JavaScript, Python and Rust guests: no change.
 
 ## References
 

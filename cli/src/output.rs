@@ -11,9 +11,7 @@ fn is_unsafe(c: char) -> bool {
 /// (including ESC and `\r`), DEL and the C1 range, which would otherwise let a server move the
 /// cursor, rewrite earlier lines or set the window title.
 pub fn sanitize(s: &str) -> String {
-    s.chars()
-        .map(|c| if is_unsafe(c) { '\u{fffd}' } else { c })
-        .collect()
+    s.chars().map(|c| if is_unsafe(c) { '\u{fffd}' } else { c }).collect()
 }
 
 fn is_line_unsafe(c: char) -> bool {
@@ -22,14 +20,23 @@ fn is_line_unsafe(c: char) -> bool {
         || ('\u{202a}'..='\u{202e}').contains(&c)
         || ('\u{2066}'..='\u{2069}').contains(&c)
         || ('\u{200b}'..='\u{200f}').contains(&c)
-        || matches!(
-            c,
-            '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{61c}' | '\u{180e}'
-        )
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{61c}' | '\u{180e}')
         || ('\u{2060}'..='\u{2064}').contains(&c)
         || ('\u{206a}'..='\u{206f}').contains(&c)
         || ('\u{fff9}'..='\u{fffb}').contains(&c)
         || ('\u{e0000}'..='\u{e007f}').contains(&c)
+}
+
+/// `YYYY-MM-DD HH:MM:SS` in UTC for a Unix time.
+pub fn utc_date_time(secs: u64) -> String {
+    let (y, m, d) = crate::civil::date_from_days(i64::try_from(secs / 86_400).unwrap_or(0));
+    let rem = secs % 86_400;
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC` for a Unix time.
+pub fn utc(secs: u64) -> String {
+    format!("{} UTC", utc_date_time(secs))
 }
 
 /// `s` cleaned for ONE line of human output: everything [`sanitize`] replaces, plus `\n` and
@@ -38,9 +45,7 @@ fn is_line_unsafe(c: char) -> bool {
 /// U+206A-U+206F, U+FFF9-U+FFFB and the tag block U+E0000-U+E007F), each by U+FFFD. A server value cannot
 /// start a line of its own or reorder the text around it.
 pub fn sanitize_line(s: &str) -> String {
-    s.chars()
-        .map(|c| if is_line_unsafe(c) { '\u{fffd}' } else { c })
-        .collect()
+    s.chars().map(|c| if is_line_unsafe(c) { '\u{fffd}' } else { c }).collect()
 }
 
 /// `s` with newlines kept (so a multi-line Problem detail stays readable) and each line cleaned
@@ -48,10 +53,7 @@ pub fn sanitize_line(s: &str) -> String {
 /// is indented by two spaces, so a server line never starts at column 0 and cannot pass as a
 /// `restact:` line of the CLI's own.
 pub fn sanitize_text(s: &str) -> String {
-    s.split('\n')
-        .map(sanitize_line)
-        .collect::<Vec<_>>()
-        .join("\n  ")
+    s.split('\n').map(sanitize_line).collect::<Vec<_>>().join("\n  ")
 }
 
 fn is_bidi(c: char) -> bool {
@@ -70,12 +72,8 @@ pub fn json_text(v: &Value, pretty: bool) -> String {
 
 /// [`json_text`] with the terminal decision made by the caller.
 pub(crate) fn json_text_for(v: &Value, pretty: bool, tty: bool) -> String {
-    let raw = if pretty {
-        serde_json::to_string_pretty(v)
-    } else {
-        serde_json::to_string(v)
-    }
-    .unwrap_or_else(|_| "null".to_string());
+    let raw = if pretty { serde_json::to_string_pretty(v) } else { serde_json::to_string(v) }
+        .unwrap_or_else(|_| "null".to_string());
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         if ('\u{7f}'..='\u{9f}').contains(&c) || (tty && is_bidi(c)) {

@@ -24,7 +24,7 @@ paths only, no external URLs, no `data:` URIs) stricter than every surveyed syst
 
 ## Decision
 
-Register the **v0.2 batch** in [`../registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md),
+Register the **v0.2 batch** in [`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md),
 all entries Since v0.2, Status provisional, under the additive-only rule:
 
 1. **Seven new node types:** `tabs`, `accordion` (client-side structure; switching/toggling never
@@ -54,7 +54,7 @@ all entries Since v0.2, Status provisional, under the additive-only rule:
 4. **`upload` is the catalog's first discovery-feature-gated node:** it requires the
    `binary-values` feature ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md));
    when absent the node renders inert with a visible notice. The gating pattern is documented in
-   [`../presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) §5, and `binary-values` is added to the
+   [`../presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) §5, and `binary-values` is added to the
    Internet-Draft's feature-tokens registry seed.
 5. **`wizard` is cut.** It was the batch's only no-precedent item, had a single exercising screen,
    the heaviest renderer obligations (a client step state machine, per-step advisory validation,

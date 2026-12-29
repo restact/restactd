@@ -33,7 +33,8 @@ fn raw(lines: &[(&str, &[u8])]) -> HeaderMap {
 
 /// The pairs a verb is handed, by name.
 fn read(d: &[&str], c: &[&str], dn: &[&str], lines: &[(&str, &[u8])]) -> Vec<(String, String)> {
-    extract(&decl(d), &ceiling(c), &deny(dn), &raw(lines)).unwrap_or_else(|e| panic!("expected pairs, got a refusal: {e:?}"))
+    extract(&decl(d), &ceiling(c), &deny(dn), &raw(lines))
+        .unwrap_or_else(|e| panic!("expected pairs, got a refusal: {e:?}"))
 }
 
 /// The refusal's HTTP status and detail.
@@ -56,12 +57,17 @@ fn values_are_trimmed() {
 
 #[test]
 fn accept_and_accept_language_combine_across_lines() {
-    let p = read(&["accept", "accept-language"], &["accept", "accept-language"], &[], &[
-        ("accept", b"text/plain"),
-        ("accept", b" text/html "),
-        ("accept-language", b"en"),
-        ("accept-language", b"fr"),
-    ]);
+    let p = read(
+        &["accept", "accept-language"],
+        &["accept", "accept-language"],
+        &[],
+        &[
+            ("accept", b"text/plain"),
+            ("accept", b" text/html "),
+            ("accept-language", b"en"),
+            ("accept-language", b"fr"),
+        ],
+    );
     assert_eq!(value(&p, "accept"), Some("text/plain, text/html"));
     assert_eq!(value(&p, "accept-language"), Some("en, fr"));
 }
@@ -74,7 +80,8 @@ fn any_other_field_on_two_lines_is_400() {
     assert_eq!(value(&read(&["x-a"], &["x-a"], &[], &[("x-a", b"1")]), "x-a"), Some("1"));
     // content-type is the field OPT/HTTPV-REQUEST-ACCESS sends twice, and that check also accepts a combined read,
     // so the host's refusal of it is pinned here.
-    let (s, d) = refused(&["content-type"], &["content-type"], &[], &[("content-type", b"one"), ("content-type", b"two")]);
+    let (s, d) =
+        refused(&["content-type"], &["content-type"], &[], &[("content-type", b"one"), ("content-type", b"two")]);
     assert_eq!(s, 400, "{d}");
 }
 

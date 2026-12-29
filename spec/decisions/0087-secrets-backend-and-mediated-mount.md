@@ -1,11 +1,10 @@
 ---
 status: accepted
+amends: [138, 211]
 summary: >-
-  Secret values live in an external backend behind a host-internal SecretsBackend trait (file or OpenBao), never in the object store. A configured mount pattern is natively mediated over the ordinary data plane: PUT {"value"} forwards the value, only metadata persists, references are born owner-only, and no path returns a value. Advertised as secrets-management.
+  Secret values live in an external backend behind a host-internal SecretsBackend trait (file or OpenBao), never in the object store. At a configured mount pattern the server provides the action seal, which forwards the value; only metadata persists, references are born owner-only, a PUT of value is refused and no path returns one. The name seal is reserved at every path. Feature secrets-management.
 ---
 # ADR-0087 — External secrets backend and the natively mediated secrets mount (feature `secrets-management`)
-
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook verification is a second caller of `SecretsBackend::resolve`, behind a 30-second key cache.
 
 - Env flags: `RESTACT_SECRETS_URL` + `RESTACT_SECRETS_MOUNT` (both-or-neither; unset by
   default — unset means the feature does not exist); `RESTACT_SECRETS_TOKEN_FILE` (OpenBao
@@ -14,8 +13,9 @@ Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook 
 - Cargo feature: `openbao` (the `postgres` precedent — the default build gains zero
   dependencies)
 - Extended by [ADR-0094](0094-mediated-outbound-call.md): its host-side splice-and-send call is
-  `resolve()`'s only consumer and returns no value. The "no value-returning path" clause below
-  stands verbatim.
+  `resolve()`'s caller there and returns no value. Webhook verification, at a delivery and at the deploy-time check, also calls `resolve()`, behind a
+  30-second key cache ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)). The "no value-returning
+  path" clause below stands verbatim.
 
 ## Context
 
@@ -47,8 +47,8 @@ collection listing, lifecycle events, Problem Details, and one new feature token
 
 **The scope fact: no guest ever holds a value.** `wit/world.wit` has no sockets and no
 filesystem by design. There is **no value-returning path anywhere**: values are consumed only
-host-side at the point of use, through `resolve()` (the sole consumer is the ADR-0094 mediated
-outbound call).
+host-side at the point of use, through `resolve()` (the ADR-0094 mediated outbound call, and webhook
+verification at a delivery and at the deploy-time check, ADR-0161).
 
 ## Decision
 
@@ -120,7 +120,7 @@ One env var, scheme-dispatched, mirroring `RESTACT_DATABASE_URL`:
 | `RESTACT_SECRETS_URL=https://…` (or `http://` loopback) + mount set | OpenBao adapter. Boot runs an authenticated `ping()`; failure is fatal (the `"fatal: cannot connect to RESTACT_DATABASE_URL"` precedent). |
 | OpenBao URL with `RESTACT_SECRETS_TOKEN_FILE` unset, unreadable, or permissions looser than `0600` | **Fatal at boot** — the credential posture is part of the configuration, not advice. |
 | OpenBao URL carrying userinfo (`user:password@`), or a query string or fragment (`?`/`#`) | **Fatal at boot**, naming the variable and never the value: the credential is the token file, and a query or fragment would leak through error text and is never functional for a KV v2 mount path. Plaintext `http://` to a non-loopback host only warns. |
-| URL scheme `https?://` without the compiled `openbao` feature | **Fatal at boot.** Deliberately *stronger* than the `RESTACT_DATABASE_URL` warning precedent: that warning is safe because FsStore is a functional fallback. Here there is none — continuing would leave the mount an ordinary prefix where a client's `{"value":…}` PUT persists the value in the object store, the exact class this feature removes. |
+| URL scheme `https?://` without the compiled `openbao` feature | **Fatal at boot.** Deliberately *stronger* than the `RESTACT_DATABASE_URL` warning precedent: that warning is safe because FsStore is a functional fallback. Here there is none — continuing would leave the mount an ordinary prefix where a `PUT` of `value` is stored as a readable property, the exact class this feature removes. |
 | Exactly one of URL / mount set | **Fatal at boot** — never half-on (the OIDC partial-config precedent). |
 
 `RESTACT_SECRETS_MOUNT` names the mediated mount as a path pattern in the host's **existing**
@@ -137,19 +137,23 @@ write core, which under `RESTACT_ISOLATION=process` runs in the worker.
 
 **There is no new route family and no new grammar.** Each secret owns a **reference object** at
 its mount path — an ordinary object under the founding addressing grammar — and the management
-operations are the standard methods the draft already defines for an object path:
+operations are the standard methods the draft already defines for an object path, plus one server-provided
+action that takes the value (Connectors draft §The mediated secrets mount):
 
 ```
-PUT    /v1/<mount-path>     ← {"value":"…"}   create or rotate; value → backend, metadata only
-                                              persists, version bumps
-GET    /v1/<mount-path>     → metadata representation (the value was never stored, so there is
+POST   /act/<mount-path>:seal ← {"value":"…"}  create or rotate; value → backend, metadata only
+                                              persists, version bumps; answers {"version":"…"}.
+                                              Optional "ifVersion" makes it conditional
+PUT    /act/<mount-path>     ← metadata        ordinary write of the other members and `$policy`; a
+                                              body naming `value` or `version` is refused 400
+GET    /act/<mount-path>     → metadata representation (the value was never stored, so there is
                                               nothing to strip; ordinary stored-representation GET)
-GET    /v1                  → the root object-collection listing (Objects draft §Object collection
+GET    /act                  → the root object-collection listing (Objects draft §Object collection
                                               listing, token `object-listing`) — ACL-filtered as
                                               always, so a reference the caller cannot read is
                                               omitted entirely (no existence oracle); paginated;
                                               `filter=`/`read_mask=` under `object-query`
-DELETE /v1/<mount-path>     → backend purge first, then the reference; fail closed (R5)
+DELETE /act/<mount-path>     → backend purge first, then the reference; fail closed (R5)
 ```
 
 One surface fact: **path-scoped enumeration of the mount is not an HTTP-plane capability** — the
@@ -157,68 +161,91 @@ founding listing is `GET` at the API root only, with no prefix parameter. A cons
 client-side over the returned `path` entries (or verb-side via `verb-object-query`, which is
 prefix-scoped). A mount-scoped listing would be its own protocol ask.
 
-The founding hook is the accessor-mediation provision (draft §"Object data (the noun)",
-Objects draft §Active Properties). The mediating code MUST be **native** (the ADR-0052 native-verb sense:
-host-side, `world.wit` untouched, indistinguishable to callers) — it cannot be an uploaded
-verb, because no guest has a path to the backend and no guest may ever hold a value.
+The mediating code MUST be **native** (the ADR-0052 native-verb sense: host-side, `world.wit`
+untouched) — it cannot be an uploaded verb, because no guest has a path to the backend and no guest
+may ever hold a value.
 
-**Realization latitude, deliberately granted:** whether this lands as literal native accessor
-verbs registered on the mount pattern (`:update`/`:delete`/`:get`, dispatched under
-`RESTACT_ACCESSOR_DISPATCH`) or as built-in handling of the configured mount inside the
-data-plane path is the implementation's choice. The protocol-visible surface MUST be identical
-either way, and R1–R7 bind both. One rule the accessor realization does not get for free: the
-draft makes a dispatched accessor's `execute` policy *the* object-level authorization (it layers
-**above** the baseline object policy, replacing it), so under that realization the mediation MUST
-itself evaluate the reference's effective `$policy` (R3's `read`/`write`/`delete` gates) through
-the host's own engine before acting — an accessor registered with an open execute policy must
-never become an unguarded mount.
+**`seal` is answered at the HTTP edge, and its registry entry admits nobody.** The server and every
+isolation worker register `<mount pattern>:seal` as a native action whose policy grants no principal
+and whose handler only refuses. Whatever reaches a verb through the engine (composition, a hook's
+code, a schedule or subscription, an HTTP verb's tree, the MCP facet) therefore fails the ordinary
+execute check, with no list of callers to maintain. The dispatcher in the server process answers
+`POST <mount path>:seal` itself: it applies R8's refusals from the request line and header fields, then parses the
+body, then calls the mediated write core. The value is never the input of `Executor::invoke`, so it
+enters no worker, operation, idempotency entry or guest.
 
-### D5 — The seven pinned requirements
+**The execute policy never decides a seal.** The core evaluates the reference's effective `$policy`
+and the creation gates (R3, D6) through the host's own engine, as for a `PUT` of the reference's
+metadata. An execute grant must never become an unguarded mount.
+
+**The entry is pinned, and the name is reserved.** While a mount is configured, the verb name `seal` means only the
+server's verb, at every path. On a path the mount pattern matches exactly, the server's `seal` answers. It does not answer
+for descendants of a slot. On every other path nothing answers: a call is `404` `not-found`, whatever is stored there.
+
+- **Over HTTP** the dispatcher gives that `404` after authentication and after the two refusals that the credential alone
+  decides (a sub-token, a read-only grant), and before anything else. The body, the query, `Idempotency-Key` and
+  `Prefer` are not looked at, so no key is claimed, no operation or replay record is made, and the input is neither stored nor
+  given to a verb. The answer is the same for every method and does not say what is stored.
+- **Everywhere else** (a composed call, a hook's code, a schedule or subscription firing, the MCP facet) the resolver
+  gives `not-found`. It is not `verb-not-deployed`: a composing verb must not read a reserved name as a missing guard.
+- **Writes.** Every deployment of a verb named `seal` is refused `403` `forbidden`, and so is a `PUT` of its
+  code, policy or properties and a rollback, except the `PUT` of properties that
+  [ADR-0222](0222-a-closed-data-property-is-kept.md) D6 lets pass. The detail says that the name is reserved. A
+  seed manifest that names one refuses the boot.
+- **A definition stored before the mount was configured** stays in the store, the mount's own pattern included.
+  It is neither resolved nor listed, its other verb properties answer `404`, except its `props` to a caller who
+  may remove it, and it still counts against its owner's quota. `DELETE …:seal/code` removes it, under its own
+  policy, its own `ETag` and [ADR-0222](0222-a-closed-data-property-is-kept.md). Without the mount it runs
+  again. Start-up names
+  each in a warning. An embedder's own native verb of the name refuses the boot: the operator controls both settings.
+
+### D5 — The pinned requirements
 
 R1. **The `value` member is never persisted** — in any store, any log, any event payload, any
     audit record. It is forwarded to the backend and zeroized. Metadata written back on a
     successful put: a `version` member (a decimal-integer string starting at `"1"`, per the
     draft §Representations UTF-8-string value rule) plus the founding
     `$create_time`/`$update_time` system fields.
-    R1 binds **every write tier, exhaustively**: a data-plane PUT whose body carries `value` is
-    the mediated create/rotate; a data-plane PUT **without** `value` remains an ordinary object
-    write **of non-reserved members only** (load-bearing: a grant flow PUTs `$policy` to the
+    R1 binds **every write tier, exhaustively**: the value arrives only as the input of `seal`; a
+    data-plane PUT whose body carries `value`, `null` included and whatever else it carries, is
+    refused `400` with a detail that names `seal`, and nothing is forwarded or stored; a data-plane
+    PUT **without** `value` remains an ordinary object write **of non-reserved members only** (load-bearing: a grant flow PUTs `$policy` to the
     reference path as a manage act, and MUST keep working); an **uploaded-verb** write
     (`set`/`set-at`) naming `value` on a mount path is **refused** — no guest is ever on the
     value path, and the refusal lives in the shared write core so in-process and
     `RESTACT_ISOLATION=process` behave identically; a **non-JSON (blob) PUT** on a mount path is
     refused — a blob is content-addressed stored bytes, i.e. a persisted value.
-    **`version` is mediation-owned**, the second reserved member on mount paths: a non-value
+    **Every write of an object below a mount path** is refused too ([below](#nothing-is-written-below-a-mount-path-restactd2531)).
+    **`version` is mediation-owned**, the second reserved member on mount paths: a
     PUT naming `version`, and any verb-tier write naming it, is refused — otherwise any
     write-granted principal could PUT `{"version":"99"}`, desyncing the reference from the
     backend and forging the rotation signal R6 advertises.
-    **Every creating write is born governed** (creation = `$owner` absent, the one notion
-    `check_creation_gate`, `secret_mount_put` and `write_object_props_pre` share): a NEW object
-    under the mount gets R4's birth stamp in its creating write whatever the body — value-less
-    `{}`, other members, `If-Match`, or verb-tier synchronous `set-at`/`set-at-if`. A creating
-    write carrying its OWN `$policy` stands. The stamp is inserted before the creation-admission
-    and manage gates, so a value-less create is exactly as gated as a value-bearing one.
+    **Every creating write is born governed** (creation = no stored object, or one with neither `$owner` nor `$policy`, the one notion
+    `check_creation_gate`, `secret_seal` and `write_object_props_held` share): a NEW object
+    under the mount gets R4's birth stamp in its creating write whichever door it comes through —
+    `seal`, a `PUT` of `{}` or other members, or verb-tier synchronous `set-at`/`set-at-if`. A creating
+    write carrying its OWN `$policy` is refused unless that policy is owner-only (see [below](#a-creating-write-may-not-widen-the-born-policy-restactd1850)). The stamp is inserted before the creation-admission
+    and manage gates, so a `PUT` create is exactly as gated as a `seal` create.
     A BUFFERED verb write (bound `object.set`, or the atomic-invocation foreign `set-at`) can
     neither stamp nor clear the manage gate, so it never creates a mount object: it is refused AT
     THE CALL (the guest sees `forbidden`, so the invocation's other writes are not silently lost)
-    when the target has no `$owner`, and the commit re-checks under the lock as the race backstop
+    when the target has neither `$owner` nor `$policy`, and the commit re-checks under the lock as the race backstop
     (dropped for a bound set, discarded for an atomic write set). The two consistency modes therefore diverge on
     one shape: in conditional mode the anchor owner's synchronous `set-at` create is admitted
-    (and stamped); in atomic-invocation mode the same create is refused. A secret is born only through the mediated
-    PUT or a stamped, gated data-plane/synchronous `set-at` write.
+    (and stamped); in atomic-invocation mode the same create is refused. A reference is born only through `seal`
+    or a stamped, gated data-plane/synchronous `set-at` write.
 R2. **`$`-members remain host-processed** (`$policy`, `$owner` on PUT, per draft
-    §Representations); the mediation sees only user members and **never accepts caller-supplied
-    `$`-members on the creating PUT** (refused — D6), while itself injecting R4's stamp into
-    that same write. Post-birth, `$`-member writes follow the ordinary host rules unchanged —
+    §Representations); `seal` takes `value` and `ifVersion` and **refuses every other member**
+    `400`, while itself injecting R4's stamp into a creating write. Post-birth, `$`-member writes follow the ordinary host rules unchanged —
     which is exactly the channel a grant flow uses.
 R3. **Authorization is the reference object's effective `$policy`, evaluated by the host's own
-    engine** — `write` gates PUT, `delete` gates DELETE, `read` gates GET and governs the
+    engine** — `write` gates `seal` and PUT, `delete` gates DELETE, `read` gates GET and governs the
     reference's inclusion in the root listing — with **no second authorization kernel
-    anywhere** (including under the accessor realization; D4's rule).
+    anywhere** (D4's rule for `seal`).
 R4. **Born governed, born private.** The mediation stamps an explicit owner-only `$policy`
     (`read`/`write`/`delete`: `["owner"]`, **unmarked** — a reference governs only itself, never
-    a subtree) into the creating write itself. This removes the ADR-0031 default-public birth on
-    any host, gate or no gate. The stamp's interaction with governed creation and
+    a subtree) into the creating write itself, so no anchor and no folder that hands reading down
+    ([ADR-0226](0226-new-objects-are-private.md)) decides about a reference, on any host, gate or no gate. The stamp's interaction with governed creation and
     manage-tightening is D6.
 R5. **Mutation-path exclusivity fails closed.** Mount configured + backend unreachable at boot →
     refuse to start (D3). Backend unreachable at runtime → `503` Problem Details on the mediated
@@ -229,22 +256,34 @@ R5. **Mutation-path exclusivity fails closed.** Mount configured + backend unrea
     complete. No mount configured → the feature does not exist: no token, no mediation, nothing
     seeded.
     On a mount path no method dispatches to an accessor (`GET` included), whether it is deployed
-    at the slot pattern or at an ancestor: no guest ever holds a slot's value, so the data plane is
-    the only writer and the visible surface is the native one. A `value` member stored at a mount
+    at the slot pattern or at an ancestor: no guest ever holds a slot's value, so `seal` is
+    the only writer of a value and the visible surface is the native one. A `value` member stored at a mount
     path before the mount was configured is never returned by a read path, is never inherited by
-    a descendant, and never orders a query page (while a mount is configured, ordering by `value`
-    falls back to path order); the next mediated write drops it. Binary content stored at a mount path
-    before the mount was configured is likewise never served by any read path, and the next mediated
-    write drops its reference.
+    a descendant, and never orders a query page (while a mount is configured, a mount-slot row orders by `value` as a row
+    where it is absent, with order value `text("")`); the next `seal` drops it. Binary content stored at a mount path
+    before the mount was configured is likewise never served by any read path, and the next `seal`
+    drops its reference.
 R6. **Lifecycle events fire as for any data-plane mutation** (Events draft §Publishing events):
-    `onCreate` on first PUT, `onChange` on rotation, `onDelete` on removal — zero new event
+    `onCreate` on the creating write, `onChange` on rotation, `onDelete` on removal — zero new event
     machinery, and a watcher observes *rotation* (version bump) with no path to the value.
 R7. **Backend key derivation is mechanical and not user-visible**: the reference object's full
     concrete path (for OpenBao, the KV v2 key under the mount named in `RESTACT_SECRETS_URL`,
     encoded segment by segment so OpenBao's single decode yields exactly that path). A mount
     slot's path must satisfy the connector reference rule (printable ASCII with no space or any
-    of `:?#%\`, and no empty, `.` or `..` segment), or a `PUT` to it is refused `400` before
+    of `:?#%\`, and no empty, `.` or `..` segment), or a `seal` or a `PUT` of it is refused `400` before
     anything is stored.
+R8. **`seal` refuses, before it parses the value,** every request that would make the server keep or
+    replay it, or whose credential may not write a secret. Decided from the request alone, in this order: any
+    method but `POST` (`405`); an anonymous caller on a host with authentication (`401`); a path-scoped
+    sub-token (`403`); a delegated token (`403` `delegation-bound`); a `Restact-Write-Scope` that does not
+    hold the path (`403`); any query parameter, `If-Match` or `If-None-Match`, `Idempotency-Key`, and
+    `Prefer: respond-async` (each `400` `invalid-input`). A body that is not the declared object is `400`
+    with a fixed text that repeats neither a member name nor the parser's message, since a client may have put the
+    secret in either.
+R9. **`ifVersion` compares with the reference's `version`, under the object's write lock.** It is any JSON
+    string, compared exactly; `"0"` matches a path with no reference and a reference with no `version`.
+    It is judged after every authorization gate and before the backend is called. A mismatch is `412`, and
+    a writer who may not read the reference gets the same `412`, same text, without the comparison.
 
 What this buys over a bespoke route family: ACL-filtered listing with no existence oracle,
 policy evaluation, governed creation, lifecycle events, Problem Details, and `OPTIONS`
@@ -262,22 +301,28 @@ than beside it.
    ADR-0064). Intended and normative: **under a governed workspace, only the anchor's owner can
    create a secret** — value-bearing or value-less; an editor's create is refused. Even a
    secret's existence is granted, not inherited.
-3. Caller-supplied `$`-members on the creating mediated PUT are **refused — all of them**
-   (R2): `$policy` so the birth posture is single-valued (the owner widens it post-birth
-   through the ordinary manage act — a grant flow, unchanged), and `$owner` because
-   born-owner-only means the creator *is* the owner. Ownership is fixed after birth (ADR-0111).
+
+   Writing to an existing reference is not a creation: a caller its own `$policy` admits in `write` may seal it or set
+   its members, whether or not that caller may read it. Such a caller can therefore tell an existing reference from an
+   absent one, which the grant implies. Setting `$policy` stays the anchor owner's act. As with any write grant, a
+   refusal by the size or property-count limit, or by a `final` member, tells the caller that much about the stored
+   reference. The reference's own `write` grant also works for a caller the anchor does not admit, so a grant on a
+   slot reaches past the anchor.
+3. `seal` takes no `$`-member (R2), and a creating `PUT` may carry only an owner-only `$policy`
+   ([below](#a-creating-write-may-not-widen-the-born-policy-restactd1850)), so the birth posture is single-valued: the owner widens it post-birth
+   through the ordinary manage act (a grant flow, unchanged), and the creator *is* the owner. Ownership is fixed after birth (ADR-0111).
 4. **The stamp is `unmarked`, and that is safe:** an unmarked record self-governs from birth
    (ADR-0062 resolution step 1 — the reference's own policy wins over any anchor's editor/viewer
    tiers for `read`/`write`/`delete`) without making a leaf name a governing anchor over a
    subtree that must never exist, and ADR-0085's gate admits marked and unmarked alike. Under a
    marked anchor the reference's own later `$policy` rewrite remains an anchor-owner manage act.
-   One standing consequence: at an **ungoverned** mount path, rewriting the reference's own
-   `$policy` rides ADR-0031's ordinary gate — so a `write` grant on an ungoverned reference
-   would confer policy-rewrite authority there. Grants confer `read` only; `write` stays
-   `["owner"]`.
-5. The stamp does not depend on the gate: on a gate-off host it still removes the
-   default-public birth. The gate and the stamp are independent protections that compose.
-6. **Legacy restamp.** A mediated `value` write onto an EXISTING mount object with NO own
+   At an **ungoverned** mount path the reference's own `$policy` is set by its own owner alone, so a
+   `write` grant there confers no policy-rewrite authority
+   ([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md) D1). A grant of `read` alone leaves `write`
+   at `["owner"]`.
+5. The stamp does not depend on the gate: on a gate-off host it still keeps the reference
+   out of reach of the policies above it. The gate and the stamp are independent protections that compose.
+6. **Legacy restamp.** A `seal` of an EXISTING mount object with NO own
    `$policy` stamps the birth policy in the same write, but only when the writer IS the slot's
    `$owner`; any other writer is refused with nothing written (otherwise a planter would lock the
    real owner out while keeping the power to substitute the value). The owner check runs after
@@ -291,11 +336,15 @@ than beside it.
 Pushed from the conditional-token site in `host/src/discovery.rs` **iff the mount is in service**
 (configured and boot-verified; D3 makes those the same condition). The registry row in
 `spec/registries/feature-tokens.md` is normative: object paths under the mount are natively
-mediated, a `value` is forwarded and never persisted, stored, logged or returned, reserved
+mediated, `seal` forwards a value that is never persisted, stored, logged or returned, reserved
 members are refused on every tier, and no path returns a secret value.
 
 Absence is meaningful: a client finding no token takes the unadvertised path, never probes. The
-mount *pattern* is not advertised; a consumer knows its own path convention.
+mount pattern is discoverable: `seal` is an entry of the discovery document and of `/openapi.json`, its
+route the mount pattern in the ordinary route form. Both list it only to an authenticated caller whose
+credential is neither path-scoped nor delegated, so not on a host without authentication, where every
+caller is anonymous. No `service` member names the mount. The MCP facet and the `restact mcp` bridge
+neither list nor call it.
 
 ### D8 — Metadata-only audit records
 
@@ -326,7 +375,7 @@ a stated capability difference between backends (the one D2b exception).
 
 - **Secret values as tight-policy objects in the object store** — loses on the Context grounds:
   verb-plane blast radius, reversed backup posture, rebuilding solved problems forever.
-- **A bespoke host route family** (`/v1/ws/{id}/secrets/*`) — re-derives authorization beside the
+- **A bespoke host route family** (`/act/ws/{id}/secrets/*`) — re-derives authorization beside the
   protocol, forfeits the listing/events/governed-creation machinery, and adds nonstandard surface
   a second implementation would not recognize.
 - **ADR-0051's `MaterialProvider` as the vehicle** — rejected, never implemented; kept only as
@@ -336,6 +385,20 @@ a stated capability difference between backends (the one D2b exception).
 - **Grant application through a verb** — impossible by founding rule: the verb capability refuses
   `$`-namespace writes, and a governed descendant's policy write is an anchor-owner manage act.
   The client shell performs the manage act.
+- **The value in a `PUT` of the reference** — the first form of this mount. One request had two
+  meanings: a secret on a mount path and plain data everywhere else, so a mistyped path or a host
+  without the feature stored the secret as a readable property with the same `2xx`. A discovery member and an opt-in
+  marker would protect only the clients that use them. A verb that is not there stores nothing, for every client.
+- **`seal` as an ordinary native handler** — the value would pass through `Executor::invoke`, the worker wire,
+  and the asynchronous and idempotency machinery, and the handler would have to tell a composed call
+  from a client's. The edge plus an entry nobody may execute needs neither.
+- **`seal` as a plain `Shadow::Deny` native, without the pin** — less registry code, but a more specific upload stored
+  before the mount existed would win for composed calls on a mount path, and the ancestor walk would make the native
+  answer for descendants of a slot.
+- **Refusing to boot when a stored verb holds the name** — a tenant who deployed one could keep the
+  server from starting with its new mount.
+- **Reserving the name only where the mount's pattern matches** — a value sent to a mistyped path would reach whoever
+  deployed a `seal` there. A client could check discovery first, which protects only the clients that do.
 - **A value-returning `secrets.get` WIT method** — see non-goals.
 - **HashiCorp Vault as the backend** — BUSL-1.1 since 2023; fails the open-source requirement.
   OpenBao is the open continuation with the same API shape.
@@ -356,11 +419,15 @@ a stated capability difference between backends (the one D2b exception).
 - Obligation on the test surface: grep-level, over real HTTP with auth, no response body, stored
   object, log line, event payload or audit record ever contains a planted value; every D3 fatal
   row; token present iff mount in service; unset-env byte-identity.
-- **Residuals:** (i) a grant confers metadata visibility only, plus the ADR-0094 splice through
-  connectors the owner bound; (ii) the mount pattern is application convention, not discovery
-  surface; (iii) the file backend's plaintext-at-rest is an accepted posture, with
+- **Residuals:** (i) a `read` grant confers metadata visibility only, plus the ADR-0094 splice through
+  connectors the owner bound; (ii) the reserved name protects only on a server with the mount: a value sent to a server
+  that does not advertise the token, or to a route that names another verb, reaches whatever answers there; (iii) the file backend's plaintext-at-rest is an accepted posture, with
   age-encryption as later hardening; (iv) the audit capability difference between backends (D8)
-  is stated, not hidden; (v) two backends is a standing equivalence liability, bounded by D2b.
+  is stated, not hidden; (v) two backends is a standing equivalence liability, bounded by D2b; (vi) the
+  backend and the object store are two systems, so a rotation that fails after the forward leaves the new
+  value in use and the reference at the old `version` until the next `seal`; (vii) versions restart after a
+  `DELETE` on the file backend, so `ifVersion` does not tell a re-created secret from the one it replaced; (viii) the
+  request body and the parsers' copies of the value are freed, not zeroed.
 
 ## References
 
@@ -372,5 +439,78 @@ a stated capability difference between backends (the one D2b exception).
   (`host/src/events.rs`), env-selected fail-fast backend boot (`host/src/boot.rs`; ADR-0050), the
   native-verb kind (ADR-0052), accessor dispatch (ADR-0031, ADR-0012).
 - Interacting decisions: ADR-0085 (governed-creation gate; D6), ADR-0062/ADR-0064
-  (manage-tightening; D6), ADR-0031 (default-public baseline R4 removes at birth), ADR-0051
+  (manage-tightening; D6), ADR-0031 and ADR-0226 (the default, which R4 states at birth), ADR-0051
   (non-preclusion only), ADR-0094 (`resolve()`'s consumer), ADR-0111 (ownership fixed).
+
+## A creating write may not widen the born policy (restactd#1850)
+
+The spec text is restact/restact#238 (restact/restact#233). A creating write at a mount
+path, with or without `value`, is refused `400` `invalid-input` when its `$policy` is broader than
+owner-only, and nothing is created. A creating write with no `$policy` still gets R4's owner-only stamp, `$`
+members beside `value` are still refused, and the owner can widen the policy after birth with an ordinary
+`$policy` write.
+
+Owner-only is judged by what the stored record would grant: `read`, `write`, `delete` and a `list` (ADR-0228) each
+admit only `owner`. An `inherit` mark is not judged: it widens no access to the reference itself. An omitted `write`
+or `delete` is owner-only. A `$policy` without `read`, or with an empty list, is refused before this check
+([ADR-0031](0031-object-policy-inheritance-accessors.md)). A `read` list that holds `inherited` is broader,
+whatever lies above the path. R4's own stamp stays unmarked; a caller's owner-only policy carrying an `inherit` mark stands.
+
+The refusal names the rule and no principal. The engine decides it in `write_object_props_held`, under the
+object's write lock and after the authorization gates, from the stored state it just read, so a concurrent
+first write cannot turn a create into an update. A caller who may not read a stored reference is answered as
+at an empty path, by the same refusal, so a broader policy is `400` whether or not the name exists, and an
+owner-only one stays `404`. The verb tier cannot reach it: `$policy` is reserved there.
+Conformance covers it as `OPT/SECRETS-BIRTH-POLICY`, gated on `secrets-management`.
+
+## The value arrives by `seal`, not by `PUT` (restactd#2224)
+
+The Connectors draft carries the normative text (restact/restact#294).
+
+The mediated write core behind `seal` (`secret_seal`, `wasm_exec/data.rs`) takes the same per-object write lock
+as a data-plane write and applies the same creation, `$policy` and write gates. A `PUT` of
+`value` on a mount path answers `400`, and a rotation is conditional on `ifVersion`, not `If-Match`. A reference that
+carries `verifiers` or `connectors` beside a value takes two requests, a `PUT` and a `seal`, in either order.
+
+Choices the draft leaves to the server:
+
+- An asynchronous request and one with `Idempotency-Key` are refused `400` `invalid-input`, the answer an
+  action already gives `If-Match`. The draft states no status.
+- A stored definition that holds the route is shadowed and logged, not removed.
+- `ifVersion` is not parsed as a number, so a string that is no version is a `412`, not a `400`.
+- U+0000 is admitted in `value`: both backends store the bytes encoded, and the draft admits any JSON string.
+- A request deadline that passes before the forward answers `504` with nothing forwarded. Once the backend has the value, the
+  reference is written whatever the deadline says.
+
+Reach: the HTTP API; `restact call` works unchanged, with the value from
+standard input; `restact mcp` hides and refuses `seal`; the plugin skills change in text only. Conformance: `OPT/SECRETS-SEAL*` and
+`OPT/SECRETS-PUT-VALUE`, gated on `secrets-management`; `OPT/SECRETS-BIRTH-POLICY` creates its references through `seal` as well.
+
+## Nothing is written below a mount path (restactd#2531)
+
+A write that would create or change an object below a mount path is refused `invalid-input`, whichever member it
+names and whether the data plane or a verb sends it. The data plane answers `400`; a verb that does not handle the
+error answers `422`, as for any `invalid-input`. Without the rule `ws/w1/secrets/one/deep` would be an ordinary
+object, so a secret sent there would be stored readable with a success answer. The refusal is decided from the path and
+the configured pattern, before accessor dispatch and before any store read, so it says nothing about what is
+stored. Objects already there can be read and deleted, and a mount configured over them still boots. A path that
+does not reach a slot, such as a misspelt one, stays an ordinary object.
+
+## The name `seal` is the server's at every path (restactd#2330)
+
+The Connectors draft carries the normative text ("The name is the server's", restact/restact#348).
+
+Choices the draft leaves to the server:
+
+- A refused deployment is `403` `forbidden`, the answer at any verb the server provides (ADR-0052).
+- A bad credential is `401` first. A sub-token and a read-only grant keep their `403`, which the Delegation draft asks for
+  before existence is consulted. Every other caller, the anonymous one included, gets the `404`.
+- A schedule or subscription cannot be created on a `seal` off the mount: the target resolves to no verb, `400`
+  `invalid-input`. One that exists records an `error` at each firing, and its owner can delete it.
+- For a stored definition the start-up warning is the notice to the operator, and the boot goes on, so a tenant cannot stop it.
+- On PostgreSQL, a `seal` stored by a node that has no mount is dormant on every node that has one.
+
+Without a mount nothing is reserved.
+Reach: the HTTP API and the `/mcp` facet on both executor backends and every store; `restact mcp` refuses every `seal` route of a
+host that advertises the token; the plugin skills change in text only. Conformance: `OPT/SECRETS-SEAL-OFF-MOUNT` and
+`OPT/SECRETS-SEAL-DEPLOY`, gated on `secrets-management`.

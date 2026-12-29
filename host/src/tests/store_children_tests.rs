@@ -96,7 +96,12 @@ fn store_children_lists_direct_children_in_byte_order() {
         let _clean = b.scratch_also(&t, &[OUT_OF_TAG]);
         fixture(&*b.store, &t);
         let (got, _) = drain(&*b.store, &t, None, 100);
-        assert_eq!(got, expected(&t), "{}: direct children, byte order, grandchildren and over-cap keys excluded", b.name);
+        assert_eq!(
+            got,
+            expected(&t),
+            "{}: direct children, byte order, grandchildren and over-cap keys excluded",
+            b.name
+        );
     }
 }
 
@@ -189,7 +194,12 @@ fn store_children_cost_is_children_not_store() {
         assert_eq!(got.len(), 20, "{}: the twenty direct children", b.name);
         // One step per child, one per skipped child subtree (c05), one per page.
         let bound = 20 + 1 + pages;
-        assert!(steps <= bound, "{}: {steps} steps for 20 children among {} keys (bound {bound})", b.name, outside + 20 + grand);
+        assert!(
+            steps <= bound,
+            "{}: {steps} steps for 20 children among {} keys (bound {bound})",
+            b.name,
+            outside + 20 + grand
+        );
         assert!(steps > 0, "{}: the step counter never moved, so the bound proves nothing", b.name);
     }
 }
@@ -214,6 +224,11 @@ fn store_children_page_budget_resumes_after_a_skipped_subtree() {
         }
         let (page, next) = b.store.object_children(&t, None, 100).expect("first page");
         assert!(page.is_empty(), "{}: the budget ends the first page before any child", b.name);
-        assert_eq!(next, Some(format!("{t}/d1023/")), "{}: the cursor lands right after the last skipped subtree", b.name);
+        assert_eq!(
+            next,
+            Some(format!("{t}/d1023/")),
+            "{}: the cursor lands right after the last skipped subtree",
+            b.name
+        );
     }
 }

@@ -40,8 +40,14 @@ fn late_verdicts_puts_the_deletion_term_first() {
     mark(&store, &bus, "lv/marked");
     let topics: Vec<String> = ["lv/del", "lv/marked", "lv/ok"].iter().map(|t| t.to_string()).collect();
     let v = exec.late_verdicts(&topics, spawn_mark, s0);
-    assert!(matches!(v["lv/del"], LateVerdict::Deleted), "a topic deleted since the spawn is Deleted whatever its floor says");
-    assert!(matches!(v["lv/marked"], LateVerdict::Withheld), "control: a topic marked at or above the dating is Withheld");
+    assert!(
+        matches!(v["lv/del"], LateVerdict::Deleted),
+        "a topic deleted since the spawn is Deleted whatever its floor says"
+    );
+    assert!(
+        matches!(v["lv/marked"], LateVerdict::Withheld),
+        "control: a topic marked at or above the dating is Withheld"
+    );
     assert!(matches!(v["lv/ok"], LateVerdict::Deliver), "control: an unmarked topic is delivered");
 }
 

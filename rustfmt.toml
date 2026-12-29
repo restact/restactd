@@ -1,4 +1,4 @@
-# This codebase is deliberately not rustfmt-formatted: default rustfmt would rewrite almost every
-# function in every file. This switch turns `cargo fmt` and format-on-save into no-ops, so an
-# editor cannot rewrite a whole file. Match the surrounding style when you edit.
-disable_all_formatting = true
+# Stable options only: the toolchain is pinned to a stable release (rust-toolchain.toml).
+# 120 columns with the "Max" heuristics keeps short calls, structs and arrays on one line.
+max_width = 120
+use_small_heuristics = "Max"

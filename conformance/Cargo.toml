@@ -10,24 +10,30 @@ readme = "README.md"
 keywords = ["rest", "webassembly", "conformance", "testing", "http"]
 categories = ["development-tools::testing", "command-line-utilities"]
 include = ["src/**", "Cargo.toml", "/README.md"]
-publish = false
 
 [lints]
 workspace = true
 
 [dependencies]
-# Minimal blocking HTTP client + JSON for the discovery document.
-ureq = { version = "~3.5", default-features = false }
-serde_json = "1"
+# Minimal blocking HTTP client; ureq's `rustls` feature would pull aws-lc-rs, so its parts are named (ADR-0133).
+ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# The `ring` provider `client.rs` hands to ureq.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# float_roundtrip: the runner compares numbers as the exact binary64 their text names.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # RFC 3986 reference resolution for server-supplied URIs.
 url = "2.5.8"
 # Sign webhook deliveries the way a sender does, never through the server under test.
 hmac = "0.13"
 sha2 = "0.11"
+# A webhook key no delivery can reveal comes from the OS RNG.
+getrandom = "0.4"
 
 [dev-dependencies]
 # Scratch fixture files for the stub-server runner tests.
 tempfile = "3"
+# A self-signed loopback listener for the https cases.
+rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring"] }
 
 [[bin]]
 name = "restact-conformance"

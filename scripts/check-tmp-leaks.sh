@@ -18,7 +18,8 @@ case_cmd() {
   esac
 }
 names=("$@")
-[ ${#names[@]} -gt 0 ] || names=(sync-content gen-c4 check-site-build workflow-structure)
+# workflow-structure checks its own TMPDIR inside release-static, so default omits it to avoid running twice.
+[ ${#names[@]} -gt 0 ] || names=(sync-content gen-c4 check-site-build)
 for n in "${names[@]}"; do
   cmd="$(case_cmd "$n")" || { echo "FAIL unknown case $n"; fail=1; continue; }
   d="$root/$n"; mkdir "$d"

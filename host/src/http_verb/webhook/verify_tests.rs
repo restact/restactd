@@ -21,7 +21,8 @@ fn warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
         tracing::callsite::rebuild_interest_cache();
         f()
     });
-    let lines = layer.events().iter().filter(|e| e.level == "WARN").filter_map(|e| e.fields.get("message").cloned()).collect();
+    let lines =
+        layer.events().iter().filter(|e| e.level == "WARN").filter_map(|e| e.fields.get("message").cloned()).collect();
     (out, lines)
 }
 
@@ -47,7 +48,8 @@ fn one_owner_holds_at_most_half_the_mac_permits_and_the_rest_stay_available() {
         let gate = MacGate::new(total);
         assert_eq!(gate.total(), total);
         assert_eq!(gate.owner_cap(), (total / 2).max(1), "total {total}");
-        let held: Vec<_> = (0..gate.owner_cap()).map(|_| gate.try_acquire(A).expect("within the owner's share")).collect();
+        let held: Vec<_> =
+            (0..gate.owner_cap()).map(|_| gate.try_acquire(A).expect("within the owner's share")).collect();
         assert!(gate.try_acquire(A).is_none(), "total {total}: owner A is at its share");
         assert_eq!(gate.free(), total - held.len(), "total {total}");
         let other = gate.try_acquire(B).expect("another owner is not starved by A");
@@ -61,7 +63,13 @@ fn one_owner_holds_at_most_half_the_mac_permits_and_the_rest_stay_available() {
 // ---- the body cap --------------------------------------------------------------------------------------
 
 fn env<'a>(handlers: &'a str, webhook: &'a str, max_body: Option<&'a str>) -> EnvValues<'a> {
-    EnvValues { handlers: Some(handlers), webhook: Some(webhook), secrets_mount: true, webhook_max_body: max_body, ..Default::default() }
+    EnvValues {
+        handlers: Some(handlers),
+        webhook: Some(webhook),
+        secrets_mount: true,
+        webhook_max_body: max_body,
+        ..Default::default()
+    }
 }
 
 /// D17 step 1: `RESTACT_WEBHOOK_MAX_BODY_BYTES` defaults to 12 MiB and can only be lowered.
@@ -82,7 +90,8 @@ fn a_bad_body_cap_is_refused_naming_the_variable_whatever_the_switches() {
     let over = (12 * 1024 * 1024 + 1).to_string();
     for bad in ["0", "lots", "-1", "", over.as_str()] {
         for (h, w) in [("1", "1"), ("1", "0"), ("0", "0")] {
-            let e = config_from_values(&env(h, w, Some(bad))).expect_err(&format!("{bad:?} with handlers={h} webhook={w}"));
+            let e =
+                config_from_values(&env(h, w, Some(bad))).expect_err(&format!("{bad:?} with handlers={h} webhook={w}"));
             assert!(e.contains("RESTACT_WEBHOOK_MAX_BODY_BYTES"), "{bad:?}: {e}");
         }
     }
@@ -94,7 +103,10 @@ fn a_valid_body_cap_nothing_reads_is_named_by_the_resolved_state() {
     use crate::webhook_replay::inert_webhook_vars;
     for (h, w) in [("1", "0"), ("0", "0"), ("1", "1")] {
         let (_, lines) = warnings(|| config_from_values(&env(h, w, Some("4096"))).unwrap());
-        assert!(!lines.iter().any(|l| l.contains("RESTACT_WEBHOOK_MAX_BODY_BYTES")), "handlers={h} webhook={w}: {lines:?}");
+        assert!(
+            !lines.iter().any(|l| l.contains("RESTACT_WEBHOOK_MAX_BODY_BYTES")),
+            "handlers={h} webhook={w}: {lines:?}"
+        );
     }
     let set = |v: &str| v == "RESTACT_WEBHOOK_MAX_BODY_BYTES";
     assert_eq!(inert_webhook_vars(set, false), vec!["RESTACT_WEBHOOK_MAX_BODY_BYTES"]);

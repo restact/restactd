@@ -42,11 +42,8 @@ impl BootError {
     /// A refusal whose line the caller has already logged; a `fatal:` or `error:` prefix is dropped.
     pub(crate) fn refused(reason: impl fmt::Display) -> Self {
         let text = reason.to_string();
-        let text = text
-            .strip_prefix("fatal: ")
-            .or_else(|| text.strip_prefix("error: "))
-            .map(str::to_owned)
-            .unwrap_or(text);
+        let text =
+            text.strip_prefix("fatal: ").or_else(|| text.strip_prefix("error: ")).map(str::to_owned).unwrap_or(text);
         Self { kind: Kind::Refused(text) }
     }
 

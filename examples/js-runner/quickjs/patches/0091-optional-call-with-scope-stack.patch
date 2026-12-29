@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:06:03 +0400
+Subject: [PATCH] Fix the stack depth of an optional call through a `with`
+ scope
+
+A call of an identifier that can resolve through a `with` object leaves two values on the stack (the object or
+undefined, then the function), but the short-circuit path of `f?.(...)` dropped one, so the path taken when f is null
+or undefined reached the end of the chain one value deeper than the call path. Inside a sloppy-mode script that failed
+to compile with an InternalError, which a script cannot catch, and in other positions the function was accepted with a
+stray value left on the stack. The drop count is now 2 when the callee was compiled as a scope reference. The fork's
+test file is not taken. quickjs-ng master (a36054a06) does not have this fix.
+
+Backported from TelegramMessenger/quickjs 481af72 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/481af72cfc89778db371da4d47fda2a3a482b873
+License: MIT
+---
+ quickjs.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index e17dfb2..88288ad 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -29343,7 +29343,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
+                                 fd->byte_code.buf[fd->last_opcode_pos] = opcode;
+                             }
+                         }
+-                        drop_count = 1;
++                        drop_count = (opcode == OP_scope_get_ref) ? 2 : 1;
+                     }
+                     break;
+                 case OP_get_super_value:
+-- 
+2.56.1

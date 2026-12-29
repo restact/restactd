@@ -10,9 +10,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SYNC = path.join(HERE, 'sync-content.mjs');
 const FIX = path.join(HERE, 'fixtures/sync');
-const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, dropSystemBoundary, orderViews, viewLabel, rewriteImages, stripRefs } = await import(pathToFileURL(SYNC).href);
+const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, orderViews, viewLabel, rewriteImages, stripRefs } = await import(pathToFileURL(SYNC).href);
 
-const REPO = 'https://github.com/stackumi/restactd';
+const REPO = 'https://github.com/restact/restactd';
 const PAGES = [
   { src: 'docs/http-api.md', slug: 'reference/http-api' },
   { src: 'docs/start/quickstart.md', slug: 'start/quickstart' },
@@ -96,9 +96,9 @@ test('rewriteLinks: links inside fenced code are untouched; a missing target thr
 });
 
 // ---- c4 embedding
-test('embedC4: marker becomes a mermaid fence with the .mmd content', () => {
+test('embedC4: marker embeds the LikeC4 export as Mermaid', () => {
   const out = embedC4('before\n<!-- c4:SystemContext -->\nafter\n', path.join(FIX, 'c4'), 'fail');
-  assert.equal(out, 'before\n```mermaid\nC4Context\n  title Context\n```\nafter\n');
+  assert.equal(out, 'before\n```mermaid\nflowchart TB\n  client["Client"] --> restactd["restactd"]\n```\nafter\n');
 });
 
 test('embedC4: a missing view throws in fail mode and shows a placeholder otherwise', () => {
@@ -136,7 +136,9 @@ function setup(manifest) {
 }
 const run = (root, out, ...extra) =>
   spawnSync(process.execPath, [SYNC, '--root', root, '--manifest', path.join(root, 'manifest.json'), '--out', out,
-    '--c4-dir', path.join(root, 'c4'), '--repo-url', REPO, '--base', '/restactd', ...extra], { encoding: 'utf8' });
+    '--c4-dir', path.join(root, 'c4'), '--repo-url', REPO, '--base', '/restactd', ...extra],
+    // A release build exports DOCS_REF; these cells assert the default ref.
+    { encoding: 'utf8', env: { ...process.env, DOCS_REF: '' } });
 
 test('CLI: writes pages with frontmatter, converted body, wipes stale output, keeps index.mdx and 404.md', () => {
   const { root, out } = setup();
@@ -145,11 +147,12 @@ test('CLI: writes pages with frontmatter, converted body, wipes stale output, ke
   const page = fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8');
   assert.match(page, /^---\ntitle: "Intro page"\n/);
   assert.match(page, /description: "Intro uses the guide, reads lib/);
+  assert.ok(page.includes(`editUrl: "${REPO}/edit/main/docs/intro.md"\n`));
   assert.match(page, /sidebar:\n {2}label: "Intro"\n {2}order: 1\n/);
   assert.match(page, /\(\/restactd\/guides\/guide\/#setup\)/);
   assert.match(page, new RegExp(`\\(${REPO}/blob/main/host/src/lib\\.rs\\)`));
   assert.match(page, /:::note\nRemember this\.\n:::/);
-  assert.match(page, /```mermaid\nC4Context/);
+  assert.match(page, /```mermaid\nflowchart TB/);
   assert.match(page, /\[not rewritten\]\(missing-in-fence\.md\)/);
   assert.equal(fs.readFileSync(path.join(out, 'index.mdx'), 'utf8'), 'HOME');
   assert.equal(fs.readFileSync(path.join(out, '404.md'), 'utf8'), 'NF');
@@ -157,20 +160,41 @@ test('CLI: writes pages with frontmatter, converted body, wipes stale output, ke
   assert.ok(!fs.existsSync(path.join(out, 'old')));
 });
 
-test('CLI: generates architecture/c4-all-views.md with every .mmd, context first, with human headings and an intro', () => {
+test('CLI: generates architecture/c4-all-views.md with only LikeC4 exports, context first, with human headings and an intro', () => {
   const { root, out } = setup();
+  fs.writeFileSync(path.join(root, 'c4/other-HostOther.mmd'), 'flowchart TB');
+  fs.writeFileSync(path.join(root, 'c4/likec4-Service_v2-API.mmd'), 'flowchart LR\n  api["HTTP API"]');
   assert.equal(run(root, out).status, 0);
   const p = fs.readFileSync(path.join(out, 'architecture/c4-all-views.md'), 'utf8');
+  assert.equal(p.match(/```mermaid/g)?.length, 3);
+  assert.match(p, /## Service_v2-API/);
+  assert.doesNotMatch(p, /HostOther|<!-- c4:/);
   const a = p.indexOf('## System context'), b = p.indexOf('## Containers');
   assert.ok(a > 0 && b > a, 'System context before Containers');
   assert.match(p, /^[^#\n].*\.\n/m, 'a one-sentence intro');
-  assert.match(p, /```mermaid\nC4Container/);
-  assert.match(p, /```mermaid\nC4Context/);
+  assert.match(p, /```mermaid\n---\nconfig:\n  htmlLabels: false\n---\nflowchart LR/);
+  assert.match(p, /```mermaid\nflowchart TB/);
+  assert.match(p, /\neditUrl: false\n/, 'a generated page has no source to edit');
+});
+
+test('CLI: without --repo-url the edit link uses the site config repository and branch', async () => {
+  const { REPO_URL, REPO_BRANCH } = await import(pathToFileURL(path.join(HERE, '../site.config.mjs')).href);
+  const { root, out } = setup();
+  const r = spawnSync(process.execPath, [SYNC, '--root', root, '--manifest', path.join(root, 'manifest.json'), '--out', out,
+    '--c4-dir', path.join(root, 'c4')], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8').includes(`editUrl: "${REPO_URL}/edit/${REPO_BRANCH}/docs/intro.md"\n`));
+});
+
+test('CLI: a repo URL with a trailing slash still gives a clean edit link', () => {
+  const { root, out } = setup();
+  assert.equal(run(root, out, '--repo-url', `${REPO}/`).status, 0);
+  assert.ok(fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8').includes(`editUrl: "${REPO}/edit/main/docs/intro.md"\n`));
 });
 
 test('CLI: a missing c4 view fails by default and passes with --c4-missing placeholder', () => {
   const { root, out } = setup();
-  fs.rmSync(path.join(root, 'c4/structurizr-SystemContext.mmd'));
+  fs.rmSync(path.join(root, 'c4/likec4-SystemContext.mmd'));
   const r = run(root, out);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /SystemContext/);
@@ -193,6 +217,7 @@ test('CLI: a missing src fails unless --allow-missing, which writes a marked stu
   const stub = fs.readFileSync(path.join(out, 'guides/later.md'), 'utf8');
   assert.match(stub, /title: "Later"/);
   assert.match(stub, /This page is a stub/);
+  assert.match(stub, /\neditUrl: false\n/, 'a stub has no source to edit');
 });
 
 test('CLI: a duplicate slug fails naming the slug', () => {
@@ -272,9 +297,9 @@ test('CLI: referenced images are copied to public/docs-assets and the reference 
 // ---- wildcard c4 markers
 test('embedC4: <!-- c4:Prefix* --> embeds every matching view, naturally sorted, each under a caption', () => {
   const d = tmp();
-  for (const k of ['HostSupport10', 'HostSupport2', 'HostSupport1', 'HostOther']) fs.writeFileSync(path.join(d, `structurizr-${k}.mmd`), `graph ${k}\n`);
+  for (const k of ['HostSupport10', 'HostSupport2', 'HostSupport1', 'HostOther']) fs.writeFileSync(path.join(d, `likec4-${k}.mmd`), `flowchart LR\n  ${k}\n`);
   const out = embedC4('x\n<!-- c4:HostSupport* -->\ny\n', d, 'fail');
-  assert.equal(out, 'x\n**HostSupport1**\n\n```mermaid\ngraph HostSupport1\n```\n\n**HostSupport2**\n\n```mermaid\ngraph HostSupport2\n```\n\n**HostSupport10**\n\n```mermaid\ngraph HostSupport10\n```\ny\n');
+  assert.equal(out, 'x\n**Part 1 of 3**\n\n```mermaid\nflowchart LR\n  HostSupport1\n```\n\n**Part 2 of 3**\n\n```mermaid\nflowchart LR\n  HostSupport2\n```\n\n**Part 3 of 3**\n\n```mermaid\nflowchart LR\n  HostSupport10\n```\ny\n');
   assert.doesNotMatch(out, /HostOther/);
 });
 
@@ -309,21 +334,26 @@ test('rewriteLinks: a reference-style link to a decision record throws', () => {
   assert.equal(rw('See [x][r].\n\n[r]: ../../host/src/lib.rs\n'), `See [x][r].\n\n[r]: ${REPO}/blob/main/host/src/lib.rs\n`);
 });
 
-test('oneLight: the restactd boundary loses the focus stroke; the host and other styles are untouched', () => {
-  const src = 'subgraph 10 ["restactd"]\n  style 10 fill:#ffffff,stroke:#56d5c9,color:#56d5c9\n  subgraph 11 ["Host"]\n    style 11 fill:#ffffff,stroke:#56d5c9,color:#56d5c9\n';
-  const out = oneLight(src);
-  assert.match(out, /style 10 fill:#ffffff\n/);
-  assert.match(out, /style 11 fill:#ffffff,stroke:#56d5c9,color:#56d5c9/);
+test('embedC4: preserves Containers boundaries, labels and styles exactly', () => {
+  const dir = path.join(FIX, 'c4');
+  const source = fs.readFileSync(path.join(dir, 'likec4-Containers.mmd'), 'utf8');
+  assert.equal(embedC4('<!-- c4:Containers -->', dir), '```mermaid\n' + source + '```');
 });
 
-test('dropSystemBoundary: the restactd box goes, its children and the other nodes stay', () => {
-  const src = ['graph TB', '  subgraph diagram ["View"]', '    4["Other"]', '    subgraph 10 ["restactd"]', '      style 10 fill:#ffffff', '      11["Host"]', '    end', '    11-. "Uses" .->4', '  end'].join('\n');
-  const out = dropSystemBoundary(src);
-  assert.doesNotMatch(out, /restactd|style 10/);
-  assert.match(out, /11\["Host"\]/);
-  assert.equal(out.split('\n').filter((l) => /^\s*end$/.test(l)).length, 1, 'only the diagram end is left');
-  assert.equal(dropSystemBoundary('graph TB\n  a-->b'), 'graph TB\n  a-->b');
-  assert.throws(() => dropSystemBoundary('subgraph 10 ["restactd"]\n  subgraph 11 ["Host"]\n  end\nend'), /nested subgraph/);
+test('embedC4: single and wildcard markers accept every character the exporter allows in a key', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'likec4-Service_v2-API.mmd'), 'flowchart LR\n  api\n');
+  for (const key of ['Service_v2-API', 'Service_v2-*']) {
+    assert.match(embedC4(`<!-- c4:${key} -->`, dir), /```mermaid\nflowchart LR\n  api\n```/);
+  }
+});
+
+test('embedC4: other Mermaid files cannot fill a missing single view or wildcard', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'other-HostSupport.mmd'), 'flowchart TB');
+  for (const key of ['HostSupport', 'HostSupport*']) {
+    assert.throws(() => embedC4(`<!-- c4:${key} -->`, dir), /HostSupport/);
+  }
 });
 
 // ---- stripRefs (manifest flag stripRefs: true)
@@ -385,4 +415,82 @@ test('stripRefs: a link destination is not a ref list; an emptied bullet throws'
   assert.throws(() => stripRefs('- (#5)\n', 'CHANGELOG.md'), /CHANGELOG\.md.*empty/i);
   assert.throws(() => stripRefs('  * (ADR-0001, #2)\n', 'CHANGELOG.md'), /empty/i);
   assert.equal(stripRefs('- kept (#5)\n', 'CHANGELOG.md'), '- kept\n');
+});
+
+// ---- the editor stubs and the release ref
+const STUBS = ['sdk/js/restact.d.ts', 'sdk/python/restact.pyi', 'sdk/python/__builtins__.pyi'];
+const guide = (md, over = {}) => rw(md, { srcPath: 'docs/guides/javascript.md', ...over });
+
+test('rewriteLinks: a guide\'s relative link to each editor stub becomes an absolute blob URL on main', () => {
+  for (const s of STUBS) {
+    assert.equal(guide(`[stub](../../${s})`), `[stub](${REPO}/blob/main/${s})`);
+  }
+});
+
+test('rewriteLinks: a release ref replaces main in blob and tree links; unset or empty keeps main', () => {
+  assert.equal(guide('[s](../../sdk/js/restact.d.ts)', { ref: 'v1.2.3' }), `[s](${REPO}/blob/v1.2.3/sdk/js/restact.d.ts)`);
+  assert.equal(guide('[d](../../host/src)', { ref: 'v1.2.3' }), `[d](${REPO}/tree/v1.2.3/host/src)`);
+  assert.equal(guide('[s](../../sdk/js/restact.d.ts)', { ref: '' }), `[s](${REPO}/blob/main/sdk/js/restact.d.ts)`);
+  assert.equal(guide('[s](../../sdk/js/restact.d.ts)', { ref: undefined }), `[s](${REPO}/blob/main/sdk/js/restact.d.ts)`);
+});
+
+const BAD_REFS = ['v1 2', 'v1\t2', 'a..b', '../x', '-v1', 'v1;rm', 'v1?x', 'v1#x', 'v1@{0}', 'v\xe9', 'v1/', '/v1', 'a//b', '.', './x', 'a/./b', 'a/-b'];
+
+test('rewriteLinks: a ref that is not a plausible tag or branch name is refused, not put in a URL', () => {
+  for (const ref of BAD_REFS) {
+    assert.throws(() => guide('[s](../../sdk/js/restact.d.ts)', { ref }), /ref/i, JSON.stringify(ref));
+  }
+  for (const ref of ['v1.2.3', 'v1.2.3-rc.1', 'v0.1.0-rc.1', 'release/v1', 'refs/tags/v1', 'main', 'a_b']) {
+    assert.doesNotThrow(() => guide('[s](../../sdk/js/restact.d.ts)', { ref }), ref);
+  }
+});
+
+const runEnv = (root, out, env, ...extra) =>
+  spawnSync(process.execPath, [SYNC, '--root', root, '--manifest', path.join(root, 'manifest.json'), '--out', out,
+    '--c4-dir', path.join(root, 'c4'), '--repo-url', REPO, '--base', '/restactd', ...extra],
+  { encoding: 'utf8', env: { ...process.env, DOCS_REF: '', ...env } });
+
+test('CLI: --ref points blob links at the ref while the edit link stays on main', () => {
+  const { root, out } = setup();
+  const r = run(root, out, '--ref', 'v1.2.3');
+  assert.equal(r.status, 0, r.stderr);
+  const page = fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8');
+  assert.ok(page.includes(`(${REPO}/blob/v1.2.3/host/src/lib.rs)`), page);
+  assert.ok(page.includes(`editUrl: "${REPO}/edit/main/docs/intro.md"\n`), 'the edit link stays on main');
+});
+
+test('CLI: the DOCS_REF environment variable is the default ref; empty means main', () => {
+  const a = setup();
+  const ra = runEnv(a.root, a.out, { DOCS_REF: 'v9.8.7' });
+  assert.equal(ra.status, 0, ra.stderr);
+  const pa = fs.readFileSync(path.join(a.out, 'start/intro.md'), 'utf8');
+  assert.ok(pa.includes(`(${REPO}/blob/v9.8.7/host/src/lib.rs)`), pa);
+  assert.ok(pa.includes(`editUrl: "${REPO}/edit/main/docs/intro.md"\n`));
+  const b = setup();
+  const rb = runEnv(b.root, b.out, { DOCS_REF: '' });
+  assert.equal(rb.status, 0, rb.stderr);
+  assert.ok(fs.readFileSync(path.join(b.out, 'start/intro.md'), 'utf8').includes(`(${REPO}/blob/main/host/src/lib.rs)`));
+});
+
+test('CLI: --ref beats DOCS_REF', () => {
+  const { root, out } = setup();
+  const r = runEnv(root, out, { DOCS_REF: 'v9.8.7' }, '--ref', 'v1.2.3');
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8').includes(`/blob/v1.2.3/host/src/lib.rs`));
+});
+
+test('CLI: an implausible DOCS_REF or --ref fails the run naming ref and writes no page', () => {
+  for (const ref of BAD_REFS) {
+    const e = setup();
+    const re = runEnv(e.root, e.out, { DOCS_REF: ref });
+    assert.equal(re.status, 1, `DOCS_REF=${JSON.stringify(ref)} must exit 1`);
+    assert.match(re.stderr, /ref/i);
+    assert.ok(!fs.existsSync(path.join(e.out, 'start/intro.md')), `DOCS_REF=${JSON.stringify(ref)} wrote a page`);
+    const f = setup();
+    const rf = run(f.root, f.out, '--ref', ref);
+    assert.equal(rf.status, 1, `--ref ${JSON.stringify(ref)} must exit 1`);
+    assert.doesNotMatch(rf.stderr, /unknown argument/, '--ref must be a known flag');
+    assert.match(rf.stderr, /ref/i);
+    assert.ok(!fs.existsSync(path.join(f.out, 'start/intro.md')));
+  }
 });

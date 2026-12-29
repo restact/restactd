@@ -10,7 +10,7 @@
 //   edition = "2021"
 //
 //   [dependencies]
-//   restact-sdk = { path = "../../sdk/rust" }   # no features -> `plugin` world (log only)
+//   restact-sdk = { path = "../../sdk/rust" }   # no features -> `plugin` world (`log`, `api_root`)
 //
 //   [lib]
 //   crate-type = ["cdylib"]
@@ -19,8 +19,8 @@
 //
 // Build + deploy:
 //   cargo build --release --target wasm32-wasip2
-//   curl -X POST --data-binary @target/wasm32-wasip2/release/shout.wasm \
-//     'localhost:8080/v1/modules?verb=text:shout&kind=function&exec=public'  # -> 201 (exec=public: born owner-only otherwise, ADR-0108)
+//   curl -X POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip2/release/shout.wasm \
+//     'localhost:8080/act/modules?verb=text:shout&kind=function&exec=public'  # -> 201 (exec=public: born owner-only otherwise, ADR-0108)
 
 use restact_sdk::{export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
 

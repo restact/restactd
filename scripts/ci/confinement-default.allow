@@ -2,3 +2,5 @@
 # One `path  # reason` per line; a reasonless entry fails, and so does one whose file no longer boots under isolation.
 scripts/ci/image-boot-smoke.sh  # boots the image in a Linux container with the default `required`; the Docker host's kernel (on Docker Desktop, its VM's) and seccomp profile must provide Landlock
 scripts/bench-isolation.sh  # Linux-only benchmark; it measures the default `required` confinement on purpose, since that is what an isolating host runs
+scripts/ci/check-suite-floors.sh  # names the variable in a message; boots no host
+scripts/ci/test-suite-floors.sh  # writes the variable into fixture suites; boots no host

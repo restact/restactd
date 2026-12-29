@@ -38,7 +38,15 @@ fn fx_capped(leg: &str, runner: &str, cap: Option<&str>) -> Fx {
 
 async fn deploy(st: &Arc<AppState>, tok: &str, root: &str) {
     let src = r#"function invoke(i){ return "1"; }"#;
-    let (s, b) = raw(st, "POST", &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"), tok, Some("text/javascript"), src).await;
+    let (s, b) = raw(
+        st,
+        "POST",
+        &format!("/act/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
+        tok,
+        Some("text/javascript"),
+        src,
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "deploy {root}:tick: {b}");
 }
 
@@ -47,7 +55,15 @@ async fn create(st: &Arc<AppState>, tok: &str, root: &str) -> (StatusCode, Strin
 }
 
 async fn create_every(st: &Arc<AppState>, tok: &str, root: &str, secs: u64) -> (StatusCode, String) {
-    raw(st, "POST", "/v1/schedules", tok, Some("application/json"), &format!(r#"{{"target":"{root}:tick","intervalSeconds":{secs}}}"#)).await
+    raw(
+        st,
+        "POST",
+        "/act/schedules",
+        tok,
+        Some("application/json"),
+        &format!(r#"{{"target":"{root}:tick","intervalSeconds":{secs}}}"#),
+    )
+    .await
 }
 
 fn id_of(body: &str) -> String {
@@ -64,7 +80,7 @@ fn churn(f: &Fx, root: &str, stop: &Arc<AtomicBool>, loops: usize) -> Vec<tokio:
                 while !stop.load(Ordering::SeqCst) {
                     let (s, b) = create_every(&st, &tok, &root, 1_000_000).await;
                     if s == StatusCode::CREATED {
-                        let (s, _) = raw(&st, "DELETE", &format!("/v1/schedules/{}", id_of(&b)), &tok, None, "").await;
+                        let (s, _) = raw(&st, "DELETE", &format!("/act/schedules/{}", id_of(&b)), &tok, None, "").await;
                         if s == StatusCode::TOO_MANY_REQUESTS {
                             tokio::time::sleep(Duration::from_millis(2)).await;
                         }
@@ -99,7 +115,7 @@ async fn bob_writes_ahead(f: &Fx, bob: &str, root: &str) -> Vec<usize> {
         assert_eq!(s, StatusCode::CREATED, "bob's create: {b}");
         let at = f.gate.first_put_since("bob", before).expect("bob's create reached the store");
         ahead.push(at - before);
-        let (s, _) = raw(&f.st, "DELETE", &format!("/v1/schedules/{}", id_of(&b)), bob, None, "").await;
+        let (s, _) = raw(&f.st, "DELETE", &format!("/act/schedules/{}", id_of(&b)), bob, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "bob's delete");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -199,7 +215,13 @@ fn retry_after(h: &axum::http::HeaderMap) -> Option<String> {
     h.get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
-async fn raw_full(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, body: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+async fn raw_full(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: &str,
+    body: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
     use axum::body::Body;
     use axum::http::{header, Request};
     use tower::ServiceExt;
@@ -207,7 +229,10 @@ async fn raw_full(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, body: 
     if !body.is_empty() {
         b = b.header(header::CONTENT_TYPE, "application/json");
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
     let (s, h) = (resp.status(), resp.headers().clone());
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (s, h, String::from_utf8_lossy(&bytes).to_string())
@@ -217,7 +242,10 @@ async fn raw_full(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, body: 
 async fn until_held(f: &Fx, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while f.gate.entered() == 0 {
-        assert!(Instant::now() < deadline, "{what}: the first write never reached its hold (the intercept did not fire)");
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the first write never reached its hold (the intercept did not fire)"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -247,8 +275,20 @@ async fn a_create_over_the_cap_is_refused_at_once_and_the_slot_is_released() {
         });
         until_held(&f, &format!("[{leg}] create")).await;
 
-        let second = tokio::time::timeout(Duration::from_secs(2), raw_full(&f.st, "POST", "/v1/schedules", &f.tok, &format!(r#"{{"target":"{root_a}:tick","intervalSeconds":10}}"#))).await;
-        let (s, h, b) = second.unwrap_or_else(|_| panic!("[{leg}] alice's second concurrent create was not refused while her first was in flight"));
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            raw_full(
+                &f.st,
+                "POST",
+                "/act/schedules",
+                &f.tok,
+                &format!(r#"{{"target":"{root_a}:tick","intervalSeconds":10}}"#),
+            ),
+        )
+        .await;
+        let (s, h, b) = second.unwrap_or_else(|_| {
+            panic!("[{leg}] alice's second concurrent create was not refused while her first was in flight")
+        });
         assert_quota_refusal(leg, "second create", s, &h, &b);
 
         let bob_create = tokio::spawn({
@@ -288,18 +328,24 @@ async fn a_delete_over_the_cap_is_refused_at_once_and_the_slot_is_released() {
         f.gate.arm(0, 1);
         let _release = ReleaseOnDrop(f.gate.clone());
         let first = tokio::spawn({
-            let (st, tok, uri) = (f.st.clone(), f.tok.clone(), format!("/v1/schedules/{d1}"));
+            let (st, tok, uri) = (f.st.clone(), f.tok.clone(), format!("/act/schedules/{d1}"));
             async move { raw(&st, "DELETE", &uri, &tok, None, "").await }
         });
         until_held(&f, &format!("[{leg}] delete")).await;
 
-        let second = tokio::time::timeout(Duration::from_secs(2), raw_full(&f.st, "DELETE", &format!("/v1/schedules/{d2}"), &f.tok, "")).await;
-        let (s, h, b) = second.unwrap_or_else(|_| panic!("[{leg}] alice's second concurrent delete was not refused while her first was in flight"));
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            raw_full(&f.st, "DELETE", &format!("/act/schedules/{d2}"), &f.tok, ""),
+        )
+        .await;
+        let (s, h, b) = second.unwrap_or_else(|_| {
+            panic!("[{leg}] alice's second concurrent delete was not refused while her first was in flight")
+        });
         assert_quota_refusal(leg, "second delete", s, &h, &b);
         assert!(f.stored(&d2).is_some(), "[{leg}] the refused delete left the schedule in place");
 
         let bob_del = tokio::spawn({
-            let (st, uri, bob) = (f.st.clone(), format!("/v1/schedules/{bob_id}"), bob.clone());
+            let (st, uri, bob) = (f.st.clone(), format!("/act/schedules/{bob_id}"), bob.clone());
             async move { raw(&st, "DELETE", &uri, &bob, None, "").await }
         });
         f.gate.release();
@@ -307,7 +353,7 @@ async fn a_delete_over_the_cap_is_refused_at_once_and_the_slot_is_released() {
         assert_eq!(s, StatusCode::NO_CONTENT, "[{leg}] alice's first delete: {b}");
         let (s, b) = bob_del.await.unwrap();
         assert_eq!(s, StatusCode::NO_CONTENT, "[{leg}] bob's concurrent delete: {b}");
-        let (s, b) = raw(&f.st, "DELETE", &format!("/v1/schedules/{d2}"), &f.tok, None, "").await;
+        let (s, b) = raw(&f.st, "DELETE", &format!("/act/schedules/{d2}"), &f.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{leg}] alice's retry after the first finished: {b}");
     }
 }
@@ -331,7 +377,14 @@ async fn a_dropped_create_keeps_its_slot_until_the_write_ends() {
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled(), "[{leg}] the client request was dropped");
 
-        let (s, h, b) = raw_full(&f.st, "POST", "/v1/schedules", &f.tok, &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#)).await;
+        let (s, h, b) = raw_full(
+            &f.st,
+            "POST",
+            "/act/schedules",
+            &f.tok,
+            &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#),
+        )
+        .await;
         assert_quota_refusal(leg, "create after the client dropped its first", s, &h, &b);
 
         f.gate.release();
@@ -342,7 +395,10 @@ async fn a_dropped_create_keeps_its_slot_until_the_write_ends() {
             if s == StatusCode::CREATED {
                 break;
             }
-            assert!(s == StatusCode::TOO_MANY_REQUESTS && Instant::now() < deadline, "[{leg}] the slot never freed after the write ended: {s} {b}");
+            assert!(
+                s == StatusCode::TOO_MANY_REQUESTS && Instant::now() < deadline,
+                "[{leg}] the slot never freed after the write ended: {s} {b}"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -366,14 +422,14 @@ async fn a_dropped_delete_keeps_its_slot_until_the_write_ends() {
         f.gate.arm(0, 1);
         let _release = ReleaseOnDrop(f.gate.clone());
         let first = tokio::spawn({
-            let (st, tok, uri) = (f.st.clone(), f.tok.clone(), format!("/v1/schedules/{d1}"));
+            let (st, tok, uri) = (f.st.clone(), f.tok.clone(), format!("/act/schedules/{d1}"));
             async move { raw(&st, "DELETE", &uri, &tok, None, "").await }
         });
         until_held(&f, &format!("[{leg}] delete")).await;
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled(), "[{leg}] the client request was dropped");
 
-        let (s, h, b) = raw_full(&f.st, "DELETE", &format!("/v1/schedules/{d2}"), &f.tok, "").await;
+        let (s, h, b) = raw_full(&f.st, "DELETE", &format!("/act/schedules/{d2}"), &f.tok, "").await;
         assert_quota_refusal(leg, "delete after the client dropped its first", s, &h, &b);
         assert!(f.stored(&d2).is_some(), "[{leg}] the refused delete left the schedule in place");
 
@@ -381,11 +437,14 @@ async fn a_dropped_delete_keeps_its_slot_until_the_write_ends() {
         // The released write is an fsync on the filesystem leg, which can stall for seconds under load.
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let (s, b) = raw(&f.st, "DELETE", &format!("/v1/schedules/{d2}"), &f.tok, None, "").await;
+            let (s, b) = raw(&f.st, "DELETE", &format!("/act/schedules/{d2}"), &f.tok, None, "").await;
             if s == StatusCode::NO_CONTENT {
                 break;
             }
-            assert!(s == StatusCode::TOO_MANY_REQUESTS && Instant::now() < deadline, "[{leg}] the slot never freed after the write ended: {s} {b}");
+            assert!(
+                s == StatusCode::TOO_MANY_REQUESTS && Instant::now() < deadline,
+                "[{leg}] the slot never freed after the write ended: {s} {b}"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }

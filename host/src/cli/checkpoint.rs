@@ -18,8 +18,8 @@ use super::healthcheck::Failure;
 use crate::checkpoint::{remove_stale_partials, write_stamp, PARTIAL_PREFIX};
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, OfflineRefusal};
 use crate::store::{
-    copy_snapshot, fs_store_root, old_layout_refusal, resolve_loose, sync_dir, sync_tree, under_store_root, verify_snapshot, FORMAT_FILE,
-    STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
+    copy_of_snapshot, copy_snapshot, fs_store_root, old_layout_refusal, resolve_loose, sync_dir, sync_tree,
+    under_store_root, verify_snapshot, wipe_unfinished, FORMAT_FILE, STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
 };
 
 /// What the command line asked for.
@@ -51,20 +51,14 @@ pub(super) fn fail(code: u8, msg: impl Into<String>) -> Failure {
 pub(super) fn data_dir(what: &str, may_be_missing: bool) -> Result<PathBuf, Failure> {
     if crate::env_opt("RESTACT_DATABASE_URL").is_some() {
         return Err(if cfg!(feature = "postgres") {
-            fail(
-                3,
-                "PostgreSQL is backed up with its own tools, pg_dump and pg_restore; see docs/operate/storage.md",
-            )
+            fail(3, "PostgreSQL is backed up with its own tools, pg_dump and pg_restore; see docs/operate/storage.md")
         } else {
             // The same refusal the server gives at boot (restact#477), without its `fatal:` prefix.
             fail(2, crate::NO_POSTGRES_MESSAGE)
         });
     }
     let Some(dir) = crate::env_opt("RESTACT_DATA_DIR") else {
-        return Err(fail(
-            2,
-            format!("RESTACT_DATA_DIR is not set: an in-memory host has nothing durable to {what}"),
-        ));
+        return Err(fail(2, format!("RESTACT_DATA_DIR is not set: an in-memory host has nothing durable to {what}")));
     };
     let dir = PathBuf::from(dir);
     let shown = one_line(&dir.display().to_string());
@@ -102,13 +96,20 @@ pub(super) fn check_offline_root(dir: &Path, doing: &str, who: &str) -> Result<(
     if !is_store_root(&store) {
         return Err(fail(2, format!("RESTACT_DATA_DIR {name} is not a store root: it is missing, empty or has no {STORE_SUBDIR}/{FORMAT_FILE}")));
     }
-    let stamp = std::fs::read_to_string(store.join(FORMAT_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let stamp = std::fs::read_to_string(store.join(FORMAT_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     if stamp.as_ref().and_then(|v| v.get("format")).and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
         return Err(fail(2, format!("RESTACT_DATA_DIR {name} holds a {STORE_SUBDIR}/{FORMAT_FILE} that does not name {STORE_FORMAT}, the format this binary reads")));
     }
     for sub in ["blobs", "state"] {
         if !store.join(sub).is_dir() {
-            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; {who} creates nothing")));
+            // A failed reset can leave no `state/`; a server start makes it.
+            let then = match sub == "state" && wipe_unfinished(&store).unwrap_or(false) {
+                true => ". It holds an interrupted reset: start the server once",
+                false => "",
+            };
+            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; {who} creates nothing{then}")));
         }
     }
     Ok(())
@@ -171,7 +172,10 @@ pub(super) fn run(args: Args) -> Result<Done, Failure> {
         return Err(fail(2, msg));
     }
     if !is_store_root(&fs_store_root(&dir)) {
-        return Err(fail(2, format!("RESTACT_DATA_DIR {} is not a store root (it has no {STORE_SUBDIR}/{FORMAT_FILE})", shown(&dir))));
+        return Err(fail(
+            2,
+            format!("RESTACT_DATA_DIR {} is not a store root (it has no {STORE_SUBDIR}/{FORMAT_FILE})", shown(&dir)),
+        ));
     }
     let data = std::fs::canonicalize(&dir).map_err(|e| fail(2, format!("RESTACT_DATA_DIR {}: {e}", shown(&dir))))?;
     let out = match &args.out {
@@ -227,7 +231,12 @@ fn out_target(shown: PathBuf, resolved: PathBuf) -> Target {
 
 /// Copy with `fill`, then stamp, verify, flush and give the snapshot its name. A failure removes
 /// the partial directory.
-fn publish(t: &Target, created: u64, reason: &str, fill: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), Failure> {
+fn publish(
+    t: &Target,
+    created: u64,
+    reason: &str,
+    fill: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), Failure> {
     // Create-new: whatever stands at the partial path is not ours to extend or to delete.
     if let Err(e) = std::fs::create_dir(&t.partial) {
         return Err(fail(1, format!("cannot create {}: {e}", shown(&t.partial))));
@@ -238,7 +247,8 @@ fn publish(t: &Target, created: u64, reason: &str, fill: impl FnOnce(&Path) -> R
         verify_snapshot(&t.partial).map_err(|e| format!("the snapshot failed verification: {e}"))?;
         sync_tree(&t.partial).map_err(|e| format!("cannot flush the snapshot: {e}"))?;
         std::fs::rename(&t.partial, &t.dest).map_err(|e| format!("cannot name the snapshot: {e}"))?;
-        sync_dir(t.dest.parent().unwrap_or(Path::new("."))).map_err(|e| format!("cannot flush the snapshot's directory: {e}"))
+        sync_dir(t.dest.parent().unwrap_or(Path::new(".")))
+            .map_err(|e| format!("cannot flush the snapshot's directory: {e}"))
     };
     run().map_err(|msg| {
         let _ = std::fs::remove_dir_all(&t.partial);
@@ -248,6 +258,20 @@ fn publish(t: &Target, created: u64, reason: &str, fill: impl FnOnce(&Path) -> R
 
 /// The directory is free: copy the artifacts here, under the lock.
 fn offline(dir: &Path, data: &Path, out: Option<(PathBuf, PathBuf)>, started: Instant) -> Result<Done, Failure> {
+    // A copy opens no store, so it cannot finish an interrupted reset and waits for a start.
+    match wipe_unfinished(&fs_store_root(data)) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(fail(
+                1,
+                format!(
+                    "data directory {} holds an interrupted reset: clear what blocks store/state.wiped, if anything (correct permissions, move away a directory inside it, or unmount what is mounted there) and keep the directory itself, then start the server once and run the checkpoint again; a checkpoint through the running server is not refused. A start removes only the remaining object data. To clear verbs, schedules and grants too, run POST /admin/reset, which also deletes everything written since",
+                    shown(dir)
+                ),
+            ));
+        }
+        Err(e) => return Err(fail(1, format!("cannot read the store in {}: {e}", shown(dir)))),
+    }
     let created = now();
     let target = match out {
         Some((shown, resolved)) => out_target(shown, resolved),
@@ -258,7 +282,11 @@ fn offline(dir: &Path, data: &Path, out: Option<(PathBuf, PathBuf)>, started: In
             if under_store_root(&resolve_loose(&ckpt), data) {
                 return Err(fail(
                     2,
-                    format!("RESTACT_CHECKPOINT_DIR {} lies inside the store directory of {}", shown(&ckpt), shown(data)),
+                    format!(
+                        "RESTACT_CHECKPOINT_DIR {} lies inside the store directory of {}",
+                        shown(&ckpt),
+                        shown(data)
+                    ),
                 ));
             }
             std::fs::create_dir_all(&ckpt)
@@ -266,11 +294,17 @@ fn offline(dir: &Path, data: &Path, out: Option<(PathBuf, PathBuf)>, started: In
             remove_stale_partials(&ckpt);
             let name = fresh_name(&ckpt, created);
             let dest = ckpt.join(&name);
-            Target { shown: dest.clone(), partial: ckpt.join(format!("{PARTIAL_PREFIX}{name}")), dest, retention: Some(ckpt) }
+            Target {
+                shown: dest.clone(),
+                partial: ckpt.join(format!("{PARTIAL_PREFIX}{name}")),
+                dest,
+                retention: Some(ckpt),
+            }
         }
     };
     publish(&target, created, "offline", |p| {
-        copy_snapshot(&fs_store_root(data), Some(&data.join(WEBHOOK_REPLAY_LOG)), p).map_err(|e| format!("copying the store failed: {e}"))
+        copy_snapshot(&fs_store_root(data), Some(&data.join(WEBHOOK_REPLAY_LOG)), p)
+            .map_err(|e| format!("copying the store failed: {e}"))
     })?;
     if let Some(ckpt) = &target.retention {
         crate::checkpoint::prune_old(ckpt);
@@ -361,18 +395,13 @@ fn timed_out(e: &ureq::Error) -> bool {
 }
 
 /// A server holds the directory: ask it to checkpoint, then verify its snapshot.
-fn live(
-    dir: &Path,
-    args: &Args,
-    out: Option<(PathBuf, PathBuf)>,
-    timeout: Duration,
-) -> Result<Done, Failure> {
+fn live(dir: &Path, args: &Args, out: Option<(PathBuf, PathBuf)>, timeout: Duration) -> Result<Done, Failure> {
     let token = if args.token_stdin { Some(read_token()?) } else { None };
     let bind = crate::bind_setting();
     let addr = live_target(&bind)?;
     // A 3xx or 4xx/5xx is an answer to map, not an error; no redirect is followed and no proxy
     // variable is read (ureq 3 reads them unless told not to).
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::ureq_tls::agent_config()
         .timeout_global(Some(timeout))
         .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
         .max_redirects(0)
@@ -382,9 +411,8 @@ fn live(
         .into();
     // The address may be an IP that ADR-0117's allowlist does not name, so the request says it is
     // for `localhost`; it sends no `Origin`.
-    let mut req = agent
-        .post(&format!("http://{addr}/admin/checkpoint"))
-        .header("Host", &format!("localhost:{}", addr.port()));
+    let mut req =
+        agent.post(&format!("http://{addr}/admin/checkpoint")).header("Host", &format!("localhost:{}", addr.port()));
     if let Some(t) = &token {
         req = req.header("Authorization", &format!("Bearer {t}"));
     }
@@ -468,8 +496,7 @@ fn live(
         Some((shown_out, resolved)) => {
             let target = out_target(shown_out, resolved);
             publish(&target, created, "live", |p| {
-                copy_snapshot(&snapshot.join(STORE_SUBDIR), Some(&snapshot.join(WEBHOOK_REPLAY_LOG)), p)
-                    .map_err(|e| format!("copying the snapshot failed: {e}"))
+                copy_of_snapshot(&snapshot, p).map_err(|e| format!("copying the snapshot failed: {e}"))
             })?;
             target.shown
         }

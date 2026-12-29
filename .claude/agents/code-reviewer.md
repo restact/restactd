@@ -74,8 +74,7 @@ Only Critical and Important findings block approval. Cite file and line for ever
 - Read gate logs and background-task `.output` files with
   `grep -niE 'fail|error|panic|mismatch|EXIT=' LOG | tail -50` (widen with `-B5 -A20` around a hit); never `cat`
   or `tail -c` a multi-MB log into your context.
-- Your turn limit is a runaway guard, not a budget. If you have been working for a very long
-  time, stop at a clean point (tests green, or a clearly stated red) and report what is done, what
+- If you have been working for a very long time, stop at a clean point (tests green, or a clearly stated red) and report what is done, what
   is not, `git diff --stat`, and the exact next command, so a fresh dispatch can continue.
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
@@ -84,11 +83,9 @@ Only Critical and Important findings block approval. Cite file and line for ever
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
-  is a `gh issue create -R stackumi/restactd` with labels (exactly one type: `bug enhancement
+  is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
-  native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
-  `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.
-  `DEFERRED.md` is a frozen stub.
+  native links (sub-issue, blocked-by). Never mint a `D-` id; a fix closes its issue with `Closes #n`.
 
 Report: summarize what you did, test commands run and their results, and any concerns. Never claim
 done with failing tests.

@@ -1,16 +1,23 @@
 # Example verbs
 
-Sample ACT verb components. Built with `cargo component build --release` (excluded from the root
-Cargo workspace — different target + build tool). See [`sdk/`](../sdk/) for the authoring guide.
+Start with the word count function to see how a Rust verb receives input and
+returns a result. The summarizer shows how one verb calls another. Both examples
+have versions that use the Rust SDK and versions that use generated bindings
+directly. See [`sdk/`](../sdk/) for the authoring guide.
 
-**`<example>/src/bindings.rs` is generated AND tracked.** cargo-component rewrites it from
-[`../wit`](../wit) on every build, and the result is committed. That makes it a hand-maintained
-copy of the standard: **a `wit/` change must be followed by a regen + commit of every affected
-file, in the same change.** `make check-bindings` (`scripts/check-bindings.sh`, run in CI's
-`static` job) regenerates each one into a throwaway tree and fails with a named diff if it
-drifted — it exists because five of these files silently lagged `wit/` by five weeks.
-`./scripts/build-examples.sh` regenerates them as a side effect of building; `cargo component
-bindings` does it without compiling.
+The examples build separately from the root Cargo workspace because they target
+WebAssembly. For examples that use generated bindings directly, run
+`cargo component build --release` in the example's directory.
+
+For examples with checked-in bindings, cargo-component regenerates
+`<example>/src/bindings.rs` from [`../wit`](../wit) on every build. Git tracks
+these files. When `wit/` changes, regenerate and commit every affected file
+in the same change.
+
+Run `make check-bindings` (`scripts/check-bindings.sh`) to regenerate the files
+in a temporary tree and see any differences. CI runs this in the `static` job.Running `./scripts/build-examples.sh` updates the files as it builds.
+Use `cargo component
+bindings` to regenerate without compiling.
 
 ## Clean per-verb examples
 
@@ -26,20 +33,22 @@ bindings` does it without compiling.
 - **[`obj-probe-sdk/`](obj-probe-sdk)** — a test fixture on the SDK's `object` and `event` features (the
   `plugin-object-event` world): bound and foreign reads and writes, the caller's identity, the object's own path and
   `event::publish`. `scripts/spike-smoke.sh` and `scripts/isolation-test.sh` drive it.
+- **[`obj-probe-wscope-sdk/`](obj-probe-wscope-sdk)** — the write-scope conformance probe on the SDK's `object` feature
+  alone: only `set`, `setat`, `get` and `getat`, so a server without `event` or the gated object functions still takes
+  the upload. `scripts/verb-contract-test.sh` and `scripts/conformance-test.sh` drive it.
 - **[`bytes-sdk/`](bytes-sdk)** — a test fixture on the SDK's `object` feature that reads and writes binary
   values through `object::get_bytes_at`, `set_bytes` and `set_bytes_at`. `scripts/binary-test.sh` drives it.
 - **[`http-sdk/`](http-sdk)** — a verb on the SDK's `http` feature (the `plugin-http-handler` world): it imports
   `request` and `response` and nothing else, and answers `201` with a plain-text body. Deploy it with
-  `http=true&produces=text/plain`; `scripts/http-sdk-test.sh` drives it.
+  `http=true&produces=text/plain`; `scripts/http-verbs-test.sh` drives it.
 
 ## Object-data capability
 
 - **[`render-html/`](render-html)** — a pure **function** (`GET /…:renderHTML`) on the
   `plugin-object` world that reads its object's `document` property (Markdown) via the gated
   `object` capability ([ADR-0023](../spec/decisions/0023-object-data-capability.md)) and returns a
-  styled HTML page (`produces=text/html`). The host's `bootstrap_docs` deploys it on `docs` and
-  seeds the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs), so the project's own documentation is rendered live by this verb (see
-  `/docs.html`, which needs `RESTACT_BUILTIN_SITE=1`). Built by `scripts/build-examples.sh`.
+  styled HTML page (`produces=text/html`). `examples/restact-seed.json` deploys it on `docs:renderHTML`, and
+  `docs/restact-seed.json` seeds the docs pages as objects, so the project's own documentation is rendered live by this verb (`GET /act/docs/README:renderHTML`). Built by `scripts/build-examples.sh`.
 - **[`render-pdf/`](render-pdf)** — the same shape as `render-html`, rendering the `document`
   property to a PDF (`application/pdf`) with a small hand-written PDF writer.
 

@@ -52,7 +52,11 @@ fn unix_us() -> u64 {
 /// One line, without its newline. `extra` is already `k=v` pairs, space separated, or empty.
 pub(crate) fn format_line(side: Side, pid: u32, phase: &str, at_us: u64, dur: Duration, extra: &str) -> String {
     let sep = if extra.is_empty() { "" } else { " " };
-    format!("{PREFIX} worker={pid} side={} phase={phase} at_us={at_us} dur_us={}{sep}{extra}", side.name(), dur.as_micros())
+    format!(
+        "{PREFIX} worker={pid} side={} phase={phase} at_us={at_us} dur_us={}{sep}{extra}",
+        side.name(),
+        dur.as_micros()
+    )
 }
 
 /// Log one line as an event on its own target, so it reaches stderr through the subscriber's writer.
@@ -201,7 +205,10 @@ mod tests {
         let l = format_line(Side::Worker, 4242, "store_open", 1_700_000_000_123_456, Duration::from_micros(987), "");
         assert_eq!(l, "restact-phase worker=4242 side=worker phase=store_open at_us=1700000000123456 dur_us=987");
         let l = format_line(Side::Parent, 7, "artifact_answer", 5, Duration::from_millis(2), "cache=hit bytes=10");
-        assert_eq!(l, "restact-phase worker=7 side=parent phase=artifact_answer at_us=5 dur_us=2000 cache=hit bytes=10");
+        assert_eq!(
+            l,
+            "restact-phase worker=7 side=parent phase=artifact_answer at_us=5 dur_us=2000 cache=hit bytes=10"
+        );
         assert!(!l.contains('\n'));
         assert!(l.split(' ').skip(1).all(|kv| kv.split_once('=').is_some_and(|(k, v)| !k.is_empty() && !v.is_empty())));
     }
@@ -212,7 +219,13 @@ mod tests {
         assert!(!p.is_on());
         p.note(format_args!("k={}", 1));
         assert!(p.extra.is_empty());
-        let mut p = Phase { stamp: Some(Stamp { at_us: 1, start: Instant::now() }), side: Side::Worker, pid: 1, name: "x", extra: String::new() };
+        let mut p = Phase {
+            stamp: Some(Stamp { at_us: 1, start: Instant::now() }),
+            side: Side::Worker,
+            pid: 1,
+            name: "x",
+            extra: String::new(),
+        };
         assert!(p.is_on());
         p.note(format_args!("k={}", 1));
         p.note(format_args!("j={}", 2));

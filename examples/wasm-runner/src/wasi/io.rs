@@ -196,9 +196,7 @@ pub fn shadow_list_calls<T: 'static>(linker: &mut Linker<T>, get: fn(&mut T) -> 
     polls.func_wrap(
         "poll",
         move |mut c: StoreContextMut<'_, T>, (list,): (WasmList<Resource<Pollable>>,)| -> wasmtime::Result<(Vec<u32>,)> {
-            if list.len() > MAX_POLL_LIST {
-                return refused(format!("poll of {} pollables exceeds limit {MAX_POLL_LIST}", list.len()));
-            }
+            poll_cap(list.len())?;
             let mut v = Vec::with_capacity(list.len());
             for p in list.iter(c.as_context_mut())? {
                 v.push(p?);
@@ -207,6 +205,15 @@ pub fn shadow_list_calls<T: 'static>(linker: &mut Linker<T>, get: fn(&mut T) -> 
         },
     )?;
     linker.allow_shadowing(false);
+    Ok(())
+}
+
+/// The poll list's cap, checked before the list is lifted: the stock lift reserves the whole list
+/// first, and each lent copy counts against the handle cap only as it is lifted.
+fn poll_cap(len: usize) -> wasmtime::Result<()> {
+    if len > MAX_POLL_LIST {
+        return refused(format!("poll of {len} pollables exceeds limit {MAX_POLL_LIST}"));
+    }
     Ok(())
 }
 
@@ -231,5 +238,14 @@ mod tests {
         let one = |r: &Resource<Pollable>| Resource::<Pollable>::new_borrow(r.rep());
         assert_eq!(poll_list(&mut w, &[one(&fresh), one(&ready)]).unwrap(), [1], "only the ready one answers");
         assert_eq!(poll_list(&mut w, &[one(&fresh)]).unwrap(), [0], "a zero that has yielded is ready on the next poll");
+    }
+
+    // A pair run cannot tell this refusal from the handle cap's, which the lift reaches at the same
+    // length, so the cap is pinned here.
+    #[test]
+    fn the_poll_list_cap_serves_its_length_and_refuses_one_more() {
+        assert!(poll_cap(MAX_POLL_LIST).is_ok());
+        let e = poll_cap(MAX_POLL_LIST + 1).unwrap_err();
+        assert_eq!(e.to_string(), format!("poll of {} pollables exceeds limit {MAX_POLL_LIST}", MAX_POLL_LIST + 1));
     }
 }

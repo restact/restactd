@@ -42,7 +42,11 @@ fn no_principal_label_equals_a_webhook_key() {
         let w = CostAccount::webhook(owner).quota_key();
         assert!(w.starts_with('\u{1}'), "{owner:?}: {w:?}");
         for label in owners.iter().chain(&["", "\u{2}webhook\u{2}alice", "webhookalice", "webhook\u{200B}alice"]) {
-            assert_ne!(CostAccount::principal(label).quota_key(), w, "label {label:?} must not equal the key of owner {owner:?}");
+            assert_ne!(
+                CostAccount::principal(label).quota_key(),
+                w,
+                "label {label:?} must not equal the key of owner {owner:?}"
+            );
         }
     }
 }
@@ -59,7 +63,8 @@ fn a_debit_to_a_webhook_account_leaves_every_other_tally_unchanged() {
         q.debit_account(&acct, 40);
         q.debit_account(&acct, 2);
         assert_eq!(q.account_usage(&acct), (42, 2), "{vars:?}: the account is billed");
-        for other in [CostAccount::principal("alice"), CostAccount::principal("anonymous"), CostAccount::webhook("bob")] {
+        for other in [CostAccount::principal("alice"), CostAccount::principal("anonymous"), CostAccount::webhook("bob")]
+        {
             assert_eq!(q.account_usage(&other), (0, 0), "{vars:?}: {other:?} is untouched");
         }
         assert!(q.exceeded("alice").is_none() && q.exceeded("anonymous").is_none());
@@ -77,7 +82,11 @@ fn a_principal_account_is_billed_under_its_label_and_only_when_a_principal_cap_i
     capped.debit_account(&CostAccount::principal("bob"), 7);
     assert_eq!(capped.account_usage(&CostAccount::principal("bob")), (7, 1));
     capped.debit(&key(&CostAccount::principal("bob")), 3);
-    assert_eq!(capped.account_usage(&CostAccount::principal("bob")), (10, 2), "the label-keyed debit and the typed one share a tally");
+    assert_eq!(
+        capped.account_usage(&CostAccount::principal("bob")),
+        (10, 2),
+        "the label-keyed debit and the typed one share a tally"
+    );
 }
 
 /// Egress calls, bytes and wall time are billed to the account, never to the owner's label, and a cap the
@@ -90,7 +99,11 @@ fn egress_is_billed_to_the_account_and_an_operators_cap_applies_to_it() {
         q.debit_egress_account(&acct, 1_000_000, 900);
     }
     assert_eq!(q.account_egress_usage(&acct), (5, 5_000_000, 4500));
-    assert_eq!(q.account_egress_usage(&CostAccount::principal("alice")), (0, 0, 0), "the owner's own egress tally is untouched");
+    assert_eq!(
+        q.account_egress_usage(&CostAccount::principal("alice")),
+        (0, 0, 0),
+        "the owner's own egress tally is untouched"
+    );
     assert_eq!(q.egress_usage("alice"), (0, 0, 0));
     assert!(q.egress_exceeded_account(&acct).is_none(), "egress takes no default cap");
 
@@ -100,7 +113,10 @@ fn egress_is_billed_to_the_account_and_an_operators_cap_applies_to_it() {
     q.debit_egress_account(&acct, 10, 1);
     let hit = q.egress_exceeded_account(&acct).expect("the account is at its egress cap");
     assert_eq!(hit.dimension, "egress_calls");
-    assert!(q.egress_exceeded_account(&CostAccount::webhook("bob")).is_none(), "another owner's account has its own tally");
+    assert!(
+        q.egress_exceeded_account(&CostAccount::webhook("bob")).is_none(),
+        "another owner's account has its own tally"
+    );
     assert!(q.egress_exceeded_account(&CostAccount::principal("alice")).is_none(), "and so does the owner's label");
 }
 
@@ -128,7 +144,9 @@ fn a_delivery_takes_its_slot_under_the_accounts_key_at_the_per_principal_cap() {
     let pi = Arc::new(PrincipalInflight::new(Some(2), Some(1)));
     let acct = CostAccount::webhook("alice");
     let a = pi.try_slot_account(&acct).expect("admitted").expect("a capped account gets a slot");
-    let b = pi.try_slot_account(&acct).expect("a second slot: the per-principal cap is 2, the anonymous cap 1 does not apply");
+    let b = pi
+        .try_slot_account(&acct)
+        .expect("a second slot: the per-principal cap is 2, the anonymous cap 1 does not apply");
     assert!(b.is_some());
     assert!(pi.try_slot_account(&acct).is_err(), "the third is refused at the cap");
     assert_eq!(pi.live_keys(), 1, "one key holds the slots");
@@ -226,7 +244,8 @@ fn an_operators_fuel_cap_applies_to_the_account_and_its_calls_keep_the_default()
 #[test]
 fn the_operators_window_is_the_accounts_window_and_a_clock_past_it_resets_the_tally() {
     let clock = ManualClock::new();
-    let q = Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_CALLS", "1"), ("RESTACT_QUOTA_WINDOW_SECS", "60")])).with_clock(clock.clone());
+    let q = Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_CALLS", "1"), ("RESTACT_QUOTA_WINDOW_SECS", "60")]))
+        .with_clock(clock.clone());
     let acct = CostAccount::webhook("alice");
     q.debit_account(&acct, 5);
     let hit = q.exceeded_account(&acct).expect("at its cap");

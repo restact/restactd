@@ -1,16 +1,21 @@
 # WIT interfaces
 
-Every verb is a WebAssembly component that targets one world of the WIT package `rest-act:plugin@0.1.0`. The world a verb targets lists the only host functions it can call, so it doubles as the verb's capability manifest.
+A WIT world lists the host functions a WebAssembly component can import.
+When building a verb, choose the smallest world in `rest-act:plugin@0.1.0`
+that covers the operations your verb needs.
 
 The package lives in [`wit/`](../../wit/). Check it with `wasm-tools component wit wit/`.
 
 ## Worlds
 
-A world imports interfaces and exports one function, `invoke`. A host links only the imports a component declares, so a verb that does not import `compose` cannot reach it.
+Each world imports interfaces and exports `invoke`. The host links only
+imports the component declares. For example, a verb must import `compose`
+to call another verb. An import alone doesn’t guarantee access. The host
+also checks capability grants and permissions.
 
 | World | Imports | Use |
 |---|---|---|
-| `plugin` | `host` | The minimal verb: structured logging only. |
+| `plugin` | `host` | The minimal verb: structured logging and the API root's path. |
 | `plugin-compose` | `host`, `compose` | Calls other verbs. |
 | `plugin-identity` | `host`, `identity` | Reads who is calling. |
 | `plugin-object` | `host`, `object`, `identity` | Reads and writes the data of its object. |
@@ -35,21 +40,28 @@ Every world exports the same function.
 export invoke: func(input: payload) -> result<payload, invocation-error>;
 ```
 
-`payload` is `list<u8>`. The HTTP layer carries the encoding, which is JSON by default. An `invocation-error` has a stable `code` and a human-readable `message`; the host maps the code to an HTTP status and a problem document. See [Errors and status codes](errors.md).
+`payload` is `list<u8>`. The HTTP layer identifies the media type. Script
+verbs default to JSON and compiled components default to raw binary. An
+`invocation-error` has a stable `code` and a human-readable `message`.
+The host maps the code to an HTTP status and a problem document. See
+[Errors and status codes](errors.md).
 
 ## Interfaces
 
 ### host
 
-Ambient: every verb gets it.
+Every verb has access to this interface without a separate grant.
 
 | Function | Meaning |
 |---|---|
 | `log(level, message)` | Emit a log record. Levels are `trace`, `debug`, `info`, `warn`, `error`. Rate-limited per tenant. |
+| `api-root()` | The path of the API root as a client reaches it: the base URL's path prefix, then `/act`. `/act` on restactd, the same in every call. Feature `host-api-root`, always advertised here. |
 
 ### compose
 
-Gated by the `plugin-compose` family of worlds, and by the call graph declared at deploy time with `?calls=`, each edge's kind recorded when the verb is written.
+Choose a world that imports composition, such as `plugin-compose`. Declare
+the routes the verb can call with `?calls=` when you deploy it. The host
+records each target’s kind when you save the verb.
 
 | Function | Meaning |
 |---|---|
@@ -59,41 +71,69 @@ See [Compose verbs](../guides/composition.md).
 
 ### object
 
-Gated. Reads and writes the data properties of the object the verb is bound to, and of other objects by path. Every call is checked against the caller's access, so a verb never reads or writes what its caller could not.
+This interface requires a grant. Use it to read and write properties of the
+bound object or address other objects by path. The host checks each operation
+against the identity the verb runs as. By default that’s the caller. With
+`runs_as=owner`, it’s the verb’s owner. A helper can also inherit
+[lent authority](../concepts/identity-and-authority.md#lent-authority).
 
 | Function | Meaning | Feature |
 |---|---|---|
 | `get(name)` | Read a property of the bound object. `none` when absent or not readable. | `object-data-read` |
 | `set(name, value)` | Write a property of the bound object. Buffered and merged only if the invocation succeeds. | `object-data-access` |
-| `get-at(path, name)` | Read a property of another object. | `object-data-read` |
+| `get-at(path, name)` | Read a property of another object. On the bound object's own path (`path()`), a name this invocation wrote or removed reads from its buffer and any other name is read fresh from the store, except that an inherited member of an object this call is still creating reads as `get` does, so a `set-at-if` on it cannot match until the object is stored. | `object-data-read` |
 | `set-at(path, name, value)` | Write a property of another object. Allowed only if the caller could write it through the data plane. | `object-data-access` |
-| `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. | `object-remove` |
-| `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. | `object-remove` |
+| `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. More than 1,024 distinct names, or 1 MiB of names, removed from one object in a call is `object-too-large`. | `object-remove` |
+| `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. When it is held until the invocation succeeds (`atomic-invocation`, an HTTP verb), the limit of `remove` applies to each object. | `object-remove` |
+| `delete()` / `delete-at(path)` | Delete the bound object / another object, authorized and refused as a data-plane `DELETE` by the principal the verb runs as. Under strict object binding, refused `object-binding` when a definition is anchored at the object. `not-found` where nothing is stored; a write to a deleted path in the same invocation is `conflict`. | `object-delete` |
+| `remove-bytes()` / `remove-bytes-at(path)` | Remove a binary value only, authorized as `set-bytes`. Succeeds, changing nothing, where there is none; `not-found` where no object is stored. | `object-binary-write` |
 | `set-at-if(path, name, value, expected)` | Write only if the current value equals `expected` (`none` means absent). Atomic compare-and-swap. A caller who may write but not read the property always gets `precondition-failed` and `expected` is never compared. | `object-cas` |
-| `shape()` / `shape-at(path)` | List readable property names, readable child paths and invokable verb names. Examines at most the first 10,000 children in path order, readable or not; page with `query` for all. | `object-data-access` |
+| `shape()` / `shape-at(path)` | List readable property names, readable child paths and invokable verb names. Examines at most the first 10,000 children in path order, readable or not; page with `query` for all. Reads committed state: writes this invocation still holds are not listed. | `object-data-access` |
 | `get-bytes()` / `get-bytes-at(path)` | Read a stored binary value as a content type and bytes. | `object-binary` |
 | `set-bytes(content-type, data)` / `set-bytes-at(path, content-type, data)` | Write a binary value, authorized as a binary `PUT` by the caller. A JSON media type is `invalid-input`; over the size cap is `object-too-large`. | `object-binary-write` |
-| `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix. The host caps `limit`. | `verb-object-query` |
+| `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix that is empty or ends in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the invocation with `invalid-input`. The host caps `limit`. Reads committed state: writes this invocation still holds are not matched, ordered or shown, and an object they would create has no row. | `verb-object-query` |
 | `path()` | The concrete path of the object the verb was invoked on, not the route pattern it is deployed at. `none` for an unbound verb, or when the object grant is withheld. | `object-self-path` |
 | `set-subject(name)` / `set-subject-at(path, name)` | Write the frame's runs-as principal's **real** subject as the text value of a property, as `set` / `set-at` would, and return nothing. An anonymous caller is `forbidden`: "the anonymous caller has no subject to write". On a host with pairwise subjects a caller whose credential lacks the `identity:disclose` scope is `forbidden` too, unless the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a caller using their own verb, and the owner's own verbs composed below those). A delegated credential's scope never counts, so a delegated caller is refused except where the owner's chain applies, as when it runs its grantor's own verb or a `runs_as=owner` verb. See [Store and query object data](../guides/object-data.md#record-the-caller). | `object-set-subject` |
 
-A property value is a `property-value` variant (feature `typed-values`): `text(string)` for a JSON string, carried raw, and `json(string)` for any other JSON value as JSON text, which the host emits in RFC 8785 canonical form. A stored string reads as `text`; anything else reads as `json`. On a write, `json` must parse and a number whose value is a whole number must lie within ±(2^53−1) (so `1e21` is refused) and nesting is bounded at 64 levels, else `invalid-input`; `json("null")` is refused with `invalid-input` (a stored property is never null); a `json` payload that parses to a string is stored as that string; the host folds integral doubles to integers and `-0` to `0`. `set-at-if` compares stored forms: `text` byte for byte, `json` by canonical form, and a `text` never equals a `json`. A `query` row's `properties` and `order-value` carry `property-value` too: the order value is `text` for a string, an absent property (`text("")`) or the path, and `json` otherwise.
+The `property-value` variant (feature `typed-values`) represents a JSON string
+as `text(string)` with no extra encoding. Other values use `json(string)`
+with JSON text in RFC 8785 canonical form. Stored strings read back as `text`
+and other values as `json`.
 
-`set-at-if` is refused under the `atomic-invocation` consistency level, and the host stops advertising `object-cas` at that level. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
+On write, `json` must parse. Whole numbers must fall within ±(2^53−1), so
+`1e21` fails, and nesting is limited to 64 levels. Violations return
+`invalid-input`. The host also rejects `json("null")` with `invalid-input`
+because a stored property can’t be null. A `json` payload that parses to a
+string is stored as that string. The host converts integral doubles to
+integers and `-0` to `0`.
+
+`set-at-if` compares `text` values byte for byte and `json` values in
+canonical form. A `text` value never equals a `json` value.
+
+In a `query` row, both `properties` and `order-value` use `property-value`.
+The order value is `text` for a string. An absent or unreadable property gives
+an empty string (`text("")`). Other values use `json`.
+
+Unreadable properties sort as absent. Ties break by path, and `descending`
+reverses the entire order, including ties. If read permissions vary by row
+and the query requires examining more rows than one call allows, the host
+returns `unsupported-feature`.
+
+`set-at-if` is refused with `unsupported-consistency` under the `atomic-invocation` consistency level, where the host stops advertising `object-cas`, and in an HTTP verb (`http=true`) at every level. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
 
 ### identity
 
-Ambient except for `invoker`. A verb already runs as its caller, so reading the caller grants no new authority.
+Ambient except for `invoker`. This interface reports the effective principal. Reading it grants no new authority.
 
 | Function | Meaning | Feature |
 |---|---|---|
-| `subject()` | The caller's subject, or `none` when anonymous. Pairwise (an opaque per-owner identifier) unless the host discloses; see `subject-kind`. | `caller-identity` |
+| `subject()` | The effective principal’s subject, or `none` when anonymous. Pairwise (an opaque per-owner identifier) unless the host discloses; see `subject-kind`. | `caller-identity` |
 | `is-anonymous()` | True when there is no subject. | `caller-identity` |
-| `roles()` | The caller's roles. | `caller-identity` |
-| `scopes()` | The caller's scopes. | `caller-identity` |
-| `groups()` | The caller's group memberships. | `caller-groups` |
+| `roles()` | The effective principal’s roles. | `caller-identity` |
+| `scopes()` | The effective principal’s scopes. | `caller-identity` |
+| `groups()` | The effective principal’s group memberships. | `caller-groups` |
 | `claim(name)` | One scalar token claim, stringified, or `none`. `none` unless the host discloses or the operator lists the name. | `caller-identity` |
-| `invoker()` | The subject on whose behalf an authority-switched invocation tree runs. `none` unless the verb was deployed with `?invoker=1`. | `identity-invoker` |
+| `invoker()` | The subject on whose behalf the invocation tree runs, or `none` when anonymous. Ends the verb with `forbidden` unless it was deployed with `?invoker=1` and may ask here; see [Who started the call](../authoring-verbs.md#who-started-the-call). | `identity-invoker` |
 | `actor()` | The string `delegated` when a delegation bounds this frame, or `none`; a disclosing host returns the actor's id instead. Never reveals the delegating subject. | `identity-actor` |
 | `subject-kind()` | `subject-form` (`enum { real, pairwise }`): the form of every subject this interface returns on this host. Script tiers return the case name as a string. | `identity-subject-kind` |
 
@@ -101,27 +141,43 @@ Ambient except for `invoker`. A verb already runs as its caller, so reading the 
 
 ### event
 
-Gated.
+Publishing events requires a grant.
 
 | Function | Meaning |
 |---|---|
-| `publish(topic, name, data)` | Publish an event on a topic, which is an object path. Subscribers receive it over Server-Sent Events. The name is 1-128 bytes with no ASCII control characters; anything else is refused with `invalid-input`. A `function` verb cannot publish. |
+| `publish(topic, name, data)` | Publish an event on a topic, which is an object path. Subscribers receive it over Server-Sent Events. The name is 1-128 bytes with no ASCII control characters; anything else is refused with `invalid-input`. A `function` verb cannot publish. A publish that the topic's [publish list](../http-api.md#who-may-publish-to-a-topic) does not admit fails `forbidden`, or `not-found` where the frame's principal may not learn that the object exists. |
 
 Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedules.md).
 
 ### request and response
 
-Gated by `verb-http-handler`. `request` has `method()` and `header(name)`; `response` has `set-status`, `set-header` and `set-content-type`. A script verb that does not declare itself an HTTP verb (`http=true`) ends the call `500` `trap` on any call of either interface, `method()` included; the same holds for every script verb while the host does not advertise the token. A component that imports either interface without `http=true` is refused at upload (`400` `invalid-input`, naming `http`); while the host does not advertise the token, the import is refused as `disallowed-import`.
+Check discovery for `verb-http-handler` before using either interface.
+
+- `request` provides `method()`, `header(name)`, `query(name)` for the first
+  value or none, and `query-all(name)` for all values in order. Both query
+  methods require `verb-http-query` and return `invalid-input` for names
+  you didn’t declare in `request_query`.
+- `response` provides `set-status`, `set-header` and `set-content-type`.
+
+If a script isn’t deployed as an HTTP verb (`http=true`), calling either
+interface ends the call with `500` `trap`, even for `method()`. The same
+happens for all scripts if the host doesn’t advertise the feature.
+
+For a compiled component, the host checks at upload. Importing either
+interface without `http=true` gives `400` `invalid-input` naming `http`.
+If the host doesn’t advertise the feature, it returns `disallowed-import`.
 
 ### llm
 
-Gated. Present only in the `plugin-llm`, `plugin-object-llm`, `plugin-object-compose-event-llm` and `plugin-object-compose-event-llm-http-handler` worlds.
+This interface requires a grant and is available only in `plugin-llm`,
+`plugin-object-llm`, `plugin-object-compose-event-llm` and
+`plugin-object-compose-event-llm-http-handler`.
 
 | Function | Meaning |
 |---|---|
-| `complete(req)` | One bounded, synchronous, text-only model completion through a connector object. Returns the text, a stop reason, the model that answered and token usage. |
+| `complete(req)` | One bounded, synchronous, text-only model completion through a connector object. Returns the text, whether a non-text block of the response was left out of it (`dropped-content`), a stop reason, the model that answered and token usage. |
 
-A completion request names the connector path, an optional system prompt, a list of role/content messages, and optionally a model, an output-token limit and a temperature. `complete` has side effects, so deploy refuses a `function` verb that imports it. It is also refused under process isolation. Needs `llm-connector`. See [Outbound calls and secrets](../guides/egress.md).
+A completion request names the connector path, an optional system prompt, a list of role/content messages, and optionally a model, an output-token limit and a temperature (finite, passed to the provider as given). `complete` has side effects, so deploy refuses a `function` verb that imports it. It is also refused under process isolation. Needs `llm-connector`. See [Outbound calls and secrets](../guides/egress.md).
 
 ## Stability
 
@@ -131,4 +187,4 @@ New capabilities arrive as additions in the same package `0.1.0`, each behind it
 
 A component that imports a newer method cannot link on a host that predates it. For that reason each such method has its own [feature token](features.md) in discovery, and a client checks for the token before deploying a verb that needs the method. The host checks linking at deploy: an upload that imports something the host does not provide is refused with `403` `disallowed-import` naming the import, and a component that links but lacks the world's `invoke` export is refused with `400` `invalid-component` naming the export. Nothing is stored for a refused upload.
 
-Choose the smallest world that covers what your verb does. The deploy step rejects a component that imports something outside the host's allow-list or that the host does not provide, and `llm` when `llm-connector` is not enabled. A grant withheld from a verb, such as `?object=deny`, is not checked at deploy; it is enforced at call time.
+Choose the smallest world that covers what your verb does. The deploy step rejects a component that imports something outside the host's allow-list or that the host does not provide, and `llm` when `llm-connector` is not enabled. A grant withheld from a verb, by `?object=deny` or by leaving out `?event=allow`, is not checked at deploy; it is enforced at call time, and the deploy response's `warnings` names a capability withheld because its flag was omitted.

@@ -24,6 +24,6 @@ runs:
         VERSION: ${{ inputs.version }}
         RUNNERS_DIR: dist/runners
         FIXTURES_DIR: dist/fixtures
-        # Under the runner's work tree: ARC's dind daemon shares only that and /tmp, so a $HOME cache mount would be empty and root-owned.
+        # Job-scoped scratch, kept out of the checkout and $HOME.
         RESTACT_RELEASE_WORK: ${{ runner.temp }}/release-work
       run: scripts/release/build-target.sh "$TARGET" "$VERSION"

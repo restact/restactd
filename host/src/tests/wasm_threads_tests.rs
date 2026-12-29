@@ -56,8 +56,7 @@ fn verb_with(module: &str) -> Vec<u8> {
 const SHARED_MEMORY: &str = "(core module (memory 1 2 shared))";
 // Atomic instructions on an ordinary (non-shared) memory: needs the threads proposal, not sharing.
 const ATOMIC_LOAD: &str = "(core module (memory 1) (func (result i32) i32.const 0 i32.atomic.load))";
-const ATOMIC_NOTIFY: &str =
-    "(core module (memory 1) (func (result i32) i32.const 0 i32.const 1 memory.atomic.notify))";
+const ATOMIC_NOTIFY: &str = "(core module (memory 1) (func (result i32) i32.const 0 i32.const 1 memory.atomic.notify))";
 const ATOMIC_RMW: &str = "(core module (memory 1) (func (result i32) i32.const 0 i32.const 1 i32.atomic.rmw.add))";
 
 fn assert_refused(what: &str, module: &str) {

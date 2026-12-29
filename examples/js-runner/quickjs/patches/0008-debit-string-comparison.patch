@@ -21,17 +21,34 @@ of elements polls after at most JS_POLL_SEARCH_WORK characters. That bounds
 JSON.stringify's replacer list (deduplicated through includes) when its keys are
 long and share a prefix.
 
+Measured on the runner, in fuel a character: string_common_len compares 8-bit
+strings in 2.26, 16-bit ones in 6.5 and mixed widths in 19, so a unit is 64,
+64 and 16 characters (145, 416 and 304 fuel, between the 50 and the 1,000 fuel
+a unit may cost). string_cmp keeps it where upstream calls memcmp, which
+reports no mismatch position, so the charge would be an upper bound, and which
+is dearer: in 20 searches for a 21-character needle that matches 20 characters
+at each of 980 positions, upstream costs 11.5M fuel on 8-bit strings and 27.0M
+on 16-bit ones, this 8.8M and 5.4M. A string compared with itself (a key
+looked up again in a Map or Set, an element searched for by identity) is
+answered at once and charged nothing, however long: it does no work. A
+comparison of at most JS_POLL_CMP_FAST characters of one width (2.26 a
+character on 8 bits, 6.5 on 16: at most 208 fuel) is under JS_POLL_FUEL_MIN of
+work and is not charged, nor is one of up to JS_POLL_CMP_FAST_MIXED characters
+of mixed widths (22 at 19.6 are 431); startsWith and endsWith take that path
+for their one position, with string_common_len where upstream calls memcmp (21
+fuel a character, 670 for 32). A longer comparison is charged by count.
+
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 139 ++++++++++++++++++++++++++++++++++--------------------
- 1 file changed, 88 insertions(+), 51 deletions(-)
+ quickjs.c | 171 ++++++++++++++++++++++++++++++++++++------------------
+ 1 file changed, 116 insertions(+), 55 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b862d0a..5e18db4 100644
+index 423da1b..993b5cd 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -1494,7 +1494,8 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
+@@ -1523,7 +1523,8 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv);
  static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
                                                 int argc, JSValueConst *argv);
@@ -39,9 +56,18 @@ index b862d0a..5e18db4 100644
 +static inline __attribute__((always_inline)) bool js_string_eq_ctx(JSContext *ctx, JSString *p1, JSString *p2);
 +static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
  static int js_string_compare(JSString *p1, JSString *p2);
- static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
-                                JSValue prop, JSValue val, int flags);
-@@ -4050,7 +4051,7 @@ static JSValue JS_AtomIsNumericIndex1(JSContext *ctx, JSAtom atom)
+ static int JS_NumberIsInteger(JSContext *ctx, JSValueConst val);
+ static bool JS_NumberIsNegativeOrMinusZero(JSContext *ctx, JSValueConst val);
+@@ -2297,6 +2298,8 @@ static inline int string_compare_units(JSString *p1, JSString *p2, int c)
+ }
+ /* A comparison of at most this many characters is not charged one by one: the position or call that asks pays for it. */
+ #define JS_POLL_CMP_FAST 32
++/* The same for a pair of mixed widths, which cost 19.6 fuel a character: 22 of them (431) are under JS_POLL_FUEL_MIN. */
++#define JS_POLL_CMP_FAST_MIXED 22
+ 
+ typedef struct JSClassShortDef {
+     JSAtom class_name;
+@@ -4266,7 +4269,7 @@ static JSValue JS_AtomIsNumericIndex1(JSContext *ctx, JSAtom atom)
          JS_FreeValue(ctx, num);
          return str;
      }
@@ -50,7 +76,7 @@ index b862d0a..5e18db4 100644
      JS_FreeValue(ctx, str);
      if (ret) {
          return num;
-@@ -5122,12 +5123,6 @@ static int js_string_memcmp(JSString *p1, JSString *p2, int len)
+@@ -5338,12 +5341,6 @@ static int js_string_memcmp(JSString *p1, JSString *p2, int len)
      return res;
  }
  
@@ -63,7 +89,7 @@ index b862d0a..5e18db4 100644
  /* return < 0, 0 or > 0 */
  static int js_string_compare(JSString *p1, JSString *p2)
  {
-@@ -5139,6 +5134,45 @@ static int js_string_compare(JSString *p1, JSString *p2)
+@@ -5355,6 +5352,50 @@ static int js_string_compare(JSString *p1, JSString *p2)
      return res;
  }
  
@@ -92,8 +118,11 @@ index b862d0a..5e18db4 100644
 +{
 +    if (p1->len != p2->len)
 +        return false;
-+    if (unlikely(p1->len > JS_POLL_CMP_FAST))
++    if (unlikely(p1->len > JS_POLL_CMP_FAST)) {
++        if (p1 == p2) /* a key looked up again in a Map or Set: no work, so no charge */
++            return true;
 +        return js_string_memcmp_long(ctx, p1, p2, p1->len) == 0;
++    }
 +    return js_string_memcmp(p1, p2, p1->len) == 0;
 +}
 +
@@ -102,6 +131,8 @@ index b862d0a..5e18db4 100644
 +    int res, len = min_int(p1->len, p2->len);
 +    if (likely(len <= JS_POLL_CMP_FAST))
 +        return js_string_compare(p1, p2);
++    if (p1 == p2)
++        return 0;
 +    res = js_string_memcmp_long(ctx, p1, p2, len);
 +    return res ? res : compare_u32(p1->len, p2->len);
 +}
@@ -109,7 +140,7 @@ index b862d0a..5e18db4 100644
  /* Rope string support functions */
  
  static inline bool tag_is_string(int tag)
-@@ -5202,31 +5236,11 @@ static JSString *string_rope_iter_next(JSStringRopeIter *s)
+@@ -5418,31 +5459,11 @@ static JSString *string_rope_iter_next(JSStringRopeIter *s)
      }
  }
  
@@ -143,7 +174,7 @@ index b862d0a..5e18db4 100644
      JSStringRopeIter it1, it2;
      JSString *p1, *p2;
  
-@@ -5245,9 +5259,10 @@ static int js_string_rope_compare(JSValueConst op1,
+@@ -5461,9 +5482,10 @@ static int js_string_rope_compare(JSValueConst op1,
      while (len != 0) {
          l = min_uint32(p1->len - pos1, p2->len - pos2);
          l = min_uint32(l, len);
@@ -157,15 +188,17 @@ index b862d0a..5e18db4 100644
          len -= l;
          pos1 += l;
          if (pos1 >= p1->len) {
-@@ -8785,6 +8800,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9040,7 +9062,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
  #define JS_POLL_CANDIDATE_UNITS    1 /* string search by first character: a position where it matches and the rest is compared */
  #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
+-#define JS_POLL_SCAN_SHIFT         4 /* positions to a unit, as a shift: 16 positions are 103 fuel of memchr (6.5 a byte), 352 of a 16-bit forward scan (22) and 432 of a backward one (27), between the 50 and the 800 fuel a unit may cost (ADR-0182) */
 +#define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
- #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
- #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
++#define JS_POLL_SCAN_SHIFT         4 /* positions to a unit, as a shift: 16 positions are 103 fuel of memchr (6.5 a byte), 352 of a 16-bit forward scan (22) and 432 of a backward one (27), between the 50 and the 1,000 fuel a unit may cost (ADR-0182) */
+ #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls: 32,768, at most 0.9M fuel */
  
-@@ -16146,10 +16162,10 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
+ /* A charge is at most one tick, so the int counter cannot overflow and a huge
+@@ -16410,10 +16433,10 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
  
      if (tag_is_string(tag1) && tag_is_string(tag2)) {
          if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
@@ -179,7 +212,7 @@ index b862d0a..5e18db4 100644
          }
          switch(op) {
          case OP_lt:
-@@ -16423,8 +16439,11 @@ static no_inline int js_shr_slow(JSContext *ctx, JSValue *sp)
+@@ -16687,8 +16710,11 @@ static no_inline int js_shr_slow(JSContext *ctx, JSValue *sp)
      return -1;
  }
  
@@ -193,7 +226,7 @@ index b862d0a..5e18db4 100644
  {
      bool res;
      int tag1, tag2;
-@@ -16450,10 +16469,10 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
+@@ -16714,10 +16740,10 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
              if (!tag_is_string(tag2)) {
                  res = false;
              } else if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
@@ -207,7 +240,7 @@ index b862d0a..5e18db4 100644
              }
          }
          break;
-@@ -16544,6 +16563,12 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
+@@ -16808,6 +16834,12 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
      return res;
  }
  
@@ -220,7 +253,7 @@ index b862d0a..5e18db4 100644
  static bool js_strict_eq(JSContext *ctx, JSValueConst op1, JSValueConst op2)
  {
      return js_strict_eq2(ctx, op1, op2, JS_EQ_STRICT);
-@@ -31355,8 +31380,8 @@ static int exported_names_cmp(const void *p1, const void *p2, void *opaque)
+@@ -31685,8 +31717,8 @@ static int exported_names_cmp(const void *p1, const void *p2, void *opaque)
          /* XXX: raise an error ? */
          ret = 0;
      } else {
@@ -231,7 +264,7 @@ index b862d0a..5e18db4 100644
      }
      JS_FreeValue(ctx, str1);
      JS_FreeValue(ctx, str2);
-@@ -43972,6 +43997,15 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
+@@ -44498,6 +44530,15 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
      return JS_EXCEPTION;
  }
  
@@ -247,7 +280,7 @@ index b862d0a..5e18db4 100644
  static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv)
  {
-@@ -43993,13 +44027,14 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
+@@ -44519,13 +44560,14 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
                  goto exception;
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count)) {
@@ -265,7 +298,7 @@ index b862d0a..5e18db4 100644
                                        JS_EQ_SAME_VALUE_ZERO)) {
                          js_interrupt_debit_small(ctx, (n - from) >> JS_POLL_VALUES_SHIFT);
                          if (js_poll_debited(ctx))
-@@ -44059,11 +44094,12 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -44585,11 +44627,12 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
                  goto exception;
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count)) {
@@ -280,7 +313,7 @@ index b862d0a..5e18db4 100644
                          js_interrupt_debit_small(ctx, (n - from) >> JS_POLL_VALUES_SHIFT);
                          if (js_poll_debited(ctx))
                              goto exception;
-@@ -44125,10 +44161,11 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
+@@ -44651,10 +44694,11 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
                  goto exception;
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count) && count == len) {
@@ -294,7 +327,7 @@ index b862d0a..5e18db4 100644
                                        JS_EQ_STRICT)) {
                          js_interrupt_debit_small(ctx, (from - n) >> JS_POLL_VALUES_SHIFT);
                          if (js_poll_debited(ctx))
-@@ -45028,7 +45065,7 @@ static int js_array_cmp_default(const void *a, const void *b, void *opaque) {
+@@ -45555,7 +45599,7 @@ static int js_array_cmp_default(const void *a, const void *b, void *opaque) {
      bs = bp->str;
      if (unlikely(!bs) && !(bs = js_array_cmp_tostring(psc, bp)))
          goto exception;
@@ -303,6 +336,44 @@ index b862d0a..5e18db4 100644
      if (cmp != 0)
          return cmp;
      /* make sort stable: compare array offsets */
+@@ -48337,11 +48381,9 @@ static inline __attribute__((always_inline)) int string_search_char(JSContext *c
+ /* The first position from start to stop, stepping by inc (1 or -1), where p1 occurs in p at it: -1 if none, -2 if
+    interrupted. Positions are compared in chunks with nothing but the comparison between polls. A position is half
+    a unit and the characters its comparison looked at, up to JS_POLL_CMP_FAST of them, are charged by count. */
+-static int string_search(JSContext *ctx, JSString *p, JSString *p1, int start, int stop, int inc)
++static no_inline int string_search_range(JSContext *ctx, JSString *p, JSString *p1, int start, int stop, int inc)
+ {
+     int i = start, i0, chunk, end, r, work, v_len = p1->len;
+-    if (v_len == 1)
+-        return string_search_char(ctx, p, string_get(p1, 0), start, stop, inc);
+     if (!p->is_wide_char && string_get(p1, 0) > 0xff) /* it cannot hold the first character */
+         return -1;
+     for (;;) {
+@@ -48366,6 +48408,25 @@ static int string_search(JSContext *ctx, JSString *p, JSString *p1, int start, i
+     }
+ }
+ 
++/* string_search_range for the usual calls, which take no loop: a needle of one character, and a single position (startsWith,
++   endsWith), which is one comparison. */
++static inline __attribute__((always_inline)) int string_search(JSContext *ctx, JSString *p, JSString *p1, int start, int stop, int inc)
++{
++    int r, work = 0, v_len = p1->len;
++    if (v_len == 1)
++        return string_search_char(ctx, p, string_get(p1, 0), start, stop, inc);
++    if (start == stop) {
++        /* a short comparison, under JS_POLL_FUEL_MIN of work: no charge */
++        if (likely(v_len <= JS_POLL_CMP_FAST && (v_len <= JS_POLL_CMP_FAST_MIXED || p->is_wide_char == p1->is_wide_char)))
++            return string_common_len(p, p1, start, 0, v_len) < v_len ? -1 : start;
++        r = string_cmp(ctx, p, p1, start, 0, v_len, &work);
++        if (unlikely(r < 0))
++            return -2;
++        return js_poll_small(ctx, work >> JS_POLL_CMP_WORK_SHIFT) ? -2 : (r == 0 ? start : -1);
++    }
++    return string_search_range(ctx, p, p1, start, stop, inc);
++}
++
+ static int64_t string_advance_index(JSString *p, int64_t index, bool unicode)
+ {
+     if (!unicode || index >= p->len || !p->is_wide_char) {
 -- 
-2.56.0
-
+2.56.1

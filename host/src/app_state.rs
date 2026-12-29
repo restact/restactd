@@ -28,11 +28,7 @@ pub(crate) struct BoundedMap<V> {
 
 impl<V> BoundedMap<V> {
     pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
+        Self { cap, map: HashMap::new(), order: VecDeque::new() }
     }
     pub(crate) fn get(&self, k: &str) -> Option<&V> {
         self.map.get(k)
@@ -75,10 +71,7 @@ impl<V> BoundedMap<V> {
                         held.entry(owner(kk, v0)).or_insert((0, pos)).0 += 1;
                     }
                 }
-                let Some(pos) = held
-                    .values()
-                    .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
-                    .map(|&(_, pos)| pos)
+                let Some(pos) = held.values().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))).map(|&(_, pos)| pos)
                 else {
                     return;
                 };
@@ -105,15 +98,15 @@ impl<V> BoundedMap<V> {
     /// Insertion-ordered iteration (oldest first) — the operations listing
     /// (ADR-0049). Skips keys already evicted from the map.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &V)> {
-        self.order
-            .iter()
-            .filter_map(move |k| self.map.get(k).map(|v| (k, v)))
+        self.order.iter().filter_map(move |k| self.map.get(k).map(|v| (k, v)))
     }
 }
 
 pub(crate) struct AppState {
     /// The decoded-route byte bound for deploys and `PUT :code`/`:policy` (#862, `RESTACT_MAX_ROUTE_BYTES`).
     pub(crate) max_route_bytes: usize,
+    /// The parsed `RESTACT_PUBLIC_ORIGIN` (#1863): the origin of an MCP resource uri, else `http://<Host>`.
+    pub(crate) public_origin: Option<String>,
     /// ADR-0117 D1: the parsed `RESTACT_ALLOWED_HOSTS`; the Host guard reads it.
     pub(crate) host_allowlist: crate::origin_guard::HostAllowlist,
     /// ADR-0117 D3: the parsed `RESTACT_CORS_ALLOW_ORIGIN`, shared with `cors_layer`.
@@ -172,9 +165,10 @@ pub(crate) struct AppState {
     /// than letting unbounded long-lived streams accumulate. Set by
     /// `RESTACT_MAX_SSE_STREAMS`.
     pub(crate) sse_limiter: Arc<tokio::sync::Semaphore>,
+    /// One account's and the anonymous callers' shares of `sse_limiter` (ADR-0144).
+    pub(crate) sse_shares: Arc<crate::principal_inflight::PrincipalInflight>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
-    /// not-yet-existing object is a no-op (`Implicit`), creates the object
-    /// (`AutoCreate`), or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
+    /// not-yet-existing object is a no-op (`Implicit`) or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
     /// advertised in discovery. Drives the deploy-time gate (`management`) and the
     /// object-DELETE cascade (`data_plane`).
     pub(crate) object_binding: crate::policy::ObjectBinding,
@@ -216,10 +210,9 @@ pub(crate) struct AppState {
     /// parallel test can't flip it mid-flight. Off by default → the token is
     /// omitted and discovery is byte-identical to before.
     pub(crate) governed_creation: bool,
-    /// The ancestor-creation guard (restact#292): `auth && (coupled binding || policy
-    /// inheritance)`, computed once by `serve()` and mirrored on the executor and handed to
-    /// isolation workers. Drives the `ancestor-creation-guard` discovery token, so the advert
-    /// cannot drift from the behaviour. Off in every host without it.
+    /// The ancestor-creation guard (restact#292): on wherever authentication is configured,
+    /// computed once by `serve()`, mirrored on the executor and handed to isolation workers. Drives the
+    /// `ancestor-creation-guard` discovery token, so the advert cannot drift from the behaviour.
     pub(crate) ancestry_guard: bool,
     /// The configured secrets mount's route PATTERN (ADR-0087 D3), or `None`
     /// when the feature does not exist (the default). Captured ONCE at
@@ -241,8 +234,8 @@ pub(crate) struct AppState {
     /// `POST /admin/reown`; `None` (default) -> 404 and no `admin-reown` token.
     pub(crate) reown_policy: Option<Vec<crate::policy::Subject>>,
     /// The configured wasm in-flight cap (`RESTACT_MAX_WASM_INFLIGHT`; 0 =
-    /// unbounded). The admin reset's best-effort quiesce acquires this many
-    /// permits so running invocations drain before the wipe.
+    /// unbounded). The admin reset's quiesce acquires this many permits so
+    /// running invocations drain before the wipe, and refuses when it cannot.
     pub(crate) wasm_permits: usize,
     /// Durable checkpoints (ADR-0048): `Some(matchers)` when
     /// `RESTACT_ADMIN_CHECKPOINT` enables `POST /admin/checkpoint` for matching
@@ -259,17 +252,22 @@ pub(crate) struct AppState {
     pub(crate) checkpoint_seq: AtomicU64,
     /// The admin-operation lock (ADR-0125 D5): a reset and a checkpoint never overlap.
     pub(crate) admin_lock: AdminLock,
+    /// Keeps a reset apart from the writes that hold no wasm permit (ADR-0047).
+    pub(crate) reset_gate: ResetGate,
     /// The operator-supplied OpenAPI base document (ADR-0055), loaded once at
     /// startup from `RESTACT_OPENAPI_SPEC` by `openapi_doc::load_openapi_base`.
     /// `None` (the default — no env var set) → `/openapi.json` serves exactly
     /// today's fully-generated document; `Some(base)` → each request MERGES it
     /// with the live generated parts (`openapi_doc::merge_openapi_base`).
     pub(crate) openapi_base: Option<serde_json::Value>,
-    /// Per-principal mint rate limit for `POST /v1/tokens/sub` (ADR-0092 D2).
+    /// Per-principal mint rate limit for `POST /act/tokens/sub` (ADR-0092 D2).
     /// In-process, fixed-window; see [`crate::sub_tokens::MintRateLimiter`].
     pub(crate) sub_token_mint_rate: crate::sub_tokens::MintRateLimiter,
+    /// Per-principal rate limit of a grant's `POST` and `PATCH` (ADR-0109 D2): the same limiter as its own
+    /// instance, so one budget never spends the other.
+    pub(crate) grant_write_rate: crate::sub_tokens::MintRateLimiter,
     /// The operator's `RESTACT_SUB_TOKENS` switch (restact#186): off leaves
-    /// `POST /v1/tokens/sub` unmounted and `path-scoped-tokens` unadvertised.
+    /// `POST /act/tokens/sub` unmounted and `path-scoped-tokens` unadvertised.
     /// It gates minting only; verifying an issued sub-token is unaffected.
     pub(crate) sub_tokens_enabled: bool,
     /// Is the optional remote MCP facet enabled (ADR-0093 D1, `RESTACT_MCP`)?
@@ -290,6 +288,8 @@ pub(crate) struct AppState {
     pub(crate) egress: Option<std::sync::Arc<crate::egress::EgressConfig>>,
     /// The HTTP-verb switches, present exactly when `RESTACT_VERB_HTTP_HANDLERS` is on (ADR-0161 D1).
     pub(crate) http_verbs: Option<crate::http_verb::HttpVerbsConfig>,
+    /// The engine's frozen site checks (ADR-0221); `None` when the embedder registered none.
+    pub(crate) site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
     /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
     /// is configured. The SAME handle `serve()` wired into the engine, held here
     /// so ADR-0094's splice, the deploy-time verify check and the webhook key cache — `resolve()`'s callers — can reach it
@@ -320,7 +320,8 @@ pub(crate) struct AppState {
 /// that failed to run.
 pub(crate) struct ReadyPing {
     pub(crate) done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) result: futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
+    pub(crate) result:
+        futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
 }
 
 impl AppState {
@@ -402,15 +403,8 @@ mod tests {
         m.insert_evicting_fair("running".into(), false, |&done| done, one); // oldest, NOT evictable
         m.insert_evicting_fair("done1".into(), true, |&done| done, one);
         m.insert_evicting_fair("done2".into(), true, |&done| done, one); // over cap → evict done1, not running
-        assert_eq!(
-            m.get("running"),
-            Some(&false),
-            "a running entry is never evicted"
-        );
-        assert!(
-            m.get("done1").is_none(),
-            "the oldest settled entry was evicted"
-        );
+        assert_eq!(m.get("running"), Some(&false), "a running entry is never evicted");
+        assert!(m.get("done1").is_none(), "the oldest settled entry was evicted");
         assert_eq!(m.get("done2"), Some(&true));
     }
 
@@ -476,11 +470,7 @@ mod tests {
         m.insert_evicting_fair("a".into(), false, |&done| done, one); // in-flight
         m.insert_evicting_fair("b".into(), false, |&done| done, one); // in-flight
         m.insert_evicting_fair("c".into(), true, |&done| done, one); // settled
-        assert_eq!(
-            m.count_non_evictable(|&done| done),
-            2,
-            "two in-flight ops counted"
-        );
+        assert_eq!(m.count_non_evictable(|&done| done), 2, "two in-flight ops counted");
         // Settling an entry drops it from the non-evictable count.
         *m.get_mut("a").unwrap() = true;
         assert_eq!(m.count_non_evictable(|&done| done), 1);
@@ -544,5 +534,48 @@ impl AdminLock {
 impl Drop for AdminGuard {
     fn drop(&mut self) {
         *(self.0).0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// What a write that holds no wasm permit holds instead, so a reset never wipes under it (ADR-0047): each such
+/// write shares it for as long as its blocking work runs, and a reset holds it alone from before the wipe to the
+/// end of the reseed.
+#[derive(Clone, Default)]
+pub(crate) struct ResetGate {
+    lock: Arc<tokio::sync::RwLock<()>>,
+    /// Set from the start of a reset's wipe to the end of its reseed: a look-up that finds nothing then proves nothing.
+    marked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Clears the mark when dropped, on every way out of the work that holds it.
+#[must_use]
+pub(crate) struct ResetMark(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ResetMark {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ResetGate {
+    /// A write's share, released when dropped. `None` while a reset holds the gate or waits for it, so a write
+    /// never queues behind one and a stream of writes cannot keep a reset out.
+    pub(crate) fn try_share(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.lock.clone().try_read_owned().ok()
+    }
+
+    /// Mark a reset as wiping or reseeding. The blocking work holds the mark, so a dropped request does not clear it.
+    pub(crate) fn mark(&self) -> ResetMark {
+        self.marked.store(true, std::sync::atomic::Ordering::SeqCst);
+        ResetMark(self.marked.clone())
+    }
+
+    pub(crate) fn reset_marked(&self) -> bool {
+        self.marked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The reset's side: waits for every share to end.
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.lock.clone().write_owned().await
     }
 }

@@ -1,9 +1,9 @@
 //! The ancestor-creation guard's shared vocabulary (restact#292): the switch, the origin of a
 //! creating write, the operator-exemption signal and the one refusal text. The decision
-//! itself is `ExecCtx::admit_creation` (`wasm_exec/ancestry.rs`).
+//! itself is `ExecCtx::guard_creation` (`wasm_exec/ancestry.rs`).
 
-use axum::http::HeaderMap;
 use crate::store::AttrsExt;
+use axum::http::HeaderMap;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
@@ -20,16 +20,17 @@ pub(crate) const SIGNAL_VALUE: &str = "ancestor-claim";
 pub enum AncestryGuard {
     #[default]
     Off,
-    /// Stored objects only (policy inheritance on, binding `implicit`).
+    /// Stored objects only (binding `implicit`).
     Objects,
     /// Stored objects and non-native definitions (a coupled binding mode).
     ObjectsAndDefinitions,
 }
 
 impl AncestryGuard {
-    /// `auth && (coupled || inheritance)`, with definitions counted under a coupled mode.
-    pub fn from_config(auth_configured: bool, coupled: bool, inheritance: bool) -> AncestryGuard {
-        if !auth_configured || !(coupled || inheritance) {
+    /// On wherever authentication is configured, since an ancestor's `$policy` can hand reading down in every
+    /// mode (ADR-0226); definitions are counted under a coupled mode.
+    pub fn from_config(auth_configured: bool, coupled: bool) -> AncestryGuard {
+        if !auth_configured {
             AncestryGuard::Off
         } else if coupled {
             AncestryGuard::ObjectsAndDefinitions
@@ -68,16 +69,19 @@ impl AncestryGuard {
 /// a verb frame carries none, and nothing derives one for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreateOrigin {
-    /// The server's own write for a request (a data-plane write, a deploy or auto-create).
+    /// The server's own write for a request (a data-plane write or a deploy).
     /// `operator_exempt` is decided once, at the edge, by [`operator_origin`]; `signal_absent`
     /// records that the caller is an operator but sent no signal, for the operator log.
     Request { operator_exempt: bool, signal_absent: bool },
     /// Any write made by a verb or hook, wasm, script or native.
     VerbFrame,
+    /// Startup seeding alone: a seeded object, or the one made for a seeded verb. The creation list is not asked
+    /// (ADR-0085 D8); everything else judges it as [`CreateOrigin::REQUEST`].
+    Seed,
 }
 
 impl CreateOrigin {
-    /// A request write with no exemption: embedders, seeding, bootstrap.
+    /// A request write with no exemption: embedders among them.
     pub const REQUEST: CreateOrigin = CreateOrigin::Request { operator_exempt: false, signal_absent: false };
 }
 
@@ -120,14 +124,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_auth_and_coupled_or_inheritance() {
+    fn the_switch_is_auth_and_definitions_are_counted_under_coupled() {
         for auth in [false, true] {
             for coupled in [false, true] {
-                for inh in [false, true] {
-                    let g = AncestryGuard::from_config(auth, coupled, inh);
-                    assert_eq!(g.is_on(), auth && (coupled || inh), "auth={auth} coupled={coupled} inh={inh}");
-                    assert_eq!(g == AncestryGuard::ObjectsAndDefinitions, auth && coupled);
-                }
+                let g = AncestryGuard::from_config(auth, coupled);
+                assert_eq!(g.is_on(), auth, "auth={auth} coupled={coupled}");
+                assert_eq!(g == AncestryGuard::ObjectsAndDefinitions, auth && coupled);
             }
         }
     }

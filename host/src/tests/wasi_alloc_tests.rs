@@ -78,10 +78,15 @@ fn component(imports: &str, lowers: &str, core_imports: &str, body: &str, inst: 
 
 /// Calls `get-random-bytes(len)` (or the insecure twin) and returns the length of the list it got back.
 fn random_wasm(len: u64, insecure: bool) -> Vec<u8> {
-    let (iface, func) = if insecure { ("insecure", "get-insecure-random-bytes") } else { ("random", "get-random-bytes") };
+    let (iface, func) =
+        if insecure { ("insecure", "get-insecure-random-bytes") } else { ("random", "get-random-bytes") };
     component(
-        &format!(r#"(import "wasi:random/{iface}@0.2.0" (instance $r (export "{func}" (func (param "len" u64) (result (list u8))))))"#),
-        &format!(r#"(core func $g (canon lower (func $r "{func}") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#),
+        &format!(
+            r#"(import "wasi:random/{iface}@0.2.0" (instance $r (export "{func}" (func (param "len" u64) (result (list u8))))))"#
+        ),
+        &format!(
+            r#"(core func $g (canon lower (func $r "{func}") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#
+        ),
         r#"(import "h" "g" (func $g (param i64 i32)))"#,
         // The list result lands at 64 (ptr) / 68 (len); report the len.
         &format!("i64.const {len} i32.const 64 call $g i32.const 68 i32.load local.set $h"),
@@ -121,7 +126,7 @@ fn served_len(r: Result<Vec<u8>, InvokeError>, what: &str) -> u32 {
 
 fn assert_refused(r: Result<Vec<u8>, InvokeError>, what: &str) {
     match r {
-        Err(InvokeError::Trap(_)) => {}
+        Err(InvokeError::VerbFailed(f)) if f.code() == "trap" => {}
         // Under process isolation the worker's trap reaches the parent as a `Remote` with code `trap`.
         Err(InvokeError::Remote { code, .. }) if code == "trap" => {}
         other => panic!("{what}: expected the host to refuse with a trap, got {other:?}"),
@@ -136,17 +141,14 @@ fn random_pair(insecure: bool) {
     assert_refused(invoke(&exec, &random_wasm(RANDOM_CAP + 1, insecure)), &format!("{name}({})", RANDOM_CAP + 1));
 }
 
-#[test]
 fn random_bytes_served_at_the_cap_and_refused_above() {
     random_pair(false);
 }
 
-#[test]
 fn insecure_random_bytes_served_at_the_cap_and_refused_above() {
     random_pair(true);
 }
 
-#[test]
 fn live_handles_below_the_cap_are_served_and_above_are_refused() {
     let exec = in_process();
     // `$h` holds the last handle index; any value is fine, the call must just complete.
@@ -166,7 +168,11 @@ fn worker_executor_with(limits: WasiLimits) -> Option<(Arc<dyn Executor>, tempfi
         return None;
     };
     let dir = tempfile::tempdir().unwrap();
-    let inner = WasmtimeExecutor::new_with_wasi_limits(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap()), limits).unwrap();
+    let inner = WasmtimeExecutor::new_with_wasi_limits(
+        Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap()),
+        limits,
+    )
+    .unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
     FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
@@ -176,7 +182,6 @@ fn worker_executor_with(limits: WasiLimits) -> Option<(Arc<dyn Executor>, tempfi
     Some((Arc::new(pe), dir))
 }
 
-#[test]
 fn random_cap_holds_under_process_isolation() {
     let Some((exec, _dir)) = worker_executor() else { return };
     let n = served_len(invoke(&exec, &random_wasm(RANDOM_CAP, false)), "worker get-random-bytes(cap)");
@@ -184,7 +189,6 @@ fn random_cap_holds_under_process_isolation() {
     assert_refused(invoke(&exec, &random_wasm(RANDOM_CAP + 1, false)), "worker get-random-bytes(cap+1)");
 }
 
-#[test]
 fn handle_cap_holds_under_process_isolation() {
     let Some((exec, _dir)) = worker_executor() else { return };
     let _ = served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "worker: cap-1 live handles");
@@ -204,7 +208,6 @@ fn own_resources_wasm(n: u32) -> Vec<u8> {
     )
 }
 
-#[test]
 fn component_defined_resources_are_capped_per_store() {
     let exec = in_process();
     let _ = served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "cap-1 live component-defined handles");
@@ -240,11 +243,10 @@ fn poll_list_wasm(n: u32) -> Vec<u8> {
     )
 }
 
-#[test]
 fn poll_list_of_own_pollables_is_refused_above_the_cap() {
     let exec = in_process();
     // A top-level guest lends its own handles, and those are charged against the store's handle cap, so
-    // this cell does not prove the `poll` shadow; `poll_list_of_one_borrow_is_refused_above_the_cap` does.
+    // this cell does not prove the `poll` shadow; `lowered_poll_cap_is_served_at_the_limit_and_refused_above` does.
     let n = served_len(invoke(&exec, &poll_list_wasm(9_000)), "poll over 9000 pollables");
     assert_eq!(n, 9_000, "every pollable is ready, so the ready list has one entry per element");
     assert_refused(invoke(&exec, &poll_list_wasm(HANDLE_CAP + 1)), "poll over cap+1 pollables");
@@ -316,13 +318,15 @@ fn write_zeroes_wasm(method: &str, n: u64) -> Vec<u8> {
 }
 
 /// The zero-fill forms are held to the same settings as their byte-list siblings, not the stock permit.
-#[test]
 fn lowered_zero_fill_caps_are_served_at_the_limit_and_refused_above() {
     let exec = limited(|l| {
         l.stream_write_bytes = 1000;
         l.blocking_write_bytes = 100;
     });
-    assert_eq!(served_len(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1000)), "write-zeroes of 1000 at a cap of 1000"), 0);
+    assert_eq!(
+        served_len(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1000)), "write-zeroes of 1000 at a cap of 1000"),
+        0
+    );
     assert_refused(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1001)), "write-zeroes of 1001 at a cap of 1000");
     let m = "blocking-write-zeroes-and-flush";
     assert_eq!(served_len(invoke(&exec, &write_zeroes_wasm(m, 100)), "blocking zero-fill of 100 at a cap of 100"), 0);
@@ -335,21 +339,24 @@ fn lowered_zero_fill_caps_are_served_at_the_limit_and_refused_above() {
 
 /// restact#1094: a write beyond the permit `check-write` advertises (64 KiB for the discarding sink) is an
 /// error under WASI; the stock sink ignores the permit and copies whatever the guest lifted.
-#[test]
 fn output_stream_write_is_served_at_the_permit_and_refused_above() {
     let exec = in_process();
     let disc = served_len(invoke(&exec, &write_wasm(65_536)), "write of exactly the permit");
     assert_eq!(disc, 0, "a write of exactly the permit is accepted");
     match invoke(&exec, &write_wasm(65_537)) {
-        Err(InvokeError::Trap(_)) => {}
-        Ok(b) => assert_ne!(u32::from_le_bytes(b.as_slice().try_into().unwrap()), 0, "a write beyond the permit must be refused, not accepted"),
+        Err(InvokeError::VerbFailed(f)) if f.code() == "trap" => {}
+        Ok(b) => assert_ne!(
+            u32::from_le_bytes(b.as_slice().try_into().unwrap()),
+            0,
+            "a write beyond the permit must be refused, not accepted"
+        ),
         other => panic!("write of permit+1: unexpected {other:?}"),
     }
 }
 
-/// `wasi:io/poll.poll` over `k` copies of ONE borrow, issued by a nested component. A borrow slot is
-/// not charged against the store's handle cap (wasmtime `resource_lend` leaves the counter alone for a
-/// borrow), so the stock lift is bounded only by hostcall fuel; the host's `poll` shadow is the guard.
+/// `wasi:io/poll.poll` over `k` copies of ONE borrow, issued by a nested component. Each copy is a
+/// lend charged against the store's handle cap as it is lifted, after the stock lift has reserved the
+/// whole list; the host's `poll` shadow bounds the list before that reservation.
 /// The outer component makes a pollable and lends it to the inner one, which builds the list.
 fn nested_poll_wasm(k: u32) -> Vec<u8> {
     component(
@@ -399,18 +406,18 @@ fn nested_poll_wasm(k: u32) -> Vec<u8> {
     )
 }
 
-#[test]
-fn poll_list_of_one_borrow_is_refused_above_the_cap() {
+fn poll_list_of_one_borrow_is_refused_at_the_handle_cap() {
+    // Each lent copy counts against the handle cap, which the live handles share, so the lend traps
+    // at that cap; the poll cap's own refusal is pinned under a lowered poll cap.
     let exec = in_process();
     let n = served_len(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 copies of one borrow");
     assert_eq!(n, 9_000, "every copy is the one ready pollable, so the ready list has one entry per element");
-    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP + 1)), "nested poll over cap+1 copies of one borrow");
+    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP)), "nested poll over cap copies of one borrow");
     assert_refused(invoke(&exec, &nested_poll_wasm(1_000_000)), "nested poll over 1,000,000 copies of one borrow");
 }
 
 /// The output-stream write bound equals the permit the sink advertises: `check-write` on stdout returns
 /// exactly 65,536, which is what keeps `write` and its permit in step.
-#[test]
 fn stdout_check_write_permit_is_the_write_bound() {
     let wasm = check_write_wasm();
     let exec = in_process();
@@ -454,7 +461,6 @@ fn limited(f: impl FnOnce(&mut WasiLimits)) -> Arc<dyn Executor> {
     Arc::new(WasmtimeExecutor::new_with_wasi_limits(Arc::new(MemStore::new()), l).unwrap())
 }
 
-#[test]
 fn lowered_random_cap_is_served_at_the_limit_and_refused_above() {
     let exec = limited(|l| l.random_bytes = 1000);
     for insecure in [false, true] {
@@ -466,14 +472,12 @@ fn lowered_random_cap_is_served_at_the_limit_and_refused_above() {
     }
 }
 
-#[test]
 fn raised_random_cap_serves_above_the_old_default() {
     let exec = limited(|l| l.random_bytes = 2 * 65_536);
     let n = served_len(invoke(&exec, &random_wasm(65_537, false)), "random(65537) at a cap of 131072");
     assert_eq!(n, 65_537);
 }
 
-#[test]
 fn lowered_handle_cap_is_served_below_and_refused_above() {
     let exec = limited(|l| l.handles = 50);
     // As at the default, one handle is the runtime's own: a cap of 50 serves 49 and refuses 51.
@@ -483,7 +487,6 @@ fn lowered_handle_cap_is_served_below_and_refused_above() {
     assert_refused(invoke(&exec, &handles_wasm(51)), "51 stdout handles at a cap of 50");
 }
 
-#[test]
 fn lowered_poll_cap_is_served_at_the_limit_and_refused_above() {
     let exec = limited(|l| l.poll_list = 100);
     let n = served_len(invoke(&exec, &nested_poll_wasm(100)), "nested poll over 100 at a cap of 100");
@@ -491,34 +494,41 @@ fn lowered_poll_cap_is_served_at_the_limit_and_refused_above() {
     assert_refused(invoke(&exec, &nested_poll_wasm(101)), "nested poll over 101 at a cap of 100");
 }
 
-#[test]
-fn the_poll_cap_and_the_handle_cap_are_independent() {
+fn a_lowered_poll_cap_leaves_the_handle_cap_and_a_lowered_handle_cap_bounds_a_borrow_list() {
     // Lower the poll cap only: live handles still reach the default handle cap.
     let exec = limited(|l| l.poll_list = 100);
-    let _ = served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "default handle cap with a lowered poll cap");
+    let _ =
+        served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "default handle cap with a lowered poll cap");
     assert_refused(invoke(&exec, &own_resources_wasm(HANDLE_CAP + 1)), "handles above the default cap");
-    // Lower the handle cap only: a poll list longer than it is still served up to the default poll cap
-    // (borrows of one pollable are not live handles).
+    // Lower the handle cap only: every lent copy of the borrow counts against it, so a list under the
+    // default poll cap is refused once the copies and the live handles pass the handle cap.
     let exec = limited(|l| l.handles = 50);
-    let n = served_len(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 with a handle cap of 50");
-    assert_eq!(n, 9_000);
-    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP + 1)), "nested poll above the default poll cap");
+    let n = served_len(invoke(&exec, &nested_poll_wasm(40)), "nested poll over 40 with a handle cap of 50");
+    assert_eq!(n, 40);
+    assert_refused(invoke(&exec, &nested_poll_wasm(50)), "nested poll over 50 with a handle cap of 50");
+    assert_refused(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 with a handle cap of 50");
 }
 
-#[test]
 fn lowered_stream_write_cap_is_served_at_the_limit_and_refused_above() {
     let exec = limited(|l| l.stream_write_bytes = 1000);
     assert_eq!(served_len(invoke(&exec, &write_wasm(1000)), "write of 1000 at a cap of 1000"), 0);
     match invoke(&exec, &write_wasm(1001)) {
-        Err(InvokeError::Trap(_)) => {}
-        Ok(b) => assert_ne!(u32::from_le_bytes(b.as_slice().try_into().unwrap()), 0, "a write of 1001 at a cap of 1000 must be refused"),
+        Err(InvokeError::VerbFailed(f)) if f.code() == "trap" => {}
+        Ok(b) => assert_ne!(
+            u32::from_le_bytes(b.as_slice().try_into().unwrap()),
+            0,
+            "a write of 1001 at a cap of 1000 must be refused"
+        ),
         other => panic!("write of 1001: unexpected {other:?}"),
     }
     // The advertised permit follows the setting, so a well-behaved guest never exceeds it.
-    assert_eq!(served_len(invoke(&exec, &check_write_wasm()), "check-write"), 1000, "the permit must equal the write bound");
+    assert_eq!(
+        served_len(invoke(&exec, &check_write_wasm()), "check-write"),
+        1000,
+        "the permit must equal the write bound"
+    );
 }
 
-#[test]
 fn lowered_blocking_write_cap_is_served_at_the_limit_and_refused_above() {
     let exec = limited(|l| l.blocking_write_bytes = 100);
     let method = "blocking-write-and-flush";
@@ -528,7 +538,6 @@ fn lowered_blocking_write_cap_is_served_at_the_limit_and_refused_above() {
     assert_eq!(served_len(invoke(&exec, &write_wasm(5000)), "plain write of 5000"), 0);
 }
 
-#[test]
 fn lowered_table_cap_is_served_below_and_refused_above() {
     use crate::tests::invocation_memory_tests::table_verb;
     let exec = limited(|l| l.table_elements = 1000);
@@ -536,18 +545,21 @@ fn lowered_table_cap_is_served_below_and_refused_above() {
     invoke(&exec, &table_verb(1, 998)).expect("a 999-element table fits a cap of 1000");
     assert!(invoke(&exec, &table_verb(1, 1100)).is_err(), "a 1101-element table must be refused at a cap of 1000");
     // The cap is per store across tables: two tables of 601 are 1202 together.
-    assert!(invoke(&exec, &table_verb(2, 600)).is_err(), "1202 elements across two tables must be refused at a cap of 1000");
+    assert!(
+        invoke(&exec, &table_verb(2, 600)).is_err(),
+        "1202 elements across two tables must be refused at a cap of 1000"
+    );
     // The same growth is fine at the default, so the setting is what refused it.
     let dflt = in_process();
     invoke(&dflt, &table_verb(1, 1100)).expect("1101 elements fit the default cap");
 }
 
-#[test]
 fn lowered_caps_hold_under_process_isolation() {
     let l = WasiLimits {
         random_bytes: 1000,
         handles: 50,
-        poll_list: 100,
+        // Under the handle cap, which every lent copy of a borrow also counts against.
+        poll_list: 30,
         stream_write_bytes: 1000,
         blocking_write_bytes: 100,
         table_elements: 1000,
@@ -558,8 +570,8 @@ fn lowered_caps_hold_under_process_isolation() {
     assert_refused(invoke(&exec, &random_wasm(1001, false)), "worker random(1001) at a cap of 1000");
     let _ = served_len(invoke(&exec, &own_resources_wasm(49)), "worker: 49 handles at a cap of 50");
     assert_refused(invoke(&exec, &own_resources_wasm(51)), "worker: 51 handles at a cap of 50");
-    assert_eq!(served_len(invoke(&exec, &nested_poll_wasm(100)), "worker nested poll over 100"), 100);
-    assert_refused(invoke(&exec, &nested_poll_wasm(101)), "worker nested poll over 101 at a cap of 100");
+    assert_eq!(served_len(invoke(&exec, &nested_poll_wasm(30)), "worker nested poll over 30"), 30);
+    assert_refused(invoke(&exec, &nested_poll_wasm(31)), "worker nested poll over 31 at a cap of 30");
     assert_eq!(served_len(invoke(&exec, &write_wasm(1000)), "worker write of 1000"), 0);
     assert_refused(invoke(&exec, &write_wasm(1001)), "worker write of 1001 at a cap of 1000");
     let method = "blocking-write-and-flush";
@@ -567,12 +579,14 @@ fn lowered_caps_hold_under_process_isolation() {
     assert_refused(invoke(&exec, &write_method_wasm(method, 101)), "worker blocking write of 101 at a cap of 100");
     use crate::tests::invocation_memory_tests::table_verb;
     invoke(&exec, &table_verb(1, 998)).expect("worker: a 999-element table fits a cap of 1000");
-    assert!(invoke(&exec, &table_verb(1, 1100)).is_err(), "worker: a 1101-element table must be refused at a cap of 1000");
+    assert!(
+        invoke(&exec, &table_verb(1, 1100)).is_err(),
+        "worker: a 1101-element table must be refused at a cap of 1000"
+    );
 }
 
 /// A worker spawned without one of the six variables is a broken spawn: it exits non-zero naming the
 /// variable and writes nothing to stdout.
-#[test]
 fn a_worker_without_a_cap_variable_refuses_to_start() {
     let Some(bin) = crate::tests::delegation_stamp_tests::host_binary() else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
@@ -585,6 +599,7 @@ fn a_worker_without_a_cap_variable_refuses_to_start() {
         cmd.env("RESTACT_WORKER", "1")
             .env("RESTACT_DATA_DIR", dir.path())
             .env("RESTACT_ANCESTRY_GUARD", "off")
+            .env("RESTACT_OBJECT_BINDING", "implicit")
             .env("RESTACT_QUOTA_OBJECTS", "off")
             .env("RESTACT_QUOTA_STORAGE_BYTES", "off");
         for (k, v) in WasiLimits::default().as_env() {
@@ -592,13 +607,55 @@ fn a_worker_without_a_cap_variable_refuses_to_start() {
                 cmd.env(k, v);
             }
         }
-        let out = cmd
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+        let out = cmd.stdin(std::process::Stdio::null()).output().unwrap();
         assert!(!out.status.success(), "{missing} missing: the worker must refuse to start");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(missing), "{missing} missing: stderr must name it: {err}");
         assert!(out.stdout.is_empty(), "{missing} missing: worker stdout must stay empty: {:?}", out.stdout);
     }
+}
+
+#[test]
+fn wasi_default_random_handle_and_isolation_caps() {
+    crate::tests::test_support::run_cases!(
+        random_bytes_served_at_the_cap_and_refused_above,
+        insecure_random_bytes_served_at_the_cap_and_refused_above,
+        live_handles_below_the_cap_are_served_and_above_are_refused,
+        random_cap_holds_under_process_isolation,
+        handle_cap_holds_under_process_isolation,
+        component_defined_resources_are_capped_per_store,
+    );
+}
+
+#[test]
+fn wasi_poll_and_stream_write_caps() {
+    crate::tests::test_support::run_cases!(
+        poll_list_of_own_pollables_is_refused_above_the_cap,
+        lowered_zero_fill_caps_are_served_at_the_limit_and_refused_above,
+        output_stream_write_is_served_at_the_permit_and_refused_above,
+        poll_list_of_one_borrow_is_refused_at_the_handle_cap,
+        stdout_check_write_permit_is_the_write_bound,
+    );
+}
+
+#[test]
+fn wasi_lowered_and_raised_in_process_caps() {
+    crate::tests::test_support::run_cases!(
+        lowered_random_cap_is_served_at_the_limit_and_refused_above,
+        raised_random_cap_serves_above_the_old_default,
+        lowered_handle_cap_is_served_below_and_refused_above,
+        lowered_poll_cap_is_served_at_the_limit_and_refused_above,
+        a_lowered_poll_cap_leaves_the_handle_cap_and_a_lowered_handle_cap_bounds_a_borrow_list,
+        lowered_stream_write_cap_is_served_at_the_limit_and_refused_above,
+        lowered_blocking_write_cap_is_served_at_the_limit_and_refused_above,
+        lowered_table_cap_is_served_below_and_refused_above,
+    );
+}
+
+#[test]
+fn wasi_lowered_caps_process_isolation_and_missing_env_refusal() {
+    crate::tests::test_support::run_cases!(
+        lowered_caps_hold_under_process_isolation,
+        a_worker_without_a_cap_variable_refuses_to_start,
+    );
 }

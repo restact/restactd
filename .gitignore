@@ -13,8 +13,6 @@ Cargo.lock
 
 # Node / site
 node_modules/
-/site/dist/
-/site/.cache/
 
 # Playwright / screenshot artifacts (design verification)
 .playwright-mcp/
@@ -47,7 +45,7 @@ node_modules/
 .claude/handoffs/
 .claude/settings.local.json
 .claude/worktrees/
-scripts/rebrand/__pycache__/
+__pycache__/
 
 # docs-site (Astro Starlight): dependencies, build output and the content copied in from docs/ by
 # docs-site/scripts/sync-content.mjs. Only the landing page and the 404 page are committed.
@@ -61,9 +59,6 @@ docs-site/src/content/docs/*
 !docs-site/src/content/docs/404.md
 docs-site/public/docs-assets/
 
-# Brand marks copied from docs/images by the restactd:brand integration (docs-site/astro.config.mjs).
-docs-site/src/assets/brand/
-docs-site/public/favicon.svg
 /dist/
 
 # release image archives (scripts/release/stage-images.sh)
@@ -71,3 +66,8 @@ docs-site/public/favicon.svg
 /b-*.tar
 /*-amd64.tar
 /*-loaded.tar
+
+# per-session handoff files and the disk monitor stay local
+/.claude/HANDOFF.md
+/.claude/HANDOFF-*.md
+/.claude/diskmon/

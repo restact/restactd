@@ -10,7 +10,6 @@ world root {
   import wasi:cli/stdin@0.2.3;
   import wasi:cli/stdout@0.2.3;
   import wasi:cli/stderr@0.2.3;
-  import wasi:clocks/wall-clock@0.2.3;
   import wasi:filesystem/types@0.2.3;
   import wasi:filesystem/preopens@0.2.3;
   use rest-act:plugin/types@0.1.0.{payload, invocation-error};
@@ -88,20 +87,9 @@ package wasi:cli@0.2.3 {
 }
 
 
-package wasi:clocks@0.2.3 {
-  interface wall-clock {
-    record datetime {
-      seconds: u64,
-      nanoseconds: u32,
-    }
-  }
-}
-
-
 package wasi:filesystem@0.2.3 {
   interface types {
     use wasi:io/streams@0.2.3.{output-stream};
-    use wasi:clocks/wall-clock@0.2.3.{datetime};
     use wasi:io/streams@0.2.3.{error};
 
     resource descriptor {

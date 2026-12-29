@@ -1,19 +1,33 @@
 # Receive signed webhooks
 
-A webhook sender such as GitHub, Stripe or Slack calls a URL without credentials and signs the request body with a key it shares with you. restactd can check that signature before your verb runs, so the verb never holds the key and no other entry point can skip the check. This guide builds a receiver for GitHub events that queues work, drains the queue on a schedule, and then covers the signing recipes for the other schemes, what a sender sees when it retries, and the limits you will meet.
+GitHub, Stripe and Slack can sign webhook deliveries with a key they share
+with you. restactd checks the signature before your verb runs. The verb
+never sees the key, and other entry points can’t bypass verification.
 
-The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-http-verbs-00.md).
+Start with a GitHub receiver that queues events for a scheduled action.
+Then check how retries work, compare signing schemes and set limits on
+what a sender can consume.
+
+The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-http-verbs-00.md).
+
+A signature covers the body and not the URL, so a receiver declares no query parameters: `request_query` (and `*`) is refused with `verify`, and a delivery whose URL carries a parameter other than `input` is `400` after the signature check and before the replay guard. Give each sender its own route instead of telling senders apart by a parameter.
 
 ## Prerequisites
 
 - A restactd with the JavaScript tier, a secrets mount and a durable store, `curl` and `openssl`. HTTP verbs and webhook verification are on by default; `RESTACT_VERB_HTTP_HANDLERS=off` and `RESTACT_WEBHOOK_VERIFICATION=off` turn them off. Verification is offered only with the secrets mount open and a durable store (`RESTACT_DATA_DIR` or PostgreSQL), so the replay guard survives a restart. Without a mount the host starts without the feature and logs nothing, so check discovery for `webhook-verification` and `service.httpVerbs.webhookSchemes`. With a mount and an in-memory store, the host starts without the feature and logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. If you set `RESTACT_WEBHOOK_VERIFICATION=on` yourself with an in-memory store, the host refuses to start with `fatal: RESTACT_WEBHOOK_VERIFICATION needs a durable store to keep accepted deliveries across restarts: set RESTACT_WEBHOOK_VERIFICATION=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. With the switch on and no mount, it logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered`.
 
-A minimal start, with an empty secrets file the host can use (the egress guide's [section 2](egress.md#2-understand-what-the-host-refuses-to-start-with) explains the mount). Run `restactd` from the release bundle, or `cargo run -p restactd` from a source checkout:
+Use a fresh working directory for this demo. The setup overwrites the secrets
+file. See [section 2](egress.md#2-understand-what-the-host-refuses-to-start-with)
+of the egress guide for how the mount works. Run `restactd` from the release
+bundle or `cargo run -p restactd` from a clean source checkout.
+
+Pause after the first three commands so you can copy the test signing secret
+to a second terminal before starting the server. Keep both terminals open.
 
 ```sh
 mkdir -p secrets && chmod 700 secrets
 echo '{}' > secrets/secrets.json && chmod 600 secrets/secrets.json
-export RESTACT_JWT_SECRET=$(openssl rand -base64 32)
+export RESTACT_JWT_SECRET=$(openssl rand -base64 48)
 RESTACT_DATA_DIR=./data \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
 RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
@@ -26,16 +40,19 @@ The examples store secrets under `ws/1/secrets/`, which is the mount pattern `ws
 
 ## 1. Store the key and bind it to the route
 
-Generate a key and write it to the mount. GitHub accepts any length, and the host refuses a key shorter than 16 bytes, so `openssl rand -hex 32` is a good choice.
+Generate a key and write it to the mount. GitHub accepts any length, and the host refuses a key shorter than 16 bytes, so `openssl rand -hex 32` is a good choice. A `PUT` creates the reference with its binding, and the mount's [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb) writes the key, read from stdin. This step also needs `jq` and the [`restact` client](../cli.md) (`cargo run -p restact --` from a source checkout). Check the `seal` route against discovery, as its reference describes, before you send a real key.
 
 ```sh
 KEY=$(openssl rand -hex 32)
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d "{\"value\":\"$KEY\",\"verifiers\":\"[{\\\"route\\\":\\\"github/acme:recv\\\",\\\"owner\\\":\\\"alice\\\"}]\"}" \
-  http://localhost:8080/v1/ws/1/secrets/github-acme
+  -d '{"verifiers":"[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}' \
+  http://localhost:8080/act/ws/1/secrets/github-acme
+
+printf '%s' "$KEY" | jq -Rs '{value: .}' |
+  RESTACT_URL=http://localhost:8080 RESTACT_TOKEN=$TOKEN restact call ws/1/secrets/github-acme:seal -
 ```
 
-The `verifiers` member is a string that holds a JSON array. Each entry names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the reference lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Paste `$KEY` into the webhook's secret field at GitHub.
+The `verifiers` member is a string that holds a JSON array. Each entry names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the reference lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Only a list stored on the reference itself counts, never an ancestor's value or a declared default: a reference that stores no `verifiers` lists no route. Paste `$KEY` into the webhook's secret field at GitHub.
 
 ## 2. Deploy the receiver
 
@@ -43,9 +60,9 @@ A receiver answers anonymous callers, because the signature is the authenticatio
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"purpose":"github receiver"}' http://localhost:8080/v1/github/acme
+  -d '{"purpose":"github receiver"}' http://localhost:8080/act/github/acme
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"purpose":"github work items"}' http://localhost:8080/v1/work/acme
+  -d '{"purpose":"github work items"}' http://localhost:8080/act/work/acme
 ```
 
 The second object is the parent of the work items the receiver writes; the receiver works without it, but you cannot read the parent itself until it exists.
@@ -77,10 +94,10 @@ function handle(input) {
 
 ```sh
 curl -gX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/javascript' --data-binary @recv.js \
-  'http://localhost:8080/v1/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny'
+  'http://localhost:8080/act/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny'
 ```
 
-The response is `201`, and its `http.verify` member names the scheme, the secret reference and the principal that accepted the deliveries. `llm=deny` is required on a host with mediated egress and harmless elsewhere. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may.
+The response is `201`, and its `http.verify` member names the scheme, the secret reference and the principal that accepted the deliveries. A receiver may not hold `llm`; a new verb holds it only with `llm=allow`, so `llm=deny` here only states that. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may. A function or action the receiver composes runs with that owner's authority too, so it starts only when its own owner wrote its current code with their own credential and belongs to the receiver's owner or to an owner the receiver's owner recorded for that exact call (see [Lent authority](../http-api.md#lent-authority)).
 
 The verb reads the identifiers from the body and not from `X-GitHub-Delivery` or `X-GitHub-Event`. Those two header fields are not part of what GitHub signs, so anyone who holds a delivery can change them. Key a work item by something inside the signed content.
 
@@ -88,7 +105,7 @@ The deploy is refused when a rule is not met. The detail names the rule:
 
 | Refusal | Cause |
 |---|---|
-| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` (refused for every HTTP verb, not only receivers), or it is granted `llm`. A script verb is granted `llm` by default on a host with mediated egress, so deploy a receiver with `llm=deny` |
+| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` (refused for every HTTP verb, not only receivers), or it is granted `llm`. A new verb holds `llm` only with `llm=allow`, so leave that out; a redeploy that omits the flag keeps the stored grant, so send `llm=deny` when you turn a verb that holds `llm` into a receiver |
 | `403` `secret-not-mount` | `verify_secret` is not under the secrets mount |
 | `403` `secret-denied` | the reference does not exist or you may not read it, answered alike |
 | `403` `secret-not-bound` | the reference's `verifiers` member does not list this route and owner; the detail gives the entry to add |
@@ -103,7 +120,7 @@ printf '{"ref":"refs/heads/main","after":"9f2c1a7","repository":{"id":424242}}' 
 SIG=$(openssl dgst -sha256 -hmac "$KEY" -r < push.json | cut -d' ' -f1)
 curl -gi -X POST -H "X-Hub-Signature-256: sha256=$SIG" -H 'X-GitHub-Event: push' \
   -H 'Content-Type: application/json' --data-binary @push.json \
-  http://localhost:8080/v1/github/acme:recv
+  http://localhost:8080/act/github/acme:recv
 ```
 
 ```http
@@ -115,8 +132,8 @@ queued
 The receiver wrote one work item, at `work/acme/` plus the key with each character outside `A-Za-z0-9-` replaced by `-`, so a timestamp's colons become dashes. List the items and read one:
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" 'http://localhost:8080/v1?prefix=work/acme/'
-curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/work/acme/push-424242-9f2c1a7
+curl -H "Authorization: Bearer $TOKEN" 'http://localhost:8080/act?prefix=work/acme/'
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/work/acme/push-424242-9f2c1a7
 ```
 
 Send the same request again. The host does not run the verb a second time:
@@ -149,7 +166,7 @@ function invoke(input) {
     } catch (e) {
       continue;
     }
-    const ev = JSON.parse(row.properties.payload);
+    const ev = JSON.parse(String(row.properties.payload));
     obj.setAt(row.path, "summary", "handled " + (ev.after || (ev.issue && ev.issue.id)));
     obj.setAt(row.path, "state", "done");
     done += 1;
@@ -160,9 +177,9 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/javascript' --data-binary @drain.js \
-  'http://localhost:8080/v1/modules?verb=work/acme:drain&kind=action&lang=text/javascript'
+  'http://localhost:8080/act/modules?verb=work/acme:drain&kind=action&lang=text/javascript'
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"target":"work/acme:drain","intervalSeconds":10}' http://localhost:8080/v1/schedules
+  -d '{"target":"work/acme:drain","intervalSeconds":10}' http://localhost:8080/act/schedules
 ```
 
 After the next tick the item reads `{"state":"done","summary":"handled 9f2c1a7",…}`. See [Schedules and subscriptions](schedules.md) for the registration.
@@ -171,7 +188,14 @@ The claim uses `setAtIf`, which needs the `object-cas` feature. A host that runs
 
 Use a schedule and not a hook or a subscription. A hook runs inside the delivery's path and its cost is the owner's, at the sender's rate. A subscription is best effort and drops a firing that arrives inside its minimum gap, after the sender has already had its `2xx`.
 
-What this leaves is small. A retry that the sender signs again is a new delivery, so the receiver sees the same work item key and leaves the first item alone. A drain that crashes after its claim leaves the item in `claimed`, and the query above never picks it up again. Have the drain also take items stuck in `claimed` past a deadline, and write the work to be safe to repeat, since that retry can run it twice.
+If the sender signs a retry again with a different signature, the host treats
+it as a new delivery. The receiver finds the existing work item by its key
+and leaves it alone.
+
+If the drain crashes after claiming an item, the item stays in `claimed`.
+The example query never picks it up again. For production, record a deadline
+and have the drain reclaim items stuck in `claimed` past that deadline.
+Make the work safe to repeat because a retry can run it twice.
 
 ## Signing recipes
 
@@ -200,7 +224,7 @@ TS=$(date +%s)
 SIG=$({ printf 'v0:%s:' "$TS"; cat body.txt; } | openssl dgst -sha256 -hmac "$KEY" -r | cut -d' ' -f1)
 curl -gX POST -H "X-Slack-Request-Timestamp: $TS" -H "X-Slack-Signature: v0=$SIG" \
   -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @body.txt \
-  http://localhost:8080/v1/slack/acme:recv
+  http://localhost:8080/act/slack/acme:recv
 ```
 
 ### Stripe
@@ -211,19 +235,19 @@ The signed content is the timestamp, `.` and the body. The header is `Stripe-Sig
 TS=$(date +%s)
 SIG=$({ printf '%s.' "$TS"; cat body.json; } | openssl dgst -sha256 -hmac "$KEY" -r | cut -d' ' -f1)
 curl -gX POST -H "Stripe-Signature: t=$TS,v1=$SIG" -H 'Content-Type: application/json' \
-  --data-binary @body.json http://localhost:8080/v1/stripe/acme:recv
+  --data-binary @body.json http://localhost:8080/act/stripe/acme:recv
 ```
 
 With the Stripe CLI, `stripe listen` prints a signing secret that starts with `whsec_`. Store that string as the key, then forward real test events to the route:
 
 ```sh
-stripe listen --forward-to localhost:8080/v1/stripe/acme:recv
+stripe listen --forward-to localhost:8080/act/stripe/acme:recv
 stripe trigger invoice.paid
 ```
 
 ### Standard Webhooks
 
-The signed content is the message id, `.`, the timestamp, `.` and the body. The headers are `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64>`. The stored value is `whsec_` followed by the base64 of the key, or that base64 alone, and the key is the decoded bytes. The signature is padded base64 of the raw 32-byte MAC, so the key goes to openssl as hex:
+The signed content is the message id, `.`, the timestamp, `.` and the body. The headers are `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64>`, and an empty `webhook-id` is refused as `malformed-header`. The stored value is `whsec_` followed by the base64 of the key, or that base64 alone, and the key is the decoded bytes. The signature is padded base64 of the raw 32-byte MAC, so the key goes to openssl as hex:
 
 ```sh
 WHSEC='whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'
@@ -232,7 +256,7 @@ ID=msg_$(openssl rand -hex 8); TS=$(date +%s)
 SIG=$({ printf '%s.%s.' "$ID" "$TS"; cat body.json; } \
   | openssl dgst -sha256 -mac HMAC -macopt hexkey:"$KEYHEX" -binary | openssl base64 -A)
 curl -gX POST -H "webhook-id: $ID" -H "webhook-timestamp: $TS" -H "webhook-signature: v1,$SIG" \
-  -H 'Content-Type: application/json' --data-binary @body.json http://localhost:8080/v1/sw/acme:recv
+  -H 'Content-Type: application/json' --data-binary @body.json http://localhost:8080/act/sw/acme:recv
 ```
 
 The specification's example, with that secret, the id `msg_p5jXN8AQM9LWM0D4loKWxJek`, the timestamp `1614265330` and the body `{"test": 2432232314}`, signs to `g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=`.
@@ -249,7 +273,7 @@ The host does not answer a sender's endpoint handshake, because that would turn 
 |---|---|
 | The verb ran and committed | the verb's own status, for example `202` |
 | The same signed delivery arrives again after a commit | `200`, an empty body and `Restact-Webhook-Replay: 1`; the verb does not run |
-| The same delivery arrives while the first still runs | `409` `conflict` at once |
+| The same delivery arrives while the first still runs | `409` `request-in-flight` with `Retry-After: 1`, at once |
 | The verb failed, answered `400` or more, or the host refused it after the signature check | the failure; the claim is released, so a resend runs again |
 | Header field missing, malformed or stale, or the signature does not match | `403` `signature-invalid`, with no `WWW-Authenticate`; the detail ends in one reason |
 | The request reached the verb by inheritance and not at its own route | `403` `forbidden` |
@@ -257,7 +281,8 @@ The host does not answer a sender's endpoint handshake, because that would turn 
 | The key, the binding or the owner's read could not be confirmed | `503` `unavailable` with `Retry-After: 1`, the same for every cause |
 | The owner's webhook account is over its limit for the window, or has too many deliveries running at once on this node | `429` `quota`, naming the owner's webhook account |
 | The replay guard is full | `503` `unavailable`, the detail naming the variable |
-| This node is starting too many deliveries at once (its claim capacity is full for a second) | `503` `unavailable` with `Retry-After: 1`, the detail naming the claim capacity; resend, nothing was claimed. The replay guard's `503` has no `Retry-After` and names a variable |
+| The replay guard cannot record the delivery (its database does not answer, or its log cannot be written), or the claim was lost before the verb started | `503` `unavailable` with `Retry-After: 1`; the verb does not run, so resend |
+| This node is starting too many deliveries at once (its claim capacity is full for a second) | `503` `unavailable` with `Retry-After: 1`, the detail naming the claim capacity; resend, nothing was claimed. A full replay guard's `503` has no `Retry-After` and names a variable |
 | The owner's webhook account has too many deliveries starting on this node at once | `429` `quota` with `Retry-After: 1`; resend, nothing was claimed |
 
 The reasons behind a `403` are `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp` and "does not match". They describe only the request. A failure on your side is always the same `503`, so an anonymous sender learns nothing about whether the secret exists, who may read it or how long it is.
@@ -270,7 +295,12 @@ Answer `2xx` for every event you do not use, and never a `3xx`. A released `gith
 
 ## Replay protection, not deduplication
 
-The guard answers one question: has this exact signed request been accepted before? A delivery's identity is the route, the secret reference and the signature the host computed. It is not the event the delivery carries. A sender that signs a retry again produces a different signature, and some senders send the same event more than once by design. A verb that must act once per event keeps its own record, keyed by the event identifier inside the signed content, as the receiver above does with its work item path.
+The guard checks whether the host already accepted this exact signed request.
+It tracks the route, secret reference and signature the host computed. A retry
+with a fresh signature can pass that check, and some senders deliberately
+deliver an event more than once. To process an event only once, keep a record
+keyed by an identifier inside the signed content, as the receiver does with
+its work item path.
 
 How long an identity is kept depends on the scheme.
 
@@ -307,13 +337,13 @@ The host keeps a resolved key in memory for 30 seconds, and the owner's `read` p
 - A key changed through the mount applies at once on the node that made the change, and on the others at their next mismatch or within 30 seconds. A key changed directly in OpenBao, behind the mount, takes up to 30 seconds on each node.
 - A delivery that needs a key while another of the same owner's keys is loading gets `503` with `Retry-After: 1`. This happens only on a cold cache and at most once per key every 30 seconds. Stripe and Slack retry it. A `github` delivery needs a redelivery.
 
-Rotate per sender, and give each route its own secret. When one reference lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, write the new value to the mount, and update the sender. Between the two steps deliveries signed with the old value are refused.
+Rotate per sender, and give each route its own secret. When one reference lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, send the new value to `seal`, and update the sender. Between the two steps deliveries signed with the old value are refused.
 
 ## Rules for a verify-gated verb
 
 - A verify-gated verb runs only as the root of a verified delivery. A composed call, a hook, a schedule, a subscription, accessor dispatch and the MCP facet are refused with `403`, and the `restact mcp` bridge lists it as no tool. Test it with signed requests, as above.
 - Only the verb's owner may set, keep or clear `verify`. Another principal with write access to the verb gets `403` for a replacement that keeps it.
-- A replacement that omits `verify` keeps the scheme and the secret. `verify=none` clears them, and for a verb that runs as its owner it is refused unless the same request states `runs_as`, so the deployer says whether the owner's authority stays.
+- A replacement that omits `verify` keeps the scheme and the secret, and one that also leaves out `http=true` keeps the verb's declared `http` settings. What is kept counts as if the request had stated it: the code may import `request` and `response`, and `produces` may not name a type only the server writes (`400`). `verify=none` clears them, and for a verb that runs as its owner it is refused unless the same request states `runs_as`, so the deployer says whether the owner's authority stays.
 - An HTTP verb cannot call `setAtIf`, and a verify-gated verb cannot hold `llm`: the deploy is refused with a detail that points here. A delivery that needs a model call writes a work item that a schedule drains.
 - The deploy result carries a warning when the secret's `verifiers` lists more than one route.
 

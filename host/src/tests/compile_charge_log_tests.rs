@@ -9,8 +9,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::compile_cache::sched::Scheduler;
 use crate::compile_cache::log_charge_refusal;
+use crate::compile_cache::sched::Scheduler;
 use crate::compile_child::{ChildConfig, Class, CompileFailure, CompileMode, Refusal};
 use crate::store::MemStore;
 use crate::telemetry::test_capture::CaptureLayer;
@@ -23,12 +23,18 @@ use tracing_subscriber::layer::SubscriberExt;
 const CALLER_ROUTE: &str = "chargelog-caller-route:run";
 
 fn lines_of(layer: &CaptureLayer) -> Vec<String> {
-    layer.events().into_iter().filter_map(|e| e.fields.get("message").cloned()).filter(|m| m.starts_with("compile refused:")).collect()
+    layer
+        .events()
+        .into_iter()
+        .filter_map(|e| e.fields.get("message").cloned())
+        .filter(|m| m.starts_with("compile refused:"))
+        .collect()
 }
 
 fn refused_deploy_logs_one_line(child: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path()))).expect("executor");
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path())))
+        .expect("executor");
     if child {
         let cfg = ChildConfig::new(real_exe()).memory_mb(1024).cpu_seconds(120).deadline(Duration::from_secs(120));
         exec.set_compile_mode(CompileMode::Child(cfg));
@@ -56,14 +62,27 @@ fn refused_deploy_logs_one_line(child: bool) {
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| panic!("child={child}: the line carries `charge=<bytes>`: {line}"));
     assert!(charge > CEILING, "child={child}: the reported charge is the one that exceeded the ceiling: {line}");
-    let want = format!("compile refused: class=refused reason=charge origin=deploy sha256={sha12} charge={charge} ceiling={CEILING}");
+    let want = format!(
+        "compile refused: class=refused reason=charge origin=deploy sha256={sha12} charge={charge} ceiling={CEILING}"
+    );
     assert_eq!(line, &want, "child={child}: the whole line, in this order");
     if !child {
         // In process the number is the host's own measurement of the compiled form.
         let policy = CensusPolicy { ceiling: u64::MAX, ..CensusPolicy::default() };
-        let engine = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor").compile(&wasm).expect("compiles").engine().clone();
-        let (component, census) = crate::compile_cache::load_component_under(&policy, &CompileMode::InProcess, None, &engine, &wasm).expect("loads with no ceiling");
-        assert_eq!(charge, component_charge(&component, &census), "the logged charge is the component's measured charge");
+        let engine = WasmtimeExecutor::new(Arc::new(MemStore::new()))
+            .expect("executor")
+            .compile(&wasm)
+            .expect("compiles")
+            .engine()
+            .clone();
+        let (component, census) =
+            crate::compile_cache::load_component_under(&policy, &CompileMode::InProcess, None, &engine, &wasm)
+                .expect("loads with no ceiling");
+        assert_eq!(
+            charge,
+            component_charge(&component, &census),
+            "the logged charge is the component's measured charge"
+        );
     }
     for caller in [CALLER_ROUTE, "chargelog", "alice", "invalid-component"] {
         assert!(!line.contains(caller), "child={child}: no caller input in the line (`{caller}`): {line}");
@@ -73,7 +92,8 @@ fn refused_deploy_logs_one_line(child: bool) {
 /// A refusal that is not for the charge leaves no charge line, so the line is not every refusal's.
 fn other_refusal_logs_no_charge_line(child: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path()))).expect("executor");
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path())))
+        .expect("executor");
     if child {
         let cfg = ChildConfig::new(real_exe()).memory_mb(1024).cpu_seconds(120).deadline(Duration::from_secs(120));
         exec.set_compile_mode(CompileMode::Child(cfg));
@@ -106,7 +126,14 @@ fn a_charge_report_on_a_failure_that_is_not_a_refusal_logs_nothing() {
     crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
-    let mut f = CompileFailure { class: Class::Deadline, reason: Some(Refusal::Charge), detail: String::new(), status: None, charge: Some(CEILING + 1), limit: None };
+    let mut f = CompileFailure {
+        class: Class::Deadline,
+        reason: Some(Refusal::Charge),
+        detail: String::new(),
+        status: None,
+        charge: Some(CEILING + 1),
+        limit: None,
+    };
     log_charge_refusal("deploy", CEILING, || "0".repeat(64), &f);
     f.class = Class::Refused;
     log_charge_refusal("deploy", CEILING, || "0".repeat(64), &f);
@@ -131,7 +158,8 @@ fn a_deploy_refused_for_its_charge_in_a_child_logs_one_line_naming_reason_sha_ch
 #[test]
 fn a_deploy_under_the_ceiling_logs_no_refusal_line() {
     let dir = tempfile::tempdir().unwrap();
-    let exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path()))).expect("executor");
+    let exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path())))
+        .expect("executor");
     crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
     let layer = CaptureLayer::new();
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
@@ -150,7 +178,9 @@ fn a_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repeat_log
     let sha12 = crate::store::sha256_hex(&wasm)[..12].to_string();
     let data = tempfile::tempdir().unwrap();
     let mk = |higher: bool| {
-        let mut e = WasmtimeExecutor::new_with_compile_cache(Arc::new(crate::store::FsStore::open(data.path()).unwrap()), None).unwrap();
+        let mut e =
+            WasmtimeExecutor::new_with_compile_cache(Arc::new(crate::store::FsStore::open(data.path()).unwrap()), None)
+                .unwrap();
         if higher {
             e.set_charge_ceiling(4 * CEILING);
         }
@@ -163,7 +193,14 @@ fn a_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repeat_log
     let layer = CaptureLayer::new();
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
-    let call = || e.invoke(CALLER_ROUTE, Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+    let call = || {
+        e.invoke(
+            CALLER_ROUTE,
+            Some(crate::wasm_exec::VerbKind::Action),
+            &crate::auth::Principal::anonymous(),
+            Vec::new(),
+        )
+    };
     let first = call().expect_err("the first-use load is refused");
     let after_first = lines_of(&layer);
     let again = call().expect_err("the repeat is refused too");
@@ -178,7 +215,9 @@ fn a_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repeat_log
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| panic!("the line carries `charge=<bytes>`: {line}"));
     assert!(charge > CEILING, "the reported charge is the one that exceeded the ceiling: {line}");
-    let want = format!("compile refused: class=refused reason=charge origin=load sha256={sha12} charge={charge} ceiling={CEILING}");
+    let want = format!(
+        "compile refused: class=refused reason=charge origin=load sha256={sha12} charge={charge} ceiling={CEILING}"
+    );
     assert_eq!(line, &want, "the whole line, in this order");
     for caller in [CALLER_ROUTE, "chargelog", "alice", "invalid-component"] {
         assert!(!line.contains(caller), "no caller input in the line (`{caller}`): {line}");
@@ -208,7 +247,14 @@ fn a_child_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repe
     let layer = CaptureLayer::new();
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
-    let call = || e.invoke(CALLER_ROUTE, Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+    let call = || {
+        e.invoke(
+            CALLER_ROUTE,
+            Some(crate::wasm_exec::VerbKind::Action),
+            &crate::auth::Principal::anonymous(),
+            Vec::new(),
+        )
+    };
     let first = call().expect_err("the first-use load is refused");
     let after_first = lines_of(&layer);
     let again = call().expect_err("the repeat is refused too");
@@ -224,7 +270,9 @@ fn a_child_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repe
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| panic!("the line carries the child's `charge=<bytes>`: {line}"));
     assert!(charge > CEILING, "the reported charge is the one that exceeded the ceiling: {line}");
-    let want = format!("compile refused: class=refused reason=charge origin=load sha256={sha12} charge={charge} ceiling={CEILING}");
+    let want = format!(
+        "compile refused: class=refused reason=charge origin=load sha256={sha12} charge={charge} ceiling={CEILING}"
+    );
     assert_eq!(line, &want, "the whole line, in this order");
     assert!(!line.contains(CALLER_ROUTE) && !line.contains("chargelog"), "no caller input in the line: {line}");
     assert!(format!("{first:?}").contains(&d8_detail()), "the first answer carries the ceiling detail: {first:?}");

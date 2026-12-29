@@ -8,8 +8,8 @@
 # bindings silently stale (an interface method exists in the standard and is
 # simply absent from the example's bindings). That is exactly what happened
 # between 2026-08-04 and 2026-09-15: five examples lacked `identity.invoker`
-# (ADR-0084) and four carried the pre-amendment `set-at-if` doc contract
-# (ADR-0046's amendment), and no gate saw it.
+# (ADR-0084) and four carried an outdated `set-at-if` doc contract
+# (ADR-0046), and no gate saw it.
 #
 # Mechanism: for each tracked bindings.rs, copy the package's Cargo.toml + src/
 # and the canonical wit/ into a throwaway tree that preserves the `../../wit`

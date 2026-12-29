@@ -1,6 +1,6 @@
 # Stability and versioning
 
-restactd is pre-1.0. This page says which parts you can build on and which can still change. [Status and roadmap](status.md) gives the short version.
+restactd is pre-1.0. Before upgrading, check compatibility for your compiled verbs and back up your data. See [Status and roadmap](status.md) for the release plan.
 
 ## What does not break
 
@@ -25,7 +25,7 @@ The core (the addressing grammar, the function and action methods, the data plan
 
 ### Filesystem store
 
-The store directory, `<data-dir>/store/`, holds a `format.json` file naming the layout, currently `restact-fsstore/2`. A host refuses to open a store whose stamp names another format or cannot be parsed, and refuses a data directory that holds the older layout's files at its top level. Nothing migrates a data directory between layouts. A store directory with data but no stamp is adopted and stamped on first open.
+The store directory, `<data-dir>/store/`, holds a `format.json` file naming the layout, currently `restact-fsstore/3`. A host refuses to open a store whose stamp names another format or cannot be parsed, and refuses a data directory that holds the older layout's files at its top level. Nothing migrates a data directory between layouts. A store directory with data but no stamp is adopted and stamped on first open.
 
 ### PostgreSQL
 
@@ -37,4 +37,4 @@ Downgrades are not supported. Take a backup before you upgrade (see [Storage and
 
 ## Which releases get fixes
 
-Before 1.0, only the latest release gets fixes. Until the first release is tagged, that means the `main` branch. Report a vulnerability as [SECURITY.md](../../SECURITY.md) describes.
+Before 1.0, only the latest release gets fixes. Report a vulnerability as [SECURITY.md](../../SECURITY.md) describes.

@@ -9,7 +9,7 @@ summary: >-
 ## Context
 
 The catalog's text rule makes every string field plain text, and
-[`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) §4 forbids a client to "parse or serialize any
+[`presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) §4 forbids a client to "parse or serialize any
 markup shorthand": rich text reaches the client only as the `runs` data model, and any
 shorthand-to-runs parsing is the verb's job. [ADR-0063](0063-ui-catalog-v04-block-editing.md)
 listed "client-side markdown/shorthand rendering or parsing" among its rejected alternatives.
@@ -109,7 +109,7 @@ this, "conformant" cannot be tested across parsers.
 
 ### D9 — A shared corpus, upstream
 
-A fixture set in the spec repo, [`spec/registries/fixtures/markdown/`](https://github.com/stackumi/restact-specs/tree/main/registries/fixtures/markdown/),
+A fixture set in the spec repo, [`spec/registries/fixtures/markdown/`](https://github.com/restact/restact/tree/main/registries/fixtures/markdown/),
 holds inputs and the expected structure in a small JSON form (documented in its `README.md`). It
 covers the cut line, link classification and hostile inputs; each hostile input past the author
 floor carries the outcome "renders, or falls back to the verbatim source". No timing numbers belong
@@ -144,14 +144,14 @@ also rules out WYSIWYG serializers in every client; that consequence is delibera
 ## Registry text
 
 The registry text lives in:
-- [`spec/registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md) — the header's ADR
+- [`spec/registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md) — the header's ADR
   list; the text, route and external-link rules; the new **Markdown rendering contract (Since
   v0.18)** section after **Format hints** (D2, D7, D8, D10); the `edit` facet's **Markdown source
   editing (Since v0.18)** paragraph after **Editing behavior** (D11); the `text` entry's `markdown`
   row, `edit` row, authoring guidance and `Since` line.
-- [`spec/registries/fixtures/markdown/`](https://github.com/stackumi/restact-specs/tree/main/registries/fixtures/markdown/) — the corpus and its
+- [`spec/registries/fixtures/markdown/`](https://github.com/restact/restact/tree/main/registries/fixtures/markdown/) — the corpus and its
   format (D9).
-- [`spec/presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) §4 — the plain-text sentence, the
+- [`spec/presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) §4 — the plain-text sentence, the
   inline-editing bullet (D4, D11) and the security model (D4).
 - [ADR-0063](0063-ui-catalog-v04-block-editing.md) — the amendment note (D5).
 

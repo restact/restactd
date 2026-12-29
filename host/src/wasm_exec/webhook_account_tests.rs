@@ -58,7 +58,13 @@ impl Rig {
     }
 
     /// The rig over `store`. `pg_url` is what a worker connects to when the store is PostgreSQL.
-    pub(crate) fn over(be: Be, store: Arc<dyn crate::store::Store>, dir: tempfile::TempDir, pg_url: Option<&str>, quotas: Quotas) -> Rig {
+    pub(crate) fn over(
+        be: Be,
+        store: Arc<dyn crate::store::Store>,
+        dir: tempfile::TempDir,
+        pg_url: Option<&str>,
+        quotas: Quotas,
+    ) -> Rig {
         store.page_token_key(&[7u8; 32]).expect("page-token key");
         let mut inner = WasmtimeExecutor::new(store).expect("executor");
         inner.ctx.quotas = Arc::new(quotas);
@@ -66,7 +72,11 @@ impl Rig {
         let exec: Arc<dyn Executor> = match be {
             Be::InProc => Arc::new(inner),
             Be::Proc => {
-                let mut pe = crate::process_exec::ProcessExecutor::new(inner, pg_url.is_none().then(|| dir.path().to_str().unwrap().to_string())).expect("process executor");
+                let mut pe = crate::process_exec::ProcessExecutor::new(
+                    inner,
+                    pg_url.is_none().then(|| dir.path().to_str().unwrap().to_string()),
+                )
+                .expect("process executor");
                 pe.set_confinement(None);
                 pe.with_test_compile_child();
                 pe.set_exe(super::http_isolation_tests::worker_script(dir.path(), "conditional", None, pg_url));
@@ -80,7 +90,11 @@ impl Rig {
     }
 
     /// One delivery of the plain verb, billed to `account`, called by `caller`.
-    pub(crate) fn deliver(&self, caller: &Principal, account: CostAccount) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+    pub(crate) fn deliver(
+        &self,
+        caller: &Principal,
+        account: CostAccount,
+    ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
         self.exec.invoke_http(&self.route, None, caller, Vec::new(), entry("POST").with_account(account))
     }
 
@@ -95,7 +109,12 @@ pub(crate) fn served(e: InvokeError) -> (u16, String, Option<String>) {
     let resp = crate::http_util::invoke_error_to_problem("t/main:run", e);
     let retry = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string);
     let status = resp.status().as_u16();
-    let bytes = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(axum::body::to_bytes(resp.into_body(), 1 << 20)).expect("a body");
+    let bytes = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(axum::body::to_bytes(resp.into_body(), 1 << 20))
+        .expect("a body");
     let v: serde_json::Value = serde_json::from_slice(&bytes).expect("a problem body");
     (status, v.get("detail").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(), retry)
 }
@@ -115,7 +134,11 @@ fn a_delivery_debits_the_owners_webhook_account_and_leaves_anonymous_and_the_own
         let anon = Principal::default();
         let n = format!("[{be:?}/{stored:?}]");
         rig.call(&anon).expect("control: a plain call runs");
-        assert_eq!(rig.quotas.account_usage(&CostAccount::principal("anonymous")).1, 1, "{n} control: a plain call bills its caller");
+        assert_eq!(
+            rig.quotas.account_usage(&CostAccount::principal("anonymous")).1,
+            1,
+            "{n} control: a plain call bills its caller"
+        );
 
         for caller in [&anon, &who("alice")] {
             rig.deliver(caller, account()).unwrap_or_else(|e| panic!("{n} the delivery runs: {e:?}"));
@@ -125,9 +148,21 @@ fn a_delivery_debits_the_owners_webhook_account_and_leaves_anonymous_and_the_own
         if be == Be::InProc {
             assert!(fuel > 0, "{n} the account pays for the fuel");
         }
-        assert_eq!(rig.quotas.account_usage(&CostAccount::principal("anonymous")).1, 1, "{n} anonymous is billed for its plain call only");
-        assert_eq!(rig.quotas.account_usage(&CostAccount::principal("alice")), (0, 0), "{n} the owner's own usage is untouched");
-        assert_eq!(rig.quotas.account_usage(&CostAccount::webhook("bob")), (0, 0), "{n} another owner's account is untouched");
+        assert_eq!(
+            rig.quotas.account_usage(&CostAccount::principal("anonymous")).1,
+            1,
+            "{n} anonymous is billed for its plain call only"
+        );
+        assert_eq!(
+            rig.quotas.account_usage(&CostAccount::principal("alice")),
+            (0, 0),
+            "{n} the owner's own usage is untouched"
+        );
+        assert_eq!(
+            rig.quotas.account_usage(&CostAccount::webhook("bob")),
+            (0, 0),
+            "{n} another owner's account is untouched"
+        );
     }
 }
 
@@ -151,7 +186,8 @@ fn an_exhausted_account_is_refused_429_and_nothing_else_is() {
         let retry: u64 = retry.expect("the account's window gives a Retry-After").parse().expect("seconds");
         assert!((1..=86400).contains(&retry), "{n} {retry}");
 
-        rig.deliver(&Principal::default(), CostAccount::webhook("bob")).unwrap_or_else(|e| panic!("{n} another owner's account is unaffected: {e:?}"));
+        rig.deliver(&Principal::default(), CostAccount::webhook("bob"))
+            .unwrap_or_else(|e| panic!("{n} another owner's account is unaffected: {e:?}"));
         rig.call(&who("alice")).unwrap_or_else(|e| panic!("{n} the owner's own label is unaffected: {e:?}"));
 
         rig.quotas.seed_account_usage(&CostAccount::principal("carol"), 0, 3);
@@ -173,7 +209,8 @@ fn the_guest_log_bucket_of_a_delivery_is_the_accounts() {
     let keys = e.ctx.guest_log_limiter.bucket_keys();
     assert!(keys.contains(&"erin".to_string()), "control: a plain call's bucket is its caller's: {keys:?}");
 
-    e.invoke_http(&route, None, &who("frank"), Vec::new(), entry("POST").with_account(account())).expect("the delivery logs");
+    e.invoke_http(&route, None, &who("frank"), Vec::new(), entry("POST").with_account(account()))
+        .expect("the delivery logs");
     let keys = e.ctx.guest_log_limiter.bucket_keys();
     assert!(keys.contains(&account().quota_key()), "the bucket is keyed by the account: {keys:?}");
     assert!(!keys.contains(&"frank".to_string()), "the delivery's caller has no bucket: {keys:?}");
@@ -223,8 +260,10 @@ fn with_no_quota_variable_a_delivery_past_65536_calls_is_refused_and_a_principal
         let n = format!("[{be:?}/{stored:?}]");
         let rig = Rig::new(be, stored, Quotas::from_lookup(&lookup(&[])));
         rig.quotas.seed_account_usage(&account(), 0, 65535);
-        rig.deliver(&Principal::default(), account()).unwrap_or_else(|e| panic!("{n} the 65536th delivery is admitted: {e:?}"));
-        let (status, detail, retry) = served(rig.deliver(&Principal::default(), account()).expect_err("the 65537th is refused"));
+        rig.deliver(&Principal::default(), account())
+            .unwrap_or_else(|e| panic!("{n} the 65536th delivery is admitted: {e:?}"));
+        let (status, detail, retry) =
+            served(rig.deliver(&Principal::default(), account()).expect_err("the 65537th is refused"));
         assert_eq!(status, 429, "{n}");
         assert!(detail.contains("the owner's webhook account") && detail.contains("calls"), "{n} {detail}");
         assert!(retry.expect("Retry-After").parse::<u64>().expect("seconds") <= 86400, "{n}");
@@ -241,9 +280,11 @@ fn with_no_quota_variable_a_delivery_past_13107200000000_fuel_is_refused() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = Rig::new(be, stored, Quotas::from_lookup(&lookup(&[])));
         rig.quotas.seed_account_usage(&account(), 13_107_199_999_999, 1);
-        rig.deliver(&Principal::default(), account()).unwrap_or_else(|e| panic!("{n} one unit under the cap is admitted: {e:?}"));
+        rig.deliver(&Principal::default(), account())
+            .unwrap_or_else(|e| panic!("{n} one unit under the cap is admitted: {e:?}"));
         rig.quotas.seed_account_usage(&account(), 13_107_200_000_000, 1);
-        let (status, detail, retry) = served(rig.deliver(&Principal::default(), account()).expect_err("at the fuel cap"));
+        let (status, detail, retry) =
+            served(rig.deliver(&Principal::default(), account()).expect_err("at the fuel cap"));
         assert_eq!(status, 429, "{n}");
         assert!(detail.contains("the owner's webhook account") && detail.contains("fuel"), "{n} {detail}");
         assert!(retry.expect("Retry-After").parse::<u64>().expect("seconds") <= 86400, "{n}");
@@ -262,14 +303,24 @@ fn an_operators_calls_cap_binds_the_principal_and_the_account_alike() {
             rig.deliver(&Principal::default(), account()).unwrap_or_else(|e| panic!("{n} delivery {i}: {e:?}"));
             rig.call(&who("erin")).unwrap_or_else(|e| panic!("{n} call {i}: {e:?}"));
         }
-        assert!(matches!(rig.deliver(&Principal::default(), account()), Err(InvokeError::Quota(_))), "{n} the sixth delivery is refused");
-        assert!(matches!(rig.call(&who("erin")), Err(InvokeError::Quota(_))), "{n} the sixth principal call is refused");
+        assert!(
+            matches!(rig.deliver(&Principal::default(), account()), Err(InvokeError::Quota(_))),
+            "{n} the sixth delivery is refused"
+        );
+        assert!(
+            matches!(rig.call(&who("erin")), Err(InvokeError::Quota(_))),
+            "{n} the sixth principal call is refused"
+        );
 
         let fresh = CostAccount::webhook("dana");
         rig.quotas.seed_account_usage(&fresh, 13_107_199_999_999, 0);
-        rig.deliver(&Principal::default(), fresh.clone()).unwrap_or_else(|e| panic!("{n} fuel below its default is admitted: {e:?}"));
+        rig.deliver(&Principal::default(), fresh.clone())
+            .unwrap_or_else(|e| panic!("{n} fuel below its default is admitted: {e:?}"));
         rig.quotas.seed_account_usage(&fresh, 13_107_200_000_000, 0);
-        assert!(matches!(rig.deliver(&Principal::default(), fresh), Err(InvokeError::Quota(h)) if h.dimension == "fuel"), "{n} the account's fuel is at its default");
+        assert!(
+            matches!(rig.deliver(&Principal::default(), fresh), Err(InvokeError::Quota(h)) if h.dimension == "fuel"),
+            "{n} the account's fuel is at its default"
+        );
     }
 }
 
@@ -280,13 +331,18 @@ fn the_accounts_window_is_the_operators_else_a_day_and_a_principals_cap_stays_li
     for (be, stored) in combos() {
         let n = format!("[{be:?}/{stored:?}]");
         let clock = ManualClock::new();
-        let q = Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_CALLS", "1"), ("RESTACT_QUOTA_WINDOW_SECS", "60")])).with_clock(clock.clone());
+        let q = Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_CALLS", "1"), ("RESTACT_QUOTA_WINDOW_SECS", "60")]))
+            .with_clock(clock.clone());
         let rig = Rig::new(be, stored, q);
         rig.deliver(&Principal::default(), account()).expect("first");
         let (_, _, retry) = served(rig.deliver(&Principal::default(), account()).expect_err("at the cap"));
-        assert!((1..=60).contains(&retry.expect("Retry-After").parse::<u64>().unwrap()), "{n} the account's window is 60 s");
+        assert!(
+            (1..=60).contains(&retry.expect("Retry-After").parse::<u64>().unwrap()),
+            "{n} the account's window is 60 s"
+        );
         clock.advance(std::time::Duration::from_secs(61));
-        rig.deliver(&Principal::default(), account()).unwrap_or_else(|e| panic!("{n} a clock past the window resets the account: {e:?}"));
+        rig.deliver(&Principal::default(), account())
+            .unwrap_or_else(|e| panic!("{n} a clock past the window resets the account: {e:?}"));
 
         let clock = ManualClock::new();
         let q = Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_CALLS", "1")])).with_clock(clock.clone());
@@ -294,11 +350,18 @@ fn the_accounts_window_is_the_operators_else_a_day_and_a_principals_cap_stays_li
         rig.deliver(&Principal::default(), account()).expect("first");
         rig.call(&who("erin")).expect("first");
         let (_, _, retry) = served(rig.deliver(&Principal::default(), account()).expect_err("at the cap"));
-        assert!((1..=86400).contains(&retry.expect("Retry-After").parse::<u64>().unwrap()), "{n} the account's window is a day");
+        assert!(
+            (1..=86400).contains(&retry.expect("Retry-After").parse::<u64>().unwrap()),
+            "{n} the account's window is a day"
+        );
         let (_, _, retry) = served(rig.call(&who("erin")).expect_err("at the cap"));
         assert_eq!(retry, None, "{n} a principal's cap is lifetime");
         clock.advance(std::time::Duration::from_secs(86401));
-        rig.deliver(&Principal::default(), account()).unwrap_or_else(|e| panic!("{n} a day on the account is reset: {e:?}"));
-        assert!(matches!(rig.call(&who("erin")), Err(InvokeError::Quota(_))), "{n} the principal's lifetime cap stands");
+        rig.deliver(&Principal::default(), account())
+            .unwrap_or_else(|e| panic!("{n} a day on the account is reset: {e:?}"));
+        assert!(
+            matches!(rig.call(&who("erin")), Err(InvokeError::Quota(_))),
+            "{n} the principal's lifetime cap stands"
+        );
     }
 }

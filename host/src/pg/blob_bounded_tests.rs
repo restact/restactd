@@ -7,7 +7,10 @@ use std::sync::Arc;
 fn url(what: &str) -> Option<String> {
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
     if url.is_none() {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
     }
     url
@@ -34,13 +37,24 @@ async fn pg_s1_bounded_read_edges() {
     let n = bytes.len() as u64;
     let sha = sha256_hex(&bytes);
     s.put_blob(&sha, &bytes).unwrap();
-    assert!(matches!(s.get_blob_bounded(&sha, n).unwrap(), BlobRead::Found(b) if b == bytes), "exactly max bytes is found");
-    assert!(matches!(s.get_blob_bounded(&sha, n - 1).unwrap(), BlobRead::TooLarge { len } if len == n), "one over is TooLarge carrying the length");
+    assert!(
+        matches!(s.get_blob_bounded(&sha, n).unwrap(), BlobRead::Found(b) if b == bytes),
+        "exactly max bytes is found"
+    );
+    assert!(
+        matches!(s.get_blob_bounded(&sha, n - 1).unwrap(), BlobRead::TooLarge { len } if len == n),
+        "one over is TooLarge carrying the length"
+    );
     assert!(matches!(s.get_blob_bounded(&sha256_hex(unique("none").as_bytes()), n).unwrap(), BlobRead::Missing));
     // Planted under the wrong key: within max it is damage.
     let wrong = sha256_hex(unique("wrong").as_bytes());
     let mut conn = super::test_support::raw_connect(&url).await.expect("connect");
-    sqlx::query("INSERT INTO blobs (sha256, bytes) VALUES ($1, $2)").bind(&wrong).bind(&b"not the preimage"[..]).execute(&mut conn).await.unwrap();
+    sqlx::query("INSERT INTO blobs (sha256, bytes) VALUES ($1, $2)")
+        .bind(&wrong)
+        .bind(&b"not the preimage"[..])
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let e = s.get_blob_bounded(&wrong, 1024).unwrap_err();
     assert!(is_blob_integrity_fault(&e), "bytes that do not hash to their key are an integrity fault: {e}");
 }
@@ -55,17 +69,30 @@ async fn pg_s4_an_oversize_row_is_refused_by_size_and_its_bytes_stay_on_the_serv
     let key = sha256_hex(unique("s4").as_bytes());
     let four_mib = 4u64 * 1024 * 1024;
     let mut conn = super::test_support::raw_connect(&url).await.expect("connect");
-    sqlx::query("INSERT INTO blobs (sha256, bytes) VALUES ($1, $2)").bind(&key).bind(vec![0xABu8; four_mib as usize]).execute(&mut conn).await.unwrap();
+    sqlx::query("INSERT INTO blobs (sha256, bytes) VALUES ($1, $2)")
+        .bind(&key)
+        .bind(vec![0xABu8; four_mib as usize])
+        .execute(&mut conn)
+        .await
+        .unwrap();
     match s.get_blob_bounded(&key, 1024 * 1024) {
         Ok(BlobRead::TooLarge { len }) => assert_eq!(len, four_mib),
         other => panic!("a 4 MiB row under max 1 MiB must be TooLarge {{ len: 4 MiB }}, not {other:?}"),
     }
     // The same statement the store runs: the bytes column is NULL for an over-max row, the length is not.
-    let (len, bytes): (i64, Option<Vec<u8>>) =
-        sqlx::query_as(super::store::BLOB_BOUNDED_SQL).bind(&key).bind(1024i64 * 1024).fetch_one(&mut conn).await.unwrap();
+    let (len, bytes): (i64, Option<Vec<u8>>) = sqlx::query_as(super::store::BLOB_BOUNDED_SQL)
+        .bind(&key)
+        .bind(1024i64 * 1024)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(len as u64, four_mib);
     assert!(bytes.is_none(), "an over-max row's bytes must not leave the server");
-    let (_, under): (i64, Option<Vec<u8>>) =
-        sqlx::query_as(super::store::BLOB_BOUNDED_SQL).bind(&key).bind(i64::try_from(four_mib).unwrap()).fetch_one(&mut conn).await.unwrap();
+    let (_, under): (i64, Option<Vec<u8>>) = sqlx::query_as(super::store::BLOB_BOUNDED_SQL)
+        .bind(&key)
+        .bind(i64::try_from(four_mib).unwrap())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(under.map(|b| b.len() as u64), Some(four_mib), "a row at max is sent");
 }

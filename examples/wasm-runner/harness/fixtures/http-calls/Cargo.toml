@@ -1,0 +1,20 @@
+[package]
+name = "wasm-runner-http-calls"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "Test-only HTTP verb for the wasm-runner harness: the request reads that the example probe does not call"
+
+[dependencies]
+# Bindings come straight from the wit world, so the fixture imports only what it calls.
+wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+
+[workspace]

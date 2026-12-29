@@ -63,8 +63,8 @@ come from the generator's group table), and a listed path that does not exist is
 
 ### D5. Out of scope
 
-Putting `check-c4` into `make ci` is a separate decision (a follow-up issue), and so is adopting
-Claude Code's rust-analyzer-lsp plugin. The OpenTelemetry sense of "graft" (ADR-0100,
+`check-c4` is one of the static gates of `make ci` (restact#700). Adopting
+Claude Code's rust-analyzer-lsp plugin is a separate decision. The OpenTelemetry sense of "graft" (ADR-0100,
 `host/src/telemetry*`, `decide_graft`) is unrelated and unchanged.
 
 ## Alternatives considered
@@ -112,7 +112,6 @@ is repository tooling and informative documentation.
   non-test `cfg` items. The diagram can understate a dependency hidden that way.
 - `check-c4` runs as a static gate in `make ci` and CI's required `static` job, as well as in the
   docs-site job, so a host change that moves an arrow regenerates the DSL in the same pull request.
-  *Amended 2026-11-04 (Chris Byrd): check-c4 also runs in make ci (restact#700).*
 - A pull request can shape code to bend the diagram. The diagram is informative and the code is
   reviewed, so nothing is gained beyond a misleading picture.
 

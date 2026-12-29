@@ -35,7 +35,7 @@ leaked token therefore worked until the secret was rotated. OIDC already require
   1-hour floor keeps them valid.
 - **D6.** Every refusal comes after the HMAC check, so it gives a forger no oracle.
 
-## Amendments to ADR-0017
+## What this changes in ADR-0017
 "Rejects expired tokens" becomes: rejects tokens without `exp`, expired, too long-lived (D3) or not yet valid (D4).
 
 ## Alternatives considered

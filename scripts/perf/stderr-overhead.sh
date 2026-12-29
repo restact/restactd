@@ -170,7 +170,7 @@ until curl -sf "$BASE/healthz" >/dev/null 2>&1; do
   sleep 0.1
 done
 
-curl -sf -X POST "$BASE/v1/modules?verb=$VERB&kind=action&lang=text/javascript" \
+curl -sf -X POST "$BASE/act/modules?verb=$VERB&kind=action&lang=text/javascript" \
   -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ log("host.log"); return "ok"; }' >/dev/null
 
@@ -183,7 +183,7 @@ gen_cfg() {
   {
     i=1
     while [ "$i" -le "$N" ]; do
-      printf 'url = "%s/v1/%s"\n' "$BASE" "$VERB"
+      printf 'url = "%s/act/%s"\n' "$BASE" "$VERB"
       printf 'request = "POST"\n'
       printf 'data = "ping"\n'
       printf 'silent\n'

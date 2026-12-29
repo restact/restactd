@@ -82,18 +82,13 @@ impl Listeners {
     pub fn acquire(self: &Arc<Self>) -> Option<Slot> {
         let taken = self
             .slots
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_LISTENERS).then_some(n + 1)
-            })
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_LISTENERS).then_some(n + 1))
             .is_ok();
         if !taken {
             return None;
         }
         let seen = self.generation.subscribe();
-        Some(Slot {
-            listeners: Arc::clone(self),
-            seen,
-        })
+        Some(Slot { listeners: Arc::clone(self), seen })
     }
 
     /// Record that the tool list changed; every open stream's task wakes and writes its own
@@ -105,10 +100,7 @@ impl Listeners {
     /// A pool whose limited wake allows one per `window`, so a test never depends on real timing.
     #[cfg(test)]
     pub fn with_wake_window(window: Duration) -> Listeners {
-        Listeners {
-            wake_window: window,
-            ..Listeners::default()
-        }
+        Listeners { wake_window: window, ..Listeners::default() }
     }
 
     /// `notify_tools_list_changed` at most once a second per pool, for a trigger a caller can

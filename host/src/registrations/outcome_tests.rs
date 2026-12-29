@@ -2,8 +2,8 @@
 //!
 //! The record renders three host-written, read-only members (`lastOutcome` ok|error|skipped,
 //! `lastError {code, at}`, `consecutiveFailures`) and, for a schedule only, a computed
-//! `nextFireAt`. These tests read them off `GET /v1/schedules/{id}` and
-//! `GET /v1/subscriptions/{id}`, the contract, and drive firings through `fire_due_schedules`
+//! `nextFireAt`. These tests read them off `GET /act/schedules/{id}` and
+//! `GET /act/subscriptions/{id}`, the contract, and drive firings through `fire_due_schedules`
 //! and `deliver_event` with native-verb (and one wasm trap) targets and `firings_idle()`.
 //!
 //! The one internal seam they name is `registrations::record_outcome` (see `record_outcome`
@@ -143,8 +143,14 @@ impl Fx {
         // `realloc` hands out room at 1024, so the input the host copies in never lands on the result
         // record at 0 (which has to stay zero for `invoke` to return `ok(empty)`).
         let wat = crate::tests::link_at_deploy_tests::INVOKE_EXPORT
-            .replace(r#"(param i32 i32 i32 i32) (result i32) i32.const 0)"#, r#"(param i32 i32 i32 i32) (result i32) i32.const 1024)"#)
-            .replace(r#"(func (export "invoke") (param i32 i32) (result i32) i32.const 0)"#, &format!(r#"(func (export "invoke") (param i32 i32) (result i32) {body})"#));
+            .replace(
+                r#"(param i32 i32 i32 i32) (result i32) i32.const 0)"#,
+                r#"(param i32 i32 i32 i32) (result i32) i32.const 1024)"#,
+            )
+            .replace(
+                r#"(func (export "invoke") (param i32 i32) (result i32) i32.const 0)"#,
+                &format!(r#"(func (export "invoke") (param i32 i32) (result i32) {body})"#),
+            );
         let bytes = wat::parse_str(format!("(component {wat})")).expect("fixture is valid WAT");
         let opts = DeployOptions {
             http: None,
@@ -205,7 +211,13 @@ impl Fx {
         n
     }
     async fn deliver(&self, topic: &str, seq: u64) -> usize {
-        let ev = crate::events::Event { seq, topic: topic.to_string(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+        let ev = crate::events::Event {
+            seq,
+            topic: topic.to_string(),
+            name: "onChange".into(),
+            data: "{}".into(),
+            ..Default::default()
+        };
         let n = crate::registrations::deliver_event(&self.st, &ev).await;
         self.st.regs.firings_idle().await;
         n
@@ -229,11 +241,15 @@ async fn http(st: &Arc<AppState>, method: Method, uri: &str, body: Option<&str>)
 }
 
 fn noun(kind: &str) -> &'static str {
-    if kind == "schedule" { "schedules" } else { "subscriptions" }
+    if kind == "schedule" {
+        "schedules"
+    } else {
+        "subscriptions"
+    }
 }
 
 async fn get_json(st: &Arc<AppState>, kind: &str, id: &str) -> Value {
-    let (s, b) = http(st, Method::GET, &format!("/v1/{}/{id}", noun(kind)), None).await;
+    let (s, b) = http(st, Method::GET, &format!("/act/{}/{id}", noun(kind)), None).await;
     assert_eq!(s, StatusCode::OK, "GET {id}: {}", String::from_utf8_lossy(&b));
     serde_json::from_slice(&b).expect("json")
 }
@@ -332,13 +348,64 @@ async fn a_guests_own_code_is_stored_as_application_error_and_its_text_is_stored
     for (kind, id) in [("schedule", &sch), ("subscription", &sub)] {
         let v = fx.get(kind, id).await;
         assert_error(&v, "application-error", 1);
-        for (what, text) in [("the rendered JSON", json_text(&v)), ("the list", String::from_utf8(http(&fx.st, Method::GET, &format!("/v1/{}", noun(kind)), None).await.1).unwrap())] {
-            assert!(!text.contains(GUEST_MSG) && !text.contains(GUEST_CODE), "{kind}: the guest's text reached {what}: {text}");
+        for (what, text) in [
+            ("the rendered JSON", json_text(&v)),
+            (
+                "the list",
+                String::from_utf8(http(&fx.st, Method::GET, &format!("/act/{}", noun(kind)), None).await.1).unwrap(),
+            ),
+        ] {
+            assert!(
+                !text.contains(GUEST_MSG) && !text.contains(GUEST_CODE),
+                "{kind}: the guest's text reached {what}: {text}"
+            );
         }
     }
     let file = std::fs::read_to_string(dir.path().join("registrations.json")).unwrap();
     assert!(file.contains("application-error"), "the outcome is persisted: {file}");
-    assert!(!file.contains(GUEST_MSG) && !file.contains(GUEST_CODE), "the guest's text reached registrations.json: {file}");
+    assert!(
+        !file.contains(GUEST_MSG) && !file.contains(GUEST_CODE),
+        "the guest's text reached registrations.json: {file}"
+    );
+}
+
+/// A script that throws is recorded under the host's `script-error`, with no text (ADR-0214).
+#[tokio::test]
+async fn a_throwing_script_target_is_recorded_as_script_error_with_no_text() {
+    let runner = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    if !runner.exists() {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js_runner.wasm");
+        return;
+    }
+    let mut fx = Fx::new();
+    crate::bootstrap::bootstrap_js_runner(&fx.st, &runner.to_string_lossy());
+    crate::discovery::refresh_advertised_features(&fx.st);
+    let uri = "/act/modules?verb=outc/script:act&kind=action&lang=text/javascript&exec=public&wall_ms=30000";
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("host", "localhost")
+        .header("content-type", "text/javascript")
+        .body(Body::from(format!("function invoke(i){{ throw new Error(\"{GUEST_MSG}\"); }}")))
+        .unwrap();
+    let resp = crate::build_router(fx.st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED, "deploy");
+    let sch = fx.schedule("outc/script:act");
+    let topic = "@host/outc-script";
+    let sub = fx.subscription("outc/script:act", topic);
+
+    assert_eq!(fx.sweep_at(1000).await, 1);
+    assert_eq!(fx.deliver(topic, 1).await, 1);
+    for (kind, id) in [("schedule", &sch), ("subscription", &sub)] {
+        let v = fx.get(kind, id).await;
+        assert_error(&v, "script-error", 1);
+        let mut members: Vec<&str> =
+            v["lastError"].as_object().expect("lastError").keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["at", "code"], "{v}");
+        assert!(!json_text(&v).contains(GUEST_MSG), "{v}");
+    }
 }
 
 #[tokio::test]
@@ -399,7 +466,13 @@ async fn a_read_gate_refusal_leaves_the_record_and_the_file_byte_identical() {
     let touched = fx.subscription(&t, topic);
     record_outcome(&fx.st, &touched, 500, "error", Some("trap"));
 
-    let ev = crate::events::Event { seq: 1, topic: topic.into(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+    let ev = crate::events::Event {
+        seq: 1,
+        topic: topic.into(),
+        name: "onChange".into(),
+        data: "{}".into(),
+        ..Default::default()
+    };
     let rec = fx.st.regs.snapshot().get(&fresh).cloned().unwrap();
     assert!(super::delivery_gate_refusal(&fx.st, &rec, &ev).is_some(), "setup: the gate must refuse this delivery");
 
@@ -411,7 +484,11 @@ async fn a_read_gate_refusal_leaves_the_record_and_the_file_byte_identical() {
     assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 0);
     let after = (fx.get("subscription", &fresh).await, fx.get("subscription", &touched).await);
     assert_eq!(before, after, "a refusal changed a record: it told the registrant an event fired");
-    assert_eq!(file_before, std::fs::read(dir.path().join("registrations.json")).unwrap(), "a refusal rewrote the store");
+    assert_eq!(
+        file_before,
+        std::fs::read(dir.path().join("registrations.json")).unwrap(),
+        "a refusal rewrote the store"
+    );
 }
 
 // ---- 6: callers cannot set the fields ----------------------------------------------------
@@ -433,10 +510,10 @@ async fn create_ignores_or_refuses_the_host_written_members_and_patch_is_not_a_r
         } else {
             body["topic"] = json!("@host/outc-post");
         }
-        let (s, b) = http(&fx.st, Method::POST, &format!("/v1/{}", noun(kind)), Some(&body.to_string())).await;
+        let (s, b) = http(&fx.st, Method::POST, &format!("/act/{}", noun(kind)), Some(&body.to_string())).await;
         let text = String::from_utf8_lossy(&b).into_owned();
         if s.is_client_error() {
-            let (_, list) = http(&fx.st, Method::GET, &format!("/v1/{}", noun(kind)), None).await;
+            let (_, list) = http(&fx.st, Method::GET, &format!("/act/{}", noun(kind)), None).await;
             assert!(!String::from_utf8_lossy(&list).contains("\"id\""), "{kind}: refused but created: {text}");
             continue;
         }
@@ -444,18 +521,26 @@ async fn create_ignores_or_refuses_the_host_written_members_and_patch_is_not_a_r
         let created: Value = serde_json::from_slice(&b).unwrap();
         let id = created["id"].as_str().unwrap().to_string();
         for v in [created.clone(), fx.get(kind, &id).await] {
-            assert!(v.get("lastOutcome").is_none() && v.get("lastError").is_none(), "{kind}: the caller set an outcome: {v}");
+            assert!(
+                v.get("lastOutcome").is_none() && v.get("lastError").is_none(),
+                "{kind}: the caller set an outcome: {v}"
+            );
             assert_eq!(failures(&v), 0, "{kind}: the caller set the failure count: {v}");
             assert_ne!(v.get("nextFireAt"), Some(&json!(1)), "{kind}: the caller set nextFireAt: {v}");
         }
         let rec = fx.st.regs.snapshot().get(&id).cloned().unwrap();
         let stored = serde_json::to_string(&rec).unwrap();
         assert!(!stored.contains("\"trap\""), "{kind}: the stored record took the caller's values: {stored}");
-        assert_eq!(rec.outcome, crate::store::RegOutcome::default(), "{kind}: the stored outcome took the caller's values");
+        assert_eq!(
+            rec.outcome,
+            crate::store::RegOutcome::default(),
+            "{kind}: the stored outcome took the caller's values"
+        );
 
         let before = fx.get(kind, &id).await;
-        let patch = json!({ "lastOutcome": "error", "lastError": { "code": "trap", "at": 1 }, "consecutiveFailures": 99 });
-        let (ps, _) = http(&fx.st, Method::PATCH, &format!("/v1/{}/{id}", noun(kind)), Some(&patch.to_string())).await;
+        let patch =
+            json!({ "lastOutcome": "error", "lastError": { "code": "trap", "at": 1 }, "consecutiveFailures": 99 });
+        let (ps, _) = http(&fx.st, Method::PATCH, &format!("/act/{}/{id}", noun(kind)), Some(&patch.to_string())).await;
         assert!(ps.is_client_error(), "{kind}: PATCH answered {ps}");
         assert_eq!(before, fx.get(kind, &id).await, "{kind}: PATCH changed the record");
     }
@@ -480,7 +565,10 @@ async fn an_fs_reopen_keeps_the_outcome_and_the_computed_next_fire_is_never_stor
     assert_eq!(a["nextFireAt"], 5010, "{a}");
 
     let file = std::fs::read_to_string(dir.path().join("registrations.json")).unwrap();
-    assert!(!file.to_lowercase().contains("next_fire") && !file.contains("nextFire"), "nextFireAt is computed, never stored: {file}");
+    assert!(
+        !file.to_lowercase().contains("next_fire") && !file.contains("nextFire"),
+        "nextFireAt is computed, never stored: {file}"
+    );
 
     drop(fx);
     let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap());
@@ -532,14 +620,21 @@ async fn an_ok_streak_writes_nothing_and_a_change_writes() {
             () => {{
                 now += 20;
                 seq += 1;
-                if kind == "schedule" { puts_during(&fx.store, fx.sweep_at(now)).await } else { puts_during(&fx.store, fx.deliver(topic, seq)).await }
+                if kind == "schedule" {
+                    puts_during(&fx.store, fx.sweep_at(now)).await
+                } else {
+                    puts_during(&fx.store, fx.deliver(topic, seq)).await
+                }
             }};
         }
         let _first = fire!(); // the first firing may write
         let (s1, s2, s3) = (fire!(), fire!(), fire!());
         assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 4, "{kind}: every firing ran");
         assert_eq!(fx.get(kind, &id).await["lastOutcome"], "ok");
-        assert!(s1 == s2 && s2 == s3, "{kind}: an ok streak's firings wrote {s1}, {s2}, {s3} times: they must write the same, claim-only, amount");
+        assert!(
+            s1 == s2 && s2 == s3,
+            "{kind}: an ok streak's firings wrote {s1}, {s2}, {s3} times: they must write the same, claim-only, amount"
+        );
 
         *fx.probe.err.lock().unwrap() = Some((GUEST_CODE.into(), GUEST_MSG.into()));
         let e1 = fire!();
@@ -571,7 +666,7 @@ async fn next_fire_at_is_last_fired_plus_the_interval_for_a_schedule_only() {
     assert_eq!(v["nextFireAt"], 5010, "{v}");
     fx.sweep_at(5010).await;
     assert_eq!(fx.get("schedule", &sch).await["nextFireAt"], 5020);
-    let (_, list) = http(&fx.st, Method::GET, "/v1/schedules", None).await;
+    let (_, list) = http(&fx.st, Method::GET, "/act/schedules", None).await;
     let list: Value = serde_json::from_slice(&list).unwrap();
     assert_eq!(list["schedules"][0]["nextFireAt"], 5020, "the list renders the same member: {list}");
 }
@@ -631,41 +726,110 @@ async fn a_firing_whose_registration_was_deleted_while_queued_records_nothing_an
     st.regs.firings_idle().await;
 
     assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 1, "the deleted registration's firing ran");
-    assert!(st.regs.store.registrations().unwrap().iter().all(|r| r.id != queued), "an outcome write resurrected the deleted registration");
+    assert!(
+        st.regs.store.registrations().unwrap().iter().all(|r| r.id != queued),
+        "an outcome write resurrected the deleted registration"
+    );
     assert!(st.regs.snapshot().get(&queued).is_none());
     record_outcome(&st, &queued, 9000, "error", Some("trap"));
-    assert!(st.regs.store.registrations().unwrap().iter().all(|r| r.id != queued), "recording an outcome for a missing id inserted it");
+    assert!(
+        st.regs.store.registrations().unwrap().iter().all(|r| r.id != queued),
+        "recording an outcome for a missing id inserted it"
+    );
     assert!(!std::fs::read_to_string(dir.path().join("registrations.json")).unwrap().contains(&queued));
 }
 
 // ---- the registry store the counting cells wrap ---------------------------------------------
 
 impl Store for CountingStore {
-    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
-    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
-    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
-    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
-    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
-    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
-    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
-    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> {
+        self.inner.put_blob(a, b)
+    }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> {
+        self.inner.get_blob_bounded(a, max)
+    }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> {
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> std::io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> {
+        self.inner.put_deployment(r)
+    }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> {
+        self.inner.get_attrs(p)
+    }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        self.inner.put_attrs(p, a)
+    }
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        self.inner.put_attrs_owner_move(p, a)
+    }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
+        self.inner.put_attrs_batch(w)
+    }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> std::io::Result<()> {
+        self.inner.put_delete_batch(w, d)
+    }
+    fn recount_owner_objects(&self) -> std::io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> std::io::Result<crate::store::Probe> {
+        self.inner.probe_foreign_descendant(prefix, owner, bound)
+    }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> {
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.put_registration(r)
@@ -674,30 +838,59 @@ impl Store for CountingStore {
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.create_registration(r, cap)
     }
-    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> {
+        self.inner.registrations()
+    }
     fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> {
         if self.present_err.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("injected read failure"));
         }
         self.inner.registration_present_shared(id)
     }
-    fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
-    fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
-    fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> {
+        self.inner.put_grant(r)
+    }
+    fn create_grant_record(
+        &self,
+        r: &GrantRecord,
+        now: u64,
+        prune: usize,
+        cap: usize,
+    ) -> std::io::Result<Option<usize>> {
         self.inner.create_grant_record(r, now, prune, cap)
     }
-    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<GrantRecord>> {
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        r: Option<&crate::store::SecretRotation>,
+    ) -> std::io::Result<Option<GrantRecord>> {
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
-    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> std::io::Result<Option<GrantRecord>> {
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> {
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> {
+        self.inner.set_initial_secret(id, now, h)
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        p: &GrantPatch,
+    ) -> std::io::Result<Option<GrantRecord>> {
         self.inner.patch_grant_fields(id, subject, now, p)
     }
     fn grants(&self) -> std::io::Result<Vec<GrantRecord>> {
         self.inner.grants()
     }
-    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_grant(id)
+    }
     fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<GrantRecord>> {
         self.inner.grants_of_subject(s)
     }
@@ -707,16 +900,36 @@ impl Store for CountingStore {
     fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<GrantRecord>> {
         self.inner.grants_for_actor(a)
     }
-    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+    fn wipe_all(&self) -> std::io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 // ---- review round 1: M3, M8 ----------------------------------------------------------------
 
@@ -754,7 +967,8 @@ async fn an_unreadable_shared_row_is_an_internal_error_not_silence() {
 }
 
 #[tokio::test]
-async fn a_target_that_returns_quota_itself_is_an_error_that_counts() {
+async fn a_target_that_returns_quota_itself_is_an_invalid_input_error_that_counts() {
+    // Only the host attests `quota` (ADR-0147), so a verb's own one is `invalid-input`: a counted error, not a skip.
     let mut fx = Fx::new();
     let t = fx.target("refusal", false);
     *fx.probe.err.lock().unwrap() = Some(("quota".into(), "m".into()));
@@ -762,7 +976,7 @@ async fn a_target_that_returns_quota_itself_is_an_error_that_counts() {
     fx.sweep_at(1000).await;
     assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 1, "the target ran");
     let v = fx.get("schedule", &id).await;
-    assert_error(&v, "quota", 1);
+    assert_error(&v, "invalid-input", 1);
 }
 
 /// `skipped` is a refusal before the target ran: the parent-side quota gate (`pre_run`) or a
@@ -788,15 +1002,31 @@ fn the_in_process_root_quota_gate_marks_its_refusal_pre_run() {
 #[test]
 fn the_classifier_skips_only_pre_run_quota_and_delegation_bound() {
     use crate::wasm_exec::InvokeError as E;
-    let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false, webhook_account: false };
+    let hit = || crate::quota::QuotaHit {
+        dimension: "calls",
+        retry_after_secs: None,
+        pre_run: false,
+        webhook_account: false,
+    };
     let gate = crate::quota::QuotaHit { pre_run: true, ..hit() };
     assert_eq!(super::outcome_of_error(E::Quota(gate)), ("skipped", "quota"));
     assert_eq!(super::outcome_of_error(E::Quota(hit())), ("error", "quota"), "a quota met while running counts");
     assert_eq!(super::outcome_of_error(E::Guest { code: "quota".into(), message: "m".into() }), ("error", "quota"));
-    assert_eq!(super::outcome_of_error(E::Remote { status: 429, code: "quota".into(), detail: "d".into(), over_limit: false }), ("error", "quota"));
-    assert_eq!(super::outcome_of_error(E::Guest { code: "delegation-bound".into(), message: "m".into() }), ("skipped", "delegation-bound"));
     assert_eq!(
-        super::outcome_of_error(E::Remote { status: 403, code: "delegation-bound".into(), detail: "d".into(), over_limit: false }),
+        super::outcome_of_error(E::Remote { status: 429, code: "quota".into(), detail: "d".into(), over_limit: false }),
+        ("error", "quota")
+    );
+    assert_eq!(
+        super::outcome_of_error(E::Guest { code: "delegation-bound".into(), message: "m".into() }),
+        ("skipped", "delegation-bound")
+    );
+    assert_eq!(
+        super::outcome_of_error(E::Remote {
+            status: 403,
+            code: "delegation-bound".into(),
+            detail: "d".into(),
+            over_limit: false
+        }),
         ("skipped", "delegation-bound")
     );
     assert_eq!(super::outcome_of_error(E::Trap("t".into())), ("error", "trap"));
@@ -816,4 +1046,17 @@ async fn a_repeated_identical_skip_keeps_the_first_time_and_writes_nothing() {
     assert_eq!(fx.get("schedule", &id).await["lastError"]["at"], 100);
     record_outcome(&fx.st, &id, 300, "skipped", Some("delegation-bound"));
     assert_eq!(fx.store.puts(), puts + 1, "a different skip writes");
+}
+
+/// A firing logs its failure once, from the firing itself; reading the outcome's code logs nothing.
+#[test]
+fn reading_a_firings_outcome_code_logs_no_second_line() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let logs = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let fault = crate::wasm_exec::InvokeError::Trap("leak-twice".to_string());
+    assert_eq!(crate::registrations::outcome_of_error(fault), ("error", "trap"));
+    let lines: Vec<String> = logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+    assert!(lines.is_empty(), "a second line for one failure: {lines:?}");
 }

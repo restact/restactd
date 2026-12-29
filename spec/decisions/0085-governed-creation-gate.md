@@ -2,10 +2,10 @@
 status: accepted
 amends: [62]
 summary: >-
-  With RESTACT_GOVERNED_CREATION=1 (requires policy inheritance; boot refuses otherwise; feature
-  governed-creation), a write that creates an object is admitted only under a governing anchor or
-  when the creating write carries its own explicit $policy; otherwise 403. Existing objects are
-  untouched and verbs, being policy-blind, can create only under governed trees.
+  With RESTACT_GOVERNED_CREATION=1 (requires policy inheritance; feature governed-creation), a write that
+  creates an object is admitted only under a governing anchor or with its own explicit $policy; otherwise
+  403. Verbs, being policy-blind, then create only under governed trees. RESTACT_CREATION_ALLOW lists who
+  may create where no anchor governs. Existing objects are untouched.
 ---
 # ADR-0085 — Governed creation: every new object is under a governing anchor or self-anchoring (`RESTACT_GOVERNED_CREATION`)
 
@@ -13,12 +13,10 @@ summary: >-
 
 [ADR-0062](0062-prefix-inherited-object-policy.md)'s creation gate (rule 5,
 `ExecCtx::check_creation_gate`) admits or refuses a first write **under a marked governing anchor**
-and deliberately returns `Ok(())` when **no** anchor governs the path ("ungoverned → today's
-first-writer-owns, unchanged"). First-writer-owns then stamps `$owner`, and the omitted-`$policy`
-default is `read=[public]` ([ADR-0031](0031-object-policy-inheritance-accessors.md)).
+and deliberately returns `Ok(())` when **no** anchor governs the path ("ungoverned → first-writer-owns"). First-writer-owns then stamps `$owner`.
 
-So on an inheritance-enabled host, an object created where no anchor reaches is **born
-world-readable and owned by whoever got there first**: `PUT zzz/never/seen`, a prefix that has
+So on an inheritance-enabled host, an object created where no anchor reaches is **owned by whoever got
+there first**: `PUT zzz/never/seen`, a prefix that has
 never existed, returns `204` for any authenticated principal. ADR-0062 named this residual (prefix
 squatting; "operators/apps should seed and own their top-level prefixes") and priced it as
 acceptable for the inheritance feature. With multiple authenticated principals that advice stops
@@ -36,8 +34,8 @@ One env flag, **`RESTACT_GOVERNED_CREATION`** (trimmed `1` or `true`, the
 `ExecCtx`, reaching the `RESTACT_ISOLATION=process` worker identically because both build their
 `ExecCtx` through the same `WasmtimeExecutor::with_backends` constructor).
 
-When on, a first write that would **create** an object (no stored data / no `$owner` yet, decided
-under the object's write lock where `check_creation_gate` decides it) is admitted by a three-way
+When on, a first write that would **create** an object (no stored data, or a stored
+object with neither `$owner` nor a `$policy` of its own, decided under the object's write lock where `check_creation_gate` decides it) is admitted by a three-way
 rule:
 
 1. **Governed:** a marked anchor governs the path (`nearest_marked_anchor`) → ADR-0062 rule 5
@@ -52,7 +50,7 @@ rule:
    '$policy' in the creating write`.
 
 Nothing else changes: writes to **existing** objects (however born), deletes, reads, listing, CAS
-preconditions (which run before the gate) and both manage-tightening checks (ADR-0062 Q3 and
+preconditions (compared after the gate, so a refused creation is never told whether its precondition held) and both manage-tightening checks (ADR-0062 Q3 and
 [ADR-0064](0064-manage-gated-anchor-policy-rewrite.md)) are untouched.
 
 **Marked vs. any explicit `$policy` — the loose reading.** Admitting any explicit `$policy`, not
@@ -60,11 +58,10 @@ only a marked one, is deliberate. Requiring a marked record is internally incons
 engine parents (a `ws` parent, an index parent): they must satisfy the gate at seed time, but
 *marking* them makes them governing anchors, and an anchored `ws` parent blocks every legitimate
 child creation (the child's own root-policy write becomes a manage act requiring the anchor's
-owner). An **unmarked** explicit policy threads it: the parent self-governs (no longer born
-public), is skipped by the anchor walk (an unmarked ancestor governs only itself), and children
+owner). An **unmarked** explicit policy threads it: the parent self-governs, is skipped by the anchor walk (an unmarked ancestor governs only itself), and children
 satisfy the gate by self-anchoring with their own **marked** root policy in the creating write. The
 security delta against a determined squatter is nil (they would write `inherit:true` as easily as
-omit it); the gate exists to remove the *accidental* ungoverned-public birth, and any explicit
+omit it); the gate exists to remove the *accidental* ungoverned birth, and any explicit
 record removes it.
 
 ### D2 — Misconfiguration refuses to boot
@@ -81,32 +78,28 @@ reached on the `RESTACT_WORKER` re-exec path, which resolves the same flag the p
 Verbs stay policy-blind (R2): no WIT, js-runner or capability change. A verb therefore **cannot
 create an object at an ungoverned path**: the self-anchoring branch is structurally unavailable to
 it, so branch 3 refuses. This is intended: runtime content creation belongs under governed trees. (ADR-0099, proposed, would amend D3 on acceptance.)
-The gate rides **every `check_creation_gate` call site, and only those — six**, each passing an
-`incoming_has_policy: bool`:
+The gate (`ExecCtx::creation_gate_anchor`; `check_creation_gate` is its form without the anchor) is asked on
+**every write path on which a principal can create an object**. At a path with nothing stored it is one rule of
+the ordered list `AUTHORITY` (`wasm_exec/creation.rs`), which the JSON core of the data plane and `set-at`, the
+mount's `seal` ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)), the binary write and a buffered `set-at`
+all walk, and which also gives the answer for an object the caller may not read. The same paths ask it directly
+for a stored object, where it concerns only one with neither `$owner` nor `$policy`. A bound `set` asks it at the call
+(`creation_gate_at_call`), as does a buffered `remove-at`, and the commit of a bound `set` and `persist_atomic`
+ask it again under the object's lock on the fresh record.
 
-1. `write_object_props_pre` (`wasm_exec/data.rs`) — the shared data-plane PUT / `object.set-at`
-   core; passes `incoming.contains_key("$policy")`. The site a real client PUT reaches directly,
-   and the only one where `true` can come from a client. It also receives a **host-built**
-   `$policy` from mediated creation (`budget::birth_row`, [ADR-0095](0095-typed-connectors-llm.md)).
-2. The binary blob write (`object_put_blob`) — literal `false` (no JSON attrs to carry `$policy`).
-3. The buffered bound `object.set` commit (`wasm_exec.rs`, non-atomic level) — literal `false`.
-4. The atomic-invocation foreign-write commit (`persist_atomic`) — passes
-   `incoming.contains_key("$policy")` for uniformity; always `false` for verb-authored writes (R2).
-   At this call `merged` is still the pre-write reload, matching what the gate expects elsewhere.
-5. The buffered bound-`set` early check (`HostState::buffer_foreign_set`) — same, always `false`
-   for verbs; site 4 re-validates authoritatively under the real lock at commit.
-6. `secret_mount_put` ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)) — passes `was_created`.
+Each passes whether the write carries its own `$policy`. Only the data-plane JSON write can take one from a
+client. Mediated creation (`budget::birth_row`, [ADR-0095](0095-typed-connectors-llm.md)) and a `seal` at an
+absent slot, or at one with neither `$owner` nor `$policy`, carry one the host wrote. A binary write and every other verb write pass `false`.
+`?meta=access` ([ADR-0201](0201-caller-own-object-access.md)) asks the same gate through `creation_admits` to
+report `write` and `manage`, and writes nothing.
 
 Out of scope by construction: host-internal store writes that are not principal-attributed
 creation — checkpoint restore, `POST /admin/reset` state restore, coordinator replication,
 deployment records, `@shared/<def>` keys. None routes through the gate, and none may grow a call
 to it (restoring a backup must never re-litigate creation).
 
-The host's **own startup bootstrap** also routes through site 1 (`bootstrap_demo`'s
-`ensure_backing_object`, `bootstrap_docs` seeding). Both are best-effort, so on a gated host they
-join the existing "artifact absent" degrade path unless the seeded paths have a governing anchor.
-A deployment that wants the demo/docs bootstrap to keep seeding under the gate must give `docs/`
-(or `RESTACT_DOCS_DIR`) and `demo:run`'s concrete ancestor an anchor.
+The startup seeder writes as the anonymous principal through the creation gate and the object-binding
+gate, as any write does ([ADR-0193](0193-startup-seeding.md) D4); only the list of D8 is not asked.
 
 ### D4 — Discovery token: `governed-creation`
 
@@ -130,7 +123,7 @@ existing 403/404 split byte-identically.
   the flag; no new store reads or branches; discovery unchanged.
 - **Gate on: everything except branch 3 is byte-identical** — rule-5 admission and denials, writes
   to existing objects, deletes, `$owner` stamping, CAS ordering, both manage-tightening checks,
-  `?meta=policy`. The only new observables are the refusal of a formerly-admitted ungoverned
+  `?meta=policy`. The only new observables are the refusal of an ungoverned
   no-policy create and the discovery token.
 
 ### D7 — Migration: none
@@ -141,14 +134,51 @@ flag needs no scan, rewrite or backfill, and unsetting it reverses it. It does n
 govern what exists; an operator writes policies on strays deliberately, with `?meta=policy`'s
 `source` field as the audit surface.
 
+### D8 — Who may create where no anchor governs (`RESTACT_CREATION_ALLOW`)
+
+`RESTACT_CREATION_ALLOW` is a comma-separated OR-list of the matchers `RESTACT_ADMIN_RESET` takes
+(`sub:`, `role:`, `group:`, `scope:`, `claim:`, `public`). It needs neither
+`RESTACT_GOVERNED_CREATION` nor policy inheritance. Unset, D1 alone decides.
+
+When it is set, a write that would create an object at a path **no governing anchor reaches** is
+admitted only if the list admits the principal the write runs as. Where an anchor governs, its `write`
+policy decides as in D1 and the list is not asked: a listed principal makes the anchor, and the
+anchor's policy says who creates below it. With policy inheritance off no anchor governs, so the list
+decides every creation; the host says so in one line at boot.
+
+- **Where it is asked.** In `creation_gate_anchor`, before branches 2 and 3 of D1. So every path of D3
+  asks it, and an object the caller may not read gets the answer of a free path. It is asked only
+  where nothing is stored: a write to a stored object, owned or not, is no creation here.
+- **Who is judged.** The principal of the frame that writes. A verb that runs as its caller is judged as
+  the caller, so an unlisted caller, signed in or not, cannot create through somebody else's public verb. A
+  `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing carry a subject and no
+  roles, groups, scopes or claims ([ADR-0044](0044-runs-as-owner.md)), so only a `sub:` entry or
+  `public` admits them. A delegated write is judged as the person it acts for, within the bounds of the
+  delegation. A native verb and an embedder's route are judged by the principal they pass.
+- **What is exempt.** The server's own writes: the startup seeder and the objects it makes for seeded
+  verbs, and the usage rows of an llm budget ([ADR-0095](0095-typed-connectors-llm.md)). They carry
+  an origin that no request and no verb can have.
+- **The answer.** `403` `forbidden`, `creating '<path>' is limited to the accounts the operator allows
+  (RESTACT_CREATION_ALLOW)`. It does not show the list. A verb gets it as the `forbidden` of any
+  refused object write. An anonymous data-plane write keeps its `401`.
+- **A bad value refuses to start.** That is a value that is empty or not valid Unicode; one with an
+  unknown matcher, `owner`, `prop:`, `readers:`, `sub:anonymous` or an empty `sub:`; or any value on a
+  host with no authentication, where every caller is `anonymous`. An isolation worker reads the same
+  variable and admits nobody if it cannot parse it.
+- **No discovery token.** The list changes who is admitted and not how a request is made, and
+  publishing it would name accounts. A caller learns of it from the refusal.
+- **Verbs.** Under `strict` binding ([ADR-0030](0030-object-binding-modes.md)) a verb needs an
+  existing object its deployer controls, so an unlisted principal cannot publish at a new path
+  either. Under `implicit` binding they can.
+
 ## Not part of this decision
 
 - **No change to manage-tightening** (ADR-0062 Q3, ADR-0064). A first write under a marked anchor
   that carries `$policy` stays governed by `authorize_policy_write`; carving creation out
   would let a write-admitted editor self-anchor a child inside someone's governed tree and break
   revoke-means-revoke (ADR-0062 DECIDE = alpha).
-- **No principal-class gating.** The branch-3 check never inspects the principal; anonymous and
-  bearer callers are treated identically.
+- **No principal-class gating in branch 3.** It never inspects the principal; anonymous and bearer
+  callers are treated identically. Who may create at all is the list of D8.
 - **No quota**, no retro-enforcement, no store-format change, no WIT/js-runner/capability change,
   no change to the events plane.
 
@@ -164,6 +194,15 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
 - **Require the creating write's `$policy` to be marked:** inconsistent for plain parents (D1).
 - **Always-on, no flag:** breaks every existing deployment's seeds on upgrade; violates ADR-0062's
   additive-only discipline for this feature family.
+- **A list for top-level objects only, or for objects with nothing stored above them:** anybody could
+  still create, and own, an object below any stored one. The answer would also depend on whether a
+  parent is stored, which tells a caller about a parent they may not read.
+- **A list that also admits creating below an object one owns:** its owner can mark that object
+  `inherit: true` and gets the same, visibly in its policy.
+- **A bad list warned about and ignored, as the lists of the admin endpoints are:** those open an
+  endpoint, so ignoring one leaves it closed. Ignoring this one would leave creation open.
+- **The operators of `RESTACT_ADMIN_RESET` admitted without an entry:** two variables would then
+  decide one question.
 
 ## Consequences
 
@@ -176,14 +215,22 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
   bootstrap.
 - Name-squatting is neither fixed nor worsened: a hostile principal can still pre-create `ws/notes`
   — now only as an explicit, attributable, self-anchored act — and the victim's creation still
-  fails closed (the ADR-0064 anchor-owner 403). The gate removes the *silent, default-public,
+  fails closed (the ADR-0064 anchor-owner 403). The gate removes the *silent,
   unowned-prefix* class.
+- With the list of D8 set, only a principal on it can pre-create a name no anchor governs.
+- An application whose verbs create objects for their callers then needs an anchor above those
+  objects, or those callers on the list. An owner whose `runs_as=owner` verbs, hooks or schedules
+  create there needs a `sub:` entry, also when a role admits them in person.
+- An unlisted owner of a stored object no anchor governs can still mark it `inherit: true` and create
+  below it.
+- On PostgreSQL each node reads its own environment, so an operator sets the list alike on every node.
 - Surface: `check_creation_gate` (flag check, branch 2/3 split, the `incoming_has_policy`
   parameter), the boot check (D2), the discovery push (D4), `AppState.governed_creation`, and a
   `governed-creation` entry in the x-restact `feature` enum.
 - Tests are the source of truth: unit tests on the executor in `wasm_exec/data.rs`, HTTP tests in
-  `http_tests.rs` (HS256), and `scripts/governed-creation-test.sh` (both executor backends and the
-  boot-interlock refusal).
+  `http_tests.rs` (HS256), and `scripts/cas-test.sh` (both executor backends and the
+  boot-interlock refusal). For D8 the same three, on every store, with the seeds and each boot
+  refusal.
 
 ## References
 

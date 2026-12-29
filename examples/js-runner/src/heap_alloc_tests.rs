@@ -102,7 +102,9 @@ fn the_count_returns_to_zero_when_the_runtime_drops() {
     {
         let rt = Runtime::new_with_alloc(a).expect("a runtime on the counting allocator");
         let ctx = Context::full(&rt).expect("context");
-        ctx.with(|ctx| ctx.eval::<(), _>("var keep = []; for (var k = 0; k < 64; k++) keep.push('x'.repeat(1024) + k);").unwrap());
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>("var keep = []; for (var k = 0; k < 64; k++) keep.push('x'.repeat(1024) + k);").unwrap()
+        });
         assert!(in_use.get() > 64 * KIB, "a live runtime's blocks are counted: {}", in_use.get());
     }
     assert_eq!(in_use.get(), 0, "every block is refunded once the runtime is gone");

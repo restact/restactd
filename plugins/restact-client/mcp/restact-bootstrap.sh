@@ -41,7 +41,7 @@ set -euo pipefail
 ARGS=("$@")
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="stackumi/restactd"
+REPO="restact/restactd"
 CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/restact/restact"
 
 log() { printf 'restact-bootstrap: %s\n' "$*" >&2; }

@@ -33,8 +33,10 @@ principal wins:
 3. **HS256 bearer** ([ADR-0017]).
 4. **Anonymous** (fallback).
 
-Extended later by path-scoped sub-tokens (ADR-0092) and delegated tokens (ADR-0109); a trusted header
-presented together with a delegated-audience bearer is refused.
+Path-scoped sub-tokens (ADR-0092) and delegated tokens (ADR-0109) extend the chain; a trusted header
+presented together with a delegated-audience bearer is refused. A credential for a subject the operator refuses
+([ADR-0225](0225-an-operator-can-refuse-a-subject.md)) is refused as one that failed to verify, whichever source it comes
+from, and the chain does not go on to the next source.
 
 **Precedence is deliberate: trusted header first.** A configured trusted header represents an
 already-authenticated user from the perimeter, so it is consulted before the bearer path and wins even
@@ -127,7 +129,7 @@ advertised in the discovery document / `service.features`, and there is no confo
   - **Flat subject namespace.** OIDC and HS256 subjects are not issuer-namespaced, so running both on
     overlapping subject spaces lets a (leaked) HS256 token impersonate an OIDC subject. Documented as
     a one-source-per-namespace deployment rule rather than enforced in code.
-  - **Perf:** the parsed `DecodingKey` is re-derived from the JWK on every verify (restact#202).
+  - **Perf:** the parsed `DecodingKey` is cached per JWKS key (restact#202).
 
 [ADR-0008]: 0008-execution-identity-runs-as-caller.md
 [ADR-0017]: 0017-auth-depth-reference-host.md

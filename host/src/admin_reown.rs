@@ -19,7 +19,6 @@
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::Response;
@@ -27,9 +26,9 @@ use serde_json::Value;
 
 use crate::app_state::AppState;
 use crate::executors::{Executor, ReownVerbOutcome};
+use crate::http_util::{json_response, problem, problem_value, RequestBody};
 use crate::reown::{self, Env, MoveVerb, Progress, ReownRequest};
 use crate::wasm_exec::DeployError;
-use crate::http_util::{json_response, problem, problem_value};
 use crate::{authenticate_in_span, deny_anonymous_mutation};
 
 const ROUTE: &str = "/admin/reown";
@@ -51,7 +50,7 @@ pub(crate) async fn off_gate(
 }
 
 fn not_configured() -> Response {
-    crate::site::not_found_response(ROUTE)
+    crate::http_util::not_found_response(ROUTE)
 }
 
 fn invalid(detail: impl Into<String>) -> Response {
@@ -132,7 +131,7 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
 pub(crate) async fn admin_reown(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    RequestBody(body): RequestBody,
 ) -> Response {
     let Some(policy) = state.reown_policy.clone() else {
         return not_configured();
@@ -175,6 +174,17 @@ pub(crate) async fn admin_reown(
         Err(detail) => return invalid(detail),
     };
 
+    // A move holds no wasm permit, so it shares the reset gate instead, to the end of the blocking work (ADR-0047).
+    // A dry run stores nothing.
+    let share = if req.dry_run {
+        None
+    } else {
+        let Some(share) = state.reset_gate.try_share() else {
+            return crate::admin::reset_refusal(ROUTE);
+        };
+        Some(share)
+    };
+
     // The audit line is emitted INSIDE the blocking closure: the move runs to completion on the
     // blocking pool even if this future is dropped (a client or proxy timeout), so its record
     // must not depend on the response path. Both the tracing dispatch and the request span cross
@@ -185,6 +195,7 @@ pub(crate) async fn admin_reown(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let span = tracing::Span::current();
     let joined = tokio::task::spawn_blocking(move || {
+        let _share = share;
         tracing::dispatcher::with_default(&dispatch, || {
             let _entered = span.enter();
             let mut prog = Progress::default();
@@ -206,7 +217,7 @@ pub(crate) async fn admin_reown(
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("reown task failed: {join}"),
+                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "reown", ROUTE, join).to_string(),
                 ROUTE,
             )
         }
@@ -231,10 +242,8 @@ pub(crate) async fn admin_reown(
                 }
             }
             let mut resp = json_response(StatusCode::INTERNAL_SERVER_ERROR, body);
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/problem+json"),
-            );
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/problem+json"));
             resp
         }
     }

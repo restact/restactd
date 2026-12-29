@@ -11,7 +11,8 @@
 # pointing at it (the same short-circuit a dev checkout or CI would use), plus
 # a download path served from a local file:// fixture through
 # RESTACT_MCP_RELEASE_BASE_URL (no network; those cells run `--version` through the
-# bootstrap rather than a full MCP session), and drives the bridge as an MCP client over stdio.
+# bootstrap rather than a full MCP session), and drives the bridge as an MCP client over stdio, once
+# with a bearer and once on a read-only grant context (RESTACT_CONTEXT).
 # Starts its own host with auth ON (HS256) and RESTACT_OBJECT_BINDING=strict —
 # the pickiest client-visible mode.
 #
@@ -27,6 +28,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_seed_default   # verify-discovery must validate a populated discovery document, not an empty host's
 test_host_preflight
 B="${RESTACT_BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 RESTACT="$ROOT/target/debug/restact"
@@ -61,9 +63,15 @@ for bin in "$RESTACTD" "$RESTACT"; do
   [ -x "$bin" ] || { echo "missing $bin (build it, or unset RESTACT_PLUGINS_E2E_NO_BUILD)" >&2; exit 1; }
 done
 DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/plugins-e2e.XXXXXX")"
+# A base document (ADR-0055) that describes e2e:hello's response: the generated document alone gives a
+# verb that declares no schema a placeholder, from which the bridge takes no outputSchema.
+jq -n '{openapi: "3.1.0", info: {title: "e2e", version: "1"}, paths: {"/act/e2e:hello": {get: {responses: {"200":
+  {description: "ok", content: {"application/json": {schema:
+    {type: "object", properties: {advertised: {type: "string"}}}}}}}}}}}' >"$DATA_DIR/openapi-base.json"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
     RESTACT_DATA_DIR="$DATA_DIR" \
+    RESTACT_OPENAPI_SPEC="$DATA_DIR/openapi-base.json" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER" \
     ./target/debug/restactd >"$DATA_DIR/host.log" 2>&1 &
 HOST_PID=$!
@@ -132,8 +140,8 @@ esac
 
 say "strict binding: object first, then deploy"
 code="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/v1/e2e")"
-if [ "$code" = 201 ]; then ok "PUT /v1/e2e creates the object ($code)"; else bad "PUT /v1/e2e -> $code (a first PUT creates: 201)"; fi
+  -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/act/e2e")"
+if [ "$code" = 201 ]; then ok "PUT /act/e2e creates the object ($code)"; else bad "PUT /act/e2e -> $code (a first PUT creates: 201)"; fi
 
 TPL="$CLIENT/restact-publish-verbs/references/templates"
 # deploy VERB FILE [flags]: restact deploy, token from $TOKEN unless the caller clears it
@@ -165,7 +173,7 @@ case "$out" in
 esac
 
 say "action verb with object state (counter template)"
-if RESTACT_TOKEN="$TOKEN" deploy e2e:count "$TPL/counter.js" --wall-ms 30000 >/dev/null; then
+if RESTACT_TOKEN="$TOKEN" deploy e2e:count "$TPL/counter.js" --kind action --wall-ms 30000 >/dev/null; then
   ok "deployed e2e:count (action)"
 else
   bad "deploy of e2e:count failed"
@@ -233,16 +241,12 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
   else
     bad "bootstrap: e2e__hello missing from tools/list: $tools_line"
   fi
-  # Enrichment sourced from the host's own discovery-advertised /openapi.json
-  # (ADR-0054, M6, no RESTACT_MCP_OPENAPI override here) rather than the bare
-  # unenriched fallback: build_catalog only ever sets outputSchema when SOME
-  # document described a response for the route at all (see
-  # cli/scripts/mcp/m6-advertised-openapi.sh for the same reasoning against a live
-  # host).
-  if printf '%s' "$tools_line" | jq -e '(.result.tools[] | select(.name=="e2e__hello")) | .outputSchema != null' >/dev/null 2>&1; then
-    ok "bootstrap: e2e__hello tool schema is enriched from the host's advertised /openapi.json (outputSchema present)"
+  # Enrichment from the document the host advertises (ADR-0054; no RESTACT_MCP_OPENAPI here): only the
+  # base document above has the `advertised` property.
+  if printf '%s' "$tools_line" | jq -e '(.result.tools[] | select(.name=="e2e__hello")) | .outputSchema.properties.advertised.type == "string"' >/dev/null 2>&1; then
+    ok "bootstrap: e2e__hello tool schema is enriched from the host's advertised /openapi.json"
   else
-    bad "bootstrap: e2e__hello should be enriched from /openapi.json (permissive fallback has no outputSchema): $tools_line"
+    bad "bootstrap: e2e__hello should be enriched from /openapi.json (no outputSchema from the base document): $tools_line"
   fi
   # M7: the data-plane built-in tools (list_objects/get_object/put_object/
   # delete_object) are always in the catalog by default (RESTACT_MCP_ALLOW_DATA_WRITES
@@ -279,6 +283,104 @@ fi
 MCP_SRV_PID=""
 if [ -s "$MCP_STDERR_LOG" ]; then
   ok "bootstrap: diagnostics went to stderr, not stdout ($(wc -l <"$MCP_STDERR_LOG" | tr -d ' ') line(s))"
+fi
+
+# --- the bridge on a grant context --------------------------------------------
+# What a user of the plugin does (plugins/restact-client/README.md): create a read-only grant, then
+# start the bundled bridge with RESTACT_CONTEXT naming it and no host URL or bearer variable.
+say "restact MCP bridge on a grant context (RESTACT_CONTEXT, read-only)"
+# On macOS the grant's secret goes to the login keychain, which is found through the real HOME.
+if [ "$(uname -s)" = Darwin ]; then
+  echo "  skipped on macOS: scripts/mac-grant-check.sh covers grants there"
+else
+  GCFG="$DATA_DIR/grant-cfg"
+  GMCP_STDERR_LOG="$DATA_DIR/grant-mcp-stderr.log"
+  mkdir -p "$GCFG/home"
+  # gcli ARGS...: restact with its own config file and none of this suite's variables.
+  gcli() { env -i PATH="$PATH" HOME="$GCFG/home" RESTACT_CONFIG="$GCFG/config.toml" "$RESTACT" "$@" 2>"$GCFG/cli.err"; }
+
+  # actor() is "delegated" only while a delegation bounds the call.
+  printf 'function invoke() { return "actor=" + (caller.actor() || "none"); }\n' >"$DATA_DIR/actor.js"
+  if RESTACT_TOKEN="$TOKEN" deploy e2e:actor "$DATA_DIR/actor.js" --kind function --wall-ms 30000 >/dev/null; then
+    ok "deployed e2e:actor (function)"
+  else
+    bad "deploy of e2e:actor failed"
+  fi
+  out="$(RESTACT_TOKEN="$TOKEN" "$RESTACT" call e2e:actor 2>/dev/null)"
+  case "$out" in
+    *actor=none*) ok "control: with the user's own token the call runs under no grant" ;;
+    *) bad "control: e2e:actor with the user's own token returned: $out" ;;
+  esac
+
+  if printf '%s\n' "$TOKEN" | gcli context add owner --url "$B" --token-stdin --use >/dev/null; then
+    ok "context owner holds the user's token"
+  else
+    bad "restact context add failed: $(head -c 300 "$GCFG/cli.err")"
+  fi
+  if gcli grant create agent </dev/null >/dev/null; then
+    ok "restact grant create agent (read-only)"
+  else
+    bad "restact grant create agent failed: $(head -c 300 "$GCFG/cli.err")"
+  fi
+
+  coproc GMCP {
+    env -i PATH="$PATH" HOME="$GCFG/home" TMPDIR="${TMPDIR:-/tmp}" \
+        RESTACT_MCP_BOOTSTRAP_BIN="$MCP_BIN" \
+        RESTACT_CONFIG="$GCFG/config.toml" \
+        RESTACT_CONTEXT=agent \
+        "$BOOTSTRAP" mcp 2>"$GMCP_STDERR_LOG"
+  }
+  MCP_SRV_PID=$!
+  # Copies, since bash unsets GMCP when the bridge exits; empty when it already has.
+  GIN="${GMCP[1]:-}"
+  GOUT="${GMCP[0]:-}"
+
+  # gmcp ID METHOD PARAMS: one request; GREPLY is the reply with that id, empty when none came.
+  gmcp() {
+    local line
+    GREPLY=""
+    printf '{"jsonrpc":"2.0","id":%s,"method":"%s","params":%s}\n' "$1" "$2" "$3" >&"$GIN" || return
+    while read -r -t 60 -u "$GOUT" line; do
+      if printf '%s' "$line" | jq -e --argjson id "$1" '.id == $id' >/dev/null 2>&1; then
+        GREPLY="$line"
+        return
+      fi
+    done
+  }
+  # greply_is JQ_FILTER: the last reply satisfies it.
+  greply_is() { [ -n "$GREPLY" ] && printf '%s' "$GREPLY" | jq -e "$1" >/dev/null 2>&1; }
+
+  trap '' PIPE   # a bridge that exits early must fail the rows below, not end the suite
+  gmcp 0 initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"plugins-e2e","version":"0.0.0"}}'
+  if greply_is 'has("result")'; then
+    ok "grant context: the bundled bridge starts from RESTACT_CONTEXT alone"
+  else
+    bad "grant context: initialize failed: $GREPLY; stderr: $(head -c 300 "$GMCP_STDERR_LOG")"
+  fi
+  printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&"$GIN"
+
+  gmcp 1 tools/call '{"name":"e2e__actor","arguments":{}}'
+  if greply_is '.result.isError != true and ([.result.content[]?.text] | join(" ") | contains("actor=delegated"))'; then
+    ok "grant context: a tool call runs under the grant (actor=delegated)"
+  else
+    bad "grant context: e2e__actor did not run under the grant: $GREPLY"
+  fi
+
+  gmcp 2 tools/call '{"name":"put_object","arguments":{"path":"e2e/refused","value":{"a":1}}}'
+  if greply_is '.result.isError == true and ([.result.content[]?.text] | join(" ") | contains("delegation-bound"))'; then
+    ok "grant context: put_object is refused as delegation-bound"
+    code="$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/act/e2e/refused")"
+    if [ "$code" = 404 ]; then ok "grant context: the refused write stored nothing"; else bad "grant context: GET /act/e2e/refused -> $code (want 404)"; fi
+  else
+    bad "grant context: put_object under a read-only grant: $GREPLY"
+  fi
+
+  if [ -n "${MCP_SRV_PID:-}" ]; then
+    kill "$MCP_SRV_PID" 2>/dev/null
+    wait "$MCP_SRV_PID" 2>/dev/null
+  fi
+  MCP_SRV_PID=""
+  trap - PIPE
 fi
 
 # --- bootstrap public release download (#930) --------------------------------
@@ -398,20 +500,20 @@ fi
 
 say "negative paths (the command must explain, not just fail)"
 cp "$TPL/hello.js" "$DATA_DIR/hello.rb"   # restact deploy takes the language from the extension: .wasm, .js, .py
-if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:nope "$DATA_DIR/hello.rb" 2>&1)"; then
+if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:nope "$DATA_DIR/hello.rb" --kind action 2>&1)"; then
   bad "deploy with an unsupported language unexpectedly succeeded"
 else
   case "$out" in
     *.wasm*.js*.py*) ok "unsupported language -> refused locally, naming the supported extensions" ;;
     *) bad "unsupported-language refusal does not name the extensions: $out" ;;
   esac
-  nope="$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/v1/e2e:nope/code")"
+  nope="$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/act/e2e:nope/code")"
   case "$nope" in
     404|405) ok "nothing was deployed for the refused language ($nope)" ;;
     *) bad "e2e:nope/code answered $nope after a refused deploy (expected 404/405)" ;;
   esac
 fi
-if out="$(RESTACT_TOKEN="$TOKEN" deploy no-such-obj:hello "$TPL/hello.js" 2>&1)"; then
+if out="$(RESTACT_TOKEN="$TOKEN" deploy no-such-obj:hello "$TPL/hello.js" --kind action 2>&1)"; then
   bad "deploy onto a missing object under strict binding unexpectedly succeeded"
 else
   case "$out" in
@@ -419,7 +521,7 @@ else
     *) bad "409 not surfaced: $out" ;;
   esac
 fi
-if out="$(deploy e2e:anon "$TPL/hello.js" 2>&1)"; then
+if out="$(deploy e2e:anon "$TPL/hello.js" --kind action 2>&1)"; then
   bad "anonymous deploy on an authed host unexpectedly succeeded"
 else
   case "$out" in
@@ -428,7 +530,7 @@ else
   esac
 fi
 printf 'function invoke( {' >"$DATA_DIR/broken.js"
-if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:broken "$DATA_DIR/broken.js" 2>&1)"; then
+if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:broken "$DATA_DIR/broken.js" --kind action 2>&1)"; then
   bad "syntactically-broken JS unexpectedly deployed"
 else
   case "$out" in

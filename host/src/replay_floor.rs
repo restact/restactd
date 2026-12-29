@@ -39,7 +39,11 @@ pub(crate) fn mark_seq(attrs: &Attrs, epoch: &str, boot_seq: u64) -> u64 {
     }
     let Some((e, seq)) = v.as_str().and_then(|s| s.rsplit_once(':')) else { return u64::MAX };
     let Ok(seq) = seq.parse::<u64>() else { return u64::MAX };
-    if e == epoch { seq } else { boot_seq }
+    if e == epoch {
+        seq
+    } else {
+        boot_seq
+    }
 }
 
 /// What a late delivery may do with a topic's events (ADR-0156 D8, ADR-0158 D7/D8).
@@ -81,7 +85,15 @@ impl ReadProps {
             .collect();
         names.sort();
         names.dedup();
-        Self(names.into_iter().map(|n| { let v = attrs.get(&n).cloned(); (n, v) }).collect())
+        Self(
+            names
+                .into_iter()
+                .map(|n| {
+                    let v = attrs.get(&n).cloned();
+                    (n, v)
+                })
+                .collect(),
+        )
     }
 
     /// Whether the committed map holds a different value (or none, or a new one) for any of them.
@@ -90,12 +102,53 @@ impl ReadProps {
     }
 }
 
+/// Whether a stored `$policy` going from `before` to `after` can change who reads anything. One that differs only in
+/// who may list, or hands only that down, cannot (ADR-0228).
+pub(crate) fn policy_moves(before: Option<&serde_json::Value>, after: Option<&serde_json::Value>) -> bool {
+    before != after
+        && match (before.and_then(without_list), after.and_then(without_list)) {
+            (Some(before), Some(after)) => before != after,
+            _ => true,
+        }
+}
+
+fn without_list(policy: &serde_json::Value) -> Option<String> {
+    use crate::store::Inherit;
+    let mut record = crate::store::parse_object_policy(policy.as_str()?)?;
+    record.list = None;
+    record.inherit = match record.inherit {
+        Inherit::List => Inherit::Off,
+        Inherit::ReadAndList => Inherit::Read,
+        other => other,
+    };
+    serde_json::to_string(&record).ok()
+}
+
 /// What a worker's commit stores for a change the parent must date: above every retained event, since it
 /// does not parse as a mark (ADR-0158 D11).
 pub(crate) const PENDING: &str = "pending";
 
 /// `pending` qualified by the parent's epoch: `pending:<epoch>`.
 pub(crate) const PENDING_PREFIX: &str = "pending:";
+
+/// The epoch and seq of a mark; `None` for one that is pending or cannot be read.
+fn readable(v: &serde_json::Value) -> Option<(&str, u64)> {
+    let (epoch, seq) = v.as_str().filter(|v| !is_pending(v))?.rsplit_once(':')?;
+    Some((epoch, seq.parse().ok()?))
+}
+
+/// The mark a deletion that changes nobody's authority leaves (ADR-0158 D4): the object's, or whichever of it and
+/// the standing tombstone's withholds more. `None`, for a mark of the moment, where one is pending or cannot be
+/// read, or where their epochs differ: which of those withholds more changes with the boot.
+pub(crate) fn left_by_delete<'a>(
+    own: &'a serde_json::Value,
+    held: Option<&'a serde_json::Value>,
+) -> Option<&'a serde_json::Value> {
+    let (epoch, seq) = readable(own)?;
+    let Some(held) = held else { return Some(own) };
+    let (held_epoch, held_seq) = readable(held)?;
+    (held_epoch == epoch).then_some(if held_seq > seq { held } else { own })
+}
 
 /// Whether `v` is a worker's `pending` mark, qualified or not.
 pub(crate) fn is_pending(v: &str) -> bool {
@@ -124,7 +177,9 @@ pub type TombstoneLock<'a> = dyn Fn(&str, &mut dyn FnMut() -> std::io::Result<()
 /// one it withholds, anywhere a current or later boot serves from. A mark that cannot be read withholds
 /// everything and stays, and so does one the retained events cannot be checked against.
 fn removable(attrs: &Attrs, path: &str, r: &Retained) -> bool {
-    let Some((e, seq)) = attrs.get(ATTR).and_then(|v| v.as_str()).and_then(|s| s.rsplit_once(':')) else { return false };
+    let Some((e, seq)) = attrs.get(ATTR).and_then(|v| v.as_str()).and_then(|s| s.rsplit_once(':')) else {
+        return false;
+    };
     let Ok(seq) = seq.parse::<u64>() else { return false };
     r.withholds(path, e, seq) == Some(false)
 }
@@ -144,7 +199,12 @@ pub(crate) fn sweep_tombstones_locked(
     let mut removed = 0;
     let mut cursor = None;
     loop {
-        let q = crate::store::Query { prefix: TOMBSTONE_PREFIX.to_string(), limit: SWEEP_PAGE, cursor: cursor.take(), ..Default::default() };
+        let q = crate::store::Query {
+            prefix: TOMBSTONE_PREFIX.to_string(),
+            limit: SWEEP_PAGE,
+            cursor: cursor.take(),
+            ..Default::default()
+        };
         let (rows, next) = store.query(&q)?;
         let r = &gather()?;
         for row in rows {
@@ -285,8 +345,16 @@ mod tests {
     #[test]
     fn a_pending_mark_withholds_all_of_its_own_epoch_and_the_boot_history_of_another() {
         assert_eq!(mark_seq(&attrs(Some("pending:e1")), "e1", 3), u64::MAX);
-        assert_eq!(mark_seq(&attrs(Some("pending:e1")), "e2", 5), 5, "a parent that died before replacing it leaves one boot's cost");
-        assert_eq!(mark_seq(&attrs(Some("pending:a:b")), "a:b", 3), u64::MAX, "the epoch is everything after the prefix");
+        assert_eq!(
+            mark_seq(&attrs(Some("pending:e1")), "e2", 5),
+            5,
+            "a parent that died before replacing it leaves one boot's cost"
+        );
+        assert_eq!(
+            mark_seq(&attrs(Some("pending:a:b")), "a:b", 3),
+            u64::MAX,
+            "the epoch is everything after the prefix"
+        );
         assert_eq!(mark_seq(&attrs(Some("pending")), "e1", 3), u64::MAX, "an unqualified one withholds everything");
         assert!(is_pending("pending") && is_pending("pending:e") && !is_pending("e:3"));
     }
@@ -298,6 +366,48 @@ mod tests {
         let mut a = Attrs::new();
         a.insert(ATTR.to_string(), serde_json::json!(5));
         assert_eq!(mark_seq(&a, "e", 0), u64::MAX);
+    }
+
+    #[test]
+    fn a_delete_carries_only_readable_marks_of_one_epoch() {
+        let v = |s: &str| serde_json::Value::from(s);
+        let left = |own: &str, held: Option<&str>| {
+            left_by_delete(&v(own), held.map(v).as_ref()).map(|m| m.as_str().expect("text").to_string())
+        };
+        assert_eq!(left("a:b:9", None).as_deref(), Some("a:b:9"));
+        assert_eq!(left("e1:2", Some("e1:7")).as_deref(), Some("e1:7"));
+        assert_eq!(left("e1:7", Some("e1:2")).as_deref(), Some("e1:7"));
+        for bad in ["e1:x", "e1", "pending", "pending:e1", "pending:7"] {
+            assert_eq!(left(bad, None), None, "{bad}");
+            assert_eq!(left("e1:7", Some(bad)), None, "{bad}");
+        }
+        assert_eq!(left("e1:7", Some("e2:7")), None);
+        assert_eq!(left_by_delete(&serde_json::json!(5), None), None);
+    }
+
+    #[test]
+    fn a_change_of_who_may_list_moves_no_floor() {
+        let v = |s: &str| serde_json::Value::from(s);
+        let moves = |b: &str, a: &str| policy_moves(Some(&v(b)), Some(&v(a)));
+        let plain = r#"{"read":["sub:a"]}"#;
+        for same in [
+            r#"{"read":["sub:a"],"list":["public"]}"#,
+            r#"{"read":["sub:a"],"inherit":["list"]}"#,
+            r#"{"read":["sub:a"],"list":["owner"],"inherit":["list"]}"#,
+        ] {
+            assert!(!moves(plain, same) && !moves(same, plain), "{same}");
+        }
+        assert!(!moves(r#"{"read":["sub:a"],"inherit":["read"]}"#, r#"{"read":["sub:a"],"inherit":["read","list"]}"#));
+        for other in [
+            r#"{"read":["sub:b"],"list":["public"]}"#,
+            r#"{"read":["sub:a"],"inherit":["read","list"]}"#,
+            r#"{"read":["sub:a"],"inherit":true}"#,
+            "not a policy",
+        ] {
+            assert!(moves(plain, other) && moves(other, plain), "{other}");
+        }
+        assert!(policy_moves(None, Some(&v(plain))) && policy_moves(Some(&v(plain)), None));
+        assert!(!policy_moves(None, None));
     }
 
     #[test]

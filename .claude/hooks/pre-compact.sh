@@ -23,8 +23,8 @@ KEEP_HANDOFFS=${HANDOFF_KEEP_HANDOFFS:-100}
 MAX_BLOCK=${HANDOFF_MAX_BLOCK:-900}
 SID=$(echo "$INPUT" | jq -r '.session_id // empty')
 AGENT=$(echo "$INPUT" | jq -r '.agent_id // empty')
-# Paths under $SNAP matching a glob, newest mtime first (find, not ls: no alias/locale surprises).
-newest_first() { find "$SNAP" -maxdepth 1 -name "$1" -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-; }
+# prune GLOB N: delete all but the newest N snapshots matching GLOB.
+prune() { newest_first "$SNAP" "$1" | tail -n +$(($2 + 1)) | while IFS= read -r f; do rm -f -- "$f"; done; }
 
 HANDOFF=$(handoff_for_session "$ROOT" "$SID")
 HANDOFF=${HANDOFF:-$ROOT/.claude/HANDOFF.md}
@@ -52,13 +52,13 @@ TS=$(date +%Y%m%d-%H%M%S)
 [ -f "$HANDOFF" ] && cp "$HANDOFF" "$SNAP/HANDOFF-$TS.md"
 TRANSCRIPT=$(echo "$INPUT" | jq -r '.transcript_path // empty')
 if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ]; then
-  LAST=$(newest_first "transcript-*.jsonl" | head -1)
+  LAST=$(newest_first "$SNAP" "transcript-*.jsonl" | head -1)
   if [ -z "$LAST" ] || ! cmp -s "$TRANSCRIPT" "$LAST"; then
     cp "$TRANSCRIPT" "$SNAP/transcript-$TS.jsonl"
   fi
 fi
 
 # 3. Retention: keep the newest N of each kind, delete the rest (mtime order).
-newest_first "transcript-*.jsonl" | tail -n +$((KEEP_TRANSCRIPTS + 1)) | xargs -r rm -f --
-newest_first "HANDOFF-*.md" | tail -n +$((KEEP_HANDOFFS + 1)) | xargs -r rm -f --
+prune "transcript-*.jsonl" "$KEEP_TRANSCRIPTS"
+prune "HANDOFF-*.md" "$KEEP_HANDOFFS"
 exit 0

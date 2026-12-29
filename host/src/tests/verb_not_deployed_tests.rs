@@ -64,7 +64,15 @@ fn t() -> String {
 }
 
 /// One request with an optional bearer, content type and extra headers.
-async fn rq(w: &W, method: &str, uri: &str, tok: Option<&str>, ctype: Option<&str>, headers: &[(&str, &str)], body: &str) -> Resp {
+async fn rq(
+    w: &W,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    ctype: Option<&str>,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Resp {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -87,13 +95,13 @@ async fn rq(w: &W, method: &str, uri: &str, tok: Option<&str>, ctype: Option<&st
     Resp { status, headers, text, json }
 }
 
-/// `POST /v1/<route>` with a text body.
+/// `POST /act/<route>` with a text body.
 async fn post(w: &W, tok: Option<&str>, route: &str, body: &str) -> Resp {
-    rq(w, "POST", &format!("/v1/{route}"), tok, Some("text/plain"), &[], body).await
+    rq(w, "POST", &format!("/act/{route}"), tok, Some("text/plain"), &[], body).await
 }
 
 async fn get(w: &W, tok: Option<&str>, route: &str) -> Resp {
-    rq(w, "GET", &format!("/v1/{route}"), tok, None, &[], "").await
+    rq(w, "GET", &format!("/act/{route}"), tok, None, &[], "").await
 }
 
 /// The `restact_code` of a problem body.
@@ -115,7 +123,8 @@ fn not_found(r: &Resp, what: &str) {
 }
 
 fn py_runner_path() -> Option<String> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm");
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm");
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
     }
@@ -128,7 +137,7 @@ async fn must_deploy_py(w: &W, tok: &str, route: &str, extra: &str, src: &str) {
     let r = w
         .raw(
             "POST",
-            &format!("/v1/modules?verb={route}&lang=text/x-python&wall_ms=30000&{extra}"),
+            &format!("/act/modules?verb={route}&lang=text/x-python&wall_ms=30000&{extra}"),
             tok,
             "text/x-python",
             src.as_bytes().to_vec(),
@@ -141,7 +150,7 @@ async fn must_deploy_py(w: &W, tok: &str, route: &str, extra: &str, src: &str) {
 async fn sub_token(w: &W, tok: &str) -> String {
     let obj = t();
     w.obj(tok, &obj).await;
-    let m = w.req("POST", "/v1/tokens/sub", Some(tok), Some(json!({"prefix": obj}))).await;
+    let m = w.req("POST", "/act/tokens/sub", Some(tok), Some(json!({"prefix": obj}))).await;
     assert_eq!(m.status, StatusCode::OK, "mint a sub-token: {}", m.text);
     m.json["token"].as_str().expect("sub-token").to_string()
 }
@@ -153,8 +162,10 @@ async fn sub_token(w: &W, tok: &str) -> String {
 async fn direct(w: &W) {
     let (_alice, at, _bob, bt) = pair();
     let c = t();
-    w.must_deploy(&at, &format!("{c}:ping"), "kind=action&exec=public", r#"function invoke(i){ return "pong"; }"#).await;
-    w.must_deploy(&at, &format!("{c}:fn"), "kind=function&exec=public", r#"function invoke(i){ return "fnout"; }"#).await;
+    w.must_deploy(&at, &format!("{c}:ping"), "kind=action&exec=public", r#"function invoke(i){ return "pong"; }"#)
+        .await;
+    w.must_deploy(&at, &format!("{c}:fn"), "kind=function&exec=public", r#"function invoke(i){ return "fnout"; }"#)
+        .await;
 
     // Control: a deployed route answers.
     let r = post(w, Some(&bt), &format!("{c}:ping"), "").await;
@@ -173,21 +184,27 @@ async fn direct(w: &W) {
             ("POST", format!(":{unbound}")),
             ("GET", format!(":{unbound}")),
         ] {
-            let r = rq(w, method, &format!("/v1/{route}"), tok, Some("text/plain"), &[], "").await;
+            let r = rq(w, method, &format!("/act/{route}"), tok, Some("text/plain"), &[], "").await;
             vnd(&r, &format!("H4 {who} {method} {route}"));
             let want = route.split_once(':').map(|(_, v)| format!(":{v}")).unwrap_or_default();
-            assert_eq!(r.json["restact_verb"], want.as_str(), "{who} {method} {route}: restact_verb names the verb part: {}", r.text);
+            assert_eq!(
+                r.json["restact_verb"],
+                want.as_str(),
+                "{who} {method} {route}: restact_verb names the verb part: {}",
+                r.text
+            );
         }
         // HEAD carries no body: the status is the whole observable answer.
-        let r = rq(w, "HEAD", &format!("/v1/{c}:nosuch"), tok, None, &[], "").await;
+        let r = rq(w, "HEAD", &format!("/act/{c}:nosuch"), tok, None, &[], "").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "H4 {who} HEAD");
     }
-    let r = rq(w, "HEAD", &format!("/v1/{c}:fn"), Some(&bt), None, &[], "").await;
+    let r = rq(w, "HEAD", &format!("/act/{c}:fn"), Some(&bt), None, &[], "").await;
     assert_eq!(r.status, StatusCode::OK, "control: HEAD on a deployed function");
 
     // B1: an unbound `/:verb` resolves at the root only. `a:verb` existing does not count.
     let vv = format!("vv{c}");
-    w.must_deploy(&at, &format!("{c}b1:{vv}"), "kind=action&exec=public", r#"function invoke(i){ return "bound"; }"#).await;
+    w.must_deploy(&at, &format!("{c}b1:{vv}"), "kind=action&exec=public", r#"function invoke(i){ return "bound"; }"#)
+        .await;
     vnd(&post(w, Some(&bt), &format!(":{vv}"), "").await, "B1 an unbound route does not find a bound verb");
     // A root-scope verb is the operator's to deploy over HTTP, so it is planted through the executor.
     w.st.exec
@@ -230,9 +247,19 @@ async fn direct(w: &W) {
     assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "pong"), "B2 control: the walk finds the ancestor's verb");
 
     // B3 control: an entity pattern resolves for every instance, stored or not.
-    w.must_deploy(&at, &enc(&format!("{c}ctr/{{id}}:incr")), "kind=action&exec=public", r#"function invoke(i){ return "incr"; }"#).await;
+    w.must_deploy(
+        &at,
+        &enc(&format!("{c}ctr/{{id}}:incr")),
+        "kind=action&exec=public",
+        r#"function invoke(i){ return "incr"; }"#,
+    )
+    .await;
     let r = post(w, Some(&bt), &format!("{c}ctr/never-stored:incr"), "").await;
-    assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "incr"), "B3 control: runs on an instance that was never stored");
+    assert_eq!(
+        (r.status, r.text.as_str()),
+        (StatusCode::OK, "incr"),
+        "B3 control: runs on an instance that was never stored"
+    );
 
     // H1 control (passes today): a dot segment is refused before resolution.
     for tail in [format!("{c}/../x:nosuch"), format!("{c}/%2e%2e/x:nosuch")] {
@@ -244,10 +271,15 @@ async fn direct(w: &W) {
     // part is `not-found`, never "absent".
     for tail in [format!("{c}/@b:nosuch"), format!("@host{c}:nosuch")] {
         for method in ["GET", "POST"] {
-            let r = rq(w, method, &format!("/v1/{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
+            let r = rq(w, method, &format!("/act/{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
             // The HTTP edge refuses an `@` segment before resolution (400 invalid-input, pinned by
             // `dot_segment_tests`); what matters here is that it is never the new code.
-            assert_eq!((r.status, rc(&r).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "H3 {method} {tail}: {}", r.text);
+            assert_eq!(
+                (r.status, rc(&r).as_str()),
+                (StatusCode::BAD_REQUEST, "invalid-input"),
+                "H3 {method} {tail}: {}",
+                r.text
+            );
         }
     }
 
@@ -258,7 +290,6 @@ async fn direct(w: &W) {
     assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "H5 POST on a function: {}", r.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h4_an_absent_route_answers_verb_not_deployed_for_every_caller() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -266,7 +297,6 @@ async fn vnd_h4_an_absent_route_answers_verb_not_deployed_for_every_caller() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h4_an_absent_route_answers_verb_not_deployed_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     direct(&w).await;
@@ -277,26 +307,50 @@ async fn vnd_h4_an_absent_route_answers_verb_not_deployed_under_process_isolatio
 async fn credential_refusals(w: &W) {
     let (_alice, at, bob, bt) = pair();
     let c = t();
-    w.must_deploy(&at, &format!("{c}:ping"), "kind=action&exec=public", r#"function invoke(i){ return "pong"; }"#).await;
+    w.must_deploy(&at, &format!("{c}:ping"), "kind=action&exec=public", r#"function invoke(i){ return "pong"; }"#)
+        .await;
     w.must_deploy(&at, &format!("{c}:fn"), "kind=function&exec=public", r#"function invoke(i){ return "f"; }"#).await;
 
     // A path-scoped sub-token may not invoke any verb route (ADR-0092): the same refusal whether or not
     // a verb resolves, so it cannot probe the registry.
     let sub = sub_token(w, &at).await;
     for method in ["GET", "POST"] {
-        let present = rq(w, method, &format!("/v1/{c}:{}", if method == "GET" { "fn" } else { "ping" }), Some(&sub), Some("text/plain"), &[], "").await;
-        let absent = rq(w, method, &format!("/v1/{c}:nosuch"), Some(&sub), Some("text/plain"), &[], "").await;
-        assert_eq!(present.status, StatusCode::FORBIDDEN, "control: a sub-token on a present route, {method}: {}", present.text);
+        let present = rq(
+            w,
+            method,
+            &format!("/act/{c}:{}", if method == "GET" { "fn" } else { "ping" }),
+            Some(&sub),
+            Some("text/plain"),
+            &[],
+            "",
+        )
+        .await;
+        let absent = rq(w, method, &format!("/act/{c}:nosuch"), Some(&sub), Some("text/plain"), &[], "").await;
+        assert_eq!(
+            present.status,
+            StatusCode::FORBIDDEN,
+            "control: a sub-token on a present route, {method}: {}",
+            present.text
+        );
         assert_eq!(absent.status, present.status, "H2 {method}: a sub-token on an absent route: {}", absent.text);
         assert_eq!(rc(&absent), rc(&present), "H2 {method}: the same code on both: {}", absent.text);
-        assert_ne!(rc(&absent), "verb-not-deployed", "H2 {method}: a bounded credential learns nothing about the registry");
+        assert_ne!(
+            rc(&absent),
+            "verb-not-deployed",
+            "H2 {method}: a bounded credential learns nothing about the registry"
+        );
     }
 
     // A read-only grant may not POST (ADR-0109): again identical on a present and an absent route.
     let (_g, dt) = w.grant(&at, &bob, true).await;
     let present = post(w, Some(&dt), &format!("{c}:ping"), "").await;
     let absent = post(w, Some(&dt), &format!("{c}:nosuch"), "").await;
-    assert_eq!(present.status, StatusCode::FORBIDDEN, "control: a read-only grant on a present action: {}", present.text);
+    assert_eq!(
+        present.status,
+        StatusCode::FORBIDDEN,
+        "control: a read-only grant on a present action: {}",
+        present.text
+    );
     assert_eq!(absent.status, present.status, "H2: a read-only grant on an absent route: {}", absent.text);
     assert_eq!(rc(&absent), rc(&present), "H2: the same code on both: {}", absent.text);
     assert_ne!(rc(&absent), "verb-not-deployed", "H2: a read-only grant learns nothing about the registry");
@@ -305,7 +359,6 @@ async fn credential_refusals(w: &W) {
     let _ = bt;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -313,7 +366,6 @@ async fn vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     credential_refusals(&w).await;
@@ -324,24 +376,27 @@ async fn vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves_und
 async fn execute_denied(w: &W) {
     let (_alice, at, _bob, bt) = pair();
     let c = t();
-    w.must_deploy(&at, &format!("{c}own:act"), "kind=action&exec=owner", r#"function invoke(i){ return "secret"; }"#).await;
+    w.must_deploy(&at, &format!("{c}own:act"), "kind=action&exec=owner", r#"function invoke(i){ return "secret"; }"#)
+        .await;
     // Deployed without `exec=`: born private (ADR-0108), owner-only until opened.
     w.must_deploy(&at, &format!("{c}born:act"), "kind=action", r#"function invoke(i){ return "secret"; }"#).await;
-    w.must_deploy(&at, &format!("{c}ownf:fn"), "kind=function&exec=owner", r#"function invoke(i){ return "secret"; }"#).await;
-    for (route, method) in [(format!("{c}own:act"), "POST"), (format!("{c}born:act"), "POST"), (format!("{c}ownf:fn"), "GET")] {
-        let r = rq(w, method, &format!("/v1/{route}"), Some(&bt), Some("text/plain"), &[], "").await;
+    w.must_deploy(&at, &format!("{c}ownf:fn"), "kind=function&exec=owner", r#"function invoke(i){ return "secret"; }"#)
+        .await;
+    for (route, method) in
+        [(format!("{c}own:act"), "POST"), (format!("{c}born:act"), "POST"), (format!("{c}ownf:fn"), "GET")]
+    {
+        let r = rq(w, method, &format!("/act/{route}"), Some(&bt), Some("text/plain"), &[], "").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "H7 bob {method} {route}: {}", r.text);
         assert_ne!(rc(&r), "verb-not-deployed", "H7 bob {route}: a denied execute is never 'absent'");
         assert!(!r.text.contains("secret"), "{}", r.text);
-        let r = rq(w, method, &format!("/v1/{route}"), None, Some("text/plain"), &[], "").await;
+        let r = rq(w, method, &format!("/act/{route}"), None, Some("text/plain"), &[], "").await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "H7 anonymous {method} {route}: {}", r.text);
         assert_ne!(rc(&r), "verb-not-deployed", "H7 anonymous {route}");
-        let r = rq(w, method, &format!("/v1/{route}"), Some(&at), Some("text/plain"), &[], "").await;
+        let r = rq(w, method, &format!("/act/{route}"), Some(&at), Some("text/plain"), &[], "").await;
         assert_eq!(r.status, StatusCode::OK, "control: the owner runs it: {}", r.text);
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h7_an_execute_denial_is_never_verb_not_deployed() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -362,12 +417,19 @@ async fn forged_and_passed_up(w: &W) {
 
     // H10: a script that builds the tag for `verb-not-deployed` is answered `not-found` at its own
     // frame, message kept. It cannot make its caller believe the route it invoked is empty.
-    w.must_deploy(&at, &format!("{c}fg:run"), "kind=action&exec=public", &js_throw("verb-not-deployed", "FORGEDMSG")).await;
+    w.must_deploy(&at, &format!("{c}fg:run"), "kind=action&exec=public", &js_throw("verb-not-deployed", "FORGEDMSG"))
+        .await;
     let r = post(w, Some(&bt), &format!("{c}fg:run"), "").await;
     not_found(&r, "H10 a forged tag from JavaScript");
     assert!(r.text.contains("FORGEDMSG"), "H10: the message is kept: {}", r.text);
     // The same through a function (GET).
-    w.must_deploy(&at, &format!("{c}fgf:run"), "kind=function&exec=public", &js_throw("verb-not-deployed", "FORGEDMSG")).await;
+    w.must_deploy(
+        &at,
+        &format!("{c}fgf:run"),
+        "kind=function&exec=public",
+        &js_throw("verb-not-deployed", "FORGEDMSG"),
+    )
+    .await;
     not_found(&get(w, Some(&bt), &format!("{c}fgf:run")).await, "H10 a forged tag from a JavaScript function");
 
     // H10: a verb that composes an absent declared target and lets the error propagate. The caller of
@@ -385,7 +447,6 @@ async fn forged_and_passed_up(w: &W) {
     assert_ne!(rc(&r), "verb-not-deployed");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -393,7 +454,6 @@ async fn vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     forged_and_passed_up(&w).await;
@@ -404,16 +464,27 @@ async fn vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller_under_proce
 async fn async_absent(w: &W) {
     let (_alice, at, _bob, bt) = pair();
     let c = t();
-    w.must_deploy(&at, &format!("{c}:ping"), "kind=action&exec=public", r#"function invoke(i){ return "pong"; }"#).await;
-    let r = rq(w, "POST", &format!("/v1/{c}:nosuch"), Some(&bt), Some("text/plain"), &[("prefer", "respond-async")], "").await;
+    w.must_deploy(&at, &format!("{c}:ping"), "kind=action&exec=public", r#"function invoke(i){ return "pong"; }"#)
+        .await;
+    let r =
+        rq(w, "POST", &format!("/act/{c}:nosuch"), Some(&bt), Some("text/plain"), &[("prefer", "respond-async")], "")
+            .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "H11: 202 before resolution: {}", r.text);
     let id = r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix");
-    assert_eq!(r.json, json!({"name": format!("operations/{id}"), "done": false}), "H11: the 202 body is the operation resource");
-    assert_eq!(r.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some(format!("/operations/{id}").as_str()), "H11: Location names the same id");
+    assert_eq!(
+        r.json,
+        json!({"name": format!("operations/{id}"), "done": false}),
+        "H11: the 202 body is the operation resource"
+    );
+    assert_eq!(
+        r.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        Some(format!("/operations/{id}").as_str()),
+        "H11: Location names the same id"
+    );
     let loc = format!("/operations/{id}");
     let mut op = Value::Null;
     for _ in 0..200 {
-        let p = get(w, Some(&bt), loc.trim_start_matches("/v1/")).await;
+        let p = get(w, Some(&bt), loc.trim_start_matches("/act/")).await;
         let p = if p.status == StatusCode::OK { p } else { rq(w, "GET", &loc, Some(&bt), None, &[], "").await };
         assert_eq!(p.status, StatusCode::OK, "poll {loc}: {}", p.text);
         if p.json["done"] == true {
@@ -427,7 +498,6 @@ async fn async_absent(w: &W) {
     assert_eq!(op["error"]["restact_code"], "verb-not-deployed", "H11: the operation's error carries the code: {op}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -435,7 +505,6 @@ async fn vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     async_absent(&w).await;
@@ -449,19 +518,35 @@ async fn no_oracle(w: &W) {
     let (private, never) = (format!("{c}priv"), format!("{c}never"));
     // alice's object is owner-only: bob can neither read nor write it.
     let put = w
-        .req("PUT", &format!("/v1/{private}"), Some(&at), Some(json!({"k": "topsecret", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})))
+        .req(
+            "PUT",
+            &format!("/act/{private}"),
+            Some(&at),
+            Some(json!({"k": "topsecret", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})),
+        )
         .await;
     assert_eq!(put.status, StatusCode::CREATED, "setup: {}", put.text);
     let read = get(w, Some(&bt), &private).await;
     assert_eq!(read.status, StatusCode::NOT_FOUND, "control: bob cannot read alice's private object");
 
     let norm = |r: &Resp, o: &str| -> (StatusCode, String, String, String) {
-        (r.status, rc(r), r.json["detail"].as_str().unwrap_or("").replace(o, "<O>"), r.json["restact_verb"].as_str().unwrap_or("").to_string())
+        (
+            r.status,
+            rc(r),
+            r.json["detail"].as_str().unwrap_or("").replace(o, "<O>"),
+            r.json["restact_verb"].as_str().unwrap_or("").to_string(),
+        )
     };
     for (method, tail) in [("POST", "/x:nosuch"), ("GET", "/x:nosuch"), ("POST", ":nosuch"), ("GET", ":nosuch")] {
-        let a = rq(w, method, &format!("/v1/{private}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
-        let b = rq(w, method, &format!("/v1/{never}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
-        assert_eq!(norm(&a, &private), norm(&b, &never), "D4 {method} {tail}: an unreadable object and a never-stored path answer alike: {} / {}", a.text, b.text);
+        let a = rq(w, method, &format!("/act/{private}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
+        let b = rq(w, method, &format!("/act/{never}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
+        assert_eq!(
+            norm(&a, &private),
+            norm(&b, &never),
+            "D4 {method} {tail}: an unreadable object and a never-stored path answer alike: {} / {}",
+            a.text,
+            b.text
+        );
         assert_eq!(rc(&a), "verb-not-deployed", "D4 {method} {tail}: {}", a.text);
         assert!(!a.text.contains("topsecret"), "{}", a.text);
     }
@@ -472,7 +557,6 @@ async fn no_oracle(w: &W) {
     vnd(&a, "D4 bob at alice's private object");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_d4_the_answer_does_not_depend_on_the_object_or_who_may_read_it() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -506,7 +590,8 @@ async fn composition(w: &W) {
 
     // The veto on an ancestor guards its descendants (`ws/7:accept` finds `ws:accept`): a veto that
     // returns normally accepts. Control: passes today.
-    w.must_deploy(&at, &format!("{c}ws:accept"), "kind=action&exec=public", r#"function invoke(i){ return "yes"; }"#).await;
+    w.must_deploy(&at, &format!("{c}ws:accept"), "kind=action&exec=public", r#"function invoke(i){ return "yes"; }"#)
+        .await;
     ok(&report(bt.clone(), format!("{c}ws/7:accept")).await, "ok:yes", "an ancestor's veto resolves for a descendant");
 
     // C9 control: a deployed veto that refuses `not-found` reads as `not-found`, not as absent.
@@ -525,11 +610,25 @@ async fn composition(w: &W) {
     .await;
     let r = report(bt.clone(), format!("{c}pu:accept")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert!(r.text.starts_with("caught:not-found:"), "C10 a pass-up of the veto's own absent call reads as a refusal: {}", r.text);
+    assert!(
+        r.text.starts_with("caught:not-found:"),
+        "C10 a pass-up of the veto's own absent call reads as a refusal: {}",
+        r.text
+    );
 
     // C10: a veto that forges the code. It is rewritten at its own frame, message kept.
-    w.must_deploy(&at, &format!("{c}fg:accept"), "kind=action&exec=public", &js_throw("verb-not-deployed", "FORGED-AT-VETO")).await;
-    ok(&report(bt.clone(), format!("{c}fg:accept")).await, "caught:not-found:FORGED-AT-VETO", "C10 a forged code from a veto");
+    w.must_deploy(
+        &at,
+        &format!("{c}fg:accept"),
+        "kind=action&exec=public",
+        &js_throw("verb-not-deployed", "FORGED-AT-VETO"),
+    )
+    .await;
+    ok(
+        &report(bt.clone(), format!("{c}fg:accept")).await,
+        "caught:not-found:FORGED-AT-VETO",
+        "C10 a forged code from a veto",
+    );
 
     // C10 at every frame, not only the root: the forger sits two frames below the composer.
     w.must_deploy(
@@ -540,7 +639,11 @@ async fn composition(w: &W) {
     )
     .await;
     let r = report(bt.clone(), format!("{c}deep:accept")).await;
-    assert!(r.text.starts_with("caught:not-found:"), "C10 a forgery two frames down is rewritten at the frame that returned it: {}", r.text);
+    assert!(
+        r.text.starts_with("caught:not-found:"),
+        "C10 a forgery two frames down is rewritten at the frame that returned it: {}",
+        r.text
+    );
 
     // A veto that catches the absence of its own optional call and carries on is not rewritten: the
     // code it SAW is real. Control for the rewrite not eating a caught error.
@@ -553,7 +656,11 @@ async fn composition(w: &W) {
         ),
     )
     .await;
-    ok(&report(bt.clone(), format!("{c}opt:accept")).await, "ok:no-audit", "a veto that sees its own optional call absent");
+    ok(
+        &report(bt.clone(), format!("{c}opt:accept")).await,
+        "ok:no-audit",
+        "a veto that sees its own optional call absent",
+    );
 
     // C4: an unaddressable target is `not-found`, never "absent". A composer that builds `<id>:accept`
     // from an attacker's id must be made to refuse, not to skip the guard.
@@ -574,7 +681,8 @@ async fn composition(w: &W) {
     assert!(r.text.starts_with("caught:not-declared:"), "C2 control: {}", r.text);
 
     // C7 control: the callee's execute policy denies the frame's principal. Never "absent".
-    w.must_deploy(&at, &format!("{c}sec:accept"), "kind=action&exec=owner", r#"function invoke(i){ return "yes"; }"#).await;
+    w.must_deploy(&at, &format!("{c}sec:accept"), "kind=action&exec=owner", r#"function invoke(i){ return "yes"; }"#)
+        .await;
     let r = report(bt.clone(), format!("{c}sec:accept")).await;
     // Bob is authenticated, so the denial is `forbidden` exactly.
     assert!(r.text.starts_with("caught:forbidden:"), "C7 an execute-denied veto is a refusal, not absence: {}", r.text);
@@ -582,18 +690,42 @@ async fn composition(w: &W) {
 
     // C5 before C6: a FUNCTION composer's absent declared target is absent, not a side-effect refusal;
     // a deployed ACTION is the side-effect refusal (C6 control, passes today).
-    let fsrc = |target: &str| format!(r#"{HC} function invoke(i){{ try {{ return "ok:" + compose("{target}", "p"); }} catch(e) {{ return "caught:" + hostCode(e); }} }}"#);
-    w.must_deploy(&at, &format!("{c}fc:f"), &format!("kind=function&exec=public&calls={c}fc:absentact"), &fsrc(&format!("{c}fc:absentact"))).await;
-    w.must_deploy(&at, &format!("{c}fc2:f"), &format!("kind=function&exec=public&calls={c}act:run"), &fsrc(&format!("{c}act:run"))).await;
+    let fsrc = |target: &str| {
+        format!(
+            r#"{HC} function invoke(i){{ try {{ return "ok:" + compose("{target}", "p"); }} catch(e) {{ return "caught:" + hostCode(e); }} }}"#
+        )
+    };
+    w.must_deploy(
+        &at,
+        &format!("{c}fc:f"),
+        &format!("kind=function&exec=public&calls={c}fc:absentact"),
+        &fsrc(&format!("{c}fc:absentact")),
+    )
+    .await;
+    w.must_deploy(
+        &at,
+        &format!("{c}fc2:f"),
+        &format!("kind=function&exec=public&calls={c}act:run"),
+        &fsrc(&format!("{c}act:run")),
+    )
+    .await;
     // The action is deployed after the function: deploy refuses a function that declares a call to a deployed action.
-    w.must_deploy(&at, &format!("{c}act:run"), "kind=action&exec=public", r#"function invoke(i){ return "ran"; }"#).await;
+    w.must_deploy(&at, &format!("{c}act:run"), "kind=action&exec=public", r#"function invoke(i){ return "ran"; }"#)
+        .await;
     let r = get(w, Some(&bt), &format!("{c}fc2:f")).await;
-    assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "caught:forbidden-side-effect"), "C6 control: a function calling a deployed action");
+    assert_eq!(
+        (r.status, r.text.as_str()),
+        (StatusCode::OK, "caught:forbidden-side-effect"),
+        "C6 control: a function calling a deployed action"
+    );
     let r = get(w, Some(&bt), &format!("{c}fc:f")).await;
-    assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "caught:verb-not-deployed"), "C5 before C6: a function composer's absent target");
+    assert_eq!(
+        (r.status, r.text.as_str()),
+        (StatusCode::OK, "caught:verb-not-deployed"),
+        "C5 before C6: a function composer's absent target"
+    );
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_c_composition_from_javascript() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -601,14 +733,12 @@ async fn vnd_c_composition_from_javascript() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_c_composition_from_javascript_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     composition(&w).await;
 }
 
 /// The same code in Python: absent, a pass-up and a forgery.
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_c_composition_from_python() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -623,18 +753,43 @@ async fn vnd_c_composition_from_python() {
             assert_eq!(r.text, want, "{what}");
         };
 
-        ok(&post(&w, Some(&bt), &go, &format!("{c}none:accept")).await, "caught:verb-not-deployed:sub-verb not deployed", "C5 from Python");
+        ok(
+            &post(&w, Some(&bt), &go, &format!("{c}none:accept")).await,
+            "caught:verb-not-deployed:sub-verb not deployed",
+            "C5 from Python",
+        );
 
         // Control: an accepting veto, and a refusal of its own that reads as a refusal.
-        must_deploy_py(&w, &at, &format!("{c}ws:accept"), "kind=action&exec=public", "def invoke(i):\n    return 'yes'\n").await;
+        must_deploy_py(
+            &w,
+            &at,
+            &format!("{c}ws:accept"),
+            "kind=action&exec=public",
+            "def invoke(i):\n    return 'yes'\n",
+        )
+        .await;
         ok(&post(&w, Some(&bt), &go, &format!("{c}ws/7:accept")).await, "ok:yes", "an ancestor's veto");
-        let forge = |code: &str, msg: &str| format!("def invoke(i):\n    raise RuntimeError(\"\\u0001restact-host-error\\u0001{code}\\u0001{msg}\")\n");
-        must_deploy_py(&w, &at, &format!("{c}nf:accept"), "kind=action&exec=public", &forge("not-found", "VETO-NF")).await;
+        let forge = |code: &str, msg: &str| {
+            format!("def invoke(i):\n    raise RuntimeError(\"\\u0001restact-host-error\\u0001{code}\\u0001{msg}\")\n")
+        };
+        must_deploy_py(&w, &at, &format!("{c}nf:accept"), "kind=action&exec=public", &forge("not-found", "VETO-NF"))
+            .await;
         ok(&post(&w, Some(&bt), &go, &format!("{c}nf:accept")).await, "caught:not-found:VETO-NF", "C9 from Python");
 
         // C10: a forgery, and a pass-up of the veto's own absent call.
-        must_deploy_py(&w, &at, &format!("{c}fg:accept"), "kind=action&exec=public", &forge("verb-not-deployed", "FORGED-PY")).await;
-        ok(&post(&w, Some(&bt), &go, &format!("{c}fg:accept")).await, "caught:not-found:FORGED-PY", "C10 a Python forgery");
+        must_deploy_py(
+            &w,
+            &at,
+            &format!("{c}fg:accept"),
+            "kind=action&exec=public",
+            &forge("verb-not-deployed", "FORGED-PY"),
+        )
+        .await;
+        ok(
+            &post(&w, Some(&bt), &go, &format!("{c}fg:accept")).await,
+            "caught:not-found:FORGED-PY",
+            "C10 a Python forgery",
+        );
         must_deploy_py(
             &w,
             &at,
@@ -644,7 +799,11 @@ async fn vnd_c_composition_from_python() {
         )
         .await;
         let r = post(&w, Some(&bt), &go, &format!("{c}pu:accept")).await;
-        assert!(r.text.starts_with("caught:not-found:"), "C10 a Python veto passing up its own absent call: {}", r.text);
+        assert!(
+            r.text.starts_with("caught:not-found:"),
+            "C10 a Python veto passing up its own absent call: {}",
+            r.text
+        );
 
         // C4 from Python.
         let r = post(&w, Some(&bt), &go, &format!("{c}x/@y:accept")).await;
@@ -662,11 +821,15 @@ async fn vnd_c_composition_from_python() {
 // =========================================================================
 
 fn probe_bytes() -> Option<Vec<u8>> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm");
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm");
     match std::fs::read(p) {
         Ok(b) => Some(b),
         Err(_) => {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_remove_probe.wasm");
+            crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "obj_remove_probe.wasm",
+            );
             None
         }
     }
@@ -680,7 +843,13 @@ async fn soh_forgery(w: &W, py: bool) {
     let c = t();
     let probe = format!("{c}soh:audit");
     let r = w
-        .raw("POST", &format!("/v1/modules?verb={probe}&kind=action&exec=public&object=allow&wall_ms=30000"), &at, "application/wasm", wasm)
+        .raw(
+            "POST",
+            &format!("/act/modules?verb={probe}&kind=action&exec=public&object=allow&wall_ms=30000"),
+            &at,
+            "application/wasm",
+            wasm,
+        )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy probe: {}", r.text);
     let go = format!("{c}soh:go");
@@ -689,19 +858,24 @@ async fn soh_forgery(w: &W, py: bool) {
         let src = format!("def host_code(e):\n    m = str(e)\n    return m.split(\"\\u0001\")[2] if m.startswith(\"\\u0001restact-host-error\\u0001\") else None\n\ndef invoke(i):\n    try:\n        return \"ok:\" + str(compose(\"{probe}\", \"raise verb-not-deployed\\u0001x SOHMSG\"))\n    except Exception as e:\n        return \"caught:\" + str(host_code(e))\n");
         must_deploy_py(w, &at, &go, &format!("kind=action&exec=public&calls={probe}"), &src).await;
     } else {
-        let src = format!(r#"{HC} function invoke(i){{ try {{ return "ok:" + compose("{probe}", "raise verb-not-deployed\u0001x SOHMSG"); }} catch(e) {{ return "caught:" + hostCode(e); }} }}"#);
+        let src = format!(
+            r#"{HC} function invoke(i){{ try {{ return "ok:" + compose("{probe}", "raise verb-not-deployed\u0001x SOHMSG"); }} catch(e) {{ return "caught:" + hostCode(e); }} }}"#
+        );
         w.must_deploy(&at, &go, &format!("kind=action&exec=public&calls={probe}"), &src).await;
     }
     let r = post(w, Some(&bt), &go, "").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.text, "caught:invalid-input", "a composer must not read a deployed verb's forged code as absence: {}", r.text);
+    assert_eq!(
+        r.text, "caught:invalid-input",
+        "a composer must not read a deployed verb's forged code as absence: {}",
+        r.text
+    );
     // The HTTP root: the caller gets the replaced code, never the forged string.
     let r = post(w, Some(&bt), &probe, script).await;
     assert_eq!(rc(&r), "invalid-input", "{}", r.text);
     assert!(!r.text.contains('\u{1}') && !r.text.contains("\\u0001"), "{}", r.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_from_javascript() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -709,13 +883,11 @@ async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_from_javascript() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     soh_forgery(&w, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_from_python() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -751,19 +923,39 @@ async fn accessors(w: &W) {
     .await;
     w.obj(&at, &format!("{c}acc/1")).await;
     let r = get(w, Some(&at), &format!("{c}acc/1")).await;
-    assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "caught:verb-not-deployed"), "A6 an accessor's absent child accessor, via bare-path dispatch");
+    assert_eq!(
+        (r.status, r.text.as_str()),
+        (StatusCode::OK, "caught:verb-not-deployed"),
+        "A6 an accessor's absent child accessor, via bare-path dispatch"
+    );
     // The explicit route runs the same accessor: A5/A6 are one invocation path.
     let r = get(w, Some(&at), &format!("{c}acc/1:get")).await;
-    assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "caught:verb-not-deployed"), "A6 the explicit accessor route");
+    assert_eq!(
+        (r.status, r.text.as_str()),
+        (StatusCode::OK, "caught:verb-not-deployed"),
+        "A6 the explicit accessor route"
+    );
 
     // A2 control: a resolving accessor that refuses `not-found` is `not-found`, not "absent".
-    w.must_deploy(&at, &enc(&format!("{c}nfa/{{id}}:get")), "kind=function&exec=public", &js_throw("not-found", "ACC-NF")).await;
+    w.must_deploy(
+        &at,
+        &enc(&format!("{c}nfa/{{id}}:get")),
+        "kind=function&exec=public",
+        &js_throw("not-found", "ACC-NF"),
+    )
+    .await;
     w.obj(&at, &format!("{c}nfa/1")).await;
     let r = get(w, Some(&bt), &format!("{c}nfa/1")).await;
     not_found(&r, "A2 an accessor's own not-found");
 
     // A2 + H10: a resolving accessor that forges the code answers `not-found`, on the bare path too.
-    w.must_deploy(&at, &enc(&format!("{c}fga/{{id}}:get")), "kind=function&exec=public", &js_throw("verb-not-deployed", "ACC-FORGED")).await;
+    w.must_deploy(
+        &at,
+        &enc(&format!("{c}fga/{{id}}:get")),
+        "kind=function&exec=public",
+        &js_throw("verb-not-deployed", "ACC-FORGED"),
+    )
+    .await;
     w.obj(&at, &format!("{c}fga/1")).await;
     let r = get(w, Some(&bt), &format!("{c}fga/1")).await;
     not_found(&r, "H10 a forged tag from a resolving accessor, bare path");
@@ -771,7 +963,6 @@ async fn accessors(w: &W) {
     not_found(&r, "H10 a forged tag from a resolving accessor, explicit route");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_a_accessor_plane() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -779,8 +970,49 @@ async fn vnd_a_accessor_plane() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_a_accessor_plane_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     accessors(&w).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_http_absent_auth_denial_and_async_in_process() {
+    crate::tests::test_support::run_async_cases!(
+        vnd_h4_an_absent_route_answers_verb_not_deployed_for_every_caller,
+        vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves,
+        vnd_h7_an_execute_denial_is_never_verb_not_deployed,
+        vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller,
+        vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code,
+        vnd_d4_the_answer_does_not_depend_on_the_object_or_who_may_read_it,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_http_absent_auth_async_and_accessor_under_process_isolation() {
+    crate::tests::test_support::run_async_cases!(
+        vnd_h4_an_absent_route_answers_verb_not_deployed_under_process_isolation,
+        vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves_under_process_isolation,
+        vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller_under_process_isolation,
+        vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code_under_process_isolation,
+        vnd_a_accessor_plane_under_process_isolation,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_composition_and_soh_in_process() {
+    crate::tests::test_support::run_async_cases!(
+        vnd_c_composition_from_javascript,
+        vnd_c_composition_from_python,
+        vnd_soh_suffixed_code_is_replaced_at_the_frame_from_javascript,
+        vnd_soh_suffixed_code_is_replaced_at_the_frame_from_python,
+        vnd_a_accessor_plane,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_composition_and_soh_under_process_isolation() {
+    crate::tests::test_support::run_async_cases!(
+        vnd_c_composition_from_javascript_under_process_isolation,
+        vnd_soh_suffixed_code_is_replaced_at_the_frame_under_process_isolation,
+    );
 }

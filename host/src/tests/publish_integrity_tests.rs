@@ -1,4 +1,4 @@
-//! restact#311 (ADR-0120 D1, D3, D4, D5, tests 8, 9 and 10): the in-crate half of the publish-integrity
+//! restact#311 (ADR-0120 D1, D3, D4, D5): the in-crate half of the publish-integrity
 //! tests. The black-box half (script verbs, both backends, the durable log) is
 //! `host/tests/adr0120_publish_integrity.rs`.
 //!
@@ -20,6 +20,14 @@ use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, Wasmt
 fn exec() -> Arc<WasmtimeExecutor> {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     Arc::new(WasmtimeExecutor::new(store).expect("executor"))
+}
+
+/// Store the object a verb publishes on, owned by the anonymous principal the verb runs as. A store write
+/// announces nothing, so the rings hold the verb's events alone.
+fn store_topic(exec: &WasmtimeExecutor, topic: &str) {
+    let attrs: crate::store::Attrs =
+        [("k".to_string(), json!("v")), ("$owner".to_string(), json!("anonymous"))].into_iter().collect();
+    exec.store().put_attrs(topic, &attrs).expect("store the topic object");
 }
 
 /// Register `pubn/{id}:go`, a native action granted `event`, that publishes `{t, n, d}` from its JSON input
@@ -51,12 +59,15 @@ fn native_publish(exec: &WasmtimeExecutor, route: &str, topic: &str, name: &str,
 fn native_publish_refuses_reserved_names_and_non_object_data() {
     let exec = exec();
     register_publisher(&exec, "pubn/{id}:go");
+    store_topic(&exec, "pubn/t");
     // Control: a valid publish succeeds, so the refusals below are the rules and not a dead harness.
     assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/t", "ping", "{}"), "");
     for name in ["onCreate", "onChange", "onDelete", "gap"] {
         assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/t", name, "{}"), "forbidden", "{name}");
     }
-    for data in ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"\u0024publisher":1}"#] {
+    for data in
+        ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"\u0024publisher":1}"#]
+    {
         assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/t", "ping", data), "invalid-input", "{data:?}");
     }
     let (replay, _rx) = exec.event_bus().subscribe("pubn/t", 0);
@@ -68,12 +79,12 @@ fn native_publish_refuses_reserved_names_and_non_object_data() {
 fn native_publish_stamps_the_route_pattern() {
     let exec = exec();
     register_publisher(&exec, "pubn/{id}:go");
+    store_topic(&exec, "pubn/t");
     assert_eq!(native_publish(&exec, "pubn/42:go", "pubn/t", "ping", r#"{"a":1}"#), "");
     let (replay, _rx) = exec.event_bus().subscribe("pubn/t", 0);
     assert_eq!(replay.len(), 1, "{replay:?}");
     assert_eq!(
-        replay[0].data,
-        r#"{"$publisher":{"kind":"verb","verb":"pubn/{id}:go"},"a":1}"#,
+        replay[0].data, r#"{"$publisher":{"kind":"verb","verb":"pubn/{id}:go"},"a":1}"#,
         "the pattern, never the concrete route pubn/42:go"
     );
 }
@@ -84,7 +95,12 @@ async fn data_plane_writes_publish_host_stamped_lifecycle_events() {
     let exec = exec();
     let st = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
     let req = |m: &str, body: &str| {
-        Request::builder().method(m).uri("/v1/lc311/o").header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap()
+        Request::builder()
+            .method(m)
+            .uri("/act/lc311/o")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
     };
     for (m, body) in [("PUT", r#"{"k":"1"}"#), ("PUT", r#"{"k":"2"}"#), ("DELETE", "")] {
         let r = crate::grants::test_router(&st).oneshot(req(m, body)).await.unwrap();
@@ -134,7 +150,13 @@ async fn wire(ev: Result<axum::response::sse::Event, std::convert::Infallible>) 
 #[tokio::test]
 async fn sse_frames_carry_stamped_data_unchanged_and_skip_unframeable_names() {
     let data = r#"{"$publisher":{"kind":"verb","verb":"w/{id}:go"},"n":12345678901234567890,"a":1}"#;
-    let ev = |name: &str| crate::events::Event { seq: 9, topic: "w/1".into(), name: name.into(), data: data.into(), ..Default::default() };
+    let ev = |name: &str| crate::events::Event {
+        seq: 9,
+        topic: "w/1".into(),
+        name: name.into(),
+        data: data.into(),
+        ..Default::default()
+    };
     let with_id = wire(crate::event_to_sse(ev("ping")).unwrap()).await;
     assert!(with_id.contains(&format!("data: {data}")), "{with_id:?}");
     assert!(with_id.contains("id: 9"), "{with_id:?}");
@@ -150,9 +172,19 @@ async fn the_gap_frame_carries_the_host_stamp_and_no_missed_count() {
     use tokio_stream::StreamExt;
     let exec = exec();
     let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
-    let put = Request::builder().method("PUT").uri("/v1/gap311/t").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"k":"v"}"#)).unwrap();
+    let put = Request::builder()
+        .method("PUT")
+        .uri("/act/gap311/t")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"k":"v"}"#))
+        .unwrap();
     assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::CREATED);
-    let req = Request::builder().method("GET").uri("/v1/gap311/t").header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri("/act/gap311/t")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
     let resp = crate::grants::test_router(&st).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let mut body = resp.into_body().into_data_stream();
@@ -170,10 +202,18 @@ async fn the_gap_frame_carries_the_host_stamp_and_no_missed_count() {
             _ => break,
         }
     }
-    assert!(text.contains("after-gap"), "the stream is live and drained past the flood: {}", &text[..text.len().min(400)]);
-    let gap = text.split("\n\n").find(|f| f.contains("event: gap")).unwrap_or_else(|| panic!("no gap frame: {}", &text[..text.len().min(400)]));
+    assert!(
+        text.contains("after-gap"),
+        "the stream is live and drained past the flood: {}",
+        &text[..text.len().min(400)]
+    );
+    let gap = text
+        .split("\n\n")
+        .find(|f| f.contains("event: gap"))
+        .unwrap_or_else(|| panic!("no gap frame: {}", &text[..text.len().min(400)]));
     let data = gap.lines().find_map(|l| l.strip_prefix("data:")).map(str::trim).unwrap();
-    let v: Value = serde_json::from_str(data).unwrap_or_else(|e| panic!("gap data is not a JSON object ({e}): {data:?}"));
+    let v: Value =
+        serde_json::from_str(data).unwrap_or_else(|e| panic!("gap data is not a JSON object ({e}): {data:?}"));
     assert_eq!(v["$publisher"], json!({"kind":"host"}), "{data}");
     assert!(v.get("missed").is_none(), "a lag gap names no count: {data}");
 }
@@ -202,6 +242,7 @@ fn event_object_validation_streams_and_accepts_any_valid_json_values() {
 fn native_publish_refuses_event_data_over_the_byte_cap() {
     let exec = exec();
     register_publisher(&exec, "pubn/{id}:go");
+    store_topic(&exec, "pubn/big");
     let under = format!(r#"{{"p":"{}"}}"#, "u".repeat(60 * 1024));
     let over = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
     // Control: just under the cap is accepted, so the refusal below is the cap and not a dead harness.
@@ -218,6 +259,7 @@ fn native_publish_refuses_event_data_over_the_byte_cap() {
 fn a_verbs_publish_is_captured_marked_as_the_verbs() {
     let exec = exec();
     register_publisher(&exec, "pubn/{id}:go");
+    store_topic(&exec, "pubn/cap");
     exec.event_bus().start_capture();
     assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/cap", "say", "{}"), "");
     let captured = exec.event_bus().drain_captured();
@@ -232,6 +274,7 @@ fn native_publish_refuses_a_topic_over_the_length_cap() {
     register_publisher(&exec, "pubn/{id}:go");
     let at_cap = format!("pubn/{}", "t".repeat(1024 - "pubn/".len()));
     let over = format!("{at_cap}t");
+    store_topic(&exec, &at_cap);
     assert_eq!(native_publish(&exec, "pubn/1:go", &at_cap, "ok", "{}"), "", "a 1024-byte topic is accepted");
     assert_eq!(native_publish(&exec, "pubn/1:go", &over, "no", "{}"), "invalid-input");
     let (replay, _rx) = exec.event_bus().subscribe(&over, 0);
@@ -242,6 +285,7 @@ fn native_publish_refuses_a_topic_over_the_length_cap() {
 #[test]
 fn native_publish_refuses_once_the_invocation_total_is_crossed() {
     let exec = exec();
+    store_topic(&exec, "pubn/inv");
     let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
         let a: Value = serde_json::from_slice(ctx.input()).expect("json input");
         let data = format!(r#"{{"p":"{}"}}"#, "i".repeat(60 * 1024));
@@ -259,7 +303,12 @@ fn native_publish_refuses_once_the_invocation_total_is_crossed() {
     exec.register_native_verb("pubn/{id}:many", spec, handler);
     let run = |k: u32| -> String {
         let out = exec
-            .invoke("pubn/1:many", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), json!({ "k": k }).to_string().into_bytes())
+            .invoke(
+                "pubn/1:many",
+                Some(VerbKind::Action),
+                &crate::auth::Principal::anonymous(),
+                json!({ "k": k }).to_string().into_bytes(),
+            )
             .expect("the native verb itself runs");
         String::from_utf8(out).unwrap()
     };
@@ -309,16 +358,30 @@ impl crate::events::EventTransport for HeadDown {
 async fn a_stream_is_refused_when_the_head_read_fails() {
     let exec = exec();
     let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
-    let put = Request::builder().method("PUT").uri("/v1/head503/t").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"k":"v"}"#)).unwrap();
+    let put = Request::builder()
+        .method("PUT")
+        .uri("/act/head503/t")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"k":"v"}"#))
+        .unwrap();
     assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::CREATED);
     let open = |st: &Arc<crate::AppState>, uri: &str| {
-        let req = Request::builder().method("GET").uri(uri.to_string()).header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri.to_string())
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .unwrap();
         crate::grants::test_router(st).oneshot(req)
     };
-    assert_eq!(open(&st, "/v1/head503/t").await.unwrap().status(), StatusCode::OK, "control: a readable head opens the stream");
+    assert_eq!(
+        open(&st, "/act/head503/t").await.unwrap().status(),
+        StatusCode::OK,
+        "control: a readable head opens the stream"
+    );
     let down = Arc::new(HeadDown { good: Default::default() });
     st.event_bus.set_transport(down.clone());
-    for (uri, good) in [("/v1/head503/t", 0), ("/v1/head503/t?scope=subtree", 1)] {
+    for (uri, good) in [("/act/head503/t", 0), ("/act/head503/t?scope=subtree", 1)] {
         down.good.store(good, std::sync::atomic::Ordering::SeqCst);
         let resp = open(&st, uri).await.unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");

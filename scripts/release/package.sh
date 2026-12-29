@@ -9,6 +9,10 @@
 # restact-<T>.txt, restact-conformance-<T>.txt, restactd-runners.txt) is packed as THIRD-PARTY-LICENSES.txt
 # beside LICENSE. A missing flag, file or an empty file fails the run, and so does a --docs without LICENSE.
 # The binary products also take README.md and CHANGELOG.md from --docs; the runners tarball only LICENSE.
+# --docs DIR also holds sdk/js/restact.d.ts, sdk/js/restact-web.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi (the repository root in a
+# release): the editor type stubs for the script tiers. restactd and restactd-full carry them at share/restactd/types/{js,python}/,
+# restact at share/restact/types/{js,python}/ (0644); restact-conformance and restactd-runners carry none. A missing or empty
+# stub fails a product that ships them.
 # The archive is byte-identical for identical inputs: sorted entries, owner 0/0, one mtime, fixed
 # modes, a gzip header with no name or time. It is packed with Python's tarfile (run as `python3 -I`),
 # so it needs neither GNU tar nor sha256sum and runs on macOS. A missing input fails the run and
@@ -91,7 +95,7 @@ if product == "restactd-runners":
     for f in names + ["SHA256SUMS"]:
         files["share/restactd/runners/wasm-runner/" + f] = (os.path.join(wr, f), 0o644)
 if product == "restact-conformance":
-    for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "http_probe.wasm", "counter.js"):
+    for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "http_probe.wasm", "http_probe_query.wasm", "obj_probe_wscope_sdk.wasm", "obj_probe_sdk.wasm", "bytes_sdk.wasm", "counter.js"):
         files["share/restact-conformance/fixtures/" + f] = (need(os.path.join(fixtures, f), "fixture " + f), 0o644)
 if product != "restactd-runners":
     for f in ("README.md", "CHANGELOG.md"):
@@ -102,6 +106,12 @@ if product != "restactd-runners":
 files["LICENSE"] = (need(os.path.join(docs, "LICENSE"), "doc LICENSE"), 0o644)
 nname = "restactd-runners.txt" if product == "restactd-runners" else f"{product}-{target}.txt"
 files["THIRD-PARTY-LICENSES.txt"] = (need(os.path.join(notices, nname), "THIRD-PARTY-LICENSES source (--notices) " + nname), 0o644)
+TYPES = {"restactd": "share/restactd/types", "restactd-full": "share/restactd/types", "restact": "share/restact/types"}
+if product in TYPES:
+    for src, dst in (("sdk/js/restact.d.ts", "js/restact.d.ts"), ("sdk/js/restact-web.d.ts", "js/restact-web.d.ts"),
+                     ("sdk/python/restact.pyi", "python/restact.pyi"),
+                     ("sdk/python/__builtins__.pyi", "python/__builtins__.pyi")):
+        files[TYPES[product] + "/" + dst] = (need(os.path.join(docs, src), "editor type stub " + src), 0o644)
 dirs = {name}
 for rel in files:
     parts = rel.split("/")[:-1]

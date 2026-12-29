@@ -14,6 +14,7 @@ mod healthcheck;
 mod identity_key;
 mod reown;
 mod restore;
+mod subject;
 mod token;
 
 /// The build line printed by `--version` and as the first stdout line of a serving host.
@@ -130,6 +131,11 @@ enum Cmd {
         #[arg(long)]
         no_secrets: bool,
     },
+    /// Refuse a subject on this host, allow it again, or list who is refused
+    Subject {
+        #[command(subcommand)]
+        command: SubjectCmd,
+    },
     /// Audits
     Audit {
         #[command(subcommand)]
@@ -145,6 +151,33 @@ enum Cmd {
         #[command(subcommand)]
         command: TokenCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum SubjectCmd {
+    /// Refuse a subject, whatever credential or stored grant names it
+    ///
+    /// Stores the name with the time and an optional note, and prints how many schedules, subscriptions, lifecycle
+    /// hooks and runs_as=owner verbs it owns. Each server applies the change when it next reads the list. It needs
+    /// the store and no running server: it reads RESTACT_DATA_DIR or RESTACT_DATABASE_URL as the server does, and on
+    /// a filesystem store runs as the system user that owns the store. Exit codes, for every subject command: 0 done;
+    /// 1 the store or database failed, or the list is damaged; 2 a bad name, a full list, an in-memory host, a
+    /// directory that is not a store root, a database without the table, or another system user; 6 busy, another
+    /// `restactd subject` command held the list.
+    Refuse {
+        /// The subject, compared byte by byte; write `--` before one that starts with `-`
+        name: String,
+        /// One line of at most 500 characters; replaces the stored note
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        note: Option<String>,
+    },
+    /// Take a subject off the list
+    Allow {
+        /// The subject, as it was refused
+        name: String,
+    },
+    /// Print one line per refused subject: the name, the time and the note, tab-separated
+    List,
 }
 
 #[derive(Subcommand)]
@@ -327,7 +360,9 @@ fn identity_key_exit(code: u8, msg: &str) -> std::process::ExitCode {
 fn run_identity_key_create(replace: bool) -> std::process::ExitCode {
     let (code, msg) = match identity_key::run(replace) {
         Ok(identity_key::Done::Created) => (0, "created the identity key".to_string()),
-        Ok(identity_key::Done::Replaced) => (0, "replaced the identity key; every identifier verbs have stored has changed".to_string()),
+        Ok(identity_key::Done::Replaced) => {
+            (0, "replaced the identity key; every identifier verbs have stored has changed".to_string())
+        }
         Ok(identity_key::Done::Present) => (3, "an identity key is already present; nothing changed".to_string()),
         Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
     };
@@ -377,8 +412,8 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 
 /// Parse argv, then serve with the stock extension set. Help and version print on stdout and
 /// exit 0; a usage error prints on stderr and exits 2. Nothing is read or started before the
-/// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore`, `reown` and `audit` subcommands run to completion without starting
-/// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
+/// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore`, `reown`, `subject` and `audit` subcommands run to completion without starting
+/// a server or starting its telemetry; the ones that open a store log to stderr only. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
 #[doc(hidden)]
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
@@ -389,18 +424,33 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
         }),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
         Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {
+            reown::install_record_log();
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))
         }
-        Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => Ok(run_restore(restore::Args { from }, json)),
+        Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => {
+            reown::install_record_log();
+            Ok(run_restore(restore::Args { from }, json))
+        }
         Ok(Cli { command: Some(Cmd::Reown { from, to, path, subtree, dry_run, yes, json, no_secrets }), .. }) => {
             Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json, no_secrets }))
         }
-        Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
-        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => Ok(run_identity_key_create(replace)),
-        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => Ok(run_identity_key_mode(mode)),
-        Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
-            Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))
+        Ok(Cli { command: Some(Cmd::Subject { command }), .. }) => {
+            reown::install_record_log();
+            Ok(subject::run(command))
         }
+        Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => {
+            reown::install_record_log();
+            Ok(run_identity_key_create(replace))
+        }
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => {
+            reown::install_record_log();
+            Ok(run_identity_key_mode(mode))
+        }
+        Ok(Cli {
+            command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }),
+            ..
+        }) => Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json)),
         Err(e) => {
             if e.use_stderr() {
                 eprint!("{}", e.render());

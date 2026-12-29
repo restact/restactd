@@ -1,0 +1,12 @@
+# The playground's directory is served whole by `make playground`, so only the bundle's own files may live here
+# (scripts/check-playground-bundle.sh). Anything else a tool drops in it stays out of git.
+*
+!.gitignore
+!index.html
+!play.js
+!style.css
+!play.test.mjs
+!README.md
+!examples/
+!examples/*.js
+!examples/*.py

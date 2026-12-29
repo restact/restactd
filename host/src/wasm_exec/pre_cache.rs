@@ -355,8 +355,12 @@ impl<V> PreCache<V> {
 
     /// Remove `lang` from every pin except `keep`'s; a sha left with no language is dropped with a ghost.
     pub fn unpin_lang(&mut self, lang: &str, keep: Option<&str>) -> Vec<Arc<V>> {
-        let shas: Vec<String> =
-            self.pinned.iter().filter(|(s, p)| p.langs.contains(lang) && Some(s.as_str()) != keep).map(|(s, _)| s.clone()).collect();
+        let shas: Vec<String> = self
+            .pinned
+            .iter()
+            .filter(|(s, p)| p.langs.contains(lang) && Some(s.as_str()) != keep)
+            .map(|(s, _)| s.clone())
+            .collect();
         let mut released = Vec::new();
         for sha in shas {
             released.extend(self.unpin(&sha, lang));
@@ -525,7 +529,9 @@ impl<V> PreCache<V> {
             if self.ghosts.len() >= GHOST_CAP {
                 self.saturated = true;
                 self.warnings += 1;
-                tracing::warn!("loaded-component cache saturated its ghost list; misses are treated as reloads until reset");
+                tracing::warn!(
+                    "loaded-component cache saturated its ghost list; misses are treated as reloads until reset"
+                );
             } else {
                 self.ghosts.insert(sha.to_string());
             }

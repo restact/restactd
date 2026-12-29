@@ -24,7 +24,9 @@ oracle), rendered with the same `operation_json` shape as the item route, **olde
 `{"schedules":[…]}`/`{"subscriptions":[…]}` listing shape of ADR-0045.
 
 Auth matches the item route: a malformed bearer token is 401; an anonymous caller is a valid
-principal that simply owns nothing (an empty list on an auth-configured host). (2026-11-04: on an auth-configured host an anonymous caller owns no operations at all: its `Prefer: respond-async` is ignored and the action runs synchronously, `GET /operations/{id}` is `404` and `DELETE /operations/{id}` is `401`, none consulting the store.)
+principal that owns no operations at all on an auth-configured host: the list is empty, its
+`Prefer: respond-async` is ignored and the action runs synchronously, `GET /operations/{id}` is `404` and
+`DELETE /operations/{id}` is `401`, none consulting the store.
 
 **No pagination, deliberately.** The table is bounded (`MAX_OPERATIONS` = 1024, evicting from the largest holder, so
 it cannot grow without bound) and owner-filtered, so a full listing is at most a few hundred small rows; AIP-158 page

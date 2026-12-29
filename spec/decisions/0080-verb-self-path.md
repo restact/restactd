@@ -3,7 +3,7 @@ status: accepted
 summary: >-
   The object capability gains path(), returning the CONCRETE path of the bound object (never the
   deployed {id} route pattern), or none for an unbound verb or one without the object grant;
-  advertised as feature object-self-path. Per-frame under composition; the Python runner lags.
+  advertised as feature object-self-path. Per-frame under composition.
 ---
 # ADR-0080 — A verb self-path (`object.path`, feature `object-self-path`)
 
@@ -71,7 +71,7 @@ already-compiled components keep linking, because the new function is opt-in by 
 Three properties the ADR is explicit about:
 
 - **Concrete, never the pattern.** A verb deployed at `ws/{id}/pages/{id}:render` and invoked as
-  `GET /v1/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`. This is the whole point; a binding that
+  `GET /act/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`. This is the whole point; a binding that
   returned the definition pattern would answer a question nobody asked.
 - **A pure read granting no authority.** The caller named this exact path in the request URL to
   reach the verb at all, so returning it discloses nothing the caller did not already supply. It is
@@ -93,7 +93,7 @@ Exactly two cases return `none`:
   interface rather than the ambient `identity` interface, despite granting no authority of its own —
   it describes the object binding, and the object binding is what `object` is about.
 
-### 3. The corner cases, ruled
+### 3. The corner cases
 
 These are the cases a downstream consumer will hit; each is pinned by a test rather than left to
 fall out.
@@ -103,7 +103,7 @@ fall out.
 | `RESTACT_ISOLATION=process` | **Identical.** | The worker is handed the same concrete route and runs the same `invoke_core`. The value is derived from the route, and the route crosses the process boundary intact. |
 | `?runs_as=owner` ([ADR-0044](0044-runs-as-owner.md)) | **Unchanged by it.** | setuid rewrites the *principal*, not the object. Two different callers invoking the same object read the same path. |
 | **Composition** ([ADR-0043](0043-compose-call-patterns.md)) | **Per FRAME — the callee's own object, not the root frame's.** | Each frame carries its own `HostState` built from its own route. A composed-into verb must be able to address itself no matter who called it; inheriting the caller's path would make a verb's identity depend on its invoker. |
-| **Accessor dispatch** ([ADR-0031](0031-object-policy-inheritance-accessors.md)/[ADR-0037](0037-set-list-accessors.md)) | **Concrete.** `GET /v1/acc/x1` → `acc/x1`. | Dispatch builds the concrete route `acc/x1:get`. This is the case a caller-supplied input could never cover: nobody constructs that invocation, so before this ADR an accessor verb had *no* way to learn its own object. |
+| **Accessor dispatch** ([ADR-0031](0031-object-policy-inheritance-accessors.md)/[ADR-0037](0037-set-list-accessors.md)) | **Concrete.** `GET /act/acc/x1` → `acc/x1`. | Dispatch builds the concrete route `acc/x1:get`. A caller-supplied input cannot cover this case: nobody constructs that invocation, so an accessor verb has no other way to learn its own object. |
 | **Lifecycle hook** ([ADR-0035](0035-lifecycle-hooks-on-crud.md)/[ADR-0039](0039-lifecycle-hooks-and-events.md)) | **The MUTATED object**, not the hook's registration pattern. | `fire_hook` builds `<mutated object>:<hook>`. A hook's "me" is the object whose write triggered it — the only answer that lets an `onChange` hook publish to, or write back to, the thing that changed. |
 | **Schedule / subscription firing** ([ADR-0045](0045-schedules-and-subscriptions.md)) | Concrete, by the same mechanism. | Registrations invoke a stored concrete route through the same `Executor::invoke`. Not separately pinned: there is no distinct code path to diverge. |
 
@@ -127,9 +127,7 @@ fall out.
   `page.cursor` for the same reason, in the same runner.
 - **Rust guest SDK** — `restact_sdk::object::path() -> Option<String>`, matching the
   `get_bytes`/`set_at_if`/`query` wrapper convention.
-- **Python (monty) runner** — deliberately **lagged** (its `obj` bridge has no `path`, `query` or `set_at_if` yet), matching this repo's own precedent for
-  `get_bytes` (ADR-0053), `set_at_if` (ADR-0061) and `query` (ADR-0071). The py-runner `obj` bridge
-  can add `path` in a later increment with no protocol change.
+- **Python (monty) runner** — `obj.path()`, returning the string or `None`.
 
 ### 4. A new feature token `object-self-path`, advertised unconditionally
 
@@ -182,10 +180,49 @@ switch off that the `object` grant does not already gate per verb.
   permanently degraded. The fix is one accessor over a string the host already holds; the cost/benefit
   is not close.
 
-## Testing
+## get-at of the bound path layers this call's writes over a fresh read (restactd#1273)
 
-Tests are the source of truth: six HTTP tests in `host/src/tests/http_tests.rs` (`self_path_*`, each with
-a positive control where the result is `none`) and `scripts/self-path-test.sh` (`make
-self-path-test`, part of `make suites`) on both executor backends. There is no conformance case:
-exercising the binding requires deploying a verb, and the conformance suite cannot assume a
-scripting tier.
+`get-at` of the path `path()` answers a name this invocation wrote or removed (`set`, `set-at`, `set-subject`,
+`remove`, `remove-at` and `set-bytes` of the bound object) from its own buffer, through the read gate the bound `get` applies,
+so a caller who may not read the object gets from it what `get` gives. Every other name is a fresh read of the stored
+object, exactly as a `get-at` of any other path, so a compare-and-swap retry loop on `path()` re-reads what other
+writers, a composed child or this call's own `set-at-if` committed (ADR-0061: the comparand is what `get-at` returns).
+A name this call wrote keeps reading the buffered value, so a loop on self converges only for names this call has not
+written.
+
+The exception: when this call created the bound object and the store does not hold it yet, the bound `get`'s
+existence rule (restact#539) decides the instance names it did not write. An inherited member then reads as `get`
+reads it, the holder's value or the default once the call has written some name, while the stored object has none, so a
+swap on that member cannot match until the object is stored. A `shared` name is the definition's state, not the
+object's, and is always a fresh read. The path is compared literally, as `set-at` compares it to route a
+write of the bound object to `set`; any other path reads the store.
+
+## get and get-at see this call's earlier writes (restactd#2239)
+
+The bound `get` and `get-at` answer from the object as the call's own earlier writes leave it, committed or not
+(the Objects draft, "What a read sees").
+
+- A successful write of a property to another object (`set-at`, `set-subject-at`, `set-at-if`, `remove-at`) makes
+  the call forget every inherited value it remembered, so the next read resolves it again. A write can change who
+  may read a value as well as the value, since a `prop:` matcher names another member of the holder.
+- Where the call holds writes to other objects (`atomic-invocation`, an HTTP verb), `get` and `get-at` resolve an
+  inherited value with each buffered ancestor in place of its stored record, under the three holder checks of
+  [ADR-0112](0112-property-acl-only-narrows.md) A1. A pending create is owned by the principal.
+  `query`, `shape` and the `set-at-if` compare still read committed state.
+- A `set-at-if` on `path()` that succeeds becomes the bound object's value for `get`, and replaces an earlier
+  uncommitted `set` or `remove` of that name, which is not committed over it. This narrows the rule for `get-at` of the bound path:
+  a name the call wrote reads from the buffer only until such a swap. A failed swap changes nothing.
+  The first swap on an object the call loaded as absent loads the row it stored, owner included, so the rest of the
+  call treats the object as existing. The owner may be another principal, who created the object in the meantime.
+- Unchanged: a buffered `set` of the bound object is not seen by a `get-at` of one of its children that
+  inherits the name. The walk takes it from the stored record.
+
+A delete differs from a held `set`: a frame's `get` and `get-at` take no inherited value from an object that frame
+deleted, the bound object with a held `delete()` included, and a `delete-at` forgets remembered inherited values as a
+write does. An object created again at a path that `delete-at` removed counts as a holder. The `set-at-if` compare
+still reads committed state, so after a held `delete()` it compares a child against the deleted holder's value.
+
+- A composed call's writes are its own, not its caller's. A `get` keeps the inherited value the call loaded or first
+  read: one the running verb declares is loaded before it runs. This holds for a frame that runs as its caller,
+  up to the 32 MiB bound of ADR-0112.
+  `get-at` sees the stored one.

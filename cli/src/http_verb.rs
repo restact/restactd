@@ -1,5 +1,6 @@
 //! HTTP-shaped verbs (ADR-0161) in the client core: whose error an HTTP answer is, and the
-//! discovery lookup it needs. The command line and the bridge share it.
+//! discovery lookup it needs. Also which stored `produces` is taken for a script's default. The command
+//! line and the bridge share it.
 
 use crate::discovery::{DiscoveryDoc, VerbDescriptor, VerbKind};
 use crate::route::{route_matches_template, template_outranks};
@@ -10,11 +11,7 @@ const VERB_STATUSES: [u16; 7] = [400, 403, 404, 409, 410, 415, 422];
 /// Whether an error answer is the verb's own: its discovery entry carries `httpVerb`, the status is
 /// one a verb may answer at 400 or more, and the content type is one `httpVerb.produces` lists.
 /// Anything else may have come from the server or a proxy in front of it, so it is only "HTTP NNN".
-pub fn is_verbs_own_error(
-    verb: Option<&VerbDescriptor>,
-    status: u16,
-    content_type: Option<&str>,
-) -> bool {
+pub fn is_verbs_own_error(verb: Option<&VerbDescriptor>, status: u16, content_type: Option<&str>) -> bool {
     let Some(http) = verb.and_then(|v| v.http_verb.as_ref()) else {
         return false;
     };
@@ -38,10 +35,16 @@ pub fn redirect_admitted(verb: &VerbDescriptor, status: u16) -> bool {
     if h.redirects.as_deref().is_none_or(|r| r == "none") {
         return false;
     }
-    matches!(
-        (status, verb.kind),
-        (302, VerbKind::Function) | (303, VerbKind::Action)
-    )
+    matches!((status, verb.kind), (302, VerbKind::Function) | (303, VerbKind::Action))
+}
+
+/// Whether a stored verb's `produces` is taken for the script default when code in `new_language`
+/// replaces it. Discovery shows a script's default `application/json` like a declared one, so exactly
+/// that value counts, and only from a script to a script: a component's default type is another one.
+pub fn is_script_default_produces(verb: &serde_json::Value, new_language: &str) -> bool {
+    let script = |l: &str| matches!(l, "text/javascript" | "text/x-python");
+    let text = |k: &str| verb.get(k).and_then(serde_json::Value::as_str);
+    text("produces") == Some("application/json") && text("sourceMediaType").is_some_and(script) && script(new_language)
 }
 
 /// The media type before any `;` parameter, lowercased.
@@ -55,10 +58,7 @@ pub fn find_verb<'a>(doc: &'a DiscoveryDoc, route: &str) -> Option<&'a VerbDescr
 }
 
 /// [`find_verb`] over any listing of `(route text, value)` pairs.
-pub fn find_in<'a, T>(
-    entries: impl IntoIterator<Item = (&'a str, T)>,
-    route: &str,
-) -> Option<T> {
+pub fn find_in<'a, T>(entries: impl IntoIterator<Item = (&'a str, T)>, route: &str) -> Option<T> {
     let mut best: Option<(&str, T)> = None;
     for (text, value) in entries {
         if text == route {

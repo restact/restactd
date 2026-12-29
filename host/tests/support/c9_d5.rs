@@ -4,7 +4,7 @@
 //!
 //! **Label-key names are fixed HERE** (test-engineer decision, for the
 //! orchestrator to confirm): D5 names each label by concept ("verb route
-//! pattern", "topic class", "reason") and D4, amended per plan §6-5, admits
+//! pattern", "topic class", "reason") and D4 admits
 //! them. Where D4 already mints a key (`restact.verb.route`,
 //! `restact.caller.kind`, `restact.store.op`, …) that key is used verbatim;
 //! the §6-5 keys D4 did not yet spell are named `restact.<area>.<concept>`:
@@ -42,20 +42,11 @@ pub struct Row {
 pub const ROUTE: &str = "restact.verb.route";
 pub const OVERFLOW: &str = "otel.metric.overflow";
 
-pub const INVOKE_DURATION_KEYS: &[&str] = &[
-    "restact.verb.route",
-    "restact.verb.kind",
-    "restact.verb.tier",
-    "restact.invoke.outcome",
-    "restact.caller.kind",
-];
+pub const INVOKE_DURATION_KEYS: &[&str] =
+    &["restact.verb.route", "restact.verb.kind", "restact.verb.tier", "restact.invoke.outcome", "restact.caller.kind"];
 pub const INVOKE_FUEL_KEYS: &[&str] = &["restact.verb.route", "restact.verb.kind"];
-pub const LIFECYCLE_KEYS: &[&str] = &[
-    "restact.verb.lifecycle.op",
-    "restact.verb.lifecycle.outcome",
-    "restact.caller.kind",
-    "restact.verb.route",
-];
+pub const LIFECYCLE_KEYS: &[&str] =
+    &["restact.verb.lifecycle.op", "restact.verb.lifecycle.outcome", "restact.caller.kind", "restact.verb.route"];
 
 /// The three instruments the route view names (D5), with their
 /// allowed-attribute lists.
@@ -83,7 +74,12 @@ pub const D5: &[Row] = &[
         keys: &["http.request.method", "url.scheme"],
         required: &["http.request.method"],
     },
-    Row { name: "restact.invoke.duration", d5_type: "histogram", keys: INVOKE_DURATION_KEYS, required: INVOKE_DURATION_KEYS },
+    Row {
+        name: "restact.invoke.duration",
+        d5_type: "histogram",
+        keys: INVOKE_DURATION_KEYS,
+        required: INVOKE_DURATION_KEYS,
+    },
     Row { name: "restact.invoke.fuel", d5_type: "histogram", keys: INVOKE_FUEL_KEYS, required: INVOKE_FUEL_KEYS },
     Row {
         name: "restact.invoke.inflight",

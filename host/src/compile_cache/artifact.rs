@@ -7,14 +7,16 @@
 //! reloads share the scheduler's ring item instead, so askers of one sha share a compile either way.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use restact_cwasm::CacheKey;
-use sha2::{Digest, Sha256};
 
-use super::lazy::{Flights, Lead, LazyCompiler, LazyFailure, Reloaded, Role, Shared};
+use super::lazy::{
+    verified, Flights, LazyCompiler, LazyFailure, Lead, Prepared, ReadFault, Reloaded, Role, Shared, Unbuilt,
+};
 use super::{read_entry, CompileCache, ENTRY_OVERHEAD};
 use crate::compile_child::Class;
 use crate::sync::LockExt;
@@ -111,13 +113,33 @@ fn crash_failure() -> LazyFailure {
     LazyFailure { class: f.class, detail: f.detail, retry_after: 0, charge: false }
 }
 
+/// What a worker is told of a stored component over the upload cap; it names no principal or sha.
+const OVERSIZED_BLOB_DETAIL: &str = "the stored component is larger than this host accepts";
+
+/// The answer to an ask whose component could not be read. Only an oversize blob is told apart: the worker maps
+/// `Missing` like the in-process `Trap` for an unreadable blob.
+fn unread(fault: &ReadFault) -> Answer {
+    match fault {
+        Some(e) if crate::store::blob_oversize_len(e).is_some() => Answer::Failed(LazyFailure {
+            class: Class::Refused,
+            detail: OVERSIZED_BLOB_DETAIL.to_string(),
+            retry_after: 0,
+            charge: false,
+        }),
+        _ => Answer::Missing,
+    }
+}
+
 impl ArtifactServer {
     /// Draws K_b from the OS; `Err` when no random bytes can be had, which the boot must refuse on.
     pub(crate) fn try_new(lazy: LazyCompiler) -> Result<Self, String> {
         let mut raw = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut raw[..]).map_err(|e| format!("random source: {e}"))?;
         let boot = CacheKey::from_bytes(&raw[..]).map_err(|e| e.to_string())?;
-        Ok(Self { lazy, boot, flights: Arc::default(),
+        Ok(Self {
+            lazy,
+            boot,
+            flights: Arc::default(),
             memo: Mutex::new(HashMap::new()),
             counters: Counters::default(),
             warned_no_cache: AtomicBool::new(false),
@@ -161,14 +183,15 @@ impl ArtifactServer {
     }
 
     /// Serve `sha`. Blocking: run it on a blocking thread. `ring_key` is the parent's own principal's ring key
-    /// (never derived from the ask); `load_blob` reads the component through the store and runs only on a miss.
+    /// (never derived from the ask); `load_blob` reads the component through the store and runs only on a miss: for a
+    /// first use before the compile and again after a wait for its slot, for a reload once, by the ask that runs it.
     pub(crate) fn answer(
         &self,
         sha: &str,
         class: AskClass,
         ring_key: &str,
         deadline: Option<Instant>,
-        load_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
+        load_blob: &dyn Fn(&str) -> io::Result<Option<Vec<u8>>>,
     ) -> Answer {
         // Without a cache there is no K to re-tag from.
         let Some(cache) = self.lazy.cache.as_deref() else {
@@ -180,6 +203,7 @@ impl ArtifactServer {
         // A malformed sha names no component.
         let Some(digest) = parse_digest(sha) else { return Answer::Missing };
         let pinned = cache.is_pinned(sha);
+        let give_up = self.lazy.sched.give_up(deadline);
         let mut again = 0;
         let answer = loop {
             if let Some(e) = self.memo_get(sha) {
@@ -188,8 +212,9 @@ impl ArtifactServer {
             if let Some(e) = self.cached(cache, sha, &digest) {
                 break Answer::Entry(e.into());
             }
-            match self.flights.join(sha, deadline) {
+            match self.flights.join(sha, deadline, Some(give_up)) {
                 Role::TimedOut => break Answer::Failed(deadline_failure()),
+                Role::Busy => break Answer::Failed(LazyFailure::busy()),
                 Role::Follower(Some(Shared::Failed(f))) => break Answer::Failed(f),
                 // Built: the leader stored it, so the next pass usually hits (the store can be skipped), and one that
                 // does not is a re-ask.
@@ -203,19 +228,23 @@ impl ArtifactServer {
                 Role::Follower(_) => {}
                 Role::Leader(lead) => {
                     let mut lead = Some(lead);
-                    let (answer, shared) = match self.lead(&mut lead, cache, sha, &digest, class, ring_key, deadline, load_blob) {
-                        Led::Done(a, s) => (a, s),
-                        // The entry another run built is gone again: ask again while there is time.
-                        Led::Again if deadline.is_some_and(|d| d <= Instant::now()) => (Answer::Failed(deadline_failure()), None),
-                        Led::Again => {
-                            drop(lead);
-                            again += 1;
-                            if again > AGAIN_MAX {
-                                break Answer::Failed(LazyFailure::busy());
+                    let by = (deadline, give_up);
+                    let (answer, shared) =
+                        match self.lead(&mut lead, cache, sha, &digest, class, ring_key, by, load_blob) {
+                            Led::Done(a, s) => (a, s),
+                            // The entry another run built is gone again: ask again while there is time.
+                            Led::Again if deadline.is_some_and(|d| d <= Instant::now()) => {
+                                (Answer::Failed(deadline_failure()), None)
                             }
-                            continue;
-                        }
-                    };
+                            Led::Again => {
+                                drop(lead);
+                                again += 1;
+                                if again > AGAIN_MAX {
+                                    break Answer::Failed(LazyFailure::busy());
+                                }
+                                continue;
+                            }
+                        };
                     if let Some(l) = lead {
                         l.finish(shared);
                     }
@@ -286,8 +315,8 @@ impl ArtifactServer {
         digest: &[u8; 32],
         class: AskClass,
         ring_key: &str,
-        deadline: Option<Instant>,
-        load_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
+        (deadline, give_up): (Option<Instant>, Instant),
+        load_blob: &dyn Fn(&str) -> io::Result<Option<Vec<u8>>>,
     ) -> Led {
         // A flight that ended between this caller's miss and its election has stored the entry.
         if let Some(e) = self.cached(cache, sha, digest) {
@@ -296,25 +325,40 @@ impl ArtifactServer {
         if let Some(f) = self.lazy.remembered(digest) {
             return Led::Done(Answer::Failed(f.clone()), Shared::of_failure(&f));
         }
-        let Some(bytes) = load_blob(sha).filter(|b| Sha256::digest(b).as_slice() == digest) else {
-            return Led::Done(Answer::Missing, None);
-        };
-        bump(&self.counters.compiles);
         let (built, run) = match class {
-            AskClass::First => match self.lazy.compile(&bytes, deadline) {
-                Ok(b) => (Reloaded::Built(Box::new(b)), None),
-                Err(f) => (Reloaded::Failed(f), None),
-            },
+            AskClass::First => {
+                let bytes = match verified(load_blob(sha), digest) {
+                    Ok(b) => b,
+                    Err(fault) => return Led::Done(unread(&fault), None),
+                };
+                bump(&self.counters.compiles);
+                // `compile_first` checks these against the digest itself.
+                let reread = || load_blob(sha).map_err(|e| Some(Arc::new(e)))?.ok_or(None);
+                match self.lazy.compile_first(bytes, deadline, give_up, lead.as_ref(), reread) {
+                    Ok(b) => (Reloaded::Built(Box::new(b)), None),
+                    Err(Unbuilt::Failed(f)) => (Reloaded::Failed(f), None),
+                    Err(Unbuilt::Gone(fault)) => return Led::Done(unread(&fault.flatten()), None),
+                }
+            }
             AskClass::Reload => {
                 if let Some(l) = lead.take() {
                     l.finish(None);
                 }
-                self.lazy.compile_reload(&bytes, deadline, sha, ring_key, &|| self.tagged(cache, sha, digest).is_some())
+                bump(&self.counters.compiles);
+                match self.lazy.open_reload(digest, deadline) {
+                    Ok(Prepared::Opened(b)) => (Reloaded::Built(Box::new(b)), None),
+                    Err(f) => (Reloaded::Failed(f), None),
+                    Ok(Prepared::Compile(probe)) => {
+                        let cached = || self.tagged(cache, sha, digest).is_some();
+                        self.lazy.compile_reload(probe, deadline, ring_key, &cached, &|| load_blob(sha))
+                    }
+                }
             }
         };
         let (answer, shared) = match built {
             Reloaded::Failed(f) => (Answer::Failed(f.clone()), Shared::of_failure(&f)),
             Reloaded::Shared(Shared::Failed(f)) => (Answer::Failed(f), None),
+            Reloaded::Shared(Shared::Unread(fault)) => (unread(&fault), Some(Shared::Unread(fault))),
             Reloaded::Shared(_) => match self.cached(cache, sha, digest) {
                 Some(e) => (Answer::Entry(e.into()), Some(Shared::Built)),
                 None => return Self::again(run),

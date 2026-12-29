@@ -62,10 +62,7 @@ pub(crate) fn render(hosts: &[(&str, Option<&[String]>)]) -> String {
         JsStatus::Confirmed(js_hosts) => {
             out.push_str("\n\n");
             if hosts.len() > 1 {
-                out.push_str(&format!(
-                    "_(JavaScript verbs are confirmed available on: {}.)_\n\n",
-                    js_hosts.join(", ")
-                ));
+                out.push_str(&format!("_(JavaScript verbs are confirmed available on: {}.)_\n\n", js_hosts.join(", ")));
             }
             out.push_str(JS);
         }
@@ -111,9 +108,7 @@ enum JsStatus {
 fn js_status(hosts: &[(&str, Option<&[String]>)]) -> JsStatus {
     let js_hosts: Vec<String> = hosts
         .iter()
-        .filter(|(_, langs)| {
-            langs.is_some_and(|list| list.iter().any(|lang| lang == "text/javascript"))
-        })
+        .filter(|(_, langs)| langs.is_some_and(|list| list.iter().any(|lang| lang == "text/javascript")))
         .map(|(name, _)| (*name).to_string())
         .collect();
     if !js_hosts.is_empty() {
@@ -124,12 +119,7 @@ fn js_status(hosts: &[(&str, Option<&[String]>)]) -> JsStatus {
         return JsStatus::UnknownEverywhere;
     }
 
-    let mut accepted: Vec<String> = hosts
-        .iter()
-        .filter_map(|(_, langs)| *langs)
-        .flatten()
-        .cloned()
-        .collect();
+    let mut accepted: Vec<String> = hosts.iter().filter_map(|(_, langs)| *langs).flatten().cloned().collect();
     accepted.sort();
     accepted.dedup();
     JsStatus::NotConfirmed(accepted)

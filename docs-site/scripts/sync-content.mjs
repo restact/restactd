@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { REPO_URL, REPO_BRANCH } from '../site.config.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../..');
@@ -193,10 +194,21 @@ const m1 = (m) => m[1][0];
 
 const SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
-export function rewriteLinks(md, { srcPath, pages, repoUrl, base = '', root }) {
+// A tag or branch name for source links: unset or empty is the default branch; anything else must look like a
+// git ref so a value from the environment can never alter the URL it is put into.
+export function checkRef(ref) {
+  if (ref === undefined || ref === null || ref === '') return REPO_BRANCH;
+  // Each "/"-separated segment starts with a letter, digit or _, so no empty, ".", ".." or option-like segment gets in.
+  if (typeof ref !== 'string' || !ref.split('/').every((seg) => /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(seg)) || ref.includes('..')) {
+    throw new Error(`implausible ref ${JSON.stringify(ref)}: want a tag or branch name (letters, digits, . _ - and / between non-empty parts)`);
+  }
+  return ref;
+}
+
+export function rewriteLinks(md, { srcPath, pages, repoUrl, base = '', root, ref }) {
+  const gitRef = checkRef(ref);
   const dir = path.posix.dirname(srcPath);
   const byPageSrc = new Map(pages.map((p) => [p.src, p]));
-  const repo = repoUrl.replace(/\/+$/, '');
   const rewrite = (target) => {
     if (!target || SCHEME.test(target) || target.startsWith('#') || target.startsWith('/')) return target;
     const hashAt = target.indexOf('#');
@@ -210,7 +222,7 @@ export function rewriteLinks(md, { srcPath, pages, repoUrl, base = '', root }) {
     if (resolved.startsWith('..') || !fs.existsSync(disk)) {
       throw new Error(`${srcPath}: link target not found: ${target}`);
     }
-    return `${repo}/${fs.statSync(disk).isDirectory() ? 'tree' : 'blob'}/main/${resolved}${anchor}`;
+    return `${repoUrl}/${fs.statSync(disk).isDirectory() ? 'tree' : 'blob'}/${gitRef}/${resolved}${anchor}`;
   };
   return mapLines(md, (line, inFence) => {
     if (inFence) return undefined;
@@ -254,39 +266,16 @@ export function rewriteImages(md, { srcPath, base = '', root }) {
   return { md: out, assets: [...assets].sort() };
 }
 
-/* One light per view. Structurizr styles the restactd boundary subgraph with the same Focus tag as
-   the host, so a component view would carry two lit outlines. A boundary named
-   "restactd" loses its stroke and colour here; the host (or the system node, in SystemContext,
-   which is not a subgraph) stays the one lit element. */
-export function oneLight(mmd) {
-  return mmd.replace(
-    /^(\s*subgraph \w+ \["restactd"\]\n\s*style \w+ fill:#[0-9a-fA-F]{6}),stroke:#[0-9a-fA-F]{6},color:#[0-9a-fA-F]{6}$/gm,
-    '$1',
-  );
-}
-/* The Containers view without its restactd boundary box. Mermaid lays the nodes outside a boundary
-   out badly: the five external systems stack in one column, one rank each, and the host's Uses edges
-   run behind the boxes in between. With no boundary they share a rank and every edge is clear. Each
-   container's type line says Container, and the view title names the system.
-   Structurizr's own switch for this (structurizr.softwareSystemBoundaries) is not honoured by its
-   Mermaid exporter, so the box is removed from the exported text: the subgraph opener, its style line
-   and its closing `end` (the boundary holds no nested subgraph). */
-export function dropSystemBoundary(mmd) {
-  const lines = mmd.split('\n');
-  const open = lines.findIndex((l) => /^\s*subgraph \w+ \["restactd"\]$/.test(l));
-  if (open === -1) return mmd;
-  const close = lines.findIndex((l, i) => i > open && /^\s*end$/.test(l));
-  if (close === -1) throw new Error('dropSystemBoundary: the restactd boundary has no closing end');
-  if (lines.slice(open + 1, close).some((l) => /^\s*subgraph /.test(l))) throw new Error('dropSystemBoundary: nested subgraph inside the restactd boundary');
-  const id = /subgraph (\w+)/.exec(lines[open])[1];
-  return lines
-    .filter((l, i) => i !== open && i !== close && !(i > open && i < close && new RegExp(`^\\s*style ${id} `).test(l)))
-    .join('\n');
-}
+// LikeC4 exports are complete Mermaid diagrams. Both the gallery and individual
+// pages embed the same source, including the exporter's node styles and boundaries.
+const viewFile = (c4Dir, key) => path.join(c4Dir, `likec4-${key}.mmd`);
+const viewKeys = (c4Dir) => (fs.existsSync(c4Dir) ? fs.readdirSync(c4Dir) : [])
+  .map((file) => /^likec4-([\w-]+)\.mmd$/.exec(file)?.[1])
+  .filter(Boolean);
+
 const fence = (c4Dir, key) => {
-  const raw = fs.readFileSync(path.join(c4Dir, `structurizr-${key}.mmd`), 'utf8');
-  const mmd = key === 'Containers' ? dropSystemBoundary(raw) : raw;
-  return `\`\`\`mermaid\n${oneLight(mmd).replace(/\n+$/, '')}\n\`\`\``;
+  const source = fs.readFileSync(viewFile(c4Dir, key), 'utf8');
+  return `\`\`\`mermaid\n${source.replace(/\n+$/, '')}\n\`\`\``;
 };
 
 /** `<!-- c4:Key -->` embeds one view; `<!-- c4:Prefix* -->` embeds every view whose key starts with Prefix. */
@@ -297,14 +286,11 @@ export function embedC4(md, c4Dir, mode = 'fail') {
     return `> C4 view ${label} unavailable: run \`make c4-export\` to generate it.`;
   };
   return md.split('\n').map((line) => {
-    const m = /^<!-- c4:([A-Za-z0-9]+)(\*?) -->\s*$/.exec(line);
+    const m = /^<!-- c4:([\w-]+)(\*?) -->\s*$/.exec(line);
     if (!m) return line;
-    if (!m[2]) return fs.existsSync(path.join(c4Dir, `structurizr-${m[1]}.mmd`)) ? fence(c4Dir, m[1]) : missing(m[1]);
-    const keys = (fs.existsSync(c4Dir) ? fs.readdirSync(c4Dir) : [])
-      .map((f) => /^structurizr-(.+)\.mmd$/.exec(f)?.[1])
-      .filter((k) => k && k.startsWith(m[1]))
-      .sort(natural);
-    return keys.length ? keys.map((k) => `**${k}**\n\n${fence(c4Dir, k)}`).join('\n\n') : missing(`${m[1]}*`);
+    if (!m[2]) return fs.existsSync(viewFile(c4Dir, m[1])) ? fence(c4Dir, m[1]) : missing(m[1]);
+    const keys = viewKeys(c4Dir).filter((k) => k.startsWith(m[1])).sort(natural);
+    return keys.length ? keys.map((k, i) => `**Part ${i + 1} of ${keys.length}**\n\n${fence(c4Dir, k)}`).join('\n\n') : missing(`${m[1]}*`);
   }).join('\n');
 }
 
@@ -326,8 +312,11 @@ export function readManifest(file) {
   return m;
 }
 
-function frontmatter({ title, description }, entry) {
-  return `---\ntitle: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(description)}\nsidebar:\n  label: ${JSON.stringify(entry.label)}\n  order: ${Number(entry.order ?? 0)}\n---\n`;
+/* `editUrl` points the "Edit page" link at the source file, not the generated copy;
+   generated pages and stubs get `false`. */
+function frontmatter({ title, description }, entry, repoUrl, editable = true) {
+  const editUrl = editable ? JSON.stringify(`${repoUrl}/edit/${REPO_BRANCH}/${entry.src}`) : 'false';
+  return `---\ntitle: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(description)}\neditUrl: ${editUrl}\nsidebar:\n  label: ${JSON.stringify(entry.label)}\n  order: ${Number(entry.order ?? 0)}\n---\n`;
 }
 
 const VIEW_RANK = (k) => (k === 'SystemContext' ? 0 : k === 'Containers' ? 1 : k === 'HostComponents' ? 2 : k === 'BridgeComponents' || k === 'ClientCoreComponents' ? 4 : k === 'DockerDeployment' ? 5 : 3);
@@ -350,9 +339,7 @@ export function viewLabel(key, all) {
 }
 
 function allViewsBody(c4Dir, mode) {
-  const keys = fs.existsSync(c4Dir)
-    ? orderViews(fs.readdirSync(c4Dir).map((f) => /^structurizr-(.+)\.mmd$/.exec(f)?.[1]).filter(Boolean))
-    : [];
+  const keys = orderViews(viewKeys(c4Dir));
   if (!keys.length) {
     if (mode === 'fail') throw new Error(`no C4 views in ${c4Dir} (run make c4-export)`);
     return '> C4 views unavailable: run `make c4-export` to generate them.\n';
@@ -361,7 +348,9 @@ function allViewsBody(c4Dir, mode) {
   return intro + keys.map((k) => `## ${viewLabel(k, keys)}\n\n${embedC4(`<!-- c4:${k} -->`, c4Dir, mode)}\n`).join('\n');
 }
 
-export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-site/public'), c4Dir, c4Missing = 'fail', allowMissing = false, repoUrl, base = '' }) {
+export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-site/public'), c4Dir, c4Missing = 'fail', allowMissing = false, repoUrl = REPO_URL, base = '', ref }) {
+  repoUrl = repoUrl.replace(/\/+$/, '');
+  checkRef(ref);
   const errors = [];
   const slugs = new Map();
   for (const p of manifest) {
@@ -373,25 +362,25 @@ export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-si
   for (const entry of manifest) {
     try {
       if (entry.src === GENERATED_C4) {
-        const fm = frontmatter({ title: entry.label, description: 'Every generated C4 view of restactd.' }, entry);
+        const fm = frontmatter({ title: entry.label, description: 'Every generated C4 view of restactd.' }, entry, repoUrl, false);
         outputs.push([entry.slug, `${fm}${allViewsBody(c4Dir, c4Missing)}`]);
         continue;
       }
       const file = path.join(root, entry.src);
       if (!fs.existsSync(file)) {
         if (!allowMissing) throw new Error(`${entry.src}: source file not found`);
-        outputs.push([entry.slug, `${frontmatter({ title: entry.label, description: '' }, entry)}This page is a stub: ${entry.src} has not been written yet.\n`]);
+        outputs.push([entry.slug, `${frontmatter({ title: entry.label, description: '' }, entry, repoUrl, false)}This page is a stub: ${entry.src} has not been written yet.\n`]);
         continue;
       }
       let md = stripOmitted(fs.readFileSync(file, 'utf8'), entry.src);
       if (entry.stripRefs) md = stripRefs(md, entry.src);
       const { frontmatter: fmv, body } = toStarlight(md, entry.src);
       let b = convertAlerts(body);
-      b = rewriteLinks(b, { srcPath: entry.src, pages: manifest, repoUrl, base, root });
+      b = rewriteLinks(b, { srcPath: entry.src, pages: manifest, repoUrl, base, root, ref });
       const img = rewriteImages(b, { srcPath: entry.src, base, root });
       img.assets.forEach((a) => assets.add(a));
       b = embedC4(img.md, c4Dir, c4Missing);
-      outputs.push([entry.slug, `${frontmatter(fmv, entry)}${b.replace(/^\n+/, '')}`]);
+      outputs.push([entry.slug, `${frontmatter(fmv, entry, repoUrl)}${b.replace(/^\n+/, '')}`]);
     } catch (e) {
       errors.push(e.message);
     }
@@ -420,7 +409,7 @@ function main(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--allow-missing') opt.allowMissing = true;
-    else if (/^--(root|manifest|out|c4-dir|c4-missing|repo-url|base|public)$/.test(a)) opt[a.slice(2)] = argv[++i];
+    else if (/^--(root|manifest|out|c4-dir|c4-missing|repo-url|base|public|ref)$/.test(a)) opt[a.slice(2)] = argv[++i];
     else { console.error(`sync-content: unknown argument ${a}`); return 1; }
   }
   const root = path.resolve(opt.root ?? REPO_ROOT);
@@ -436,8 +425,9 @@ function main(argv) {
       c4Dir: path.resolve(opt['c4-dir'] ?? path.join(root, 'docs-site/build/c4')),
       c4Missing: mode,
       allowMissing: !!opt.allowMissing,
-      repoUrl: opt['repo-url'] ?? 'https://github.com/stackumi/restactd',
+      repoUrl: opt['repo-url'],
       base: (opt.base ?? process.env.DOCS_BASE ?? '').replace(/\/+$/, ''),
+      ref: opt.ref ?? process.env.DOCS_REF,
     });
     if (r.errors.length) {
       for (const e of r.errors) console.error(`sync-content: ${e}`);

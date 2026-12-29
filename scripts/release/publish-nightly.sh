@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Publish a nightly prerelease and prune old ones.
 #
-#   publish-nightly.sh --tag nightly-D[.N] --version X.Y.Z-nightly.D[.N] --sha SHA --assets DIR
+#   publish-nightly.sh --tag nightly-D[.N] --version VERSION --sha SHA --assets DIR
 #                      [--today YYYYMMDD] [--keep-days N]
+#
+# VERSION is X.Y.Z-nightly.D[.N] or X.Y.Z-rc.N.nightly.D[.N].
 #
 # Needs GH_TOKEN and GH_REPO in the environment, as gh does. --today defaults to today in UTC, --keep-days to 90.
 # Everything is checked before the first write: the tag and version shapes (the version's suffix is the tag's), SHA as
@@ -24,7 +26,7 @@ export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd)"
 die() { printf 'publish-nightly: %s\n' "$*" >&2; exit 1; }
 usage() {
-  printf 'usage: publish-nightly.sh --tag nightly-D[.N] --version X.Y.Z-nightly.D[.N] --sha SHA --assets DIR [--today YYYYMMDD] [--keep-days N]\n' >&2
+  printf 'usage: publish-nightly.sh --tag nightly-D[.N] --version X.Y.Z-nightly.D[.N]|X.Y.Z-rc.N.nightly.D[.N] --sha SHA --assets DIR [--today YYYYMMDD] [--keep-days N]\n' >&2
   exit 2
 }
 
@@ -57,8 +59,8 @@ TAG_RE='^nightly-([0-9]{8})(\.([1-9][0-9]*))?$'
 for v in "$TAG" "$VERSION" "$SHA"; do case "$v" in *[![:print:]]*) die "an argument holds a control character" ;; esac; done
 [[ "$TAG" =~ $TAG_RE ]] || die "the tag is not nightly-YYYYMMDD[.N]"
 SUFFIX="${TAG#nightly-}"
-[[ "$VERSION" =~ ^${NUM}\.${NUM}\.${NUM}-nightly\.(.+)$ ]] && [ "${BASH_REMATCH[4]}" = "$SUFFIX" ] \
-  || die "the version is not X.Y.Z-nightly.$SUFFIX (the tag's suffix)"
+[[ "$VERSION" =~ ^${NUM}\.${NUM}\.${NUM}(-|-rc\.${NUM}\.)nightly\.(.+)$ ]] && [ "${BASH_REMATCH[6]}" = "$SUFFIX" ] \
+  || die "the version is not X.Y.Z-nightly.$SUFFIX or X.Y.Z-rc.N.nightly.$SUFFIX (the tag's suffix)"
 [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || die "the sha is not 40 lowercase hex"
 
 # The prune cutoff is computed here so a window that cannot be computed fails before the first write.

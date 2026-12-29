@@ -35,7 +35,11 @@ fn a_durable_bus_resumes_its_epoch_and_counter_and_a_missing_log_mints_a_new_epo
     let last = first.publish("t/x", "e", "{}").seq;
     drop(first);
     let second = EventBus::with_store(store.clone());
-    assert_eq!(second.replay_mark(), Some((epoch.clone(), last)), "a restart over the same log keeps the epoch and the counter");
+    assert_eq!(
+        second.replay_mark(),
+        Some((epoch.clone(), last)),
+        "a restart over the same log keeps the epoch and the counter"
+    );
     let fresh = EventBus::with_store(Arc::new(MemStore::new()));
     let (other, seq) = fresh.replay_mark().expect("mark");
     assert_ne!(other, epoch, "a store without the record mints a new epoch");

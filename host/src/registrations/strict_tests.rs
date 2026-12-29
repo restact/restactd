@@ -1,7 +1,7 @@
 //! Strict registration bodies: the `dueAt` firing input, `lastFiredAt` only after a first firing,
 //! strict create bodies, 405 on an item write, `429 quota`, and the `registration-outcomes` token.
 //!
-//! Everything is asserted over HTTP (`POST /v1/schedules`, `GET`, `DELETE`) and through the
+//! Everything is asserted over HTTP (`POST /act/schedules`, `GET`, `DELETE`) and through the
 //! chosen-`now` sweep `fire_due_schedules(now)`. A native verb target records the JSON input of
 //! each firing, so `dueAt`/`firedAt` are read as the target sees them.
 //! Registrations are owned by `anonymous` (no auth configured).
@@ -68,7 +68,7 @@ impl Fx {
     }
 
     async fn post(&self, noun: &str, body: Value) -> (StatusCode, Value) {
-        let (s, _, v) = self.http(Method::POST, &format!("/v1/{noun}"), Some(&body.to_string())).await;
+        let (s, _, v) = self.http(Method::POST, &format!("/act/{noun}"), Some(&body.to_string())).await;
         (s, v)
     }
     /// A schedule body for TARGET with `extra` members merged in.
@@ -85,7 +85,7 @@ impl Fx {
         v
     }
     async fn get(&self, id: &str) -> (StatusCode, Value) {
-        let (s, _, v) = self.http(Method::GET, &format!("/v1/schedules/{id}"), None).await;
+        let (s, _, v) = self.http(Method::GET, &format!("/act/schedules/{id}"), None).await;
         (s, v)
     }
     async fn must_get(&self, id: &str) -> Value {
@@ -94,7 +94,7 @@ impl Fx {
         v
     }
     async fn count(&self, noun: &str) -> usize {
-        let (s, _, v) = self.http(Method::GET, &format!("/v1/{noun}"), None).await;
+        let (s, _, v) = self.http(Method::GET, &format!("/act/{noun}"), None).await;
         assert_eq!(s, StatusCode::OK);
         v[noun].as_array().expect("list").len()
     }
@@ -109,7 +109,12 @@ impl Fx {
     async fn features(&self) -> Vec<String> {
         let (s, _, v) = self.http(Method::GET, "/.well-known/restact", None).await;
         assert_eq!(s, StatusCode::OK);
-        v["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str().map(String::from)).collect()
+        v["service"]["features"]
+            .as_array()
+            .expect("features")
+            .iter()
+            .filter_map(|f| f.as_str().map(String::from))
+            .collect()
     }
 }
 
@@ -131,7 +136,8 @@ async fn discovery_advertises_the_outcomes_token_alongside_its_base() {
 
 #[test]
 fn the_x_restact_schema_declares_the_outcomes_token() {
-    let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
     assert!(tokens.iter().any(|v| v == "registration-outcomes"), "featureToken lacks registration-outcomes");
 }
@@ -162,10 +168,11 @@ async fn a_schedule_create_with_an_unknown_or_ill_typed_member_is_400_and_create
         let r = fx.post("schedules", b.clone()).await;
         assert_problem(&r, StatusCode::BAD_REQUEST, "invalid-input");
     }
-    let (s, _, v) = fx.http(Method::POST, "/v1/schedules", Some("[1]")).await;
+    let (s, _, v) = fx.http(Method::POST, "/act/schedules", Some("[1]")).await;
     assert_problem(&(s, v), StatusCode::BAD_REQUEST, "invalid-input");
     // The exponent form is sent raw: serde_json would write the f64 as `60.0`.
-    let (s, _, v) = fx.http(Method::POST, "/v1/schedules", Some(r#"{"target":"rat/tick:act","intervalSeconds":6e1}"#)).await;
+    let (s, _, v) =
+        fx.http(Method::POST, "/act/schedules", Some(r#"{"target":"rat/tick:act","intervalSeconds":6e1}"#)).await;
     assert_problem(&(s, v), StatusCode::BAD_REQUEST, "invalid-input");
     assert_eq!(fx.count("schedules").await, 0, "a refused create creates nothing");
 }
@@ -202,11 +209,19 @@ async fn put_and_patch_on_a_schedule_item_are_405_with_a_problem_body_and_allow(
     let fx = Fx::new();
     let id = fx.created(json!({"intervalSeconds": 60})).await["id"].as_str().unwrap().to_string();
     for m in [Method::PUT, Method::PATCH] {
-        let (s, h, v) = fx.http(m.clone(), &format!("/v1/schedules/{id}"), Some(r#"{"target":"rat/tick:act","intervalSeconds":5}"#)).await;
+        let (s, h, v) = fx
+            .http(m.clone(), &format!("/act/schedules/{id}"), Some(r#"{"target":"rat/tick:act","intervalSeconds":5}"#))
+            .await;
         assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{m}: {v}");
         assert_eq!(h.get(header::ALLOW).and_then(|a| a.to_str().ok()), Some("GET, HEAD, DELETE, OPTIONS"), "{m}");
         assert_eq!(v["restact_code"], "method-not-allowed", "{m}: {v}");
-        assert!(h.get(header::CONTENT_TYPE).and_then(|c| c.to_str().ok()).unwrap_or("").starts_with("application/problem+json"), "{m}");
+        assert!(
+            h.get(header::CONTENT_TYPE)
+                .and_then(|c| c.to_str().ok())
+                .unwrap_or("")
+                .starts_with("application/problem+json"),
+            "{m}"
+        );
     }
     assert_eq!(fx.must_get(&id).await["intervalSeconds"], 60, "the registration is unchanged");
 }
@@ -233,7 +248,11 @@ impl crate::coordinator::Coordinator for EarlierRowCoord {
     fn stripe_of(&self, key: &str) -> usize {
         self.0.stripe_of(key)
     }
-    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
+    fn with_locks(
+        &self,
+        keys: &[&str],
+        body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>,
+    ) -> Result<(), crate::wasm_exec::InvokeError> {
         self.0.with_locks(keys, body)
     }
     fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
@@ -298,10 +317,16 @@ async fn a_subscription_never_carries_last_fired_at_and_its_delivery_has_no_due_
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let id = v["id"].as_str().unwrap();
     assert!(v.get("lastFiredAt").is_none(), "{v}");
-    let ev = crate::events::Event { seq: 1, topic: topic.into(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+    let ev = crate::events::Event {
+        seq: 1,
+        topic: topic.into(),
+        name: "onChange".into(),
+        data: "{}".into(),
+        ..Default::default()
+    };
     assert_eq!(crate::registrations::deliver_event(&fx.st, &ev).await, 1);
     fx.st.regs.firings_idle().await;
-    let (_, _, got) = fx.http(Method::GET, &format!("/v1/subscriptions/{id}"), None).await;
+    let (_, _, got) = fx.http(Method::GET, &format!("/act/subscriptions/{id}"), None).await;
     assert!(got.get("lastFiredAt").is_none(), "a subscription has no lastFiredAt even after a delivery: {got}");
     assert!(fx.fired()[0].get("dueAt").is_none(), "{}", fx.fired()[0]);
 }
@@ -318,9 +343,13 @@ async fn every_other_method_on_an_item_is_405_with_the_problem_body_and_allow() 
     let subid = sub["id"].as_str().unwrap().to_string();
     for (noun, id) in [("schedules", sid.as_str()), ("subscriptions", subid.as_str())] {
         for m in [Method::PUT, Method::PATCH, Method::POST] {
-            let (s, h, v) = fx.http(m.clone(), &format!("/v1/{noun}/{id}"), Some("{}")).await;
+            let (s, h, v) = fx.http(m.clone(), &format!("/act/{noun}/{id}"), Some("{}")).await;
             assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{noun} {m}: {v}");
-            assert_eq!(h.get(header::ALLOW).and_then(|a| a.to_str().ok()), Some("GET, HEAD, DELETE, OPTIONS"), "{noun} {m}");
+            assert_eq!(
+                h.get(header::ALLOW).and_then(|a| a.to_str().ok()),
+                Some("GET, HEAD, DELETE, OPTIONS"),
+                "{noun} {m}"
+            );
             assert_eq!(v["restact_code"], "method-not-allowed", "{noun} {m}: {v}");
         }
     }
@@ -331,7 +360,7 @@ async fn the_cap_429_carries_no_retry_after() {
     let fx = Fx::with_cap(1);
     fx.created(json!({"intervalSeconds": 60})).await;
     let body = json!({"target": TARGET, "intervalSeconds": 60}).to_string();
-    let (s, h, v) = fx.http(Method::POST, "/v1/schedules", Some(&body)).await;
+    let (s, h, v) = fx.http(Method::POST, "/act/schedules", Some(&body)).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
     assert_eq!(v["restact_code"], "quota", "{v}");
     assert!(h.get(header::RETRY_AFTER).is_none(), "the cap does not reset with time: {h:?}");

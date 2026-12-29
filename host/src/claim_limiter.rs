@@ -104,7 +104,10 @@ impl ClaimLimiter {
     pub(crate) fn new(size: usize) -> Self {
         let size = size.clamp(1, Semaphore::MAX_PERMITS);
         let share = |d: usize| u32::try_from((size / d).max(1)).unwrap_or(u32::MAX);
-        Self { permits: Arc::new(Semaphore::new(size)), share: Arc::new(PrincipalInflight::new(Some(share(4)), Some(share(2)))) }
+        Self {
+            permits: Arc::new(Semaphore::new(size)),
+            share: Arc::new(PrincipalInflight::new(Some(share(4)), Some(share(2)))),
+        }
     }
 
     /// Take `principal`'s share slot, waiting for one of its own until the request's deadline.
@@ -115,7 +118,10 @@ impl ClaimLimiter {
     }
 
     /// [`Self::begin`] for a verified delivery, under the owner's webhook account.
-    async fn begin_account(&self, account: &crate::http_verb::webhook::account::CostAccount) -> Result<Admission, Refusal> {
+    async fn begin_account(
+        &self,
+        account: &crate::http_verb::webhook::account::CostAccount,
+    ) -> Result<Admission, Refusal> {
         let deadline = tokio::time::Instant::now() + CLAIM_WAIT;
         let slot = self.share.acquire_account_until(account, deadline).await.map_err(|()| Refusal::Share)?;
         Ok(Admission { slot, deadline, permits: self.permits.clone() })
@@ -128,7 +134,10 @@ impl ClaimLimiter {
     }
 
     /// [`Self::admit`] for a verified delivery, under the owner's webhook account.
-    pub(crate) async fn admit_account(&self, account: &crate::http_verb::webhook::account::CostAccount) -> Result<ClaimTicket, Refusal> {
+    pub(crate) async fn admit_account(
+        &self,
+        account: &crate::http_verb::webhook::account::CostAccount,
+    ) -> Result<ClaimTicket, Refusal> {
         self.begin_account(account).await?.ticket().await
     }
 

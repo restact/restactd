@@ -6,9 +6,6 @@ summary: >-
 ---
 # ADR-0096 — A cursorless SSE subscribe: say what the server may do
 
-Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a replay never crosses an object deletion.
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a cursorless replay starts after the object's last authorization change.
-
 - Feature token: `event-subscriptions` (unchanged; a wording clarification, not new behavior)
 
 ## Context
@@ -29,7 +26,9 @@ the commonest subscribe there is.
 Two conformant servers may therefore reasonably do opposite things on that connect, and a client
 author reading the text as written would reasonably build for "no cursor, no replay".
 
-The reference host replays **the whole retained ring**, deliberately: `last_event_id()`
+The reference host replays **the retained ring**, deliberately. A replay never crosses an object deletion
+([ADR-0143](0143-sse-replay-stops-at-deletion.md)) and starts after the object's last authorization change
+([ADR-0158](0158-sse-replay-authorization-floor.md)). `last_event_id()`
 (`host/src/sse.rs`) reads the header or an `?after=` fallback and documents its own default as
 "0 (replay all retained) if absent or unparsable"; `EventBus::subscribe` (`host/src/events.rs`)
 selects `ring.iter().filter(|e| e.seq > after)`, so `after = 0` matches every retained event and

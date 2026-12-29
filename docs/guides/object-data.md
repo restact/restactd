@@ -1,13 +1,17 @@
 # Store and query object data
 
-Every path under `/v1` can hold data: a flat set of named properties, each holding a JSON value. You read and write it with plain HTTP, list it with a paginated collection endpoint, and let verbs act on it through the `object` capability.
+An object under `/act` can hold named JSON properties and a binary value.
+Read and write them over HTTP or use the `object` capability inside a verb.
 
-This guide covers the HTTP side first, then the verb side: reads and writes, queries, the object's own path, and atomic invocations.
+Start by editing a note over HTTP. Then list notes a page at a time, query
+open tasks from a verb and try a transfer that updates two accounts together.
 
 ## Prerequisites
 
 - A running restactd on `localhost:8080`. Object data needs the `data-plane` feature, which the reference host advertises.
-- The JavaScript tier for the verb examples. Rust and Python equivalents are noted where they exist.
+- The JavaScript tier for the verb examples, with Rust and Python equivalents
+  where available. The commands use curl, the accessor example also uses the
+  restact client, and the task pagination example uses jq.
 
 ## Write, read and delete an object
 
@@ -15,15 +19,16 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 
    ```sh
    curl -X PUT -H 'Content-Type: application/json' \
-     --data '{"title":"Hello","kind":"note"}' localhost:8080/v1/notes/n1
+     --data '{"title":"Hello","kind":"note"}' localhost:8080/act/notes/n1
    ```
 
-   The response is `201 Created`; a later `PUT` that replaces the object answers `204`. Creating the object needs no earlier step.
+   The first write creates the object and returns `201 Created`. A later
+   `PUT` merges changes into the existing object and returns `204`.
 
 2. Read it.
 
    ```sh
-   curl -i localhost:8080/v1/notes/n1
+   curl -i localhost:8080/act/notes/n1
    ```
 
    ```http
@@ -37,8 +42,8 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 3. Add a property. Because `PUT` merges, a second write that names only `extra` keeps `title` and `kind`.
 
    ```sh
-   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":"1"}' localhost:8080/v1/notes/n1
-   curl localhost:8080/v1/notes/n1
+   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":"1"}' localhost:8080/act/notes/n1
+   curl localhost:8080/act/notes/n1
    ```
 
    ```json
@@ -48,40 +53,40 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 4. Remove a property. A `null` member removes that property and leaves the others alone.
 
    ```sh
-   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":null}' localhost:8080/v1/notes/n1
-   curl localhost:8080/v1/notes/n1
+   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":null}' localhost:8080/act/notes/n1
+   curl localhost:8080/act/notes/n1
    ```
 
    ```json
    {"kind":"note","title":"Hello"}
    ```
 
-   A `null` for a property that is not set changes nothing. Removing needs the same authority as setting: the object's write policy and the property's write ACL decide, and a `final` property that is set answers `409` with code `property-final`. A `null` for `$policy` removes the object's own policy, so the object falls back to its governing anchor's policy or the default. It needs the authority to rewrite the policy, and it is refused on a secrets-mount slot (`422`), under the connector prefix (`422`) and, with governed creation on, at a path no anchor governs (`403`). A `null` for `$owner`, any other `$` attribute or an `@` name is `400`, and so is any other value that is not a string. A `PUT` with several members is one write, so a refused member refuses all of it. A property that has been removed reads as one that was never set, so an `inherit` property falls back to its ancestor's value or its default. Writing an empty string is not a removal, because the property stays present. Removing the last property leaves the object in place (`GET` answers `{}`) and fires `onChange`; `DELETE` deletes it.
+   A `null` for a property that is not set changes nothing. Removing needs the same authority as setting: the object's write policy and the property's write ACL decide, and a `final` property that is set answers `409` with code `property-final`. A `null` for `$policy` removes the object's own policy, so the object falls back to its governing anchor's policy, or to the default with the readers its folder [hands down](../concepts/identity-and-authority.md#share-what-is-below-a-folder). It needs the authority to rewrite the policy, and it is refused on a secrets-mount slot (`422`), under the connector prefix (`422`) and, with governed creation on, at a path no anchor governs (`403`). A `null` for `$owner`, any other `$` attribute or an `@` name is `400`, and so is any other value that is not a string. A `PUT` with several members is one write, so a refused member refuses all of it. A property that has been removed reads as one that was never set, so an `inherit` property falls back to its ancestor's value or its default. Writing an empty string is not a removal, because the property stays present. Removing the last property leaves the object in place (`GET` answers `{}`) and fires `onChange`; `DELETE` deletes it.
 
 5. Delete the object.
 
    ```sh
-   curl -X DELETE localhost:8080/v1/notes/n1       # 204
-   curl -i localhost:8080/v1/notes/n1              # 404
+   curl -X DELETE localhost:8080/act/notes/n1       # 204
+   curl -i localhost:8080/act/notes/n1              # 404
    ```
 
-`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. A string, property name or path holding U+0000 is `400 invalid-input` on every store. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
+`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties, 1 MiB of data and 24 MiB once parsed (the host's estimate of the memory it takes); going past any of them is `413`. A JSON document holds at most 1,048,576 values and 65,536 non-empty objects; a body over either is `400 invalid-input`. A string, property name or path holding U+0000 is `400 invalid-input` on every store. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
 
 ## Conditional requests
 
 Reads carry an `ETag`. Use it for caching and for safe updates.
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' --data '{"title":"One"}' localhost:8080/v1/notes/n2
-ETAG=$(curl -si localhost:8080/v1/notes/n2 | grep -i '^etag' | cut -d' ' -f2 | tr -d '\r')
+curl -X PUT -H 'Content-Type: application/json' --data '{"title":"One"}' localhost:8080/act/notes/n2
+ETAG=$(curl -si localhost:8080/act/notes/n2 | grep -i '^etag' | cut -d' ' -f2 | tr -d '\r')
 
-curl -si -H "If-None-Match: $ETAG" localhost:8080/v1/notes/n2 | head -1        # HTTP/1.1 304 Not Modified
+curl -si -H "If-None-Match: $ETAG" localhost:8080/act/notes/n2 | head -1        # HTTP/1.1 304 Not Modified
 curl -si -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' \
-  --data '{"title":"X"}' localhost:8080/v1/notes/n2 | head -1                   # HTTP/1.1 412 Precondition Failed
+  --data '{"title":"X"}' localhost:8080/act/notes/n2 | head -1                   # HTTP/1.1 412 Precondition Failed
 curl -si -X PUT -H 'Content-Type: application/json' -H "If-Match: $ETAG" \
-  --data '{"title":"Updated"}' localhost:8080/v1/notes/n2 | head -1             # HTTP/1.1 204 No Content
+  --data '{"title":"Updated"}' localhost:8080/act/notes/n2 | head -1             # HTTP/1.1 204 No Content
 curl -si -X PUT -H 'Content-Type: application/json' -H "If-Match: $ETAG" \
-  --data '{"title":"Again"}' localhost:8080/v1/notes/n2 | head -1               # HTTP/1.1 412 Precondition Failed
+  --data '{"title":"Again"}' localhost:8080/act/notes/n2 | head -1               # HTTP/1.1 412 Precondition Failed
 ```
 
 The last request fails because the successful write changed the tag. `DELETE` honours `If-Match` as well. A client that loses a race gets `412`, rereads and retries.
@@ -91,8 +96,8 @@ The last request fails because the successful write changed the tag. `DELETE` ho
 A `PUT` with a `Content-Type` that is not JSON stores the body as a binary value. A `GET` serves the same bytes back with the stored type.
 
 ```sh
-curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png localhost:8080/v1/users/alice/avatar
-curl -i localhost:8080/v1/users/alice/avatar
+curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png localhost:8080/act/users/alice/avatar
+curl -i localhost:8080/act/users/alice/avatar
 ```
 
 ```http
@@ -107,25 +112,56 @@ etag: "10410a90…"
 
 The body is byte-identical to what you stored. The `ETag` is opaque (it also covers the stored type, owner and policy), and `If-None-Match` gives `304`. Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace` and any `+xml`) are served as downloads instead of rendering inline. A store error while reading the value is `503`, and a stored reference whose bytes are missing or corrupt is `500`; neither is a `404`. A value over `RESTACT_MAX_BLOB_BYTES` (8 MiB by default) is `413`; see [Configuration](../configuration.md).
 
-A binary value and JSON properties sit side by side on one object. A binary `PUT` replaces the binary value and leaves the properties alone, and a JSON `PUT` changes the properties and leaves the binary value alone. A JSON content type (`application/json`, `text/json`, or any type ending in `+json`) is the property form. A `GET` of an object that holds a binary value returns those bytes, not the properties; a verb reads the properties with `get`. A compiled Rust verb can read the bytes with `restact_sdk::object::get_bytes()`, which suits read-time transforms such as resizing an image. A JavaScript or Python verb reads one with `obj.getBytes()` or `obj.get_bytes()`, up to 6 MiB (a quarter of the script heap); a larger value raises `memory-limit`, so read it from a compiled verb. A compiled verb can also write a binary value with `set-bytes` and `set-bytes-at`. The SDK's `object` module does not wrap them, so an SDK verb calls the generated binding, `restact_sdk::bindings::rest_act::plugin::object::set_bytes(content_type, &data)`; see [Acting on object data](../authoring-verbs.md#acting-on-object-data).
+An object can hold both a binary value and JSON properties. A binary `PUT`
+replaces only the bytes. A JSON `PUT` updates only the properties. Use
+`application/json`, `text/json`, or any type ending in `+json` for properties.
+When the object has both, `GET` returns the bytes. A verb can still read the
+properties with `get`.
+
+For a transform such as resizing an image, a compiled Rust verb can read the
+bytes with `restact_sdk::object::get_bytes()`. JavaScript and Python verbs can
+read up to 6 MiB (a quarter of the script heap) with `obj.getBytes()` or
+`obj.get_bytes()`. Larger values raise `memory-limit`, so use a compiled verb
+for those.
+
+Compiled verbs can write binary data with `set-bytes` and `set-bytes-at`.
+The Rust SDK’s `object` module wraps both operations. You can also use the
+generated binding directly, as in
+`restact_sdk::bindings::rest_act::plugin::object::set_bytes(content_type, &data)`.
+See [Acting on object data](../authoring-verbs.md#acting-on-object-data).
 
 A binary write is a write like any other, whether it comes from a `PUT` or a verb's `set-bytes`: it publishes `onCreate` or `onChange` and runs the object's hooks, with the same payload as a JSON write ([Lifecycle hooks](lifecycle-hooks.md)). The payload never carries the bytes, and a refused write does neither.
 
 ## Inherited values
 
-A property declared with `inherit` takes its value from the nearest ancestor object that stores it when the object itself does not. A caller receives the inherited value only if they could read that property on the ancestor directly: the ancestor's `$policy.read` and the property's read ACL there both admit them, and the declaration in effect on the child admits them too. The child's declaration is evaluated against the ancestor that holds the value: that ancestor's owner, and the members the caller can read there, not the child's owner. An ancestor that refuses is skipped and the walk continues upward. An ancestor the store cannot read fails a single-object read with `503`; it is not skipped. A listing or query leaves out an object whose ancestor cannot be read instead of failing. If no ancestor admits the caller, the declared `default` applies, checked against the child's own declaration. The inherited value is never copied into the child; it exists only in what the caller reads. Inheritance and the `default` apply only to an object that exists, one holding stored data of its own: a read of an absent object finds nothing, on the data plane and in a verb's `get`. A verb that writes to its bound object has made it exist for its own later `get` calls in that invocation.
+A property declared with `inherit` takes its value from the nearest ancestor object that stores it when the object itself does not. A caller receives the inherited value only if they could read that property on the ancestor directly: the ancestor's `$policy.read` and the property's read ACL there both admit them, and every declaration in effect on the child admits them too ([several can apply](../http-api.md#overlapping-declarations)). The child's declarations are evaluated against the ancestor that holds the value: that ancestor's owner, and the members the caller can read there, not the child's owner. An ancestor that refuses is skipped and the walk continues upward. An ancestor the store cannot read fails a single-object read with `503`; it is not skipped. A listing or query leaves out an object whose ancestor cannot be read instead of failing. If no ancestor admits the caller, the declared `default` applies, checked against the child's own declarations. The inherited value is never copied into the child; it exists only in what the caller reads. Inheritance and the `default` apply only to an object that exists, one holding stored data of its own: a read of an absent object finds nothing, on the data plane and in a verb's `get`. A verb that writes to its bound object has made it exist for its own later `get` calls in that invocation. In a verb, an inherited value also reflects the call's own earlier writes to the ancestor that holds it, including writes [held until it returns](#make-an-invocation-atomic).
+
+A [secret reference](egress.md#4-store-a-secret) never inherits `connectors` or `verifiers`, and takes no default for them: every read of it shows only the lists the reference stores.
+
+The values one read inherits, together with the declared defaults it uses, may take at most 32 MiB once parsed, by the host's estimate of memory. Past that, a `GET` or `HEAD` of the object, or a `PUT` or `DELETE` that sends `If-Match` (or an `If-None-Match` other than `*`), answers `507` with code `memory-limit`. Only values the caller may read count, so what they cannot read never changes the answer. `If-None-Match: *` and `?meta=access` do not answer it, and listings and queries are not held to it. A `PUT` or `DELETE` that sends neither, and that no accessor verb serves, does not read inherited values. To bring an object back under the bound, store smaller values on its ancestors, or set the property on the object itself.
+
+A verb bound to the object is not refused for what the object inherits. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription firing read an inherited value each time they ask, so repeated `get` calls may see a concurrent write. In a verb that runs as its caller, the host loads the inherited values the verb declares before it runs. When they are over 32 MiB together it loads none, and each `get` resolves its own value when the verb asks, whatever that value's size. Such a verb keeps at most 32 MiB of inherited values for repeated `get` calls: a value that does not fit is returned and resolved again by the next `get`, so repeated `get` calls may then see a concurrent write.
+
+The object and its ancestors are separate records, and a read takes them one after the other. If another request moves a value from an ancestor to the object in that moment, the read can miss the move:
+
+- It finds the value in neither place, and answers with a value from higher up, the declared `default`, or nothing.
+- If the ancestor also gets a new value right after the move, it can answer with that one instead of the object's own.
+
+What is stored is correct, and a later request reads it. A `GET`, a listing, a query, `get-at`, and a `get` that looks the value up when the verb asks can meet this on any host. The values loaded before a verb runs can meet it only on PostgreSQL or under `RESTACT_ISOLATION=process`, and the verb then keeps what was loaded for the whole call. To avoid the first case, set the value on the object and leave the ancestor's in place: the object's own value comes first.
 
 ## List objects and page through them
 
-`GET /v1` lists the objects with stored data that the caller may read, ordered by path in byte order. Seed five notes, then list the first two that are notes:
+`GET /act` lists objects with stored data that the caller can read, sorted
+by path in byte order. (An object's [`list`](../concepts/identity-and-authority.md#who-finds-an-object) can name other people.) Create three notes and two todos. The filter below
+selects notes, and the first page holds two.
 
 ```sh
 for i in 1 2 3 4 5; do
   curl -s -X PUT -H 'Content-Type: application/json' \
     --data "{\"title\":\"T$i\",\"kind\":\"$([ $i -le 3 ] && echo note || echo todo)\"}" \
-    localhost:8080/v1/lib/n$i
+    localhost:8080/act/lib/n$i
 done
-curl 'localhost:8080/v1?pageSize=2&filter=kind=note&read_mask=title,kind'
+curl 'localhost:8080/act?pageSize=2&filter=kind=note&readMask=title,kind'
 ```
 
 ```json
@@ -133,13 +169,13 @@ curl 'localhost:8080/v1?pageSize=2&filter=kind=note&read_mask=title,kind'
 ```
 
 - `pageSize` sets the page length.
-- `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. When a response has no `nextPageToken`, you have the last page.
+- `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. A page may be shorter than `pageSize`, even empty, and still carry a `nextPageToken`, so go on until a response has none. A listing that runs past the request's deadline answers `504` `timeout`.
 - `filter=name=value` keeps objects whose readable property `name` equals `value`.
-- `read_mask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count.
-- `prefix=lib/` keeps only objects whose path begins with `lib/`. It must be empty or end in `/`, and it never lists `lib` itself. A prefix that does not end in `/`, or that no path can start with (a leading `/`, `a//`, a segment starting with `@`, a NUL), answers `400 invalid-input`. Encode a literal `+` as `%2B`. Pass the same `prefix` with every `pageToken`: the token is bound to it. Send `prefix` only when discovery lists `object-listing-prefix`; an older host may ignore it.
+- `readMask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count. An entry for an object you may list and not read carries only its `path`. `read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
+- `prefix=lib/` keeps only objects whose path begins with `lib/`. It must be empty or end in `/`, and it never lists `lib` itself. A prefix that does not end in `/`, or that no path can start with (two leading `/`, `a//`, a segment starting with `@`, a NUL), answers `400 invalid-input`. One leading `/` is read as if it were not there. Encode a literal `+` as `%2B`. Pass the same `prefix` with every `pageToken`: the token is bound to it. Send `prefix` only when discovery lists `object-listing-prefix`; an older host may ignore it.
 
 ```sh
-curl 'localhost:8080/v1?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
+curl 'localhost:8080/act?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
 ```
 
 ```json
@@ -150,18 +186,23 @@ To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). 
 
 ### Accessor verbs and privacy
 
-A `get` or `list` accessor changes what `GET /v1/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /v1` listing, event subscriptions and `?meta=` still read under the object's own `$policy` and property ACLs, and an object with no `$policy` is readable by everyone. To keep notes private, set a `$policy` on the parent (or on an anchor above it) first, then deploy the accessor:
+A `get` or `list` accessor changes what `GET /act/<object>` returns; it does not change who may read the object. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /act` listing, event subscriptions and `?meta=` still read under the object's effective `$policy` and property ACLs, and an object with no `$policy` of its own and no anchor above it is read by its owner only, so each note is private to whoever created it. To have one owner govern every note, start the host with [`RESTACT_POLICY_INHERITANCE=1`](../configuration.md) and mark the parent as an anchor with `"inherit": true`, then deploy the accessor:
 
 ```sh
-echo '{"$policy":{"read":"owner","write":"owner"}}' | restact put notes --content-type application/json
+echo '{"$policy":{"read":["owner"],"write":["owner"],"inherit":true}}' | restact put notes --content-type application/json
 restact deploy get.js --verb 'notes/{id}:get' --kind function
 ```
+
+Here `owner` is the owner of `notes`, for every note below it that has no `$policy` of its own. Without the variable the write is `400` `invalid-input`. Without the marker the policy covers only `notes` itself, and `notes/1` is read by its own owner, unless it carries a `$policy` that names other readers.
 
 If the accessor's `execute` is narrower than the read it fronts, the deploy prints a `warning:` line. See [HTTP API](../http-api.md#deploy-a-verb).
 
 ## Let a verb act on its object
 
-An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `pages/home:view` acts on `pages/home`. The `object` capability is how it reads and writes that data. Everything is checked against the caller's permissions: a verb never reads or writes what its caller could not.
+The URL selects the object for an entity verb. For example, if you deploy
+`pages/{id}:view`, calling `pages/home:view` acts on `pages/home`. The
+`object` capability lets the verb read and write that data. The host checks
+each operation against the identity the verb runs as, usually the caller.
 
 | Operation | JavaScript | Python | Rust (`restact_sdk::object`) |
 |---|---|---|---|
@@ -171,10 +212,16 @@ An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `
 | Write a property of another object | `obj.setAt(p, n, v)` | `obj.set_at(p, n, v)` | `set_at(p, n, v)` |
 | Remove a property of this object | `obj.remove(n)` | `obj.remove(n)` | `remove(n)` |
 | Remove a property of another object | `obj.removeAt(p, n)` | `obj.remove_at(p, n)` | `remove_at(p, n)` |
+| Delete this object | `obj.delete()` | `obj.delete()` | `delete()` |
+| Delete another object | `obj.deleteAt(p)` | `obj.delete_at(p)` | `delete_at(p)` |
+| Remove this object's binary value | `obj.removeBytes()` | `obj.remove_bytes()` | `remove_bytes()` |
+| Remove another object's binary value | `obj.removeBytesAt(p)` | `obj.remove_bytes_at(p)` | `remove_bytes_at(p)` |
 | Write only if the value is unchanged | `obj.setAtIf(p, n, v, expected)` | `obj.set_at_if(p, n, v, expected)` | `set_at_if(p, n, v, expected)` |
 | List property, child and verb names | `obj.shape()`, `obj.shapeAt(p)` | `obj.shape()`, `obj.shape_at(p)` | `shape()`, `shape_at(p)` |
 | Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
 | The object's own path | `obj.path()` | `obj.path()` | `path()` |
+
+`shape` and `shape_at` examine at most the first 10,000 direct children in path order, readable or not, and list the readable ones among them, so the bound counts children the caller cannot read. Use `query` to see them all.
 
 Reads of an absent or unreadable property return `undefined` (JavaScript), `None` (Python, Rust) and are indistinguishable from each other. A write the caller may not make throws `forbidden`. Only actions may write: a `kind=function` verb that calls a write is refused with `403` and `forbidden-side-effect`.
 
@@ -193,7 +240,7 @@ It returns `null` (`None` in Rust) when the verb is not bound to an object, as w
 
 ### Query a subtree
 
-`obj.query` returns one page of objects under a path prefix, each with its readable properties. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
+`obj.query` returns one page of objects under a path prefix, each with its readable properties. The prefix is empty or ends in `/`, as it does for the listing; any other prefix, or one no object path can begin with, fails the call with `invalid-input`, as the listing answers `400`. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
 
 Here is a verb that lists a project's open tasks, highest priority first. Seed some tasks:
 
@@ -201,7 +248,7 @@ Here is a verb that lists a project's open tasks, highest priority first. Seed s
 for i in 1 2 3 4 5 6 7; do
   curl -s -X PUT -H 'Content-Type: application/json' \
     --data "{\"title\":\"Task $i\",\"priority\":\"0$((i%3+1))\",\"status\":\"$([ $((i%2)) = 0 ] && echo done || echo open)\"}" \
-    localhost:8080/v1/proj/p1/tasks/t$i
+    localhost:8080/act/proj/p1/tasks/t$i
 done
 ```
 
@@ -226,20 +273,20 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @top.js \
-  'localhost:8080/v1/modules?verb=proj/%7Bid%7D:openTasks&kind=function&lang=text/javascript'
-curl -g 'localhost:8080/v1/proj/p1:openTasks'
+  'localhost:8080/act/modules?verb=proj/%7Bid%7D:openTasks&kind=function&lang=text/javascript'
+curl -g 'localhost:8080/act/proj/p1:openTasks'
 ```
 
 ```json
 {"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{…}}
 ```
 
-Pass `next` back unchanged as `cursor`; it is an opaque value sealed by the host. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
+Pass `next` back unchanged as `cursor`; it is opaque and chosen by the server, so never build or edit one. A page may hold fewer rows than `limit`, even none, and still carry a cursor, so go on until `next` is `null`, which means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
 
 ```sh
-NEXT=$(curl -sg 'localhost:8080/v1/proj/p1:openTasks' | jq -c .next)
+NEXT=$(curl -sg 'localhost:8080/act/proj/p1:openTasks' | jq -c .next)
 curl -g -G --data-urlencode "input={\"limit\":2,\"cursor\":$NEXT}" \
-  'localhost:8080/v1/proj/p1:openTasks'
+  'localhost:8080/act/proj/p1:openTasks'
 ```
 
 ```json
@@ -250,11 +297,11 @@ The options, all optional:
 
 | Option | Meaning |
 |---|---|
-| `prefix` | Only objects whose path starts with this string. Default: the whole store. |
-| `orderBy` | A property name to sort by. Default: path order. A property declared `shared`, or whose read ACL does not admit the caller on every object (an `owner` or `prop:` ACL, or one that excludes them), is ignored, as if no `orderBy` were given: the page is in path order and each row's `orderValue` is its path. A `shared` declaration by any verb counts. |
+| `prefix` | Only objects under this path prefix. It is empty or ends in `/`, as the `GET /act` listing prefix does; any other prefix, or one no object path can begin with, fails the call with `invalid-input` before anything is read. A verb without the `object` grant still gets an empty page. Default: the whole store. |
+| `orderBy` | A property name to sort by. Default: path order. A row the caller may read the property on sorts on its stored value (not an inherited one); a row where the caller may not read it sorts as if the property were absent, and reports `orderValue` `text("")`, so a hidden value never shows in the order or the cursor. Rows that tie, hidden ones included, sort by path, and `descending` reverses the whole order, the path tie-break included. A declaration by any verb counts. If the order needs every row examined (the property's read access depends on the object, as `owner` and `prop:` do) and the prefix holds more rows than one call may examine, the call fails `501` `unsupported-feature`; narrow the prefix, for instance one prefix per owner (`tasks/<owner>/`), since the count is of every row under the prefix before any filter. |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
-| `limit` | Page size. The host clamps it to its per-call maximum. |
+| `limit` | Page size. The host clamps it to its per-call maximum. A page also ends when its rows reach a share of the memory your verb has for data: at the default memory limit 6 MiB in JavaScript, 2 MiB in Python and 8 MiB in a compiled verb. Go on until there is no cursor. A page can be short, or empty, before the end. A script's page of many small values can use up the default CPU budget before it reaches that size: ask for fewer rows, or deploy the verb with more `fuel`. |
 | `cursor` | The `cursor` of the previous page. |
 
 Ordering by a property costs a pass over the whole prefix on every store; see [Query cost](../operate/storage.md#query-cost).
@@ -263,54 +310,151 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ### Update safely under contention
 
-`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. The host advertises it as `object-cas`.
+`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. When the target is the verb's own object, a later `get` returns the new value, which replaces an earlier `set` or `remove` of that property by the same call. The host advertises it as `object-cas`.
 
 ### Remove a property
 
-`remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does, and fails with `not-found` when no object is stored at the path, because a removal never creates one. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+`remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`, which [ends the call](../authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call) even when the verb catches it. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does (both are held until success in an HTTP verb and under `atomic-invocation`), and fails with `not-found` when no object is stored at the path, because a removal never creates one. One call can hold removals of at most 1,024 distinct names of one object, with 1 MiB of names in all; the next held removal fails with `object-too-large`. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+
+### Delete an object
+
+`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted; otherwise the delete also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it. Inside the invocation, `get`, `get_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`. `shape` and `query` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
 
 ### Record the caller
 
 `setSubject(name)` (Python `set_subject`, Rust `object::set_subject`) stores the caller's **real** subject as the text value of `name` on the bound object, and `setSubjectAt(path, name)` does the same on another object. Each is a `set` of that value, but on a host that gives verbs pairwise subjects it is refused with `forbidden` unless the caller's credential carries the `identity:disclose` scope (a delegated credential never counts; see [Authentication](authentication.md#what-a-verb-sees-of-the-caller)). Past that check the same authorization, `final`, quota, hook, event and atomic-invocation rules apply, and the call returns nothing. Use it to fill a property that a `prop:<name>` matcher then names, which is how a verb grants its real caller access when `caller.subject()` is pairwise. Where the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a schedule or subscription on its registrant's own verb, an owner calling their own verb, or the owner's own verbs composed below those), the value is that owner's own subject and no scope is needed, delegated or not, and an anonymous caller is refused ("the anonymous caller has no subject to write"). Reading the property back with `get` yields the real subject, so a verb granted `object` can learn it that way. Feature `object-set-subject`.
 
+A `prop:<name>` property can also hold a list of names, such as the members of a folder. Each text element names one subject, spelled exactly; any other element names nobody. A verb cannot change that list while the object's own `$policy` names the property: `set`, `setAt`, `setAtIf`, `setSubject`, `remove` and their counterparts fail with `forbidden`, for the owner too. Change it from a client with a `PUT` of the object and `If-Match`, so that two editors do not overwrite each other. A property that holds one name or none may still be given one name by a verb.
+
+### Count in a shared property
+
+A property declared with `"scope": "shared"` has one value for all objects of the verb's pattern, such as the last ticket number of `tickets/{id}`. A verb counts by reading it and writing the next value:
+
+```js
+// number.js
+function invoke(input) {
+  const n = Number(obj.get("last") || 0) + 1;
+  obj.set("last", n);
+  return { number: n };
+}
+```
+
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @number.js \
+  'localhost:8080/act/modules?verb=tickets/{id}:number&kind=action&lang=text/javascript'
+curl -gX PUT -H 'Content-Type: application/json' \
+  --data '{"dataProperties":[{"name":"last","scope":"shared"}]}' 'localhost:8080/act/tickets/{id}:number/props'
+curl -X PUT -H 'Content-Type: application/json' --data '{"title":"Printer is stuck"}' localhost:8080/act/tickets/a
+curl -X POST localhost:8080/act/tickets/a:number
+```
+
+If two calls overlap, one is stored and the other answers `409` `conflict`, because the value it read has changed. The host stores nothing the refused call still held, so the caller sends it again after a short random wait:
+
+```js
+async function takeNumber(url) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const res = await fetch(url, { method: "POST" });
+    if (res.ok) return (await res.json()).number;
+    if (res.status !== 409) throw new Error(`the call failed with ${res.status}`);
+    await new Promise((done) => setTimeout(done, Math.random() * 50 * 2 ** attempt));
+  }
+  throw new Error("too many calls at once");
+}
+```
+
+The host compares only the `shared` values that this verb's own code read with `get` or `getAt`, and only when they belong to the same definition as the one it writes. It does not compare a value the verb got from a composed verb, and it never refuses a write of a value the verb did not read. Below `atomic-invocation`, a `setAt` to another object has already committed when the `409` comes, so a repeat does it again. A composed verb's writes have committed too, at every level.
+
+`get` returns the value as it was when the verb started. If a verb composes another one that changes the same `shared` property, and then reads it with `get` and writes it, every attempt answers `409`. Read it with `obj.getAt(obj.path(), name)` after the composed call instead.
+
+A lifecycle hook, a schedule or a subscription has no caller that could send the call again. If one of them counts and gets the `409`, that count is missing. Where every count matters, count in a verb that a client calls and can call again.
+
 ## Make an invocation atomic
 
-By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called. A verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt` and `removeAt`, commits together when the verb returns, and is discarded if it fails.
+By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `removeAt`, `deleteAt` and `removeBytesAt`, commits together when the verb returns, and is discarded if it fails.
 
-This transfer verb writes the source account first and then checks for enough funds:
+The level does not check that a value the verb read is still current when its writes commit, except for a [`shared` property](#count-in-a-shared-property). If two overlapping calls read the same property of an object and each writes a new value based on what it read, both can answer `200` and one of the updates is lost. With a verb that only reads two balances and writes two new ones, the balances would no longer add up.
+
+Before trying the transfer, start a local host at the atomic invocation level
+described above. Use test accounts and a single trusted caller.
+
+This example uses a numbered marker object for each account. Each transfer
+deletes the current marker and creates the next one. If two transfers claim
+the same turn, at most one commits. The other stores nothing. The verb debits
+the source account before checking for sufficient funds so you can see what
+happens to that write when the check fails.
 
 ```js
 // transfer.js
+function claim(account) {
+  const turn = Number(obj.getAt(account, "turn"));
+  obj.deleteAt(`${account}/turn/${turn}`);            // only one call can delete it
+  obj.setAt(`${account}/turn/${turn + 1}`, "open", true);
+  obj.setAt(account, "turn", turn + 1);
+}
+
+function path(id) {
+  if (typeof id !== "string" || !/^[a-z0-9-]+$/.test(id)) throw new Error("not an account id");
+  return `acct/${id}`;
+}
+
 function invoke(input) {
   const t = JSON.parse(input);
-  const from = obj.getAt(t.from, "balance");
-  const to = obj.getAt(t.to, "balance");
-  obj.setAt(t.from, "balance", from - t.amount);
+  const source = path(t.from), target = path(t.to);
+  if (source === target) throw new Error("from and to are the same account");
+  if (!Number.isSafeInteger(t.amount) || t.amount <= 0) throw new Error("amount must be a positive whole number");
+  claim(source);                                       // claim both before reading a balance
+  claim(target);
+  const from = Number(obj.getAt(source, "balance"));
+  const to = Number(obj.getAt(target, "balance"));
+  obj.setAt(source, "balance", from - t.amount);
   if (from - t.amount < 0) throw new Error("insufficient funds");   // after the first write
-  obj.setAt(t.to, "balance", to + t.amount);
+  obj.setAt(target, "balance", to + t.amount);
   return { from: from - t.amount, to: to + t.amount };
 }
 ```
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":100}' localhost:8080/v1/acct/a
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50}'  localhost:8080/v1/acct/b
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":100,"turn":0}' localhost:8080/act/acct/a
+curl -X PUT -H 'Content-Type: application/json' --data '{"open":true}' localhost:8080/act/acct/a/turn/0
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50,"turn":0}' localhost:8080/act/acct/b
+curl -X PUT -H 'Content-Type: application/json' --data '{"open":true}' localhost:8080/act/acct/b/turn/0
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @transfer.js \
-  'localhost:8080/v1/modules?verb=bank:transfer&kind=action&lang=text/javascript'
-curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":30}' localhost:8080/v1/bank:transfer
-curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":500}' localhost:8080/v1/bank:transfer
-curl localhost:8080/v1/acct/a
+  'localhost:8080/act/modules?verb=bank:transfer&kind=action&lang=text/javascript'
+curl -gX POST --data '{"from":"a","to":"b","amount":30}' localhost:8080/act/bank:transfer
+curl -gX POST --data '{"from":"a","to":"b","amount":500}' localhost:8080/act/bank:transfer
+curl localhost:8080/act/acct/a
 ```
 
 With `atomic-invocation`:
 
 ```json
 {"from":70,"to":80}
-{"detail":"Error: insufficient funds\n    at invoke (eval_script:7:38)\n","restact_code":"script-error",…}
-{"balance":70}
+{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"message":"Error: insufficient funds","line":24,"column":38,…},…}
+{"balance":70,"turn":1}
 ```
 
 The failed transfer left account `a` at `70`. Under the default level, the same request leaves it at `-430`, because the first `setAt` had already committed.
+
+Keep balances in whole units, such as cents: with fractions, rounding can change one account and not the other.
+
+A transfer that loses to an overlapping one answers `409` `conflict`, or `404` `not-found` when the marker was already gone at the `deleteAt`. Neither stores anything, so the client can wait a moment and send the transfer again. Limit the number of attempts, because an account that does not exist answers `404` too.
+
+The markers protect a balance only if:
+
+- the verb claims an account before it reads the balance, in the same call that writes it and not through a composed verb;
+- everything that writes the balance claims the account first, since a plain `PUT` of the balance skips the check;
+- the verb may delete the markers, as its caller or as its owner, and nobody creates or deletes them except through it;
+- the host runs `atomic-invocation`, or the verb is an HTTP verb.
+
+The example is written for one trusted caller. If several signed-in users call the verb:
+
+- Deploy it with `runs_as=owner` and `exec=public` (or a narrower `execute` policy), and create the accounts and the first markers as that owner. The caller who creates a marker owns it, and by default only the owner may delete it.
+- Deploy it with `invoker=1` too, and have it compare `caller.invoker()` with the identifier you stored on the account it debits. By default this is not the user's sign-in name (see [Who started the call](../authoring-verbs.md#who-started-the-call)). `caller.subject()` is the owner in such a verb. Refuse a call that has no invoker.
+- Reserve the paths, because any signed-in user may create an object where none exists, the next marker included. Turn on `RESTACT_POLICY_INHERITANCE` and create `acct` as the owner with `"inherit": true` and `"write": ["owner"]` in its `$policy` (see [Who owns a new object](../concepts/identity-and-authority.md#who-owns-a-new-object)).
+
+A `503`, a `504` or a lost connection can mean that the outcome is unknown, so read the accounts before you send that transfer again. A signed-in client can send an `Idempotency-Key` with each transfer and use the same key when it repeats the call: the host then returns the stored result, or refuses the repeat while it does not know the outcome, instead of paying twice (see [Idempotency](../http-api.md#idempotency)). On the filesystem store, a host that crashes in the middle of a commit can leave some of the writes in place (see [Multi-key commits](../operate/storage.md#multi-key-commits)), so check the accounts after a crash. If the marker that an account's `turn` names is missing, every transfer on that account answers `404` until you create it.
+
+Each transfer also costs one delete and one create for each account, and calls that keep overlapping on one account have to be sent again many times. For a collection, such as the posts of a room, no marker is needed: store each item as its own object, under a name no other call uses, instead of keeping a list in one property.
 
 Two things change at this level. `setAtIf` is refused with `unsupported-consistency` (`501`), because a compare-and-swap commits immediately and cannot join a buffered set, and the host stops advertising `object-cas`. Check `consistency` in the [discovery document](../concepts/discovery.md) to see which level a host runs.
 

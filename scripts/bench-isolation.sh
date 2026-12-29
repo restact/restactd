@@ -17,7 +17,8 @@
 #
 # Seeding writes what the store writes, never another format: filesystem points copy a template data
 # directory created by a booted host, then add deployments.json records, blobs, blob-refs, state files,
-# objects.json and object-counts.json; PostgreSQL points copy a template database and INSERT the same
+# objects.log (a base of 1,000-path lines, then one-path lines up to just under the fold threshold, the worst
+# that creates alone leave) and object-counts.json; PostgreSQL points copy a template database and INSERT the same
 # rows by SQL. Every point then invokes its last seeded route and reads its last seeded object, and a
 # point where either fails is recorded as not measured.
 #
@@ -84,7 +85,7 @@ else BIN="$ROOT/target/debug/restactd"; fi
 PG_BIN="${BENCH_PG_BIN:-}"
 STORE="${BENCH_STORE:-}"
 SEED_ONLY="${BENCH_SEED_ONLY:-}"
-PG_IMAGE='postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c'
+PG_IMAGE='postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084'
 
 [ -x "$BIN" ] || { echo "no host binary at $BIN (cargo build --release -p restactd, or set BENCH_BIN)"; exit 2; }
 [ -f "$WASM" ] || { echo "no component at $WASM (cd examples/word-count-sdk && cargo build --release --target wasm32-wasip2, or set BENCH_WASM)"; exit 2; }
@@ -153,7 +154,7 @@ wait_ready() { PY wait-ready --port "$PORT" --t0 "$1" --pid "$HOST" --timeout "$
 
 deploy_base() {
   curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/wasm' --data-binary "@$WASM" \
-    "http://127.0.0.1:$PORT/v1/modules?verb=bench:a&kind=action"
+    "http://127.0.0.1:$PORT/act/modules?verb=bench:a&kind=action"
 }
 
 # A host that has booted once on an empty store: its identity key, format file and one deployed verb.
@@ -243,11 +244,11 @@ run_point() {
   if [ "$ok" = 1 ]; then
     boot_rss_json="$(PY rss --pid "$HOST")"
     local c code
-    c="$(curl -gs -o /dev/null -w '%{http_code} %{time_total}' --max-time 900 -X POST -H 'Content-Type: text/plain' -d 'a b c' "http://127.0.0.1:$PORT/v1/$last")"
+    c="$(curl -gs -o /dev/null -w '%{http_code} %{time_total}' --max-time 900 -X POST -H 'Content-Type: text/plain' -d 'a b c' "http://127.0.0.1:$PORT/act/$last")"
     code="${c%% *}"; cold_ms="$(python3 -I -c "print(round(float('${c##* }') * 1000, 1))")"
     [ "$code" = 200 ] || { ok=0; why="last route answered $code"; }
     if [ "$ok" = 1 ] && [ "$objects" -gt 0 ]; then
-      code="$(curl -gs -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/v1/things/o$((objects - 1))")"
+      code="$(curl -gs -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/act/things/o$((objects - 1))")"
       [ "$code" = 200 ] || { ok=0; why="last object answered $code"; }
     fi
   fi
@@ -256,7 +257,7 @@ run_point() {
     # The warmup runs inside `load`, so mark the log at the start and take every line after it: the
     # warmup's workers are in the phase table, as the first calls of a real host are.
     offset="$(wc -c < "$pdir/host.err" | tr -d ' ')"
-    load_json="$(PY load --port "$PORT" --path /v1/bench:a --requests "$REQUESTS" --warmup "$WARMUP" --conc "$CONC" --max-seconds "$MAX_SECONDS")"
+    load_json="$(PY load --port "$PORT" --path /act/bench:a --requests "$REQUESTS" --warmup "$WARMUP" --conc "$CONC" --max-seconds "$MAX_SECONDS")"
     rss_json="$(PY rss --pid "$HOST")"
     phases_json="$(PY phases --log "$pdir/host.err" --offset "$offset")"
   fi

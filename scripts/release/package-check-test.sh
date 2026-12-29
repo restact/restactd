@@ -5,7 +5,7 @@
 #   C.list (the output of `cargo package -p C --list`) and C.bytes (the compressed .crate size).
 #   Exit 0 when all hold, else non-zero with a line naming the crate and the rule:
 #     - every list carries Cargo.toml and README.md
-#     - restactd carries wit/world.wit and src/pg/migrations/0001_init.sql, and no tests/ path
+#     - restactd carries wit/world.wit and src/pg/migrations/0001_init.sql, no tests/ path and no unit-test source
 #     - no crate lists a tests/ or fixtures path of another kind except restact's tests/fixtures/
 #     - no .crate exceeds 5 MiB (5242880 bytes; crates.io's limit is 10 MB, this keeps headroom)
 #     - a crate whose list is missing fails
@@ -31,9 +31,12 @@ good e; printf 'Cargo.toml\nsrc/lib.rs\n' > "$D/restact-cwasm.list"; run; bad_ca
 good f; sed -i '/world.wit/d' "$D/restactd.list"; run; bad_case "restactd package without wit/world.wit" "wit"
 good g; sed -i '/migrations/d' "$D/restactd.list"; run; bad_case "restactd package without sqlx migrations" migrations
 good h; echo 'tests/big_fixture.rs' >> "$D/restactd.list"; run; bad_case "restactd package carries tests/" "tests/"
-good h2; echo 'src/tests/http_tests.rs' >> "$D/restactd.list"; run; [ "$RC" -eq 0 ] && ok "restactd unit-test sources under src/tests/: accepted" || bad "src/tests/ refused: $OUT"
-good h3; echo 'src/tests/fixtures/x.json' >> "$D/restactd.list"; run; bad_case "a fixtures path under src/tests/" "tests/"
-good h4; echo 'src/tests/data.bin' >> "$D/restactd.list"; run; bad_case "a non-.rs file under src/tests/" "tests/"
+n=1
+for f in src/tests/http_tests.rs src/tests.rs src/pg/tests.rs src/policy_tests.rs src/pg/store_tests.rs src/wasm_exec/data_tests/get.rs src/pg/tests/rows.rs; do
+  n=$((n + 1)); good "h$n"; echo "$f" >> "$D/restactd.list"; run; bad_case "a unit-test source ($f)" "unit-test source"; done
+good h9; echo 'src/tests/fixtures/x.json' >> "$D/restactd.list"; run; bad_case "a fixtures path under src/tests/" "tests/"
+good h10; echo 'src/tests/data.bin' >> "$D/restactd.list"; run; bad_case "a non-.rs file under src/tests/" "tests/"
+good h11; printf 'src/latests.rs\nsrc/contests/a.rs\nsrc/tests_util.rs\n' >> "$D/restactd.list"; run; [ "$RC" -eq 0 ] && ok "names that only resemble a unit-test source: accepted" || bad "a look-alike name refused: $OUT"
 good i; rm "$D/restact.list"; run; bad_case "missing listing" restact
 good j; sed -i '/Cargo.toml/d' "$D/restact-conformance.list"; run; bad_case "no Cargo.toml in the package" restact-conformance
 
@@ -44,11 +47,9 @@ recipe="$(sed -n '/^package-check:/,/^$/p' "$R/Makefile")"
 body="$recipe"
 for sc in $(printf '%s' "$recipe" | grep -oE 'scripts/[A-Za-z0-9_./-]+\.sh'); do [ -f "$R/$sc" ] && body="$body
 $(cat "$R/$sc")"; done
-if printf '%s' "$body" | grep -qE '(sed|grep -v|awk|tomllib|toml).*publish'; then ok "package-check strips publish = false in the scratch copy"
-else bad "make package-check must strip 'publish = false' in the scratch copy (sed/grep -v/awk over Cargo.toml)"; fi
 for tok in 'git archive' '--workspace' '--no-verify' '--offline' '--locked'; do
   if printf '%s' "$body" | grep -qF -e "$tok"; then ok "package-check builds on a scratch copy: uses '$tok'"
-  else bad "make package-check / package-check.sh must use '$tok' (git archive -> strip publish = false -> cargo package --workspace --no-verify --offline --locked)"; fi
+  else bad "make package-check / package-check.sh must use '$tok' (git archive -> cargo package --workspace --no-verify --offline --locked)"; fi
 done
 if python3 -I - "$R/.github/workflows/ci.yml" <<'PY'
 # A text scan, not PyYAML: this test runs in the heavy job, whose runner has no PyYAML.
@@ -64,30 +65,31 @@ for line in open(sys.argv[1]):
     m = re.match(r"^    runs-on:\s*(.+?)\s*$", line)
     if m: cur["runs-on"] = m.group(1)
     if re.search(r"\bmake package-check(\s|$)", line) and not line.lstrip().startswith("#"): cur["pc"] = True
-def arc(r):
-    # A literal arc-* label, or the routed expression (#470) whose private-repo label is arc-*.
-    r = str(r)
-    return r.startswith("arc-") or re.search(r"&& '(arc-[A-Za-z0-9_-]+)' \|\| 'ubuntu-latest'", r) is not None
 hit = [j["runs-on"] for j in jobs.values() if j["pc"]]
-sys.exit(0 if hit and all(arc(r) for r in hit) else 1)
+sys.exit(0 if hit and all(r == "ubuntu-26.04" for r in hit) else 1)
 PY
-then ok "ci.yml runs 'make package-check' in a job on an arc-* runner"
-else bad "ci.yml has no step running 'make package-check' on an arc-* (self-hosted) runner"; fi
+then ok "ci.yml runs 'make package-check' in a job on ubuntu-26.04"
+else bad "ci.yml has no step running 'make package-check' on ubuntu-26.04"; fi
 
 # The real flow against a scratch git repo of this tree. Control: untouched tree passes. Mutant: dropping
 # "wit/**" from host/Cargo.toml's include must fail it, naming wit.
 scratch="$tmp/scratch"; mkdir -p "$scratch"
-( cd "$R" && git ls-files -z --cached --others --exclude-standard | tar --null --ignore-failed-read -T - -cf - 2>/dev/null ) | tar -xf - -C "$scratch"
-( cd "$scratch" && git init -q && git add -A && git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t commit -q -m base ) >/dev/null 2>&1
+# Committed content, as package-check.sh packages it: earlier CI job steps can modify tracked files or leave unignored ones.
+git -C "$R" archive HEAD | tar -x -C "$scratch"
+# -f: the root Cargo.lock is tracked despite .gitignore's Cargo.lock pattern; without it --locked resolves offline
+# against whatever the CARGO_HOME holds.
+( cd "$scratch" && git init -q && git add -A -f && git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t commit -q -m base ) >/dev/null 2>&1
 pc() { ( cd "$scratch" && timeout 600 make package-check 2>&1 ); }
+# Enough of a failing run to diagnose it: cargo's error lines, else the last lines.
+why() { { printf '%s\n' "$1" | grep -E 'error|failed|lock file|package-check:' | tail -15; printf '%s\n' "$1" | tail -5; } | tr '\n' '|'; }
 OUT="$(pc)"; RC=$?
-if [ "$RC" -eq 0 ]; then ok "make package-check passes on the real tree (control)"; else bad "make package-check must pass on the real tree; rc=$RC out: $(printf '%s' "$OUT" | tail -3 | tr '\n' '|')"; fi
-sed -i 's|"wit/\*\*", ||' "$scratch/host/Cargo.toml"
+if [ "$RC" -eq 0 ]; then ok "make package-check passes on the real tree (control)"; else bad "make package-check must pass on the real tree; rc=$RC out: $(why "$OUT")"; fi
+sed -i 's|"wit/\*\*",||' "$scratch/host/Cargo.toml"
 if grep -q '"wit/\*\*"' "$scratch/host/Cargo.toml"; then bad "mutation did not apply (host/Cargo.toml include)"; fi
 ( cd "$scratch" && git add -A && git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t commit -q -m mut ) >/dev/null 2>&1
 OUT="$(pc)"; RC=$?
 if [ "$RC" -ne 0 ] && [ "$RC" -ne 127 ] && printf '%s' "$OUT" | grep -q 'package-check: restactd: .*wit'; then ok "include without wit/**: make package-check refuses, names restactd and wit"
-else bad "dropping wit/** from host/Cargo.toml include must fail make package-check naming restactd and wit; rc=$RC out: $(printf '%s' "$OUT" | tail -3 | tr '\n' '|')"; fi
+else bad "dropping wit/** from host/Cargo.toml include must fail make package-check naming restactd and wit; rc=$RC out: $(why "$OUT")"; fi
 
 # No subdirectory README rides along: an unanchored "README.md" include matches cli/docs/mcp/README.md.
 cd "$R" || exit 2

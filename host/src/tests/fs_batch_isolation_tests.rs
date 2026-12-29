@@ -48,9 +48,18 @@ fn js_opts() -> DeployOptions {
 fn wrapper(dir: &Path, name: &str, fail_at: Option<&str>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let host = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
-    let arm = fail_at.map(|p| format!("RESTACT_TEST_FS_BATCH_FAIL_AT='{p}'\nexport RESTACT_TEST_FS_BATCH_FAIL_AT\n")).unwrap_or_default();
+    let arm = fail_at
+        .map(|p| format!("RESTACT_TEST_FS_BATCH_FAIL_AT='{p}'\nexport RESTACT_TEST_FS_BATCH_FAIL_AT\n"))
+        .unwrap_or_default();
     let script = dir.join(name);
-    std::fs::write(&script, format!("#!/bin/sh\nRESTACT_CONSISTENCY='atomic-invocation'\nexport RESTACT_CONSISTENCY\n{arm}exec '{}' \"$@\"\n", host.display())).unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nRESTACT_CONSISTENCY='atomic-invocation'\nexport RESTACT_CONSISTENCY\n{arm}exec '{}' \"$@\"\n",
+            host.display()
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
 }
@@ -61,7 +70,10 @@ const Z1: &str = "fsbiso/z1";
 
 #[test]
 fn fsb_a_worker_whose_atomic_commit_the_store_refuses_part_way_leaves_every_object_unchanged() {
-    let js = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let js = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(js_runner) = std::fs::read(js) else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
         return;
@@ -76,7 +88,9 @@ fn fsb_a_worker_whose_atomic_commit_the_store_refuses_part_way_leaves_every_obje
     pe.set_confinement(None);
     pe.with_test_compile_child();
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-    let src = format!(r#"function invoke(i){{ obj.setAt("{A1}","k","new"); obj.setAt("{MID}","k","new"); obj.setAt("{Z1}","k","new"); return "ok"; }}"#);
+    let src = format!(
+        r#"function invoke(i){{ obj.setAt("{A1}","k","new"); obj.setAt("{MID}","k","new"); obj.setAt("{Z1}","k","new"); return "ok"; }}"#
+    );
     pe.deploy_source("fsbiso:go", src.as_bytes(), js_opts()).expect("deploy");
     let k = |p: &str| store.get_attrs(p).unwrap().get("k").and_then(|v| v.as_str().map(str::to_string));
     let seed = || {
@@ -89,8 +103,13 @@ fn fsb_a_worker_whose_atomic_commit_the_store_refuses_part_way_leaves_every_obje
     // Control: behind an unarmed wrapper the same verb lands all three writes.
     seed();
     pe.set_exe(wrapper(dir.path(), "worker-ok.sh", None));
-    pe.invoke("fsbiso:go", Some(VerbKind::Action), &anon, Vec::new()).unwrap_or_else(|e| panic!("control: the worker commit must succeed: {e:?}"));
-    assert_eq!([k(A1), k(MID), k(Z1)], [Some("new".into()), Some("new".into()), Some("new".into())], "control: the worker's batch landed");
+    pe.invoke("fsbiso:go", Some(VerbKind::Action), &anon, Vec::new())
+        .unwrap_or_else(|e| panic!("control: the worker commit must succeed: {e:?}"));
+    assert_eq!(
+        [k(A1), k(MID), k(Z1)],
+        [Some("new".into()), Some("new".into()), Some("new".into())],
+        "control: the worker's batch landed"
+    );
 
     // The armed worker's own store fails the middle key's state write.
     seed();
@@ -101,5 +120,9 @@ fn fsb_a_worker_whose_atomic_commit_the_store_refuses_part_way_leaves_every_obje
         Ok(out) => panic!("a refused commit must fail the call, got {}", String::from_utf8_lossy(&out)),
     };
     assert_eq!((status, code.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{detail}");
-    assert_eq!([k(A1), k(MID), k(Z1)], [Some("v0".into()), Some("v0".into()), Some("v0".into())], "no object the worker wrote moved");
+    assert_eq!(
+        [k(A1), k(MID), k(Z1)],
+        [Some("v0".into()), Some("v0".into()), Some("v0".into())],
+        "no object the worker wrote moved"
+    );
 }

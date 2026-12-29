@@ -72,24 +72,25 @@ const comps = (text) =>
   [...text.matchAll(/^\s*(\w+) = component "([^"]+)" "((?:[^"\\]|\\.)*)"/gm)].map((m) => ({ id: m[1], name: m[2], desc: m[3] }));
 const groups = (hostBlock) => {
   const out = {};
-  for (const m of hostBlock.matchAll(/^\s*group "([^"]+)"\s*\{/gm)) out[m[1]] = comps(block(hostBlock, m.index)).map((c) => c.name);
+  const labels = { HttpSurface: 'HTTP surface', ExecutionEngine: 'Execution engine', CapabilityConfinement: 'Capability confinement', ExecutorBackends: 'Executor backends', Discovery: 'Discovery', Support: 'Support' };
+  for (const m of hostBlock.matchAll(/^\s*(\w+) = component .* #Host(\w+) \}$/gm)) (out[labels[m[2]]] ??= []).push(m[1]);
   return out;
 };
-const viewKeys = (dsl) =>
-  [...dsl.matchAll(/^\s*(?:systemContext|container|component|deployment)\b.*"([A-Za-z0-9]+)"\s*\{\s*$/gm)].map((m) => m[1]);
+const viewPattern = /^\s*(?:deployment )?view (\w+)(?: of [\w.]+)? \{/gm;
+const viewKeys = (dsl) => [...dsl.matchAll(viewPattern)].map((m) => m[1]);
 const viewBody = (dsl, key) => {
-  const m = new RegExp(`^\\s*(?:systemContext|container|component|deployment)\\b.*"${key}"\\s*\\{\\s*$`, 'm').exec(dsl);
-  assert.ok(m, `view ${key} missing`);
+  const m = [...dsl.matchAll(viewPattern)].find((m) => m[1] === key);
+  assert.ok(m, "view missing: " + key);
   return block(dsl, m.index);
 };
 // Host edges as `a->b:label` (label with the Minor tag marked `*`).
 const edges = (dsl) =>
-  [...dsl.matchAll(/^\s*r_\w+ = restactd\.host\.(\w+) -> restactd\.host\.(\w+) "([^"]*)"(.*)$/gm)].map(
-    (m) => `${m[1]}->${m[2]}:${m[3]}${/"Minor"/.test(m[4]) ? '*' : ''}`);
+  [...dsl.matchAll(/^\s*restactd\.host\.(\w+) -> restactd\.host\.(\w+) "([^"]*)"(.*)$/gm)].map(
+    (m) => `${m[1]}->${m[2]}:${m[3]}${/#Minor/.test(m[4]) ? '*' : ''}`);
 // The same for the client core (`cli.core.*`) and the bridge (`mcp.bridge.*`), whose arrows are never Minor.
 const sysEdges = (dsl, sys) =>
   [...dsl.matchAll(new RegExp(`^\\s*${sys.replace('.', '\\.')}\\.(\\w+) -> ${sys.replace('.', '\\.')}\\.(\\w+) "([^"]*)"(.*)$`, 'gm'))].map(
-    (m) => `${m[1]}->${m[2]}:${m[3]}${/"Minor"/.test(m[4]) ? '*' : ''}`);
+    (m) => `${m[1]}->${m[2]}:${m[3]}${/#Minor/.test(m[4]) ? '*' : ''}`);
 const coreEdges = (dsl) => sysEdges(dsl, 'cli.core');
 const bridgeEdges = (dsl) => sysEdges(dsl, 'mcp.bridge');
 
@@ -99,6 +100,20 @@ test('header says the file is generated, and names the repository as its only so
   assert.match(first, /repository/);
   assert.doesNotMatch(first, /graft|wiring|call graph/i);
   assert.doesNotMatch(gen(FULL), /graft/i, 'no graft anywhere in the output');
+});
+
+test('LikeC4 defines its element kinds and uses native scoped and deployment views', () => {
+  const dsl = gen(FULL);
+  assert.match(dsl, /^specification \{/m);
+  for (const kind of ['person', 'softwareSystem', 'container', 'component']) assert.ok(dsl.includes('element ' + kind), kind);
+  for (const tag of ['Minor', 'Focus', 'External']) assert.ok(dsl.includes('tag ' + tag), tag);
+  assert.match(dsl, /^model \{/m);
+  assert.match(dsl, /^views \{/m);
+  assert.match(dsl, /view Containers of restactd \{/);
+  assert.match(dsl, /view HostComponents of restactd\.host \{/);
+  assert.match(dsl, /deployment view DockerDeployment \{/);
+  assert.doesNotMatch(dsl, /!identifiers|^workspace |deploymentEnvironment|containerInstance/m);
+  assert.doesNotMatch(dsl, / -> \w+ "Uses"/);
 });
 
 test('context: persons and externals appear when their sources exist', () => {
@@ -122,7 +137,7 @@ test('context: externals and agent vanish when their source is absent', () => {
   });
   const dsl = gen(d);
   for (const id of ['idp', 'postgres', 'origins', 'otel', 'secrets', 'agent', 'mcp']) {
-    assert.doesNotMatch(dsl, new RegExp(`^\\s*${id} = `, 'm'), id);
+    assert.doesNotMatch(block(dsl, dsl.indexOf('\nmodel {')), new RegExp(`^\\s*${id} = `, 'm'), id);
   }
   assert.doesNotMatch(dsl, /BridgeComponents/);
   assert.match(dsl, /^\s*client = person/m);
@@ -145,6 +160,7 @@ test('containers: host tech carries the Wasmtime version; runners, store, confor
   assert.doesNotMatch(line, /restactd \d/);
   for (const id of ['verbs', 'jsRunner', 'pyRunner', 'store']) assert.match(dsl, new RegExp(`^\\s*${id} = container`, 'm'), id);
   assert.match(dsl, /^\s*conformance = softwareSystem/m);
+  assert.match(dsl, /store = container .*"Memory or disk"/);
   assert.match(dsl, /^\s*bridge = container/m);
   const d = variant((r) => { rm(r, 'examples/py-runner'); rm(r, 'conformance'); });
   const dsl2 = gen(d);
@@ -175,7 +191,7 @@ test('component description is the first //! line, quotes escaped', () => {
   const host = comps(containerBlock(gen(FULL), 'host'));
   assert.equal(host.find((c) => c.name === 'invoke').desc, 'Invocation plane.');
   assert.equal(host.find((c) => c.name === 'store').desc, 'Object store.');
-  assert.equal(host.find((c) => c.name === 'caps').desc, "Capability 'gate' checks."); // a double quote would break the Mermaid export
+  assert.equal(host.find((c) => c.name === 'caps').desc, "Capability 'gate' checks.");
 });
 
 test('groups follow concept-node priority; ungrouped go to Support; empty groups omitted', () => {
@@ -217,6 +233,25 @@ test('edges: an arrow is a non-test use, labelled plain uses; test code, test fi
   assert.doesNotMatch(gen(FULL, 1), /restactd\.host\.(invoke_tests|tests|bin|it|tool|mem)\b/);
 });
 
+test('edges: a test file below a module adds no arrow, whatever its depth', () => {
+  const d = variant((r) => {
+    const put = (rel, use) => {
+      const f = path.join(r, rel);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, `//! Test code.\n${use}\n`);
+    };
+    put('host/src/store/mem_tests.rs', 'use crate::discovery::Doc;');
+    put('host/src/pg/events/replay_tests.rs', 'use crate::discovery::Doc;');
+    put('host/src/telemetry/tests/deep.rs', 'use crate::caps::Gate;');
+    put('host/src/telemetry/span_tests/deep.rs', 'use crate::store::Store;');
+    put('cli/src/route/nested_tests.rs', 'use crate::host::Host;');
+    put('cli/src/mcp/client/nested_tests.rs', 'use crate::mcp::tools::Tool;');
+  });
+  assert.deepEqual(edges(gen(d)), edges(gen(FULL)));
+  assert.deepEqual(coreEdges(gen(d)), coreEdges(gen(FULL)));
+  assert.deepEqual(bridgeEdges(gen(d)), bridgeEdges(gen(FULL)));
+});
+
 test('edges: a qualified-only pair is an arrow iff its weight reaches W (34 references below the default 35, 35 at it)', () => {
   const at = (w) => edges(gen(FULL, w)).filter((e) => e.startsWith('telemetry->'));
   assert.deepEqual(edges(gen(FULL)).filter((e) => e.startsWith('telemetry->')), ['telemetry->discovery:uses'], 'default W is 35');
@@ -238,9 +273,9 @@ test('edges: --min-weight only decides Minor on a use arrow, and weight is use l
   assert.equal(minor(gen(FULL, 100)), 9);
   assert.equal(minor(gen(FULL)), 9, 'at the default 35 only telemetry->discovery is strong');
   const dsl = gen(FULL);
-  assert.match(viewBody(dsl, 'HostComponents'), /exclude "relationship\.tag==Minor"/);
+  assert.match(viewBody(dsl, 'HostComponents'), /exclude \* -> \* where tag is #Minor/);
   assert.doesNotMatch(viewBody(dsl, 'HostHttpSurface'), /Minor/);
-  assert.match(viewBody(dsl, 'BridgeComponents'), /exclude "relationship\.tag==Minor"/);
+  assert.doesNotMatch(viewBody(dsl, 'BridgeComponents'), /#Minor/);
 });
 
 test('edges: the bridge and the client core never carry Minor, at any W', () => {
@@ -364,7 +399,7 @@ test('views: every view has autoLayout; non-group views use include *', () => {
 });
 
 const inc = (dsl, k) => [...viewBody(dsl, k).matchAll(/include\s+restactd\.host\.(\w+)/g)].map((m) => m[1]).sort();
-const exc = (dsl, k) => [...viewBody(dsl, k).matchAll(/exclude\s+(r_\w+)/g)].map((m) => m[1]).sort();
+const exc = (dsl, k) => [...viewBody(dsl, k).matchAll(/exclude restactd\.host\.(\w+) -> restactd\.host\.(\w+)/g)].map((m) => m[1] + '->' + m[2]).sort();
 
 test('group view: members plus only neighbours joined by a non-Minor edge', () => {
   const dsl = gen(FULL, 9); // strong: executor->caps (9), telemetry->util (34), telemetry->discovery (35)
@@ -376,13 +411,13 @@ test('group view: members plus only neighbours joined by a non-Minor edge', () =
   assert.deepEqual(inc(d3, 'HostDiscovery'), ['discovery', 'telemetry', 'util']);
 });
 
-test('group view: Minor edges touching a non-member are excluded by relationship id; member-member edges stay', () => {
+test('group view: Minor edges touching a non-member are excluded by endpoint pair; member-member edges stay', () => {
   const d3 = gen(FULL, 3);
-  assert.match(d3, /^\s*r_executor_store = restactd\.host\.executor -> restactd\.host\.store "uses" "" "Minor"/m);
-  assert.deepEqual(exc(d3, 'HostHttpSurface'), ['r_executor_store']);
-  assert.deepEqual(exc(d3, 'HostExecutionEngine'), ['r_invoke_caps']);
+  assert.match(d3, /^\s*restactd\.host\.executor -> restactd\.host\.store "uses" #Minor/m);
+  assert.deepEqual(exc(d3, 'HostHttpSurface'), ['executor->store']);
+  assert.deepEqual(exc(d3, 'HostExecutionEngine'), ['invoke->caps']);
   assert.deepEqual(exc(d3, 'HostDiscovery'), []);
-  assert.deepEqual(exc(gen(FULL, 9), 'HostSupport'), ['r_discovery_util']);
+  assert.deepEqual(exc(gen(FULL, 9), 'HostSupport'), ['discovery->util']);
   const all = gen(FULL, 100); // every arrow Minor, so no neighbours at all
   assert.deepEqual(inc(all, 'HostHttpSurface'), ['egress', 'invoke', 'lib']);
   assert.deepEqual(exc(all, 'HostHttpSurface'), []);
@@ -395,6 +430,9 @@ test('a group over 12 members splits into numbered views by sorted module name',
   const dsl = gen(d, 100); // no strong arrow, so no neighbour joins a view
   const keys = viewKeys(dsl).filter((k) => k.startsWith('HostSupport'));
   assert.deepEqual(keys.sort(), ['HostSupport1', 'HostSupport2']);
+  // LikeC4 treats slashes in titles as folder separators.
+  assert.match(viewBody(dsl, 'HostSupport1'), /title "Support \(1 of 2\)"/);
+  for (const key of viewKeys(dsl)) assert.match(viewBody(dsl, key), /description ".+"/, key);
   const m1 = inc(dsl, 'HostSupport1'), m2 = inc(dsl, 'HostSupport2');
   assert.equal(m1.length + m2.length, 17); // oidc, telemetry, util + 14
   assert.ok(m1.length <= 12 && m2.length <= 12);
@@ -414,16 +452,17 @@ test('client core: the bridge builds on the core and still calls the host itself
   const dsl = gen(FULL);
   const m = /^\s*core = container/m.exec(dsl);
   assert.deepEqual(comps(block(dsl, m.index)).map((c) => c.name).sort(), ['host', 'route'], 'the bridge module and lib.rs are not core components');
-  assert.match(dsl, /^\s*mcp\.bridge -> restactd\.host "Calls verbs" "HTTP"$/m);
-  assert.match(dsl, /^\s*mcp\.bridge -> cli\.core "Builds on" "Rust crate"$/m);
-  assert.match(dsl, /^\s*mcp\.bridge -> cli\.core\.host "Makes its HTTP calls through" "Rust crate"$/m);
+  assert.match(dsl, /^\s*mcp\.bridge -> restactd\.host "Calls verbs" { technology "HTTP" }$/m);
+  assert.match(dsl, /^\s*mcp\.bridge -> cli\.core "Uses HTTP client" { technology "Rust crate" }$/m);
+  assert.match(dsl, /^\s*mcp\.bridge -> cli\.core\.host "Uses HTTP client" { technology "Rust crate" }$/m);
   assert.doesNotMatch(dsl, /cli\.core(\.\w+)? -> restactd\.host/);
   assert.ok(viewKeys(dsl).includes('ClientCoreComponents'));
   assert.doesNotMatch(viewBody(dsl, 'ClientCoreComponents'), /exclude/, 'core edges are never hidden as Minor');
-  assert.match(viewBody(dsl, 'SystemContext'), /^\s*include agent$/m, 'the agent is shown beside the bridge');
+  assert.match(dsl, /agent -> mcp\.bridge "Calls tools"/);
+  assert.match(viewBody(dsl, 'SystemContext'), /exclude cli\b/);
   const noHost = variant((r) => rm(r, 'cli/src/host.rs'));
   const nh = gen(noHost);
-  assert.match(nh, /^\s*mcp\.bridge -> cli\.core "Builds on" "Rust crate"$/m);
+  assert.match(nh, /^\s*mcp\.bridge -> cli\.core "Uses HTTP client" { technology "Rust crate" }$/m);
   assert.doesNotMatch(nh, /cli\.core\.host/, 'no edge to a host module the core does not have');
   const noBridge = gen(variant((r) => { rmSource(r, 'cli/src/mcp/mod.rs'); rmSource(r, 'cli/src/mcp/tools.rs'); rm(r, 'cli/src/mcp'); }));
   assert.match(noBridge, /^\s*cli = softwareSystem/m);
@@ -433,7 +472,20 @@ test('client core: the bridge builds on the core and still calls the host itself
 
 test('deployment: compose services and Dockerfile become deployment nodes', () => {
   const dsl = gen(FULL);
-  for (const n of ['postgres', 'node-a', 'openbao']) assert.match(dsl, new RegExp(`deploymentNode "${n}"`), n);
+  assert.match(dsl, /^deployment \{/m);
+  assert.match(dsl, /instanceOf restactd\.host/);
+  assert.match(dsl, /instanceOf restactd\.jsRunner/);
+  assert.match(viewBody(dsl, 'DockerDeployment'), /include image\.\*/);
+  for (const n of ['postgres', 'node-a', 'openbao']) assert.ok(dsl.includes('= composeService "' + n + '"'), n);
+  const real = generate({ root: REPO_ROOT, themePath: THEME });
+  assert.match(real, /node-a -> postgres /);
+  assert.match(real, /node-b -> postgres /);
+  assert.match(real, /host -> openbao /);
+  assert.match(real, /token-writer -> host ".*shared volume/);
+  assert.doesNotMatch(block(real, real.indexOf('\ndeployment {')), /\/data\b/);
+  const odd = variant((r) => fs.appendFileSync(path.join(r, 'docker-compose.openbao.yml'), '  9.db:\n  _service_0:\n'));
+  const services = [...gen(odd).matchAll(/^\s*([a-zA-Z_][\w-]*) = composeService /gm)].map((m) => m[1]);
+  assert.equal(new Set(services).size, 5, 'Compose names map to distinct LikeC4 IDs');
   const d = variant((r) => { rm(r, 'Dockerfile'); rm(r, 'docker-compose.postgres.yml'); rm(r, 'docker-compose.openbao.yml'); });
   assert.ok(!viewKeys(gen(d)).includes('DockerDeployment'));
 });
@@ -450,7 +502,7 @@ test('deterministic and sorted', () => {
   assert.equal(a, b);
   const cp = variant();
   assert.equal(gen(cp), a, 'independent of checkout location');
-  const e = [...a.matchAll(/^\s*r_\w+ = restactd\.host\.\w+ -> .*$/gm)].map((m) => m[0].trim());
+  const e = [...a.matchAll(/^\s*restactd\.host\.\w+ -> .*$/gm)].map((m) => m[0].trim());
   assert.deepEqual(e, [...e].sort());
   assert.doesNotMatch(a, /\d{4}-\d{2}-\d{2}T\d{2}:/, 'no timestamps');
 });
@@ -506,10 +558,10 @@ test('CLI: --stdout prints the DSL; the default out is under root; --min-weight 
   assert.match(so.stdout, /HostComponents/);
   const r = cli('--root', d);
   assert.equal(r.status, 0, r.stderr);
-  const out = path.join(d, 'docs/architecture/c4/workspace.dsl');
+  const out = path.join(d, 'docs/architecture/c4/workspace.c4');
   assert.equal(fs.readFileSync(out, 'utf8'), so.stdout);
   assert.equal(so.stdout, gen(d), 'the CLI default is the library default (W = 35)');
-  const custom = path.join(d, 'x/y/w.dsl');
+  const custom = path.join(d, 'x/y/w.c4');
   assert.equal(cli('--root', d, '--out', custom, '--min-weight', '2').status, 0);
   // at W = 2 the weight-1 arrows are Minor: executor->store, pg->store, oidc->store
   assert.equal(edges(fs.readFileSync(custom, 'utf8')).filter((e) => e.endsWith('*')).length, 3);
@@ -528,37 +580,33 @@ test('smoke: real repo generates >= 10 host components, lib has arrows, and no g
 
 test('styles: deployment nodes are styled; each view carries its chosen autoLayout keyword', () => {
   const dsl = gen(FULL);
-  assert.match(dsl, /element "Deployment Node" \{/);
-  assert.match(dsl, /element "Infrastructure Node" \{/);
-  for (const [k, dir] of Object.entries({ SystemContext: 'tb', Containers: 'tb', HostComponents: 'tb', HostCapabilityConfinement: 'lr', DockerDeployment: 'tb' })) {
-    assert.match(viewBody(dsl, k), new RegExp(`autoLayout ${dir}\\b`), k);
+  assert.match(dsl, /deploymentNode dockerImage \{/);
+  assert.match(dsl, /deploymentNode composeService \{/);
+  for (const k of viewKeys(dsl)) {
+    const dir = ['SystemContext', 'BridgeComponents', 'HostCapabilityConfinement'].includes(k) ? 'TopBottom' : 'LeftRight';
+    assert.ok(viewBody(dsl, k).includes(`autoLayout ${dir}`), k);
   }
   assert.doesNotMatch(dsl, /\\"/, 'no escaped double quotes anywhere');
 });
 
 const hex = (name) => new RegExp(`--c4-${name}:\\s*(#[0-9a-f]{6})`).exec(fs.readFileSync(THEME, 'utf8'))[1];
-const styleOf = (dsl, tag) => new RegExp(`element "${tag}" \\{([^}]*)\\}`).exec(dsl)[1];
 
-test('palette: element styles come from the --c4-* tokens in the theme file', () => {
+test('palette: LikeC4 derives its native styles from theme base colours', () => {
   const dsl = gen(FULL);
-  assert.match(styleOf(dsl, 'Person'), new RegExp(`background ${hex('person')}[\\s\\S]*stroke ${hex('person-line')}`));
-  assert.match(styleOf(dsl, 'Container'), new RegExp(`background ${hex('element')}[\\s\\S]*stroke ${hex('element-line')}`));
-  assert.match(styleOf(dsl, 'External'), new RegExp(`background ${hex('external')}[\\s\\S]*stroke ${hex('external-line')}`));
-  assert.match(styleOf(dsl, 'External'), /border dashed/);
-  assert.match(dsl, new RegExp(`relationship "Relationship" \\{[^}]*color ${hex('edge')}`));
-  for (const tag of ['Person', 'Software System', 'Container', 'Component']) assert.match(styleOf(dsl, tag), new RegExp(`color ${hex('ink')}`), tag);
-  assert.match(styleOf(dsl, 'External'), new RegExp(`color ${hex('ink-soft')}`), 'external text is the soft ink');
+  for (const [role, token] of Object.entries({ actor: 'person-line', normal: 'element-line', outside: 'external-line', accent: 'focus-line', arrow: 'edge' })) {
+    assert.ok(dsl.includes('color ' + role + ' ' + hex(token)), role);
+    assert.ok(dsl.includes('color ' + role + ' }'), role);
+  }
+  assert.match(dsl, /element person \{ style \{ shape person color actor/);
+  assert.match(dsl, /style element\.tag = #External \{ border dashed color outside/);
+  assert.match(dsl, /style element\.tag = #Focus \{ color accent/);
 });
 
-test('palette: the focus colour marks only the restactd system and host, and no other element', () => {
-  const dsl = gen(FULL);
-  assert.match(styleOf(dsl, 'Focus'), new RegExp(`stroke ${hex('focus-line')}`));
-  const uses = dsl.split('\n').filter((l) => /"Focus"/.test(l) && /=\s*(softwareSystem|container|component|person)\b/.test(l));
+test('palette: only restactd and the host have the focus tag', () => {
+  const uses = gen(FULL).split('\n').filter((l) => /#Focus/.test(l) && /=\s*(softwareSystem|container|component|person)\b/.test(l));
   assert.equal(uses.length, 2, uses.join('\n'));
   assert.ok(uses.some((l) => /^\s*restactd = softwareSystem/.test(l)));
   assert.ok(uses.some((l) => /^\s*host = container/.test(l)));
-  const others = dsl.split(hex('focus-line')).length - 1;
-  assert.equal(others, 1, 'the focus line colour appears in one style only');
 });
 
 test('palette: a missing token is an error naming it; so is a missing theme file', () => {
@@ -581,10 +629,10 @@ test('palette: the exported palette is parsed from the theme, not hard-coded', (
 
 test('--check: passes on the committed file, fails on drift or a missing file, and never writes', () => {
   const d = variant();
-  const committed = path.join(d, 'docs/architecture/c4/workspace.dsl');
+  const committed = path.join(d, 'docs/architecture/c4/workspace.c4');
   const missing = cli('--root', d, '--check');
   assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /workspace\.dsl/);
+  assert.match(missing.stderr, /workspace\.c4/);
   assert.match(missing.stderr, /make c4-gen/);
   assert.equal(fs.existsSync(committed), false, '--check must not write the file');
   assert.equal(cli('--root', d).status, 0);
@@ -639,7 +687,7 @@ test('HostComponents overview includes only modules joined by a non-minor edge',
   const inc = [...body.matchAll(/include restactd\.host\.(\w+)/g)].map((m) => m[1]);
   assert.ok(inc.length > 0 && inc.length < comps(containerBlock(dsl, 'host')).length);
   const strong = new Set();
-  for (const m of dsl.matchAll(/^\s*r_\w+ = restactd\.host\.(\w+) -> restactd\.host\.(\w+) "[^"]*"\s*$/gm)) { strong.add(m[1]); strong.add(m[2]); }
+  for (const m of dsl.matchAll(/^\s*restactd\.host\.(\w+) -> restactd\.host\.(\w+) "[^"]*"\s*$/gm)) { strong.add(m[1]); strong.add(m[2]); }
   assert.deepEqual([...inc].sort(), [...strong].sort());
   const bare = variant(null, MINIMAL);
   assert.match(viewBody(gen(bare), 'HostComponents'), /include \*/, 'no strong edge: fall back to everything');

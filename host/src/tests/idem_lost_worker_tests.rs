@@ -24,7 +24,9 @@ fn guest(rel: &str) -> Option<Vec<u8>> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel);
     match std::fs::read(p) {
         Ok(v) => Some(v),
-        Err(_) if std::env::var("RESTACT_REQUIRE_SDK").as_deref() == Ok("1") => panic!("RESTACT_REQUIRE_SDK=1 but {rel} is not built"),
+        Err(_) if std::env::var("RESTACT_REQUIRE_SDK").as_deref() == Ok("1") => {
+            panic!("RESTACT_REQUIRE_SDK=1 but {rel} is not built")
+        }
         Err(_) => {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, rel);
             None
@@ -46,11 +48,16 @@ impl Host {
     /// Process isolation over a data directory; `exe` is the worker executable the parent spawns.
     fn isolated(kill_ms: u64, exe: impl FnOnce(&Path) -> PathBuf) -> Host {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
+        let store: Arc<dyn crate::store::Store> =
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
         pe.set_confinement(None);
-        crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+        crate::store::FsStore::open(crate::store::fs_store_root(dir.path()))
+            .expect("worker store")
+            .page_token_key(&[7u8; 32])
+            .expect("page-token key");
         pe.with_test_compile_child();
         pe.set_exe(exe(dir.path()));
         pe.set_worker_timeout_ms(kill_ms);
@@ -87,29 +94,53 @@ fn state(exec: Arc<dyn crate::executors::Executor>, store: Arc<dyn crate::store:
     let st = crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
-    Arc::new(st)
+    st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], false));
+    let st = Arc::new(st);
+    crate::discovery::refresh_advertised_features(&st);
+    st
 }
 
 async fn call(st: &Arc<AppState>, method: &str, uri: &str, key: Option<&str>, body: &str) -> (StatusCode, String) {
-    let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")));
+    let (status, _, text) = call_with(st, method, uri, key, &[], body).await;
+    (status, text)
+}
+
+/// `call` with extra request headers; the response headers are returned too.
+async fn call_with(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    key: Option<&str>,
+    extra: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut b =
+        Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")));
     if let Some(k) = key {
         b = b.header("idempotency-key", k);
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body.to_string())).unwrap()).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    (status, String::from_utf8_lossy(&bytes).to_string())
+    for (k, v) in extra {
+        b = b.header(*k, *v);
+    }
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    (parts.status, parts.headers, String::from_utf8_lossy(&bytes).to_string())
 }
 
 async fn deploy(st: &Arc<AppState>, verb: &str, wall_ms: u64, wasm: &[u8]) {
-    let uri = format!("/v1/modules?verb={verb}&kind=action&exec=public&wall_ms={wall_ms}");
+    let uri = format!("/act/modules?verb={verb}&kind=action&exec=public&wall_ms={wall_ms}");
     let b = Request::builder()
         .method("POST")
         .uri(uri)
         .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")))
         .header(header::CONTENT_TYPE, "application/wasm")
         .header(header::CONTENT_LENGTH, wasm.len());
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(wasm.to_vec())).unwrap()).await.unwrap();
+    let resp =
+        crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(wasm.to_vec())).unwrap()).await.unwrap();
     let s = resp.status();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     assert_eq!(s, StatusCode::CREATED, "deploy {verb}: {}", String::from_utf8_lossy(&body));
@@ -126,17 +157,17 @@ async fn a_worker_lost_with_no_reply_leaves_the_key_accepted_and_a_resend_never_
     let h = Host::isolated(1_500, |d| script(d, "lost.sh", "echo x >> '{count}'\nexec sleep 120"));
     deploy(&h.st, "lw/{id}:run", 30_000, &wasm).await;
 
-    let (first, body) = call(&h.st, "POST", "/v1/lw/1:run", Some("k-lost"), "sleep:10").await;
+    let (first, body) = call(&h.st, "POST", "/act/lw/1:run", Some("k-lost"), "sleep:10").await;
     assert!(first.is_client_error() || first.is_server_error(), "the lost run answers an error: {first} {body}");
     assert_eq!(h.spawns(), 1, "the first call spawned one worker");
 
-    let (again, body) = call(&h.st, "POST", "/v1/lw/1:run", Some("k-lost"), "sleep:10").await;
+    let (again, body) = call(&h.st, "POST", "/act/lw/1:run", Some("k-lost"), "sleep:10").await;
     assert_eq!(again, StatusCode::CONFLICT, "a worker lost with no reply may have run: the resend is refused: {body}");
     assert!(body.contains("conflict") && body.contains("lost"), "the refusal names a lost first request: {body}");
     assert_eq!(h.spawns(), 1, "the resend ran nothing: no second worker was spawned");
 
     // Control: the refusal is the key's, not the route's. A fresh key spawns a worker.
-    let (_, _) = call(&h.st, "POST", "/v1/lw/1:run", Some("k-other"), "sleep:10").await;
+    let (_, _) = call(&h.st, "POST", "/act/lw/1:run", Some("k-other"), "sleep:10").await;
     assert_eq!(h.spawns(), 2, "control: a new key starts a new run");
 }
 
@@ -155,16 +186,16 @@ async fn a_worker_that_commits_and_returns_no_reply_leaves_the_key_accepted_and_
     });
     deploy(&h.st, "cw/{id}:probe", 30_000, &wasm).await;
 
-    let (first, body) = call(&h.st, "POST", "/v1/cw/1:probe", Some("k-commit"), "set greeting hello").await;
+    let (first, body) = call(&h.st, "POST", "/act/cw/1:probe", Some("k-commit"), "set greeting hello").await;
     assert!(!first.is_success(), "the parent never saw the reply: {first} {body}");
-    let (_, noun) = call(&h.st, "GET", "/v1/cw/1", None, "").await;
+    let (_, noun) = call(&h.st, "GET", "/act/cw/1", None, "").await;
     assert!(noun.contains("hello"), "the worker's write committed before it was lost: {noun}");
     assert_eq!(h.spawns(), 1);
 
-    let (again, body) = call(&h.st, "POST", "/v1/cw/1:probe", Some("k-commit"), "set greeting changed").await;
+    let (again, body) = call(&h.st, "POST", "/act/cw/1:probe", Some("k-commit"), "set greeting changed").await;
     assert_eq!(again, StatusCode::CONFLICT, "the committed run's key is accepted, not released: {body}");
     assert_eq!(h.spawns(), 1, "the resend spawned no worker, so the verb did not run again");
-    let (_, noun) = call(&h.st, "GET", "/v1/cw/1", None, "").await;
+    let (_, noun) = call(&h.st, "GET", "/act/cw/1", None, "").await;
     assert!(noun.contains("hello") && !noun.contains("changed"), "nothing was written a second time: {noun}");
 }
 
@@ -183,9 +214,12 @@ async fn a_wall_limit_stop_releases_the_key_on_both_backends() {
     for (name, h, wall_ms) in cases {
         let verb = "wl/{id}:run";
         deploy(&h.st, verb, wall_ms, &wasm).await;
-        let (first, body) = call(&h.st, "POST", "/v1/wl/1:run", Some("k-wall"), "sleep:20000").await;
-        assert!(!first.is_success() && first != StatusCode::CONFLICT, "[{name}] the first run stops on its limit: {first} {body}");
-        let (second, body) = call(&h.st, "POST", "/v1/wl/1:run", Some("k-wall"), "sleep:10").await;
+        let (first, body) = call(&h.st, "POST", "/act/wl/1:run", Some("k-wall"), "sleep:20000").await;
+        assert!(
+            !first.is_success() && first != StatusCode::CONFLICT,
+            "[{name}] the first run stops on its limit: {first} {body}"
+        );
+        let (second, body) = call(&h.st, "POST", "/act/wl/1:run", Some("k-wall"), "sleep:10").await;
         assert_eq!(
             (second, body.as_str()),
             (StatusCode::OK, "slept:10"),
@@ -201,14 +235,129 @@ async fn a_worker_that_finds_the_code_gone_releases_the_key() {
     let Some(wasm) = guest(CLOCK) else { return };
     let h = Host::isolated(30_000, |_| real_worker());
     deploy(&h.st, "gone/{id}:run", 30_000, &wasm).await;
-    let blob = crate::store::fs_store_root(&h.dir).join("blobs").join(format!("{}.wasm", crate::store::sha256_hex(&wasm)));
+    let blob =
+        crate::store::fs_store_root(&h.dir).join("blobs").join(format!("{}.wasm", crate::store::sha256_hex(&wasm)));
     assert!(blob.is_file(), "control: the blob is where the test removes it");
     std::fs::remove_file(&blob).unwrap();
 
-    let (first, body) = call(&h.st, "POST", "/v1/gone/1:run", Some("k-gone"), "sleep:10").await;
+    let (first, body) = call(&h.st, "POST", "/act/gone/1:run", Some("k-gone"), "sleep:10").await;
     assert_eq!(first, StatusCode::SERVICE_UNAVAILABLE, "the worker's check at invoke answers 503: {body}");
 
     std::fs::write(&blob, &wasm).unwrap();
-    let (again, body) = call(&h.st, "POST", "/v1/gone/1:run", Some("k-gone"), "sleep:10").await;
-    assert_eq!((again, body.as_str()), (StatusCode::OK, "slept:10"), "the refusal released the key, so the retry runs: {body}");
+    let (again, body) = call(&h.st, "POST", "/act/gone/1:run", Some("k-gone"), "sleep:10").await;
+    assert_eq!(
+        (again, body.as_str()),
+        (StatusCode::OK, "slept:10"),
+        "the refusal released the key, so the retry runs: {body}"
+    );
+}
+
+/// A worker that cannot start its executor ran nothing: the call answers `503` with `Retry-After` and the key is
+/// released, so it runs, once, when the store is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_cannot_start_releases_the_key() {
+    let (Some(wasm), real) = (guest(CLOCK), real_worker()) else { return };
+    let h = Host::isolated(30_000, |d| {
+        script(d, "counted.sh", &format!("echo x >> '{{count}}'\nexec '{}' \"$@\"", real.display()))
+    });
+    deploy(&h.st, "ws/{id}:run", 30_000, &wasm).await;
+    let key = crate::store::fs_store_root(&h.dir).join("page-token.key");
+    let aside = key.with_extension("aside");
+    std::fs::rename(&key, &aside).expect("the key is where the test removes it");
+
+    for attempt in 1..=2 {
+        let (status, headers, body) = call_with(&h.st, "POST", "/act/ws/1:run", Some("k-start"), &[], "sleep:10").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "attempt {attempt}: {body}");
+        assert_eq!(headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "attempt {attempt}");
+        assert_eq!(h.spawns(), attempt, "each attempt reached a worker: the claim was released");
+    }
+
+    std::fs::rename(&aside, &key).unwrap();
+    let ran = call(&h.st, "POST", "/act/ws/1:run", Some("k-start"), "sleep:10").await;
+    assert_eq!(ran, (StatusCode::OK, "slept:10".to_string()), "the same key runs once the store is back");
+    let replay = call(&h.st, "POST", "/act/ws/1:run", Some("k-start"), "sleep:10").await;
+    assert_eq!(replay, ran, "a further resend is the stored answer");
+    assert_eq!(h.spawns(), 3, "and runs nothing: exactly one execution");
+}
+
+// ---- the write scope on the replay of a lost run (ADR-0187) ---------------------------------------------
+
+const SCOPE: &str = "restact-write-scope";
+
+fn echoed(h: &axum::http::HeaderMap) -> Option<String> {
+    let all: Vec<&str> = h.get_all(SCOPE).iter().filter_map(|v| v.to_str().ok()).collect();
+    (!all.is_empty()).then(|| all.join(", "))
+}
+
+/// A keyed, scoped action whose worker is lost: the key is accepted, and the 409 on the resend names the scope the lost
+/// run was started under, whatever scope the resend sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_run_whose_worker_is_lost_answers_the_resend_with_its_original_scope() {
+    let Some(wasm) = guest(CLOCK) else { return };
+    let h = Host::isolated(1_500, |d| script(d, "lost.sh", "echo x >> '{count}'\nexec sleep 120"));
+    deploy(&h.st, "ls/{id}:run", 30_000, &wasm).await;
+    let scoped = [("restact-write-scope", "\"ls/1\"")];
+
+    let (first, _, body) = call_with(&h.st, "POST", "/act/ls/1:run", Some("k-ls"), &scoped, "sleep:10").await;
+    assert!(!first.is_success(), "the lost run answers an error: {first} {body}");
+    assert_eq!(h.spawns(), 1);
+
+    for (what, extra) in [
+        ("a different scope", vec![("restact-write-scope", "\"other/x\"")]),
+        ("no scope", vec![]),
+        ("none", vec![("restact-write-scope", "none")]),
+    ] {
+        let (again, headers, body) = call_with(&h.st, "POST", "/act/ls/1:run", Some("k-ls"), &extra, "sleep:10").await;
+        assert_eq!(again, StatusCode::CONFLICT, "the resend with {what}: {body}");
+        assert_eq!(
+            echoed(&headers).as_deref(),
+            Some("\"ls/1\""),
+            "the 409 for the resend with {what} carries the lost run's scope"
+        );
+    }
+    assert_eq!(h.spawns(), 1, "no resend ran anything");
+
+    // Control: a lost run that was not scoped has a 409 with no scope field, whatever the resend sends.
+    call(&h.st, "POST", "/act/ls/1:run", Some("k-plain"), "sleep:10").await;
+    let (again, headers, body) = call_with(
+        &h.st,
+        "POST",
+        "/act/ls/1:run",
+        Some("k-plain"),
+        &[("restact-write-scope", "\"other/x\"")],
+        "sleep:10",
+    )
+    .await;
+    assert_eq!(again, StatusCode::CONFLICT, "{body}");
+    assert_eq!(echoed(&headers), None, "an unscoped lost run's 409 carries no scope");
+}
+
+/// The same for an HTTP-verb action (its own commit site): a worker lost with no reply, resend 409 with the original scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_http_verb_run_whose_worker_is_lost_answers_the_resend_with_its_original_scope() {
+    let Some(wasm) = guest(CLOCK) else { return };
+    let h = Host::isolated(1_500, |d| script(d, "lost.sh", "echo x >> '{count}'\nexec sleep 120"));
+    let uri = "/act/modules?verb=lh/{id}:run&kind=action&exec=public&http=true&wall_ms=30000";
+    let b = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .header(header::CONTENT_LENGTH, wasm.len());
+    let resp =
+        crate::build_router(h.st.clone(), Vec::new()).oneshot(b.body(Body::from(wasm.clone())).unwrap()).await.unwrap();
+    let s = resp.status();
+    let text = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(s, StatusCode::CREATED, "deploy as an HTTP verb: {}", String::from_utf8_lossy(&text));
+
+    let scoped = [("restact-write-scope", "\"lh/1\"")];
+    let (first, _, body) = call_with(&h.st, "POST", "/act/lh/1:run", Some("k-lh"), &scoped, "sleep:10").await;
+    assert!(!first.is_success(), "the lost run answers an error: {first} {body}");
+    assert_eq!(h.spawns(), 1, "the HTTP verb ran in a worker");
+    let (again, headers, body) =
+        call_with(&h.st, "POST", "/act/lh/1:run", Some("k-lh"), &[("restact-write-scope", "\"other/x\"")], "sleep:10")
+            .await;
+    assert_eq!(again, StatusCode::CONFLICT, "{body}");
+    assert_eq!(echoed(&headers).as_deref(), Some("\"lh/1\""), "the HTTP-verb 409 carries the lost run's scope");
+    assert_eq!(h.spawns(), 1, "the resend ran nothing");
 }

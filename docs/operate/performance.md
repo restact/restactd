@@ -1,6 +1,6 @@
 # Performance
 
-This page gives measured latency, throughput, cold-start and memory figures for restactd, the command that produced them, and what to size from them. The numbers describe one machine on one day. Treat them as an order of magnitude and run the benchmark on your own hardware before you plan capacity.
+Use these latency, throughput, cold-start and memory measurements to estimate the order of magnitude for your deployment. They describe one machine. Run the benchmark on your own hardware before you plan capacity.
 
 ## What was measured
 
@@ -104,7 +104,11 @@ The worker does not read the deployed components when it rebuilds the registry. 
 
 ##### Stored objects
 
-The filesystem store loads its object path index on every isolated call: about 28 ms of the call at 100,000 objects and about 290 ms at 1,000,000. PostgreSQL does not. Its figures stay flat from 0 to 1,000,000 objects, at about 19 ms.
+A create or a delete appends one line to the filesystem store's object index, so that write does not grow with the number of stored objects. After many deletes, or once creates have outgrown the part last rewritten, one request [rewrites the index](storage.md#the-object-index).
+
+The filesystem store loads that index on every isolated call, so the load grows with the number of stored objects. It was measured on a different, slower machine from the rest of this page (Intel i7-8665U, 4 cores, 8 threads, 23 GiB RAM, btrfs), so compare these figures only with each other. Just before a rewrite that creates alone would trigger, the load took about 31 ms at 100,000 objects and 280 ms at 1,000,000. Just after a rewrite it took about 21 and 222 ms. After many deletes the file can grow larger before a rewrite, which was not measured. The filesystem rows with stored objects in the table above were measured with the earlier index format.
+
+PostgreSQL loads no index. Its figures stay flat from 0 to 1,000,000 objects, at about 19 ms.
 
 ##### The exit wait
 
@@ -116,7 +120,7 @@ Memory grows the same way. At 10,000 routes the parent held 143 MB (filesystem) 
 
 - Count the deployed routes. The call cost follows them whether they share one component or each has its own.
 - On the filesystem store, a large object count adds to every isolated call. Past about 100,000 objects, consider PostgreSQL, whose call time did not change with the object count in these runs.
-- With 100 routes or 100 components a call stayed under about 22 ms at p50 (23 ms at p99) on either store. A deployment of thousands calls for running the benchmark against your own verbs first.
+- With 100 routes or 100 components, a call stayed under about 22 ms at p50 (23 ms at p99) on either store. If you plan to deploy thousands of routes or components, benchmark your own verbs first.
 
 ### Cold start
 
@@ -124,7 +128,7 @@ A fresh upload is a new content hash, so the host has not seen it before. The co
 
 | Measure | Compile cache on | Compile cache off |
 |---|---|---|
-| Upload of a new Rust component (`POST /v1/modules`) | 23 ms | 22 ms |
+| Upload of a new Rust component (`POST /act/modules`) | 23 ms | 22 ms |
 | Upload of new JavaScript or Python source | 6 ms | 6 ms |
 | First call after upload, in process (Rust / JavaScript / Python) | 0.6 / 1.0 / 0.7 ms | 0.7 / 1.1 / 0.7 ms |
 | First call after upload, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 31–92 / 188–374 / 720–1,572 ms |
@@ -148,6 +152,26 @@ Resident memory of the host process, in process, with a fresh host for every sam
 
 The last column is the peak at 64 minus the peak at 1, divided by 63. Memory does not grow evenly: a few concurrent calls cost more each than many, because the first calls set up buffers the later ones reuse. These verbs allocate almost nothing of their own. A verb that holds a large input, builds a large result or raises its `mem_mb` costs that much more.
 
+### Mixed workload with sign-in: results
+
+Four signed-in users, each with 1,000 private objects of about 1 KB, read, replace and list their own objects at the same time over 80 connections, 32 of them writing: 80% `GET`, 15% `PUT` and 5% listings of 50 objects. The [command](#mixed-workload-with-sign-in) sends a fixed total rate for 30 seconds. Each figure is the median of 3 runs, and latency counts from the moment a request was due to be sent.
+
+| Requests per second offered | Read p50 / p99 | Write p50 / p99 | Listing p50 / p99 |
+|---|---|---|---|
+| 400 | 0.23 / 0.55 ms | 17 / 79 ms | 1.4 / 2.4 ms |
+| 1,600 | 0.20 / 0.37 ms | 17 / 240 ms | 1.4 / 2.3 ms |
+| 6,400 | 0.20 / 0.59 ms | writes stopped at about 595/s | 1.5 / 2.8 ms |
+
+Every request succeeded at every rate. The write p99 varied between runs: 73 to 99 ms at 400 a second and 155 ms to 1.2 s at 1,600. At 6,400 a second, 960 of them were writes. The host completed about 595 writes a second (509 to 599 across the three runs), and sending them took 48 to 57 seconds instead of 30. Reads and listings kept their rates of 5,120 and 320 a second and finished first, so the mix did not hold to the end of those runs. The write latencies at that rate measure the queue, not a write, so the table leaves them out.
+
+These figures hold under these conditions:
+
+- One host, in process, on the filesystem store, with HS256 tokens. Release build of 0.1.0-rc.2, no optional features, Rust 1.100.1.
+- The desktop described under [What was measured](#what-was-measured), on Linux 7.3. The data directory was on its NVMe SSD (btrfs on an encrypted volume), not on tmpfs, so disk speed is part of these figures.
+- The load generator ran on the same machine. No build was running when the runs began or ended, and about 17 GB of swap was in use. The one-minute load average was 2.3 at the start and reached 3, 11 and 32 at the three rates.
+
+Not measured: the same workload on PostgreSQL, under process isolation, without sign-in or with OIDC tokens; other connection counts and object sizes; creating and deleting objects, `PATCH` and policy inheritance; verbs that read or write objects; event streams, schedules and subscriptions; OpenTelemetry; more than one host; and a load generator on a separate machine. With these 32 writing connections the host kept up with 240 writes a second and not with 960; no rate in between was tried.
+
 ## Reproduce
 
 Install `oha`, build the JavaScript and Python runners if you want those tiers, then run the benchmark from a checkout:
@@ -159,7 +183,23 @@ cargo install oha --locked
 RESTACT_TEST_PORT=9420 BENCH_OUT=bench.tsv ./scripts/bench-invoke.sh 20000 8 3
 ```
 
-The arguments are the request count, the concurrency and the number of runs. The script builds the release host and the Rust verb, starts its own host on `RESTACT_TEST_PORT`, runs the three sections (latency, cold start, memory) in process and under process isolation, writes every sample with the one-minute load average to `BENCH_OUT`, and prints the medians. A tier whose runner component is missing is skipped. Run it on an idle machine; the load column in the raw file tells you when it was not.
+The arguments set the request count, concurrency and number of runs. The script builds the release host and Rust verb, then starts its own host on `RESTACT_TEST_PORT`. It measures latency, cold start and memory both in process and under process isolation. The [mixed workload](#mixed-workload-with-sign-in) runs in process only. The script skips any tier whose runner component is missing.
+
+Run the benchmark on an idle machine. The script prints medians and writes every sample to `BENCH_OUT`. Check the one-minute load average in the raw file for signs of other activity.
+
+### Mixed workload with sign-in
+
+`BENCH_ONLY=work` runs this section alone. It starts a filesystem host with HS256 authentication and stores 1,000 private objects of about 1 KB for each of four users. All four users then read, write and list their own objects at the same time: 80% `GET`, 15% `PUT` and 5% listings of 50 objects, over 80 connections.
+
+```sh
+RESTACT_TEST_PORT=9420 BENCH_ONLY=work BENCH_WORKDIR=target/bench-work ./scripts/bench-invoke.sh
+```
+
+By default the script sends 400, 1,600 and 6,400 requests a second (`BENCH_WORK_RATES`) for 30 seconds each (`BENCH_WORK_SECS`). It reports p50 and p99 latency, achieved rate and successful request count separately for reads, writes and listings.
+
+Latency starts when the request was due to go out. If the host falls behind, latency rises and the achieved rate drops below the offered rate. Each kind of request has a fixed count, so the faster kinds finish first and the workload mix changes. Check `sending_s` for the time each kind took to send. The script prints a note if it exceeds the planned duration.
+
+Set `BENCH_WORKDIR` to a directory on disk. Otherwise the data may be on tmpfs, which hides the cost of writes. **The script deletes the `data` directory inside `BENCH_WORKDIR` each time it starts a fresh host.**
 
 ### Isolation start-up against deployment and object counts
 
@@ -167,24 +207,24 @@ The arguments are the request count, the concurrency and the number of runs. The
 
 ## Sizing
 
-- **Memory, in process.** Start from the idle host, about 40 MB. The measured peaks at 8 concurrent calls were 59 MB (Rust), 54 MB (JavaScript) and 49 MB (Python), which is 10 to 17 MB above idle, or about 1.2 to 2 MB a call. At 64 calls the peaks were 67, 78 and 93 MB, about 0.4 to 0.8 MB for each call beyond the first. Per tier, a rule that covers the 8-call peaks is 40 MB plus 2 MB for each call you expect to run at once for compiled verbs (59 MB at 8), and 1.5 MB for JavaScript (54 MB) and Python (49 MB); add whatever your own verbs allocate. The per-verb `mem_mb` limit is a ceiling for a single call, not a reservation: `RESTACT_MAX_VERB_MEMORY_MB` sizes address space, not resident memory. Set a container memory limit well above the figure you compute, since the peaks are sampled and short-lived.
+- **Memory, in process.** Start with the measured peak for your tier and concurrency. At 8 concurrent calls, Rust peaked at 59 MB, JavaScript at 54 MB and Python at 49 MB. That's 19, 13 and 10 MB above each tier's idle memory. A rough estimate of 40 MB plus 2 MB per Rust call or 1.5 MB per script call gives 56 MB for Rust and 52 MB for JavaScript or Python. That underestimates both Rust and JavaScript at this concurrency. Memory growth also changes with load. At 64 calls, the peaks were 67, 78 and 93 MB respectively, about 0.4 to 0.8 MB per additional call beyond the first. Add what your own verbs allocate and set your container limit well above the result. Sampling can miss short spikes. The per-verb `mem_mb` limit caps a single call without reserving memory. `RESTACT_MAX_VERB_MEMORY_MB` sizes the address space and does not reserve resident memory.
 - **Memory, process isolation.** Every concurrent call is a worker process of its own, on top of the host. In the [envelope](#process-isolation-envelope) a worker running the Rust verb peaked at about 22 MB with one deployed route and about 100 to 110 MB with 10,000. A Python worker was seen at up to about 50 MB while it ran. These are upper bounds, because the pages a worker shares with the host are counted twice. Multiply by your concurrency and add the host before you set a memory limit.
 - **Loaded components.** The host keeps compiled components loaded in memory, up to `RESTACT_LOADED_COMPONENTS_MAX_BYTES` (default 512 MiB) in each process. A component is charged twice its compiled image, plus tens of bytes to a few kilobytes for each function, export, type and instantiation it contains (a type about 1 KiB, a module 16 KiB), rounded up to 64 KiB, so a verb of a few hundred kilobytes is charged about as many again and 512 MiB holds a few hundred of them, or four of the largest accepted (128 MiB each). The charge is an upper estimate of the memory, not a measurement of it. The JavaScript and Python runners are pinned and not counted: they were charged about 8.7 MB and 35.3 MB in the build measured, and every process that runs a script verb holds its runner, so in process isolation each worker adds that on top of the bound. A process's loaded-component memory is therefore the bound, plus the pinned runners, plus any component an in-flight call still holds after it was dropped for space. When the bound is full the least recently used components are dropped, a caller that holds more than its share loses them first, and a dropped component is loaded again from the compile cache at its next call: milliseconds with the disk cache on, a compile with it off. In process isolation a worker takes the compiled entry from the host, which reads it from the cache or compiles it, so a worker never touches the cache itself. Size the bound at least to the verbs you call in rotation.
 - **Concurrency.** `RESTACT_MAX_INFLIGHT` (default 256) caps requests in flight across the host. Raise it only after you have confirmed that memory and the request timeout hold at the new value. Under authentication, unauthenticated requests may hold only `RESTACT_MAX_INFLIGHT_ANONYMOUS` of them (half by default), so that a flood of them leaves the other half to signed-in callers.
 - **Request bodies.** `RESTACT_MAX_INFLIGHT_BODY_BYTES` (default 256 MiB) caps the bytes of request bodies buffered at once on a node, and it is the largest single term in worst-case memory: a host with a smaller memory limit should set it lower, but not below 12582912. Ordinary JSON traffic stays far under it; 21 concurrent uploads of the largest body (12 MiB) fill it, and the next gets a `503` to retry. Under authentication, unauthenticated requests may hold only `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS` of it (half by default), so 10 concurrent 12 MiB anonymous uploads fill their share and the next gets a `429`.
 - **Response bodies.** `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` (default 256 MiB) caps the bytes of responses over 64 KiB that the node holds for clients that have not read them yet, whatever their read rate. A `GET` that does not fit gets a `503` to retry; a write waits for room within the request deadline. Responses of 64 KiB or less are never charged, so health checks and error documents keep flowing at a full budget. The node's total for held bytes is this value plus `RESTACT_MAX_INFLIGHT_BODY_BYTES`, so size both against the memory limit.
-- **Blocking reads.** `RESTACT_MAX_BLOCKING_READS` (default 64) caps the store reads that listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event-subscribe gates (object and host topics, and each event of an open stream, which waits for its permit instead of being refused), a webhook delivery's reads before its signature check, the schedule and subscription list and item reads, a schedule or subscription create's reads, a subscription delivery's gate (which waits instead of being refused) and the `/mcp` list tools may run at once on a node, so a flood of them cannot fill the blocking thread pool that verbs and the store share. A read waits up to 1 s for a permit, then gets a `503` to retry; under authentication anonymous callers (a webhook sender included) hold at most half (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`) and get a `429` past it. It holds no body bytes, so it adds nothing to the memory total.
+- **Blocking reads.** `RESTACT_MAX_BLOCKING_READS` (default 64) caps the store reads that listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event-subscribe gates (object and host topics, and each event of an open stream, which waits for its permit instead of being refused), a webhook delivery's reads before its signature check, the schedule and subscription list and item reads, a schedule or subscription create's reads, a poll, listing or cancel of a failed asynchronous operation whose reader may be shown `restact_failure`, a subscription delivery's gate (which waits instead of being refused) and the `/mcp` list tools may run at once on a node, so a flood of them cannot fill the blocking thread pool that verbs and the store share. A read waits up to 1 s for a permit, then gets a `503` to retry; under authentication anonymous callers (a webhook sender included) hold at most half (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`) and get a `429` past it. It holds no body bytes, so it adds nothing to the memory total.
 - **Connections.** `RESTACT_MAX_CONNECTIONS` (default 1024) bounds open connections, so it also bounds the memory held by connections that do nothing. Measured against a local host in its own cgroup, with the cap's worth of 1000 connections: idle connections added 13 MiB to `memory.current`; connections each holding a 127 KiB unfinished request head added 134 MiB; and 300 connections whose heads were complete and waiting on the in-flight queue added 72 MiB. Budget about 135 MiB for a full cap of slow heads, on top of the figures above, or lower the cap. These are one-time numbers from a loopback test, so the socket buffers the kernel charges to a remote peer's cgroup are not in them.
 - **Memory total.** A node's worst case is the in-process figures above, plus up to 256 MiB of buffered request bodies, plus about 135 MiB for a full connection cap of slow heads, plus what a node holds for clients that read slowly, about 687 MiB at the defaults: 256 MiB of response bodies, about 72 MiB of small responses and heads, about 144 MiB of live event frames, about 65 MiB of live events not yet read, about 21 MiB of event channel slots, and about 129 MiB of kernel send queue (`RESTACT_SEND_BUFFER_BYTES` doubled, per connection). A response larger than the response budget runs alone, so a verb allowed 512 MiB of memory adds up to that much more. A container's memory limit also counts the kernel's send queues and unread request bytes. The connection figures above come from a loopback test, and a real network can queue more bytes. Lower `RESTACT_MAX_CONNECTIONS` or `RESTACT_MAX_INFLIGHT_BODY_BYTES` if the sum does not fit your limit.
-- **Process isolation, throughput.** In this test a call cost 16 ms (Rust), 26 ms (JavaScript) or 92 ms (Python) at the median, and the host served 490, 310 and 82 calls a second at concurrency 8. Size for the tier you use, not for a single figure. If you need more, run more hosts against a shared database rather than raising the in-flight cap; see [Storage and scaling](storage.md). `RESTACT_WORKER_TIMEOUT_MS` should stay well above the cold figures in the cold-start table. These figures are for one deployed verb; the [envelope](#process-isolation-envelope) shows 23 calls a second at 10,000 routes and 6.3 at 10,000 distinct components on the filesystem store.
+- **Process isolation, throughput.** With one deployed verb and 8 concurrent requests, the host served 490 calls a second for Rust, 310 for JavaScript and 82 for Python. Median latency was 16, 26 and 92 ms respectively. If you need more throughput, run more hosts against a shared database instead of raising the in-flight cap. See [Storage and scaling](storage.md). Keep `RESTACT_WORKER_TIMEOUT_MS` well above the cold-start times. For larger deployments, use the Calls/s column in the [process-isolation tables](#process-isolation-envelope). Match your store, route count, distinct component count and object count. Those tests used the Rust verb with 4 concurrent clients.
 - **Disk.** The compile cache is bounded by `RESTACT_COMPILE_CACHE_MAX_BYTES` (2 GiB by default), and the host deletes the least recently used entries to stay under it. A cap below the set of verbs in use means recompiles: set it to at least 4/3 of those verbs' entries plus the runners (about 20 MB for the two current runners; the boot line gives the exact figure). Every entry counts at least 1/16,384 of the cap and a pass leaves three quarters, so past about 12,000 distinct compiled components on one host no cap keeps them all. Put the directory on a persistent volume (these runs used tmpfs) so a restart does not recompile the runners.
 - **Fuel and wall time.** Per-verb `fuel` and `wall_ms` limits bound the work a single call may do. The figures above are for calls that finish in microseconds, so they say nothing about where those limits should sit for your verbs.
 
 ## Caveats
 
-- The caveats below are about the latency, cold-start and memory runs above, not the envelope. One machine, one workload, one small body. Verbs that read or write objects, compose other verbs, call out over the network or return large bodies behave differently, and the store matters: these runs used the filesystem store and no authentication.
+- The caveats below, except the last, are about the latency, cold-start and memory runs above, not the envelope or the [mixed workload](#mixed-workload-with-sign-in-results), which state their own conditions. One machine, one workload, one small body. Verbs that read or write objects, compose other verbs, call out over the network or return large bodies behave differently, and the store matters: these runs used the filesystem store and no authentication.
 - The load generator shared the machine with the host. Latency under a separate client and a real network will be higher.
 - Host start-up is timed from just before the process is launched to the first healthy answer to a `curl` poll every 10 ms, so it includes up to one poll. The cache-on figures held within about 25% across three repeats of the cold-start set. The cache-off figures under process isolation varied two to three times with machine load, so they are given as the range of the three repeat medians. The advice does not change: keep the compile cache on.
 - Other work was running on the machine during those runs, as stated above. The process-isolation latency rows were taken at a load average of 13 to 23.
 - Memory of those runs under process isolation is not tabulated. Workers live for a single request, and the 20 ms sampling misses most of them, so the peaks it produced were not stable enough to publish. The envelope's worker peaks come from a different measurement; measure your own deployment with your own verbs.
-- OpenTelemetry and authentication add cost that this page does not measure. The PostgreSQL store is measured only in the envelope, under process isolation.
+- OpenTelemetry adds cost that this page does not measure. The mixed workload runs with HS256 sign-in, but nothing here compares it with the same work without sign-in. The PostgreSQL store is measured only in the envelope, under process isolation.

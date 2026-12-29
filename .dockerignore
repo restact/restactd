@@ -28,8 +28,6 @@ examples/wasm-runner/calibration/node/gen/
 
 # Node / generated site bundles
 node_modules/
-site/dist/
-site/.cache/
 
 # Screenshots / images at the repo root (design verification artifacts)
 /*.png

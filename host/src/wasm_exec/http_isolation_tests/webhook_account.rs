@@ -27,7 +27,13 @@ fn bound(r: &Rig) -> (String, String, String) {
 }
 
 fn deliver(r: &Rig, route: &str, ops: &[Value]) -> Result<HttpOutcome, InvokeError> {
-    r.exec.invoke_http(route, None, &who("alice"), serde_json::to_vec(ops).unwrap(), entry("POST").with_account(CostAccount::webhook("alice")))
+    r.exec.invoke_http(
+        route,
+        None,
+        &who("alice"),
+        serde_json::to_vec(ops).unwrap(),
+        entry("POST").with_account(CostAccount::webhook("alice")),
+    )
 }
 
 fn webhook() -> CostAccount {
@@ -73,7 +79,11 @@ fn a_hook_the_owner_registered_bills_the_owners_own_account() {
         hook_by(&r, &object, "alice", &marker);
         deliver(&r, &route, &[set("v1")]).unwrap_or_else(|e| panic!("[{be:?}] the delivery runs: {e:?}"));
         assert!(r.fired(&marker), "[{be:?}] control: the write fired the hook");
-        assert_eq!(r.quotas.account_usage(&principal("alice")).1, 1, "[{be:?}] the owner's own account pays for the owner's hook");
+        assert_eq!(
+            r.quotas.account_usage(&principal("alice")).1,
+            1,
+            "[{be:?}] the owner's own account pays for the owner's hook"
+        );
         assert_eq!(r.quotas.account_usage(&webhook()).1, 1, "[{be:?}] the webhook account pays for the delivery only");
         assert_eq!(r.quotas.account_usage(&principal("carol")), (0, 0), "[{be:?}]");
     }
@@ -87,7 +97,8 @@ fn a_blob_a_delivery_writes_is_held_by_the_objects_owner_not_the_account() {
         let r = tuned(be, Some(10_000));
         let (route, object, _) = bound(&r);
         let data = "x".repeat(40);
-        let write = json!({"op": "set-bytes-at", "path": object, "content_type": "application/octet-stream", "data": data});
+        let write =
+            json!({"op": "set-bytes-at", "path": object, "content_type": "application/octet-stream", "data": data});
         let o = deliver(&r, &route, &[write]).unwrap_or_else(|e| panic!("[{be:?}] the delivery runs: {e:?}"));
         assert_eq!(o.status, 200, "[{be:?}]");
         let stored = r.store.get_attrs(&object).unwrap_or_default();

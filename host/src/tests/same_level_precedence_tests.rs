@@ -14,9 +14,9 @@
 
 use axum::http::StatusCode;
 
+use crate::policy::ObjectBinding;
 use crate::tests::anchored_definitions_tests::{enc, have_runner, raw, Node};
 use crate::tests::grants_tests::backends;
-use crate::policy::ObjectBinding;
 use crate::wasm_exec::VerbKind;
 
 /// The leftmost-literal pattern (a function) and the crossed one (an action).
@@ -43,10 +43,10 @@ async fn assert_left_wins(n: &Node, cell: &str) {
         Some(VerbKind::Function),
         "[{cell}] resolve_kind names the function on the leftmost-literal pattern"
     );
-    let r = raw(&n.st, "GET", &format!("/v1/{concrete}"), Some(n.tok("carol")), None, "").await;
+    let r = raw(&n.st, "GET", &format!("/act/{concrete}"), Some(n.tok("carol")), None, "").await;
     assert_eq!(r.status, StatusCode::OK, "[{cell}] dispatch reaches the leftmost-literal verb: {}", r.text);
     assert!(r.text.contains("ran:L") && !r.text.contains("ran:R"), "[{cell}] ran the wrong verb: {}", r.text);
-    let meta = raw(&n.st, "GET", &format!("/v1/{}/meta", enc(&concrete)), Some(n.tok("bob")), None, "").await;
+    let meta = raw(&n.st, "GET", &format!("/act/{}/meta", enc(&concrete)), Some(n.tok("bob")), None, "").await;
     if meta.status == StatusCode::OK {
         let route = meta.json["verb"]["route"].as_str().unwrap_or("");
         assert!(route.is_empty() || route == n.p(LEFT), "[{cell}] meta names {route}");
@@ -116,8 +116,10 @@ async fn a_crossed_pair_of_hooks_fires_the_leftmost_literal_one_in_every_cell() 
                 let n = &n;
                 let src = hook(label);
                 async move {
-                    let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000&exec=public");
-                    raw(&n.st, "POST", &format!("/v1/modules?{q}"), Some(n.tok("bob")), Some("text/javascript"), &src).await
+                    let q =
+                        format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000&exec=public");
+                    raw(&n.st, "POST", &format!("/act/modules?{q}"), Some(n.tok("bob")), Some("text/javascript"), &src)
+                        .await
                 }
             };
             let l = n.p("ws/1/{id}:onCreate");
@@ -134,14 +136,18 @@ async fn a_crossed_pair_of_hooks_fires_the_leftmost_literal_one_in_every_cell() 
             let fired = |who: &'static str| {
                 let (n, hits, target) = (&n, hits.clone(), target.clone());
                 async move {
-                    let g = raw(&n.st, "GET", &format!("/v1/{hits}"), Some(n.tok(who)), None, "").await;
+                    let g = raw(&n.st, "GET", &format!("/act/{hits}"), Some(n.tok(who)), None, "").await;
                     let key = target.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
                     (g.text.contains(&format!("\"L_{key}\"")), g.text.contains(&format!("\"R_{key}\"")))
                 }
             };
 
-            // Live node: creating the object fires exactly the leftmost-literal hook.
-            assert_eq!(n.put_obj("carol", &target).await, StatusCode::CREATED);
+            // Live node: creating the object fires exactly the leftmost-literal hook. bob's hooks run
+            // only on an object bob may read.
+            let body = r#"{"k":"v","$policy":{"read":["public"]}}"#;
+            let uri = format!("/act/{target}");
+            let made = raw(&n.st, "PUT", &uri, Some(n.tok("carol")), Some("application/json"), body).await;
+            assert_eq!(made.status, StatusCode::CREATED, "{}", made.text);
             let (l_ran, r_ran) = fired("bob").await;
             assert!(l_ran || r_ran, "[{}/{order}/live] control: a hook fired at all (L={l_ran} R={r_ran})", b.name);
             assert!(l_ran, "[{}/{order}/live] the leftmost-literal hook fired (R fired instead: {r_ran})", b.name);
@@ -151,7 +157,8 @@ async fn a_crossed_pair_of_hooks_fires_the_leftmost_literal_one_in_every_cell() 
             assert_eq!(n.delete_obj("carol", &target).await.status, StatusCode::NO_CONTENT);
             assert_eq!(n.delete_obj("bob", &hits).await.status, StatusCode::NO_CONTENT, "clear the hits object");
             let re = n.rebuilt();
-            assert_eq!(re.put_obj("carol", &target).await, StatusCode::CREATED);
+            let made = raw(&re.st, "PUT", &uri, Some(re.tok("carol")), Some("application/json"), body).await;
+            assert_eq!(made.status, StatusCode::CREATED, "{}", made.text);
             let (l_ran, r_ran) = fired("bob").await;
             assert!(l_ran && !r_ran, "[{}/{order}/rebuilt] hook parity after a restart: L={l_ran} R={r_ran}", b.name);
         }

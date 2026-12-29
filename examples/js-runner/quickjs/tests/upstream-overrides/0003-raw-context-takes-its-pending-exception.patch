@@ -1,0 +1,23 @@
+Restates upstream's api-test.c raw_context_global_var for patch 0065. Not part of the vendored series:
+scripts/quickjs-upstream-test.sh applies it to the scratch clone after the series, and nothing under
+rquickjs-sys/ sees it.
+
+The test evals "globalThis" on a raw context that has no global yet, which leaves a ReferenceError pending, and
+then evals more code. Patch 0065 fails a compile that finds an exception pending, because the allocation that
+failed may have been the one that builds the error object, so the stale exception made the next eval fail. The
+test now takes the exception once the first eval has failed; what it checks (the later evals run) is unchanged.
+
+diff --git i/api-test.c w/api-test.c
+index 0f8e165..44538f9 100644
+--- i/api-test.c
++++ w/api-test.c
+@@ -337,6 +337,9 @@ static void raw_context_global_var(void)
+         JSValue ret = eval(ctx, "globalThis");
+         assert(JS_IsException(ret));
+         JS_FreeValue(ctx, ret);
++        // The ReferenceError stays pending until it is taken; patch 0065 fails a compile that finds an
++        // exception pending, so the next eval needs the context clean.
++        JS_FreeValue(ctx, JS_GetException(ctx));
+     }
+     {
+         JSValue ret = eval(ctx, "var x = 42");

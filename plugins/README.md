@@ -1,39 +1,38 @@
 # REST:ACT agent plugins
 
-Two plugins of [Agent Skills](https://agentskills.io) (`SKILL.md`) that teach
-AI coding agents to work with REST:ACT — usable from **Claude Code** (plugin
-marketplace), **OpenAI Codex CLI**, and **Cursor** (both load `.agents/skills/`).
+Choose the client plugin to work with a running REST:ACT server, the builder plugin to build
+an application or host, or install both. Each plugin groups related [Agent Skills](https://agentskills.io)
+(`SKILL.md` files). **Claude Code** installs plugins through its marketplace. **OpenAI Codex CLI**
+and **Cursor** load skills from `.agents/skills/`.
 
 | Plugin | Audience | Skills |
 |---|---|---|
 | [`restact-client`](restact-client/README.md) | an agent **using** a live REST:ACT server (only needs a URL) | http-basics · auth-tokens · publish-verbs · data-plane · schedules-events |
 | [`restact-builder`](restact-builder/README.md) | an agent **building** a REST:ACT system (embedding the host, apps from verbs, Rust SDK, conformance, deployment) | embed-host · build-application · rust-verb-sdk · conformance-validation · host-config-deploy |
 
-Skill names are globally unique, so both plugins coexist in one skills
-directory. Skills are **discovery-driven**: they gate every behavior on the
-server's advertised `/.well-known/restact` features, so they work against any
-compliant server, not just this repo's reference host.
+The plugins use distinct skill names, so they can share a directory. The skills check
+`/.well-known/restact` to find out which features a server supports before using them.
+This lets the same skills work with different REST:ACT implementations.
 
-`restact-client` additionally bundles a live **MCP server** (`.mcp.json` +
-`mcp/restact-bootstrap.sh mcp`, see "MCP bridge" below) — on Claude Code, an
-installed `restact-client` gives an agent real `mcp__restact__*` tools against
-whatever server the user points it at, in addition to the HTTP-driven skills.
+`restact-client` also includes an **MCP server** (`.mcp.json` and
+`mcp/restact-bootstrap.sh mcp`). In Claude Code, installing `restact-client` gives the agent
+`mcp__restact__*` tools for your chosen server. See "MCP bridge" below for connection settings.
 
 ## Install
 
-**Claude Code** (plugin marketplace — the single canonical
-`.claude-plugin/marketplace.json` at this repo's root; each entry's `source`
-is an explicit `./plugins/<name>` path, the form shipping Claude Code
-releases install — bare names via `metadata.pluginRoot` are refused):
+**Claude Code** users can add the marketplace once, then run the install command for each
+plugin they want. The marketplace file is `.claude-plugin/marketplace.json` at the repository
+root. Each entry's `source` uses an explicit `./plugins/<name>` path because Claude Code
+rejects bare names supplied through `metadata.pluginRoot`.
 
 ```
-/plugin marketplace add stackumi/restactd      # or a local path to a checkout
+/plugin marketplace add restact/restactd      # or a local path to a checkout
 /plugin install restact-client@restact
 /plugin install restact-builder@restact
 ```
 
-**Codex CLI / Cursor** (copies skills into `.agents/skills/`, which both load
-automatically):
+**Codex CLI and Cursor** load `.agents/skills/` automatically. Choose one of the
+following installation methods. The global example installs both plugins for all your projects.
 
 ```sh
 # from a checkout — per-project:
@@ -41,19 +40,18 @@ automatically):
 # or for every project (installs to ~/.agents/skills):
 ./plugins/install-skills.sh --global
 # no permanent checkout? one-liner:
-git clone --depth 1 https://github.com/stackumi/restactd /tmp/restact \
+git clone --depth 1 https://github.com/restact/restactd /tmp/restact \
   && /tmp/restact/plugins/install-skills.sh --plugin restact-client --project .
 ```
 
-`--mode symlink` keeps a checkout live-editable; `--check` reports
-up-to-date / outdated / locally-modified per skill (non-zero exit on outdated —
-CI-friendly); `--uninstall` removes them. State lives in
-`.agents/skills/skills-lock.json` (entries from other skill sources are
-preserved).
+Use `--mode symlink` to pick up edits in your checkout immediately. Use `--check` to see which
+skills are current, outdated, locally modified or missing. It exits with a nonzero status if any
+are outdated. To remove the selected skills, use `--uninstall`. The installer tracks its changes
+in `.agents/skills/skills-lock.json` and preserves entries from other sources.
 
 ## Update
 
-- Claude Code: `/plugin marketplace update restact` (plugins refresh from the repo).
+- Claude Code: `/plugin marketplace update restact`. An installed plugin changes when its `version` does; a marketplace added from a local path loads the current files.
 - Codex/Cursor: `git pull` the checkout, re-run `install-skills.sh` (it refuses
   to clobber skills you edited locally unless `--force`).
 
@@ -69,7 +67,8 @@ and `exec`s it as `restact mcp`. No env is baked into
 from whatever environment Claude Code launches the server in. With those unset
 the bridge uses the selected `restact` context and its stored token, and with
 no context either, `http://127.0.0.1:8080` with no stored token (see the
-list in [`restact-client/README.md`](restact-client/README.md)).
+list in [`restact-client/README.md`](restact-client/README.md)). To run the bridge on a grant context,
+set `RESTACT_CONTEXT=AGENT` in that environment; `.mcp.json` stays context-free.
 
 The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-bootstrap.sh`:
 
@@ -88,17 +87,17 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    github.com downloads, or in a copy whose `REPO` points at a private
    repository; with none of those working, it goes to step 3.
    `RESTACT_MCP_RELEASE_BASE_URL` (default
-   `https://github.com/stackumi/restactd/releases/download`) overrides the base
+   `https://github.com/restact/restactd/releases/download`) overrides the base
    the first attempt fetches `<base>/<tag>/<asset>` from; curl accepts
    `file://`, which `scripts/plugins-e2e.sh` uses for a local fixture. The
    pinned sha256 gates whatever any path fetched, so the override cannot
    run an unverified binary.
 3. A no-release-yet tag, an unsupported platform, or a failed download
    falls back to
-   `cargo install --locked --git https://github.com/stackumi/restactd restact`, so the build
+   `cargo install --locked --rev 7772fcbc6270488e9027d54161032af0af3d9e8b --git https://github.com/restact/restactd restact`, so the build
    uses the committed `Cargo.lock` rather than resolving dependencies afresh. It builds the
    commit the release tag points at (`RESTACT_MCP_RELEASE_REV`), else the
-   tag, else `HEAD` before the first release, into
+   tag, else `HEAD` when no release is pinned, into
    `cargo-install/<commit|tag|head>/` under the same cache dir, so a build of
    an older pin is never run once the pins move. It sets
    `CARGO_NET_GIT_FETCH_WITH_CLI=true` so the fetch uses your git credential
@@ -108,10 +107,10 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    stderr; stdout is reserved for the MCP stdio JSON-RPC channel the whole
    script exists to hand off to.
 
-**Cold start:** the pinned-release path is near-instant on a cache hit; a
-first source build compiles restact and its dependencies and can take several minutes — see
-[`restact-client/README.md`](restact-client/README.md) for the client-facing
-note (`MCP_TIMEOUT`, reconnect-after-cold-build).
+**First connection.** If the bootstrap needs to build restact and its dependencies from source,
+the first connection can take several minutes. Later connections reuse the cached binary.
+See [`restact-client/README.md`](restact-client/README.md) for how to set `MCP_TIMEOUT`
+and reconnect after the build.
 
 **Intel Macs** have no prebuilt, so the bootstrap always builds from source
 (a shell running under Rosetta on Apple silicon is detected and gets the
@@ -120,13 +119,12 @@ connect:
 
 ```sh
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
-cargo install --locked --git https://github.com/stackumi/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/head restact
+cargo install --locked --rev 7772fcbc6270488e9027d54161032af0af3d9e8b --git https://github.com/restact/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/7772fcbc6270488e9027d54161032af0af3d9e8b restact
 ```
 
-Before the first release this builds HEAD into the `head` cache dir; the release
-ritual moves it to `--rev <RESTACT_MCP_RELEASE_REV>` and the cache dir named for
-that commit, where the bootstrap looks for the pinned build. The bootstrap picks
-the binary up from that directory, so no override is needed. Set `RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
+The release ritual keeps that commit and cache directory equal to the pins, so
+the bootstrap picks the binary up from there with no override. Set
+`RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
 
 ## Release ritual (restact binaries)
 
@@ -155,7 +153,7 @@ is refreshed by hand after each release, not automatically:
    names the repository beside cargo or install, or names the crate beside
    `cargo install`, unless it is exactly the canonical command. The only
    `--root` allowed is the XDG cache path ending in `cargo-install/<commit>`
-   (`head` before the first release). The updater pins only a command it reads
+   (`head` when no release is pinned). The updater pins only a command it reads
    exactly, and `--check` refuses any other. The check cannot see shell state
    set elsewhere (aliases, functions, variables, words spliced on purpose), so
    review the commands themselves.
@@ -170,19 +168,20 @@ is refreshed by hand after each release, not automatically:
    while these pins are empty, `RESTACT_MCP_RELEASE_TAG` does not name another
    `v*` tag in the repository (not necessarily the latest), the rev is not
    that tag's commit, or a digest is malformed.
+4. In the same pull request, raise `version` in
+   [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json) and in
+   both `plugins/*/.claude-plugin/plugin.json` (the three must agree). Claude Code
+   keeps an installed plugin unchanged until that field changes, so without it
+   installed users get neither the new pins nor changed skills.
 
-**Pre-first-release posture:** `restact-pins.env` ships with
-`RESTACT_MCP_RELEASE_TAG=""`, `RESTACT_MCP_RELEASE_REV=""` and every `SHA256_*`
-empty — the bootstrap script reads an empty tag as "no release yet" and always
-builds HEAD from source until step 2 above has run at least once. That build
-is never reused silently: each launch prints a stderr line naming it unpinned,
-with the commit and the build date, and how to rebuild.
+**Without pins:** an empty `RESTACT_MCP_RELEASE_TAG`, rev and `SHA256_*` values
+mean that no release is pinned, and the bootstrap builds `HEAD` from source. Each
+launch then prints a stderr line naming the build unpinned, with the commit and
+the build date, and how to rebuild.
 
-The same HEAD build serves the gap after the first release: the pins name a
-published release, so they land in a commit after its tag, and until step 3 is
-committed users get the unpinned build and the warning on every launch. The next
-`v*` tag cannot go out in that state, because the preflight refuses empty
-pins once an earlier `v*` tag exists (the first tag is the only exception).
+**Between a tag and its pins commit** the pins still name the previous release,
+so users run that release's bridge, while the skills on `main` may already
+describe the new one. Do steps 2 to 4 as soon as the release is published.
 
 The updater itself is covered by a network-free fixture test
 (`plugins/tools/test-update-restact-pins.sh`, driven off
@@ -191,25 +190,33 @@ The updater itself is covered by a network-free fixture test
 
 ## Nightly prereleases
 
-The private repository also builds a nightly prerelease of the conformance runner and its fixtures. It runs
-weekly (Monday, 06:23 UTC) and on demand (run the release workflow with channel `nightly`), always from `main`.
-A scheduled run that finds `main` unchanged since the newest published nightly builds nothing. Nothing in the public
-repository does any of this, and a nightly is not a release: it has no attestations and no images.
+The release workflow checks for changes every Monday at 06:23 UTC. If the branch has changed
+since the last prerelease, it builds the conformance runner and fixtures. You can also request a
+build on demand through the `nightly` channel. Both use `main` and produce Linux x86_64 assets
+only. These builds omit attestations, images and the docs site.
+
+Private repositories enable these builds automatically. For a public repository, set
+`NIGHTLY_PRERELEASE` to `true` in any letter case (`True` and `TRUE` both work). If you unset it
+or choose another value, scheduled builds stop and a manual `nightly` dispatch fails in `preflight`.
+Previously published builds remain available.
 
 Each nightly gets a tag, `nightly-YYYYMMDD`, and a second build on the same day gets `nightly-YYYYMMDD.2`, then `.3`.
-The version in the file names is the workspace version plus the same suffix, for example
-`0.0.0-nightly.20261112`, while the binaries inside still report the plain workspace version.
+The version in the file names is the workspace version followed by `nightly` and the same suffix. A workspace at
+`X.Y.Z` gives `X.Y.Z-nightly.YYYYMMDD[.N]`, for example `0.1.0-nightly.20261112`. A workspace at `X.Y.Z-rc.N` gives
+`X.Y.Z-rc.N.nightly.YYYYMMDD[.N]`, for example `0.1.0-rc.1.nightly.20261112`, which sorts after `rc.1` and before
+`rc.2`. No other workspace version builds a nightly. The binaries inside print the workspace version, the `rc` label
+included.
 
-To use one, download the Linux x86_64 conformance runner and check it against `checksums.txt`.
-`GH_TOKEN` must be a fine-grained token with `Contents: read` on the repository:
+To use one, download the Linux x86_64 conformance runner and check it against `checksums.txt`:
 
 ```sh
-gh release download nightly-20261112 -R stackumi/restactd \
+gh release download nightly-20261112 -R restact/restactd \
   -p 'restact-conformance-v*-x86_64-unknown-linux-gnu.tar.gz' -p checksums.txt
 sha256sum -c --ignore-missing checksums.txt
 ```
 
-Nightlies are deleted 90 days after their tag date, with their tags. The newest one is always kept.
+After publishing a new nightly, the workflow deletes nightly prereleases and their tags older
+than 90 days. It always keeps the newest one. If publishing stops, cleanup stops too.
 
 ## Repo development
 
@@ -222,11 +229,14 @@ against a locally built host (`make plugins-e2e`):
   copy by hand.
 - `make plugins-check` — skill lint (strict YAML frontmatter via PyYAML, which it
   requires; path references, body
-  budget), shellcheck, vendored-copy drift, and the `tools/sources.lock`
-  sentinel: when a canonical doc (e.g. `docs/http-api.md`) changes, the check
-  fails until the derived cheat-sheets are reviewed and re-blessed with
-  `./plugins/tools/sync-vendored.sh --update-lock`. The lock keeps one stanza per
-  source, so re-blessing different docs on two branches merges cleanly.
+  budget), shellcheck, vendored-copy drift, and the distilled-sources review gate
+  (`tools/check-sources-reviewed.sh`). `tools/distilled-sources.map` lists each canonical
+  doc (e.g. `docs/http-api.md`) and the hand-distilled cheat-sheets derived from it. When a
+  branch's commits (since `origin/main` locally; the pull request's own commits or the pushed
+  range in CI) change a listed doc, the gate fails unless the same commits edit one of its
+  sheets or one commit message carries a `Plugins-Reviewed: <what you checked>` trailer.
+  Locally it needs `origin/main`; `make plugins-sources-check PLUGINS_RANGE=<revision range>` checks any
+  range. Adding a canonical doc is an edit to the map, and an edit to the map needs the trailer.
 - `make plugins-e2e` — boots a host (auth on, strict binding) and drives the
   client plugin's commands (`restact discover`, `restactd token mint`,
   `restact deploy`, `restact call`) through discover → verify → mint → deploy → invoke,
@@ -236,8 +246,7 @@ against a locally built host (`make plugins-e2e`):
   stdout stays protocol-pure, and tool schemas are enriched from the host's
   own `/openapi.json`.
 
-Layout rule (enforced by how installs work on every platform): **each skill
-directory is self-contained or references sibling skills of the same plugin by
-relative path** (`../restact-auth-tokens/...`). Claude Code caches a plugin dir
-wholesale; the installer copies skills as a per-plugin set — both resolve the
-same way. Never reference across plugins by path (name-only, "if installed").
+Keep each skill self-contained. If it needs another skill in the same plugin, use a relative path
+like `../restact-auth-tokens/...`. Claude Code caches the entire plugin and the installer copies
+its skills together, so sibling paths work in both layouts. Refer to skills in other plugins by
+name only and say "if installed".

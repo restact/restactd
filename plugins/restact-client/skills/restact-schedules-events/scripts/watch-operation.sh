@@ -7,7 +7,7 @@
 #                        full URL), `operations/<id>`, or a bare operation id
 #     <base-url>         the server's base URL; it may carry a path prefix
 #     --token <t>        bearer token (default: $RESTACT_TOKEN if set); sent only to the
-#                        base URL's own origin
+#                        URL that lies under the base URL (same origin and path prefix)
 #     --timeout <secs>   give up after this long (default 120)
 #     --interval <secs>  poll interval (default 2)
 #
@@ -45,6 +45,31 @@ case "$BASE" in
   *) echo "error: <base-url> must start with http:// or https:// (got '$BASE')" >&2; exit 3 ;;
 esac
 BASE_ORIGIN="$(origin_of "$BASE")"
+# The path of a URL without its query and fragment ("/" when it has none).
+path_of() {
+  local rest="${1:${#BASE_ORIGIN}}"
+  rest="${rest%%[?#]*}"
+  printf '%s\n' "${rest:-/}"
+}
+# True when the URL is the base or lies under it, by whole path segments. curl squashes dot
+# segments (decoded or percent-encoded) before sending, so a URL holding one is judged unsafe
+# rather than normalised here: it could leave the prefix. An encoded slash or backslash (decoded
+# by nginx and Caddy) and a literal backslash (sent raw by curl) can leave it too.
+under_base() {
+  local url="$1" prefix path seg lower
+  [ "$(origin_of "$url")" = "$BASE_ORIGIN" ] || return 1
+  path="$(path_of "$url")"
+  lower="$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in *%2f*|*%5c*|*\\*) return 1 ;; esac
+  lower="${lower//%2e/.}"
+  local -a segs
+  IFS=/ read -ra segs <<<"$lower"
+  for seg in "${segs[@]}"; do
+    case "$seg" in .|..) return 1 ;; esac
+  done
+  prefix="$(path_of "$BASE")"; prefix="${prefix%/}"
+  [ -z "$prefix" ] || [ "$path" = "$prefix" ] || [[ "$path" == "$prefix"/* ]]
+}
 ID_RE='[A-Za-z0-9_~-][A-Za-z0-9._~-]*'
 if [[ "$OP" =~ ^https?:// ]]; then URL="$OP"
 elif [[ "$OP" =~ ^/[^/] ]]; then URL="$BASE_ORIGIN$OP"
@@ -56,8 +81,9 @@ else
 fi
 
 ARGS=(-gsS --max-time 30)
-# The token goes only to the server it was issued for, never to another origin a Location names.
-if [ -n "$TOKEN" ] && [ "$(origin_of "$URL")" = "$BASE_ORIGIN" ]; then
+# The token goes only to the server it was issued for: never to another origin a Location names,
+# nor to another application on the base's origin.
+if [ -n "$TOKEN" ] && under_base "$URL"; then
   ARGS+=(-H "Authorization: Bearer $TOKEN")
 fi
 

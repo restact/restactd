@@ -83,8 +83,8 @@ class RebrandTest(unittest.TestCase):
         self.assertEqual(self.read("untracked.md"), "REST/ACT\n")
         # The tool does not tell comments from code, so these files are rewritten like any other.
         self.assertEqual(self.read("sdk/rust/wit/world.wit"), "// REST:ACT plugin contract\n")
-        self.assertEqual(self.read("wit/object.wit"), "/// See https://github.com/stackumi/restact/blob/main/concepts.md for REST:ACT\n")
-        self.assertEqual(self.read("examples/a/src/bindings.rs"), "// REST:ACT generated https://github.com/stackumi/restact/blob/main/concepts.md restactd\n")
+        self.assertEqual(self.read("wit/object.wit"), "/// See https://github.com/restact/restact/blob/main/concepts.md for REST:ACT\n")
+        self.assertEqual(self.read("examples/a/src/bindings.rs"), "// REST:ACT generated https://github.com/restact/restact/blob/main/concepts.md restactd\n")
         self.assertEqual(self.read(".gitignore"), "!/spec/concepts.md\n")   # left boundary
         self.assertEqual(self.read("run.log"), "REST/ACT\n")
         self.assertEqual(self.read("plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js"), "// REST/ACT\n")
@@ -92,9 +92,9 @@ class RebrandTest(unittest.TestCase):
     def test_specpaths_rewrites_plain_refs(self):
         self.run_tool("--set", "specpaths", "--apply")
         t = self.read("ref.md")
-        self.assertIn("github.com/stackumi/restact/blob/main/concepts.md", t)
-        self.assertIn("github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md", t)
-        self.assertNotIn("https://github.com/stackumi/restact/blob/main/https", t)
+        self.assertIn("github.com/restact/restact/blob/main/concepts.md", t)
+        self.assertIn("github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md", t)
+        self.assertNotIn("https://github.com/restact/restact/blob/main/https", t)
 
 
     def test_crate_report_skips_guest_error_tag(self):
