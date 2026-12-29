@@ -1043,14 +1043,8 @@ impl Store for FaultStore {
             Want::All => crate::store::load_by_path(paths, max_bytes, deadline, through_get)?,
             // The inner store says what `want` builds and how far that reaches.
             Want::Only { .. } => {
-                let mut readable = 0;
-                for p in paths {
-                    match self.get_attrs(p) {
-                        Ok(_) => readable += 1,
-                        Err(e) if readable == 0 => return Err(e),
-                        Err(_) => break,
-                    }
-                }
+                // Walked as a whole load is, so faults, holds and the deadline act between the same rows.
+                let (_, readable) = crate::store::load_by_path(paths, usize::MAX, deadline, through_get)?;
                 self.inner.load_rows(&paths[..readable], want, max_bytes, deadline)?
             }
         };

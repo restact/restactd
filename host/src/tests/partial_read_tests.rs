@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 use crate::auth::Principal;
 use crate::page_token::PageTokenError;
 use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
+use crate::request::RequestContext;
 use crate::site_checks::Scope;
-use crate::store::{Attrs, FsStore, MemStore, QueryObject, Store};
+use crate::store::{Attrs, FsStore, MemStore, QueryObject, Store, Want};
 use crate::tests::fault_store_tests::{FaultStore, Loaded};
 use crate::tests::grants_tests::{backends, uniq};
 use crate::tests::site_checks_support::{check_stored, host_on, spec, Log, Site};
@@ -266,6 +267,66 @@ fn leaving_out_every_member_not_asked_for_changes_no_page() {
     let (exec, r) = world(fault.clone());
     assert_same("left out", &view(&exec, &r), &want);
     assert!(fault.left_out_count() > 0, "no load named its members, so nothing was left out");
+}
+
+/// What a row names, who it takes values from, what it withholds and how many members it counts are the same from a
+/// record that holds no member's value.
+#[test]
+fn a_reduced_record_names_what_the_whole_one_names() {
+    let fault = FaultStore::new(Arc::new(MemStore::new()));
+    fault.leave_out_unasked();
+    let (exec, r) = world(fault.clone());
+    // Stores a name its ancestor holds too, so it takes nothing from above.
+    let own = Attrs::from([("$owner".to_string(), json!("alice")), ("colour".to_string(), json!("red"))]);
+    fault.put_attrs(&format!("{r}/team/coloured"), &own).expect("seed");
+    let mut paths = fault.list_objects().expect("paths");
+    paths.retain(|p| p.starts_with(&r));
+    paths.sort();
+    let none = BTreeSet::new();
+    let mut answers = Vec::new();
+    for caller in ["alice", "bob", "eve", ""] {
+        let principal = who(caller);
+        let want = Want::Only { names: &none, subject: principal.subject.as_deref() };
+        let whole = fault.load_rows(&paths, Want::All, usize::MAX, None).expect("whole").0;
+        let reduced = fault.load_rows(&paths, want, usize::MAX, None).expect("reduced").0;
+        assert_eq!((whole.len(), reduced.len()), (paths.len(), paths.len()));
+        for (w, part) in whole.iter().zip(&reduced) {
+            let from_whole = exec.ctx().names_of_row(w, Want::All, &principal);
+            let from_part = exec.ctx().names_of_row(part, want, &principal);
+            assert_eq!(from_part, from_whole, "{caller:?} {}", w.path);
+            answers.extend(from_whole);
+        }
+    }
+    assert!(fault.left_out_count() > 0, "no record was reduced");
+    let team = format!("{r}/team\"");
+    assert!(answers.iter().any(|a| a.contains(&team)), "no row took a value from a holder: {answers:#?}");
+    assert!(answers.iter().any(|a| !a.contains("withheld []")), "no row withheld a name: {answers:#?}");
+}
+
+/// The paths a listing, a query and a `shape` report as read, for each caller, with the root taken out.
+fn read_sets(exec: &WasmtimeExecutor, root: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for caller in ["alice", "bob", "eve", ""] {
+        for Asking { what, call, .. } in askings(caller) {
+            let request = Arc::new(RequestContext::new("GET", Vec::new()));
+            crate::request::with_request(request.clone(), || call(exec, root));
+            let read = request.read_paths().0.iter().map(|p| p.replace(root, "")).collect();
+            out.push((format!("{what} {caller:?}"), read));
+        }
+    }
+    out
+}
+
+#[test]
+fn leaving_members_out_changes_no_read_set() {
+    let (exec, r) = world(Arc::new(MemStore::new()));
+    let want = read_sets(&exec, &r);
+    assert!(want.iter().any(|(_, read)| read.iter().any(|p| p == "/team")), "no holder was read: {want:#?}");
+    let fault = FaultStore::new(Arc::new(MemStore::new()));
+    fault.leave_out_unasked();
+    let (exec, r) = world(fault.clone());
+    assert_eq!(read_sets(&exec, &r), want);
+    assert!(fault.left_out_count() > 0, "no record was reduced");
 }
 
 #[test]

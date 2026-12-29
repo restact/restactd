@@ -283,6 +283,30 @@ fn the_bytes_held_stay_within_the_limits() {
     }
 }
 
+/// A load that names its members is cut by what it asked for, so the stores cover the same rows per load and hold
+/// the same, whatever of a record each left out.
+#[test]
+fn a_load_of_named_members_covers_the_same_rows_on_every_store() {
+    let mask = std::collections::BTreeSet::from(["title".to_string()]);
+    let (asked, big) = ("t".repeat(300 * KIB), "b".repeat(1024 * KIB));
+    let mut first: Option<(Vec<usize>, usize)> = None;
+    for b in backends() {
+        let r = root('n');
+        let _scratch = b.scratch(&r);
+        let fault = FaultStore::new(b.store.clone());
+        let exec = executor(fault.clone());
+        for i in 0..30 {
+            put(&exec, &format!("{r}/r{i:02}"), "alice", &[("title", &asked), ("body", &big)]);
+        }
+        super::reset_held_bytes_peak();
+        let (rows, _) = exec.ctx.list_page(&format!("{r}/"), None, &mask, 100, None, &bob(), None).expect("a page");
+        let got = (fault.load_log(), super::held_bytes_peak());
+        assert_eq!(rows.len(), 30, "{}", b.name);
+        assert!(got.0.len() > 1, "{}: the loads were never cut: {:?}", b.name, got.0);
+        assert_eq!(&got, first.get_or_insert_with(|| got.clone()), "{}: paths per load, bytes held", b.name);
+    }
+}
+
 #[test]
 fn a_placed_window_stays_within_its_limit() {
     for b in backends() {
