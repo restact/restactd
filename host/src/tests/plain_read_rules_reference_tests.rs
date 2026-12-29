@@ -22,7 +22,7 @@ use crate::tests::running_read_rules_change_tests::prop;
 use crate::tests::running_read_rules_tests::{open_rules, principal, register_recording, Cfg, Fx, MEMBER, NONE, VALUE};
 use crate::tests::site_checks_support::{JUDGES_STORED, REV};
 use crate::wasm_exec::inherit_test_hooks::{self as hooks, Point};
-use crate::wasm_exec::VerbKind;
+use crate::wasm_exec::{InvokeError, VerbKind};
 use crate::HostBuilder;
 
 const REFERENCE: &str = "reader";
@@ -230,7 +230,7 @@ async fn a_reference_the_call_wrote_does_not_admit_from_an_older_copy() {
             let ops = format!("setat {ws} {REFERENCE} bob\n{}\ngetat {ws}/o {MEMBER}", s.fx.hold(), ws = s.ws);
             let route = format!("{}/h:run", s.fx.root);
             let out =
-                s.fx.held_at("bob", &route, &ops, || async {
+                s.fx.held_result("bob", &route, &ops, || async {
                     let Some(change) = change else { return };
                     s.fx.put(&s.ws, json!({ "x": "1", MEMBER: null })).await;
                     match change {
@@ -241,6 +241,14 @@ async fn a_reference_the_call_wrote_does_not_admit_from_an_older_copy() {
                     }
                 })
                 .await;
+            if matches!(change, Some(Change::Removed)) {
+                // The written reference has no declaration left, so the call is refused and shows nothing.
+                if !matches!(out, Err(InvokeError::Busy { .. })) {
+                    wrong.push(format!("[{}] {change:?}: not refused", b.name));
+                }
+                continue;
+            }
+            let out = out.unwrap_or_else(|e| panic!("[{}] {change:?}: {e:?}", b.name));
             assert_eq!(out.first().map(String::as_str), Some("ok"), "[{}] {change:?}: the write was refused", b.name);
             if out.last().map(String::as_str) != Some(NONE) {
                 wrong.push(format!("[{}] {change:?}", b.name));

@@ -263,6 +263,21 @@ impl Fx {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        self.held_result(who, route, ops, during).await.unwrap_or_else(|e| panic!("held invoke: {e:?}"))
+    }
+
+    /// As [`Fx::held_at`], for a call that may be refused.
+    pub(super) async fn held_result<F, Fut>(
+        &self,
+        who: &str,
+        route: &str,
+        ops: &str,
+        during: F,
+    ) -> Result<Vec<String>, crate::wasm_exec::InvokeError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let park = self.fault.park_next_get_attrs(&self.gate());
         let exec = self.exec.clone();
         let (route, pr, input) = (route.to_string(), principal(who), ops.as_bytes().to_vec());
@@ -275,8 +290,7 @@ impl Fx {
         during().await;
         assert_still_parked(parked);
         park.release();
-        let out = th.join().expect("invocation thread").unwrap_or_else(|e| panic!("held invoke: {e:?}"));
-        String::from_utf8_lossy(&out).lines().map(String::from).collect()
+        th.join().expect("invocation thread").map(|o| String::from_utf8_lossy(&o).lines().map(String::from).collect())
     }
 }
 

@@ -731,7 +731,7 @@ async fn what_is_not_refused() {
                             record("instance", &["owner"], &["public"]),
                             PropertyDefRecord {
                                 name: "beside".to_string(),
-                                ..record("instance", &["owner"], &["public"])
+                                ..record("instance", &["public"], &["public"])
                             },
                         ],
                     ),
