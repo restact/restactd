@@ -515,7 +515,7 @@ def response(s, bound=30):
     while time.monotonic() - t0 < bound:
         i = buf.find(b"\r\n\r\n")
         if i >= 0:
-            hd = buf[:i].decode("latin1").lower(); n = 0
+            response.raw_head = buf[:i].decode("latin1"); hd = response.raw_head.lower(); n = 0
             for l in hd.split("\r\n")[1:]:
                 k, _, v = l.partition(":")
                 if k == "content-length": n = int(v)
@@ -686,7 +686,8 @@ def cell_J(port, pid):
     """A respond-async action that is still running at the signal: the host exits once it ends."""
     body = b"multi\ncall drainburn:run burn 300000000\nset async done"
     st, hd, _ = request(port, "POST", "/act/drainfx/2:probe", body, "Prefer: respond-async\r\n")
-    loc = [l.split(":", 1)[1].strip() for l in hd.split("\r\n") if l.startswith("location:")]
+    # The id is case-sensitive, so it is read from the head as sent.
+    loc = [l.split(":", 1)[1].strip() for l in response.raw_head.split("\r\n") if l.lower().startswith("location:")]
     if not (st.startswith("http/1.1 202") and loc): bad(f"J the asynchronous start failed: {st}"); return
     time.sleep(0.2)
     st, _, op = request(port, "GET", loc[0])
