@@ -111,8 +111,8 @@ A trap or limit keeps its own code, including a script runner's trap or limit.
 
 Native frames use the same deadline helper (`frame_deadline_ticks`). The return check in
 `invoke_native` also runs before commit. A call to the store, bus, another verb or outside work
-(`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `delete`, `delete_at`, `publish`, `compose`,
-`block_on`) that starts past the deadline gets `timeout`. Bound writes only fill the buffer.
+(`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `remove_bytes`, `remove_bytes_at`, `delete`, `delete_at`,
+`publish`, `compose`, `compose_limited`, `block_on`) that starts past the deadline gets `timeout`. Bound writes only fill the buffer.
 Any return past the deadline or after a refusal becomes a timeout, even if the handler
 returned an error. The host cannot stop native code, so the reply waits for the handler
 to return.
