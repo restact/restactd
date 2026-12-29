@@ -2320,7 +2320,7 @@ impl ExecCtx {
                     }
                     scanned += 1;
                     let before = last_seen.replace(key.clone());
-                    let Some(row) = rows.next_if(|r| r.path == key.path) else { continue };
+                    let Some(mut row) = rows.next_if(|r| r.path == key.path) else { continue };
                     // A record that moved in the order since its key was read is a later page's, or none's.
                     if order_by.is_some() && crate::store::PageKey::of(order_by, &row.path, &row.attrs) != *key {
                         continue;
@@ -2334,13 +2334,16 @@ impl ExecCtx {
                     let judge = checks.as_ref().zip(route.as_deref()).and_then(|(c, route)| c.row(route));
                     // A judged row is read whole, within the bound of a plain read. One past it is never shown.
                     let whole = judge.as_ref().map(|_| {
-                        let attrs = Cow::Borrowed(&row.attrs);
+                        let attrs = Cow::Borrowed(&*row.attrs);
                         self.read_members(&row.path, attrs, principal, Keep::Bounded, Projection::All)
                     });
                     let oversized = matches!(whole, Some(Err(InvokeError::Refused { .. })));
                     let read = match whole {
                         Some(read) if !oversized => read,
-                        _ => self.read_members(&row.path, Cow::Owned(row.attrs), principal, Keep::Unbounded, project),
+                        _ => {
+                            let attrs = row.attrs.take_or_borrow();
+                            self.read_members(&row.path, attrs, principal, Keep::Unbounded, project)
+                        }
                     };
                     // A row whose walk faulted is omitted (the fault is logged); the page is a
                     // best-effort listing, unlike a single-object read.
@@ -2513,7 +2516,7 @@ impl ExecCtx {
         let (rows, covered) = self.store.load_rows(paths, bytes, deadline)?;
         // A held record or note never judges a row loaded after it.
         ancestor_memo_drop_held();
-        let loaded = HeldBytes::of(rows.iter().map(|r| crate::store::row_parsed_size(&r.attrs)).sum());
+        let loaded = HeldBytes::of(rows.iter().map(|r| r.attrs.parsed_size()).sum());
         Ok((covered, rows, loaded))
     }
 
@@ -2664,14 +2667,14 @@ impl ExecCtx {
                         return Err(PageTokenError::ScanBound);
                     }
                     scanned += 1;
-                    let Some(row) = rows.next_if(|r| r.path == key.path) else { continue };
+                    let Some(mut row) = rows.next_if(|r| r.path == key.path) else { continue };
                     if !is_addressable_object_path(&row.path) {
                         continue;
                     }
                     let has_col = row.attrs.contains_key(col);
                     let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
                     let Ok(Members::Readable { attrs: readable, holders, count, listed, .. }) =
-                        self.read_members(&row.path, Cow::Owned(row.attrs), principal, Keep::Unbounded, project)
+                        self.read_members(&row.path, row.attrs.take_or_borrow(), principal, Keep::Unbounded, project)
                     else {
                         continue;
                     };
@@ -3197,6 +3200,8 @@ impl ExecCtx {
         let mut admitted = admitted.into_iter();
         let mut readable: crate::store::Attrs = match attrs {
             Cow::Owned(mut own) => {
+                #[cfg(test)]
+                MEMBERS_COPIED.with(|c| c.set((c.get().0 + 1, c.get().1)));
                 // `retain` visits in key order, as the verdicts were taken.
                 own.retain(|name, value| {
                     let listed = admitted.next() == Some(true) && project.lists(name);
@@ -3211,7 +3216,12 @@ impl ExecCtx {
                 .iter()
                 .zip(admitted)
                 .filter(|((name, _), admitted)| *admitted && project.lists(name))
-                .map(|((name, value), _)| (name.clone(), project.keep_value(value)))
+                .map(|((name, value), _)| {
+                    let kept = project.keep_value(value);
+                    #[cfg(test)]
+                    MEMBERS_COPIED.with(|c| c.set((c.get().0, c.get().1 + usize::from(!kept.is_null()))));
+                    (name.clone(), kept)
+                })
                 .collect(),
         };
         let mut holders: Vec<String> = Vec::new();
@@ -4713,10 +4723,10 @@ impl ExecCtx {
                 wall_check(deadline).err().unwrap_or_else(|| store_fault(object_path, "read", &e))
             })?;
             rest = &rest[covered..];
-            for row in rows {
+            for mut row in rows {
                 wall_check(deadline)?;
                 let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
-                let attrs = Cow::Owned(row.attrs);
+                let attrs = row.attrs.take_or_borrow();
                 if let Members::Readable { holders, count, listed, .. } =
                     self.read_members(&row.path, attrs, principal, Keep::Unbounded, Projection::Names)?
                 {
@@ -7517,6 +7527,13 @@ impl Members {
             Members::Denied { .. } => None,
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What `read_members` was given on this thread: whole records of its own, and values it copied out of
+    /// borrowed ones.
+    pub(crate) static MEMBERS_COPIED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]

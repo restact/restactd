@@ -287,6 +287,7 @@ fn final_caught(c: &Client, lang: &str, name: &str, src: &str) -> Result<(), Str
     let decl = format!("{name}/%7Bid%7D:go");
     let route = format!("{name}/1:go");
     deploy(c, lang, &decl, src, "")?;
+    props_exposed(c, &decl, &["PUT"])?;
     dp_props(c, &decl, r#"[{"name":"once","final":true}]"#)?;
     answers(&invoke(c, &route, "seed")?, b"seeded", "seeding the final property")?;
     vnd_problem(&invoke(c, &route, "catch")?, 409, "property-final")
