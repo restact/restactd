@@ -10,6 +10,8 @@
 #   RESTACT_LANES_TIMEOUT=N   per-entry timeout in seconds (default 1200: a cold debug build in warmup; only where `timeout` exists)
 #   RESTACT_GATE_MCP / RESTACT_GATE_PLUGINS_E2E (default: run)   `false` skips the gated entries
 #   RESTACT_LANES_MANIFEST    another manifest file (tests)
+#   RESTACT_CORE_DIR=DIR      where the kernel writes core files (CI sets it with the core pattern). After an entry fails, the
+#                     backtrace of a bash that crashed goes to its log (scripts/ci/shell-core-trace.sh); the status stays the entry's
 #   RESTACT_GUESTS_PREBUILT=1 (exported to every entry, restact#1234) suites build no example or runner guest and fail with exit 2 if an
 #                     artifact is missing: a lane's rebuild would expose a core module to a lane reading the .wasm. Build them first
 #                     (scripts/build-examples.sh, build-js-runner.sh, build-py-runner.sh; `make suites` does).
@@ -104,7 +106,8 @@ exec_entry() { # index port dir; the entry's exit status, after reaping what it 
   # $SETSID and $TO are deliberately unquoted: each is a command prefix or empty.
   # The entry is not a process-group leader in a script, so setsid execs in place: the pid is the group id.
   # shellcheck disable=SC2086
-  ( cd "$ROOT" && RESTACT_TEST_PORT="$2" TMPDIR="$3/tmp" exec $SETSID $TO bash -c "${CMD[$1]}" ) </dev/null &
+  ( [ -z "${RESTACT_CORE_DIR:-}" ] || ulimit -S -c 65536   # 64 MiB: ample for a shell
+    cd "$ROOT" && RESTACT_TEST_PORT="$2" TMPDIR="$3/tmp" exec $SETSID $TO bash -c "${CMD[$1]}" ) </dev/null &
   local spid=$! rc
   wait "$spid"; rc=$?
   [ -z "$SETSID$TO" ] || reap_entry_group "$spid"   # without either, no new group was made: never reap the runner's own
@@ -148,7 +151,12 @@ run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,steal}, and .mem
   j1="$(cpu_jiffies)"
   # Taken as the entry ends, before its ports are cleaned: a host the kernel killed shows here as oom_kill.
   if [ "$rc" != 0 ]; then
-    mem="(memory: $(memory_counters))"; echo "$mem" >"$d/$lab.mem"; echo "lanes.sh: $lab failed $mem" >>"$d/$lab.log"
+    mem="(memory: $(memory_counters))"; echo "$mem" >"$d/$lab.mem"
+    if [ -n "${RESTACT_CORE_DIR:-}" ]; then
+      if [ "$STREAM" = 1 ]; then bash scripts/ci/shell-core-trace.sh "$RESTACT_CORE_DIR" 2>&1 | tee -a "$d/$lab.log"
+      else bash scripts/ci/shell-core-trace.sh "$RESTACT_CORE_DIR" >>"$d/$lab.log" 2>&1; fi
+    fi
+    echo "lanes.sh: $lab failed $mem" >>"$d/$lab.log"
     mem=" $mem"
   fi
   echo "$rc" >"$d/$lab.rc"; echo "$t1" >"$d/$lab.secs"; cpu_delta_pct steal "$j0" "$j1" >"$d/$lab.steal"
