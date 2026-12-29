@@ -14,7 +14,7 @@ use crate::registry::{NativeConflict, NativeWrite};
 use crate::wasm_exec::{CodeTarget, InputRefusal, ParamCause, Retry};
 use crate::write_rules::{
     canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len,
-    check_produces_media, non_canonical_object_path, parse_exec, parse_kind, WriteRules,
+    check_produces_media, non_canonical_object_path, parse_exec, parse_kind, placeholder_call_warnings, WriteRules,
 };
 
 #[derive(Deserialize)]
@@ -2072,6 +2072,7 @@ async fn upload_module_inner(
         Ok((info, advisory, extras)) => {
             let mut warnings = extras.warnings;
             warnings.extend(untrusted_author_warning(&state, &p.verb));
+            warnings.extend(placeholder_call_warnings(&call_entries));
             let created = CreatedVerb {
                 verb: &p.verb,
                 kind,

@@ -406,7 +406,7 @@ def cell_B9(port, wasm):
     parts += [f"requires={q(t)}" for t in feats]
     def target(n_calls):
         # The server splits `calls` on a raw comma before decoding, so each entry is quoted and the join stays raw.
-        calls = ",".join(q(f"b9:{i:04d}" + "x" * 55) for i in range(n_calls))
+        calls = ",".join(q(f"b9:c{i:04d}" + "x" * 54) for i in range(n_calls))
         p = parts + ([f"calls={calls}"] if n_calls else [])
         return "/act/modules?" + "&".join(p)
     n = 0

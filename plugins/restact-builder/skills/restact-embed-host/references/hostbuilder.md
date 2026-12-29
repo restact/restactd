@@ -40,7 +40,8 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   .secret_lookup(lookup: impl SecretLookup + 'static) -> Self // ADR-0087: your own source of secrets
 ```
 
-- `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`).
+- `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`). Its verb name is camelCase
+  (`[a-z][a-zA-Z0-9]*`), else the host refuses to start.
 - `register_route` `method` is one of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`;
   an unparseable or unsupported method (e.g. `CONNECT`/`TRACE`) is **warned to stderr and
   skipped**, never silently downgraded. `path` is an axum route pattern

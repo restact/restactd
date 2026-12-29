@@ -434,10 +434,13 @@ impl HostBuilder {
         self
     }
 
-    /// `Err` naming a native verb whose `invoker_via` the policy endpoint would refuse; `serve()` turns it into a
-    /// fatal startup error.
+    /// `Err` naming a native verb whose name is outside the verb-name grammar, which no declared `calls` entry could
+    /// name, or whose `invoker_via` the policy endpoint would refuse; `serve()` turns it into a fatal startup error.
     pub(crate) fn check_native_verbs(&self) -> Result<(), String> {
         for (route, spec, _) in &self.native_verbs {
+            if !wasm_exec::is_verb_name(wasm_exec::split_route(route).1) {
+                return Err(format!("the native verb {route}: a verb name is camelCase ([a-z][a-zA-Z0-9]*)"));
+            }
             policy::parse_invoker_via(&spec.invoker_via).map_err(|e| format!("the native verb {route}: {e}"))?;
         }
         Ok(())
