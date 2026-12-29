@@ -230,7 +230,7 @@ model {
     restactd.host.boot -> restactd.host.lib "uses" #Minor
     restactd.host.bootstrap -> restactd.host.app_state "uses" #Minor
     restactd.host.bootstrap -> restactd.host.auth "uses" #Minor
-    restactd.host.bootstrap -> restactd.host.install_layout "uses" #Minor
+    restactd.host.bootstrap -> restactd.host.install_layout "uses"
     restactd.host.bootstrap -> restactd.host.store "uses" #Minor
     restactd.host.bootstrap -> restactd.host.wasm_exec "uses" #Minor
     restactd.host.budget -> restactd.host.auth "uses" #Minor
@@ -660,6 +660,7 @@ views {
         include restactd.host.ancestry_guard
         include restactd.host.auth
         include restactd.host.boot_error
+        include restactd.host.bootstrap
         include restactd.host.budget
         include restactd.host.cli
         include restactd.host.compile_cache
@@ -671,6 +672,7 @@ views {
         include restactd.host.grants
         include restactd.host.http_util
         include restactd.host.http_verb
+        include restactd.host.install_layout
         include restactd.host.invoke
         include restactd.host.llm
         include restactd.host.management
@@ -944,6 +946,7 @@ views {
         include restactd.host.compile_cache
         include restactd.host.compile_child
         include restactd.host.datadir_lock
+        include restactd.host.install_layout
         include restactd.host.llm
         include restactd.host.store
         include restactd.host.wasm_exec
@@ -966,6 +969,7 @@ views {
     view HostSupport2 of restactd.host {
         title "Support (2 of 4)"
         description "Modules from delegation through main and their dependencies."
+        include restactd.host.bootstrap
         include restactd.host.budget
         include restactd.host.delegation
         include restactd.host.demo
@@ -982,6 +986,8 @@ views {
         include restactd.host.main
         include restactd.host.store
         include restactd.host.wasm_exec
+        exclude restactd.host.bootstrap -> restactd.host.store
+        exclude restactd.host.bootstrap -> restactd.host.wasm_exec
         exclude restactd.host.budget -> restactd.host.egress
         exclude restactd.host.budget -> restactd.host.store
         exclude restactd.host.delegation -> restactd.host.http_util

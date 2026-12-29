@@ -36,6 +36,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   .register_native_verb(route: impl Into<String>, spec: NativeVerbSpec, handler: NativeHandler) -> Self
   .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
   .reserve_subject_prefix(prefix: impl Into<String>) -> Self   // ADR-0121
+  .require_script_tier(tier: ScriptTier) -> Self   // JavaScript | Python: refuse to start without that runner
   .compile_child_exe(path: impl Into<PathBuf>) -> Self        // ADR-0164 D1: the binary re-executed as the compile child
 ```
 
@@ -56,7 +57,8 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   the executable (`bin/app` or `target/debug/app` → sibling `share/`), or set `RESTACT_{JS,PY}_RUNNER_WASM` (`off` turns
   one off). A source build has no baked hash: pin with `RESTACT_{JS,PY}_RUNNER_SHA`. Without a pin, a data directory that
   holds a script verb keeps its stored runner when the runner file is missing from its default place. Check
-  `service.acceptedSourceLanguages`.
+  `service.acceptedSourceLanguages`, or call `require_script_tier` (or set `RESTACT_REQUIRE_SCRIPT_TIERS=js,python`) so the
+  server refuses to start when the runner does not load; a stored runner does not count.
 - **Debug builds:** Cargo ignores a dependency's `[profile]`, so your crate does not get restactd's
   `[profile.dev.package.*]` overrides (the Cranelift compile path at `opt-level = 3`). Without them a cold debug boot can
   hit `RESTACT_COMPILE_CPU_SECONDS` (30 s) compiling the JS or Python runner: a boot warning, that tier off, `415` on
