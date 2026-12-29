@@ -100,7 +100,7 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
             // Counts the host keeps and the configured wait in seconds; no line names an operation, route or key.
             SitePin {
                 file: "src/server/serve.rs",
-                fragment: "{waiting} accepted asynchronous operation(s) waiting to start at the stop; the host needs up to {wait_secs} s to run or settle them, and a host killed sooner can lose them",
+                fragment: "{waiting} accepted asynchronous operation(s) waiting to start at the stop; the host can need {wait_secs} s or more to run or settle them, and a host killed sooner can lose them",
                 level: "warn",
                 target: "TARGET_LIFECYCLE",
                 args: "",

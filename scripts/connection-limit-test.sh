@@ -912,6 +912,7 @@ boot_d() {
     local op; op="$(awk '/^OPERATION / {print $2}' "$HOLDOUT")"
     grep -v '^OPERATION ' "$HOLDOUT" | relay
     drained_exit J
+    grep -q 'waiting to start at the stop' "$LOG" && bad "J the signal warns about a waiting operation although none waits" || ok "J no warning at the signal when no operation waits"
     if [ -n "$op" ] && run_host "$@"; then
       holds "[$label] J the verb's write is there after the restart" /act/drainfx/2 '"done"'
       local code; code="$(curl -gs -o /dev/null -w '%{http_code}' "http://$B/${op#/}")"
@@ -922,7 +923,7 @@ boot_d() {
   if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
     cell K "$PORT" "$HOST"
     drained_exit K
-    [ "$(grep -cE '(^|[^0-9])1 accepted asynchronous operation\(s\) waiting to start at the stop; the host needs up to 65 s' "$LOG")" = 1 ] \
+    [ "$(grep -cE '(^|[^0-9])1 accepted asynchronous operation\(s\) waiting to start at the stop; the host can need 65 s or more' "$LOG")" = 1 ] \
       && ok "K one warning at the signal counts the waiting operation and names the wait" || bad "K no single warning at the signal counts the waiting operation"
     [ "$(unstarted_lines)" = 0 ] && ok "K no log line counts an operation that did not run" || bad "K a log line counts an operation that did not run"
     if run_host "$@"; then
