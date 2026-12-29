@@ -101,6 +101,10 @@ enum Change {
     Opened,
     Narrowed,
     OtherTree,
+    /// The row is deleted, then the rule opens.
+    GoneThenOpened,
+    /// The row takes another value, then another reader is named beside everybody.
+    Moved,
 }
 
 pub(super) fn row(fx: &Fx, name: &str) -> String {
@@ -132,6 +136,15 @@ async fn apply(fx: &Fx, keep: &str, change: Change) {
         }
         Change::Opened => declare(fx, keep, "instance", false, PUBLIC, OWNER),
         Change::Narrowed => declare(fx, keep, "instance", false, OWNER, OWNER),
+        Change::GoneThenOpened => {
+            let (status, _) = fx.send("DELETE", &row(fx, "b"), "application/json", "").await;
+            assert_eq!(status.as_u16(), 204, "setup: delete the row");
+            declare(fx, keep, "instance", false, PUBLIC, OWNER);
+        }
+        Change::Moved => {
+            fx.put(&row(fx, "b"), json!({ "x": "1", MEMBER: OTHER })).await;
+            declare(fx, keep, "instance", false, &["public", "sub:carol"], OWNER);
+        }
         Change::OtherTree => {
             declare(fx, &format!("{}x/{{id}}:keep", fx.root), "instance", false, OWNER, OWNER);
         }
@@ -308,6 +321,32 @@ async fn a_page_with_no_declaration_change_reads_each_row_once() {
             let made_loads = fx.fault.load_log().len() - loads;
             if made != [1, 1, 1] || made_loads != 1 {
                 wrong.push(format!("[{}] {plane:?}: reads {made:?} in {made_loads} loads", b.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+/// A row that is gone when it is read again leaves the page, and so does one no longer at the place its value had.
+#[tokio::test]
+async fn a_held_batch_passes_over_a_row_that_went_or_moved() {
+    let kept = || rows(&[("a", Got::Kept), ("c", Got::Kept)]);
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for (plane, order, change) in [
+            (Plane::Listing, false, Change::GoneThenOpened),
+            (Plane::Query, false, Change::GoneThenOpened),
+            (Plane::Selected, false, Change::GoneThenOpened),
+            (Plane::Query, true, Change::GoneThenOpened),
+            (Plane::Query, true, Change::Moved),
+            (Plane::Selected, true, Change::Moved),
+        ] {
+            let fx = Fx::new(b.store.clone(), Cfg::default()).await;
+            let read = if matches!(change, Change::Moved) { PUBLIC } else { OWNER };
+            let keep = set_up(&fx, read).await;
+            let (page, _) = held_page(&fx, &keep, plane, Ask { order, ..Ask::default() }, change).await;
+            if page.refused || page.rows != kept() || !page.ordered_on_value.is_empty() {
+                wrong.push(format!("[{}] {plane:?} {order} {change:?}: {:?}", b.name, page.rows));
             }
         }
     }

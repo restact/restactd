@@ -2,8 +2,8 @@
 //! during a read is answered like any other (ADR-0080).
 //!
 //! The holder `ws` stores the member and a reference naming bob; the rule of the objects below it admits whoever
-//! the reference names, if they may read the reference. Every held case stops the reader with the holder loaded and
-//! not yet judged.
+//! the reference names, if they may read the reference. A case stops the reader with the holder loaded and not yet
+//! judged, unless it says otherwise.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -144,12 +144,15 @@ async fn apply(s: &Set, change: Change) {
     s.fx.put(&s.ws, json!({ "x": "1", REFERENCE: null, MEMBER: VALUE })).await;
     match change {
         Change::Opened => set_props(&s.fx, &s.above, vec![prop(REFERENCE, "instance", PUBLIC, OWNER)]),
-        Change::Removed => {
-            open_rules(&s.fx.exec, &s.above);
-            let (status, _) = s.fx.send("DELETE", &format!("{}/code", s.above), "application/json", "").await;
-            assert_eq!(status.as_u16(), 204, "setup: remove the declaring verb");
-        }
+        Change::Removed => remove(s).await,
     }
+}
+
+/// Removes the declaring verb of the reference.
+async fn remove(s: &Set) {
+    open_rules(&s.fx.exec, &s.above);
+    let (status, _) = s.fx.send("DELETE", &format!("{}/code", s.above), "application/json", "").await;
+    assert_eq!(status.as_u16(), 204, "setup: remove the declaring verb");
 }
 
 /// The controls of the cases below: an open reference gives the value, a closed one does not.
@@ -212,6 +215,60 @@ async fn a_copy_of_a_holder_older_than_a_change_to_its_reference_does_not_admit(
         }
     }
     assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+/// As above, with the reference among what the call wrote: that is its value, not who may read it.
+#[tokio::test]
+async fn a_reference_the_call_wrote_does_not_admit_from_an_older_copy() {
+    const WRITERS: &[&str] = &["owner", "sub:bob"];
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for change in [None, Some(Change::Removed), Some(Change::Opened)] {
+            let fx = Fx::new(b.store.clone(), cfg(Read::BufferedHolder)).await;
+            let s = set_up(fx, Read::BufferedHolder, OWNER).await;
+            set_props(&s.fx, &s.above, vec![prop(REFERENCE, "instance", OWNER, WRITERS)]);
+            let ops = format!("setat {ws} {REFERENCE} bob\n{}\ngetat {ws}/o {MEMBER}", s.fx.hold(), ws = s.ws);
+            let route = format!("{}/h:run", s.fx.root);
+            let out =
+                s.fx.held_at("bob", &route, &ops, || async {
+                    let Some(change) = change else { return };
+                    s.fx.put(&s.ws, json!({ "x": "1", MEMBER: null })).await;
+                    match change {
+                        Change::Opened => {
+                            set_props(&s.fx, &s.above, vec![prop(REFERENCE, "instance", PUBLIC, WRITERS)]);
+                        }
+                        Change::Removed => remove(&s).await,
+                    }
+                })
+                .await;
+            if out.last().map(String::as_str) != Some(NONE) {
+                wrong.push(format!("[{}] {change:?}", b.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+/// The rule of the member is replaced while the names of a read are asked: what the rule before it took by `prop:`
+/// still counts.
+#[tokio::test]
+async fn a_rule_replaced_while_its_names_are_asked_is_a_change() {
+    let fx = Fx::new(backends()[0].store.clone(), Cfg::default()).await;
+    let s = set_up(fx, Read::GetAt, OWNER).await;
+    let (registry, below) = (s.fx.exec.registry().clone(), format!("{}/o", s.ws));
+    let noted = registry.declaration_mark();
+    let unchanged = registry.any_read_name(&below, MEMBER, noted, |n| registry.declaration_changed(&below, n, noted));
+    assert!(!unchanged, "control: nothing changed yet");
+    set_props(&s.fx, &s.above, vec![prop(REFERENCE, "instance", PUBLIC, OWNER)]);
+    let mut replaced = false;
+    let changed = registry.any_read_name(&below, MEMBER, noted, |n| {
+        let changed = registry.declaration_changed(&below, n, noted);
+        if !std::mem::replace(&mut replaced, true) {
+            declare(&s.fx, &format!("{}/{{id}}:keep", s.ws), "instance", true, PUBLIC, OWNER);
+        }
+        changed
+    });
+    assert!(replaced && changed, "the reference of the replaced rule was not asked");
 }
 
 type Armed = Arc<Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>>;

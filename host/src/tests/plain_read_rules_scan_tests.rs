@@ -16,11 +16,11 @@ use crate::PageTokenError;
 /// The most rows one query examines.
 const BOUND: usize = 10_000;
 
-/// Exactly as many rows as the bound, under a rule that places them one by one when ordered on the member.
-async fn set_up(fx: &Fx) -> (String, Vec<String>) {
+/// `count` rows, under a rule that places them one by one when ordered on the member.
+async fn set_up(fx: &Fx, count: usize) -> (String, Vec<String>) {
     let keep = route(fx, At::Pattern);
     declare(fx, &keep, "instance", false, OWNER, OWNER);
-    let paths: Vec<String> = (0..BOUND).map(|i| format!("{}/r{i:05}", fx.root)).collect();
+    let paths: Vec<String> = (0..count).map(|i| format!("{}/r{i:05}", fx.root)).collect();
     fx.put(&paths[0], json!({ "x": "1", MEMBER: OTHER })).await;
     let stored = fx.st.store.get_attrs(&paths[0]).expect("read");
     for path in &paths[1..] {
@@ -30,9 +30,9 @@ async fn set_up(fx: &Fx) -> (String, Vec<String>) {
 }
 
 /// How the ordered query ended, held after the batch load and then after each read of the rows in `then`.
-async fn ask(then: &[usize], changes: &[&[&str]]) -> (Result<usize, String>, usize) {
+async fn ask(count: usize, then: &[usize], changes: &[&[&str]]) -> (Result<usize, String>, usize) {
     let fx = Fx::new(Arc::new(MemStore::new()), Cfg::default()).await;
-    let (keep, paths) = set_up(&fx).await;
+    let (keep, paths) = set_up(&fx, count).await;
     let (exec, prefix) = (fx.exec.clone(), format!("{}/", fx.root));
     let read = move || {
         let bob = principal("bob");
@@ -69,9 +69,11 @@ async fn a_query_at_the_scan_bound_answers_across_declaration_changes() {
         ("three changes, three rows", &[1, 2], &[CAROL, OWNER, PUBLIC], Ok(2)),
         ("three changes, one row", &[0, 0], &[CAROL, OWNER, PUBLIC], Err("unready".to_string())),
     ];
+    // Control: the bound is the host's.
+    assert_eq!(ask(BOUND + 1, &[], &[]).await.0, Err("scan bound".to_string()), "one row more than the bound");
     let mut wrong = Vec::new();
     for (name, then, changes, want) in cases {
-        let (out, made) = ask(then, changes).await;
+        let (out, made) = ask(BOUND, then, changes).await;
         if out != want || made != changes.len() {
             wrong.push(format!("{name}: {out:?} after {made} holds"));
         }
