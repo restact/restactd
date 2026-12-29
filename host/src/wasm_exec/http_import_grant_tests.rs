@@ -120,20 +120,59 @@ fn a_capability_look_alike_is_refused_as_an_unknown_interface() {
     assert!(wrong.is_empty(), "wanted disallowed-import naming the import:\n{}", wrong.join("\n"));
 }
 
-/// A contract function whose feature token this host does not advertise is refused at upload by its name, although
-/// the linker provides it for the script runners.
+/// The types of the `object` and `compose` interfaces that the gate fixture's functions use, as an instance type body.
+const CONTRACT_TYPES: &str = r#"
+  (type $e0 (record (field "code" string) (field "message" string)))
+  (export "invocation-error" (type $error (eq $e0)))
+  (type $v0 (variant (case "text" string) (case "json" string)))
+  (export "property-value" (type $value (eq $v0)))
+  (type $c0 (record (field "order-value" string) (field "path" string)))
+  (export "query-cursor" (type $cursor (eq $c0)))
+  (type $o0 (record (field "path" string) (field "properties" (list (tuple string $value))) (field "order-value" $value)))
+  (export "query-object" (type $object (eq $o0)))
+  (type $p0 (record (field "objects" (list $object)) (field "cursor" (option $cursor))))
+  (export "query-page" (type $page (eq $p0)))
+  (type $l0 (record (field "fuel" (option u64)) (field "wall-ms" (option u32))))
+  (export "call-limits" (type $limits (eq $l0)))
+"#;
+
+/// A contract function whose feature token this host does not advertise is refused at upload by its name, although the
+/// linker provides it for the script runners. The imports have their contract types, so the linker accepts them and
+/// only the gate can refuse; the first three cases show that the fixture's types link.
 #[test]
 fn a_function_behind_an_unadvertised_token_is_refused_by_name() {
-    for (interface, function) in
-        [("object", "update-at"), ("object", "update-at-if"), ("object", "query-select"), ("compose", "invoke-limited")]
-    {
+    let set_at = r#"(param "path" string) (param "name" string) (param "value" $value)"#;
+    let query = r#"(param "prefix" string) (param "order-by" (option string)) (param "descending" bool)
+      (param "predicate" (option (tuple string string))) (param "limit" u32) (param "cursor" (option $cursor))"#;
+    let invoke = r#"(param "verb" string) (param "input" (list u8))"#;
+    let written = "(result (result (error $error)))";
+    let answered = "(result (result (list u8) (error $error)))";
+    let cases = [
+        ("object", "set-at", format!("{set_at} {written}"), true),
+        ("object", "query", format!("{query} (result $page)"), true),
+        ("compose", "invoke", format!("{invoke} {answered}"), true),
+        ("object", "update-at", format!("{set_at} {written}"), false),
+        (
+            "object",
+            "update-at-if",
+            format!(r#"{set_at} (param "expected" (option $value)) (param "compare" (option string)) {written}"#),
+            false,
+        ),
+        ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#), false),
+        ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#), false),
+    ];
+    for (interface, function, signature, provided) in cases {
         let name = format!("rest-act:plugin/{interface}@0.1.0");
-        let import = format!(r#"(import "{name}" (instance (export "{function}" (func))))"#);
+        let import =
+            format!(r#"(import "{name}" (instance {CONTRACT_TYPES} (export "{function}" (func {signature}))))"#);
         let bytes = crate::tests::link_at_deploy_tests::verb_component(&import);
-        match exec(&["composition"]).prepare_deploy("o:v", &bytes, true, &opts(None)) {
-            Err(DeployError::DisallowedImport(i)) => assert_eq!(i, format!("{name} (function '{function}')")),
-            Err(other) => panic!("{function}: wanted disallowed-import, got {other:?}"),
-            Ok(_) => panic!("{function}: granted without its token"),
+        match (exec(&["composition"]).prepare_deploy("o:v", &bytes, true, &opts(None)), provided) {
+            (Ok(_), true) => {}
+            (Err(DeployError::DisallowedImport(i)), false) => {
+                assert_eq!(i, format!("{name} (function '{function}')"));
+            }
+            (Err(other), _) => panic!("{function}: provided={provided}, got {other:?}"),
+            (Ok(_), false) => panic!("{function}: granted without its token"),
         }
     }
 }
