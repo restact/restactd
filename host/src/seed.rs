@@ -1418,6 +1418,12 @@ mod tests {
         }
     }
 
+    /// A `{…}` segment in `calls` names the object called that, so it is no fault.
+    #[test]
+    fn a_placeholder_calls_entry_is_planned() {
+        assert!(entry_plans(json!({ "verb": "p:v", "module": "ok.js", "calls": ["p/{id}:go"] })));
+    }
+
     #[test]
     fn entry_fields_are_strict() {
         for (what, e) in [
@@ -1442,6 +1448,8 @@ mod tests {
             ("no verb name", json!({ "verb": "a/b", "module": "ok.js" })),
             ("non-canonical route", json!({ "verb": "a//b:go", "module": "ok.js" })),
             ("bad calls entry", json!({ "verb": "p:a", "module": "ok.js", "calls": ["!!"] })),
+            ("dotdot calls entry", json!({ "verb": "p:a", "module": "ok.js", "calls": ["p/../q:x"] })),
+            ("bad verb name in calls", json!({ "verb": "p:a", "module": "ok.js", "calls": ["p:Bad-name"] })),
             ("empty calls entry", json!({ "verb": "p:a", "module": "ok.js", "calls": [""] })),
             ("bad produces", json!({ "verb": "p:a", "module": "ok.js", "produces": "not a media type" })),
             ("owner member", json!({ "object": "p/o", "members": { "$owner": "alice" } })),

@@ -1328,7 +1328,7 @@ async fn calls_entry_bound_cases() {
     async fn calls_entry_bound_is_max_route_bytes() {
         let component = component_with_no_imports();
         let st = with_max_route_bytes(fresh_state(), 32);
-        let at = "é".repeat(16); // 32 bytes, 16 chars
+        let at = format!("{}:v", "é".repeat(15)); // 32 bytes, 17 chars
         let (s, body) = upload(
             &st,
             &format!("verb=ok:v&kind=action&calls={}", pct_encode_bytes(&at)),
@@ -1340,7 +1340,7 @@ async fn calls_entry_bound_cases() {
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
 
-        let over = format!("{}a", "é".repeat(16)); // 33 bytes
+        let over = format!("{}a:v", "é".repeat(15)); // 33 bytes
         assert_eq!(over.len(), 33);
         // second entry over: the first (short) entry must not mask it
         let (s, body) = upload(

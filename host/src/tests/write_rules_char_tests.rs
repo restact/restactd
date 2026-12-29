@@ -729,6 +729,12 @@ async fn write_rules_char_deploy_exact_and_precedence() {
             (400, "invalid-input", "object path is longer than 1024 bytes", ""),
             &mut misses,
         );
+        let q = |n: usize| format!("verb=long:v&kind=action&calls={}:v", "o".repeat(n));
+        let (s, body) = upload(&wide, &q(1025), WASM, component()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{}] a calls entry whose object part is over the cap: {body}", b.name);
+        assert!(body.contains("names no route a verb can have"), "[{}] {body}", b.name);
+        let (s, body) = upload(&wide, &q(1024), WASM, component()).await;
+        assert_eq!(s, StatusCode::CREATED, "[{}] a calls entry whose object part is at the cap: {body}", b.name);
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
