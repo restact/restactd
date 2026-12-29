@@ -26,14 +26,17 @@ pub(crate) const OPENTELEMETRY_ENV_PREFIX: &str = "OTEL_";
 /// ADR-0100 D4 — the attribute facade: the ONE place a `restact.`-prefixed
 /// or semconv attribute key is minted. See `facade.rs`'s own header comment.
 pub(crate) mod facade;
+pub(crate) mod instruments;
+
+#[cfg(test)]
+mod instruments_tests;
 
 /// ADR-0100 D5 (C.9) — the metrics sink every call site records through.
-/// Facade-only NAMES (`facade`'s `M_*` consts and label-key consts), MINTING
-/// only here (D1's single-accessor discipline, extended from spans to
-/// metrics): every function below takes a plain `&'static str` name, a
-/// numeric value, and an already-built attribute list — never an
-/// OpenTelemetry type or a `restact.`-prefixed literal at the call site (the
-/// facade builds those and calls in here). Compiled unconditionally so a
+/// Names and labels are declared in [`instruments`], MINTING is only here (D1's
+/// single-accessor discipline, extended from spans to metrics): every function
+/// below takes a declared instrument, a numeric value and an already-built
+/// attribute list, never an OpenTelemetry type, and a debug build panics on a
+/// recording the table does not declare. Compiled unconditionally so a
 /// call site never needs its own `#[cfg(feature = "otel")]`; the `otel`
 /// build mints a real instrument (memoized behind a `OnceLock`-guarded
 /// registry, one registry per instrument KIND, keyed by name) through the
@@ -55,6 +58,8 @@ pub(crate) mod metrics {
         use opentelemetry::metrics::{Counter, Histogram, Meter, ObservableGauge, UpDownCounter};
         use opentelemetry::KeyValue;
 
+        use crate::telemetry::instruments::{check, Instrument, Kind};
+
         fn meter() -> &'static Meter {
             static METER: OnceLock<Meter> = OnceLock::new();
             METER.get_or_init(|| opentelemetry::global::meter("restactd"))
@@ -68,21 +73,27 @@ pub(crate) mod metrics {
             attrs.iter().map(|(k, v)| KeyValue::new(*k, v.clone())).collect()
         }
 
-        pub(crate) fn add_counter(name: &'static str, value: u64, attrs: &[(&'static str, String)]) {
+        pub(crate) fn add_counter(i: &'static Instrument, value: u64, attrs: &[(&'static str, String)]) {
+            debug_assert_eq!(check(i, Kind::Counter, attrs), Ok(()));
+            let name = i.name();
             static REG: OnceLock<Mutex<HashMap<&'static str, Counter<u64>>>> = OnceLock::new();
             let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
             let mut reg = reg.lock().unwrap_or_else(poisoned);
             reg.entry(name).or_insert_with(|| meter().u64_counter(name).build()).add(value, &kvs(attrs));
         }
 
-        pub(crate) fn record_histogram(name: &'static str, value: f64, attrs: &[(&'static str, String)]) {
+        pub(crate) fn record_histogram(i: &'static Instrument, value: f64, attrs: &[(&'static str, String)]) {
+            debug_assert_eq!(check(i, Kind::Histogram, attrs), Ok(()));
+            let name = i.name();
             static REG: OnceLock<Mutex<HashMap<&'static str, Histogram<f64>>>> = OnceLock::new();
             let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
             let mut reg = reg.lock().unwrap_or_else(poisoned);
             reg.entry(name).or_insert_with(|| meter().f64_histogram(name).build()).record(value, &kvs(attrs));
         }
 
-        pub(crate) fn add_updown(name: &'static str, value: i64, attrs: &[(&'static str, String)]) {
+        pub(crate) fn add_updown(i: &'static Instrument, value: i64, attrs: &[(&'static str, String)]) {
+            debug_assert_eq!(check(i, Kind::UpDownCounter, attrs), Ok(()));
+            let name = i.name();
             static REG: OnceLock<Mutex<HashMap<&'static str, UpDownCounter<i64>>>> = OnceLock::new();
             let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
             let mut reg = reg.lock().unwrap_or_else(poisoned);
@@ -90,12 +101,14 @@ pub(crate) mod metrics {
         }
 
         /// Register a label-free OBSERVABLE (asynchronous) `u64` gauge whose
-        /// value is `read()` at each collection. Idempotent per `name` (the
+        /// value is `read()` at each collection. Idempotent per instrument (the
         /// instrument, and so its callback, is minted once and kept alive
         /// in a registry). The exported value is whatever `read` returns at
         /// collection time, so there is no separate record step to race
         /// against the state it mirrors.
-        pub(crate) fn observe_gauge(name: &'static str, read: fn() -> u64) {
+        pub(crate) fn observe_gauge(i: &'static Instrument, read: fn() -> u64) {
+            debug_assert_eq!(check(i, Kind::Gauge, &[]), Ok(()));
+            let name = i.name();
             static REG: OnceLock<Mutex<HashMap<&'static str, ObservableGauge<u64>>>> = OnceLock::new();
             let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
             let mut reg = reg.lock().unwrap_or_else(poisoned);
@@ -111,10 +124,20 @@ pub(crate) mod metrics {
 
     #[cfg(not(feature = "otel"))]
     mod noop_impl {
-        pub(crate) fn add_counter(_name: &'static str, _value: u64, _attrs: &[(&'static str, String)]) {}
-        pub(crate) fn record_histogram(_name: &'static str, _value: f64, _attrs: &[(&'static str, String)]) {}
-        pub(crate) fn add_updown(_name: &'static str, _value: i64, _attrs: &[(&'static str, String)]) {}
-        pub(crate) fn observe_gauge(_name: &'static str, _read: fn() -> u64) {}
+        use crate::telemetry::instruments::{check, Instrument, Kind};
+
+        pub(crate) fn add_counter(i: &'static Instrument, _value: u64, attrs: &[(&'static str, String)]) {
+            debug_assert_eq!(check(i, Kind::Counter, attrs), Ok(()));
+        }
+        pub(crate) fn record_histogram(i: &'static Instrument, _value: f64, attrs: &[(&'static str, String)]) {
+            debug_assert_eq!(check(i, Kind::Histogram, attrs), Ok(()));
+        }
+        pub(crate) fn add_updown(i: &'static Instrument, _value: i64, attrs: &[(&'static str, String)]) {
+            debug_assert_eq!(check(i, Kind::UpDownCounter, attrs), Ok(()));
+        }
+        pub(crate) fn observe_gauge(i: &'static Instrument, _read: fn() -> u64) {
+            debug_assert_eq!(check(i, Kind::Gauge, &[]), Ok(()));
+        }
     }
 }
 

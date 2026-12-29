@@ -112,26 +112,44 @@ Spans carry the caller's subject as `enduser.id`.
 
 Metrics are exported on the same endpoint settings. None of them carries a subject or a concrete object path.
 
-| Instrument | Use it to watch |
-|---|---|
-| `http.server.request.duration`, `http.server.active_requests` | Latency and load at the HTTP layer. |
-| `restact.invoke.duration`, `restact.invoke.fuel`, `restact.invoke.inflight` | Verb latency, compute used, and concurrency. |
-| `restact.worker.spawn.duration` | The cost of process isolation. |
-| `restact.store.op.duration` | Store latency. |
-| `restact.events.subscribers`, `.published`, `.dropped` | Event delivery, including dropped events. |
-| `restact.schedule.fired` | Schedule ticks. |
-| `restact.verb.lifecycle` | Management operations on verbs: upload, code, policy, properties, rollback and delete. |
-| `restact.egress.calls`, `.duration`, `.bytes` | Mediated outbound calls. |
-| `restact.llm.calls`, `.tokens` | Calls to configured model connectors. |
-| `restact.auth.decisions`, `restact.policy.decisions` | Authentication and authorization outcomes, including denials. |
-| `restact.guest.log.dropped` | Verb log lines dropped by the rate limiter. |
-| `restact.store.blob.reclaimed`, `.reclaimed_bytes` | Binary values freed because nothing references them any more, by backend and by what found them (`overwrite`, `release`, `boot`, `checkpoint`, `pin-expiry`). PostgreSQL frees a blob on an overwrite or delete in a database trigger, which is not counted. Under `RESTACT_ISOLATION=process` a reclaim that happens inside a worker is not counted either, because workers build no exporter; the parent's release after it reaps the worker is counted. |
+<!-- metrics-table:begin -->
+| Instrument | Type | Unit | Labels | Use it to watch |
+|---|---|---|---|---|
+| `http.server.request.duration` | histogram | `s` | `http.request.method`, `http.route` (optional), `http.response.status_code`, `url.scheme` | Latency of HTTP requests. |
+| `http.server.active_requests` | up-down-counter | none | `http.request.method`, `url.scheme` | HTTP requests in progress. |
+| `restact.invoke.duration` | histogram | `s` | `restact.verb.route`, `restact.verb.kind`, `restact.verb.tier`, `restact.invoke.outcome`, `restact.caller.kind` | Latency of verb invocations. |
+| `restact.invoke.fuel` | histogram | `{fuel}` | `restact.verb.route`, `restact.verb.kind` | Compute an invocation used, counted once for the whole call tree. |
+| `restact.invoke.inflight` | up-down-counter | none | `restact.isolation` | Calls holding one of the host's execution slots. |
+| `restact.worker.spawn.duration` | histogram | `s` | `restact.worker.exit` | Time of one worker run, the verb's own work included. Process isolation only. |
+| `restact.store.op.duration` | histogram | `s` | `restact.store.backend`, `restact.store.op`, `restact.store.outcome` | Latency of object reads, writes, deletes and listings in the store. A verb's reads of one object are not timed. |
+| `restact.events.subscribers` | gauge | none | none | Live event subscriptions. |
+| `restact.events.published` | counter | none | `restact.events.topic_class` | Events published. |
+| `restact.events.dropped` | counter | none | `restact.events.topic_class` | Events a slow subscriber missed. |
+| `restact.schedule.fired` | counter | none | `restact.schedule.outcome` | Schedule firings. Subscription deliveries are not counted. |
+| `restact.verb.lifecycle` | counter | none | `restact.verb.lifecycle.op`, `restact.verb.lifecycle.outcome`, `restact.caller.kind`, `restact.verb.route` | Management operations on verbs. |
+| `restact.egress.calls` | counter | none | `restact.egress.outcome`, `restact.egress.status_class` (optional) | Mediated outbound calls. |
+| `restact.egress.duration` | histogram | `s` | `restact.egress.outcome`, `restact.egress.status_class` (optional) | Latency of mediated outbound calls. |
+| `restact.egress.bytes` | counter | none | `restact.egress.direction` | Bytes sent and received by mediated outbound calls. |
+| `restact.llm.calls` | counter | none | `restact.llm.outcome`, `restact.llm.provider` (optional) | Calls to configured model connectors. |
+| `restact.llm.tokens` | counter | none | `restact.llm.outcome`, `restact.llm.direction`, `restact.llm.provider` | Tokens the model provider reported. |
+| `restact.auth.decisions` | counter | none | `restact.auth.mechanism` (optional), `restact.auth.outcome` | Authentication outcomes. A request without a credential is not counted. |
+| `restact.policy.decisions` | counter | none | `restact.policy.decision`, `restact.policy.reason` (optional) | Authorization decisions, including those on the data plane. |
+| `restact.guest.log.dropped` | counter | none | `restact.guest.log.reason` | Verb log lines dropped by the log limits. |
+| `restact.store.blob.reclaimed` | counter | none | `restact.store.backend`, `restact.store.blob.path` | Binary values freed because nothing references them any more. |
+| `restact.store.blob.reclaimed_bytes` | counter | none | `restact.store.backend`, `restact.store.blob.path` | Bytes of the binary values freed. |
+| `restact.webhook.deliveries` | counter | none | `scheme`, `outcome`, `reason` | Webhook deliveries, except those the blocking-read limiter refused. |
+| `restact.webhook.audit.dropped` | counter | none | `reason` | Audit lines of refused deliveries that the rate limit withheld. |
+<!-- metrics-table:end -->
+
+[`metrics.json`](metrics.json) holds the same list, with the histogram buckets and the values of each label that has a fixed set. A label marked optional is not on every point.
+
+PostgreSQL frees a blob on an overwrite or delete in a database trigger, which `restact.store.blob.reclaimed` and `.reclaimed_bytes` do not count. Under `RESTACT_ISOLATION=process` a reclaim that happens inside a worker is not counted either, because workers build no exporter; the parent's release after it reaps the worker is counted.
 
 The three instruments that carry a verb route label stop adding new label sets after 500; further sets fold into one point with `otel.metric.overflow=true`. Use the access log for per-route accounting on a host with many routes.
 
 ## Webhook deliveries
 
-A host that verifies webhook deliveries ([Receive signed webhooks](../guides/webhooks.md)) writes one `warn` line for each refusal on the `restact.webhook.audit` log target, and counts every delivery. No line carries the signature, the key, the key's length or the content, and the route is escaped like any other caller-controlled value.
+A host that verifies webhook deliveries ([Receive signed webhooks](../guides/webhooks.md)) writes one `warn` line for each refusal on the `restact.webhook.audit` log target, and counts deliveries. No line carries the signature, the key, the key's length or the content, and the route is escaped like any other caller-controlled value.
 
 ```text
 webhook-audit: reason=mismatch scheme=github route=github/acme:recv
@@ -152,10 +170,7 @@ An accepted delivery writes no audit line.
 
 Lines for the reasons any sender can trigger without a valid signature (`too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp` and `future-timestamp`) are limited to 20 per 60 seconds for each reason. The rest are written as they happen. When an owner's share of the replay guard reaches 80%, the host writes `webhook-audit: reason=guard-near-full owner=<tag> count=N cap=N`, once for each time it crosses, where the tag is the first four bytes, in hex, of an opaque owner tag. A holder that finds its claim gone writes `webhook-audit: reason=claim-lost op=accept` or `op=release`.
 
-| Instrument | Use it to watch |
-|---|---|
-| `restact.webhook.deliveries` | Every delivery except one the blocking-read limiter refused, with the labels `scheme`, `outcome` (`accepted`, `refused`, `released` or `unknown`) and `reason` (`none` when there is no refusal). It has no route label, so its size stays fixed. |
-| `restact.webhook.audit.dropped` | Audit lines the rate limit withheld, by `reason`. A climbing value means someone is sending unsigned or malformed requests faster than the log shows. |
+`restact.webhook.deliveries` counts deliveries, except those the blocking-read limiter refused. Its `outcome` is `accepted`, `refused`, `released` or `unknown`, and its `reason` is `none` when there is no refusal. It has no route label, so its size stays fixed. `restact.webhook.audit.dropped` counts the audit lines the rate limit withheld, by `reason`. A climbing value means someone is sending unsigned or malformed requests faster than the log shows.
 
 ## Metering signals
 

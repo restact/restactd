@@ -14,6 +14,9 @@ check false docs/design/canvas/Main.dc.html docs/images/restact-mark.svg
 check false README.md CLAUDE.md
 check false .claude/HANDOFF.md .claude/skills/verify-green/SKILL.md LICENSE LICENSE-MIT
 check true  docs/guides/rust.md
+check true  docs/operate/metrics.json
+check true  docs/operate/observability.md
+check false docs/operate/storage.md
 check false docs/x/a.md README.md spec/decisions/0001-x.md
 check false docs/design/restact-brand-board.html docs/images/restact-mark.svg docs/notes/x.md
 check false docs/architecture/subsystems/http-surface.md
