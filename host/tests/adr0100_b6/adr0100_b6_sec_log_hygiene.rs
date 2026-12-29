@@ -1238,6 +1238,10 @@ fn sec_p1_f1_index_record_skip_route_is_one_escaped_record() {
 /// Each undriven needs-fix site: `(file under host/src, a unique fragment of
 /// its message literal, the value expression that must be escaped)`.
 const UNDRIVEN: &[(&str, &str, &str)] = &[
+    ("http_verb/request.rs", "warning: the stored verb '", "v.route"),
+    ("wasm_exec/data.rs", "blob pin release failed for", "path"),
+    ("wasm_exec/data.rs", "store refused to remove verb", "route"),
+    ("wasm_exec/data.rs", "object-binding: refused delete of '", "first"),
     ("wasm_exec.rs", "object-data persist skipped for '{key}' (reload failed", "key"),
     ("wasm_exec.rs", "object-data persist failed for '{key}'", "key"),
     ("wasm_exec.rs", "dropped a racing undeclared write to", "name"),

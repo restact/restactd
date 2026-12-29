@@ -1414,7 +1414,7 @@ fn audit(
 /// caller could plausibly control goes through this before it reaches the
 /// `format!` that builds the line: newline, carriage return, and every
 /// other C0 control byte become a `\xNN` escape, as do C1 controls, U+2028/9
-/// and Unicode format characters (Cf, restact#674); everything else — a tab
+/// and the characters a reader would not see (`invisible.rs`); everything else — a tab
 /// and every other byte, INCLUDING a literal space or backslash —
 /// passes through unchanged. That is deliberate here: this function closes
 /// only the NEWLINE vector, for a line's own trailing, free-form field,
@@ -1449,20 +1449,8 @@ pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
             || ('\u{80}'..='\u{9f}').contains(&c)
             || c == LINE_SEPARATOR
             || c == PARAGRAPH_SEPARATOR
-            || crate::auth::is_format_char(c)
     }
-    if !s.chars().any(needs_escape) {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if needs_escape(c) {
-            push_hex_escape(&mut out, c);
-        } else {
-            out.push(c);
-        }
-    }
-    std::borrow::Cow::Owned(out)
+    escape_unseen_or(s, needs_escape)
 }
 
 /// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are treated as line
@@ -1473,13 +1461,29 @@ pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
 const LINE_SEPARATOR: char = '\u{2028}';
 const PARAGRAPH_SEPARATOR: char = '\u{2029}';
 
+/// `s` with every character that `needs_escape` names or a reader would not see (`invisible.rs`) escaped.
+fn escape_unseen_or(s: &str, needs_escape: fn(char) -> bool) -> std::borrow::Cow<'_, str> {
+    if !crate::invisible::with_unseen(s).any(|(c, unseen)| unseen || needs_escape(c)) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for (c, unseen) in crate::invisible::with_unseen(s) {
+        if unseen || needs_escape(c) {
+            push_hex_escape(&mut out, c);
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Shared by [`escape_for_audit`] and [`escape_field`]: renders `c` as
 /// `\xNN` when it fits a byte (every C0/C1 control, DEL, space, backslash —
 /// everything either escaper's own `needs_escape` admits below `u+0100`),
 /// or as `\u{XXXX}` (the four-hex-digit Rust-char-literal spelling,
 /// unambiguous against `\x`'s fixed two digits) for a wider code point —
-/// [`LINE_SEPARATOR`]/[`PARAGRAPH_SEPARATOR`] and the Unicode format
-/// characters (Cf) above U+00FF.
+/// [`LINE_SEPARATOR`]/[`PARAGRAPH_SEPARATOR`] and the unseen characters
+/// above U+00FF.
 fn push_hex_escape(out: &mut String, c: char) {
     let cp = c as u32;
     if cp <= 0xff {
@@ -1509,12 +1513,12 @@ fn push_hex_escape(out: &mut String, c: char) {
 /// is a line break to a Unicode-aware line-oriented reader, not just a
 /// byte-oriented one) — ordinary multibyte UTF-8 outside those ranges
 /// (e.g. an accented letter) still passes through unchanged, and so do
-/// combining marks and single-code-point emoji; the Unicode format characters (Cf,
-/// restact#674: bidi controls, zero-width characters, the soft hyphen) are escaped. Iterates
+/// combining marks and single-code-point emoji; the characters a reader would not see
+/// (`invisible.rs`: bidi controls, zero-width characters, blank fillers) are escaped. Iterates
 /// `chars()`, not bytes, so it survives non-ASCII input intact (the same
 /// char-based approach `escape_for_audit` also uses since its own m-6
 /// fix). The result: a value that used this escaper contains no space,
-/// tab, backslash, control byte, Unicode line-break character or format character, so it
+/// tab, backslash, control byte, Unicode line-break character or unseen character, so it
 /// is exactly ONE token, and a parser may split a line on single ASCII
 /// spaces and read each field at its FIRST occurrence — true now, not
 /// merely "unsplittable" (ADR-0100 D10's superseded wording).
@@ -1534,20 +1538,8 @@ pub(crate) fn escape_field(s: &str) -> std::borrow::Cow<'_, str> {
         }) || ('\u{80}'..='\u{9f}').contains(&c)
             || c == LINE_SEPARATOR
             || c == PARAGRAPH_SEPARATOR
-            || crate::auth::is_format_char(c)
     }
-    if !s.chars().any(needs_escape) {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if needs_escape(c) {
-            push_hex_escape(&mut out, c);
-        } else {
-            out.push(c);
-        }
-    }
-    std::borrow::Cow::Owned(out)
+    escape_unseen_or(s, needs_escape)
 }
 
 /// [`audit`]'s record, built as a string so its SHAPE — and, more importantly,
@@ -6800,7 +6792,72 @@ mod tests {
             // Ordinary non-ASCII, including a combining mark and an emoji, stays byte-identical.
             assert_eq!(escape_field("caf\u{e9} \u{1f600}\u{301}").as_ref(), "caf\u{e9}\\x20\u{1f600}\u{301}");
         }
+        /// Both escapers: a character drawn as nothing or as a blank is shown, so two values that look alike differ.
+        fn both_escapers_show_characters_that_are_drawn_as_nothing() {
+            for c in [
+                '\u{34f}',
+                '\u{115f}',
+                '\u{1160}',
+                '\u{17b4}',
+                '\u{2065}',
+                '\u{2800}',
+                '\u{3164}',
+                '\u{ffa0}',
+                '\u{fff0}',
+                '\u{e0000}',
+                '\u{e0080}',
+                '\u{e01f0}',
+            ] {
+                let want = format!("\u{e9}\\u{{{:04x}}}b", c as u32);
+                assert_eq!(escape_field(&format!("\u{e9}{c}b")), want);
+                assert_eq!(escape_for_audit(&format!("\u{e9}{c}b")), want);
+            }
+        }
+        /// Unicode 17.0: 170 format characters, 3776 other undrawn ones, the Braille blank and 260 variation selectors.
+        fn the_table_of_unseen_characters_is_pinned() {
+            let unseen_after = |before: char| {
+                let missed =
+                    |c: &char| crate::invisible::with_unseen(&format!("{before}{c}")).nth(1).is_some_and(|x| x.1);
+                (0..=0x10FFFFu32).filter_map(char::from_u32).filter(missed).count()
+            };
+            assert_eq!(unseen_after('\u{e9}'), 170 + 3776 + 1);
+            assert_eq!(unseen_after('a'), 170 + 3776 + 1 + 260);
+        }
+        /// A variation selector stays where text is written with one, and is shown everywhere else.
+        fn both_escapers_keep_a_variation_selector_only_where_it_selects() {
+            // An emoji, an ideograph, a Mongolian letter and a keycap.
+            for s in [
+                "\u{2764}\u{fe0f}!",
+                "\u{845b}\u{e0100}x",
+                "\u{1820}\u{180b}",
+                "1\u{fe0f}\u{20e3}",
+                "#\u{fe0f}\u{20e3}",
+            ] {
+                assert!(matches!(escape_field(s), std::borrow::Cow::Borrowed(_)), "{s:?}");
+                assert!(matches!(escape_for_audit(s), std::borrow::Cow::Borrowed(_)), "{s:?}");
+            }
+            for (s, want) in [
+                ("doc\u{fe0f}", "doc\\u{fe0f}"),
+                ("\u{fe0f}doc", "\\u{fe0f}doc"),
+                ("doc\u{e0100}", "doc\\u{e0100}"),
+                ("1\u{fe0f}", "1\\u{fe0f}"),
+                ("1\u{fe0e}\u{20e3}", "1\\u{fe0e}\u{20e3}"),
+                ("a\u{fe0f}\u{20e3}", "a\\u{fe0f}\u{20e3}"),
+                // A second selector selects nothing, nor does one after a blank or an escaped character.
+                ("\u{2764}\u{fe0f}\u{fe0f}", "\u{2764}\u{fe0f}\\u{fe0f}"),
+                ("\u{2764}\u{fe0f}\u{e0101}\u{e0102}", "\u{2764}\u{fe0f}\\u{e0101}\\u{e0102}"),
+                ("\u{3000}\u{fe0f}", "\u{3000}\\u{fe0f}"),
+                ("\u{3164}\u{fe0f}", "\\u{3164}\\u{fe0f}"),
+                ("\u{85}\u{fe0f}", "\\x85\\u{fe0f}"),
+            ] {
+                assert_eq!(escape_field(s), want, "{s:?}");
+                assert_eq!(escape_for_audit(s), want, "{s:?}");
+            }
+        }
         crate::tests::test_support::run_cases!(
+            the_table_of_unseen_characters_is_pinned,
+            both_escapers_show_characters_that_are_drawn_as_nothing,
+            both_escapers_keep_a_variation_selector_only_where_it_selects,
             escape_field_escapes_backslash_tab_space_and_del_and_preserves_utf8,
             escape_field_escapes_nel_and_line_and_paragraph_separators,
             escape_field_escapes_the_full_c1_range_matching_escape_for_audit,

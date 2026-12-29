@@ -554,8 +554,10 @@ delegated-grant create/update/redeem/token-exchange (ADR-0109), and an MCP `tool
 `MCP`, status fixed `200`), with the site list kept in `docs/configuration.md`.
 
 1. **Escape.** `path` and `subject` go through `escape_field`: every ASCII control byte (tab included), the
-   space and the backslash become `\xNN`, as do C1 controls and U+00AD; LS/PS and every other Unicode
-   format character (Cf) become `\u{XXXX}`. One event is exactly one line and **one field exactly one
+   space and the backslash become `\xNN`, as do C1 controls and U+00AD; LS/PS, every other Unicode
+   format character (Cf), every other character that Unicode says to draw as nothing (`Default_Ignorable_Code_Point`,
+   such as the Hangul fillers) and the Braille blank U+2800 become `\u{XXXX}`. A variation selector passes only where
+   it can select a form: directly after a visible non-ASCII character, or in a keycap emoji. One event is exactly one line and **one field exactly one
    token**: a parser may split on the single ASCII space and read each field at its first occurrence. Non-ASCII whitespace (U+00A0, U+3000) passes through, so a
    Unicode-aware tokenizer can still be shadowed; split on 0x20 only.
 2. **Verb invocations behind their own switch**, `RESTACT_ACCESS_LOG_INVOCATIONS` (default off), a scope

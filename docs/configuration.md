@@ -736,8 +736,12 @@ log line: routes, object paths, principal labels and a guest's own thrown error 
 cover ASCII control and newline bytes, the C1 control range (U+0080 to U+009F) and the Unicode line
 breaks U+0085, U+2028 and U+2029, so one event is always one line. Unicode format characters (category
 Cf: bidi controls, zero-width characters, the soft hyphen) are escaped too, because they reorder or hide
-text in a log viewer. Ordinary non-ASCII, combining marks and single-code-point emoji pass through
-unchanged; a ZWJ emoji sequence is split at each joiner, and a tag-sequence flag and a ZWNJ are escaped,
+text in a log viewer. So are the other characters that are drawn as nothing or as a blank (the Hangul
+fillers, the combining grapheme joiner, the Braille blank U+2800), because two values that look the same
+in the log could otherwise differ. A variation selector is escaped unless it stands directly after a
+visible non-ASCII character or is part of a keycap emoji. Non-ASCII white space such as U+00A0 and U+3000
+passes through. Ordinary non-ASCII, other combining marks and
+single-code-point emoji pass through unchanged; a ZWJ emoji sequence is split at each joiner, and a tag-sequence flag and a ZWNJ are escaped,
 since all three are Cf. When an error embeds more than one
 caller-controlled value (a governed-tree denial that names both the caller's path and an ancestor),
 the whole rendered text is escaped as one unit. Secret and stored content is never quoted back.

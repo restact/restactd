@@ -15,6 +15,7 @@ pub mod exit;
 pub mod history;
 pub mod host;
 pub mod http_verb;
+mod invisible;
 pub mod output;
 pub mod problem;
 pub mod route;
