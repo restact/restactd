@@ -585,10 +585,6 @@ pub(crate) mod object_read_tier_tests;
 pub(crate) mod requires_features_1159_tests;
 #[cfg(test)]
 pub(crate) mod requires_invoke_paths_tests;
-// ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
-// `compile_cache` and the `restact-cwasm` crate exist.
-#[cfg(test)]
-pub(crate) mod compile_cache_tests;
 /// restactd#1099 (ADR-0157): binary writes publish lifecycle events and fire hooks.
 #[cfg(test)]
 pub(crate) mod binary_reaction_tests;
@@ -603,6 +599,9 @@ pub(crate) mod blob_repair_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 pub(crate) mod blob_write_tests;
+/// ADR-0119 D1-D6: the verified compile cache (in-process).
+#[cfg(test)]
+pub(crate) mod compile_cache_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
 #[cfg(test)]
 pub(crate) mod invocation_memory_tests;
