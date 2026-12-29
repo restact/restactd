@@ -92,6 +92,12 @@ pub(crate) mod oidc_refresh_tests;
 pub(crate) mod page_store_tests;
 #[cfg(test)]
 pub(crate) mod page_token_tests;
+/// What a load that names its members builds, on every store.
+#[cfg(test)]
+mod partial_load_tests;
+/// Listings, `shape` and queries over loads that name their members.
+#[cfg(test)]
+mod partial_read_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
