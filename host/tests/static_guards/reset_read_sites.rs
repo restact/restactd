@@ -210,6 +210,12 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "registry.rs", function: "rules_if_shared_at", calls: &["effective_properties"], why: RESOLVER },
     Reviewed {
         file: "registry.rs",
+        function: "declaration_gone",
+        calls: &["resolve_property"],
+        why: "asks what a write is refused with; it judges no stored object",
+    },
+    Reviewed {
+        file: "registry.rs",
         function: "any_read_name",
         calls: &["resolve_property"],
         why: "picks the names to compare after a read; the read judges, and is checked or listed itself",

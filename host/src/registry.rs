@@ -16,9 +16,12 @@ use crate::wasm_exec::{Limits, VerbKind};
 
 mod change_marks;
 mod property_rule;
+mod removal_trail;
 use change_marks::Marks;
 pub(crate) use property_rule::{rule_named, PropertyRule};
 use property_rule::{Candidate, Level};
+use removal_trail::Trail;
+pub(crate) use removal_trail::TrailMark;
 
 /// A verb's declared input/output JSON Schemas (ADR-0137): documentation only,
 /// already validated at the management plane. `None` = none declared.
@@ -830,6 +833,8 @@ pub struct Registry {
     state: std::sync::atomic::AtomicU64,
     /// Which declarations changed. Set under `inner`'s write lock, so who resolves a new rule sees its mark.
     marks: Marks,
+    /// Which declarations were removed, exactly. Pushed where `marks` is set.
+    trail: Trail,
 }
 
 impl Registry {
@@ -990,6 +995,17 @@ impl Registry {
         self.marks.changed_since(object_path.split('/').find(|s| !s.is_empty()), name, noted)
     }
 
+    /// The mark to hold later removals against; note it before reading a row.
+    pub(crate) fn removal_mark(&self) -> TrailMark {
+        self.trail.mark()
+    }
+
+    /// Whether a declaration of `name` covering `object_path` was removed since `since` and none covers it now.
+    pub(crate) fn declaration_gone(&self, object_path: &str, name: &str, since: &TrailMark) -> bool {
+        since.removed(name, |p| pattern_could_resolve(p, &split_segments(object_path)))
+            && self.resolve_property(object_path, name).is_none()
+    }
+
     /// Whether `stale` holds for `name`, or for a name the read lists of its rule at `object_path` take by
     /// `prop:`. Nothing is asked, and no rule resolved, while the mark stands at `noted`.
     pub(crate) fn any_read_name(
@@ -1032,6 +1048,11 @@ impl Registry {
             !(same_owner && before.iter().filter(named).eq(after.iter().filter(named)))
         };
         self.marks.set(first, before.iter().chain(after).filter(differs).map(|p| p.name.as_str()));
+        let removed: Vec<String> =
+            before.iter().filter(|p| !after.iter().any(|a| a.name == p.name)).map(|p| p.name.clone()).collect();
+        if !removed.is_empty() {
+            self.trail.push(path, removed);
+        }
     }
 
     /// The declaration of `name` at exactly `route`'s key, a native's before a dormant upload's. `natives_only`
