@@ -118,7 +118,22 @@ fn timed(fuel: bool, ms: u32) -> serde_json::Value {
     }
 }
 
+/// The core draft: `composition-limits` requires `composition`. Without this, a server that lists the first alone skips
+/// every composition check and passes.
+pub(crate) fn requires_composition(features: &HashSet<String>) -> Result<(), String> {
+    if features.contains(TOKEN) && !features.contains("composition") {
+        return Err(format!("{TOKEN} is advertised without composition"));
+    }
+    Ok(())
+}
+
 pub(crate) fn checks(r: &mut Runner, disc: &Resp) {
+    if r.features.contains(TOKEN) {
+        let features = r.features.clone();
+        r.run("CORE/COMPLIMIT-TOKEN", Level::Must, move |_| requires_composition(&features));
+    } else {
+        r.skip("CORE/COMPLIMIT-TOKEN", "the server does not advertise composition-limits");
+    }
     let has_js = disc.body.contains("text/javascript");
     let writes = r.features.contains("object-data-access");
     let listed = serde_json::from_str::<serde_json::Value>(&disc.body)

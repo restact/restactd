@@ -5680,10 +5680,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
     }
 
     // A verb that writes only to an object that exists (feature object-update). The data plane reads back every case,
-    // so an answer that lies about what was stored fails. update-at-if is refused where set-at-if is.
+    // so an answer that lies about what was stored fails. A server without object-cas must refuse update-at-if.
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJUPDATE-01", "object-update") {
-        let buffered = serde_json::from_str::<serde_json::Value>(&disc.body)
-            .is_ok_and(|v| matches!(v["service"]["consistency"].as_str(), Some("atomic-invocation" | "transactional")));
+        let no_cas = !r.features.contains("object-cas");
         r.run("OPT/OBJUPDATE-01", Optional("object-update"), |c| {
             let base = format!("confupd{}", run_uid());
             // An absent `expected` or `compare` member reaches the call as undefined, which means "not set".
@@ -5735,10 +5734,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
 
             let matching = serde_json::json!({"op":"if","name":"k","value":"swapped","expected":"new"});
-            if buffered {
+            if no_cas {
                 let got = call(matching, "rec")?;
                 if got.status == 200 {
-                    return Err("updateAtIf must be refused at this consistency level".to_string());
+                    return Err("updateAtIf must be refused by a server that does not advertise object-cas".to_string());
                 }
                 contains(&got.body, "unsupported-consistency")?;
                 return match read("rec")?["k"] == "new" {
@@ -13654,6 +13653,48 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             contains(&call(bh.as_str(), &free, r#""k":"k","v":"second""#)?, "precondition-failed").map_err(|e| format!("a second create-if-absent: {e}"))
         });
     }
+    // `update-at-if` by the same kind of principal: `expected` is never compared, neither with the property written nor
+    // with the one `compare` names, so no answer tells a stored value or that a property is not set. An absent object is
+    // `not-found`. Controls: the owner's stale and matching calls.
+    if !r.features.contains("object-cas") {
+        r.absent("AUTHZ/UPDATE-NONREADER", "object-cas");
+    } else if js_gate(r, has_js, "AUTHZ/UPDATE-NONREADER", "object-update") {
+        r.run("AUTHZ/UPDATE-NONREADER", Level::Optional("object-update"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let a_js = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let src = r#"function invoke(i){ var o=JSON.parse(i); try { obj.updateAtIf(o.path,"k",o.v,o.exp,o.cmp); return "swapped"; } catch(e) { var m=String((e&&e.message)||e); return ["precondition-failed","not-found"].filter(function(c){ return m.indexOf(c)>=0; })[0] || "other:"+m; } }"#;
+            let path = format!("/act/confupdnr{uid}:swap");
+            let dep = c.send("POST", &format!("/act/modules?verb=confupdnr{uid}:swap&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), &a_js, Some(src.as_bytes()))?;
+            if !matches!(dep.status, 200 | 201) {
+                return Err(format!("deploying the swap verb: status {}; body={}", dep.status, truncate(&dep.body)));
+            }
+            let boxp = format!("confupdbox{uid}");
+            let call = |who: &str, target: &str, mut args: serde_json::Value, want: &str, what: &str| -> Result<(), String> {
+                args["path"] = target.into();
+                let got = c.send("POST", &path, &[("authorization", who)], Some(args.to_string().as_bytes()))?;
+                status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
+                contains(&got.body, want).map_err(|e| format!("{what}: {e}"))
+            };
+            stored(&c.send("PUT", &format!("/act/{boxp}"), &aj, Some(br#"{"k":"x","other":"o","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            for (what, args) in [
+                ("the stored value", serde_json::json!({"v":"bob","exp":"x"})),
+                ("a wrong value", serde_json::json!({"v":"bob","exp":"zzz"})),
+                ("none", serde_json::json!({"v":"bob"})),
+                ("the stored value of compare", serde_json::json!({"v":"bob","exp":"o","cmp":"other"})),
+                ("a wrong value of compare", serde_json::json!({"v":"bob","exp":"zzz","cmp":"other"})),
+                ("none for a compare that is not set", serde_json::json!({"v":"bob","cmp":"unset"})),
+            ] {
+                call(bh.as_str(), &boxp, args, "precondition-failed", &format!("expected = {what}"))?;
+            }
+            contains(&c.send("GET", &format!("/act/{boxp}"), &[("authorization", ah.as_str())], None)?.body, "\"k\":\"x\"")
+                .map_err(|e| format!("the refused calls changed the stored value: {e}"))?;
+            call(bh.as_str(), &format!("confupdfree{uid}"), serde_json::json!({"v":"first"}), "not-found", "an absent object")?;
+            call(ah.as_str(), &boxp, serde_json::json!({"v":"alice","exp":"zzz"}), "precondition-failed", "control: the owner's stale expected")?;
+            call(ah.as_str(), &boxp, serde_json::json!({"v":"alice","exp":"x"}), "swapped", "control: the owner's matching swap")?;
+            call(ah.as_str(), &boxp, serde_json::json!({"v":"alice2","exp":"o","cmp":"other"}), "swapped", "control: the owner's matching compare")
+        });
+    }
     // restact#284: a declared property's ACL may only NARROW the
     // object's own grant, never widen it. alice deploys a verb on `cnar/{id}`
     // declaring `pub` public-read/public-write, then creates `cnar/1` with the
@@ -19161,6 +19202,11 @@ mod tests {
         ] {
             assert!(super::read_tier_implications(&set(broken)).is_err(), "{broken:?}");
         }
+
+        let limits = super::compose_limits::requires_composition;
+        assert!(limits(&set(&["composition", "composition-limits"])).is_ok());
+        assert!(limits(&set(&["composition"])).is_ok());
+        assert!(limits(&set(&["composition-limits", "compose-patterns"])).is_err());
     }
 
     fn problem(body: &str) -> Resp {

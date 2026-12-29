@@ -158,6 +158,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/BADTOKEN-401" Core "Authentication";
     "AUTHZ/BORN-PRIVATE" Core "Verb declaration (deployment profile)";
     "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
+    "AUTHZ/UPDATE-NONREADER" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
     "AUTHZ/CASCADE-PARITY" Objects "Object Binding";
     "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
@@ -288,6 +289,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/LIM-02" Core "Resource Limits";
     "CORE/LIM-04" Core "Resource Limits";
     "CORE/LIM-05" Core "Resource Limits";
+    "CORE/COMPLIMIT-TOKEN" Core "Composition";
     "CORE/META-ENTRY" Core "Verb properties (the program itself)";
     "CORE/METH-01" Core "HTTP Method Semantics";
     "CORE/METH-02" Core "HTTP Method Semantics";
@@ -506,6 +508,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WSCOPE-SET" Core "Invocation write scope";
     "OPT/WSCOPE-SETAT" Core "Invocation write scope";
     "OPT/WSCOPE-SETATIF" Core "Invocation write scope";
+    "OPT/WSCOPE-UPDATEAT" Core "Invocation write scope";
+    "OPT/WSCOPE-UPDATEATIF" Core "Invocation write scope";
     "OPT/WSCOPE-REMOVE" Core "Invocation write scope";
     "OPT/WSCOPE-REMOVEAT" Core "Invocation write scope";
     "OPT/WSCOPE-SETBYTES" Core "Invocation write scope";
