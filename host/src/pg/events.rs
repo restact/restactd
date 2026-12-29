@@ -937,8 +937,9 @@ mod tests {
         }
     }
 
-    /// Everything a live receiver gets until `last` arrives, for 60 s in all, and what is queued behind it
-    /// (all there is only if the sender is done): whether it was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw.
+    /// What a live receiver gets until `last` arrives, for 60 s in all, and what is queued behind it: whether it
+    /// was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw. The queue is complete only if
+    /// the sender is done.
     async fn drain(rx: &mut impl Recv, last: u64) -> (bool, Vec<u64>) {
         use tokio::sync::broadcast::error::{RecvError, TryRecvError};
         let (mut gap, mut seen, mut reached) = (false, Vec::new(), false);
@@ -3164,7 +3165,6 @@ mod tests {
     /// the stream's receiver exists and before its replay statement; without, after the stream is open. Either
     /// way the node's catch-up drain then hands the stream the row, as the listener would.
     async fn ondelete_frames_after_a_delete(race: bool) -> usize {
-        use tokio_stream::StreamExt as _;
         use tower::ServiceExt as _;
         let mut frames = 0;
         with_scratch_db(big_bounds(), |pg, _url| {
@@ -3218,11 +3218,11 @@ mod tests {
                     assert!(committed.load(Ordering::SeqCst) > 0, "setup: the delete committed");
                 }
                 deliver_since(&pool, &bus, &mut last_seen).await;
+                pg.event_transport.publish(topic, "note", "{\"m\":\"LAST\"}", None);
+                deliver_since(&pool, &bus, &mut last_seen).await;
                 let mut stream = resp.into_body().into_data_stream();
-                let mut text = crate::tests::http_tests::read_until(&mut stream, "event: onDelete").await;
-                while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
-                    text.push_str(&String::from_utf8_lossy(&c));
-                }
+                let text = crate::tests::http_tests::read_until(&mut stream, "LAST").await;
+                assert!(text.contains("LAST"), "control: the event after the delete arrives: {text:?}");
                 *frames = text.matches("event: onDelete").count();
             }
         })
