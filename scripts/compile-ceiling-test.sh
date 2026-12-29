@@ -360,8 +360,10 @@ queue_rows() {
 
   say "queue${ISO:+ (isolation)}: the open host's shared queue"
   AUTH=0
-  start_host qo RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 || { bad "open host did not boot"; return; }
-  for i in $(seq 1 12); do ( dep "$(shape live_16k_64k $((40+i)))" "qo$i:run" >"$RUN_DIR/q.o$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
+  # One compile runs, eight wait, and the host stops each at its wall-clock limit (21 s), so at 300 s all nine end inside
+  # the 290 s wait window however slow the runner is. The clients outwait the request timeout.
+  start_host qo RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_REQUEST_TIMEOUT_MS=300000 || { bad "open host did not boot"; return; }
+  for i in $(seq 1 12); do ( dep "$(shape live_16k_64k $((40+i)))" "qo$i:run" "" 310 >"$RUN_DIR/q.o$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
   local n=0 other=0; for i in $(seq 1 12); do
     case "$(st "$(cat "$RUN_DIR/q.o$i")")" in 429) n=$((n+1)); hdr "qo$i:run" | grep -qi '^retry-after:' || bad "a 429 without Retry-After";; 201|400|503) ;; *) other=$((other+1));; esac
   done
