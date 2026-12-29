@@ -771,6 +771,9 @@ pub(crate) mod leftover_state_tests;
 /// Who finds an object, apart from who reads it (`$policy.list`).
 #[cfg(test)]
 mod list_permission_tests;
+/// Whom a deployment asks an embedder's secret lookup for (ADR-0087).
+#[cfg(test)]
+mod lookup_gate_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;

@@ -332,9 +332,10 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 The `postgres` job runs the PostgreSQL store's own tests, the other library tests its steps name, the `admin_durable` test
 target, and the black-box PostgreSQL suites. A
 library test that uses a database and lives outside `host/src/pg/` needs its name in one of those steps to run with a database on a pull request. The
-`postgres-lib` job runs every library test with a database and both runners required. It is slower than every other job, so it runs in the clean nightly
-and on a manual run only. The `postgres-conformance` job runs the conformance suite against a host on PostgreSQL, in process and with process
-isolation, on the same occasions. A failure in either makes the nightly red; neither is part of the required check.
+`postgres-lib` job runs every library test with a database and both runners required. [`scripts/ci/pg-lib-part.py`](../scripts/ci/pg-lib-part.py)
+deals the tests over two jobs, each with a database of its own, and fails a part that did not run exactly its share. A new `#[ignore]` test needs its name in that script's list. The job is slow, so it
+runs in the clean nightly and on a manual run only. The `postgres-conformance` job runs the conformance suite against a host on PostgreSQL, in process
+and with process isolation, on the same occasions. A failure in either makes the nightly red; neither is part of the required check.
 
 The otel job builds with the `otel` and `openbao` features and runs only what they add, not the whole suite a
 second time.
