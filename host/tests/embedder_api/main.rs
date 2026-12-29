@@ -25,5 +25,6 @@ mod boot_logging_844;
 mod boot_refusal_binary_844;
 mod custom_route_embedding;
 mod embedder_data_dir_lock_508;
+mod require_script_tier_2181;
 mod route_executor_invocation_error_845;
 mod secrets_seal_name_2330;

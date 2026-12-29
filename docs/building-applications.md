@@ -106,6 +106,7 @@ HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
     .register_route(method, path, handler)        // a custom non-/act HTTP route
     .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
+    .require_script_tier(ScriptTier::JavaScript)  // refuse to start without this script runner
     .register_site_check(scope, revision, hook)   // a rule on what leaves an address, see Site checks
     .register_site_prepare(route, revision, prepare)
     .secret_lookup(lookup)                        // your own source of secrets, see Secrets from your own store
@@ -193,6 +194,11 @@ With `cargo run` the executable is in `target/debug/`, so the same rule finds `t
 is no `share/restactd/` directory, the host looks under `examples/` in the working directory instead. To keep a runner
 anywhere else, set `RESTACT_JS_RUNNER_WASM` or `RESTACT_PY_RUNNER_WASM` to its full path. The value `off` turns that
 language off.
+
+**Require a language your program needs.** A runner that is missing or refused only turns its language off, and the
+server starts. If your program cannot work without it, call `.require_script_tier(ScriptTier::JavaScript)` or
+`.require_script_tier(ScriptTier::Python)`. The server then refuses to start when that runner does not load, and says why.
+`RESTACT_REQUIRE_SCRIPT_TIERS=js,python` does the same from the environment.
 
 **Pin the hashes.** The runners are trusted code: every script verb runs inside one. A build of your own has
 no runner hash built in, so it loads whatever file it finds. With `sha256sum` (`shasum -a 256` on macOS), take the
@@ -505,7 +511,7 @@ Both decisions are yours, and the server checks neither again. Whoever writes a 
 - The call is synchronous and nothing interrupts it, so set a time limit on what it waits for, well below `RESTACT_REQUEST_TIMEOUT_MS`. While it waits, a connector call holds one of the `RESTACT_EGRESS_MAX_INFLIGHT` slots (8 by default), and an `llm` call also holds its verb's run permit and its budget reservation. Eight lookups that hang make the server refuse every other connector call. A deployment holds a run permit too, but no lock.
 - A delivery asks before its signature is checked, so anybody who knows a webhook's URL can cause one lookup per request. The server runs at most 32 of them at once, 16 for one owner. This is one more reason to cache in the lookup.
 - The server logs one `secret-lookup:` line when your lookup fails or panics, with the secret's name and the use, and none of your text.
-- The [metrics](operate/observability.md#metrics) count a refusal under the code in the table: the `reason` of `restact.webhook.deliveries`, and the outcome of `restact.egress.calls` and `restact.llm.calls`. No metric label holds the secret's name or any text of your lookup.
+- The [metrics](operate/observability.md#metrics) count a refused call or delivery under the code in the table: the `reason` of `restact.webhook.deliveries`, and the outcome of `restact.egress.calls` and `restact.llm.calls`. No metric label holds the secret's name or any text of your lookup.
 - To test a lookup, build its input with `SecretRequest::new` and `SecretUse::connector` or `SecretUse::webhook`.
 - Never put a value in a log line or a panic message. The server drops the text of your errors, but it does not see what you print.
 - A lookup and `RESTACT_SECRETS_URL` or `RESTACT_SECRETS_MOUNT` together refuse the boot, and so do two lookups.
