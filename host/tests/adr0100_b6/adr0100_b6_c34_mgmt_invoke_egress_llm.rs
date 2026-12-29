@@ -33,8 +33,8 @@
 //!   override) distinct tracked reads inside ONE invocation.
 //! - `invoke.rs:629`/egress-audit/llm-audit: reachable only through
 //!   crate-internal test seams (`ctx.get_at`/native-verb registration for
-//!   `:629`; a full mediated-egress or mediated-llm round trip — secrets
-//!   mount, governed connector, reachable destination — for the two audit
+//!   `:629`; a full mediated-egress or mediated-llm round trip — a secret,
+//!   a governed connector, reachable destination — for the two audit
 //!   lines) that this EXTERNAL process-level file has no access to; adding
 //!   that harness is out of this task's scope (test-engineer, pins only).
 //!
@@ -320,9 +320,9 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
     (status.code(), text)
 }
 
-/// A minimal, boot-verifiable `file:` secrets mount (ADR-0087 D3) — the same
+/// A minimal, boot-verifiable `file:` secrets backend (ADR-0087 D3) — the same
 /// recipe `scripts/egress-test.sh`'s `start_host` uses — needed only so
-/// `egress_from_env`'s `mount_in_service` gate passes and the WARNING path
+/// `egress_from_env`'s `secrets_in_service` gate passes and the WARNING path
 /// (`EgressBoot::On`, not `Fatal`) is what fires for the `:1201` tests.
 fn make_secrets_url() -> (tempfile::TempDir, String) {
     let dir = private_tempdir::private_tempdir();

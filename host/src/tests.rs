@@ -589,7 +589,6 @@ pub(crate) mod requires_invoke_paths_tests;
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
 pub(crate) mod compile_cache_tests;
-// The secrets-mount DELETE is one critical section (restact#584).
 /// restactd#1099 (ADR-0157): binary writes publish lifecycle events and fire hooks.
 #[cfg(test)]
 pub(crate) mod binary_reaction_tests;

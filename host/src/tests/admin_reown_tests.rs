@@ -742,7 +742,7 @@ async fn reown_never_selects_native_verbs() {
         let tag = new_tag();
         let acme = format!("ws{tag}/acme");
         let route = format!("{acme}:nat");
-        // A native (embedder-registered) verb owned by bob under the mount.
+        // A native (embedder-registered) verb owned by bob under the path.
         let exec = crate::wasm_exec::WasmtimeExecutor::new(b.store.clone()).expect("executor");
         exec.register_native_verb(
             &route,
