@@ -26,7 +26,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /act/modules` upload + the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
-  idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
+  idempotency, async operations (counted by `accepted_ops.rs`, which a stop drains; ADR-0166), per-verb `produces` + the nosniff/CSP hardening), and
   **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /act/<obj>` — the noun,
   ADR-0023; `DELETE` + the coupled-mode verb cascade (`Store::deployments_anchored_under`, built on `Store::deployments_where`, refined by `registry::anchored_at`: every definition anchored at the object, read from the store, so one another node deployed counts before this node has loaded it) are ADR-0030/0118; after a successful mutation the
   engine's `publish_write_event`/`fire_write_hook`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's

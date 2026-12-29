@@ -1728,7 +1728,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/server/serve.rs",
-        fragment: "{unstarted} accepted asynchronous operation(s) had not started when the host stopped and did not run; each is settled as failed and its Idempotency-Key is released",
+        fragment: "{unstarted} accepted asynchronous operation(s) had not started at the stop and will not run; the host settles each as failed and releases its Idempotency-Key",
         level: "warn",
         target: "TARGET_LIFECYCLE",
         args: "",

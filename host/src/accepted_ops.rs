@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct Counts {
@@ -18,17 +19,21 @@ struct Counts {
 
 /// The node's accepted operations. Every change goes through the watch's own lock, so a start and the closing are
 /// ordered: an operation either starts before the closing or never.
-pub(crate) struct AcceptedOps(watch::Sender<Counts>);
+pub(crate) struct AcceptedOps {
+    counts: watch::Sender<Counts>,
+    /// Fired once `closed` is set, so the waiting operations wake for that and not for every other operation.
+    closing: CancellationToken,
+}
 
 impl AcceptedOps {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self(watch::Sender::new(Counts::default())))
+        Arc::new(Self { counts: watch::Sender::new(Counts::default()), closing: CancellationToken::new() })
     }
 
     /// Count an operation that is about to be created; `None` once the stop has closed the door, and no `202` may be
     /// sent then.
     pub(crate) fn accept(self: &Arc<Self>) -> Option<Accepted> {
-        let open = self.0.send_if_modified(|c| {
+        let open = self.counts.send_if_modified(|c| {
             c.waiting += usize::from(!c.closed);
             !c.closed
         });
@@ -37,14 +42,16 @@ impl AcceptedOps {
 
     /// Wait until every accepted operation has ended. `quiet` resolves once no request can make another one. At
     /// `start_until`, or when `second` resolves, the ones that have not started are closed out; the wait then goes on
-    /// until those are settled and the running ones have ended. Returns how many were closed out.
+    /// until those are settled and the running ones have ended. `closed_out` is told at once how many there are, because
+    /// the process may be killed while a running one is waited for.
     pub(crate) async fn drain(
         &self,
         start_until: Instant,
         second: impl Future<Output = ()>,
         quiet: impl Future<Output = ()>,
-    ) -> usize {
-        let mut counts = self.0.subscribe();
+        closed_out: impl FnOnce(usize),
+    ) {
+        let mut counts = self.counts.subscribe();
         tokio::select! {
             biased;
             () = async {
@@ -55,13 +62,14 @@ impl AcceptedOps {
             () = tokio::time::sleep_until(start_until) => {}
         }
         let mut unstarted = 0;
-        self.0.send_modify(|c| {
+        self.counts.send_modify(|c| {
             c.closed = true;
             unstarted = c.waiting;
         });
+        self.closing.cancel();
+        closed_out(unstarted);
         // The sender lives in `self`, so the wait cannot fail.
         let _ = counts.wait_for(|c| c.waiting + c.running == 0).await;
-        unstarted
     }
 }
 
@@ -75,7 +83,7 @@ impl Accepted {
     /// Move from waiting to running, or answer `false`: the stop came first and the operation must not run. Called
     /// on the thread that runs the verb, so nothing lies between this check and the run.
     pub(crate) fn start(&self) -> bool {
-        let started = self.ops.0.send_if_modified(|c| {
+        let started = self.ops.counts.send_if_modified(|c| {
             if c.closed {
                 return false;
             }
@@ -89,14 +97,14 @@ impl Accepted {
 
     /// Resolves once the stop has closed out the operations that have not started.
     pub(crate) async fn closed(&self) {
-        let _ = self.ops.0.subscribe().wait_for(|c| c.closed).await;
+        self.ops.closing.cancelled().await;
     }
 }
 
 impl Drop for Accepted {
     fn drop(&mut self) {
         let started = *self.started.get_mut();
-        self.ops.0.send_modify(|c| if started { c.running -= 1 } else { c.waiting -= 1 });
+        self.ops.counts.send_modify(|c| if started { c.running -= 1 } else { c.waiting -= 1 });
     }
 }
 
@@ -107,6 +115,17 @@ mod tests {
     use std::future::{pending, ready};
     use std::time::Duration;
 
+    /// `drain`, returning the count it reports.
+    async fn drained(
+        ops: &AcceptedOps,
+        until: Instant,
+        second: impl Future<Output = ()>,
+        quiet: impl Future<Output = ()>,
+    ) -> usize {
+        let mut n = None;
+        ops.drain(until, second, quiet, |c| n = Some(c)).await;
+        n.unwrap()
+    }
     fn soon() -> Instant {
         Instant::now() + Duration::from_millis(50)
     }
@@ -117,7 +136,7 @@ mod tests {
     #[tokio::test]
     async fn with_nothing_accepted_the_stop_does_not_wait_and_the_door_is_closed() {
         let ops = AcceptedOps::new();
-        assert_eq!(ops.drain(far(), pending(), ready(())).await, 0);
+        assert_eq!(drained(&ops, far(), pending(), ready(())).await, 0);
         assert!(ops.accept().is_none(), "no 202 after the stop has finished waiting");
     }
 
@@ -127,7 +146,7 @@ mod tests {
         let op = ops.accept().unwrap();
         let drain = tokio::spawn({
             let ops = ops.clone();
-            async move { ops.drain(far(), pending(), ready(())).await }
+            async move { drained(&ops, far(), pending(), ready(())).await }
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!drain.is_finished(), "the stop waits for an operation that has not started");
@@ -145,7 +164,7 @@ mod tests {
         let drain = tokio::spawn({
             let ops = ops.clone();
             async move {
-                ops.drain(far(), pending(), async {
+                drained(&ops, far(), pending(), async {
                     let _ = requests.await;
                 })
                 .await
@@ -168,7 +187,11 @@ mod tests {
         assert!(running.start());
         let drain = tokio::spawn({
             let ops = ops.clone();
-            async move { ops.drain(soon(), pending(), pending()).await }
+            async move {
+                let told = tokio::sync::oneshot::channel();
+                ops.drain(soon(), pending(), pending(), |n| told.0.send(n).unwrap()).await;
+                told.1.await.unwrap()
+            }
         });
         waiting.closed().await;
         assert!(!waiting.start(), "a run that reaches its check after the closing does not begin");
@@ -186,7 +209,7 @@ mod tests {
         let op = ops.accept().unwrap();
         let drain = tokio::spawn({
             let ops = ops.clone();
-            async move { ops.drain(far(), ready(()), pending()).await }
+            async move { drained(&ops, far(), ready(()), pending()).await }
         });
         tokio::time::timeout(Duration::from_secs(5), op.closed()).await.expect("closed at the second signal");
         drop(op);

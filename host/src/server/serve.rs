@@ -1346,9 +1346,15 @@ pub(crate) async fn serve(
         let quiet = async {
             let _ = served.await;
         };
-        accepted_ops.drain(signalled + window, hurry, quiet).await
+        // Logged when the door closes, not at the end: the process may be killed while a running operation is waited for.
+        let closed_out = |unstarted: usize| {
+            if unstarted > 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{unstarted} accepted asynchronous operation(s) had not started at the stop and will not run; the host settles each as failed and releases its Idempotency-Key");
+            }
+        };
+        accepted_ops.drain(signalled + window, hurry, quiet, closed_out).await
     };
-    let (ended, unstarted) = tokio::join!(
+    let (ended, ()) = tokio::join!(
         async {
             let ended = listeners.await;
             drop(serving);
@@ -1356,9 +1362,6 @@ pub(crate) async fn serve(
         },
         operations
     );
-    if unstarted > 0 {
-        tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{unstarted} accepted asynchronous operation(s) had not started when the host stopped and did not run; each is settled as failed and its Idempotency-Key is released");
-    }
     // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
     // wait has no cap: the copy is blocking work the runtime waits for anyway.
     admin_lock_for_shutdown.wait_idle().await;

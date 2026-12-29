@@ -760,7 +760,7 @@ const PG_SITES: &[(&str, &str, &str)] = &[
         "event replay failed: {e}",
         "WARN by meaning (degrades to an empty backlog for that one replay call; lost work, not a crash)",
     ),
-    // ---- pg/shared.rs (13) ----
+    // ---- pg/shared.rs (14) ----
     (
         "src/pg/shared.rs",
         "claim_failed fail_closed=true err={e}",
@@ -1057,7 +1057,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_STORE_PG",
         args: "",
     },
-    // ---- pg/shared.rs (13) ----
+    // ---- pg/shared.rs (14) ----
     site_pin::SitePin {
         file: "src/pg/shared.rs",
         fragment: "{} claim_failed fail_closed=true err={e}",

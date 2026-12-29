@@ -706,7 +706,7 @@ def op_pending(port, label, loc):
 
 def two_ops(port, label):
     """RESTACT_MAX_WASM_INFLIGHT=1: the first operation runs with the only permit, the second has not started."""
-    first = start_op(port, label, "3", b"multi\ncall drainburn:run burn 8000000000\nset first done")
+    first = start_op(port, label, "3", b"multi\ncall drainburn:run burn 12000000000\nset first done")
     time.sleep(0.5)
     second = first and start_op(port, label, "4", b"set second done")
     return bool(second) and op_pending(port, label, first) and op_pending(port, label, second)
@@ -938,8 +938,8 @@ boot_d() {
       absent "[$label] L the waiting operation did not run" /act/drainfx/4
     fi
   fi
-  # M: the verb wall-clock ceiling (30 s) is over the drain deadline (6 s), so nothing starts after the first signal.
-  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_REQUEST_TIMEOUT_MS=1000 "$@" && deploy_probe && deploy_burn; then
+  # M: the verb wall-clock ceiling is the whole drain deadline (65 s), so nothing starts after the first signal.
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_WALL_MS=65000 "$@" && deploy_probe && deploy_burn; then
     cell M "$PORT" "$HOST"
     drained_exit M
     [ "$(unstarted_lines)" = 1 ] && ok "M one log line for the operation that did not run" || bad "M wanted one line, found $(unstarted_lines)"
