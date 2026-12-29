@@ -3877,6 +3877,9 @@ mod tests {
                 r#"{"host":"api.example.com","port":"0","tls":"required"}"#,           // port range
                 r#"{"host":"api.example.com","port":"70000","tls":"required"}"#,       // port range
                 r#"{"host":"api.example.com","port":"https","tls":"required"}"#,       // port not decimal
+                r#"{"host":"api.example.com","port":443,"tls":"required"}"#,           // port not a string
+                r#"{"host":"api.example.com","port":"+443","tls":"required"}"#,        // a sign
+                r#"{"host":"api.example.com","port":"0443","tls":"required"}"#,        // a leading zero
                 r#"{"host":"https://api.example.com","port":"443","tls":"required"}"#, // a scheme
                 r#"{"host":"api.example.com:443","port":"443","tls":"required"}"#,     // host carries a port
                 r#"{"host":"","port":"443","tls":"required"}"#,                        // empty host
