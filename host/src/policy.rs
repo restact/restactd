@@ -864,7 +864,7 @@ impl PropScope {
 
 /// A per-property access list. Any matching subject in the list admits the
 /// principal; an empty list denies (but the defaults below grant sensibly).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PropAcl {
     /// Subjects allowed to read the property.
     pub read: Vec<Subject>,
@@ -906,7 +906,7 @@ impl PropAcl {
 }
 
 /// A declared data property on an object (data-properties profile, ADR-0020).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PropertyDef {
     /// The property's name, unique within the object.
     pub name: String,
