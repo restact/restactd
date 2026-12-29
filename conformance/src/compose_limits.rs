@@ -26,7 +26,7 @@ const TWICE: &str = r#"function invoke(i){
   throw first;
 }"#;
 /// Passes on whatever ends its limited call.
-const PASS: &str = r#"function invoke(i){ return composeLimited("conflimit:spin", "", JSON.parse(i)); }"#;
+const PASS: &str = r#"function invoke(i){ var q = JSON.parse(i); return composeLimited(q.verb, "", q.limits); }"#;
 const PROBE: &str = r#"function code(e){
   var m = String((e && e.message) || "");
   return m.indexOf("\x01restact-host-error\x01") === 0 ? m.split("\x01")[2] : "untagged: " + m;
@@ -57,7 +57,7 @@ fn setup(c: &Client) -> Result<(), String> {
     deploy(c, "conflimit:short", "", 200, SPIN)?;
     deploy(c, "conflimit:mark", "", 30_000, MARK)?;
     deploy(c, "conflimit:relay", "&calls=conflimit:spin", 30_000, RELAY)?;
-    deploy(c, "conflimit:pass", "&calls=conflimit:spin", 30_000, PASS)?;
+    deploy(c, "conflimit:pass", "&calls=conflimit:spin,conflimit:relay", 30_000, PASS)?;
     deploy(c, "conflimit:twice", "&calls=conflimit:spin", 30_000, TWICE)?;
     let calls = "&calls=conflimit:echo,conflimit:spin,conflimit:short,conflimit:mark,conflimit:relay,conflimit:pass,conflimit:twice";
     deploy(c, "conflimit:probe", calls, 30_000, PROBE)
@@ -108,6 +108,16 @@ fn takes_fuel(c: &Client, listed: bool) -> Result<bool, String> {
     }
 }
 
+/// A time limit of `ms`, for a call that time will end. A server may keep charging the calling verb for all the compute
+/// such a call was granted, so where the server takes a compute limit the call gets one too, far above what it can use.
+fn timed(fuel: bool, ms: u32) -> serde_json::Value {
+    if fuel {
+        serde_json::json!({"fuel": FUEL, "wallMs": ms})
+    } else {
+        serde_json::json!({"wallMs": ms})
+    }
+}
+
 pub(crate) fn checks(r: &mut Runner, disc: &Resp) {
     let has_js = disc.body.contains("text/javascript");
     let writes = r.features.contains("object-data-access");
@@ -131,9 +141,9 @@ pub(crate) fn checks(r: &mut Runner, disc: &Resp) {
             match id {
                 "OPT/COMPLIMIT-FITS" => fits(c, fuel()?),
                 "OPT/COMPLIMIT-FUEL" => compute(c, fuel()?, writes),
-                "OPT/COMPLIMIT-TIME" => time(c),
+                "OPT/COMPLIMIT-TIME" => time(c, fuel()?),
                 "OPT/COMPLIMIT-INVALID" => invalid(c, fuel()?, writes),
-                "OPT/COMPLIMIT-OWN" => own(c),
+                "OPT/COMPLIMIT-OWN" => own(c, fuel()?),
                 "OPT/COMPLIMIT-PASSED-ON" => passed_on(c, fuel()?),
                 "OPT/COMPLIMIT-LAST" => last(c, fuel()?),
                 other => Err(format!("{other} has no check")),
@@ -171,10 +181,11 @@ fn compute(c: &Client, fuel: bool, writes: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// A time limit covers the called verb and what that verb calls.
-fn time(c: &Client) -> Result<(), String> {
+/// A time limit covers the called verb and what that verb calls. With both limits set, `passed_on` shows which one ended
+/// the call.
+fn time(c: &Client, fuel: bool) -> Result<(), String> {
     for verb in ["conflimit:spin", "conflimit:relay"] {
-        want_code(verb, probe(c, verb, "", serde_json::json!({"wallMs": 50}))?, &["call-limit"])?;
+        want_code(verb, probe(c, verb, "", timed(fuel, 50))?, &["call-limit"])?;
     }
     Ok(())
 }
@@ -213,32 +224,38 @@ fn never_ran(c: &Client, writes: bool, limits: serde_json::Value, want: &str) ->
 }
 
 /// A limit never extends the called verb's own, and meeting its own is not `call-limit`.
-fn own(c: &Client) -> Result<(), String> {
-    let got = probe(c, "conflimit:short", "", serde_json::json!({"wallMs": 20_000}))?;
+fn own(c: &Client, fuel: bool) -> Result<(), String> {
+    let got = probe(c, "conflimit:short", "", timed(fuel, 20_000))?;
     want_code("a verb that met its own limit", got, &["timeout", "cpu-budget"])
 }
 
 /// `call-limit` describes only the call that was limited: one frame up, and in the response, the limit's own code
 /// answers.
 fn passed_on(c: &Client, fuel: bool) -> Result<(), String> {
-    ends_with(c, "conflimit:pass", r#"{"wallMs":50}"#, "timeout", 504)?;
-    if fuel {
-        ends_with(c, "conflimit:pass", r#"{"fuel":100000000}"#, "cpu-budget", 429)?;
+    for verb in ["conflimit:spin", "conflimit:relay"] {
+        let q = |limits: serde_json::Value| serde_json::json!({"verb": verb, "limits": limits});
+        ends_with(c, "conflimit:pass", &q(timed(fuel, 50)), "timeout", 504)?;
+        if fuel {
+            ends_with(c, "conflimit:pass", &q(serde_json::json!({"fuel": 100_000_000})), "cpu-budget", 429)?;
+        }
     }
     Ok(())
 }
 
 /// Of two limits met, the last one names the code, whichever error the verb ends with.
 fn last(c: &Client, fuel: bool) -> Result<(), String> {
+    let time = timed(fuel, 50);
     if !fuel {
-        return ends_with(c, "conflimit:twice", r#"[{"wallMs":50},{"wallMs":60}]"#, "timeout", 504);
+        return ends_with(c, "conflimit:twice", &serde_json::json!([time, time]), "timeout", 504);
     }
-    ends_with(c, "conflimit:twice", r#"[{"wallMs":50},{"fuel":100000000}]"#, "cpu-budget", 429)?;
-    ends_with(c, "conflimit:twice", r#"[{"fuel":100000000},{"wallMs":50}]"#, "timeout", 504)
+    let compute = serde_json::json!({"fuel": 100_000_000});
+    ends_with(c, "conflimit:twice", &serde_json::json!([time, compute]), "cpu-budget", 429)?;
+    ends_with(c, "conflimit:twice", &serde_json::json!([compute, time]), "timeout", 504)
 }
 
 /// `verb` ends with `want`, both for a verb that calls it and for a client.
-fn ends_with(c: &Client, verb: &str, input: &str, want: &str, code: u16) -> Result<(), String> {
+fn ends_with(c: &Client, verb: &str, input: &serde_json::Value, want: &str, code: u16) -> Result<(), String> {
+    let input = &input.to_string();
     want_code(input, probe(c, verb, input, serde_json::Value::Null)?, &[want])?;
     let r = c.send("POST", &format!("/act/{verb}"), &[], Some(input.as_bytes()))?;
     status(&r, code)?;
