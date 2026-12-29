@@ -284,6 +284,42 @@ handle_cells() { # handle_cells <label> <tier: js|py>
   fi
 }
 
+# update-at (feature object-update) is held in an HTTP verb's frame like set-at; update-at-if is refused there as
+# set-at-if is. A verb outside an HTTP call tree swaps with it.
+update_cells() { # update_cells <label> <tier: js|py>
+  local p="$1" t="$2" mt src child r o
+  if [ "$t" = js ]; then
+    mt=text/javascript
+    src='function handle(i){ const [m, p, s, v] = String(i).split(" "); let out = "ok"; try { if (m === "at") obj.updateAt(p, "k", v); else if (m === "if") obj.updateAtIf(p, "k", v, "v"); else obj.setAtIf(p, "k", v, "v"); } catch (e) { out = String(e); } return {status: Number(s), body: out}; }'
+    child='function invoke(i){ try { obj.updateAtIf(String(i), "k", "child", "v"); } catch (e) { return String(e); } return "ok"; }'
+  else
+    mt=text/x-python
+    src=$'def handle(i):\n    m, p, s, v = i.split(" ")\n    out = "ok"\n    try:\n        if m == "at":\n            obj.update_at(p, "k", v)\n        elif m == "if":\n            obj.update_at_if(p, "k", v, "v")\n        else:\n            obj.set_at_if(p, "k", v, "v")\n    except Exception as e:\n        out = str(e)\n    return {"status": int(s), "body": out}\n'
+    child=$'def invoke(i):\n    try:\n        obj.update_at_if(i, "k", "child", "v")\n    except Exception as e:\n        return str(e)\n    return "ok"\n'
+  fi
+  say "[$p] $t handle: update-at commits with the frame, update-at-if is refused"
+  hdep "[$p/$t] deploy the updating handle" "up$t:act" "$mt" "$mt" "$src"
+  o="up/$t-$p"
+  code "[$p/$t] seed $o" 201 -X PUT -H "$JA" -d '{"k":"v","other":"o"}' "$B/act/$o"
+  ur() { curl -gs -w '\n%{http_code}' -X POST --data-binary "$1" "$B/act/up$t:act"; }
+  r="$(ur "at $o 409 discarded")"; expect "[$p/$t] a 409 handle keeps its status" 409 ok '' "$r"
+  r="$(curl -gs "$B/act/$o")"; case "$r" in *'"k":"v"'*) ok "[$p/$t] the 409 discarded the update";; *) bad "[$p/$t] the 409 left: $r";; esac
+  r="$(ur "at $o 200 held")"; expect "[$p/$t] a 200 handle answers 200" 200 ok '' "$r"
+  r="$(curl -gs "$B/act/$o")"
+  case "$r" in *'"k":"held"'*) ok "[$p/$t] the 200 committed the update";; *) bad "[$p/$t] after the 200: $r";; esac
+  case "$r" in *'"other":"o"'*) ok "[$p/$t] the update kept the other property";; *) bad "[$p/$t] the other property is gone: $r";; esac
+  r="$(ur "at $o-absent 200 x")"; expect "[$p/$t] update-at on an absent object is not-found" 200 not-found '' "$r"
+  code "[$p/$t] and creates nothing" 404 "$B/act/$o-absent"
+  code "[$p/$t] seed $o-c" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$o-c"
+  r="$(ur "cas $o-c 200 swapped")"; expect "[$p/$t] control: set-at-if is refused in an HTTP verb" 200 unsupported-consistency '' "$r"
+  r="$(ur "if $o-c 200 swapped")"; expect "[$p/$t] update-at-if is refused in an HTTP verb" 200 unsupported-consistency '' "$r"
+  code "[$p/$t] deploy the plain updater" 201 -X POST -H "Content-Type: $mt" --data-binary "$child" "$B/act/modules?verb=uc$t:run&kind=action&lang=$mt&exec=public&$WALL"
+  r="$(curl -gs "$B/act/$o-c")"; case "$r" in *'"k":"v"'*) ok "[$p/$t] the refused swaps wrote nothing";; *) bad "[$p/$t] a refused swap wrote: $r";; esac
+  r="$(curl -gs -X POST --data-binary "$o-c" "$B/act/uc$t:run")"
+  case "$r" in ok|'"ok"') ok "[$p/$t] control: a plain verb swaps with update-at-if";; *) bad "[$p/$t] control: wanted ok, got '$r'";; esac
+  r="$(curl -gs "$B/act/$o-c")"; case "$r" in *'"k":"child"'*) ok "[$p/$t] control: the swap is stored";; *) bad "[$p/$t] control: not stored: $r";; esac
+}
+
 open_matrix() { # open_matrix <label> <iso>
   local p="$1" iso="$2" st want out r hdrs ops sid subid seen
   start_host ${iso:+RESTACT_ISOLATION=process} || return 1
@@ -389,6 +425,8 @@ open_matrix() { # open_matrix <label> <iso>
   # --- Script `handle` (JS + Python) ---
   [ "$have_js" = 1 ] && handle_cells "$p" js
   [ "$have_py" = 1 ] && handle_cells "$p" py
+  [ "$have_js" = 1 ] && update_cells "$p" js
+  [ "$have_py" = 1 ] && update_cells "$p" py
 
   # --- SDK HTTP verb (examples/http-sdk) ---
   say "[$p] examples/http-sdk (switch on)"

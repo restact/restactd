@@ -262,6 +262,8 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/LIST-HANDDOWN",
     "AUTHZ/LIST-REFUSED-FORMS",
     "AUTHZ/CAS-NONREADER",
+    "AUTHZ/UPDATE-NONREADER",
+    "AUTHZ/UPDATE-COMPARE-ACL",
     "AUTHZ/CASCADE-FAILCLOSED",
     "AUTHZ/CASCADE-PARITY",
     "AUTHZ/CASCADE-REFUSE-PARITY",
@@ -410,6 +412,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/WSCOPE-SET",
     "OPT/WSCOPE-SETAT",
     "OPT/WSCOPE-SETATIF",
+    "OPT/WSCOPE-UPDATEAT",
+    "OPT/WSCOPE-UPDATEATIF",
     "OPT/WSCOPE-REMOVE",
     "OPT/WSCOPE-REMOVEAT",
     "OPT/WSCOPE-SETBYTES",
@@ -474,6 +478,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/LIM-02",
     "CORE/LIM-04",
     "CORE/LIM-05",
+    "CORE/COMPLIMIT-TOKEN",
     "CORE/META-ENTRY",
     "CORE/METH-01",
     "CORE/METH-02",
@@ -568,6 +573,13 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/COMP-04",
     "OPT/COMP-05",
     "OPT/COMP-06",
+    "OPT/COMPLIMIT-FITS",
+    "OPT/COMPLIMIT-FUEL",
+    "OPT/COMPLIMIT-INVALID",
+    "OPT/COMPLIMIT-LAST",
+    "OPT/COMPLIMIT-OWN",
+    "OPT/COMPLIMIT-PASSED-ON",
+    "OPT/COMPLIMIT-TIME",
     "OPT/COND-01",
     "OPT/COND-02",
     "OPT/COND-03",
@@ -736,9 +748,11 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJQUERY-ORDER-02",
     "OPT/OBJQUERY-PREFIX-01",
     "OPT/OBJQUERY-PREFIX-02",
+    "OPT/OBJQUERY-SELECT-01",
     "OPT/OBJREMOVE-01",
     "OPT/OBJREMOVEBYTES-01",
     "OPT/OBJSHAPE-COMMITTED-01",
+    "OPT/OBJUPDATE-01",
     "OPT/OBJWRITE-RESERVED-NAME",
     "OPT/OPENAPI-01",
     "OPT/OPS-LIST-01",
@@ -805,11 +819,15 @@ fn runner_source() -> String {
     let src = include_str!("main.rs").replace("\r\n", "\n");
     match src.split_once("#[cfg(test)]\nmod tests") {
         // The groups in their own files register ids at their call sites like any other.
-        Some((head, _)) => {
-            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs"), include_str!("failure_detail.rs")]
-                .join("\n")
-                .replace("\r\n", "\n")
-        }
+        Some((head, _)) => [
+            head,
+            include_str!("write_scope.rs"),
+            include_str!("guest_contract.rs"),
+            include_str!("failure_detail.rs"),
+            include_str!("compose_limits.rs"),
+        ]
+        .join("\n")
+        .replace("\r\n", "\n"),
         None => panic!("the test module marker moved; update runner_source"),
     }
 }
@@ -1324,7 +1342,7 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
 }
 
 /// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
-const HTTPV_GATED_OPS: [(&str, &str); 7] = [
+const HTTPV_GATED_OPS: [(&str, &str); 9] = [
     ("query", "verb-http-query"),
     ("query-all", "verb-http-query"),
     ("publish", "event-subscriptions"),
@@ -1332,6 +1350,8 @@ const HTTPV_GATED_OPS: [(&str, &str); 7] = [
     ("set-at-if", "object-cas"),
     ("remove", "object-remove"),
     ("remove-at", "object-remove"),
+    ("update-at", "object-update"),
+    ("update-at-if", "object-update"),
 ];
 
 /// The sites in `section` (the HTTP verbs checks) that send a gated op without keeping the `verb-http-handler` gate

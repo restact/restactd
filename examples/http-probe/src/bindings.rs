@@ -1078,9 +1078,10 @@ pub mod rest_act {
             /// One page of `query` results plus its continuation cursor.
             #[derive(Clone)]
             pub struct QueryPage {
-                /// The page, in the requested order. May be SHORT of `limit` even when more
-                /// rows remain (the host's candidate-scan cap) — always drive pagination off
-                /// `cursor`, never off a short page.
+                /// The page, in the requested order. May be SHORT of `limit`, or hold NO row,
+                /// even when more rows remain: the host bounds the objects it examines for one
+                /// page and the size of the page. A page that its size ended holds at least one
+                /// row. Drive pagination off `cursor`, never off a short or empty page.
                 pub objects: _rt::Vec<QueryObject>,
                 /// The continuation cursor, present only when more rows remain. `none` = the
                 /// result set is exhausted.
@@ -1822,6 +1823,334 @@ pub mod rest_act {
                         _ => _rt::invalid_enum_discriminant(),
                     };
                     result18
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Write a data property of an object by path ONLY IF an object is stored there
+            /// (feature `object-update`): a `set-at` that never creates. Returns `not-found`
+            /// when no object is stored at `path`, and when one is that the runs-as-caller may
+            /// neither write nor read. Existence is judged as this invocation sees the object,
+            /// with its own held writes applied: an object it created exists, one it deleted
+            /// does not. The property itself need not be set.
+            ///
+            /// In all else it is `set-at`: the same authority, refusals and size caps. A write
+            /// that commits at the call makes the check and the write in one step under the
+            /// object's write lock. A held write, which includes every `update-at` whose `path`
+            /// is the verb's OWN bound object, is checked again at the commit: if the object is
+            /// gone by then, the invocation fails with `conflict` and none of its held writes is
+            /// stored. The check is on existence, not identity: an object that was deleted and
+            /// created again exists. A `shared`-scoped name, admitted only for the own path, is
+            /// written without the check, since shared state is not an object.
+            pub fn update_at(
+                path: &str,
+                name: &str,
+                value: &PropertyValue,
+            ) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = path;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = name;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let (result4_0, result4_1, result4_2) = match value {
+                        PropertyValue::Text(e) => {
+                            let vec2 = e;
+                            let ptr2 = vec2.as_ptr().cast::<u8>();
+                            let len2 = vec2.len();
+                            (0i32, ptr2.cast_mut(), len2)
+                        }
+                        PropertyValue::Json(e) => {
+                            let vec3 = e;
+                            let ptr3 = vec3.as_ptr().cast::<u8>();
+                            let len3 = vec3.len();
+                            (1i32, ptr3.cast_mut(), len3)
+                        }
+                    };
+                    let ptr5 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "update-at"]
+                        fn wit_import6(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import6(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import6(
+                            ptr0.cast_mut(),
+                            len0,
+                            ptr1.cast_mut(),
+                            len1,
+                            result4_0,
+                            result4_1,
+                            result4_2,
+                            ptr5,
+                        )
+                    };
+                    let l7 = i32::from(*ptr5.add(0).cast::<u8>());
+                    let result14 = match l7 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l8 = *ptr5
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l9 = *ptr5
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len10 = l9;
+                                let bytes10 = _rt::Vec::from_raw_parts(
+                                    l8.cast(),
+                                    len10,
+                                    len10,
+                                );
+                                let l11 = *ptr5
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l12 = *ptr5
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len13 = l12;
+                                let bytes13 = _rt::Vec::from_raw_parts(
+                                    l11.cast(),
+                                    len13,
+                                    len13,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes10),
+                                    message: _rt::string_lift(bytes13),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result14
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// `update-at` with a comparison (feature `object-update`): write `name` ONLY IF an
+            /// object is stored at `path` AND one of its properties equals `expected`. `compare`
+            /// names that property; with none it is `name` itself. `expected = none` means that
+            /// the property is not set, so on an existing object it sets the first value of a
+            /// new property. Returns `not-found` for an absent object and `precondition-failed`
+            /// for a value that differs, so a verb can tell the two apart. Existence is judged on
+            /// committed state, except that an object this invocation deleted is absent.
+            ///
+            /// It compares and commits as `set-at-if` does: by stored form, against committed
+            /// state, in one step with the write, and always at the call. For a property the
+            /// runs-as-caller may not read on an object that exists, `expected` is not compared
+            /// and the call fails with `precondition-failed`. A reserved or `shared`-scoped name
+            /// in `name` or `compare` is `forbidden`. At the `atomic-invocation` level, and in
+            /// the call tree of a verb deployed with `http=true`, it is refused with
+            /// `unsupported-consistency`, as `set-at-if` is.
+            pub fn update_at_if(
+                path: &str,
+                name: &str,
+                value: &PropertyValue,
+                expected: Option<&PropertyValue>,
+                compare: Option<&str>,
+            ) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = path;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = name;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let (result4_0, result4_1, result4_2) = match value {
+                        PropertyValue::Text(e) => {
+                            let vec2 = e;
+                            let ptr2 = vec2.as_ptr().cast::<u8>();
+                            let len2 = vec2.len();
+                            (0i32, ptr2.cast_mut(), len2)
+                        }
+                        PropertyValue::Json(e) => {
+                            let vec3 = e;
+                            let ptr3 = vec3.as_ptr().cast::<u8>();
+                            let len3 = vec3.len();
+                            (1i32, ptr3.cast_mut(), len3)
+                        }
+                    };
+                    let (result8_0, result8_1, result8_2, result8_3) = match expected {
+                        Some(e) => {
+                            let (result7_0, result7_1, result7_2) = match e {
+                                PropertyValue::Text(e) => {
+                                    let vec5 = e;
+                                    let ptr5 = vec5.as_ptr().cast::<u8>();
+                                    let len5 = vec5.len();
+                                    (0i32, ptr5.cast_mut(), len5)
+                                }
+                                PropertyValue::Json(e) => {
+                                    let vec6 = e;
+                                    let ptr6 = vec6.as_ptr().cast::<u8>();
+                                    let len6 = vec6.len();
+                                    (1i32, ptr6.cast_mut(), len6)
+                                }
+                            };
+                            (1i32, result7_0, result7_1, result7_2)
+                        }
+                        None => (0i32, 0i32, ::core::ptr::null_mut(), 0usize),
+                    };
+                    let (result10_0, result10_1, result10_2) = match compare {
+                        Some(e) => {
+                            let vec9 = e;
+                            let ptr9 = vec9.as_ptr().cast::<u8>();
+                            let len9 = vec9.len();
+                            (1i32, ptr9.cast_mut(), len9)
+                        }
+                        None => (0i32, ::core::ptr::null_mut(), 0usize),
+                    };
+                    let ptr11 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "update-at-if"]
+                        fn wit_import12(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import12(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import12(
+                            ptr0.cast_mut(),
+                            len0,
+                            ptr1.cast_mut(),
+                            len1,
+                            result4_0,
+                            result4_1,
+                            result4_2,
+                            result8_0,
+                            result8_1,
+                            result8_2,
+                            result8_3,
+                            result10_0,
+                            result10_1,
+                            result10_2,
+                            ptr11,
+                        )
+                    };
+                    let l13 = i32::from(*ptr11.add(0).cast::<u8>());
+                    let result20 = match l13 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l14 = *ptr11
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l15 = *ptr11
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len16 = l15;
+                                let bytes16 = _rt::Vec::from_raw_parts(
+                                    l14.cast(),
+                                    len16,
+                                    len16,
+                                );
+                                let l17 = *ptr11
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l18 = *ptr11
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len19 = l18;
+                                let bytes19 = _rt::Vec::from_raw_parts(
+                                    l17.cast(),
+                                    len19,
+                                    len19,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes16),
+                                    message: _rt::string_lift(bytes19),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result20
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
@@ -3494,6 +3823,382 @@ pub mod rest_act {
                     result46
                 }
             }
+            #[allow(unused_unsafe, clippy::all)]
+            /// `query` that returns only the properties named in `properties` (feature
+            /// `verb-object-query-select`). The rows, their order, the bounds and the refusals
+            /// are those of `query` with the same arguments: the selection never decides whether
+            /// an object is in the result, and `order-by` and `predicate` may name a property
+            /// that is not selected. A name that is not set, that the runs-as-caller may not read
+            /// or that is reserved is left out of the row, without an error. An EMPTY list selects
+            /// nothing: each row has its path, its order value and no properties. A cursor is not
+            /// bound to the selection, so a verb may select other names for the next page. More
+            /// than 1024 names fail the invocation with `invalid-input`.
+            pub fn query_select(
+                prefix: &str,
+                order_by: Option<&str>,
+                descending: bool,
+                predicate: Option<(&str, &str)>,
+                limit: u32,
+                cursor: Option<&QueryCursor>,
+                properties: &[_rt::String],
+            ) -> QueryPage {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 19 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 19
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    let vec1 = prefix;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    *ptr0.add(::core::mem::size_of::<*const u8>()).cast::<usize>() = len1;
+                    *ptr0.add(0).cast::<*mut u8>() = ptr1.cast_mut();
+                    match order_by {
+                        Some(e) => {
+                            *ptr0
+                                .add(2 * ::core::mem::size_of::<*const u8>())
+                                .cast::<u8>() = (1i32) as u8;
+                            let vec2 = e;
+                            let ptr2 = vec2.as_ptr().cast::<u8>();
+                            let len2 = vec2.len();
+                            *ptr0
+                                .add(4 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>() = len2;
+                            *ptr0
+                                .add(3 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>() = ptr2.cast_mut();
+                        }
+                        None => {
+                            *ptr0
+                                .add(2 * ::core::mem::size_of::<*const u8>())
+                                .cast::<u8>() = (0i32) as u8;
+                        }
+                    };
+                    *ptr0.add(5 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (match &descending {
+                        true => 1,
+                        false => 0,
+                    }) as u8;
+                    match predicate {
+                        Some(e) => {
+                            *ptr0
+                                .add(6 * ::core::mem::size_of::<*const u8>())
+                                .cast::<u8>() = (1i32) as u8;
+                            let (t3_0, t3_1) = e;
+                            let vec4 = t3_0;
+                            let ptr4 = vec4.as_ptr().cast::<u8>();
+                            let len4 = vec4.len();
+                            *ptr0
+                                .add(8 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>() = len4;
+                            *ptr0
+                                .add(7 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>() = ptr4.cast_mut();
+                            let vec5 = t3_1;
+                            let ptr5 = vec5.as_ptr().cast::<u8>();
+                            let len5 = vec5.len();
+                            *ptr0
+                                .add(10 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>() = len5;
+                            *ptr0
+                                .add(9 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>() = ptr5.cast_mut();
+                        }
+                        None => {
+                            *ptr0
+                                .add(6 * ::core::mem::size_of::<*const u8>())
+                                .cast::<u8>() = (0i32) as u8;
+                        }
+                    };
+                    *ptr0.add(11 * ::core::mem::size_of::<*const u8>()).cast::<i32>() = _rt::as_i32(
+                        &limit,
+                    );
+                    match cursor {
+                        Some(e) => {
+                            *ptr0
+                                .add(12 * ::core::mem::size_of::<*const u8>())
+                                .cast::<u8>() = (1i32) as u8;
+                            let QueryCursor { order_value: order_value6, path: path6 } = e;
+                            let vec7 = order_value6;
+                            let ptr7 = vec7.as_ptr().cast::<u8>();
+                            let len7 = vec7.len();
+                            *ptr0
+                                .add(14 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>() = len7;
+                            *ptr0
+                                .add(13 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>() = ptr7.cast_mut();
+                            let vec8 = path6;
+                            let ptr8 = vec8.as_ptr().cast::<u8>();
+                            let len8 = vec8.len();
+                            *ptr0
+                                .add(16 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>() = len8;
+                            *ptr0
+                                .add(15 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>() = ptr8.cast_mut();
+                        }
+                        None => {
+                            *ptr0
+                                .add(12 * ::core::mem::size_of::<*const u8>())
+                                .cast::<u8>() = (0i32) as u8;
+                        }
+                    };
+                    let vec10 = properties;
+                    let len10 = vec10.len();
+                    let layout10 = _rt::alloc::Layout::from_size_align_unchecked(
+                        vec10.len() * (2 * ::core::mem::size_of::<*const u8>()),
+                        ::core::mem::size_of::<*const u8>(),
+                    );
+                    let result10 = if layout10.size() != 0 {
+                        let ptr = _rt::alloc::alloc(layout10).cast::<u8>();
+                        if ptr.is_null() {
+                            _rt::alloc::handle_alloc_error(layout10);
+                        }
+                        ptr
+                    } else {
+                        ::core::ptr::null_mut()
+                    };
+                    for (i, e) in vec10.into_iter().enumerate() {
+                        let base = result10
+                            .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                        {
+                            let vec9 = e;
+                            let ptr9 = vec9.as_ptr().cast::<u8>();
+                            let len9 = vec9.len();
+                            *base
+                                .add(::core::mem::size_of::<*const u8>())
+                                .cast::<usize>() = len9;
+                            *base.add(0).cast::<*mut u8>() = ptr9.cast_mut();
+                        }
+                    }
+                    *ptr0
+                        .add(18 * ::core::mem::size_of::<*const u8>())
+                        .cast::<usize>() = len10;
+                    *ptr0
+                        .add(17 * ::core::mem::size_of::<*const u8>())
+                        .cast::<*mut u8>() = result10;
+                    let ptr11 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "query-select"]
+                        fn wit_import12(_: *mut u8, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import12(_: *mut u8, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import12(ptr0, ptr11) };
+                    let l13 = *ptr11.add(0).cast::<*mut u8>();
+                    let l14 = *ptr11
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let base40 = l13;
+                    let len40 = l14;
+                    let mut result40 = _rt::Vec::with_capacity(len40);
+                    for i in 0..len40 {
+                        let base = base40
+                            .add(i * (7 * ::core::mem::size_of::<*const u8>()));
+                        let e40 = {
+                            let l15 = *base.add(0).cast::<*mut u8>();
+                            let l16 = *base
+                                .add(::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let len17 = l16;
+                            let bytes17 = _rt::Vec::from_raw_parts(
+                                l15.cast(),
+                                len17,
+                                len17,
+                            );
+                            let l18 = *base
+                                .add(2 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>();
+                            let l19 = *base
+                                .add(3 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let base31 = l18;
+                            let len31 = l19;
+                            let mut result31 = _rt::Vec::with_capacity(len31);
+                            for i in 0..len31 {
+                                let base = base31
+                                    .add(i * (5 * ::core::mem::size_of::<*const u8>()));
+                                let e31 = {
+                                    let l20 = *base.add(0).cast::<*mut u8>();
+                                    let l21 = *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len22 = l21;
+                                    let bytes22 = _rt::Vec::from_raw_parts(
+                                        l20.cast(),
+                                        len22,
+                                        len22,
+                                    );
+                                    let l23 = i32::from(
+                                        *base
+                                            .add(2 * ::core::mem::size_of::<*const u8>())
+                                            .cast::<u8>(),
+                                    );
+                                    let v30 = match l23 {
+                                        0 => {
+                                            let e30 = {
+                                                let l24 = *base
+                                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                                    .cast::<*mut u8>();
+                                                let l25 = *base
+                                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                                    .cast::<usize>();
+                                                let len26 = l25;
+                                                let bytes26 = _rt::Vec::from_raw_parts(
+                                                    l24.cast(),
+                                                    len26,
+                                                    len26,
+                                                );
+                                                _rt::string_lift(bytes26)
+                                            };
+                                            PropertyValue::Text(e30)
+                                        }
+                                        n => {
+                                            debug_assert_eq!(n, 1, "invalid enum discriminant");
+                                            let e30 = {
+                                                let l27 = *base
+                                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                                    .cast::<*mut u8>();
+                                                let l28 = *base
+                                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                                    .cast::<usize>();
+                                                let len29 = l28;
+                                                let bytes29 = _rt::Vec::from_raw_parts(
+                                                    l27.cast(),
+                                                    len29,
+                                                    len29,
+                                                );
+                                                _rt::string_lift(bytes29)
+                                            };
+                                            PropertyValue::Json(e30)
+                                        }
+                                    };
+                                    (_rt::string_lift(bytes22), v30)
+                                };
+                                result31.push(e31);
+                            }
+                            _rt::cabi_dealloc(
+                                base31,
+                                len31 * (5 * ::core::mem::size_of::<*const u8>()),
+                                ::core::mem::size_of::<*const u8>(),
+                            );
+                            let l32 = i32::from(
+                                *base
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<u8>(),
+                            );
+                            let v39 = match l32 {
+                                0 => {
+                                    let e39 = {
+                                        let l33 = *base
+                                            .add(5 * ::core::mem::size_of::<*const u8>())
+                                            .cast::<*mut u8>();
+                                        let l34 = *base
+                                            .add(6 * ::core::mem::size_of::<*const u8>())
+                                            .cast::<usize>();
+                                        let len35 = l34;
+                                        let bytes35 = _rt::Vec::from_raw_parts(
+                                            l33.cast(),
+                                            len35,
+                                            len35,
+                                        );
+                                        _rt::string_lift(bytes35)
+                                    };
+                                    PropertyValue::Text(e39)
+                                }
+                                n => {
+                                    debug_assert_eq!(n, 1, "invalid enum discriminant");
+                                    let e39 = {
+                                        let l36 = *base
+                                            .add(5 * ::core::mem::size_of::<*const u8>())
+                                            .cast::<*mut u8>();
+                                        let l37 = *base
+                                            .add(6 * ::core::mem::size_of::<*const u8>())
+                                            .cast::<usize>();
+                                        let len38 = l37;
+                                        let bytes38 = _rt::Vec::from_raw_parts(
+                                            l36.cast(),
+                                            len38,
+                                            len38,
+                                        );
+                                        _rt::string_lift(bytes38)
+                                    };
+                                    PropertyValue::Json(e39)
+                                }
+                            };
+                            QueryObject {
+                                path: _rt::string_lift(bytes17),
+                                properties: result31,
+                                order_value: v39,
+                            }
+                        };
+                        result40.push(e40);
+                    }
+                    _rt::cabi_dealloc(
+                        base40,
+                        len40 * (7 * ::core::mem::size_of::<*const u8>()),
+                        ::core::mem::size_of::<*const u8>(),
+                    );
+                    let l41 = i32::from(
+                        *ptr11.add(2 * ::core::mem::size_of::<*const u8>()).cast::<u8>(),
+                    );
+                    let result48 = QueryPage {
+                        objects: result40,
+                        cursor: match l41 {
+                            0 => None,
+                            1 => {
+                                let e = {
+                                    let l42 = *ptr11
+                                        .add(3 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>();
+                                    let l43 = *ptr11
+                                        .add(4 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len44 = l43;
+                                    let bytes44 = _rt::Vec::from_raw_parts(
+                                        l42.cast(),
+                                        len44,
+                                        len44,
+                                    );
+                                    let l45 = *ptr11
+                                        .add(5 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>();
+                                    let l46 = *ptr11
+                                        .add(6 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len47 = l46;
+                                    let bytes47 = _rt::Vec::from_raw_parts(
+                                        l45.cast(),
+                                        len47,
+                                        len47,
+                                    );
+                                    QueryCursor {
+                                        order_value: _rt::string_lift(bytes44),
+                                        path: _rt::string_lift(bytes47),
+                                    }
+                                };
+                                Some(e)
+                            }
+                            _ => _rt::invalid_enum_discriminant(),
+                        },
+                    };
+                    if layout10.size() != 0 {
+                        _rt::alloc::dealloc(result10.cast(), layout10);
+                    }
+                    result48
+                }
+            }
         }
         /// REST:ACT caller-identity capability.
         ///
@@ -4044,6 +4749,28 @@ pub mod rest_act {
             use super::super::super::_rt;
             pub type Payload = super::super::super::rest_act::plugin::types::Payload;
             pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
+            /// The most that one `invoke-limited` call may use. At least one member is given,
+            /// and a given member is above zero.
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            pub struct CallLimits {
+                /// Compute of the called verb and everything it calls, in the unit of the
+                /// host's compute limits (fuel on the reference host).
+                pub fuel: Option<u64>,
+                /// Time in milliseconds, from the moment the called verb starts to run.
+                pub wall_ms: Option<u32>,
+            }
+            impl ::core::fmt::Debug for CallLimits {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("CallLimits")
+                        .field("fuel", &self.fuel)
+                        .field("wall-ms", &self.wall_ms)
+                        .finish()
+                }
+            }
             #[allow(unused_unsafe, clippy::all)]
             /// Invoke another verb by its REST:ACT route id (e.g. "docs:wordCount").
             /// Returns the callee's output payload, or an `invocation-error`: the
@@ -4145,6 +4872,146 @@ pub mod rest_act {
                         _ => _rt::invalid_enum_discriminant(),
                     };
                     result14
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// `invoke` with limits for this one call (feature `composition-limits`). The
+            /// called verb and everything it calls run within the smallest of `limits`, the
+            /// called verb's own limits and what is left of the request's: a limit only
+            /// tightens. When the call passes one of `limits`, the host ends it and returns
+            /// `call-limit`, and the caller goes on with the rest of its own fuel and time.
+            /// `cpu-budget` and `timeout` keep their meaning: the request's budget ran out, or a
+            /// verb met the limit it was deployed with. A host call that is running at the
+            /// limit may finish first. What the called verbs had already committed stays, as
+            /// after any failed call. Without a member, or with a zero, the call fails with
+            /// `invalid-input` and nothing runs. Every edge that `invoke` accepts is accepted.
+            pub fn invoke_limited(
+                verb: &str,
+                input: &[u8],
+                limits: CallLimits,
+            ) -> Result<Payload, InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = verb;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = input;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let CallLimits { fuel: fuel2, wall_ms: wall_ms2 } = limits;
+                    let (result3_0, result3_1) = match fuel2 {
+                        Some(e) => (1i32, _rt::as_i64(e)),
+                        None => (0i32, 0i64),
+                    };
+                    let (result4_0, result4_1) = match wall_ms2 {
+                        Some(e) => (1i32, _rt::as_i32(e)),
+                        None => (0i32, 0i32),
+                    };
+                    let ptr5 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/compose@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "invoke-limited"]
+                        fn wit_import6(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: i64,
+                            _: i32,
+                            _: i32,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import6(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: i64,
+                        _: i32,
+                        _: i32,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import6(
+                            ptr0.cast_mut(),
+                            len0,
+                            ptr1.cast_mut(),
+                            len1,
+                            result3_0,
+                            result3_1,
+                            result4_0,
+                            result4_1,
+                            ptr5,
+                        )
+                    };
+                    let l7 = i32::from(*ptr5.add(0).cast::<u8>());
+                    let result17 = match l7 {
+                        0 => {
+                            let e = {
+                                let l8 = *ptr5
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l9 = *ptr5
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len10 = l9;
+                                _rt::Vec::from_raw_parts(l8.cast(), len10, len10)
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l11 = *ptr5
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l12 = *ptr5
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len13 = l12;
+                                let bytes13 = _rt::Vec::from_raw_parts(
+                                    l11.cast(),
+                                    len13,
+                                    len13,
+                                );
+                                let l14 = *ptr5
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l15 = *ptr5
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len16 = l15;
+                                let bytes16 = _rt::Vec::from_raw_parts(
+                                    l14.cast(),
+                                    len16,
+                                    len16,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes13),
+                                    message: _rt::string_lift(bytes16),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result17
                 }
             }
         }
@@ -4304,6 +5171,7 @@ mod _rt {
             self as i32
         }
     }
+    pub use alloc_crate::alloc;
     pub unsafe fn bool_lift(val: u8) -> bool {
         if cfg!(debug_assertions) {
             match val {
@@ -4315,12 +5183,34 @@ mod _rt {
             val != 0
         }
     }
+    pub fn as_i64<T: AsI64>(t: T) -> i64 {
+        t.as_i64()
+    }
+    pub trait AsI64 {
+        fn as_i64(self) -> i64;
+    }
+    impl<'a, T: Copy + AsI64> AsI64 for &'a T {
+        fn as_i64(self) -> i64 {
+            (*self).as_i64()
+        }
+    }
+    impl AsI64 for i64 {
+        #[inline]
+        fn as_i64(self) -> i64 {
+            self as i64
+        }
+    }
+    impl AsI64 for u64 {
+        #[inline]
+        fn as_i64(self) -> i64 {
+            self as i64
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     pub fn run_ctors_once() {
         wit_bindgen_rt::run_ctors_once();
     }
     extern crate alloc as alloc_crate;
-    pub use alloc_crate::alloc;
 }
 /// Generates `#[unsafe(no_mangle)]` functions to export the specified type as
 /// the root implementation of all generated traits.
@@ -4358,8 +5248,8 @@ pub(crate) use __export_plugin_object_compose_event_http_handler_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2247] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa8\x10\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2497] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa2\x12\x01A\x02\x01\
 A\x18\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
@@ -4373,7 +5263,7 @@ names\x05values\0\x02\x04\0\x0aset-header\x01\x04\x01@\x01\x05values\0\x02\x04\0
 \x10set-content-type\x01\x05\x03\0\x1erest-act:plugin/response@0.1.0\x05\x03\x01\
 B\x05\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01j\0\x01\x01\x01@\x03\
 \x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\x03\x03\0\x1brest-act:pl\
-ugin/event@0.1.0\x05\x04\x01B?\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+ugin/event@0.1.0\x05\x04\x01BD\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
 \0\0\x01q\x02\x04text\x01s\0\x04json\x01s\0\x04\0\x0eproperty-value\x03\0\x02\x01\
 ps\x01r\x03\x0aproperties\x04\x08children\x04\x05verbs\x04\x04\0\x0cobject-shape\
 \x03\0\x05\x01r\x02\x0border-values\x04paths\x04\0\x0cquery-cursor\x03\0\x07\x01\
@@ -4384,33 +5274,38 @@ o\x02s\x03\x01p\x09\x01r\x03\x04paths\x0aproperties\x0a\x0border-value\x03\x04\0
 value\x03\0\x15\x04\0\x03set\x01\x16\x01@\x02\x04paths\x04names\0\x13\x04\0\x06g\
 et-at\x01\x17\x01@\x03\x04paths\x04names\x05value\x03\0\x15\x04\0\x06set-at\x01\x18\
 \x01@\x04\x04paths\x04names\x05value\x03\x08expected\x13\0\x15\x04\0\x09set-at-i\
-f\x01\x19\x01@\x01\x04names\0\x15\x04\0\x06remove\x01\x1a\x01@\x02\x04paths\x04n\
-ames\0\x15\x04\0\x09remove-at\x01\x1b\x01@\0\0\x15\x04\0\x06delete\x01\x1c\x01@\x01\
-\x04paths\0\x15\x04\0\x09delete-at\x01\x1d\x04\0\x0bset-subject\x01\x1a\x04\0\x0e\
-set-subject-at\x01\x1b\x01@\0\0\x06\x04\0\x05shape\x01\x1e\x01@\x01\x04paths\0\x06\
-\x04\0\x08shape-at\x01\x1f\x01p}\x01o\x02s\x20\x01k!\x01@\0\0\"\x04\0\x09get-byt\
-es\x01#\x01@\x01\x04paths\0\"\x04\0\x0cget-bytes-at\x01$\x01@\x02\x0ccontent-typ\
-es\x04data\x20\0\x15\x04\0\x09set-bytes\x01%\x01@\x03\x04paths\x0ccontent-types\x04\
-data\x20\0\x15\x04\0\x0cset-bytes-at\x01&\x04\0\x0cremove-bytes\x01\x1c\x04\0\x0f\
-remove-bytes-at\x01\x1d\x01o\x02ss\x01k'\x01@\x06\x06prefixs\x08order-by\x11\x0a\
-descending\x7f\x09predicate(\x05limity\x06cursor\x0e\0\x10\x04\0\x05query\x01)\x03\
-\0\x1crest-act:plugin/object@0.1.0\x05\x05\x01B\x12\x01m\x02\x04real\x08pairwise\
-\x04\0\x0csubject-form\x03\0\0\x01ks\x01@\0\0\x02\x04\0\x07subject\x01\x03\x01@\0\
-\0\x7f\x04\0\x0cis-anonymous\x01\x04\x01ps\x01@\0\0\x05\x04\0\x05roles\x01\x06\x04\
-\0\x06scopes\x01\x06\x04\0\x06groups\x01\x06\x01@\x01\x04names\0\x02\x04\0\x05cl\
-aim\x01\x07\x04\0\x07invoker\x01\x03\x04\0\x05actor\x01\x03\x01@\0\0\x01\x04\0\x0c\
-subject-kind\x01\x08\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x06\x02\x03\0\0\
-\x07payload\x01B\x07\x02\x03\x02\x01\x07\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\
-\x01\x04\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05\
-input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\
-\x08\x03\0\x07payload\x03\0\x07\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09\
-log-level\x01B\x06\x02\x03\x02\x01\x0b\x04\0\x09log-level\x03\0\0\x01@\x02\x05le\
-vel\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x01@\0\0s\x04\0\x08api-root\x01\x03\
-\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0c\x01j\x01\x09\x01\x0a\x01@\x01\x05in\
-put\x09\0\x0d\x04\0\x06invoke\x01\x0e\x04\0>rest-act:plugin/plugin-object-compos\
-e-event-http-handler@0.1.0\x04\0\x0b.\x01\0(plugin-object-compose-event-http-han\
-dler\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\
-\x10wit-bindgen-rust\x060.41.0";
+f\x01\x19\x04\0\x09update-at\x01\x18\x01@\x05\x04paths\x04names\x05value\x03\x08\
+expected\x13\x07compare\x11\0\x15\x04\0\x0cupdate-at-if\x01\x1a\x01@\x01\x04name\
+s\0\x15\x04\0\x06remove\x01\x1b\x01@\x02\x04paths\x04names\0\x15\x04\0\x09remove\
+-at\x01\x1c\x01@\0\0\x15\x04\0\x06delete\x01\x1d\x01@\x01\x04paths\0\x15\x04\0\x09\
+delete-at\x01\x1e\x04\0\x0bset-subject\x01\x1b\x04\0\x0eset-subject-at\x01\x1c\x01\
+@\0\0\x06\x04\0\x05shape\x01\x1f\x01@\x01\x04paths\0\x06\x04\0\x08shape-at\x01\x20\
+\x01p}\x01o\x02s!\x01k\"\x01@\0\0#\x04\0\x09get-bytes\x01$\x01@\x01\x04paths\0#\x04\
+\0\x0cget-bytes-at\x01%\x01@\x02\x0ccontent-types\x04data!\0\x15\x04\0\x09set-by\
+tes\x01&\x01@\x03\x04paths\x0ccontent-types\x04data!\0\x15\x04\0\x0cset-bytes-at\
+\x01'\x04\0\x0cremove-bytes\x01\x1d\x04\0\x0fremove-bytes-at\x01\x1e\x01o\x02ss\x01\
+k(\x01@\x06\x06prefixs\x08order-by\x11\x0adescending\x7f\x09predicate)\x05limity\
+\x06cursor\x0e\0\x10\x04\0\x05query\x01*\x01@\x07\x06prefixs\x08order-by\x11\x0a\
+descending\x7f\x09predicate)\x05limity\x06cursor\x0e\x0aproperties\x04\0\x10\x04\
+\0\x0cquery-select\x01+\x03\0\x1crest-act:plugin/object@0.1.0\x05\x05\x01B\x12\x01\
+m\x02\x04real\x08pairwise\x04\0\x0csubject-form\x03\0\0\x01ks\x01@\0\0\x02\x04\0\
+\x07subject\x01\x03\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x04\x01ps\x01@\0\0\x05\
+\x04\0\x05roles\x01\x06\x04\0\x06scopes\x01\x06\x04\0\x06groups\x01\x06\x01@\x01\
+\x04names\0\x02\x04\0\x05claim\x01\x07\x04\0\x07invoker\x01\x03\x04\0\x05actor\x01\
+\x03\x01@\0\0\x01\x04\0\x0csubject-kind\x01\x08\x03\0\x1erest-act:plugin/identit\
+y@0.1.0\x05\x06\x02\x03\0\0\x07payload\x01B\x0d\x02\x03\x02\x01\x07\x04\0\x07pay\
+load\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\x01kw\x01ky\
+\x01r\x02\x04fuel\x04\x07wall-ms\x05\x04\0\x0bcall-limits\x03\0\x06\x01j\x01\x01\
+\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x08\x04\0\x06invoke\x01\x09\x01@\x03\x04\
+verbs\x05input\x01\x06limits\x07\0\x08\x04\0\x0einvoke-limited\x01\x0a\x03\0\x1d\
+rest-act:plugin/compose@0.1.0\x05\x08\x03\0\x07payload\x03\0\x07\x03\0\x10invoca\
+tion-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x06\x02\x03\x02\x01\x0b\x04\0\
+\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\
+\x01@\0\0s\x04\0\x08api-root\x01\x03\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0c\
+\x01j\x01\x09\x01\x0a\x01@\x01\x05input\x09\0\x0d\x04\0\x06invoke\x01\x0e\x04\0>\
+rest-act:plugin/plugin-object-compose-event-http-handler@0.1.0\x04\0\x0b.\x01\0(\
+plugin-object-compose-event-http-handler\x03\0\0\0G\x09producers\x01\x0cprocesse\
+d-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

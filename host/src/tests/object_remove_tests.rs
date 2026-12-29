@@ -47,7 +47,7 @@ const PROBE_REL: &str = "../examples/obj-remove-probe/target/wasm32-wasip1/relea
 /// An example that exists whenever `scripts/build-examples.sh` has run at all.
 const SIBLING_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 
-fn have_runner() -> Option<String> {
+pub(super) fn have_runner() -> Option<String> {
     let p = std::env::var("RESTACT_JS_RUNNER_WASM")
         .ok()
         .filter(|p| !p.is_empty())
@@ -82,11 +82,11 @@ fn have_probe() -> Option<Vec<u8>> {
 }
 
 /// Public read; bob (and the owner) may write.
-const OPEN: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
-const PUBLIC_READ: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
-const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+pub(super) const OPEN: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+pub(super) const PUBLIC_READ: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+pub(super) const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 
-fn principal(sub: &str) -> Principal {
+pub(super) fn principal(sub: &str) -> Principal {
     Principal {
         subject: Some(sub.to_string()),
         scopes: vec![],
@@ -97,7 +97,7 @@ fn principal(sub: &str) -> Principal {
     }
 }
 
-fn pdef(
+pub(super) fn pdef(
     name: &str,
     scope: PropScope,
     final_: bool,
@@ -122,7 +122,7 @@ fn pdef(
 ///   inh      - (child pattern only) inherits from the nearest ancestor, default `dflt`
 ///   cnt      - shared scope, writable by anyone
 ///   lockcnt  - shared scope with a write ACL nobody satisfies
-fn declared(child_pattern: bool) -> Vec<PropertyDef> {
+pub(super) fn declared(child_pattern: bool) -> Vec<PropertyDef> {
     // A declared default shows up in every GET of an object the declaration covers, so only the
     // `{p}/{c}` pattern (used by the inheritance cells alone) declares `inh` at all.
     let mut v = vec![
@@ -137,7 +137,7 @@ fn declared(child_pattern: bool) -> Vec<PropertyDef> {
     v
 }
 
-fn line_of(r: Result<(), InvocationError>) -> String {
+pub(super) fn line_of(r: Result<(), InvocationError>) -> String {
     match r {
         Ok(()) => "ok".to_string(),
         Err(e) => format!("ERR:{}:{}", e.code, e.message),
@@ -191,38 +191,38 @@ fn interpreter() -> NativeHandler {
 }
 
 /// The code of an `ERR:<code>:<message>` result line.
-fn code(line: &str) -> &str {
+pub(super) fn code(line: &str) -> &str {
     line.strip_prefix("ERR:").and_then(|r| r.split(':').next()).unwrap_or("")
 }
 
-struct Resp {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: String,
+pub(super) struct Resp {
+    pub(super) status: StatusCode,
+    pub(super) headers: HeaderMap,
+    pub(super) body: String,
 }
 
-struct Fx {
-    st: Arc<AppState>,
-    exec: Arc<WasmtimeExecutor>,
-    fault: Arc<FaultStore>,
-    root: String,
-    alice: String,
-    bob: String,
+pub(super) struct Fx {
+    pub(super) st: Arc<AppState>,
+    pub(super) exec: Arc<WasmtimeExecutor>,
+    pub(super) fault: Arc<FaultStore>,
+    pub(super) root: String,
+    pub(super) alice: String,
+    pub(super) bob: String,
 }
 
 /// What an observer can see of one object.
 #[derive(Debug, PartialEq, Clone)]
-struct Trace {
-    change_events: usize,
-    create_events: usize,
-    change_hooks: u64,
-    create_hooks: u64,
-    updated: Value,
-    etag: String,
+pub(super) struct Trace {
+    pub(super) change_events: usize,
+    pub(super) create_events: usize,
+    pub(super) change_hooks: u64,
+    pub(super) create_hooks: u64,
+    pub(super) updated: Value,
+    pub(super) etag: String,
 }
 
 impl Fx {
-    async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
+    pub(super) async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
         Fx::build(store, atomic, runner, None, true, false).await
     }
     /// A second state over the same store that serves the first fixture's routes.
@@ -288,14 +288,21 @@ impl Fx {
         fx
     }
 
-    fn p(&self, rest: &str) -> String {
+    pub(super) fn p(&self, rest: &str) -> String {
         format!("{}/{rest}", self.root)
     }
-    fn gate(&self) -> String {
+    pub(super) fn gate(&self) -> String {
         format!("{}g", self.root)
     }
 
-    async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: &str) -> Resp {
+    pub(super) async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        who: Option<&str>,
+        ctype: Option<&str>,
+        body: &str,
+    ) -> Resp {
         let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -315,7 +322,7 @@ impl Fx {
     async fn put(&self, who: &str, path: &str, body: &str) -> Resp {
         self.call("PUT", path, Some(who), Some("application/json"), body).await
     }
-    async fn must_put(&self, who: &str, path: &str, body: &str) {
+    pub(super) async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
         assert!(
             matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
@@ -325,12 +332,12 @@ impl Fx {
         );
     }
     /// An object alice owns that bob may also write, with these members.
-    async fn seed(&self, path: &str, members: Value) {
+    pub(super) async fn seed(&self, path: &str, members: Value) {
         let mut m = members;
         m["$policy"] = serde_json::from_str(OPEN).unwrap();
         self.must_put(&self.alice, path, &m.to_string()).await;
     }
-    async fn seed_with_policy(&self, path: &str, members: Value, policy: &str) {
+    pub(super) async fn seed_with_policy(&self, path: &str, members: Value, policy: &str) {
         let mut m = members;
         m["$policy"] = serde_json::from_str(policy).unwrap();
         self.must_put(&self.alice, path, &m.to_string()).await;
@@ -340,14 +347,14 @@ impl Fx {
     fn seed_raw(&self, path: &str, members: Value) {
         self.seed_raw_policy(path, members, OPEN)
     }
-    fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
+    pub(super) fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
         let mut m: crate::store::Attrs =
             members.as_object().expect("object").iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         m.insert("$owner".into(), "alice".into());
         m.insert("$policy".into(), policy.into());
         self.st.store.put_attrs(path, &m).expect("raw seed");
     }
-    async fn get(&self, who: Option<&str>, path: &str) -> Resp {
+    pub(super) async fn get(&self, who: Option<&str>, path: &str) -> Resp {
         self.call("GET", path, who, None, "").await
     }
     /// The token that reads `path`: its owner's, since an object without a rule is read by no one else.
@@ -359,12 +366,12 @@ impl Fx {
             &self.alice
         }
     }
-    async fn members(&self, path: &str) -> Value {
+    pub(super) async fn members(&self, path: &str) -> Value {
         let r = self.get(Some(self.reader(path)), path).await;
         assert_eq!(r.status, StatusCode::OK, "GET {path}: {}", r.body);
         serde_json::from_str(&r.body).unwrap_or_else(|e| panic!("GET {path} is not JSON ({e}): {}", r.body))
     }
-    async fn prov(&self, path: &str) -> Value {
+    pub(super) async fn prov(&self, path: &str) -> Value {
         let r = self.get(Some(self.reader(path)), &format!("{path}?meta=provenance")).await;
         assert_eq!(r.status, StatusCode::OK, "provenance {path}: {}", r.body);
         serde_json::from_str(&r.body).expect("provenance json")
@@ -374,12 +381,12 @@ impl Fx {
         assert_eq!(r.status, StatusCode::OK, "GET {path}: {}", r.body);
         r.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from).expect("an ETag")
     }
-    fn stored(&self, path: &str) -> Option<crate::store::Attrs> {
+    pub(super) fn stored(&self, path: &str) -> Option<crate::store::Attrs> {
         self.st.store.get_attrs(path).ok().filter(|m| !m.is_empty())
     }
 
     /// Deploy bob's `onChange` and `onCreate` hooks, each counting its runs per object on `<root>/hits`.
-    async fn hooks(&self) {
+    pub(super) async fn hooks(&self) {
         let hits = self.p("hits");
         self.must_put(
             &self.alice,
@@ -401,7 +408,7 @@ impl Fx {
     }
 
     /// Change and create events, hook runs, the stamp and the ETag of `path`, whether or not it exists.
-    async fn trace(&self, path: &str) -> Trace {
+    pub(super) async fn trace(&self, path: &str) -> Trace {
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
         let count = |name: &str| {
             replay
@@ -426,7 +433,7 @@ impl Fx {
     }
 
     /// `bob` calls `path:run` with one refused write: the call itself answers the refusal.
-    async fn refused(&self, path: &str, ops: &str, status: StatusCode, code: &str) {
+    pub(super) async fn refused(&self, path: &str, ops: &str, status: StatusCode, code: &str) {
         let r = self.call("POST", &format!("{path}:run"), Some(&self.bob), Some("text/plain"), ops).await;
         let problem: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
         assert_eq!((r.status, problem["restact_code"].as_str()), (status, Some(code)), "{ops}: {}", r.body);
@@ -441,10 +448,10 @@ impl Fx {
     }
 
     /// Invoke `verb` on `path` as `who` with the script `ops`; the invocation itself must succeed.
-    fn run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Vec<String> {
+    pub(super) fn run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Vec<String> {
         self.try_run(who, verb, path, ops).unwrap_or_else(|e| panic!("invoke {path}:{verb} failed: {e:?}\nops:\n{ops}"))
     }
-    fn try_run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
+    pub(super) fn try_run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
         let out = self.exec.invoke(
             &format!("{path}:{verb}"),
             Some(Self::kind_of(verb)),
@@ -457,7 +464,7 @@ impl Fx {
     /// Invoke `ops` as `who` on `path`, parked inside the invocation at its `gate` line while `during`
     /// runs. The caller's script must contain `getat <gate> x`. Returns the invocation's result and the
     /// WARN events its commit logged.
-    async fn held<F, Fut>(
+    pub(super) async fn held<F, Fut>(
         &self,
         who: &str,
         path: &str,
@@ -472,7 +479,7 @@ impl Fx {
     }
 
     /// [`Self::held`] for the action `verb`.
-    async fn held_verb<F, Fut>(
+    pub(super) async fn held_verb<F, Fut>(
         &self,
         who: &str,
         verb: &str,
@@ -509,7 +516,7 @@ impl Fx {
         (res.map(|o| String::from_utf8_lossy(&o).lines().map(String::from).collect()), warns)
     }
 
-    fn gate_line(&self) -> String {
+    pub(super) fn gate_line(&self) -> String {
         format!("getat {} x", self.gate())
     }
 }
@@ -1966,7 +1973,7 @@ fn removing(name: &str) -> std::collections::BTreeSet<String> {
     std::iter::once(name.to_string()).collect()
 }
 
-/// The write core, called as the verb tier calls it (`verb_remove = true`).
+/// The write core, called as the verb tier calls it (`never_creates = true`).
 fn core_verb_remove(fx: &Fx, who: &str, path: &str, name: &str) -> Result<bool, InvokeError> {
     fx.exec.ctx().write_object_props_as(
         path,
@@ -2044,7 +2051,7 @@ async fn vr784_core_still_removes_an_ordinary_name_for_a_verb() {
     }
 }
 
-/// The data plane's `"$policy": null` (`verb_remove = false`) still removes the policy.
+/// The data plane's `"$policy": null` (`never_creates = false`) still removes the policy.
 async fn vr784_data_plane_policy_null_still_removes_the_policy() {
     for b in backends() {
         let n = b.name;

@@ -354,6 +354,9 @@ pub(crate) mod elevated_delete_tests;
 // The order of the steps of an object delete under strict binding.
 #[cfg(test)]
 pub(crate) mod delete_order_tests;
+// object.update-at / update-at-if: a write only to an object that exists, never a create.
+#[cfg(test)]
+pub(crate) mod object_update_tests;
 // ADR-0127: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;

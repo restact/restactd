@@ -115,6 +115,24 @@ fn the_x_restact_schema_lists_the_read_token() {
     assert!(toks.iter().any(|t| t == ACCESS), "control: {ACCESS} is listed");
 }
 
+/// `query-select` is listed wherever `query` is (ADR-0071), under each configuration that changes the advertised set.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_lists_the_query_select_token_beside_query() {
+    let cfgs = [
+        Cfg::default(),
+        Cfg { atomic: true, ..Cfg::default() },
+        Cfg { off: true, ..Cfg::default() },
+        Cfg { no_secret: true, ..Cfg::default() },
+        Cfg { mcp: true, ..Cfg::default() },
+    ];
+    for (i, cfg) in cfgs.into_iter().enumerate() {
+        let st = build(Arc::new(crate::store::MemStore::new()), cfg);
+        let f = crate::discovery::advertised_features(&st);
+        assert!(f.contains("verb-object-query"), "config {i}: control: {f:?}");
+        assert!(f.contains("verb-object-query-select"), "config {i}: the selecting token is missing: {f:?}");
+    }
+}
+
 /// Every token that implies another is advertised only with it, under each configuration that
 /// changes the advertised set (the Objects draft's read tier).
 #[tokio::test(flavor = "multi_thread")]
@@ -124,6 +142,7 @@ async fn every_implied_token_is_advertised_with_the_token_that_implies_it() {
         ("object-self-path", READ),
         ("object-binary", READ),
         ("verb-object-query", READ),
+        ("verb-object-query-select", "verb-object-query"),
         ("object-cas", ACCESS),
         ("object-remove", ACCESS),
         ("object-set-subject", ACCESS),

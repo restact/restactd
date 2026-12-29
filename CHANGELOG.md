@@ -255,6 +255,9 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 - Conformance checks that `query`, `shape` and `shape-at` read committed state while `get` and `get-at` see the call's own writes, and documentation of that read rule. Behaviour is unchanged.
 - `restact call`, `put` and `rm` with `--json` report the write scope: `writeScope` is the scope the server echoed, or `null`, and an echo that is missing or differs from the scope sent is a `write-scope-unconfirmed` entry in `warnings`, beside the line on stderr.
 - `restactd token mint` writes `iat`, the time it signed the token. Verification is unchanged: an HS256 token without `iat` stays valid.
+- A verb can write a property only if the object exists, with `update-at`, and also only if a property matches, with `update-at-if` (feature `object-update`). Neither creates an object, so a deleted record does not come back holding one property. JavaScript has `obj.updateAt` and `obj.updateAtIf`, Python `obj.update_at` and `obj.update_at_if`, and the Rust SDK `object::update_at` and `object::update_at_if`.
+- `query-select` is `query` returning only the properties a verb names, none for an empty list (feature `verb-object-query-select`): `obj.querySelect`, `obj.query_select` and `object::query_select`. It walks objects too large to read whole.
+- A JavaScript or Python verb that is already stored gets these functions only when it is deployed again, since it keeps the script runner it was deployed with.
 
 ### Fixed
 

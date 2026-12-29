@@ -1928,7 +1928,7 @@ fn props_options_decide_skip_or_fail() {
 }
 
 /// (check id, the route whose props it writes, whether alice owns that route). A `*` stands for the run's own id.
-const PROPS_WRITERS: [(&str, &str, bool); 20] = [
+const PROPS_WRITERS: [(&str, &str, bool); 21] = [
     ("OPT/DATAPROP-01", "dp-shared*/{id}:bump", false),
     ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
     ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
@@ -1944,6 +1944,7 @@ const PROPS_WRITERS: [(&str, &str, bool); 20] = [
     ("OPT/DATAPROP-NARROW-02", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-03", "cnarv/{id}:setter", true),
     ("AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "acgv/{id}:bump", true),
+    ("AUTHZ/UPDATE-COMPARE-ACL", "confupdacl*/{id}:swap", true),
     ("AUTHZ/OBJLIST-FILTER", "confvault/{id}:op", true),
     ("AUTHZ/OBJLIST-PREFIX", "confpvault/{id}:op", true),
     ("ACL/PROP-MATCHER", "confmail/{id}:op", true),
@@ -1951,8 +1952,10 @@ const PROPS_WRITERS: [(&str, &str, bool); 20] = [
     ("OBJ/SET-SUBJECT-PY", "ssub*p/{id}:claim", true),
 ];
 
-const PROPS_WRITER_FEATURES: [&str; 12] = [
+const PROPS_WRITER_FEATURES: [&str; 14] = [
     "data-properties",
+    "object-cas",
+    "object-update",
     "object-binding",
     "put-null-removes",
     "property-inheritance",

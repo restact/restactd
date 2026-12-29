@@ -156,7 +156,7 @@ The runner stores each property as text or JSON.
 | a number, boolean, array or object | `json` (via `JSON.stringify`) | the `JSON.parse`d value |
 | `undefined` or `null` | refused: `invalid-input` (`422`); use `obj.remove` | n/a |
 
-For `obj.setAtIf`, `expected` maps the same way, and `null` or `undefined` means "absent". Query rows carry the same typed `properties` and `orderValue`.
+For `obj.setAtIf` and `obj.updateAtIf`, `expected` maps the same way, and `null` or `undefined` means "absent". Query rows carry the same typed `properties` and `orderValue`.
 
 The `obj` object has these methods:
 
@@ -168,11 +168,13 @@ The `obj` object has these methods:
 | `obj.removeBytes()`, `obj.removeBytesAt(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
+| `obj.updateAt(path, name, value)`, `obj.updateAtIf(path, name, value, expected, compare)` | Write only if an object is stored at `path` (feature `object-update`), and for the second only if the property `compare` (default `name`) equals `expected`. Throws `not-found` for an absent object and `precondition-failed` for a differing value. See [Write only to an object that exists](object-data.md#write-only-to-an-object-that-exists). |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. At most the first 10,000 direct children in path order are examined, readable or not, so the bound counts children the caller cannot read. Use `obj.query` to see them all. |
 | `obj.setSubject(name)`, `obj.setSubjectAt(path, name)` | Store the caller's real subject in a property (a `set` of it, same checks; refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host). Returns nothing. Feature `object-set-subject`. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See [Store and query object data](object-data.md). |
+| `obj.querySelect(options)` | `obj.query` whose rows carry only `options.properties`, an array of names that is required and may be empty (feature `verb-object-query-select`). |
 
 A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes, sent with the type the deployment declares in `produces` (set `application/octet-stream` or the real type, since a script verb otherwise defaults to `application/json`):
 
@@ -186,13 +188,13 @@ function invoke(input) {
 ### What a read sees after a write
 
 `obj.get` and `obj.getAt` see writes from the current call. `obj.query`,
-`obj.shape` and `obj.shapeAt` see only committed data. Until a write commits,
+`obj.querySelect`, `obj.shape` and `obj.shapeAt` see only committed data. Until a write commits,
 a query still filters and sorts on the old value. New objects don’t appear
 yet, and objects marked for deletion still do. This keeps page order and
 cursors independent of pending writes. Use `get` to read back a pending change.
 
 On the bound object, the host holds `set`, `remove`, `delete` and `removeBytes`
-until the call succeeds. On another object, `setAt`, `removeAt`, `deleteAt` and
+until the call succeeds. On another object, `setAt`, `updateAt`, `removeAt`, `deleteAt` and
 `removeBytesAt` normally commit immediately, so a later `query` can see them.
 With `atomic-invocation` or an HTTP verb, the host holds those writes too.
 
@@ -280,7 +282,7 @@ a verb runs as the caller and when it runs as the owner.
 
 ## Call another verb
 
-`compose(verb, input)` runs another verb and returns its output as a string. Declare every verb you intend to call with `calls=` at deploy time:
+`compose(verb, input)` runs another verb and returns its output as a string. `composeLimited` does the same [within a limit you set for that call](composition.md#limit-one-call). Declare every verb you intend to call with `calls=` at deploy time:
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
@@ -360,7 +362,7 @@ function invoke(input) {
 |---|---|
 | Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `Atomics` (`Atomics.wait` throws `TypeError`, since a call cannot block, and there is no `Atomics.waitAsync`), `Uint8Array.fromBase64`, `toBase64`, `fromHex` and `toHex`, iterator helpers, `atob`/`btoa`, `encodeURIComponent`, `performance.now`, `DOMException` | `fetch`, `XMLHttpRequest`, `WebSocket`, sockets, a filesystem, `Request`, `Response`, `FormData`, `Worker`, `WebAssembly` |
 | `TextEncoder`, `TextDecoder`, `crypto`, `structuredClone`, `URL`, `URLSearchParams`, `self`, `navigator.userAgent` and `reportError`, with the limits [below](#web-platform-globals) | `setTimeout`, `setInterval`, `setImmediate`, `require`, ES `import`, `Buffer`, `process`, `Intl`, `Temporal`, streams, `localStorage`, `indexedDB`; the rest are [listed below](#left-out-on-purpose) with a reason each |
-| `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `apiRoot`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb is deployed with `event=allow` and the topic's [publish list](../http-api.md#who-may-publish-to-a-topic) admits it), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | Other `console` methods (`table`, `group`, `time`, `assert`, `trace` and the rest) |
+| `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `apiRoot`, `compose`, `composeLimited`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb is deployed with `event=allow` and the topic's [publish list](../http-api.md#who-may-publish-to-a-topic) admits it), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | Other `console` methods (`table`, `group`, `time`, `assert`, `trace` and the rest) |
 | Promises: an `async` entry point, `.then`, `await` and `queueMicrotask` | Waiting on anything outside the call: a promise that never settles ends the call `422` `script-error` |
 
 ### Web platform globals
@@ -418,7 +420,7 @@ Source is parsed on every invocation, out of the run fuel, so keep hot scripts s
 
 ## Editor completion and type checks
 
-The runner installs `obj`, `caller`, `log`, `apiRoot`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. A release carries it too: `share/restactd/types/js/restact.d.ts` in the `restactd` archives (and at `/usr/local/share/restactd/types/js/` in the images), `share/restact/types/js/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
+The runner installs `obj`, `caller`, `log`, `apiRoot`, `compose`, `composeLimited`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. A release carries it too: `share/restactd/types/js/restact.d.ts` in the `restactd` archives (and at `/usr/local/share/restactd/types/js/` in the images), `share/restact/types/js/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
 
 The file declares what the runner exposes through the host. [`sdk/js/restact-web.d.ts`](../../sdk/js/restact-web.d.ts) declares the web globals above, plus `atob`, `btoa`, `performance` and `DOMException`, and is added the same way. `queueMicrotask` exists in the engine too and its callbacks run inside the call.
 

@@ -481,6 +481,8 @@ cas_and_self_path_matrix() {
     code "[$p] PUT hk/z1 (fires onCreate)" 201 -X PUT -H "$JA" --data '{"v":"1"}' "$B/act/hk/z1"
     body "[$p] the hook saw hk/z1" '"saw":"hk/z1"' "$B/act/hookwitness"
   fi
+
+  update_matrix "$p"
 }
 
 # ---- Group 2: Atomic-invocation on open host (ADR-0046) -----------------------------------------
@@ -540,6 +542,138 @@ atomic_open_matrix() {
   code "[$p] the refused @x created no object (404)" 404 "$B/act/o/2"
 
   composed_commit_matrix "$p"
+  update_atomic_matrix "$p"
+}
+
+# ---- Writes that never create (feature object-update): obj.updateAt/updateAtIf, obj.update_at/update_at_if ------
+# The verbs hand every argument through as given, so a cell fails when one is dropped or swapped. A JS `expected` or
+# `compare` member that is absent reaches the call as undefined, one that is null as null.
+UPD_JS='function invoke(i){ var o=JSON.parse(i);
+  try { if(o.op==="at") obj.updateAt(o.path,o.name,o.value); else obj.updateAtIf(o.path,o.name,o.value,o.expected,o.compare); return "ok"; }
+  catch(e){ return String((e&&e.message)||e); } }'
+# "pos" passes update_at_if positionally, "kw" by keyword, and "omit" leaves out what the input leaves out.
+UPD_PY='import json
+def invoke(i):
+    o = json.loads(i)
+    p = o["path"]
+    n = o["name"]
+    try:
+        if o["op"] == "at":
+            obj.update_at(p, n, o.get("value"))
+        elif o["op"] == "kw":
+            obj.update_at_if(compare=o.get("compare"), expected=o.get("expected"), value=o.get("value"), name=n, path=p)
+        elif "compare" in o:
+            obj.update_at_if(p, n, o.get("value"), o.get("expected"), o["compare"])
+        elif "expected" in o:
+            obj.update_at_if(p, n, o.get("value"), o["expected"])
+        else:
+            obj.update_at_if(p, n, o.get("value"))
+        return "ok"
+    except Exception as e:
+        return str(e)'
+
+# upd_deploy LABEL LANG: deploys upd<LANG>:run, the js or py form of the verb above.
+upd_deploy() {
+  local p="$1" lang="$2" t=text/javascript src="$UPD_JS"
+  [ "$lang" = py ] && { t=text/x-python; src="$UPD_PY"; }
+  code "[$p] deploy upd$lang:run" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=upd$lang:run&kind=action&lang=$t&$WALL"
+}
+# upd LANG OP PATH NAME [MEMBERS]: one call; MEMBERS is further JSON members, each starting with a comma.
+upd() { curl -gs -X POST --data "{\"op\":\"$2\",\"path\":\"$3\",\"name\":\"$4\"${5:-}}" "$B/act/upd$1:run"; }
+# upd_is DESC WANT LANG OP PATH NAME [MEMBERS]: "ok" exactly, or an error whose text holds WANT.
+upd_is() {
+  local d="$1" w="$2" g; shift 2
+  g="$(upd "$@")"
+  if [ "$w" = ok ]; then same_val "$d" ok "$g"; else want_sub "$d" "$w" "$g"; fi
+}
+
+update_cells() {
+  local p="$1" lang="$2" r="upd/$2/rec" gone="upd/$2/gone" op kind json
+  upd_deploy "$p" "$lang"
+  code "[$p] $lang: seed the record" 201 -X PUT -H "$JA" --data '{"k":"old","owner":"ann"}' "$B/act/$r"
+
+  upd_is "[$p] $lang update-at writes an existing object" ok "$lang" at "$r" k ',"value":"new"'
+  body "[$p] $lang update-at stored the value under the name" '"k":"new"' "$B/act/$r"
+  body "[$p] $lang update-at kept the other property" '"owner":"ann"' "$B/act/$r"
+  for kind in 'str:"5"' 'int:5' 'float:2.5' 'bool:true' 'list:[1,2]' 'dict:{"a":[1]}'; do
+    json="${kind#*:}"; kind="${kind%%:*}"
+    upd_is "[$p] $lang update-at takes a $kind" ok "$lang" at "$r" "v_$kind" ",\"value\":$json"
+    body "[$p] $lang update-at stored the $kind as sent" "\"v_$kind\":$json" "$B/act/$r"
+  done
+  upd_is "[$p] $lang update-at of an absent object is not-found" not-found "$lang" at "$gone" k ',"value":"x"'
+  upd_is "[$p] $lang update-at with a null value is invalid-input" invalid-input "$lang" at "$r" k ',"value":null'
+  upd_is "[$p] $lang update-at with no value is invalid-input" invalid-input "$lang" at "$r" k
+  body "[$p] $lang a refused value left the property" '"k":"new"' "$B/act/$r"
+  code "[$p] $lang: seed a read-only object" 201 -X PUT -H "$JA" --data '{"k":"old","$policy":{"read":["public"],"write":["sub:nobody"]}}' "$B/act/upd/$lang/ro"
+  upd_is "[$p] $lang update-at without write access is forbidden" forbidden "$lang" at "upd/$lang/ro" k ',"value":"x"'
+  code "[$p] $lang: seed a hidden object" 201 -X PUT -H "$JA" --data '{"k":"old","$policy":{"read":["sub:nobody"],"write":["sub:nobody"]}}' "$B/act/upd/$lang/hidden"
+  code "[$p] $lang: control, the hidden object cannot be read" 404 "$B/act/upd/$lang/hidden"
+  upd_is "[$p] $lang update-at of an object it may not read is not-found" not-found "$lang" at "upd/$lang/hidden" k ',"value":"x"'
+
+  upd_is "[$p] $lang update-at-if writes on a match" ok "$lang" if "$r" k ',"value":"v2","expected":"new"'
+  body "[$p] $lang the matched write is stored" '"k":"v2"' "$B/act/$r"
+  upd_is "[$p] $lang update-at-if with a stale expected is precondition-failed" precondition-failed "$lang" if "$r" k ',"value":"v3","expected":"new"'
+  body "[$p] $lang the refused write left the value" '"k":"v2"' "$B/act/$r"
+  upd_is "[$p] $lang update-at-if matches an int" ok "$lang" if "$r" v_int ',"value":6,"expected":5'
+  upd_is "[$p] $lang update-at-if: the string 6 is not the int 6" precondition-failed "$lang" if "$r" v_int ',"value":7,"expected":"6"'
+  upd_is "[$p] $lang update-at-if matches a dict" ok "$lang" if "$r" v_dict ',"value":{"b":2},"expected":{"a":[1]}'
+  body "[$p] $lang the dict swap is stored" '"v_dict":{"b":2}' "$B/act/$r"
+  upd_is "[$p] $lang update-at-if with expected not given sets a new property" ok "$lang" if "$r" first ',"value":"a1"'
+  upd_is "[$p] $lang ...once" precondition-failed "$lang" if "$r" first ',"value":"a2"'
+  upd_is "[$p] $lang update-at-if with a null expected sets a new property" ok "$lang" if "$r" second ',"value":"b1","expected":null'
+  upd_is "[$p] $lang ...once" precondition-failed "$lang" if "$r" second ',"value":"b2","expected":null'
+  body "[$p] $lang each new property holds its first value" '"first":"a1"' "$B/act/$r"
+  body "[$p] $lang ...both of them" '"second":"b1"' "$B/act/$r"
+  for op in at if; do
+    upd_is "[$p] $lang update-$op on an absent object is not-found" not-found "$lang" "$op" "$gone" k ',"value":"x"'
+  done
+  upd_is "[$p] $lang update-at-if with an expected on an absent object is not-found" not-found "$lang" if "$gone" k ',"value":"x","expected":"old"'
+  code "[$p] $lang nothing was created" 404 "$B/act/$gone"
+  upd_is "[$p] $lang update-at-if compares the property that compare names" ok "$lang" if "$r" k ',"value":"by-owner","expected":"ann","compare":"owner"'
+  body "[$p] $lang it wrote the name, not the compared property" '"k":"by-owner"' "$B/act/$r"
+  body "[$p] $lang the compared property stands" '"owner":"ann"' "$B/act/$r"
+  upd_is "[$p] $lang a differing compared property is precondition-failed" precondition-failed "$lang" if "$r" k ',"value":"x","expected":"bob","compare":"owner"'
+  upd_is "[$p] $lang a null compare tests the written property" ok "$lang" if "$r" k ',"value":"v4","expected":"by-owner","compare":null'
+  upd_is "[$p] $lang update-at-if with a null value is invalid-input" invalid-input "$lang" if "$r" k ',"value":null,"expected":"v4"'
+  body "[$p] $lang the property is as last written" '"k":"v4"' "$B/act/$r"
+  if [ "$lang" = py ]; then
+    upd_is "[$p] py update_at_if takes every argument by keyword" ok py kw "$r" k ',"value":"kw","expected":"ann","compare":"owner"'
+    body "[$p] py the keyword call wrote the name" '"k":"kw"' "$B/act/$r"
+    upd_is "[$p] py a stale keyword call is precondition-failed" precondition-failed py kw "$r" k ',"value":"x","expected":"nope"'
+  fi
+}
+
+update_matrix() {
+  local p="$1"
+  say "[$p] writes that never create (feature object-update)"
+  body "[$p] discovery advertises object-update" '"object-update"' "$B/.well-known/restact"
+  need_js "[$p] update-at from JS" && update_cells "$p" js
+  if [ "$HAVE_PY" = 1 ]; then update_cells "$p" py; else skip "[$p] update_at from Python: runner not built"; fi
+}
+
+# Under atomic-invocation update-at is held with the frame and update-at-if is refused, as set-at-if is.
+UPD_HELD='function invoke(i){ obj.updateAt("upd/held","k","new"); if(String(i)==="boom") throw new Error("abort"); return "ok"; }'
+update_atomic_matrix() {
+  local p="$1" c
+  say "[$p] update-at under atomic-invocation"
+  body "[$p] discovery advertises object-update at this level" '"object-update"' "$B/.well-known/restact"
+  code "[$p] seed upd/held" 201 -X PUT -H "$JA" --data '{"k":"old"}' "$B/act/upd/held"
+  code "[$p] deploy upd:held" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$UPD_HELD" "$B/act/modules?verb=upd:held&kind=action&lang=text/javascript&$WALL"
+  c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary boom "$B/act/upd:held")"
+  [ "$c" != 200 ] && ok "[$p] the trapping call fails (HTTP $c)" || bad "[$p] the trapping call returned 200"
+  body "[$p] its held update-at is discarded" '"k":"old"' "$B/act/upd/held"
+  code "[$p] the call that returns commits" 200 -X POST --data-binary go "$B/act/upd:held"
+  body "[$p] its update-at is stored" '"k":"new"' "$B/act/upd/held"
+  upd_deploy "$p" js
+  upd_is "[$p] js update-at of an absent object is not-found at the call" not-found js at upd/absent k ',"value":"x"'
+  upd_is "[$p] js update-at-if is unsupported-consistency" unsupported-consistency js if upd/held k ',"value":"x","expected":"new"'
+  body "[$p] and wrote nothing" '"k":"new"' "$B/act/upd/held"
+  code "[$p] nothing was created" 404 "$B/act/upd/absent"
+  if [ "$HAVE_PY" = 1 ]; then
+    upd_deploy "$p" py
+    upd_is "[$p] py update_at_if is unsupported-consistency" unsupported-consistency py if upd/held k ',"value":"x","expected":"new"'
+    body "[$p] and py wrote nothing" '"k":"new"' "$B/act/upd/held"
+  else skip "[$p] update_at_if from Python: runner not built"; fi
 }
 
 # ---- A write refused under a declared `acl` or `final` ends the verb's frame --------------------

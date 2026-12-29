@@ -66,6 +66,8 @@ package rest-act:plugin@0.1.0 {
 
     set-at-if: func(path: string, name: string, value: property-value, expected: option<property-value>) -> result<_, invocation-error>;
 
+    delete-at: func(path: string) -> result<_, invocation-error>;
+
     set-subject: func(name: string) -> result<_, invocation-error>;
 
     set-subject-at: func(path: string, name: string) -> result<_, invocation-error>;
@@ -81,6 +83,8 @@ package rest-act:plugin@0.1.0 {
     set-bytes: func(content-type: string, data: list<u8>) -> result<_, invocation-error>;
 
     set-bytes-at: func(path: string, content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
+    remove-bytes-at: func(path: string) -> result<_, invocation-error>;
 
     query: func(prefix: string, order-by: option<string>, descending: bool, predicate: option<tuple<string, string>>, limit: u32, cursor: option<query-cursor>) -> query-page;
   }

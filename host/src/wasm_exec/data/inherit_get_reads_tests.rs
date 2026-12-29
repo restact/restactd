@@ -183,7 +183,8 @@ fn bound_get_case(r: &Rig, leaf: &str) {
 /// The `set-at-if` compare: `get-at`'s answer for this caller, plus whether the caller may read `p` at all.
 fn write_check_case(r: &Rig, leaf: &str) {
     let current = r.exec.ctx.store.get_attrs(leaf).expect("record");
-    let pre = WritePrecondition::Cas { name: "p".to_string(), expected: Some(serde_json::Value::from("guess")) };
+    let expected = Some(serde_json::Value::from("guess"));
+    let pre = WritePrecondition::Cas { compare: "p".to_string(), expected, called: "set-at-if" };
     let got = r.exec.ctx.check_write_precondition(leaf, &bob(), &current, &pre);
     assert!(matches!(got, Err(InvokeError::PreconditionFailed(_))), "the compare fails, got {got:?}");
 }
