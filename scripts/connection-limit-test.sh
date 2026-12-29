@@ -684,12 +684,12 @@ def cell_G(port, pid, pause, path):
 
 def cell_J(port, pid):
     """A respond-async action that is still running at the signal: the host exits once it ends."""
-    body = b"multi\ncall drainburn:run burn 300000000\nset async done"
+    # More than a second of work on a fast machine, and well under the verb's 8 s on a slow one.
+    body = b"multi\ncall drainburn:run burn 4000000000\nset async done"
     st, hd, _ = request(port, "POST", "/act/drainfx/2:probe", body, "Prefer: respond-async\r\n")
     # The id is case-sensitive, so it is read from the head as sent.
     loc = [l.split(":", 1)[1].strip() for l in response.raw_head.split("\r\n") if l.lower().startswith("location:")]
     if not (st.startswith("http/1.1 202") and loc): bad(f"J the asynchronous start failed: {st}"); return
-    time.sleep(0.2)
     st, _, op = request(port, "GET", loc[0])
     if b'"done":false' not in op: bad(f"J the operation was not running at the signal ({st}), so the cell proves nothing"); return
     print(f"OPERATION {loc[0]}", flush=True)
