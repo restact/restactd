@@ -120,6 +120,24 @@ fn a_capability_look_alike_is_refused_as_an_unknown_interface() {
     assert!(wrong.is_empty(), "wanted disallowed-import naming the import:\n{}", wrong.join("\n"));
 }
 
+/// A contract function whose feature token this host does not advertise is refused at upload by its name, although
+/// the linker provides it for the script runners.
+#[test]
+fn a_function_behind_an_unadvertised_token_is_refused_by_name() {
+    for (interface, function) in
+        [("object", "update-at"), ("object", "update-at-if"), ("object", "query-select"), ("compose", "invoke-limited")]
+    {
+        let name = format!("rest-act:plugin/{interface}@0.1.0");
+        let import = format!(r#"(import "{name}" (instance (export "{function}" (func))))"#);
+        let bytes = crate::tests::link_at_deploy_tests::verb_component(&import);
+        match exec(&["composition"]).prepare_deploy("o:v", &bytes, true, &opts(None)) {
+            Err(DeployError::DisallowedImport(i)) => assert_eq!(i, format!("{name} (function '{function}')")),
+            Err(other) => panic!("{function}: wanted disallowed-import, got {other:?}"),
+            Ok(_) => panic!("{function}: granted without its token"),
+        }
+    }
+}
+
 #[test]
 fn a_component_importing_the_http_interfaces_needs_the_declaration() {
     let e = exec(&[TOKEN_HANDLERS, "composition"]);

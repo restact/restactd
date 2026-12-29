@@ -149,6 +149,7 @@ wasmtime::component::bindgen!({
     // a fault traps the guest through a typed host error rather than reading as "no value".
     imports: {
         "rest-act:plugin/object.query": trappable,
+        "rest-act:plugin/object.query-select": trappable,
         "rest-act:plugin/object.get-bytes": trappable,
         "rest-act:plugin/object.get-bytes-at": trappable,
         // restact#1011: the same for the JSON reads that touch a record other than the
@@ -162,6 +163,8 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.set": trappable,
         "rest-act:plugin/object.set-at": trappable,
         "rest-act:plugin/object.set-at-if": trappable,
+        "rest-act:plugin/object.update-at": trappable,
+        "rest-act:plugin/object.update-at-if": trappable,
         "rest-act:plugin/object.set-bytes": trappable,
         "rest-act:plugin/object.set-bytes-at": trappable,
         "rest-act:plugin/object.set-subject": trappable,
@@ -5503,6 +5506,27 @@ impl rest_act::plugin::object::Host for HostState {
         trap_on_probe_timeout(r)
     }
 
+    // Not advertised, and refused at upload (`deploy.rs`, `UNSUPPORTED_FUNCTIONS`); a script runner still imports it.
+    fn update_at(
+        &mut self,
+        _path: String,
+        _name: String,
+        _value: PropertyValue,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        Ok(Err(unsupported_function("object.update-at")))
+    }
+
+    fn update_at_if(
+        &mut self,
+        _path: String,
+        _name: String,
+        _value: PropertyValue,
+        _expected: Option<PropertyValue>,
+        _compare: Option<String>,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        Ok(Err(unsupported_function("object.update-at-if")))
+    }
+
     fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
         self.open_after_refusal()?;
         // D1 step 1: the `object` grant.
@@ -5786,6 +5810,21 @@ impl rest_act::plugin::object::Host for HostState {
         let path = strip_leading_slash(path);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout(self.remove_bytes_value(Some(path)))
+    }
+
+    fn query_select(
+        &mut self,
+        _prefix: String,
+        _order_by: Option<String>,
+        _descending: bool,
+        _predicate: Option<(String, String)>,
+        _limit: u32,
+        _cursor: Option<rest_act::plugin::object::QueryCursor>,
+        _properties: Vec<String>,
+    ) -> wasmtime::Result<rest_act::plugin::object::QueryPage> {
+        // The page has no error variant, so the refusal ends the invocation, as a refused `query` does.
+        let InvocationError { code, message } = unsupported_function("object.query-select");
+        Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Refused { code, detail: message })))
     }
 
     fn query(
@@ -6570,6 +6609,11 @@ fn ie(code: &str, mut message: String) -> InvocationError {
     InvocationError { code: code.to_string(), message }
 }
 
+/// The answer of a contract function this host links and does not provide.
+fn unsupported_function(name: &str) -> InvocationError {
+    ie("unsupported-feature", format!("this host does not support {name}"))
+}
+
 /// The guest-visible form of a refused object write. A not-found here is the target object
 /// (absent, or hidden from a caller who may not read it), never a sub-verb.
 fn object_write_error_to_ie(e: InvokeError) -> InvocationError {
@@ -6810,6 +6854,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     rest_act::plugin::request::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     rest_act::plugin::response::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     linker.instance("rest-act:plugin/compose@0.1.0")?.func_wrap("invoke", compose_invoke_trampoline)?;
+    linker.instance("rest-act:plugin/compose@0.1.0")?.func_wrap("invoke-limited", compose_invoke_limited_trampoline)?;
     Ok(linker)
 }
 
@@ -6860,6 +6905,14 @@ fn compose_invoke_trampoline(
         timed_child_call(caller.data_mut(), verb, input)
     };
     trap_on_own_wall_refusal(&caller.data().wall, out).map(|o| (o,))
+}
+
+/// Manual host wrapper for `compose.invoke-limited`.
+fn compose_invoke_limited_trampoline(
+    _caller: wasmtime::StoreContextMut<'_, HostState>,
+    (_verb, _input, _limits): (String, Vec<u8>, rest_act::plugin::compose::CallLimits),
+) -> wasmtime::Result<(std::result::Result<Vec<u8>, InvocationError>,)> {
+    Ok((Err(unsupported_function("compose.invoke-limited")),))
 }
 
 /// One compose call, timed so the calling frame's own run time leaves it out.
