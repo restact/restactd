@@ -410,6 +410,115 @@ fn an_unselected_oversized_value_does_not_end_a_page() {
     }
 }
 
+/// The page limit of `page_limit_tests`, for an array or object order value that is not selected: it is measured
+/// before the row drops it.
+#[test]
+fn an_unselected_array_or_object_order_value_counts_toward_the_page_end() {
+    let object = (0..200).map(|i| (format!("m{i:03}"), json!([]))).collect::<serde_json::Map<_, _>>();
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        for value in [Value::Array(vec![json!([]); 1024]), Value::Object(object.clone())] {
+            for (column, read) in [("plain", Subject::Public), ("placed", Subject::Owner)] {
+                let r = root('a');
+                declare(&exec, &r, "k", read, false, None);
+                for i in 0..8 {
+                    let mut a = Attrs::new();
+                    a.insert("$owner".into(), json!("bob"));
+                    a.insert("k".into(), value.clone());
+                    a.insert("v".into(), json!("x"));
+                    exec.ctx.store.put_attrs(&format!("{r}/r{i:02}"), &a).expect("seed");
+                }
+                let v = sel(&["v"]);
+                let prefix = format!("{r}/");
+                let first = exec
+                    .ctx
+                    .verb_query_select(&prefix, Some("k"), false, None, 1, None, &who("bob"), None, WIDE, &v)
+                    .expect("page")
+                    .0;
+                let map: serde_json::Map<String, Value> =
+                    first[0].readable.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                assert_eq!(map.keys().collect::<Vec<_>>(), ["v"], "control: the order value is not carried");
+                let order: Value = serde_json::from_str(&first[0].order_value).expect("a JSON order value");
+                let weight = crate::strict_json::parsed_size(&Value::Object(map))
+                    + first[0].path.len()
+                    + crate::strict_json::parsed_size(&order);
+                for descending in [false, true] {
+                    let at = format!("{} {column} desc={descending} object={}", b.name, value.is_object());
+                    // Exactly two rows fit; without the order value's weight all eight would.
+                    let ask = Ask { order: Some("k"), descending, page_bytes: 2 * weight, ..ASK };
+                    assert_eq!(sizes(&walk(&exec, &r, ask, Some(&v))), [2; 4], "{at}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_predicate_on_an_unreadable_name_matches_no_row() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let r = root('p');
+        declare(&exec, &r, "sec", Subject::Owner, false, None);
+        put(&exec, &format!("{r}/x"), "alice", &[("v", "1"), ("sec", "s3")]);
+        for names in [sel(&["sec", "v"]), sel(&["v"])] {
+            let ask = Ask { predicate: Some(("sec", "s3")), limit: 1, ..ASK };
+            let (rows, next) = page(&exec, &r, ask, Some(&names), None);
+            assert_eq!((rows, next), (Vec::new(), None), "{} {names:?}", b.name);
+            let (rows, _) = page(&exec, &r, Ask { who: "alice", ..ask }, Some(&names), None);
+            assert_eq!(rows.len(), 1, "{} {names:?}: control: the owner's predicate matches", b.name);
+        }
+    }
+}
+
+/// A placed column over rows of two owners: `bob` sees the order value of his own only.
+#[test]
+fn readable_and_hidden_order_values_page_as_in_query() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let r = root('m');
+        declare(&exec, &r, "k", Subject::Owner, false, None);
+        for i in 0..9 {
+            let owner = if i % 3 == 0 { "alice" } else { "bob" };
+            put(&exec, &format!("{r}/r{i:02}"), owner, &[("k", &format!("{}", (i * 4) % 9)), ("v", "1")]);
+        }
+        for descending in [false, true] {
+            let ask = Ask { order: Some("k"), descending, limit: 2, ..ASK };
+            let whole = walk(&exec, &r, ask, None);
+            let hidden = flat(&whole).iter().filter(|o| o.order_value.is_empty()).count();
+            assert_eq!((hidden, flat(&whole).len()), (3, 9), "{} desc={descending}: control", b.name);
+            let names = sel(&["v"]);
+            let want: Vec<Vec<Row>> =
+                whole.iter().map(|p| p.iter().map(|o| only(o.clone(), &names)).collect()).collect();
+            assert_eq!(walk(&exec, &r, ask, Some(&names)), want, "{} desc={descending}", b.name);
+        }
+    }
+}
+
+#[test]
+fn one_name_as_filter_and_order_is_carried_only_when_selected() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        for (column, read) in [("plain", Subject::Public), ("placed", Subject::Owner)] {
+            let r = root('f');
+            declare(&exec, &r, "k", read, false, None);
+            for i in 0..9 {
+                put(&exec, &format!("{r}/r{i:02}"), "bob", &[("k", &format!("{}", i % 3)), ("v", "1")]);
+            }
+            for descending in [false, true] {
+                let ask = Ask { order: Some("k"), descending, predicate: Some(("k", "1")), limit: 2, ..ASK };
+                let whole = walk(&exec, &r, ask, None);
+                assert_eq!((whole.len(), flat(&whole).len()), (2, 3), "{} {column}: control", b.name);
+                for names in [sel(&["v"]), sel(&["k", "v"])] {
+                    let at = format!("{} {column} desc={descending} {names:?}", b.name);
+                    let want: Vec<Vec<Row>> =
+                        whole.iter().map(|p| p.iter().map(|o| only(o.clone(), &names)).collect()).collect();
+                    assert_eq!(walk(&exec, &r, ask, Some(&names)), want, "{at}");
+                }
+            }
+        }
+    }
+}
+
 // ---- the binding ----
 
 fn select(
@@ -456,6 +565,26 @@ fn the_binding_returns_the_selected_names_and_resumes_under_another_selection() 
     let second = select(&mut st, &prefix, Some(cursor), vec!["v".into()]).expect("page");
     assert_eq!(carried(&second), paths(&[2], "v"));
     assert!(second.cursor.is_none());
+}
+
+#[test]
+fn the_binding_leaves_a_reserved_name_out() {
+    let exec = executor(Arc::new(crate::store::MemStore::new()));
+    let r = root('z');
+    put(&exec, &format!("{r}/x"), "bob", &[("$create_time", "2000-01-01T00:00:00Z"), ("v", "1")]);
+    let mut st = frame(&exec, "bob");
+    let prefix = format!("{r}/");
+    let row = |names: &[&str]| vec![(format!("{prefix}x"), names.iter().map(|n| n.to_string()).collect::<Vec<_>>())];
+    let whole = st.query(prefix.clone(), None, false, None, 2, None).expect("control");
+    assert_eq!(carried(&whole), row(&["$create_time", "v"]), "control: `query` returns it");
+    let names = vec!["$create_time".to_string(), "v".to_string()];
+    let got = select(&mut st, &prefix, None, names).expect("page");
+    assert_eq!(carried(&got), row(&["v"]));
+    // A predicate on the reserved name still finds the row and leaves the value out.
+    let predicate = Some(("$create_time".to_string(), "2000-01-01T00:00:00Z".to_string()));
+    let names = vec!["$create_time".to_string(), "v".to_string()];
+    let got = st.query_select(prefix.clone(), None, false, predicate, 2, None, names).expect("page");
+    assert_eq!(carried(&got), row(&["v"]));
 }
 
 #[test]
