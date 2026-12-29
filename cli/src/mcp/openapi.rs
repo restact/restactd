@@ -262,9 +262,10 @@ fn definition_at_root(resolved: Value) -> Value {
         return resolved;
     }
     while let Some(reference) = target.get("$ref").and_then(Value::as_str) {
-        let (Some(members), Some(pointer)) = (target.as_object(), reference.strip_prefix('#')) else { return resolved };
-        let Some(definition) = resolved.pointer(pointer) else { return resolved };
-        let Some(component) = component_of(reference) else { return resolved };
+        let (Some(members), Some((pointer, component))) = (target.as_object(), definition_named_by(reference)) else {
+            return resolved;
+        };
+        let Some(definition) = resolved.pointer(&pointer) else { return resolved };
         if !followed.insert(reference)
             || !admits_object(definition)
             || members.keys().any(|key| !ALLOWED_BESIDE.contains(&key.as_str()) && !key.starts_with("x-"))
@@ -317,12 +318,13 @@ fn admits_object(schema: &Value) -> bool {
     })
 }
 
-/// The `$defs` member that a `$ref` points at or into. A declared schema may percent-encode its
-/// reference, so the name is decoded as a URI fragment and then as a JSON Pointer token.
-fn component_of(reference: &str) -> Option<String> {
-    let decoded = restact::cmdargs::percent_decode(reference).unwrap_or_else(|| reference.to_string());
-    let token = decoded.strip_prefix("#/$defs/")?.split('/').next()?;
-    Some(token.replace("~1", "/").replace("~0", "~"))
+/// The JSON Pointer of a `$ref` into `$defs`, and the name of the member it points at or into. The
+/// fragment is percent-decoded once, for both: read raw, `a%20b` could find another definition than the host does.
+fn definition_named_by(reference: &str) -> Option<(String, String)> {
+    let pointer = restact::cmdargs::percent_decode(reference.strip_prefix('#')?)?;
+    let token = pointer.strip_prefix("/$defs/")?.split('/').next()?;
+    let name = token.replace("~1", "/").replace("~0", "~");
+    Some((pointer, name))
 }
 
 /// Whether a `$ref` anywhere in `node` points at the root itself.
@@ -353,7 +355,10 @@ fn holds_identifier(node: &Value) -> bool {
 fn refers_to(node: &Value, component: &str) -> bool {
     match node {
         Value::Object(map) => {
-            map.get("$ref").and_then(Value::as_str).and_then(component_of).is_some_and(|name| name == component)
+            map.get("$ref")
+                .and_then(Value::as_str)
+                .and_then(definition_named_by)
+                .is_some_and(|(_, name)| name == component)
                 || map.values().any(|value| refers_to(value, component))
         }
         Value::Array(items) => items.iter().any(|item| refers_to(item, component)),

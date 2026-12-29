@@ -674,8 +674,8 @@ fn path_param_collision_message(route: &str) -> String {
 fn root_ref_kept_message(route: &str) -> String {
     let route = restact::output::sanitize_line(route);
     format!(
-        "restact mcp: route '{route}''s declared input schema has a root $ref that cannot be replaced by its \
-         definition without a change of meaning, so it stays; if that definition allows no other properties, no \
+        "restact mcp: route '{route}''s declared input schema has a root $ref that the bridge does not replace \
+         by its definition, because that could change what the schema accepts; if that definition allows no other properties, no \
          arguments satisfy the tool's schema, because the bridge adds its own at the root"
     )
 }
@@ -808,8 +808,14 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             }
             input_schema = merge_path_param_into_schema(&input_schema, route);
         }
+        let behind_ref = input_schema
+            .contains_key("$ref")
+            .then(|| super::openapi::declared_definition_at_root(&input_schema))
+            .flatten();
         let declares_query = !wrapped_input
-            && input_schema
+            && behind_ref
+                .as_ref()
+                .unwrap_or(&input_schema)
                 .get("properties")
                 .and_then(Value::as_object)
                 .is_some_and(|p| p.contains_key(QUERY_ARG_NAME));
@@ -4652,6 +4658,40 @@ mod tests {
             "{with_query}"
         );
         assert_eq!(input(&[]), by_ref);
+    }
+
+    #[test]
+    fn an_encoded_root_ref_leads_to_the_definition_the_host_resolves() {
+        let inline = declared_on_template(&rename_definition());
+        for (reference, name) in
+            [("#/$defs/My%20Type", "My Type"), ("#/$defs/a~1b", "a/b"), ("#/$defs/a%7E1b", "a/b"), ("#/%24defs/T", "T")]
+        {
+            let mut schema = json!({"type": "object", "$ref": reference, "$defs": {name: rename_definition()}});
+            let got = declared_on_template(&schema);
+            assert_eq!(got["properties"], inline["properties"], "{reference}");
+            assert_eq!(got["additionalProperties"], json!(false), "{reference}");
+            // An open definition whose name is the undecoded text must not be taken instead.
+            let raw = reference.rsplit('/').next().unwrap();
+            if raw != name {
+                schema["$defs"][raw] = json!({"type": "object"});
+                assert_eq!(declared_on_template(&schema)["additionalProperties"], json!(false), "{reference}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_argument_declared_behind_a_root_ref_is_the_verbs_own() {
+        let definition = json!({"type": "object", "properties": {"__query": {"type": "string"}}});
+        let schema = json!({"type": "object", "$ref": "#/$defs/A", "$defs": {"A": definition}});
+        for route in ["docs:find", "docs/{id}:find"] {
+            let doc = doc_with_declared(route, Some(schema.clone()), None);
+            let cat = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+            assert!(cat.by_name.values().any(|e| e.route == route && e.own_query), "{route}");
+        }
+        let mut doc = query_doc(&["verb-http-handler", "verb-http-query"], Some(&["a"]));
+        doc.verbs[0].verb.input_schema = Some(schema);
+        let cat = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        assert!(!cat.by_name["demo__go"].own_query, "the bridge's own argument wins");
     }
 
     #[test]
