@@ -123,8 +123,9 @@ async fn the_tag_of_a_secret_is_not_a_plain_hash() {
     use crate::canonical_json::canonical_json_map;
     let r = rig();
     let policy = json!({"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]});
-    let made = send(&r, secret_req(NAME, json!({"value": CANARY, "$policy": policy}))).await;
-    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text);
+    stored(&r, NAME, CANARY).await;
+    let shared = send(&r, secret_req(NAME, json!({"$policy": policy}))).await;
+    assert_eq!(shared.status, StatusCode::OK, "{}", shared.text);
     let seen = send(&r, get(NAME).by("bob")).await;
     assert_eq!(seen.status, StatusCode::OK, "{}", seen.text);
     let tag = seen.header("etag");
@@ -132,15 +133,21 @@ async fn the_tag_of_a_secret_is_not_a_plain_hash() {
 
     let shown: Attrs = serde_json::from_str(&seen.text).expect("the members");
     assert!(!shown.contains_key("$owner") && !shown.contains_key("$policy"), "{}", seen.text);
-    let stored = record(&r, NAME);
-    let (owner, text) = (stored["$owner"].clone(), stored["$policy"].clone());
+    let held = record(&r, NAME);
+    let (owner, text) = (held["$owner"].clone(), held["$policy"].clone());
     for owner in [None, Some(owner)] {
         for policy in [None, Some(text.clone()), Some(policy.clone())] {
             let mut guess = shown.clone();
             guess.extend(owner.clone().map(|o| ("$owner".to_string(), o)));
             guess.extend(policy.map(|p| ("$policy".to_string(), p)));
-            let plain = crate::store::sha256_hex(&canonical_json_map(&guess));
-            assert_ne!(tag.trim_matches('"'), plain, "a plain hash of {:?}", guess.keys());
+            let members = canonical_json_map(&guess);
+            // Alone, and bound to the path as the keyed tag is.
+            let path = record_key(NAME);
+            let bound = [&(path.len() as u32).to_be_bytes()[..], path.as_bytes(), &members[..]].concat();
+            for (what, bytes) in [("members", &members), ("path and members", &bound)] {
+                let plain = crate::store::sha256_hex(bytes);
+                assert_ne!(tag.trim_matches('"'), plain, "a plain hash of the {what}: {:?}", guess.keys());
+            }
         }
     }
 }
