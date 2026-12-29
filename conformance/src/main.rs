@@ -7622,10 +7622,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     }
 }
 
-/// `hostCode`, as the authoring guide documents it, and a composer: composes the route in its input and
-/// reports what happened, as `ok:<output>` or `caught:<hostCode>:<message text>`.
 /// An `updateAtIf` of `k` that answers `swapped`, or the host's own code taken from the error's tag.
 const UPDATE_IF_JS: &str = r#"function invoke(i){ var o=JSON.parse(i); try { obj.updateAtIf(o.path,"k",o.v,o.exp,o.cmp); return "swapped"; } catch(e) { var m=String((e&&e.message)||e); return m.indexOf("\x01restact-host-error\x01")===0 ? m.split("\x01")[2] : "untagged: "+m; } }"#;
+
+/// `hostCode`, as the authoring guide documents it, and a composer: composes the route in its input and
+/// reports what happened, as `ok:<output>` or `caught:<hostCode>:<message text>`.
 const VND_JS_COMPOSER: &str = r#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { return "ok:" + compose(String(i), "p"); } catch(e) { return "caught:" + hostCode(e) + ":" + String(e.message).split("\u0001").pop(); } }"#;
 
 const VND_PY_COMPOSER: &str = "def host_code(e):\n    m = str(e)\n    return m.split(\"\\u0001\")[2] if m.startswith(\"\\u0001restact-host-error\\u0001\") else None\n\ndef invoke(i):\n    try:\n        return \"ok:\" + str(compose(str(i), \"p\"))\n    except Exception as e:\n        return \"caught:\" + str(host_code(e)) + \":\" + str(e).split(\"\\u0001\")[-1]\n";
@@ -13702,7 +13703,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         });
     }
     // The property `compare` names has its own read rule: bob may read and write the object, and may not read `secret`.
-    // A server that asks whether he may read the property written, and not the one compared, tells him its value.
+    // A server that checks the read right on the property written, and not on the one compared, tells its value.
     if !r.features.contains("object-cas") {
         r.absent("AUTHZ/UPDATE-COMPARE-ACL", "object-cas");
     } else if js_gate(r, has_js, "AUTHZ/UPDATE-COMPARE-ACL", "object-update")
