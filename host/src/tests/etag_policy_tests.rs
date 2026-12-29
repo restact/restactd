@@ -9,8 +9,8 @@
 //!
 //! Cells 11, 12 (the executor and budget tests) live beside the code they rewrite, in
 //! `wasm_exec/data.rs` and `budget.rs`; cell 5 is in `admin_reown_tests.rs`; cell 13 is the
-//! rewritten pins in `typed_values_tests.rs` and `http_tests.rs`; cell 14 sits beside the other
-//! secrets-mount slot tests in `http_tests.rs`.
+//! rewritten pins in `typed_values_tests.rs` and `http_tests.rs`; the tag of a
+//! secret is covered in `secrets_tests.rs`.
 
 use std::sync::Arc;
 

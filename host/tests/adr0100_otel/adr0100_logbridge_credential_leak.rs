@@ -145,7 +145,6 @@ impl HostProc {
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
             .env("RESTACT_SECRETS_URL", format!("file:{}", secrets_dir.path().join("secrets.json").display()))
-            .env("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}")
             .env("RESTACT_EGRESS_CONNECTOR_PREFIX", "ws/1/connectors")
             .env("RESTACT_EGRESS_ALLOW_LOOPBACK", "1")
             .env("RESTACT_DEMO_NATIVE", "1")
@@ -227,7 +226,7 @@ impl HostProc {
     }
 
     fn put_json(&self, path: &str, token: &str, body: &serde_json::Value) -> u16 {
-        let url = format!("{}/act/{path}", self.base);
+        let url = format!("{}/{path}", self.base);
         let r = http()
             .put(&url)
             .header("Authorization", &format!("Bearer {token}"))
@@ -314,22 +313,12 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
         "secretRefs": secret_refs,
         "splice": splice,
     });
-    assert_eq!(host.put_json("ws/1/connectors/api", &token, &connector_body), 201);
+    assert_eq!(host.put_json("act/ws/1/connectors/api", &token, &connector_body), 201);
 
-    // The secret reference: bound back to the connector (ADR-0094 D4.1's
-    // two-sided binding).
-    let connectors_back = serde_json::json!(["ws/1/connectors/api"]).to_string();
-    let secret_ref_body = serde_json::json!({
-        "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]},
-        "connectors": connectors_back,
-    });
-    assert_eq!(host.put_json("ws/1/secrets/key", &token, &secret_ref_body), 201);
-
-    // The mediated write (ADR-0087 D4): rotates the CANARY into the file
-    // secrets backend. Never persisted as a plain object property.
-    let auth = format!("Bearer {token}");
-    let (status, body) = crate::seal::seal(&host.base, "ws/1/secrets/key", canary, &[("Authorization", &auth)]);
-    assert!((200..300).contains(&status), "the value write must succeed: {status} {body}");
+    // The secret, for the use of that connector alone (ADR-0094 D4.1's two-sided binding). Its value goes to the
+    // file backend, never into a stored object.
+    let secret = serde_json::json!({ "value": canary, "connectors": ["ws/1/connectors/api"] });
+    assert_eq!(host.put_json("secrets/ws/1/secrets/key", &token, &secret), 201, "the value write must succeed");
 
     let (status, body) = host.demo_egress(&token, "ws/1/connectors/api", "/canary", "GET");
     assert_eq!(status, 200, "the mediated call itself must succeed; body: {body}");

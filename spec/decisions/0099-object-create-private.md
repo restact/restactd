@@ -48,8 +48,8 @@ forbidden`): `object_set_at`, `object_set_at_if` and `buffered_prop_write_check`
 under a governing anchor, but the child is owned by the switched principal (the anchor owner), not
 by the caller who triggered the verb. The one place a `$policy` is admitted is `check_object_write`'s
 `$policy` arm; it is reached by the data plane and by two host-templated writers
-(`budget::birth_row`, the ADR-0095 ledger row, and `secrets::birth_policy_json`, the secrets
-mount's owner-only record, ADR-0087). Those two are the **host-authored idiom** this ADR generalizes
+(`budget::birth_row`, the ADR-0095 ledger row, and `secrets::birth_policy_json`, a
+secret's owner-only record, ADR-0087). Those two are the **host-authored idiom** this ADR generalizes
 into one guest-callable function: the host writes the record, the guest supplies no policy text.
 `RESTACT_ISOLATION=process` and the `atomic-invocation` level are inference, not measurement: the
 refusal sits in `ExecCtx`, which parent and worker construct identically (ADR-0085 D1's argument).
@@ -245,7 +245,7 @@ frame copies in, which is a widening inside the anchor. A subject the anchor adm
 grant is refused `forbidden`, `subject '<S>' is not admitted by governing anchor '<anchor>'`.
 
 **Two edge cases.** `subject = none` yields the owner-only marked record (a private-to-owner
-subtree — the secrets mount's `birth_policy_json()` shape, marked). `S` equal to the frame
+subtree — the `birth_policy_json()` shape of a secret, marked). `S` equal to the frame
 principal's own subject yields the same owner-only record rather than a redundant `sub:` grant:
 `owner` already names them. This matters in practice because an elevated verb that names `caller.invoker()` is
 sometimes triggered by the owner.

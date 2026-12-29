@@ -203,7 +203,7 @@ is in this crate:
   host crate loses `forbid`, and any later `allow` there compiles.
 - **wasmtime's incremental compilation cache (`CacheStore`).** Its values are native code too and need
   the same check, and a hit still runs a compile; it only skips per-function code generation.
-- **A reserved name in the ADR-0087 secrets mount for the key.** That mount is the egress credential
+- **A reserved name in ADR-0087's secrets backend for the key.** That backend is the egress credential
   namespace, and a connector record can name an entry in it. A separate file keeps the key out of every
   path a verb or a registrant can reach.
 

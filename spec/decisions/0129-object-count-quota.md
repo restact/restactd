@@ -41,7 +41,7 @@ object's write lock after its authorization gates:
 
 - the shared write core: a data-plane `PUT`, the verb tier's `set-at`, `set-at-if` and bound `set`,
   and native verbs (which call the same `set_at`). A deploy never creates an object (ADR-0189);
-- the binary-value write and the secrets-mount value write;
+- the binary-value write and the creation of a secret;
 - a verb invocation's commit, per key or as one atomic batch, which runs admission again as the
   race backstop for the check made at the call.
 
@@ -54,7 +54,7 @@ charged to the `$owner` it stamps, which is the principal of the frame that crea
 
 | Created by | Charged to |
 |---|---|
-| a data-plane `PUT`, binary or secrets-mount value included | the caller |
+| a data-plane `PUT`, binary included, or the creation of a secret | the caller |
 | a run-as-caller verb or a native verb | the caller |
 | a delegated token | its subject (the user), not the actor |
 | a `runs_as=owner` frame | the verb's owner |
@@ -190,9 +190,8 @@ limit, the count, the ancestry probe, then the store write.
   write would get at an empty path. The count is part of that answer: `429` at the cap, the
   existing `404` below it. Otherwise `429` against `404` at the cap would tell a caller whether an
   object it can't read exists.
-- **Secrets mount.** The count is checked before the backend value is written. A refusal at the
-  store write takes the same path as a failed reference write (restact#592), so no backend value is
-  left without its reference.
+- **Secrets.** A secret's record counts as one object. The count is checked before the backend value is written, and a
+  refusal at the store write removes that value (ADR-0087 D5).
 
 ### D5. The refusal
 
@@ -307,8 +306,8 @@ on a host without one, object creation stays unbounded (R8).
 
 ## Channel reach
 
-- **HTTP API.** A creating write can answer `429 quota`: a data-plane `PUT` (binary and
-  secrets-mount values included), and an action whose verb creates. No route, header or discovery member changes.
+- **HTTP API.** A creating write can answer `429 quota`: a data-plane `PUT` (binary
+  included), the creation of a secret, and an action whose verb creates. No route, header or discovery member changes.
 - **restact-mcp bridge.** No change. It passes a problem response through as a tool error with its
   status and code (`mcp/src/problem.rs`). The host's own `/mcp` facet goes through the same
   executor and answers the same way.
@@ -354,7 +353,7 @@ Four points the decisions leave open.
 ## References
 
 - restact#391 (this ADR), restact#183 (byte ledger), restact#230 (filesystem index), restact#592
-  (secrets-mount commit).
+  (the commit of a secret).
 - ADR-0028, ADR-0039, ADR-0044, ADR-0046, ADR-0047 (reset), ADR-0050 (PostgreSQL), ADR-0057
   (windowed and storage quotas), ADR-0072, ADR-0111, ADR-0118 (H3, H4b, K), ADR-0123, ADR-0125.
 - The draft's Errors section (`quota`, 429) and its rule that a server may apply per-tenant quotas.

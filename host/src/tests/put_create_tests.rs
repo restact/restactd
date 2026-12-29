@@ -1,6 +1,7 @@
 //! restact#1017 / RFC 9110 9.3.4: a data-plane `PUT` that CREATES the object answers
 //! `201 Created`; one that replaces an existing object answers `204 No Content`. This holds
-//! for a JSON body, a binary (`$blob`) body and a secrets-mount slot, on every store.
+//! for a JSON body and a binary (`$blob`) body, on every store. A secret's create is `201` too, and its
+//! replacement `200` with the new record.
 //! A refused write is never `201`.
 
 use std::sync::Arc;
@@ -151,18 +152,17 @@ async fn switching_between_json_and_blob_on_an_existing_object_is_a_replace() {
     }
 }
 
-/// A secrets-mount slot (`/act/ws/<t>/secrets/<name>`): a metadata-only create is `201`, the rewrite is `204`.
 #[tokio::test]
-async fn a_secrets_mount_put_answers_201_on_create_and_204_on_replace() {
+async fn a_secret_put_answers_201_on_create_and_200_on_replace() {
     for b in backends() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let meta = format!("/act/ws/{t}/secrets/meta-only");
+        let meta = format!("/secrets/ws/{t}/meta-only");
         let (s, body) = put(&st, "alice", &meta, "application/json", "{}", &[]).await;
-        assert_eq!(s, StatusCode::CREATED, "[{n}] a metadata-only slot create: {body}");
+        assert_eq!(s, StatusCode::CREATED, "[{n}] a create without a value: {body}");
         let (s, body) = put(&st, "alice", &meta, "application/json", "{}", &[]).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] its rewrite: {body}");
+        assert_eq!(s, StatusCode::OK, "[{n}] its rewrite: {body}");
     }
 }
 

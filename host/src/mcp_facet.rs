@@ -40,8 +40,7 @@
 //! quota metering, and error shapes can never drift from the HTTP plane's own
 //! (D6.1/D6.4). `list_verbs` reads `discovery::visible_descriptors` +
 //! `discovery::verb_descriptor_json`, the SAME data `GET /.well-known/restact`
-//! serves the same caller (D4's "derived from discovery, never per-connection"),
-//! less the `seal` verb of the secrets mount, which the facet neither lists nor calls.
+//! serves the same caller (D4's "derived from discovery, never per-connection").
 //! Deliberately absent, per D4/D7: `put_object`/`delete_object`, `deploy_verb`/
 //! `delete_verb`, operation cancel, resources, prompts, sampling, elicitation, tasks, and
 //! `tools/list_changed` (the list is static while the process runs).
@@ -120,12 +119,6 @@ fn call_tool_of(kind: VerbKind) -> &'static str {
         VerbKind::Function => CALL_FUNCTION_TOOL,
         VerbKind::Action => CALL_ACTION_TOOL,
     }
-}
-
-/// Is this a `seal` at the secrets mount? The facet neither lists nor calls any verb of that name there,
-/// so a secret never travels as a tool argument. `object_path` may be a route pattern.
-fn is_mount_seal(state: &AppState, object_path: &str, verb: &str) -> bool {
-    verb == "seal" && crate::secrets::is_mount_path(state, object_path)
 }
 
 /// Mount the facet at `/mcp` when `state.mcp_enabled` — else return `router`
@@ -1011,24 +1004,10 @@ impl RestactMcpServer {
         if let Some((status, code, detail, verb)) = crate::server::dispatch::path_refusal(&route) {
             return Ok(CallToolResult::structured_error(problem_value(status, code, detail, verb)));
         }
-        let (object_path, verb) = crate::wasm_exec::split_route(&route);
+        let (object_path, _) = crate::wasm_exec::split_route(&route);
         // One resolution, one match: `kind` is bound by the same lookup that decides the refusal,
         // so an undeploy between two lookups cannot turn into `internal_error`.
-        let kind = if is_mount_seal(&self.state, object_path, verb) {
-            return Ok(CallToolResult::structured_error(problem_value(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "seal on the secrets mount is not called at the MCP facet".into(),
-                &route,
-            )));
-        } else if crate::registry::is_reserved_name(self.state.secrets_mount.is_some(), verb) {
-            return Ok(CallToolResult::structured_error(problem_value(
-                StatusCode::NOT_FOUND,
-                "not-found",
-                "not found".into(),
-                &route,
-            )));
-        } else {
+        let kind = {
             let note = crate::invoke::lookup_note(&self.state);
             match self.state.exec.resolve_kind(&route) {
                 Some(kind) => kind,
@@ -1182,7 +1161,6 @@ impl RestactMcpServer {
         let verbs: Vec<Value> = match crate::invoke::run_blocking_read(permit, move || {
             crate::discovery::visible_descriptors(&st, &pr)
                 .iter()
-                .filter(|vi| !is_mount_seal(&st, crate::wasm_exec::split_route(&vi.route).0, &vi.name))
                 .map(|vi| crate::discovery::verb_entry_json(vi, &pr))
                 .collect()
         })
@@ -1313,8 +1291,6 @@ impl RestactMcpServer {
             Err(resp) => return response_to_tool_result(resp, version, &route_uri).await,
         };
         let (st, p, pr) = (self.state.clone(), path.to_string(), principal.clone());
-        // The data-plane arm's delegation arguments, so a later data-plane change that reads them cannot miss the facet.
-        let delegated = deleg.is_some();
         let actor = deleg.map(|d| d.actor.clone());
         // Only the wait for the permit ends on cancellation; a taken permit runs its read to the end.
         let Some(permit) = crate::invoke::acquire_wasm_permit_cancellable(&self.state.wasm_limiter, ct).await else {
@@ -1332,7 +1308,6 @@ impl RestactMcpServer {
                         Bytes::new(),
                         crate::Preconditions::default(),
                         None,
-                        delegated,
                         crate::ancestry_guard::CreateOrigin::REQUEST,
                     )
                 })

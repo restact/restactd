@@ -81,8 +81,6 @@ pub struct ExactRegistration {
     /// The registration's authorization policy — `write` gates the replacement
     /// (D1); a non-owner replacement preserves this verbatim (D2).
     pub policy: Policy,
-    /// The hash `:code`'s ETag names: the source's for a source-language verb, else the component's.
-    pub code_sha: String,
     /// Whether the registration executes with its OWNER's authority (ADR-0044).
     /// A non-owner may never replace a runs-as-owner registration's code, and
     /// may never set `runs_as=owner` on a replacement (D2).
@@ -858,30 +856,9 @@ pub(crate) trait Executor: Send + Sync {
     /// against `tenant`. Default no-op; the in-process executor tallies it.
     fn quota_debit_egress(&self, _tenant: &str, _bytes: u64, _wall_ms: u64) {}
 
-    /// ADR-0087 D4: the secrets mount's `seal`, its create and rotate. `value` forwards to the configured backend and
-    /// is zeroized; the persisted object write carries metadata only. `if_version` is compared with the reference's
-    /// version under the object's write lock. The caller (`server::seal`) invokes this only for a path on the
-    /// configured mount. Required, with no default, so no implementor drops `if_version` or `origin`.
-    fn secret_seal(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        value: zeroize::Zeroizing<Vec<u8>>,
-        if_version: Option<&str>,
-        origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<crate::wasm_exec::Sealed, InvokeError>;
-
-    /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the
-    /// backend before removing the reference.
-    /// `cascade` removes the verbs anchored at the object, as the ordinary `DELETE` does under
-    /// a coupled binding mode.
-    fn secret_mount_delete(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        pre: &crate::Preconditions,
-        cascade: bool,
-    ) -> Result<(), InvokeError>;
+    /// The server's own secrets (ADR-0087). The records live in the parent's store and the values in a backend that only
+    /// the parent holds, so both executors answer from the parent.
+    fn secrets(&self) -> &crate::wasm_exec::ExecCtx;
 }
 
 /// What one [`Executor::judged_topic_read`] pass found. The floor is `Ok(0)` where it was not read.

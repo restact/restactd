@@ -1699,27 +1699,24 @@ async fn webhook_pipeline(
     v::check_accepted_by(decl, owner).map_err(refuse)?;
     // Both forms block, so they run off the reactor (ADR-0100 D4 carries the span across).
     let (decl2, route2, owner2) = (decl.clone(), route.to_string(), owner.to_string());
-    let (key, kept) = if let Some(lookup) = state.secret_lookup.clone() {
+    let key = if let Some(lookup) = state.secret_lookup.clone() {
         // An embedder's lookup may wait on another service, so it holds its own permit and not a store read's.
         drop(read_permit);
         let permit = cfg.lookups.acquire(tag).await;
         let asked = hop_holding(permit, move || v::ask_key(lookup.as_ref(), &decl2, &route2, &owner2, scheme)).await;
-        (asked.map_err(|_| refuse(v::unavailable(AuditReason::SecretUnavailable)))?.map_err(refuse)?, None)
+        asked.map_err(|_| refuse(v::unavailable(AuditReason::SecretUnavailable)))?.map_err(refuse)?
     } else {
         let state2 = state.clone();
         let checked = run_blocking_read(read_permit, move || {
-            let read = |path: &str, princ: &Principal| {
-                Ok(state2.exec.object_get_for_use(path, princ)?.map(|(record, _)| record))
-            };
+            let read = |name: &str, who: &Principal| state2.exec.secrets().secret_for_use(name, who);
             v::check_reference(&state2.secret_source(&read), &decl2, &route2, &owner2)
         })
         .await;
         let id = checked.map_err(|_| refuse(v::unavailable(AuditReason::SecretUnavailable)))?.map_err(refuse)?;
         let Some(cache) = cache else { return Err(refuse(v::unavailable(AuditReason::SecretUnavailable))) };
-        (v::resolve_key(cache, tag, &id, scheme).await.map_err(refuse)?, Some((cache, id)))
+        v::resolve_key(cache, tag, &id, scheme).await.map_err(refuse)?
     };
-    let kept = kept.as_ref().map(|(cache, id)| (*cache, id));
-    let mac = v::check_signature(&cfg.mac, kept, tag, scheme, &parsed, body, key).await.map_err(refuse)?;
+    let mac = v::check_signature(&cfg.mac, tag, &parsed, body, key).await.map_err(refuse)?;
     // A query the verb does not declare (a verify-gated verb declares none) is refused here, after the signature
     // and before the replay identity is claimed, so a re-sent delivery with an added parameter is refused, not
     // acknowledged as a replay.

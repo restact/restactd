@@ -151,14 +151,7 @@ impl Rig {
         let handed = self
             .exec
             .ctx
-            .object_delete_locked(
-                child,
-                &alice(),
-                crate::wasm_exec::CascadeMode::None,
-                None,
-                &mut |_| Ok(()),
-                &mut |_| Ok(()),
-            )
+            .object_delete_locked(child, &alice(), crate::wasm_exec::CascadeMode::None, None)
             .expect("alice may delete")
             .expect("an object was deleted");
         between();
@@ -248,14 +241,7 @@ fn object_delete_locked_hands_back_the_read_set_and_not_the_object() {
         exec.ctx().store.put_attrs("anch/c", &c).expect("child");
         let handed = exec
             .ctx
-            .object_delete_locked(
-                "anch/c",
-                &alice(),
-                crate::wasm_exec::CascadeMode::None,
-                None,
-                &mut |_| Ok(()),
-                &mut |_| Ok(()),
-            )
+            .object_delete_locked("anch/c", &alice(), crate::wasm_exec::CascadeMode::None, None)
             .expect("alice may delete")
             .expect("an object was deleted");
         let want = crate::policy::PreDeleteRead::from_atoms(vec![

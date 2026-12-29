@@ -1,17 +1,16 @@
 //! The webhook key cache (ADR-0161 D17): single-flight resolves on the blocking pool, the 30 s key
-//! and 5 s negative lifetimes, the one-resolve-per-owner and four-permit bounds, the refresh after a
-//! mismatch, and invalidation by every write path of the secrets mount.
+//! and 5 s negative lifetimes, the one-resolve-per-owner and four-permit bounds, the version in a key's
+//! id, and invalidation by every write of a secret.
 //!
-//! The cache answers with typed outcomes (`KeyRefusal`, `RefreshOutcome`); the verifier maps them to the
+//! The cache answers with a typed `KeyRefusal`; the verifier maps it to the
 //! step-5 `503` and the audit reasons. Time is a `ManualClock` the cells advance. A cell holds a
 //! resolve open on a latch and never sleeps to order events; each constant is pinned a millisecond
 //! either side of its edge.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::keys::{wrap_for_boot, KeyCache, KeyId, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
+use super::keys::{wrap_for_boot, KeyCache, KeyId, KeyRefusal, OwnerTag, ResolvedKey};
 use crate::quota::{ManualClock, QuotaClock};
-use crate::secrets::{InvalidatingBackend, SecretMeta, SecretsBackend};
-use crate::tests::test_support::seal;
+use crate::secrets::{InvalidatingBackend, SecretsBackend};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -147,15 +146,12 @@ fn at(reference: &str, version: &str) -> KeyId {
 }
 
 impl SecretsBackend for TestBackend {
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
+    fn put(&self, key: &str, version: &str, value: &[u8]) -> io::Result<()> {
         self.puts.fetch_add(1, Ordering::SeqCst);
-        self.set(key, value);
-        Ok(SecretMeta { version: 1, created_at_unix: 0, updated_at_unix: 0 })
+        self.set_version(key, version, value);
+        Ok(())
     }
-    fn meta(&self, _key: &str) -> io::Result<Option<SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
+    fn delete(&self, key: &str, _version: &str) -> io::Result<()> {
         self.deletes.fetch_add(1, Ordering::SeqCst);
         self.remove(key);
         Ok(())
@@ -187,9 +183,6 @@ impl SecretsBackend for TestBackend {
     }
     fn ping(&self) -> io::Result<()> {
         Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "key cache test backend"
     }
 }
 
@@ -400,136 +393,16 @@ async fn a_fifth_owners_miss_waits_for_a_permit_and_then_proceeds() {
     eventually("every permit back", || cache.free_permits() == 4).await;
 }
 
-// ---- the refresh after a mismatch ----------------------------------------------------------------------
-
-async fn a_mismatch_on_an_old_key_refreshes_once_and_returns_the_rotated_key() {
-    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, &id("r")).await.expect("resolved");
-    clk.advance(ms(5_001));
-    be.set("r", b"rotated-key-0123456789");
-    match cache.refresh(A, &id("r"), old.resolved_at).await {
-        RefreshOutcome::Refreshed(k) => {
-            assert_eq!(bytes(&k), b"rotated-key-0123456789");
-            assert!(k.resolved_at > old.resolved_at);
-        }
-        other => panic!("want a refreshed key, got {other:?}"),
-    }
-    assert_eq!(be.resolves(), 2, "one call");
-    let served = cache.lookup(A, &id("r")).await.expect("cached");
-    assert_eq!(bytes(&served), b"rotated-key-0123456789", "the refresh replaced the entry");
-    assert_eq!(be.resolves(), 2);
-}
-
-async fn a_mismatch_on_a_key_under_five_seconds_old_is_final_and_makes_no_call() {
-    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let k = cache.lookup(A, &id("r")).await.expect("resolved");
-    clk.advance(ms(4_999));
-    be.set("r", b"rotated-key-0123456789");
-    let out = cache.refresh(A, &id("r"), k.resolved_at).await;
-    assert!(matches!(out, RefreshOutcome::Mismatch), "got {out:?}");
-    assert_eq!(out.audit_reason(), Some("mismatch"));
-    assert_eq!(be.resolves(), 1, "no call");
-}
-
-async fn failed_refresh_is_a_mismatch_and_spends_the_five_second_window(make_bad: impl Fn(&TestBackend)) {
-    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, &id("r")).await.expect("resolved");
-    clk.advance(ms(5_001));
-    make_bad(&be);
-    let first = cache.refresh(A, &id("r"), old.resolved_at).await;
-    assert!(matches!(first, RefreshOutcome::Mismatch), "got {first:?}");
-    assert_eq!(first.audit_reason(), Some("mismatch"));
-    assert_eq!(be.resolves(), 2, "the failed attempt reached the backend once");
-    clk.advance(ms(4_999));
-    let flood = cache.refresh(A, &id("r"), old.resolved_at).await;
-    assert!(matches!(flood, RefreshOutcome::Mismatch), "got {flood:?}");
-    assert_eq!(be.resolves(), 2, "a refresh inside 5 s of the failed attempt makes no call");
-    assert_eq!(
-        bytes(&cache.lookup(A, &id("r")).await.expect("still cached")),
-        b"old-key-0123456789ab",
-        "the cached key serves out its 30 s"
-    );
-    assert_eq!(be.resolves(), 2);
-    clk.advance(2 * MS);
-    be.heal("r");
-    be.set("r", b"rotated-key-0123456789");
-    match cache.refresh(A, &id("r"), old.resolved_at).await {
-        RefreshOutcome::Refreshed(k) => assert_eq!(bytes(&k), b"rotated-key-0123456789"),
-        other => panic!("a refresh past the window resolves again, got {other:?}"),
-    }
-    assert_eq!(be.resolves(), 3);
-}
-
-async fn a_refresh_whose_resolve_fails_is_a_mismatch_and_counts_for_the_window() {
-    failed_refresh_is_a_mismatch_and_spends_the_five_second_window(|be| be.fail("r")).await;
-}
-
-async fn a_refresh_whose_resolve_is_empty_is_a_mismatch_and_counts_for_the_window() {
-    failed_refresh_is_a_mismatch_and_spends_the_five_second_window(|be| be.remove("r")).await;
-}
-
-async fn a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_call() {
-    let (be, clk, cache) =
-        fixture(&[("r", "old-key-0123456789ab"), ("h0", "x"), ("h1", "x"), ("h2", "x"), ("h3", "x")]);
-    let k = cache.lookup(A, &id("r")).await.expect("resolved");
-    clk.advance(ms(5_001));
-    let hs = ["h0", "h1", "h2", "h3"];
-    let latches: Vec<_> = hs.iter().map(|r| be.hold(r)).collect();
-    let held: Vec<_> = hs.iter().enumerate().map(|(i, r)| spawn_lookup(&cache, [10 + i as u8; 16], r)).collect();
-    for l in &latches {
-        l.entered().await;
-    }
-    assert_eq!(cache.free_permits(), 0);
-    let out =
-        tokio::time::timeout(secs(5), cache.refresh(A, &id("r"), k.resolved_at)).await.expect("refused, not queued");
-    assert!(matches!(out, RefreshOutcome::RateLimited), "got {out:?}");
-    assert_eq!(out.audit_reason(), Some("rate-limited"));
-    assert_eq!(be.resolves_of("r"), 1, "no call");
-    for l in &latches {
-        l.release();
-    }
-    for h in held {
-        done(h).await.expect("ok");
-    }
-}
-
-async fn concurrent_refreshes_for_one_reference_make_one_call_between_them() {
-    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, &id("r")).await.expect("resolved");
-    clk.advance(ms(5_001));
-    be.set("r", b"rotated-key-0123456789");
-    let latch = be.hold("r");
-    let stale = old.resolved_at;
-    let tasks: Vec<_> = (0..10)
-        .map(|_| {
-            let c = cache.clone();
-            tokio::spawn(async move { c.refresh(A, &id("r"), stale).await })
-        })
-        .collect();
-    latch.entered().await;
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
-    latch.release();
-    for t in tasks {
-        match done(t).await {
-            RefreshOutcome::Refreshed(k) => assert_eq!(bytes(&k), b"rotated-key-0123456789"),
-            other => panic!("every refresher gets the rotated key, got {other:?}"),
-        }
-    }
-    assert_eq!(be.resolves(), 2, "the first lookup and one shared refresh");
-}
-
 // ---- a write that lands while a resolve is in flight ---------------------------------------------------
 
-async fn a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key() {
+async fn a_lookup_started_after_a_write_is_never_served_the_pre_write_key() {
     let (be, _clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
     let inner: Arc<dyn SecretsBackend> = be.clone();
     let dec = InvalidatingBackend::new(inner, cache.clone());
     let latch = be.hold_after_read("r");
     let first = spawn_lookup(&cache, A, "r");
     latch.entered().await;
-    dec.put("r", b"new-key-0123456789ab").expect("the write lands while the resolve holds the old value");
+    dec.put("r", "1", b"new-key-0123456789ab").expect("the write lands while the resolve holds the old value");
     let later: Vec<_> = [B, [3; 16], [4; 16]].into_iter().map(|o| spawn_lookup(&cache, o, "r")).collect();
     for _ in 0..50 {
         tokio::task::yield_now().await;
@@ -544,82 +417,6 @@ async fn a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key(
     assert_eq!(be.resolves(), 2, "the poisoned resolve and one shared fresh one");
     assert_eq!(bytes(&cache.lookup(A, &id("r")).await.expect("cached")), b"new-key-0123456789ab");
     assert_eq!(be.resolves(), 2, "the fresh result was cached");
-}
-
-async fn a_refresh_started_after_a_mount_write_is_never_served_the_pre_write_key() {
-    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let inner: Arc<dyn SecretsBackend> = be.clone();
-    let dec = InvalidatingBackend::new(inner, cache.clone());
-    let stale = clk.now();
-    clk.advance(secs(6));
-    let latch = be.hold_after_read("r");
-    let first = spawn_lookup(&cache, A, "r");
-    latch.entered().await;
-    dec.put("r", b"new-key-0123456789ab").expect("put");
-    let c = cache.clone();
-    let refresher = tokio::spawn(async move { c.refresh(B, &id("r"), stale).await });
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
-    latch.release();
-    match done(refresher).await {
-        RefreshOutcome::Refreshed(k) => assert_eq!(bytes(&k), b"new-key-0123456789ab"),
-        other => panic!("want the written key, got {other:?}"),
-    }
-    assert_eq!(bytes(&done(first).await.expect("served")), b"new-key-0123456789ab");
-}
-
-// ---- one memory of failures ----------------------------------------------------------------------------
-
-async fn a_failed_lookup_then_a_refresh_inside_five_seconds_makes_one_backend_call() {
-    let (be, clk, cache) = fixture(&[]);
-    be.fail("r");
-    let stale = clk.now();
-    clk.advance(secs(6));
-    assert_eq!(cache.lookup(A, &id("r")).await.expect_err("down"), KeyRefusal::SecretUnavailable);
-    assert_eq!(be.resolves(), 1);
-    clk.advance(ms(4_999));
-    let out = cache.refresh(A, &id("r"), stale).await;
-    assert!(matches!(out, RefreshOutcome::Mismatch), "got {out:?}");
-    assert_eq!(be.resolves(), 1, "the refresh shares the lookup's failure window");
-}
-
-async fn a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_call() {
-    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, &id("r")).await.expect("resolved");
-    clk.advance(secs(28));
-    be.fail("r");
-    assert!(matches!(cache.refresh(A, &id("r"), old.resolved_at).await, RefreshOutcome::Mismatch));
-    assert_eq!(be.resolves(), 2);
-    clk.advance(ms(2_001));
-    assert_eq!(
-        cache.lookup(A, &id("r")).await.expect_err("expired key, failure remembered"),
-        KeyRefusal::SecretUnavailable
-    );
-    assert_eq!(be.resolves(), 2, "the lookup shares the refresh's failure window");
-    clk.advance(ms(3_000));
-    be.heal("r");
-    assert!(cache.lookup(A, &id("r")).await.is_ok());
-    assert_eq!(be.resolves(), 3, "one retry after the window");
-}
-
-// ---- the refresh path's owner bound --------------------------------------------------------------------
-
-async fn a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once() {
-    let (be, clk, cache) = fixture(&[("r1", "old-key-0123456789ab"), ("r2", "key-r2-0123456789ab")]);
-    let old = cache.lookup(A, &id("r1")).await.expect("resolved");
-    clk.advance(ms(5_001));
-    let l2 = be.hold("r2");
-    let held = spawn_lookup(&cache, A, "r2");
-    l2.entered().await;
-    assert_eq!(cache.free_permits(), 3);
-    let out =
-        tokio::time::timeout(secs(5), cache.refresh(A, &id("r1"), old.resolved_at)).await.expect("refused, not queued");
-    assert!(matches!(out, RefreshOutcome::RateLimited), "got {out:?}");
-    assert_eq!(be.resolves_of("r1"), 1, "no call");
-    assert_eq!(cache.free_permits(), 3, "no permit taken");
-    l2.release();
-    done(held).await.expect("ok");
 }
 
 // ---- expired entries -----------------------------------------------------------------------------------
@@ -647,27 +444,10 @@ async fn a_put_through_the_decorator_drops_a_remembered_failure() {
     let dec = InvalidatingBackend::new(inner, cache.clone());
     assert!(cache.lookup(A, &id("r")).await.is_err());
     be.heal("r");
-    dec.put("r", b"fresh-key-0123456789").expect("put");
+    dec.put("r", "1", b"fresh-key-0123456789").expect("put");
     let k = cache.lookup(A, &id("r")).await.expect("the put cleared the remembered failure");
     assert_eq!(bytes(&k), b"fresh-key-0123456789");
     assert_eq!(be.resolves(), 2);
-}
-
-async fn invalidate_clears_a_failed_refreshs_window() {
-    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, &id("r")).await.expect("resolved");
-    clk.advance(ms(5_001));
-    be.fail("r");
-    assert!(matches!(cache.refresh(A, &id("r"), old.resolved_at).await, RefreshOutcome::Mismatch));
-    assert_eq!(be.resolves(), 2);
-    be.heal("r");
-    be.set("r", b"rotated-key-0123456789");
-    cache.invalidate("r");
-    assert!(
-        matches!(cache.refresh(A, &id("r"), old.resolved_at).await, RefreshOutcome::Refreshed(_)),
-        "the write reopened the refresh"
-    );
-    assert_eq!(be.resolves(), 3);
 }
 
 async fn a_backend_that_panics_in_resolve_frees_the_permit_and_the_owner_and_is_remembered() {
@@ -763,7 +543,7 @@ async fn a_put_or_delete_through_the_decorator_drops_the_references_entry() {
     cache.lookup(B, &id("other")).await.expect("resolved");
     assert_eq!(be.resolves(), 2);
 
-    dec.put("r", b"key-two-0123456789").expect("put passes through");
+    dec.put("r", "1", b"key-two-0123456789").expect("put passes through");
     assert_eq!(be.puts.load(Ordering::SeqCst), 1, "the write reached the inner backend");
     let k = cache.lookup(A, &id("r")).await.expect("resolved");
     assert_eq!(be.resolves(), 3, "the put dropped R's entry");
@@ -771,7 +551,7 @@ async fn a_put_or_delete_through_the_decorator_drops_the_references_entry() {
     cache.lookup(B, &id("other")).await.expect("cached");
     assert_eq!(be.resolves(), 3, "another reference's entry is untouched");
 
-    dec.delete("r").expect("delete passes through");
+    dec.delete("r", "1").expect("delete passes through");
     assert_eq!(be.deletes.load(Ordering::SeqCst), 1);
     assert_eq!(cache.lookup(A, &id("r")).await.expect_err("gone"), KeyRefusal::SecretUnavailable);
     assert_eq!(be.resolves(), 4, "the delete dropped R's entry");
@@ -785,122 +565,68 @@ async fn a_delete_through_the_decorator_drops_a_remembered_failure_too() {
     assert!(cache.lookup(A, &id("r")).await.is_err());
     assert!(cache.lookup(A, &id("r")).await.is_err());
     assert_eq!(be.resolves(), 1, "the failure is remembered");
-    dec.delete("r").expect("delete");
+    dec.delete("r", "1").expect("delete");
     assert!(cache.lookup(A, &id("r")).await.is_err());
     assert_eq!(be.resolves(), 2, "the delete cleared the remembered failure");
 }
 
-/// The mount's own write path (a data-plane PUT then DELETE) invalidates when the backend is wrapped the
-/// way boot wraps it.
-async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
-    use crate::tests::grants_tests::{token, SECRET};
-    use axum::body::Body;
-    use axum::http::{header, Request};
-    use tower::ServiceExt;
-
-    const MOUNT: &str = "ws/{ws}/secrets/{name}";
-    const REF: &str = "ws/1/secrets/hook-key";
-    let dir = tempfile::tempdir().expect("tempdir");
-    let file = crate::secrets::FileSecretsBackend::open(dir.path().join("secrets.json")).expect("file backend");
-    let counting = Arc::new(CountingResolves { inner: file, resolves: AtomicUsize::new(0) });
-    let (wired, cache) = wrap_for_boot(counting.clone());
-
-    let store = Arc::new(crate::store::MemStore::new());
-    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("executor");
-    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+/// A secret's own writes (`PUT`, then `DELETE`, at `/secrets`) drop its kept key when the backend is wrapped as boot
+/// wraps it, and the key kept for the version before never answers for the new one.
+async fn a_put_and_a_delete_of_a_secret_invalidate_through_the_boot_wrapping() {
+    use crate::tests::http_tests::{mk_state, with_secrets};
+    use crate::tests::secrets_rig::{secret_req, send, version, Req, Rig, Vault};
+    const NAME: &str = "ws/1/hook-key";
+    let vault = Vault::holding(&[]);
+    let (wired, cache) = wrap_for_boot(vault.clone());
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
+    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_secrets_backend(wired.clone());
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
-    let st = crate::tests::http_tests::with_secrets(st, MOUNT, wired);
-    let tok = token("alice");
+    let exec = Arc::new(exec);
+    let st = mk_state(exec.clone(), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let r = Rig { st: with_secrets(st, wired), exec, store, vault };
+    let put = |value: &str| secret_req(NAME, serde_json::json!({ "value": value }));
 
-    let delete = || {
-        let st = st.clone();
-        let tok = tok.clone();
-        async move {
-            let req = Request::builder()
-                .method("DELETE")
-                .uri(format!("/act/{REF}"))
-                .header(header::HOST, "localhost")
-                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
-                .body(Body::empty())
-                .expect("request");
-            let resp = crate::build_router(st, Vec::new()).oneshot(req).await.expect("response");
-            resp.status()
-        }
-    };
-
-    let put1 = seal(&st, Some(&tok), REF, "first-key-0123456789abcdef").await.0;
-    assert!(put1.is_success(), "setup: the mount accepted the write: {put1}");
-    let k1 = cache.lookup(A, &id(REF)).await.expect("resolved");
-    assert_eq!(bytes(&k1), b"first-key-0123456789abcdef");
-    cache.lookup(A, &id(REF)).await.expect("cached");
-    let after_fill = counting.resolves.load(Ordering::SeqCst);
-    assert_eq!(after_fill, 1, "the second lookup was served from the cache");
-
-    let put2 = seal(&st, Some(&tok), REF, "second-key-0123456789abcdef").await.0;
-    assert!(put2.is_success(), "setup: the rotation was accepted: {put2}");
-    let k2 = cache.lookup(A, &at(REF, "2")).await.expect("resolved");
-    assert_eq!(counting.resolves.load(Ordering::SeqCst), 2, "the mount's value write dropped the entry");
-    assert_eq!(bytes(&k2), b"second-key-0123456789abcdef");
-
-    let del = delete().await;
-    assert!(del.is_success(), "setup: the mount accepted the delete: {del}");
-    assert_eq!(cache.lookup(A, &at(REF, "2")).await.expect_err("purged"), KeyRefusal::SecretUnavailable);
-    assert_eq!(counting.resolves.load(Ordering::SeqCst), 3, "the mount's DELETE dropped the entry");
-}
-
-/// A file backend that counts resolves, so a cell sees which lookups reached it.
-struct CountingResolves {
-    inner: crate::secrets::FileSecretsBackend,
-    resolves: AtomicUsize,
-}
-
-impl SecretsBackend for CountingResolves {
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
-        self.inner.put(key, value)
+    assert!(send(&r, put("first-key-0123456789abcdef")).await.status.is_success());
+    let first = at(NAME, &version(&r, NAME));
+    for _ in 0..2 {
+        let k = cache.lookup(A, &first).await.expect("resolved, then kept");
+        assert_eq!(bytes(&k), b"first-key-0123456789abcdef");
     }
-    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
-        self.inner.meta(key)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.inner.delete(key)
-    }
-    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.resolves.fetch_add(1, Ordering::SeqCst);
-        self.inner.resolve(key, version)
-    }
-    fn ping(&self) -> io::Result<()> {
-        self.inner.ping()
-    }
-    fn label(&self) -> &'static str {
-        "counting file backend"
+    assert_eq!(r.vault.calls("resolve"), 1, "the second lookup was served from the cache");
+
+    assert!(send(&r, put("second-key-0123456789abcdef")).await.status.is_success());
+    assert_eq!(cache.entry_count(), 0, "the new value dropped the kept key");
+    let second = at(NAME, &version(&r, NAME));
+    assert_ne!(first, second);
+    assert_eq!(bytes(&cache.lookup(A, &second).await.expect("resolved")), b"second-key-0123456789abcdef");
+
+    assert!(send(&r, Req::new("DELETE", &format!("/secrets/{NAME}")).by("alice")).await.status.is_success());
+    assert_eq!(cache.entry_count(), 0, "the delete dropped it too");
+    for gone in [first, second] {
+        assert_eq!(cache.lookup(A, &gone).await.expect_err("purged"), KeyRefusal::SecretUnavailable);
     }
 }
 
-/// The server's boot path must wrap through the same function the cell above uses; a cache the real
-/// mount never invalidates would serve a rotated or deleted key for 30 s.
+/// The server's boot path must wrap through the same function the cell above uses; a cache no write
+/// invalidates would serve a rotated or deleted key for 30 s.
 #[test]
 fn the_server_boot_wraps_the_configured_backend_with_the_invalidating_decorator() {
     let serve = include_str!("../../server/serve.rs");
-    assert!(serve.contains("wrap_for_boot("), "serve() hands the configured backend through keys::wrap_for_boot, so the mount and the cache share one wrapped backend");
+    assert!(serve.contains("wrap_for_boot("), "serve() hands the configured backend through keys::wrap_for_boot, so the writes and the cache share one wrapped backend");
 }
 
 // ---- no secret bytes leak ------------------------------------------------------------------------------
 
 async fn no_debug_output_or_error_text_carries_key_bytes() {
-    let (be, clk, cache) = fixture(&[("r", SENTINEL_STR), ("bad", "")]);
+    let (be, _clk, cache) = fixture(&[("r", SENTINEL_STR), ("bad", "")]);
     be.fail("bad");
     let k = cache.lookup(A, &id("r")).await.expect("resolved");
     let refusal = cache.lookup(A, &id("bad")).await.expect_err("unavailable");
-    clk.advance(ms(5_001));
-    be.set("r", SENTINEL);
-    let refreshed = cache.refresh(A, &id("r"), k.resolved_at).await;
     let shown = [
         format!("{cache:?}"),
         format!("{k:?}"),
         format!("{refusal:?}"),
         refusal.audit_reason().as_str().to_string(),
-        format!("{refreshed:?}"),
         format!("{:?}", cache.lookup(A, &id("bad")).await),
     ];
     let needle = SENTINEL_STR;
@@ -958,59 +684,28 @@ async fn a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     assert_eq!(cache.free_permits(), 4);
 }
 
-async fn a_refresh_returns_its_permit_before_it_wakes_a_waiter() {
-    let (_be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, &id("r")).await.expect("resolved");
-    clk.advance(ms(5_001));
-    let seen = probe(&cache);
-    cache.refresh(A, &id("r"), old.resolved_at).await;
-    assert_released_at_every_wake(&seen, "refresh");
-    assert_eq!(cache.free_permits(), 4);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn owner_and_permit_bounds() {
     crate::tests::test_support::run_async_cases!(
         a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit,
         a_fifth_owners_miss_waits_for_a_permit_and_then_proceeds,
-        a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once,
-        a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_call,
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn refresh_after_mismatch_and_concurrency() {
-    crate::tests::test_support::run_async_cases!(
-        a_mismatch_on_an_old_key_refreshes_once_and_returns_the_rotated_key,
-        a_mismatch_on_a_key_under_five_seconds_old_is_final_and_makes_no_call,
-        a_refresh_whose_resolve_fails_is_a_mismatch_and_counts_for_the_window,
-        a_refresh_whose_resolve_is_empty_is_a_mismatch_and_counts_for_the_window,
-        concurrent_refreshes_for_one_reference_make_one_call_between_them,
-    );
+async fn inflight_write_isolation() {
+    crate::tests::test_support::run_async_cases!(a_lookup_started_after_a_write_is_never_served_the_pre_write_key,);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn inflight_mount_write_isolation() {
-    crate::tests::test_support::run_async_cases!(
-        a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key,
-        a_refresh_started_after_a_mount_write_is_never_served_the_pre_write_key,
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn shared_failure_memory_and_expired_drop() {
-    crate::tests::test_support::run_async_cases!(
-        a_failed_lookup_then_a_refresh_inside_five_seconds_makes_one_backend_call,
-        a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_call,
-        a_lookup_that_hits_an_expired_entry_drops_it_before_any_fill,
-    );
+async fn expired_entries_are_dropped() {
+    crate::tests::test_support::run_async_cases!(a_lookup_that_hits_an_expired_entry_drops_it_before_any_fill,);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invalidation_and_decorator_paths() {
     crate::tests::test_support::run_async_cases!(
         a_put_through_the_decorator_drops_a_remembered_failure,
-        invalidate_clears_a_failed_refreshs_window,
         a_put_or_delete_through_the_decorator_drops_the_references_entry,
         a_delete_through_the_decorator_drops_a_remembered_failure_too,
     );
@@ -1025,9 +720,9 @@ async fn panic_recovery_and_dropped_lookup() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mount_boot_wrapping_and_no_secret_leak() {
+async fn boot_wrapping_and_no_secret_leak() {
     crate::tests::test_support::run_async_cases!(
-        the_mounts_put_and_delete_invalidate_through_the_boot_wrapping,
+        a_put_and_a_delete_of_a_secret_invalidate_through_the_boot_wrapping,
         no_debug_output_or_error_text_carries_key_bytes,
     );
 }
@@ -1038,6 +733,5 @@ async fn permit_and_owner_slot_returned_before_waking_waiter() {
         a_successful_resolve_returns_its_permit_before_it_wakes_a_waiter,
         a_failed_resolve_returns_its_permit_before_it_wakes_a_waiter,
         a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter,
-        a_refresh_returns_its_permit_before_it_wakes_a_waiter,
     );
 }

@@ -263,13 +263,12 @@ fn the_webhook_sets_are_exactly_what_the_producers_can_record() {
 
 /// Every way a use of a secret is refused, with `text` wherever a refusal can hold any, and the reason a webhook
 /// delivery and the outcome a connector call are counted under.
-fn lookup_refusals(text: &'static str) -> [(Refused, &'static str, &'static str); 8] {
+fn lookup_refusals(text: &'static str) -> [(Refused, &'static str, &'static str); 7] {
     let _every = |r: Refused| match r {
-        Refused::NotMount | Refused::Fault(_) | Refused::Denied | Refused::NoValue | Refused::Failed => (),
+        Refused::Fault(_) | Refused::Denied | Refused::NoValue | Refused::Failed => (),
         Refused::NotBound(NotBound::Unlisted | NotBound::Malformed(_) | NotBound::ByLookup) => (),
     };
     [
-        (Refused::NotMount, "not-bound", "secret-not-mount"),
         (Refused::Fault(InvokeError::Unavailable(text.to_string())), "secret-unavailable", "unavailable"),
         (Refused::Denied, "secret-denied", "secret-denied"),
         (Refused::NotBound(NotBound::Unlisted), "not-bound", "secret-not-bound"),

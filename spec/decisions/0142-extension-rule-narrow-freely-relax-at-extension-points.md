@@ -31,7 +31,6 @@ draft into a core and four more extensions (Objects, Events, Identity and Delega
 more. The sections that move already do things the literal rule forbids:
 
 - Operator ownership recovery (`admin-reown`) reassigns an owner, which the core says is fixed.
-- The secrets mount refuses requests the core's data plane accepts.
 - A lifecycle hook runs on a data-plane write, an invocation with no request caller.
 - Delegated and path-scoped tokens bound a credential below its principal's authority, so a refusal
   there comes before the answer the core gives a caller who may not read.
@@ -80,7 +79,7 @@ under the old rule would make the extensions non-conforming.
 ## Alternatives considered
 
 - **Keep ADR-0115's literal rule and leave every interaction in the core.** The core would then describe
-  ownership recovery, the secrets-mount refusals, hooks on writes and delegation bounds without defining
+  ownership recovery, hooks on writes and delegation bounds without defining
   them, and it would stay far above the size goal of the split. Rejected.
 - **Let an extension relax anything while its token is advertised.** A later extension could then relax
   a security MUST quietly. The closed list of points puts every relaxation in front of a core reviewer.
@@ -118,4 +117,4 @@ No change to the wire, so none for the HTTP API, the host `/mcp` facet, the
 ## References
 
 restact/restact#40, restact/restact#64; ADR-0114, ADR-0115, ADR-0111 (E1, E4), ADR-0083
-(`targeted-invalidation`), ADR-0087 (secrets mount). The core draft's "Extension specifications" section.
+(`targeted-invalidation`). The core draft's "Extension specifications" section.

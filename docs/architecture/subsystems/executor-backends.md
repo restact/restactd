@@ -108,8 +108,8 @@ implementations must give clients the same observable behavior.
   allowlist (`WORKER_INHERITED`, plus `WORKER_INHERITED_PG` for a PostgreSQL parent), the variables the command sets
   itself (the data directory, delegation, the ancestry guard, the object and storage caps, the WASI caps) and the
   parent's trace parent. Values a worker needs but whose settings it must not hold travel in `WireRequest`: the
-  resolved connector prefix and secrets mount pattern, which the worker installs on its engine before it runs the
-  verb, so the born-governed and mount rules decide the same way in both backends. The worker re-runs
+  resolved connector prefix, which the worker installs on its engine before it runs the
+  verb, so the born-governed rule decides the same way in both backends. The worker re-runs
   `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
   `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
   over nor listed as parent-only with a reason.

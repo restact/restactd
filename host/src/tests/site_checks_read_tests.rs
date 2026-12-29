@@ -21,7 +21,8 @@ use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 use crate::{HostBuilder, Principal};
 
 const PLAN: &str = "club:plan";
-const MOUNT: &str = "sec/{id}";
+/// Where the record of the secret `sec/key` is stored.
+const SECRET_RECORD: &str = "@secrets/sec/key";
 
 /// What the hook does after its first read.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -126,7 +127,6 @@ async fn catalog() -> Catalog {
     let store = FaultStore::new(Arc::new(MemStore::new()));
     let b = reading(&asked).register_native_verb("club/{id}:decl", declaring(), answers("{}"));
     let site = host_with(ran.on(b), store.clone(), |e| {
-        e.set_secrets_mount_pattern(Some(MOUNT.into()));
         e.set_policy_inheritance(true);
     });
     let owner = admin();
@@ -141,7 +141,7 @@ async fn catalog() -> Catalog {
     let secret =
         [("$owner", "admin"), ("$policy", r#"{"read":["public"]}"#), ("value", "kumquat"), ("note", "kumquat")];
     let secret = secret.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-    store.put_attrs("sec/key", &secret).expect("seed");
+    store.put_attrs(SECRET_RECORD, &secret).expect("seed");
     // Only alice reads under `team`; the catalog below states no policy of its own.
     let team = [("$owner", json!("admin")), ("$policy", json!(r#"{"inherit":true,"read":["sub:alice"]}"#))];
     store.put_attrs("team", &team.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).expect("seed");
@@ -194,8 +194,8 @@ async fn every_failed_read_looks_the_same() {
         ("the caller named as owner", ask("club/catalog", "games", "alice"), "alice"),
         ("$owner", ask("club/catalog", "$owner", "admin"), "alice"),
         ("$policy", ask("club/catalog", "$policy", "admin"), "alice"),
-        ("a secret's value", ask("sec/key", "value", "admin"), "alice"),
-        ("a secret's other member", ask("sec/key", "note", "admin"), "alice"),
+        ("a secret's value", ask(SECRET_RECORD, "value", "admin"), "alice"),
+        ("a secret's other member", ask(SECRET_RECORD, "note", "admin"), "alice"),
         ("shared", ask("club/catalog", "tally", "admin"), "alice"),
         ("inherited", ask("club/catalog", "house", "admin"), "alice"),
         ("a declared default", ask("club/catalog", "seats", "admin"), "alice"),

@@ -6,7 +6,7 @@ summary: >-
 # ADR-0095 — Typed connectors: `rest-act:plugin/egress` re-dispositioned as a framework, `rest-act:plugin/llm` as its first interface, and the budget spend plane (feature `llm-connector`)
 
 - Builds on: [ADR-0094](0094-mediated-outbound-call.md) (the connector record, the SSRF/affinity/bounds rules, and the host-side credential splice are defined there and reused here unchanged)
-- Env flags: none new. The `llm` interface needs a mediated credential, so it is in service only on a host where `RESTACT_EGRESS_ALLOW` and the [ADR-0087] mount are both configured, but it is advertised on its own terms (D8), never as a consequence of another token.
+- Env flags: none new. The `llm` interface needs a mediated credential, so it is in service only on a host where `RESTACT_EGRESS_ALLOW` and a source of secrets ([ADR-0087]) are both configured, but it is advertised on its own terms (D8), never as a consequence of another token.
 - Feature token: `llm-connector` (Specification Required registry addition)
 - Capability-interfaces registry: `rest-act:plugin/egress` row re-dispositioned (D1); `rest-act:plugin/llm` added
 - Registry: `spec/registries/llm-providers.md` (Specification Required; D3), the versioned `provider` values, `anthropic-messages/v1` first
@@ -135,8 +135,8 @@ connector: the host splices it into the authentication slot the provider's regis
 (`x-api-key` for `anthropic-messages/v1`). The verb never names a header and never sees a
 placeholder; the [ADR-0094] D7 invariant holds with nothing on the guest's side to scrub. Every
 [ADR-0094] D3/D4 rule still applies: the runs-as-caller principal must hold `read` in the
-connector's own policy **and** on `secretRefs[0]`, the reference must be mount-resident, and the
-binding is **two-sided** (the reference's own `connectors` member must name this connector).
+connector's own policy **and** on `secretRefs[0]`, and the
+binding is **two-sided** (the secret's own `connectors` member must name this connector).
 
 ### D3 — The `llm` interface, minimally
 
@@ -524,7 +524,7 @@ refusal the verb can see and the audit records, never a weaker locus.
 
 **Token `llm-connector`** is advertised on its **own** condition: the host implements the `llm`
 interface **and** can splice a mediated credential (`RESTACT_EGRESS_ALLOW` configured and the
-[ADR-0087] mount in service, the same two facts [ADR-0094] D8 keys on, stated here independently).
+a source of secrets ([ADR-0087]) in service, the same two facts [ADR-0094] D8 keys on, stated here independently).
 `mediated-egress` is a *necessary* condition for the credential, never a *sufficient* one for this
 token: a host that offers the embedder surface but links no `llm` interface advertises
 `mediated-egress` alone, and a host that links `llm` but registers no embedder route still
@@ -585,7 +585,7 @@ runner bindings carry `droppedContent` (JavaScript) and `dropped_content` (Pytho
   continuation handles. Agents live in the embedder's agent plane with its admission gate, rails and
   durable record.
 - **No model credential in host configuration.** There is no `RESTACT_LLM_API_KEY`. The credential
-  is a governed secret reference; a host with no secrets mount has no `llm`.
+  is a governed secret; a host with no source of secrets has no `llm`.
 - **No streaming, images, documents, tools, embeddings, or structured output** (each an additive
   method or a sibling interface under its own token).
 - **No `http`-typed interface.** D1 says what a future one must look like; nothing here specifies one.

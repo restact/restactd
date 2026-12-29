@@ -119,10 +119,6 @@ pub struct WireRequest {
     /// without the prefix a verb's create under it would skip the born-governed check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_connector_prefix: Option<String>,
-    /// The parent's resolved secrets mount pattern (ADR-0087): the worker's environment holds no secrets
-    /// setting, and without the pattern a verb could write a mount member's `value`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secrets_mount_pattern: Option<String>,
     /// Present for an HTTP entry (ADR-0161 D10): what the worker's root frame sees and the pin of the
     /// record the parent resolved. Absent for every other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1322,7 +1318,7 @@ impl ProcessExecutor {
         blob_scope: &str,
     ) -> WireRequest {
         let hook_allowance = self.inner.hook_allowances();
-        let (egress_connector_prefix, secrets_mount_pattern) = self.inner.worker_hand_over();
+        let egress_connector_prefix = self.inner.worker_hand_over();
         WireRequest {
             root: route.to_string(),
             input_b64: b64(input),
@@ -1353,7 +1349,6 @@ impl ProcessExecutor {
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
             parent_persists_history: self.inner.event_bus().persists_history(),
             egress_connector_prefix,
-            secrets_mount_pattern,
             http_entry: http.map(|r| r.wire.clone()),
             parent_pid: std::process::id(),
             confinement: self.confinement.clone(),
@@ -2627,27 +2622,9 @@ impl Executor for ProcessExecutor {
     ) -> Result<bool, InvokeError> {
         Executor::object_put_origin(&self.inner, object_path, principal, incoming, removals, pre, origin)
     }
-    // ADR-0087: the mediated secrets mount is parent-side state (the backend
-    // handle lives only on the parent's WasmtimeExecutor, exactly like the
-    // registry + store above) — delegate to `inner` rather than a worker.
-    fn secret_seal(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        value: zeroize::Zeroizing<Vec<u8>>,
-        if_version: Option<&str>,
-        origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<crate::wasm_exec::Sealed, InvokeError> {
-        self.inner.secret_seal(object_path, principal, value, if_version, origin)
-    }
-    fn secret_mount_delete(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        pre: &crate::Preconditions,
-        cascade: bool,
-    ) -> Result<(), InvokeError> {
-        self.inner.secret_mount_delete(object_path, principal, pre, cascade)
+    // Parent-side state (ADR-0087): the backend is only on the parent's executor.
+    fn secrets(&self) -> &crate::wasm_exec::ExecCtx {
+        self.inner.secrets()
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
@@ -3089,7 +3066,6 @@ mod tests {
                 replay_epoch: None,
                 parent_persists_history: false,
                 egress_connector_prefix: Some("connectors/".to_string()),
-                secrets_mount_pattern: Some("secrets/{id}".to_string()),
                 http_entry: None,
                 parent_pid: 0,
                 confinement: Default::default(),
@@ -3098,7 +3074,6 @@ mod tests {
             let json = serde_json::to_string(&req).unwrap();
             let back: WireRequest = serde_json::from_str(&json).unwrap();
             assert_eq!(back.egress_connector_prefix.as_deref(), Some("connectors/"));
-            assert_eq!(back.secrets_mount_pattern.as_deref(), Some("secrets/{id}"));
             assert_eq!(back.groups, vec!["platform".to_string(), "oncall".to_string()]);
             assert_eq!(back.roles, vec!["editor".to_string()]);
             assert_eq!(back.scopes, vec!["read".to_string(), "write".to_string()]);
@@ -3108,7 +3083,7 @@ mod tests {
                 "scopes":[],"roles":[],"claims":{}}"#;
             let back: WireRequest = serde_json::from_str(legacy).unwrap();
             assert!(back.groups.is_empty());
-            assert!(back.egress_connector_prefix.is_none() && back.secrets_mount_pattern.is_none());
+            assert!(back.egress_connector_prefix.is_none());
         }
         /// ADR-0187: the call tree's write scope rides the request as its canonical text, and a request without one
         /// stays byte-identical to what the parent sent before the feature.
@@ -3206,25 +3181,23 @@ mod tests {
             assert_eq!(got.as_deref(), Some("zed"));
             assert_eq!(wire(&pe), None, "the pin does not outlive the invoke");
         }
-        /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own
-        /// environment holds neither setting, so what it derived there must be replaced, not merged.
-        fn a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern() {
+        /// The parent's resolved connector prefix is what a worker adopts: its own environment holds no such setting, so
+        /// what it derived there must be replaced, not merged.
+        fn a_worker_adopts_the_parents_resolved_prefix() {
             let tmp = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(tmp.path()).unwrap());
             let mut parent = WasmtimeExecutor::new(store.clone()).unwrap();
-            assert_eq!(parent.worker_hand_over(), (None, None), "an unconfigured host hands over nothing");
+            assert_eq!(parent.worker_hand_over(), None, "an unconfigured host hands over nothing");
             parent.set_egress_connector_prefix(Some("connectors/".to_string()));
-            parent.set_secrets_mount_pattern(Some("secrets/{id}".to_string()));
             let handed = parent.worker_hand_over();
-            assert_eq!(handed, (Some("connectors/".to_string()), Some("secrets/{id}".to_string())));
+            assert_eq!(handed.as_deref(), Some("connectors/"));
 
             let mut worker = WasmtimeExecutor::new(store).unwrap();
             worker.set_egress_connector_prefix(Some("from-env/".to_string()));
-            worker.set_secrets_mount_pattern(Some("env-secrets/{id}".to_string()));
-            worker.adopt_worker_hand_over(handed.0, handed.1);
-            assert_eq!(worker.worker_hand_over(), (Some("connectors/".to_string()), Some("secrets/{id}".to_string())));
-            worker.adopt_worker_hand_over(None, None);
-            assert_eq!(worker.worker_hand_over(), (None, None), "an absent hand-over clears what the worker derived");
+            worker.adopt_worker_hand_over(handed);
+            assert_eq!(worker.worker_hand_over().as_deref(), Some("connectors/"));
+            worker.adopt_worker_hand_over(None);
+            assert_eq!(worker.worker_hand_over(), None, "an absent hand-over clears what the worker derived");
         }
         crate::tests::test_support::run_cases!(
             wire_request_round_trips_full_principal_incl_groups,
@@ -3234,7 +3207,7 @@ mod tests {
             the_parent_marks_the_wire_request_inside_a_firing_only,
             the_worker_request_carries_the_firing_pin_only_when_one_is_set,
             the_parent_fills_the_wire_firing_pin_from_the_invoke_it_is_running,
-            a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern,
+            a_worker_adopts_the_parents_resolved_prefix,
         );
     }
 
@@ -4597,18 +4570,9 @@ mod tests {
             connector.insert("budget".to_string(), serde_json::Value::from("ws/1/budget".to_string()));
             crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/anthropic", &connector)
                 .expect("seed connector");
-            let mut secret = BTreeMap::new();
-            secret.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-            secret.insert(
-                "$policy".to_string(),
-                serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
-            );
-            secret.insert("version".to_string(), serde_json::Value::from("1"));
-            secret.insert(
-                "connectors".to_string(),
-                serde_json::Value::from(r#"["ws/1/connectors/anthropic"]"#.to_string()),
-            );
-            crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &secret).expect("seed secret");
+            let secret = crate::tests::secrets_rig::planted("alice", &["ws/1/connectors/anthropic"]);
+            let record = crate::wasm_exec::secret_records::record_key("ws/1/secrets/key");
+            crate::store::Store::put_attrs(store.as_ref(), &record, &secret).expect("seed secret");
             let mut budget = BTreeMap::new();
             budget.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
             budget.insert(
@@ -9460,7 +9424,7 @@ mod tests {
             ("RESTACT_GUEST_LOG_BURST", "5"),
             ("RESTACT_DEMO_NATIVE", "1"),
             ("RESTACT_FUTURE_SECRET_TOKEN", "x"),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_URL", "file:/x/secrets.json"),
             ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=x"),
             ("HOME", "/home/x"),
             ("PATH", "/usr/bin"),
@@ -9716,8 +9680,7 @@ mod tests {
         "RESTACT_REQUIRE_SCRIPT_TIERS",
         "RESTACT_RESERVED_SUBJECT_PREFIXES",
         "RESTACT_SCHEDULE_MIN_INTERVAL_SECS",
-        // The secrets backend's location, mount and credential: the parent hands a worker the resolved mount
-        // pattern, never these.
+        // The secrets backend's location and credential, and the retired mount, whose setting refuses boot.
         "RESTACT_SECRETS_MOUNT",
         "RESTACT_SECRETS_TOKEN_FILE",
         "RESTACT_SECRETS_URL",
@@ -10027,9 +9990,9 @@ mod tests {
         ("RESTACT_QUOTA_FUEL", "the parent owns the ledger and debits the fuel a worker reports"),
         ("RESTACT_QUOTA_VERBS", "the parent owns the ledger"),
         ("RESTACT_QUOTA_WINDOW_SECS", "the parent owns the ledger"),
-        ("RESTACT_SECRETS_MOUNT", "the worker's own read finds nothing; the parent hands over the resolved mount pattern"),
+        ("RESTACT_SECRETS_MOUNT", "retired; the server's boot refuses it"),
         ("RESTACT_SECRETS_TOKEN_FILE", "the backend credential is opened only by the server"),
-        ("RESTACT_SECRETS_URL", "the parent hands over the resolved mount pattern; the location can name the credentials file"),
+        ("RESTACT_SECRETS_URL", "the backend is opened only by the server; the location can name the credentials file"),
         ("RESTACT_SSE_MAX_SECS", "the serving parent bounds one SSE stream; a worker serves none"),
         ("RESTACT_TEST_CHECKPOINT_PAUSE_DIR", "a test hook in the checkpoint, which only the server runs"),
         ("RESTACT_TEST_COMPILE_CHILD", "a debug-only seam the parent sets on a compile child it builds; the child's environment is otherwise empty, so no worker holds it"),
@@ -10492,7 +10455,7 @@ mod tests {
         use crate::site_checks::registry::{Served, SiteRegistry};
         use crate::site_checks::{Hook, Preparation, PrepareCall, Scope, SiteKind, SiteResult, Skip};
         use crate::tests::fault_store_tests::FaultStore;
-        use crate::tests::secret_seal_registry_tests::uploaded;
+        use crate::tests::test_support::uploaded;
         use crate::HostBuilder;
 
         const OCTETS: &str = "application/octet-stream";

@@ -2606,7 +2606,7 @@ else
   Y_KEY="pg-webhook-key-padding-to-32-bytes-or-more"
   Y_SEC="$RUN_DIR/y-sec"; mkdir -p "$Y_SEC"; chmod 700 "$Y_SEC"; printf '{}' > "$Y_SEC/secrets.json"; chmod 600 "$Y_SEC/secrets.json"
   # One secrets file for both nodes: each resolves the key from it.
-  start_two RESTACT_SECRETS_URL="file:$Y_SEC/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+  start_two RESTACT_SECRETS_URL="file:$Y_SEC/secrets.json" \
     RESTACT_WEBHOOK_VERIFICATION=on RESTACT_VERB_HTTP_HANDLERS=on || exit 2
   y_sig() { printf 'sha256=%s' "$(openssl dgst -sha256 -hmac "$Y_KEY" "$1" | sed 's/^.*= //')"; }
   # y_deliver NODE ROUTE BODYFILE -> sets YS (status), YH (lowercased headers), YB (body)
@@ -2617,14 +2617,11 @@ else
   }
   y_deploy() { # ROUTE SOURCE [extra query] -> HTTP status, on node A
     code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$2" \
-      "$A/act/modules?verb=$1:recv&kind=action&exec=public&http=true&verify=github&verify_secret=ws/1/secrets/$1&lang=text/javascript&runs_as=owner&wall_ms=30000${3:-}"
+      "$A/act/modules?verb=$1:recv&kind=action&exec=public&http=true&verify=github&verify_secret=ws/1/$1&lang=text/javascript&runs_as=owner&wall_ms=30000${3:-}"
   }
-  y_secret() { # NAME: the key, listed for NAME:recv owned by alice, written through node A -> the failing or last status
-    local c; c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-      --data-binary "{\"verifiers\":\"[{\\\"route\\\":\\\"$1:recv\\\",\\\"owner\\\":\\\"alice\\\"}]\"}" "$A/act/ws/1/secrets/$1")
-    case "$c" in 2??) ;; *) printf '%s' "$c"; return;; esac
-    code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-      --data-binary "{\"value\":\"$Y_KEY\"}" "$A/act/ws/1/secrets/$1:seal"
+  y_secret() { # NAME: the key, listed for NAME:recv owned by alice, written through node A -> the status
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      --data-binary "{\"value\":\"$Y_KEY\",\"verifiers\":[{\"route\":\"$1:recv\",\"owner\":\"alice\"}]}" "$A/secrets/ws/1/$1"
   }
   y_has_verb() { code_of -H "Authorization: Bearer $ALICE" "$B/act/$1:recv/policy"; }
   Y_RUN='function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
@@ -2663,35 +2660,41 @@ else
 fi
 
 # ============================================================================
-say "Phase Z: two nodes race a seal at one ifVersion (ADR-0087)"
+say "Phase Z: two nodes race a PUT of a secret at one ETag (ADR-0087)"
 truncate_all
 Z_SEC="$RUN_DIR/z-sec"; mkdir -p "$Z_SEC"; chmod 700 "$Z_SEC"; printf '{}' > "$Z_SEC/secrets.json"; chmod 600 "$Z_SEC/secrets.json"
-start_two RESTACT_SECRETS_URL="file:$Z_SEC/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || exit 2
-z_seal() { # NODE NAME BODY -> the response body, a newline, the status
-  curl -s -m $REQ_MAX -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-    --data-binary "$3" "$1/act/ws/1/secrets/$2:seal"
+# Both nodes use one secrets file on this machine, which is what the start-up warning asks for.
+start_two RESTACT_SECRETS_URL="file:$Z_SEC/secrets.json" || exit 2
+z_put() { # OUT NODE NAME VALUE [curl args...] -> OUT.h the header fields, OUT.s the status
+  local out="$1" node="$2" name="$3" value="$4"; shift 4
+  curl -s -m $REQ_MAX -D "$out.h" -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    "$@" --data-binary "{\"value\":\"$value\"}" "$node/secrets/ws/1/$name" > "$out.s"
 }
-z_version() { printf '%s' "$1" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'; }
+z_etag() { tr -d '\r' < "$1.h" | sed -n 's/^[Ee][Tt][Aa][Gg]: *//p'; }
 z_bad=
 for z in 1 2 3 4 5 6 7 8 9 10; do
-  r=$(z_seal "$A" "race$z" '{"value":"sk-test-race-0"}'); v=$(z_version "$r")
-  if [ "${r##*$'\n'}" != 200 ] || [ -z "$v" ]; then z_bad="round $z setup: $r"; break; fi
-  z_seal "$A" "race$z" "{\"value\":\"sk-test-race-a\",\"ifVersion\":\"$v\"}" > "$RUN_DIR/z.a" &
+  z_put "$RUN_DIR/z.0" "$A" "race$z" "sk-test-race-$z-0"; e=$(z_etag "$RUN_DIR/z.0")
+  if [ "$(cat "$RUN_DIR/z.0.s")" != 201 ] || [ -z "$e" ]; then z_bad="round $z setup: $(cat "$RUN_DIR/z.0.s"), ETag '$e'"; break; fi
+  z_put "$RUN_DIR/z.a" "$A" "race$z" "sk-test-race-$z-a" -H "If-Match: $e" &
   z_a=$!
-  z_seal "$B" "race$z" "{\"value\":\"sk-test-race-b\",\"ifVersion\":\"$v\"}" > "$RUN_DIR/z.b" &
+  z_put "$RUN_DIR/z.b" "$B" "race$z" "sk-test-race-$z-b" -H "If-Match: $e" &
   z_b=$!
   wait "$z_a" "$z_b"
-  ra=$(cat "$RUN_DIR/z.a"); rb=$(cat "$RUN_DIR/z.b")
-  case "${ra##*$'\n'} ${rb##*$'\n'}" in
-    "200 412") won=$(z_version "$ra") ;;
-    "412 200") won=$(z_version "$rb") ;;
-    *) z_bad="round $z: A ${ra##*$'\n'}, B ${rb##*$'\n'} (want one 200 and one 412)"; break ;;
+  sa=$(cat "$RUN_DIR/z.a.s"); sb=$(cat "$RUN_DIR/z.b.s")
+  case "$sa $sb" in
+    "200 412") won=a; lost=b ;;
+    "412 200") won=b; lost=a ;;
+    *) z_bad="round $z: A $sa, B $sb (want one 200 and one 412)"; break ;;
   esac
-  # The recorded version is the winner's, read through the node that did not necessarily serve it.
-  r=$(z_seal "$B" "race$z" "{\"value\":\"sk-test-race-c\",\"ifVersion\":\"$won\"}")
-  [ "${r##*$'\n'}" = 200 ] || { z_bad="round $z: the winner's version $won no longer matches: $r"; break; }
+  # The file may hold a value raw or as base64.
+  z_holds() { grep -qF -e "$1" -e "$(printf '%s' "$1" | openssl base64 -A)" "$Z_SEC/secrets.json"; }
+  z_holds "sk-test-race-$z-$won" || { z_bad="round $z: the winner's value is not in the secrets file"; break; }
+  z_holds "sk-test-race-$z-$lost" && { z_bad="round $z: the refused value is in the secrets file"; break; }
+  # The stored version is the winner's, read through the node that did not necessarily serve it.
+  z_put "$RUN_DIR/z.c" "$B" "race$z" "sk-test-race-$z-c" -H "If-Match: $(z_etag "$RUN_DIR/z.$won")"
+  [ "$(cat "$RUN_DIR/z.c.s")" = 200 ] || { z_bad="round $z: the winner's ETag no longer matches: $(cat "$RUN_DIR/z.c.s")"; break; }
 done
-[ -z "$z_bad" ] && ok "Phase Z: ten races, each one 200 and one 412, and the winner's version recorded" || bad "Phase Z: $z_bad"
+[ -z "$z_bad" ] && ok "Phase Z: ten races, each one 200 and one 412, and only the winner's value and version stored" || bad "Phase Z: $z_bad"
 stop_hosts
 
 # ============================================================================

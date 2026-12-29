@@ -34,7 +34,7 @@ re-creation could commit before the topic held any deletion boundary, and under 
 - **D2 — onDelete is recorded before the store delete.** `publish_delete_boundary`
   (`host/src/wasm_exec.rs`), called from `object_delete_locked` (`host/src/wasm_exec/data.rs`),
   records the event inside the delete's critical section, after every refusal a client can cause
-  (authority, HTTP preconditions, the secrets mount's `pre_check`). The onDelete hook still fires
+  (authority, HTTP preconditions). The onDelete hook still fires
   after the lock is released, so a hook can re-enter. Each delete records exactly one onDelete.
 - **D3 — The deletion boundary fails closed.** If the transport cannot record it (the PostgreSQL
   transport returns seq 0), the DELETE is refused `503 unavailable` and nothing is deleted
