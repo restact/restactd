@@ -236,7 +236,7 @@ The host keeps the cache bounded with a lock file in the cache directory, and th
 Setting `RESTACT_EGRESS_ALLOW` turns on mediated outbound calls, and the host checks the surrounding configuration before it starts. Three messages, in the order you will meet them:
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset RESTACT_EGRESS_ALLOW.
+error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, register HostBuilder::secret_lookup in a program that embeds the server, or unset RESTACT_EGRESS_ALLOW.
 ```
 
 Configure the secrets mount: `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json` and `RESTACT_SECRETS_MOUNT=ws/{ws}/secrets/{name}` (or an OpenBao URL on a build with the `openbao` feature). The secrets file must be mode `0600` in a directory that is not group- or world-writable, or the host reports `fatal: cannot open RESTACT_SECRETS_URL=…`.

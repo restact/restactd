@@ -42,8 +42,10 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
   D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
-  and the host-side splice — one of the three callers of `SecretsBackend::resolve()` (ADR-0087's
-  reserved seam; the others are the deploy-time verify check in `http_verb/verify_deploy.rs` and the webhook key cache in `http_verb/webhook/keys.rs`), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
+  and the host-side splice. Its secrets come through **`secret_lookup.rs`**, the one question every use of a secret asks (this call,
+  `llm.rs`, the deploy-time verify check in `http_verb/verify_deploy.rs` and a webhook delivery): an embedder's `SecretLookup`
+  (`HostBuilder::secret_lookup`), asked at every use and never cached, or the server's own secrets, whose `BuiltIn` form and the webhook
+  key cache in `http_verb/webhook/keys.rs` are the two callers of `SecretsBackend::resolve()` (ADR-0087's reserved seam). The values live in a `SecretValue` newtype that zeroizes on drop and whose
   `Debug` prints `[redacted:secret]`, never a value and never a length —
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
@@ -143,7 +145,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   backing `list_objects`/`GET /act` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; the log format and catch-up are **`object_log.rs`**, ADR-0218; every write catches up under the exclusive index lock, and only a server's store may fold, `FsStore::with_folding`; `@shared/<def-path>` keys hold `shared`-scoped properties). Listings
   and queries take sort keys first (`page_keys`; a `PageKey` holds a sort value's first 1,024 bytes and
-  its SHA-256) and records after (`load_rows`, bounded by bytes). `GET /act` (`list_page`), `query_objects`
+  its SHA-256) and records after (`load_rows`, bounded by bytes; a `Want::Only` load names the values it needs, and `QueryRow.left_out` holds every other stored name with whether its value names the subject, so a name missing from `attrs` is not proof that it is not stored). `GET /act` (`list_page`), `query_objects`
   (embedders and the native `query` capability) and the uploaded verb's `object.query`
   (`ExecCtx::verb_query`, page size clamped to `MAX_VERB_QUERY_LIMIT`, ADR-0071) share that page loop;
   the walk below a governing anchor loads the same way, and `query` returns whole rows for the replay floor's scan. Mem and Fs walk the path index, PostgreSQL uses

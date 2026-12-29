@@ -1660,8 +1660,7 @@ async fn upload_module_inner(
         return r.into_upload_response();
     }
     let runs_as_stated = p.runs_as.is_some();
-    let secrets_mount = rules.secrets_mount.clone();
-    let secrets_backend = state.secrets_backend.clone();
+    let secrets = state.secret_parts();
 
     // Declared schemas (ADR-0137): refused before any deploy side effect.
     let mut schemas = crate::registry::VerbSchemas::default();
@@ -1850,6 +1849,8 @@ async fn upload_module_inner(
                 Some(r) => prepared_from(&*exec, &verb, &bytes, opts, r),
             }
         };
+        // As slow as the service an embedder asks, so it too runs before any lock.
+        let asked = if skip { None } else { ask_embedder(&*exec, &who, &verb, &opts, &verify_param, &secrets) };
         let run = || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
@@ -2015,8 +2016,8 @@ async fn upload_module_inner(
             prior.as_ref(),
             &verify_param,
             runs_as_stated,
-            secrets_mount.as_deref(),
-            secrets_backend.as_ref(),
+            &secrets,
+            asked,
         )?;
         let effective_http = opts.http.clone();
         // RESTACT_QUOTA_VERBS: a CREATE (no stored record at this route) for an owner already at the
@@ -2275,6 +2276,36 @@ fn kept_declaration(prior: Option<&crate::executors::ExactRegistration>) -> Opti
     prior.and_then(|r| r.http.clone()).filter(|h| h.verify.is_some())
 }
 
+/// Ask an embedder's lookup about the `verify` this deployment is expected to leave, judged without a lock:
+/// [`resolve_verify`] decides under it and uses the answer only for the same question. `None` where there is nothing to
+/// ask, or where the deployer is not the owner and is refused there.
+fn ask_embedder(
+    exec: &dyn crate::executors::Executor,
+    who: &Principal,
+    verb: &str,
+    opts: &DeployOptions,
+    param: &crate::http_verb::VerifyParam,
+    secrets: &crate::secret_lookup::SecretParts,
+) -> Option<crate::http_verb::verify_deploy::Asked> {
+    use crate::http_verb::{VerifyDecl, VerifyParam};
+    secrets.embedder.as_ref()?;
+    let prior = exec.verb_registration_at(verb);
+    let owner = prior.as_ref().map_or(&opts.policy.owner, |r| &r.policy.owner);
+    if !Subject::Owner.matches(who, owner) {
+        return None;
+    }
+    let verify = match param {
+        VerifyParam::Set { scheme, secret } if opts.http.is_some() => {
+            VerifyDecl { scheme: scheme.clone(), secret: secret.clone(), accepted_by: who.label().to_string() }
+        }
+        VerifyParam::Absent => prior.as_ref()?.http.as_ref()?.verify.clone()?,
+        _ => return None,
+    };
+    let (route, owner) = (crate::registry::canonical_route(verb), owner.clone());
+    let read = |_: &str, _: &Principal| Ok(None);
+    Some(crate::http_verb::verify_deploy::Asked::ask(&secrets.source(&read), verify, route, owner, who))
+}
+
 /// Resolve `verify` against the stored record and check the result (ADR-0161 D4, D22): a verb
 /// that is verify-gated keeps its gate unless the deployment says `verify=none`, the record's
 /// invariants hold, and the secret reference passes its checks. Returns the warnings.
@@ -2287,11 +2318,10 @@ fn resolve_verify(
     prior: Option<&crate::executors::ExactRegistration>,
     param: &crate::http_verb::VerifyParam,
     runs_as_stated: bool,
-    mount: Option<&str>,
-    backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
+    secrets: &crate::secret_lookup::SecretParts,
+    asked: Option<crate::http_verb::verify_deploy::Asked>,
 ) -> Result<Vec<String>, GateOrDeploy> {
     use crate::http_verb::{VerifyDecl, VerifyParam};
-    let refused = |status: StatusCode, code: &'static str, detail: String| GateOrDeploy::Gate { status, code, detail };
     let invalid = |refusal| GateOrDeploy::Param { status: StatusCode::BAD_REQUEST, code: "invalid-input", refusal };
     let prior_http = prior.and_then(|r| r.http.clone());
     let prior_verify = prior_http.as_ref().and_then(|h| h.verify.clone());
@@ -2349,32 +2379,17 @@ fn resolve_verify(
     .map_err(invalid)?;
     if let Some(v) = opts.http.as_ref().and_then(|h| h.verify.as_ref()) {
         let route = crate::registry::canonical_route(verb);
-        let mut fault = None;
-        let checked = crate::http_verb::verify_deploy::check_secret(
-            mount,
-            v,
-            &route,
-            &opts.policy.owner,
-            |r| {
-                let read = exec.object_get_for_use(r, who).unwrap_or_else(|e| {
-                    fault = Some(e);
-                    None
-                });
-                read.map(|(record, _)| record)
-            },
-            |r| backend.and_then(|b| crate::http_verb::verify_deploy::resolve_secret(b.as_ref(), r)),
-        );
-        // A store fault is `unavailable`, not the refusal the check gives a record it could not see.
-        if let Some(e) = fault {
-            return Err(match e {
-                InvokeError::Unavailable(detail) => refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail),
-                e => GateOrDeploy::Invoke(e),
-            });
-        }
-        warnings.extend(checked.map_err(|r| GateOrDeploy::Param {
-            status: StatusCode::FORBIDDEN,
-            code: r.code,
-            refusal: InputRefusal::new(r.cause, r.detail),
+        let read = |path: &str, princ: &Principal| Ok(exec.object_get_for_use(path, princ)?.map(|(record, _)| record));
+        let owner = &opts.policy.owner;
+        let checked = if secrets.embedder.is_some() {
+            crate::http_verb::verify_deploy::Asked::answer(asked, v, &route, owner)
+        } else {
+            crate::http_verb::verify_deploy::check_secret(&secrets.source(&read), v, &route, owner, who)
+        };
+        warnings.extend(checked.map_err(|r| match r.status {
+            // No parameter is at fault, and a gate's `503` invites the retry.
+            StatusCode::SERVICE_UNAVAILABLE => GateOrDeploy::Gate { status: r.status, code: r.code, detail: r.detail },
+            status => GateOrDeploy::Param { status, code: r.code, refusal: InputRefusal::new(r.cause, r.detail) },
         })?);
     }
     Ok(warnings)

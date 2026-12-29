@@ -275,12 +275,15 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         require_status(&resp, &[200, 204], "deleting a secret")
     }
 
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        // Nothing can exist at a key this adapter cannot address.
-        if !Self::key_addressable(key) {
+    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        // Nothing can exist at a key this adapter cannot address, or at a version KV v2 never gives. It reads
+        // `version=0` as "the latest", so that one must not be sent.
+        let known = version.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == version);
+        if !known || !Self::key_addressable(key) {
             return Ok(None);
         }
-        let resp = match self.agent.get(&self.data_url(key)?).header("X-Vault-Token", self.token.as_str()).call() {
+        let url = format!("{}?version={version}", self.data_url(key)?);
+        let resp = match self.agent.get(&url).header("X-Vault-Token", self.token.as_str()).call() {
             Ok(r) => r,
             Err(ureq::Error::StatusCode(404)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
@@ -761,8 +764,8 @@ mod tests {
     struct MockKvState {
         /// key -> Unix-seconds `created_time` per version, index 0 = version 1.
         versions: HashMap<String, Vec<u64>>,
-        /// key -> current version's `value_b64`.
-        values: HashMap<String, String>,
+        /// key -> `value_b64` per version, index 0 = version 1.
+        values: HashMap<String, Vec<String>>,
     }
 
     const MOCK_TOKEN: &str = "s.test-token";
@@ -850,6 +853,9 @@ mod tests {
         let Some((kind, key)) = rest.split_once('/') else {
             return (404, r#"{"errors":[]}"#.to_string());
         };
+        // As KV v2 reads it: no `version`, or 0, is the latest.
+        let (key, query) = key.split_once('?').unwrap_or((key, ""));
+        let wanted: usize = query.strip_prefix("version=").and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut st = state.lock().unwrap();
         match (method, kind) {
             ("POST", "data") | ("PUT", "data") => {
@@ -861,16 +867,17 @@ mod tests {
                 let entry = st.versions.entry(key.to_string()).or_default();
                 entry.push(now);
                 let version = entry.len() as u64;
-                st.values.insert(key.to_string(), value_b64);
+                st.values.entry(key.to_string()).or_default().push(value_b64);
                 (200, format!(r#"{{"data":{{"version":{version}}}}}"#))
             }
-            ("GET", "data") => match st.versions.get(key) {
-                None => (404, r#"{"errors":[]}"#.to_string()),
-                Some(_) => {
-                    let value_b64 = st.values.get(key).cloned().unwrap_or_default();
-                    (200, format!(r#"{{"data":{{"data":{{"value_b64":"{value_b64}"}},"metadata":{{}}}}}}"#))
+            ("GET", "data") => {
+                match st.values.get(key).and_then(|all| if wanted == 0 { all.last() } else { all.get(wanted - 1) }) {
+                    None => (404, r#"{"errors":[]}"#.to_string()),
+                    Some(value_b64) => {
+                        (200, format!(r#"{{"data":{{"data":{{"value_b64":"{value_b64}"}},"metadata":{{}}}}}}"#))
+                    }
                 }
-            },
+            }
             ("GET", "metadata") => match st.versions.get(key) {
                 None => (404, r#"{"errors":[]}"#.to_string()),
                 Some(created_times) => {
@@ -997,7 +1004,7 @@ mod tests {
         assert_eq!(b.put(key, b"v").unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert!(b.delete(key).is_ok());
         assert!(b.meta(key).unwrap().is_none());
-        assert!(b.resolve(key).unwrap().is_none());
+        assert!(b.resolve(key, "1").unwrap().is_none());
         assert!(listener.accept().is_err(), "the adapter dialled the backend for a refused key");
     }
 
@@ -1073,16 +1080,16 @@ mod tests {
         assert!(backend.meta("k1").unwrap().is_none());
         let m1 = backend.put("k1", b"hello").unwrap();
         assert_eq!(m1.version, 1);
-        let resolved = backend.resolve("k1").unwrap().unwrap();
+        let resolved = backend.resolve("k1", "1").unwrap().unwrap();
         assert_eq!(&resolved[..], b"hello");
         let m2 = backend.put("k1", b"world").unwrap();
         assert_eq!(m2.version, 2);
         assert_eq!(m2.created_at_unix, m1.created_at_unix, "birth timestamp stable across rotation");
-        let resolved = backend.resolve("k1").unwrap().unwrap();
+        let resolved = backend.resolve("k1", "2").unwrap().unwrap();
         assert_eq!(&resolved[..], b"world", "resolve returns the LAST put's bytes");
         backend.delete("k1").unwrap();
         assert!(backend.meta("k1").unwrap().is_none());
-        assert!(backend.resolve("k1").unwrap().is_none());
+        assert!(backend.resolve("k1", "2").unwrap().is_none());
         // Idempotent.
         backend.delete("k1").unwrap();
     }
@@ -1177,7 +1184,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token_path = write_test_token(dir.path(), "s.REDIRECT-LEAK-SENTINEL\n");
         let backend = OpenBaoSecretsBackend::open(&format!("{base}/secret"), &token_path).unwrap();
-        let result = backend.resolve("leak");
+        let result = backend.resolve("leak", "1");
         assert!(
             result.is_err(),
             "a redirected OpenBao read must fail closed, not silently follow to an unvalidated \
@@ -1220,7 +1227,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token_path = write_test_token(dir.path(), "s.test-token\n");
         let backend = OpenBaoSecretsBackend::open(&format!("http://{addr}/secret"), &token_path).unwrap();
-        let result = backend.resolve("leak");
+        let result = backend.resolve("leak", "1");
         assert!(
             result.is_err(),
             "a non-200 status (here 302, with a body shaped like a valid KV read) must be \

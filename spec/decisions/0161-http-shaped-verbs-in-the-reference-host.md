@@ -71,17 +71,17 @@ Several of the draft's rules meet the engine as it stands:
   - `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICATION` are strict booleans read through
     `parse_switch`. Any other value refuses boot.
   - `AppState.http_verbs: Option<HttpVerbsConfig>` is `Some` exactly when the first switch is on.
-  - Its `webhooks: Option<WebhookConfig>` is `Some` exactly when both are on and a secrets mount is
-    configured.
+  - Its `webhooks: Option<WebhookConfig>` is `Some` exactly when both are on and the host has a source of secrets: a
+    secrets mount, or an embedder's lookup ([ADR-0087](0087-secrets-backend-and-mediated-mount.md#a-lookup-an-embedder-supplies-restactd2776)).
   - Verification is offered only over a filesystem or PostgreSQL store (D21). The refusal applies to an
     explicit `RESTACT_WEBHOOK_VERIFICATION=on` with the in-memory store, which refuses boot. At the
     default, a host with a mount and no durable store does not offer verification and logs `warning:
     webhook verification needs a durable store, so it is not offered`, as for the no-mount case.
   - Discovery advertises the two tokens from those fields, as for `secrets-management` and
     `mediated-egress`; every gate below reads them.
-  - Webhook verification switched on with no mount is not an error. The token is not advertised, and
-    boot logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so
-    webhook verification is not offered`.
+  - Webhook verification switched on with no source of secrets is not an error. The token is not
+    advertised, and boot logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but there is neither a
+    secrets mount nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered`.
   - **Dependent variables.** `RESTACT_VERB_HTTP_REQUEST_HEADERS`, `_REDIRECT_ORIGINS` and the three
     webhook limits are always parsed, and an invalid value refuses boot whatever the switches say,
     so a typo shows at boot whichever way the switches are set. A valid one with no effect logs
@@ -432,11 +432,13 @@ Several of the draft's rules meet the engine as it stands:
   - **The key.** Step 5's checks on the reference (the mount, the `verifiers` listing and the
     owner's `read`) are store reads on every delivery, as the draft requires, so revoking the listing
     or the read stops deliveries at once. Only the key's value is cached.
-    - **The cache.** The parent keeps resolved keys by reference path, each in a `SecretValue`,
+    - **An embedder's lookup** decides all of this and is asked at every delivery, on a blocking thread. Nothing of its answer is
+      cached, so the rules below don't apply to it, and a mismatch is final. It shares a semaphore of 32 permits, of which one owner
+      holds at most half.
+    - **The cache.** The parent keeps resolved keys by reference path and the `version` the reference names at that delivery, each in a `SecretValue`,
       which moves from `egress.rs` to `secrets.rs` so both callers share the newtype that zeroizes on
       drop. An entry serves for 30 seconds from its resolve; expired entries are dropped on lookup and
-      by a sweep once a minute, so the cache holds at most one key per reference a verify-gated verb
-      names.
+      by a sweep once a minute. A write through the mount drops every version of the name.
     - **A miss.** The key is resolved through `SecretsBackend::resolve` on the blocking pool, never
       on the reactor; concurrent deliveries for one reference wait on a single resolve. One owner tag
       has at most one resolve in flight, so an owner naming many references can't hold every permit.
@@ -452,14 +454,15 @@ Several of the draft's rules meet the engine as it stands:
       step-5 `503` carries `Retry-After: 1` and one detail, so the header doesn't tell an anonymous
       sender that the reference checks passed.
     - **A mismatch.** When step 6 fails with a key resolved more than 5 seconds earlier and a resolve
-      permit is free, the host resolves once more and checks again, so a key rotated on another node
-      verifies at once. Without a free permit the delivery is refused as a mismatch, audited
+      permit is free, the host resolves once more and checks again, which covers
+      a version number that a deleted and re-created key used before. The old key of such a name still verifies
+      on another node until its entry expires; versions that never repeat close that (restactd#2777). Without a free permit the delivery is refused as a mismatch, audited
       `rate-limited`. A mismatch with a key resolved in the last 5 seconds is final, audited
       `mismatch`. A flood of forgeries costs the backend at most one call per reference every 5
       seconds.
     - **Invalidation.** A write or delete through the secrets mount drops the entry on the node that
-      made it, at once. Another node picks up the change at its next refresh after a mismatch, or
-      within 30 seconds.
+      made it, at once. Another node picks up the change at the next delivery, because the reference it
+      reads names a new version.
     - The cache serves every secrets backend, the file backend included, so the two behave alike.
   - **The facet.** It runs the same steps with no header fields, so it gets
     `403 signature-invalid` with the reason `missing-header`.
@@ -660,6 +663,8 @@ Several of the draft's rules meet the engine as it stands:
       `verifiers` member, said as egress says it for `connectors`, or one that parsed without this
       route, with the exact entry expected, `{"route":"…","owner":"…"}`. A delivery's `503` stays
       the same in every case, since its sender can't act on the difference.
+    - An embedder's lookup answers for the first three. One that fails refuses the deployment `503 unavailable`, and nothing is
+      stored. One that permits the use but has no value yet is accepted, as a reference without a value is.
     - `secret-too-short` says "the secret is shorter than the 16 bytes webhook verification needs;
       generate a longer one at the sender (GitHub accepts any length; `openssl rand -hex 32` gives
       64 characters) and write it to the reference again". It never prints the length.
@@ -817,7 +822,7 @@ Several of the draft's rules meet the engine as it stands:
   frame returns, not at the call, and they take ADR-0046's sorted locks.
 - **Filesystem hosts.** They gain their first durable piece of shared state, at the cost of one
   `fdatasync` per accepted delivery, and one more store artifact for checkpoints and restores.
-- **Secrets.** `SecretsBackend::resolve` has two callers, both only in the parent and both holding
+- **Secrets.** `SecretsBackend::resolve` is called only in the parent, which holds
   the value in `SecretValue`. A verification key stays in memory up to 30 seconds after its
   resolve, and up to a minute more until the sweep drops it.
 - **Clocks.** Nodes over PostgreSQL need their clocks within 60 seconds of the database's.
@@ -950,11 +955,9 @@ Several of the draft's rules meet the engine as it stands:
 - **Whose error it is, in the bridge.** A `400` that axum or hyper answers itself, with no
   problem body, to a request for a verb that declares `text/plain` passes the bridge's test and is
   shown as the verb's own.
-- **Key changes.** A key rotated or deleted directly in the backend, not through the mount, keeps
-  verifying on a node for up to 30 seconds. A change through the mount takes effect at once on the
-  node that made it, and on the others at their next mismatch or within 30 seconds. While forged
-  deliveries hold every resolve permit, a delivery signed with a key just rotated on another node
-  can be refused as a mismatch until the cached key expires. The sender's retry then verifies.
+- **Key changes.** A key deleted directly in the backend, not through the mount, keeps verifying on a
+  node for up to 30 seconds. One rotated there is never used, since the reference still names the
+  earlier version. A change through the mount takes effect at the next delivery on every node.
 - **The cost of a check.** An anonymous sender can make the host compute a MAC over up to 12 MiB per
   request; the semaphore bounds the CPU and the request timeout the wait. Every `/act` request may
   carry 12 MiB; the byte budget of ADR-0165 bounds buffered bodies per node, whatever

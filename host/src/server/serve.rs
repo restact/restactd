@@ -159,7 +159,17 @@ pub(crate) async fn serve(
     // discarded, unlike tranche (a)): wired into `wexec` below via
     // `set_secrets_backend`, once the executor exists, so the mediated mount
     // (D4, tranche c) can reach it.
+    // An embedder's own lookup replaces it, so the two together are refused before the backend is opened.
+    let secret_lookup = match builder.checked_secret_lookup(crate::secrets::built_in_configured()) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     let secrets_backend = crate::secrets::open_secrets_backend_from_env()?;
+    // What webhooks and connectors need: a value can be looked up, wherever it is kept.
+    let secrets_in_service = secrets_backend.is_some() || secret_lookup.is_some();
     // One wrapped backend for the mount's writers and every reader, so a write on this node drops
     // the webhook key cache's entry (ADR-0161 D17); a worker never holds one.
     let (secrets_backend, webhook_keys) = match secrets_backend {
@@ -417,23 +427,24 @@ pub(crate) async fn serve(
     if let Some(backend) = secrets_backend.clone() {
         wexec.set_secrets_backend(backend);
     }
+    if let Some(lookup) = secret_lookup.clone() {
+        wexec.set_secret_lookup(lookup);
+    }
     // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE — moved up
     // from its original later position so the boot-verified config can
     // be wired into `wexec` (`set_egress_config`, mirroring `set_secrets_backend`
     // just above) BEFORE the executor is moved into the `Executor` arc below —
     // after that move it is no longer a concrete `WasmtimeExecutor` a setter can
     // reach. `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
-    // host is byte-identical to one built before the ADR; set WITHOUT the
-    // ADR-0087 secrets mount in service (or without a declared connector
-    // prefix) → refuses to start; set with both → the surface exists and
-    // discovery advertises `mediated-egress`. `secrets_backend.is_some()` is
-    // the SAME boot-verified source discovery's `secrets-management` token
-    // reads, so the two halves cannot disagree. Parent-only, like every other
+    // host is byte-identical to one built before the ADR; set WITHOUT
+    // secrets in service, the ADR-0087 mount or an embedder's lookup (or without a
+    // declared connector prefix) → refuses to start; set with both → the surface
+    // exists and discovery advertises `mediated-egress`. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
-    let egress = crate::egress::egress_from_env(secrets_backend.is_some())?;
+    let egress = crate::egress::egress_from_env(secrets_in_service)?;
     // HTTP-verb switches (ADR-0161 D1): a bad value refuses boot, like the egress interlock above.
     let http_verbs = match crate::http_verb::config_from_env(
-        secrets_backend.is_some(),
+        secrets_in_service,
         crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref()),
     ) {
         Ok(c) => c,
@@ -972,6 +983,7 @@ pub(crate) async fn serve(
         // engine got above, so the splice resolves through one backend and one
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
+        secret_lookup,
         webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
         claim_limiter: Arc::new(claim_limiter::ClaimLimiter::new(claim_capacity)),

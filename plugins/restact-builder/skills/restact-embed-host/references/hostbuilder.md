@@ -38,6 +38,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   .reserve_subject_prefix(prefix: impl Into<String>) -> Self   // ADR-0121
   .require_script_tier(tier: ScriptTier) -> Self   // JavaScript | Python: refuse to start without that runner
   .compile_child_exe(path: impl Into<PathBuf>) -> Self        // ADR-0164 D1: the binary re-executed as the compile child
+  .secret_lookup(lookup: impl SecretLookup + 'static) -> Self // ADR-0087: your own source of secrets
 ```
 
 - `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`). Its verb name is camelCase
@@ -69,6 +70,15 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   fail `401`; an HS256 bearer is exempt, so it is how your own principals in that namespace
   authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
   control character, stops the host at boot. Same effect as `RESTACT_RESERVED_SUBJECT_PREFIXES`.
+- `secret_lookup`: connectors and verified webhooks ask `fn lookup(&self, &SecretRequest) -> Result<SecretValue, SecretRefusal>`
+  instead of the server's own secrets. `SecretRequest` has `name` (untrusted), `principal` and `usage`
+  (`SecretUse::Connector { path, .. }` or `Webhook { route, owner, .. }`). Your code decides permission **and** binding; the server
+  checks neither again, asks at every use and caches nothing. Refuse with `Denied` (also for an unknown name), `NotBound`,
+  `NoValue` or `Failed`; any error converts into `Failed` and its text is dropped (the log gets one fixed `secret-lookup:` line). Set your own time
+  limit: a waiting connector call holds one of the `RESTACT_EGRESS_MAX_INFLIGHT` slots, and an unsigned delivery can cause a lookup.
+  Test yours with `SecretRequest::new(name, &principal, SecretUse::connector(path))` or `SecretUse::webhook(route, owner)`. Two lookups, or one
+  beside `RESTACT_SECRETS_URL`/`_MOUNT`, refuse the boot. `secrets-management` is then not advertised. Only the server process
+  asks, never an isolation worker.
 - **Determinism rule:** under `RESTACT_ISOLATION=process` the worker re-execs the binary and
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited
   env vars is fine; random/wall-clock decisions are not.

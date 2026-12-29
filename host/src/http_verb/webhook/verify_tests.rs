@@ -66,7 +66,7 @@ fn env<'a>(handlers: &'a str, webhook: &'a str, max_body: Option<&'a str>) -> En
     EnvValues {
         handlers: Some(handlers),
         webhook: Some(webhook),
-        secrets_mount: true,
+        secrets_in_service: true,
         webhook_max_body: max_body,
         ..Default::default()
     }
