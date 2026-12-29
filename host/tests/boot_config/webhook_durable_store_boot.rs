@@ -229,7 +229,7 @@ fn http_verbs_on_with_the_switch_off_boot_on_the_in_memory_store() {
 fn the_switch_on_without_a_mount_boots_on_the_in_memory_store_with_the_no_mount_warning() {
     let err = serving(&[("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "1")]);
     let want =
-        format!("warning: {SWITCH} is on but no secrets mount is configured, so webhook verification is not offered");
+        format!("warning: {SWITCH} is on but there is neither a secrets mount nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered");
     assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
 }
 

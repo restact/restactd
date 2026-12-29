@@ -6,14 +6,19 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::egress::secret_refused;
 use crate::http_verb::webhook::keys::KeyRefusal;
 use crate::http_verb::webhook::schemes::Reason;
-use crate::http_verb::webhook::verify::{AuditReason, DeliveryOutcome, AUDIT_DROPPED_COUNTER, DELIVERIES_COUNTER};
+use crate::http_verb::webhook::verify::{
+    lookup_refused, AuditReason, DeliveryOutcome, AUDIT_DROPPED_COUNTER, DELIVERIES_COUNTER,
+};
+use crate::secret_lookup::{NotBound, Refused};
 use crate::telemetry::facade::{
-    self, BlobReclaimPath, EventsTopicClass, InvokeOutcome, LifecycleOp, PolicyDenyReason, ScheduleOutcome, WorkerExit,
+    self, BlobReclaimPath, EgressOutcome, EventsTopicClass, InvokeOutcome, LifecycleOp, PolicyDenyReason,
+    ScheduleOutcome, WorkerExit,
 };
 use crate::telemetry::instruments::{check, render_json, render_markdown_table, Instrument, Kind, Label, ALL};
-use crate::wasm_exec::VerbKind;
+use crate::wasm_exec::{InvokeError, VerbKind};
 
 const BEGIN: &str = "<!-- metrics-table:begin -->\n";
 const END: &str = "<!-- metrics-table:end -->";
@@ -253,6 +258,41 @@ fn the_webhook_sets_are_exactly_what_the_producers_can_record() {
     }
     for k in variants!(KeyRefusal: RateLimited, SecretUnavailable) {
         assert!(reasons.contains(k.audit_reason().as_str()), "{k:?}");
+    }
+}
+
+/// Every way a use of a secret is refused, with `text` wherever a refusal can hold any.
+fn lookup_refusals(text: &'static str) -> [Refused; 8] {
+    let _every = |r: Refused| match r {
+        Refused::NotMount | Refused::Fault(_) | Refused::Denied | Refused::NoValue | Refused::Failed => (),
+        Refused::NotBound(NotBound::Unlisted | NotBound::Malformed(_) | NotBound::ByLookup) => (),
+    };
+    [
+        Refused::NotMount,
+        Refused::Fault(InvokeError::Unavailable(text.to_string())),
+        Refused::Denied,
+        Refused::NotBound(NotBound::Unlisted),
+        Refused::NotBound(NotBound::Malformed(text)),
+        Refused::NotBound(NotBound::ByLookup),
+        Refused::NoValue,
+        Refused::Failed,
+    ]
+}
+
+#[test]
+fn a_refused_lookup_is_labelled_by_the_codes_own_words_and_never_by_a_name() {
+    const PLANTED: &str = "planted/name";
+    let reasons = values(DELIVERIES_COUNTER, "reason");
+    for r in lookup_refusals(PLANTED) {
+        let what = format!("{r:?}");
+        assert!(reasons.contains(lookup_refused(r).reason.as_str()), "{what}: a reason outside the list");
+    }
+    // Mediated calls and `llm` share this one label.
+    for r in lookup_refusals(PLANTED) {
+        let what = format!("{r:?}");
+        let outcome = facade::egress_outcome(&Err(secret_refused(PLANTED, PLANTED, r)));
+        assert!(!matches!(outcome, EgressOutcome::Other(_)), "{what}: an outcome the enum does not name");
+        assert!(!outcome.as_str().contains(PLANTED), "{what}: the name is in the label");
     }
 }
 

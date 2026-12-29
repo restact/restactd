@@ -8,7 +8,7 @@
 //! either side of its edge.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::keys::{wrap_for_boot, KeyCache, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
+use super::keys::{wrap_for_boot, KeyCache, KeyId, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
 use crate::quota::{ManualClock, QuotaClock};
 use crate::secrets::{InvalidatingBackend, SecretMeta, SecretsBackend};
 use crate::tests::test_support::seal;
@@ -75,6 +75,8 @@ impl Latch {
 #[derive(Default)]
 struct TestBackend {
     vals: Mutex<HashMap<String, Vec<u8>>>,
+    /// The version of a key's value where it is not "1".
+    versions: Mutex<HashMap<String, String>>,
     failing: Mutex<HashSet<String>>,
     holds: Mutex<HashMap<String, Arc<Latch>>>,
     /// Keys whose resolve reads the value first and parks after, so a write can land between.
@@ -96,6 +98,10 @@ impl TestBackend {
     }
     fn set(&self, key: &str, v: &[u8]) {
         self.vals.lock().unwrap().insert(key.to_string(), v.to_vec());
+    }
+    fn set_version(&self, key: &str, version: &str, v: &[u8]) {
+        self.set(key, v);
+        self.versions.lock().unwrap().insert(key.to_string(), version.to_string());
     }
     fn fail(&self, key: &str) {
         self.failing.lock().unwrap().insert(key.to_string());
@@ -131,6 +137,15 @@ impl TestBackend {
     }
 }
 
+/// `reference` at the version its record names in every cell that does not rotate it.
+fn id(reference: &str) -> KeyId {
+    at(reference, "1")
+}
+
+fn at(reference: &str, version: &str) -> KeyId {
+    KeyId { reference: reference.to_string(), version: version.to_string() }
+}
+
 impl SecretsBackend for TestBackend {
     fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
         self.puts.fetch_add(1, Ordering::SeqCst);
@@ -145,9 +160,12 @@ impl SecretsBackend for TestBackend {
         self.remove(key);
         Ok(())
     }
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         self.total.fetch_add(1, Ordering::SeqCst);
         *self.per_key.lock().unwrap().entry(key.to_string()).or_default() += 1;
+        if self.versions.lock().unwrap().get(key).map_or("1", String::as_str) != version {
+            return Ok(None);
+        }
         if self.panics.lock().unwrap().contains(key) {
             panic!("backend panicked");
         }
@@ -216,7 +234,7 @@ fn spawn_lookup(
     r: &'static str,
 ) -> tokio::task::JoinHandle<Result<ResolvedKey, KeyRefusal>> {
     let c = c.clone();
-    tokio::spawn(async move { c.lookup(o, r).await })
+    tokio::spawn(async move { c.lookup(o, &id(r)).await })
 }
 
 // ---- single flight -------------------------------------------------------------------------------------
@@ -241,15 +259,15 @@ async fn fifty_concurrent_misses_for_one_reference_make_one_backend_call() {
 
 async fn a_key_serves_for_thirty_seconds_then_resolves_again() {
     let (be, clk, cache) = fixture(&[("r", "key-one-0123456789")]);
-    let first = cache.lookup(A, "r").await.expect("resolved");
+    let first = cache.lookup(A, &id("r")).await.expect("resolved");
     assert_eq!(be.resolves(), 1);
     clk.advance(ms(29_999));
-    let again = cache.lookup(A, "r").await.expect("cached");
+    let again = cache.lookup(A, &id("r")).await.expect("cached");
     assert_eq!(be.resolves(), 1, "inside 30 s makes no call");
     assert_eq!(again.resolved_at, first.resolved_at, "a hit keeps the original resolve time");
     be.set("r", b"key-two-0123456789");
     clk.advance(2 * MS);
-    let after = cache.lookup(A, "r").await.expect("resolved again");
+    let after = cache.lookup(A, &id("r")).await.expect("resolved again");
     assert_eq!(be.resolves(), 2, "just past 30 s makes one call");
     assert_eq!(bytes(&after), b"key-two-0123456789");
     assert!(after.resolved_at > first.resolved_at);
@@ -258,8 +276,8 @@ async fn a_key_serves_for_thirty_seconds_then_resolves_again() {
 async fn sweep_drops_expired_entries_and_keeps_live_ones() {
     let (be, clk, cache) = fixture(&[("r", "key-one-0123456789"), ("bad", "")]);
     be.fail("bad");
-    cache.lookup(A, "r").await.expect("resolved");
-    assert!(cache.lookup(B, "bad").await.is_err());
+    cache.lookup(A, &id("r")).await.expect("resolved");
+    assert!(cache.lookup(B, &id("bad")).await.is_err());
     assert_eq!(cache.entry_count(), 2, "a key and a remembered failure");
     clk.advance(ms(4_999));
     cache.sweep(clk.now());
@@ -270,7 +288,7 @@ async fn sweep_drops_expired_entries_and_keeps_live_ones() {
     clk.advance(ms(25_000));
     cache.sweep(clk.now());
     assert_eq!(cache.entry_count(), 0, "the key is past 30 s");
-    let _ = cache.lookup(A, "r").await;
+    let _ = cache.lookup(A, &id("r")).await;
     assert_eq!(be.resolves_of("r"), 2, "a swept entry resolves again");
 }
 
@@ -279,21 +297,21 @@ async fn sweep_drops_expired_entries_and_keeps_live_ones() {
 async fn negative_is_remembered_for_five_seconds(make_bad: impl Fn(&TestBackend)) {
     let (be, clk, cache) = fixture(&[]);
     make_bad(&be);
-    let first = cache.lookup(A, "r").await.expect_err("no key");
+    let first = cache.lookup(A, &id("r")).await.expect_err("no key");
     assert_eq!(first, KeyRefusal::SecretUnavailable);
     assert_eq!(first.audit_reason().as_str(), "secret-unavailable");
     assert_eq!(be.resolves(), 1);
     clk.advance(ms(4_999));
-    assert_eq!(cache.lookup(A, "r").await.expect_err("still remembered"), KeyRefusal::SecretUnavailable);
-    assert_eq!(cache.lookup(B, "r").await.expect_err("remembered for any owner"), KeyRefusal::SecretUnavailable);
+    assert_eq!(cache.lookup(A, &id("r")).await.expect_err("still remembered"), KeyRefusal::SecretUnavailable);
+    assert_eq!(cache.lookup(B, &id("r")).await.expect_err("remembered for any owner"), KeyRefusal::SecretUnavailable);
     assert_eq!(be.resolves(), 1, "no call inside the window");
     clk.advance(2 * MS);
-    assert_eq!(cache.lookup(A, "r").await.expect_err("retried, still bad"), KeyRefusal::SecretUnavailable);
+    assert_eq!(cache.lookup(A, &id("r")).await.expect_err("retried, still bad"), KeyRefusal::SecretUnavailable);
     assert_eq!(be.resolves(), 2, "one retry after the window");
     be.heal("r");
     be.set("r", b"key-one-0123456789");
     clk.advance(6 * secs(1));
-    assert!(cache.lookup(A, "r").await.is_ok(), "a recovered backend serves the key");
+    assert!(cache.lookup(A, &id("r")).await.is_ok(), "a recovered backend serves the key");
     assert_eq!(be.resolves(), 3);
 }
 
@@ -327,15 +345,17 @@ async fn a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit()
     l1.entered().await;
     assert_eq!(cache.free_permits(), 3, "the in-flight resolve holds one permit");
 
-    let refused = tokio::time::timeout(secs(5), cache.lookup(A, "r2")).await.expect("refused at once, not queued");
+    let refused = tokio::time::timeout(secs(5), cache.lookup(A, &id("r2"))).await.expect("refused at once, not queued");
     assert_eq!(refused.expect_err("owner A already has a resolve in flight"), KeyRefusal::RateLimited);
     assert_eq!(KeyRefusal::RateLimited.audit_reason().as_str(), "rate-limited");
     assert_eq!(be.resolves_of("r2"), 0, "no backend call");
     assert_eq!(cache.free_permits(), 3, "no permit taken");
 
     let sharer = spawn_lookup(&cache, A, "r1");
-    let other_owner =
-        tokio::time::timeout(secs(5), cache.lookup(B, "r3")).await.expect("B resolves in parallel").expect("B's key");
+    let other_owner = tokio::time::timeout(secs(5), cache.lookup(B, &id("r3")))
+        .await
+        .expect("B resolves in parallel")
+        .expect("B's key");
     assert_eq!(bytes(&other_owner), b"key-r3-0123456789ab");
 
     l1.release();
@@ -344,7 +364,7 @@ async fn a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit()
     assert_eq!(be.resolves_of("r1"), 1, "one call served both R1 lookups");
 
     eventually("every permit back", || cache.free_permits() == 4).await;
-    let next = cache.lookup(A, "r2").await.expect("R2 resolves once R1's resolve ended");
+    let next = cache.lookup(A, &id("r2")).await.expect("R2 resolves once R1's resolve ended");
     assert_eq!(bytes(&next), b"key-r2-0123456789ab");
     assert_eq!(be.resolves_of("r2"), 1);
 }
@@ -384,10 +404,10 @@ async fn a_fifth_owners_miss_waits_for_a_permit_and_then_proceeds() {
 
 async fn a_mismatch_on_an_old_key_refreshes_once_and_returns_the_rotated_key() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, "r").await.expect("resolved");
+    let old = cache.lookup(A, &id("r")).await.expect("resolved");
     clk.advance(ms(5_001));
     be.set("r", b"rotated-key-0123456789");
-    match cache.refresh(A, "r", old.resolved_at).await {
+    match cache.refresh(A, &id("r"), old.resolved_at).await {
         RefreshOutcome::Refreshed(k) => {
             assert_eq!(bytes(&k), b"rotated-key-0123456789");
             assert!(k.resolved_at > old.resolved_at);
@@ -395,17 +415,17 @@ async fn a_mismatch_on_an_old_key_refreshes_once_and_returns_the_rotated_key() {
         other => panic!("want a refreshed key, got {other:?}"),
     }
     assert_eq!(be.resolves(), 2, "one call");
-    let served = cache.lookup(A, "r").await.expect("cached");
+    let served = cache.lookup(A, &id("r")).await.expect("cached");
     assert_eq!(bytes(&served), b"rotated-key-0123456789", "the refresh replaced the entry");
     assert_eq!(be.resolves(), 2);
 }
 
 async fn a_mismatch_on_a_key_under_five_seconds_old_is_final_and_makes_no_call() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let k = cache.lookup(A, "r").await.expect("resolved");
+    let k = cache.lookup(A, &id("r")).await.expect("resolved");
     clk.advance(ms(4_999));
     be.set("r", b"rotated-key-0123456789");
-    let out = cache.refresh(A, "r", k.resolved_at).await;
+    let out = cache.refresh(A, &id("r"), k.resolved_at).await;
     assert!(matches!(out, RefreshOutcome::Mismatch), "got {out:?}");
     assert_eq!(out.audit_reason(), Some("mismatch"));
     assert_eq!(be.resolves(), 1, "no call");
@@ -413,19 +433,19 @@ async fn a_mismatch_on_a_key_under_five_seconds_old_is_final_and_makes_no_call()
 
 async fn failed_refresh_is_a_mismatch_and_spends_the_five_second_window(make_bad: impl Fn(&TestBackend)) {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, "r").await.expect("resolved");
+    let old = cache.lookup(A, &id("r")).await.expect("resolved");
     clk.advance(ms(5_001));
     make_bad(&be);
-    let first = cache.refresh(A, "r", old.resolved_at).await;
+    let first = cache.refresh(A, &id("r"), old.resolved_at).await;
     assert!(matches!(first, RefreshOutcome::Mismatch), "got {first:?}");
     assert_eq!(first.audit_reason(), Some("mismatch"));
     assert_eq!(be.resolves(), 2, "the failed attempt reached the backend once");
     clk.advance(ms(4_999));
-    let flood = cache.refresh(A, "r", old.resolved_at).await;
+    let flood = cache.refresh(A, &id("r"), old.resolved_at).await;
     assert!(matches!(flood, RefreshOutcome::Mismatch), "got {flood:?}");
     assert_eq!(be.resolves(), 2, "a refresh inside 5 s of the failed attempt makes no call");
     assert_eq!(
-        bytes(&cache.lookup(A, "r").await.expect("still cached")),
+        bytes(&cache.lookup(A, &id("r")).await.expect("still cached")),
         b"old-key-0123456789ab",
         "the cached key serves out its 30 s"
     );
@@ -433,7 +453,7 @@ async fn failed_refresh_is_a_mismatch_and_spends_the_five_second_window(make_bad
     clk.advance(2 * MS);
     be.heal("r");
     be.set("r", b"rotated-key-0123456789");
-    match cache.refresh(A, "r", old.resolved_at).await {
+    match cache.refresh(A, &id("r"), old.resolved_at).await {
         RefreshOutcome::Refreshed(k) => assert_eq!(bytes(&k), b"rotated-key-0123456789"),
         other => panic!("a refresh past the window resolves again, got {other:?}"),
     }
@@ -451,7 +471,7 @@ async fn a_refresh_whose_resolve_is_empty_is_a_mismatch_and_counts_for_the_windo
 async fn a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_call() {
     let (be, clk, cache) =
         fixture(&[("r", "old-key-0123456789ab"), ("h0", "x"), ("h1", "x"), ("h2", "x"), ("h3", "x")]);
-    let k = cache.lookup(A, "r").await.expect("resolved");
+    let k = cache.lookup(A, &id("r")).await.expect("resolved");
     clk.advance(ms(5_001));
     let hs = ["h0", "h1", "h2", "h3"];
     let latches: Vec<_> = hs.iter().map(|r| be.hold(r)).collect();
@@ -460,7 +480,8 @@ async fn a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_c
         l.entered().await;
     }
     assert_eq!(cache.free_permits(), 0);
-    let out = tokio::time::timeout(secs(5), cache.refresh(A, "r", k.resolved_at)).await.expect("refused, not queued");
+    let out =
+        tokio::time::timeout(secs(5), cache.refresh(A, &id("r"), k.resolved_at)).await.expect("refused, not queued");
     assert!(matches!(out, RefreshOutcome::RateLimited), "got {out:?}");
     assert_eq!(out.audit_reason(), Some("rate-limited"));
     assert_eq!(be.resolves_of("r"), 1, "no call");
@@ -474,7 +495,7 @@ async fn a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_c
 
 async fn concurrent_refreshes_for_one_reference_make_one_call_between_them() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, "r").await.expect("resolved");
+    let old = cache.lookup(A, &id("r")).await.expect("resolved");
     clk.advance(ms(5_001));
     be.set("r", b"rotated-key-0123456789");
     let latch = be.hold("r");
@@ -482,7 +503,7 @@ async fn concurrent_refreshes_for_one_reference_make_one_call_between_them() {
     let tasks: Vec<_> = (0..10)
         .map(|_| {
             let c = cache.clone();
-            tokio::spawn(async move { c.refresh(A, "r", stale).await })
+            tokio::spawn(async move { c.refresh(A, &id("r"), stale).await })
         })
         .collect();
     latch.entered().await;
@@ -521,7 +542,7 @@ async fn a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key(
     let k = done(first).await.expect("the starter is served the written key too");
     assert_eq!(bytes(&k), b"new-key-0123456789ab");
     assert_eq!(be.resolves(), 2, "the poisoned resolve and one shared fresh one");
-    assert_eq!(bytes(&cache.lookup(A, "r").await.expect("cached")), b"new-key-0123456789ab");
+    assert_eq!(bytes(&cache.lookup(A, &id("r")).await.expect("cached")), b"new-key-0123456789ab");
     assert_eq!(be.resolves(), 2, "the fresh result was cached");
 }
 
@@ -536,7 +557,7 @@ async fn a_refresh_started_after_a_mount_write_is_never_served_the_pre_write_key
     latch.entered().await;
     dec.put("r", b"new-key-0123456789ab").expect("put");
     let c = cache.clone();
-    let refresher = tokio::spawn(async move { c.refresh(B, "r", stale).await });
+    let refresher = tokio::spawn(async move { c.refresh(B, &id("r"), stale).await });
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
@@ -555,27 +576,30 @@ async fn a_failed_lookup_then_a_refresh_inside_five_seconds_makes_one_backend_ca
     be.fail("r");
     let stale = clk.now();
     clk.advance(secs(6));
-    assert_eq!(cache.lookup(A, "r").await.expect_err("down"), KeyRefusal::SecretUnavailable);
+    assert_eq!(cache.lookup(A, &id("r")).await.expect_err("down"), KeyRefusal::SecretUnavailable);
     assert_eq!(be.resolves(), 1);
     clk.advance(ms(4_999));
-    let out = cache.refresh(A, "r", stale).await;
+    let out = cache.refresh(A, &id("r"), stale).await;
     assert!(matches!(out, RefreshOutcome::Mismatch), "got {out:?}");
     assert_eq!(be.resolves(), 1, "the refresh shares the lookup's failure window");
 }
 
 async fn a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_call() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, "r").await.expect("resolved");
+    let old = cache.lookup(A, &id("r")).await.expect("resolved");
     clk.advance(secs(28));
     be.fail("r");
-    assert!(matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Mismatch));
+    assert!(matches!(cache.refresh(A, &id("r"), old.resolved_at).await, RefreshOutcome::Mismatch));
     assert_eq!(be.resolves(), 2);
     clk.advance(ms(2_001));
-    assert_eq!(cache.lookup(A, "r").await.expect_err("expired key, failure remembered"), KeyRefusal::SecretUnavailable);
+    assert_eq!(
+        cache.lookup(A, &id("r")).await.expect_err("expired key, failure remembered"),
+        KeyRefusal::SecretUnavailable
+    );
     assert_eq!(be.resolves(), 2, "the lookup shares the refresh's failure window");
     clk.advance(ms(3_000));
     be.heal("r");
-    assert!(cache.lookup(A, "r").await.is_ok());
+    assert!(cache.lookup(A, &id("r")).await.is_ok());
     assert_eq!(be.resolves(), 3, "one retry after the window");
 }
 
@@ -583,14 +607,14 @@ async fn a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_ca
 
 async fn a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once() {
     let (be, clk, cache) = fixture(&[("r1", "old-key-0123456789ab"), ("r2", "key-r2-0123456789ab")]);
-    let old = cache.lookup(A, "r1").await.expect("resolved");
+    let old = cache.lookup(A, &id("r1")).await.expect("resolved");
     clk.advance(ms(5_001));
     let l2 = be.hold("r2");
     let held = spawn_lookup(&cache, A, "r2");
     l2.entered().await;
     assert_eq!(cache.free_permits(), 3);
     let out =
-        tokio::time::timeout(secs(5), cache.refresh(A, "r1", old.resolved_at)).await.expect("refused, not queued");
+        tokio::time::timeout(secs(5), cache.refresh(A, &id("r1"), old.resolved_at)).await.expect("refused, not queued");
     assert!(matches!(out, RefreshOutcome::RateLimited), "got {out:?}");
     assert_eq!(be.resolves_of("r1"), 1, "no call");
     assert_eq!(cache.free_permits(), 3, "no permit taken");
@@ -602,13 +626,13 @@ async fn a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once() {
 
 async fn a_lookup_that_hits_an_expired_entry_drops_it_before_any_fill() {
     let (be, clk, cache) = fixture(&[("r1", "old-key-0123456789ab"), ("r2", "key-r2-0123456789ab")]);
-    cache.lookup(A, "r1").await.expect("resolved");
+    cache.lookup(A, &id("r1")).await.expect("resolved");
     assert_eq!(cache.entry_count(), 1);
     clk.advance(ms(30_001));
     let l2 = be.hold("r2");
     let held = spawn_lookup(&cache, A, "r2");
     l2.entered().await;
-    assert_eq!(cache.lookup(A, "r1").await.expect_err("owner busy"), KeyRefusal::RateLimited);
+    assert_eq!(cache.lookup(A, &id("r1")).await.expect_err("owner busy"), KeyRefusal::RateLimited);
     assert_eq!(cache.entry_count(), 0, "the expired key is gone, not left for the sweep");
     l2.release();
     done(held).await.expect("ok");
@@ -621,26 +645,26 @@ async fn a_put_through_the_decorator_drops_a_remembered_failure() {
     be.fail("r");
     let inner: Arc<dyn SecretsBackend> = be.clone();
     let dec = InvalidatingBackend::new(inner, cache.clone());
-    assert!(cache.lookup(A, "r").await.is_err());
+    assert!(cache.lookup(A, &id("r")).await.is_err());
     be.heal("r");
     dec.put("r", b"fresh-key-0123456789").expect("put");
-    let k = cache.lookup(A, "r").await.expect("the put cleared the remembered failure");
+    let k = cache.lookup(A, &id("r")).await.expect("the put cleared the remembered failure");
     assert_eq!(bytes(&k), b"fresh-key-0123456789");
     assert_eq!(be.resolves(), 2);
 }
 
 async fn invalidate_clears_a_failed_refreshs_window() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, "r").await.expect("resolved");
+    let old = cache.lookup(A, &id("r")).await.expect("resolved");
     clk.advance(ms(5_001));
     be.fail("r");
-    assert!(matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Mismatch));
+    assert!(matches!(cache.refresh(A, &id("r"), old.resolved_at).await, RefreshOutcome::Mismatch));
     assert_eq!(be.resolves(), 2);
     be.heal("r");
     be.set("r", b"rotated-key-0123456789");
     cache.invalidate("r");
     assert!(
-        matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Refreshed(_)),
+        matches!(cache.refresh(A, &id("r"), old.resolved_at).await, RefreshOutcome::Refreshed(_)),
         "the write reopened the refresh"
     );
     assert_eq!(be.resolves(), 3);
@@ -649,16 +673,63 @@ async fn invalidate_clears_a_failed_refreshs_window() {
 async fn a_backend_that_panics_in_resolve_frees_the_permit_and_the_owner_and_is_remembered() {
     let (be, clk, cache) = fixture(&[("bad", "x"), ("r2", "key-r2-0123456789ab")]);
     be.panic_on("bad");
-    assert_eq!(cache.lookup(A, "bad").await.expect_err("a panic is a failed resolve"), KeyRefusal::SecretUnavailable);
+    assert_eq!(
+        cache.lookup(A, &id("bad")).await.expect_err("a panic is a failed resolve"),
+        KeyRefusal::SecretUnavailable
+    );
     eventually("every permit back", || cache.free_permits() == 4).await;
-    assert_eq!(cache.lookup(A, "bad").await.expect_err("remembered"), KeyRefusal::SecretUnavailable);
+    assert_eq!(cache.lookup(A, &id("bad")).await.expect_err("remembered"), KeyRefusal::SecretUnavailable);
     assert_eq!(be.resolves_of("bad"), 1, "the failure is remembered for 5 s");
-    let k = cache.lookup(A, "r2").await.expect("the owner's slot is free");
+    let k = cache.lookup(A, &id("r2")).await.expect("the owner's slot is free");
     assert_eq!(bytes(&k), b"key-r2-0123456789ab");
     clk.advance(ms(5_001));
     be.calm("bad");
-    assert!(cache.lookup(A, "bad").await.is_ok(), "the next lookup resolves");
+    assert!(cache.lookup(A, &id("bad")).await.is_ok(), "the next lookup resolves");
     assert_eq!(be.resolves_of("bad"), 2);
+}
+
+// ---- the version is part of the key --------------------------------------------------------------------
+
+/// Another node rotated the secret: this cache hears of it only through the version the record now names.
+async fn a_kept_key_never_serves_another_version_of_its_name() {
+    let (be, _clk, cache) = fixture(&[("r", "key-one-0123456789")]);
+    cache.lookup(A, &at("r", "1")).await.expect("resolved");
+    be.set_version("r", "2", b"key-two-0123456789");
+    let k = cache.lookup(A, &at("r", "2")).await.expect("resolved at once, inside the first key's 30 s");
+    assert_eq!(bytes(&k), b"key-two-0123456789");
+    assert_eq!(be.resolves(), 2);
+    assert_eq!(bytes(&cache.lookup(A, &at("r", "2")).await.expect("cached")), b"key-two-0123456789");
+    assert_eq!(be.resolves(), 2, "the new version is kept under its own id");
+}
+
+/// A reset or a failed write left a value behind, and the record names a version it does not have.
+async fn a_value_of_another_version_is_no_value() {
+    let (be, _clk, cache) = fixture(&[("r", "left-behind-0123456789")]);
+    assert_eq!(cache.lookup(A, &at("r", "9")).await.expect_err("no such version"), KeyRefusal::SecretUnavailable);
+    be.set_version("r", "9", b"key-nine-0123456789");
+    // The remembered failure is that version's own: it hides neither another version nor another name.
+    be.set_version("r", "10", b"key-ten-0123456789");
+    assert!(cache.lookup(A, &at("r", "10")).await.is_ok());
+}
+
+async fn a_write_drops_every_version_of_its_name() {
+    let (be, _clk, cache) = fixture(&[("r", "key-one-0123456789"), ("other", "other-key-0123456789")]);
+    cache.lookup(A, &at("r", "1")).await.expect("resolved");
+    be.set_version("r", "2", b"key-two-0123456789");
+    cache.lookup(A, &at("r", "2")).await.expect("resolved");
+    cache.lookup(A, &id("other")).await.expect("resolved");
+    assert_eq!(cache.entry_count(), 3);
+    cache.invalidate("r");
+    assert_eq!(cache.entry_count(), 1, "both versions of R are gone, the other name is not");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_of_one_name_are_kept_apart() {
+    crate::tests::test_support::run_async_cases!(
+        a_kept_key_never_serves_another_version_of_its_name,
+        a_value_of_another_version_is_no_value,
+        a_write_drops_every_version_of_its_name,
+    );
 }
 
 // ---- a dropped request ---------------------------------------------------------------------------------
@@ -677,7 +748,7 @@ async fn a_dropped_lookup_leaves_its_permit_held_and_still_fills_the_cache() {
     latch.release();
     eventually("the permit back after the resolve ended", || cache.free_permits() == 4).await;
     eventually("the result filling the cache", || cache.entry_count() == 1).await;
-    let k = cache.lookup(A, "r").await.expect("served from the fill");
+    let k = cache.lookup(A, &id("r")).await.expect("served from the fill");
     assert_eq!(bytes(&k), b"key-0123456789abcdef");
     assert_eq!(be.resolves(), 1, "no second call");
 }
@@ -688,21 +759,21 @@ async fn a_put_or_delete_through_the_decorator_drops_the_references_entry() {
     let (be, _clk, cache) = fixture(&[("r", "key-one-0123456789"), ("other", "other-key-0123456789")]);
     let inner: Arc<dyn SecretsBackend> = be.clone();
     let dec = InvalidatingBackend::new(inner, cache.clone());
-    cache.lookup(A, "r").await.expect("resolved");
-    cache.lookup(B, "other").await.expect("resolved");
+    cache.lookup(A, &id("r")).await.expect("resolved");
+    cache.lookup(B, &id("other")).await.expect("resolved");
     assert_eq!(be.resolves(), 2);
 
     dec.put("r", b"key-two-0123456789").expect("put passes through");
     assert_eq!(be.puts.load(Ordering::SeqCst), 1, "the write reached the inner backend");
-    let k = cache.lookup(A, "r").await.expect("resolved");
+    let k = cache.lookup(A, &id("r")).await.expect("resolved");
     assert_eq!(be.resolves(), 3, "the put dropped R's entry");
     assert_eq!(bytes(&k), b"key-two-0123456789");
-    cache.lookup(B, "other").await.expect("cached");
+    cache.lookup(B, &id("other")).await.expect("cached");
     assert_eq!(be.resolves(), 3, "another reference's entry is untouched");
 
     dec.delete("r").expect("delete passes through");
     assert_eq!(be.deletes.load(Ordering::SeqCst), 1);
-    assert_eq!(cache.lookup(A, "r").await.expect_err("gone"), KeyRefusal::SecretUnavailable);
+    assert_eq!(cache.lookup(A, &id("r")).await.expect_err("gone"), KeyRefusal::SecretUnavailable);
     assert_eq!(be.resolves(), 4, "the delete dropped R's entry");
 }
 
@@ -711,11 +782,11 @@ async fn a_delete_through_the_decorator_drops_a_remembered_failure_too() {
     be.fail("r");
     let inner: Arc<dyn SecretsBackend> = be.clone();
     let dec = InvalidatingBackend::new(inner, cache.clone());
-    assert!(cache.lookup(A, "r").await.is_err());
-    assert!(cache.lookup(A, "r").await.is_err());
+    assert!(cache.lookup(A, &id("r")).await.is_err());
+    assert!(cache.lookup(A, &id("r")).await.is_err());
     assert_eq!(be.resolves(), 1, "the failure is remembered");
     dec.delete("r").expect("delete");
-    assert!(cache.lookup(A, "r").await.is_err());
+    assert!(cache.lookup(A, &id("r")).await.is_err());
     assert_eq!(be.resolves(), 2, "the delete cleared the remembered failure");
 }
 
@@ -760,21 +831,21 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
 
     let put1 = seal(&st, Some(&tok), REF, "first-key-0123456789abcdef").await.0;
     assert!(put1.is_success(), "setup: the mount accepted the write: {put1}");
-    let k1 = cache.lookup(A, REF).await.expect("resolved");
+    let k1 = cache.lookup(A, &id(REF)).await.expect("resolved");
     assert_eq!(bytes(&k1), b"first-key-0123456789abcdef");
-    cache.lookup(A, REF).await.expect("cached");
+    cache.lookup(A, &id(REF)).await.expect("cached");
     let after_fill = counting.resolves.load(Ordering::SeqCst);
     assert_eq!(after_fill, 1, "the second lookup was served from the cache");
 
     let put2 = seal(&st, Some(&tok), REF, "second-key-0123456789abcdef").await.0;
     assert!(put2.is_success(), "setup: the rotation was accepted: {put2}");
-    let k2 = cache.lookup(A, REF).await.expect("resolved");
+    let k2 = cache.lookup(A, &at(REF, "2")).await.expect("resolved");
     assert_eq!(counting.resolves.load(Ordering::SeqCst), 2, "the mount's value write dropped the entry");
     assert_eq!(bytes(&k2), b"second-key-0123456789abcdef");
 
     let del = delete().await;
     assert!(del.is_success(), "setup: the mount accepted the delete: {del}");
-    assert_eq!(cache.lookup(A, REF).await.expect_err("purged"), KeyRefusal::SecretUnavailable);
+    assert_eq!(cache.lookup(A, &at(REF, "2")).await.expect_err("purged"), KeyRefusal::SecretUnavailable);
     assert_eq!(counting.resolves.load(Ordering::SeqCst), 3, "the mount's DELETE dropped the entry");
 }
 
@@ -794,9 +865,9 @@ impl SecretsBackend for CountingResolves {
     fn delete(&self, key: &str) -> io::Result<()> {
         self.inner.delete(key)
     }
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         self.resolves.fetch_add(1, Ordering::SeqCst);
-        self.inner.resolve(key)
+        self.inner.resolve(key, version)
     }
     fn ping(&self) -> io::Result<()> {
         self.inner.ping()
@@ -819,18 +890,18 @@ fn the_server_boot_wraps_the_configured_backend_with_the_invalidating_decorator(
 async fn no_debug_output_or_error_text_carries_key_bytes() {
     let (be, clk, cache) = fixture(&[("r", SENTINEL_STR), ("bad", "")]);
     be.fail("bad");
-    let k = cache.lookup(A, "r").await.expect("resolved");
-    let refusal = cache.lookup(A, "bad").await.expect_err("unavailable");
+    let k = cache.lookup(A, &id("r")).await.expect("resolved");
+    let refusal = cache.lookup(A, &id("bad")).await.expect_err("unavailable");
     clk.advance(ms(5_001));
     be.set("r", SENTINEL);
-    let refreshed = cache.refresh(A, "r", k.resolved_at).await;
+    let refreshed = cache.refresh(A, &id("r"), k.resolved_at).await;
     let shown = [
         format!("{cache:?}"),
         format!("{k:?}"),
         format!("{refusal:?}"),
         refusal.audit_reason().as_str().to_string(),
         format!("{refreshed:?}"),
-        format!("{:?}", cache.lookup(A, "bad").await),
+        format!("{:?}", cache.lookup(A, &id("bad")).await),
     ];
     let needle = SENTINEL_STR;
     for text in &shown {
@@ -861,7 +932,7 @@ fn assert_released_at_every_wake(seen: &Arc<Mutex<Vec<(usize, bool)>>>, what: &s
 async fn a_successful_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     let (_be, _clk, cache) = fixture(&[("r", "key-0123456789abcdef")]);
     let seen = probe(&cache);
-    cache.lookup(A, "r").await.expect("resolved");
+    cache.lookup(A, &id("r")).await.expect("resolved");
     assert_released_at_every_wake(&seen, "success");
     assert_eq!(cache.free_permits(), 4);
 }
@@ -870,7 +941,7 @@ async fn a_failed_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     let (be, _clk, cache) = fixture(&[("r", "key-0123456789abcdef")]);
     be.fail("r");
     let seen = probe(&cache);
-    assert_eq!(cache.lookup(A, "r").await.expect_err("failed"), KeyRefusal::SecretUnavailable);
+    assert_eq!(cache.lookup(A, &id("r")).await.expect_err("failed"), KeyRefusal::SecretUnavailable);
     assert_released_at_every_wake(&seen, "failure");
     assert_eq!(cache.free_permits(), 4);
 }
@@ -879,17 +950,20 @@ async fn a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     let (be, _clk, cache) = fixture(&[("bad", "x")]);
     be.panic_on("bad");
     let seen = probe(&cache);
-    assert_eq!(cache.lookup(A, "bad").await.expect_err("a panic is a failed resolve"), KeyRefusal::SecretUnavailable);
+    assert_eq!(
+        cache.lookup(A, &id("bad")).await.expect_err("a panic is a failed resolve"),
+        KeyRefusal::SecretUnavailable
+    );
     assert_released_at_every_wake(&seen, "panic");
     assert_eq!(cache.free_permits(), 4);
 }
 
 async fn a_refresh_returns_its_permit_before_it_wakes_a_waiter() {
     let (_be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
-    let old = cache.lookup(A, "r").await.expect("resolved");
+    let old = cache.lookup(A, &id("r")).await.expect("resolved");
     clk.advance(ms(5_001));
     let seen = probe(&cache);
-    cache.refresh(A, "r", old.resolved_at).await;
+    cache.refresh(A, &id("r"), old.resolved_at).await;
     assert_released_at_every_wake(&seen, "refresh");
     assert_eq!(cache.free_permits(), 4);
 }

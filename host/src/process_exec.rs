@@ -4603,6 +4603,7 @@ mod tests {
                 "$policy".to_string(),
                 serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
             );
+            secret.insert("version".to_string(), serde_json::Value::from("1"));
             secret.insert(
                 "connectors".to_string(),
                 serde_json::Value::from(r#"["ws/1/connectors/anthropic"]"#.to_string()),

@@ -178,6 +178,7 @@ pub(crate) fn mk_state_bound(
         http_verbs: None,
         site_checks: None,
         secrets_backend: None,
+        secret_lookup: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
@@ -590,6 +591,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         http_verbs: None,
         site_checks: None,
         secrets_backend: None,
+        secret_lookup: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
@@ -10045,8 +10047,8 @@ impl crate::secrets::SecretsBackend for LlmFakeSecretsBackend {
     fn delete(&self, _key: &str) -> std::io::Result<()> {
         Ok(())
     }
-    fn resolve(&self, key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        if key == self.key {
+    fn resolve(&self, key: &str, version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        if key == self.key && version == "1" {
             Ok(Some(zeroize::Zeroizing::new(self.value.clone())))
         } else {
             Ok(None)
@@ -10118,6 +10120,7 @@ fn llm_secret_attrs() -> crate::store::Attrs {
         "$policy".to_string(),
         serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
     );
+    m.insert("version".to_string(), serde_json::Value::from("1"));
     m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{LLM_JS_CONN}"]"#)));
     m
 }
@@ -11667,6 +11670,7 @@ fn oidc_state() -> Arc<AppState> {
         http_verbs: None,
         site_checks: None,
         secrets_backend: None,
+        secret_lookup: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
@@ -14744,7 +14748,7 @@ impl crate::secrets::SecretsBackend for TestSecretsBackend {
         self.versions.lock().unwrap().remove(key);
         Ok(())
     }
-    fn resolve(&self, _key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
         Ok(None)
     }
     fn ping(&self) -> std::io::Result<()> {
