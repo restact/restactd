@@ -3,12 +3,15 @@
 
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
 use serde_json::json;
+use tower::ServiceExt;
 
 use super::{action_spec, answers, deploy_declarer, line, record, row, set_props, writer, Seen, LEVELS, NEW};
 use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::PropertyDefRecord;
-use crate::tests::grants_tests::backends;
+use crate::tests::grants_tests::{backends, token};
 use crate::tests::running_read_rules_tests::{assert_still_parked, principal, Cfg, Fx, MEMBER, VALUE};
 use crate::wasm_exec::{InvokeError, NativeCtx, VerbKind};
 
@@ -249,6 +252,51 @@ async fn a_set_at_if_on_an_inherited_member_whose_declaration_changes_is_unavail
             if !matches!(out, Err(InvokeError::Busy { retry_after_secs: 1, .. })) || stored {
                 wrong.push(format!("{n}: {out:?}, stored: {stored}"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+/// A verb that passes the refusal on ends its request `503` `unavailable`: an error the verb returned, so without
+/// `Retry-After`.
+#[tokio::test]
+async fn a_request_whose_verb_passes_the_unavailable_comparison_on_is_unavailable_without_retry_after() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        let n = format!("[{}]", b.name);
+        let fx = Fx::new(b.store.clone(), Cfg::default()).await;
+        let (parent, child, keep) = family(&fx, At::Parent, &["public"]).await;
+        let target = child.clone();
+        fx.exec.register_native_verb(
+            &format!("{}/{{id}}:w", fx.root),
+            action_spec(Vec::new()),
+            std::sync::Arc::new(move |ctx: &mut NativeCtx| {
+                ctx.update_at_if(&target, MEMBER, NEW, Some(VALUE), Some(MEMBER)).map(|()| Vec::new())
+            }),
+        );
+        let (st, uri) = (fx.st.clone(), format!("/act/{}:w", fx.o()));
+        let call = move || {
+            tokio::runtime::Runtime::new().expect("runtime").block_on(async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .expect("request");
+                let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
+                let (status, hint) = (resp.status(), resp.headers().contains_key(header::RETRY_AFTER));
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                let problem: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                (status, hint, problem["restact_code"].as_str().map(str::to_string))
+            })
+        };
+        let out = held_read(&fx, &parent, &n, call, || {
+            set_props(&fx.exec, &keep, vec![inherited(&["public"], &["public", "owner"])]);
+        });
+        let stored = row(&fx, &child).contains_key(MEMBER);
+        if out != (StatusCode::SERVICE_UNAVAILABLE, false, Some("unavailable".to_string())) || stored {
+            wrong.push(format!("{n}: {out:?}, stored: {stored}"));
         }
     }
     assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
