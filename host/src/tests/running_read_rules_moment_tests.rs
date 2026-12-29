@@ -68,7 +68,8 @@ fn start(fx: &Fx, pattern: &str, bound: &str, who: &str, input: &[String]) -> Ca
     let input = input.join("\n").into_bytes();
     let thread = std::thread::spawn(move || match exec.invoke(&call, Some(VerbKind::Action), &pr, input) {
         Ok(_) => Ok(()),
-        Err(InvokeError::Refused { code, .. }) => Err(code.to_string()),
+        // A native verb's commit refusal arrives as the guest's.
+        Err(InvokeError::Refused { code, .. } | InvokeError::Guest { code, .. }) => Err(code),
         Err(other) => Err(format!("{other:?}")),
     });
     Call { thread, seen }
@@ -232,13 +233,12 @@ async fn a_shared_name_read_after_a_bound_delete_is_compared_at_commit() {
         for atomic in [false, true] {
             for (changed, other_writer) in [(true, true), (false, true), (true, false), (false, false)] {
                 let fx = Fx::new(b.store.clone(), Cfg { atomic, ..Cfg::default() }).await;
-                // Names of this test's own: the wildcard-first declaration overlaps other trees in a shared store.
-                let (shared, own) = (format!("cnt{}", fx.root), format!("own{}", fx.root));
-                let props = || vec![prop(&shared, "shared", PUBLIC, WRITERS), prop(&own, "instance", PUBLIC, OWNER)];
+                let (shared, own) = ("cnt", "own");
+                let props = |read| vec![prop(shared, "shared", read, WRITERS), prop(own, "instance", read, OWNER)];
                 let keep = route(&fx, At::Pattern);
                 deploy_declarer(&fx, &keep);
-                set_props(&fx, &keep, props());
-                fx.put(&fx.o(), json!({ "x": "1", own.as_str(): VALUE })).await;
+                set_props(&fx, &keep, props(PUBLIC));
+                fx.put(&fx.o(), json!({ "x": "1", own: VALUE })).await;
                 assert!(fx.run("alice", "run", &format!("set {shared} 41")) == ["ok"], "setup: shared value");
 
                 let input = [
@@ -255,9 +255,7 @@ async fn a_shared_name_read_after_a_bound_delete_is_compared_at_commit() {
                     || start(&fx, &format!("{}/{{id}}", fx.root), &fx.o(), "alice", &input),
                     || async {
                         if changed {
-                            let elsewhere = format!("{{id}}/{}w:keep", fx.root);
-                            deploy_declarer(&fx, &elsewhere);
-                            set_props(&fx, &elsewhere, props());
+                            set_props(&fx, &keep, props(WIDER));
                         }
                         fx.fault.park_next_get_attrs(&fx.gate2())
                     },
@@ -285,7 +283,7 @@ async fn a_shared_name_read_after_a_bound_delete_is_compared_at_commit() {
                     true => (Err("conflict".to_string()), "42"),
                     false => (Ok(()), "7"),
                 };
-                if ended != want_end || stored.get(&shared) != Some(&Value::from(want_value)) || gone == other_writer {
+                if ended != want_end || stored.get(shared) != Some(&Value::from(want_value)) || gone == other_writer {
                     wrong.push(format!("{case}: the commit"));
                 }
             }

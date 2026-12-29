@@ -252,7 +252,8 @@ fn record(
     }
     let ended = match th.join().expect("invocation thread") {
         Ok(_) => Ok(()),
-        Err(InvokeError::Refused { code, .. }) => Err(code.to_string()),
+        // A native verb's commit refusal arrives as the guest's.
+        Err(InvokeError::Refused { code, .. } | InvokeError::Guest { code, .. }) => Err(code),
         Err(other) => Err(format!("{other:?}")),
     };
     let out = seen.lock().expect("answers").clone();
