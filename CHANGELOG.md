@@ -254,6 +254,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Fixed
 
+- An `object.remove` of a set `final` property on the bound object answers `property-final` to a caller who may write the property and may not read the object, as `set` does. It answered `not-found`.
 - Every answer of an object read, a `304` or a refusal included, carries `Cache-Control: no-cache` (`private, no-cache` for a signed-in caller) and `Vary` over the identity headers the host reads. A binary value and a facet keep the `Cache-Control` they send.
 - A redeploy of a webhook verb that sends neither `http` nor `verify` is checked against the `http` declaration it keeps. A `produces` that names a type only the server writes (`application/problem+json`, `application/problem+xml`, `text/event-stream`) is refused `400`, and a component that imports `request` or `response` is accepted without `http=true`. A verb already stored with such a `produces` keeps running.
 - `NativeCtx::set_content_type` has no effect in a lifecycle hook. Before, a native hook could change the content type of the answer to the request that fired it.

@@ -5255,9 +5255,10 @@ fn removal_after_delete_refusal() -> InvocationError {
 }
 
 /// A refusal of a write that never creates, for a caller who may not read the object. A store fault is not a
-/// hidden object and stays visible.
+/// hidden object and stays visible, and `property-final` is reached only by a caller who may write.
 fn as_absent(e: Deny) -> Deny {
     match e {
+        Deny::PropertyFinal(_) => e,
         Deny::Refused { ref code, .. } if code == "unavailable" => e,
         _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
     }
@@ -5754,10 +5755,9 @@ impl rest_act::plugin::object::Host for HostState {
         let decide = |this: &Self| {
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
-            // D1 step 5: the authority a `set` of the same name needs. At an existing object
-            // the caller may not read, a removal's free-path answer is always `not-found`
-            // (step 4), so EVERY refusal maps to it; the verb's own `shared` names keep the
-            // authority decision itself, which is the same at both paths.
+            // D1 step 5: the authority a `set` of the same name needs. A caller refused it who may
+            // not read the object gets a free path's `not-found` (step 4); `property-final` is
+            // step 6, reached only with it. A verb's own `shared` name answers alike at both paths.
             let hidden_existing = this.bound_stored_target(&name)?;
             let d = match this.data.as_ref() {
                 Some(d) => d,

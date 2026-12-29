@@ -1224,3 +1224,42 @@ fn a_swap_after_a_delete_is_a_conflict_and_nothing_comes_back() {
     }
     f.done();
 }
+
+/// Authority first, then `final`, in a worker too: a writer who may not read the object is told the property is set,
+/// and a caller who may neither write nor read it gets `not-found`.
+#[test]
+fn a_set_final_property_is_named_to_a_writer_who_may_not_read() {
+    let mut f = Fails::default();
+    let decl = json!({"name": "value", "final": true, "acl": {"read": ["public"], "write": ["public"]}});
+    let ops = [
+        json!({"op": "set", "value": "w"}),
+        json!({"op": "remove", "name": "value"}),
+        set_at("t/p", "w"),
+        json!({"op": "remove-at", "path": "t/p", "name": "value"}),
+    ];
+    for (leg, level) in matrix(&BOTH) {
+        for writer in [true, false] {
+            for op in &ops {
+                let at = format!("{leg:?}/{level}/writer={writer}/{op}");
+                let r = Rig::new(leg, level);
+                r.put_with("t/o:run", std::slice::from_ref(&decl), json!({"execute": ["public"]}));
+                r.put("t/p:declares", std::slice::from_ref(&decl));
+                let write = if writer { r#"["owner","sub:bob"]"# } else { r#"["owner"]"# };
+                let policy = format!(r#"{{"read":["owner"],"write":{write},"delete":["owner"]}}"#);
+                for path in ["t/o", "t/p"] {
+                    r.seed(path, json!({"value": "v", "$policy": policy}));
+                }
+                let out = r.exec.invoke("t/o:run", None, &who("bob"), serde_json::to_vec(&[op]).unwrap());
+                match out {
+                    Err(InvokeError::PropertyFinal(_)) if writer => {}
+                    Err(InvokeError::Remote { status: 409, ref code, .. }) if writer && code == "property-final" => {}
+                    Ok(b) if !writer && b.starts_with(b"ERR:not-found:") => {}
+                    other => f.0.push(format!("{at}: {:?}", other.map(|b| String::from_utf8_lossy(&b).into_owned()))),
+                }
+                let kept = (r.stored("t/o", "value"), r.stored("t/p", "value"));
+                f.eq(&at, "nothing written", kept, (json!("v"), json!("v")));
+            }
+        }
+    }
+    f.done();
+}

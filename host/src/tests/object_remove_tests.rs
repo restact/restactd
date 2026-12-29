@@ -1209,6 +1209,46 @@ async fn vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_o
     }
 }
 
+/// D1 steps 5 and 6: authority first, then `final`. A caller who may write the property and may not read the object
+/// is told that it is set, by a removal as by a set; one who may neither write nor read gets `not-found`.
+async fn vr_a_writer_who_may_not_read_gets_property_final() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (own, other, unset, closed) =
+                (fx.p("wnr-own"), fx.p("wnr-other"), fx.p("wnr-unset"), fx.p("wnr-closed"));
+            fx.seed_with_policy(&own, json!({"once":"v","k":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&other, json!({"once":"v"}), DROP_BOX).await;
+            fx.seed_with_policy(&unset, json!({"k":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&closed, json!({"once":"v"}), OWNER_ONLY).await;
+            for ops in [
+                "set once w".to_string(),
+                "rm once".to_string(),
+                format!("setat {other} once w"),
+                format!("rmat {other} once"),
+            ] {
+                fx.refused(&own, &ops, StatusCode::CONFLICT, "property-final").await;
+            }
+            assert_eq!(fx.members(&own).await, json!({"once":"v","k":"1"}), "[{n}] nothing written");
+            assert_eq!(fx.members(&other).await, json!({"once":"v"}), "[{n}] nothing written");
+            for ops in [
+                "set once w".to_string(),
+                "rm once".to_string(),
+                format!("setat {closed} once w"),
+                format!("rmat {closed} once"),
+            ] {
+                let out = fx.run("bob", "run", &closed, &ops);
+                assert_eq!(code(&out[0]), "not-found", "[{n}] neither write nor read, {ops}: {out:?}");
+            }
+            assert_eq!(fx.members(&closed).await, json!({"once":"v"}), "[{n}] nothing written");
+            assert_eq!(fx.run("bob", "run", &unset, "rm once\nset once first"), ["ok", "ok"], "[{n}] never written");
+            assert_eq!(fx.members(&unset).await, json!({"once":"first","k":"1"}), "[{n}]");
+        }
+    }
+}
+
 #[test]
 fn vr_atomic_remove_decided_declared_final_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -1217,6 +1257,7 @@ fn vr_atomic_remove_decided_declared_final_cases() {
         vr_authority_is_decided_before_final_and_presence,
         vr_a_declared_write_acl_refuses_removal,
         vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_op,
+        vr_a_writer_who_may_not_read_gets_property_final,
     );
 }
 
