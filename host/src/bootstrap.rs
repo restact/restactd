@@ -322,8 +322,9 @@ pub(crate) fn bootstrap_all(state: &AppState, required: &RequiredTiers) -> Resul
     apply_seeds(state, plan).map_err(|e| e.to_string())
 }
 
-/// The reset's bootstrap, on a plan already made and without the check on required tiers. The runners always register first, so a seed entry that fails leaves
-/// the host with its tiers, as a restart that refused boot would not have but a reset must.
+/// The reset's bootstrap, on a plan already made and without the check on required tiers. The runners always register
+/// first, so a seed entry that fails leaves the host with its tiers, as a restart that refused boot would not have but
+/// a reset must.
 pub(crate) fn bootstrap_with(
     state: &AppState,
     turn: CompileTurn,
