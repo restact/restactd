@@ -146,7 +146,33 @@ TOML
 
 - An SDK fixture entry.
 MD
-  : > "$d/sdk/rust/src/lib.rs"
+  # The version a reader copies out of the published crates. The WIT package version is not ours to bump.
+  cat > "$d/cli/README.md" <<MD
+# restact
+
+\`\`\`sh
+VERSION=$v
+cargo install --locked --version "\$VERSION" restact
+\`\`\`
+MD
+  cat > "$d/sdk/rust/README.md" <<MD
+# restact-sdk
+
+The \`rest-act:plugin@0.1.0\` contract.
+
+\`\`\`toml
+[dependencies]
+restact-sdk = "$s"
+\`\`\`
+MD
+  cat > "$d/sdk/rust/src/lib.rs" <<RS
+//! The \`rest-act:plugin@0.1.0\` contract.
+//!
+//! \`\`\`toml
+//! [dependencies]
+//! restact-sdk = "$s"        # add features to widen the world
+//! \`\`\`
+RS
   # The SDK lock and the seven example locks each carry a restact-sdk entry, plus a neighbour with
   # the SAME version number that must never be touched.
   local lk
@@ -207,9 +233,9 @@ expect_fail_untouched() { # DESC DIR ARGS... : non-zero exit, tree byte-identica
 D="$(new_fixture final)"
 bump "$D" 0.1.0 --date 2026-11-01
 [ "$RC" -eq 0 ] && ok "final bump 0.0.0 -> 0.1.0 succeeds" || bad "final bump 0.0.0 -> 0.1.0 succeeds" "rc=$RC $OUT"
-[ "$(changed_files "$D")" = "CHANGELOG.md Cargo.lock Cargo.toml " ] \
-  && ok "final bump touches only CHANGELOG.md, Cargo.lock, Cargo.toml (no member manifest, no SDK file)" \
-  || bad "final bump touches only CHANGELOG.md, Cargo.lock, Cargo.toml" "changed: $(changed_files "$D")"
+[ "$(changed_files "$D")" = "CHANGELOG.md Cargo.lock Cargo.toml cli/README.md " ] \
+  && ok "final bump touches only CHANGELOG.md, Cargo.lock, Cargo.toml, cli/README.md (no member manifest, no SDK file)" \
+  || bad "final bump touches only CHANGELOG.md, Cargo.lock, Cargo.toml, cli/README.md" "changed: $(changed_files "$D")"
 [ "$(n_changed "$D" Cargo.toml)" = 4 ] \
   && ok "root Cargo.toml: exactly the version line and the = requirement change (2 lines out, 2 in)" \
   || bad "root Cargo.toml: exactly 2 lines change" "$(changed_lines "$D" Cargo.toml)"
@@ -235,6 +261,10 @@ bump "$D" 0.1.0 --date 2026-11-01
 printf '%s' "$OUT" | grep -q 'git' \
   && ok "output names the next steps (mentions git)" || bad "output names the next steps (mentions git)" "$OUT"
 
+# the versions the published crates' own docs name
+[ "$(changed_lines "$D" cli/README.md | tr '\n' '|')" = "-VERSION=0.0.0|+VERSION=0.1.0|" ] \
+  && ok "cli/README.md: only the VERSION line changes" || bad "cli/README.md: only the VERSION line changes" "$(changed_lines "$D" cli/README.md)"
+
 # never commits, tags or pushes
 ( cd "$D" && [ "$(git rev-list --count HEAD)" = 1 ] && [ -z "$(git tag)" ] ) \
   && ok "the bump makes no commit and no tag" || bad "the bump makes no commit and no tag"
@@ -257,8 +287,8 @@ grep -q '^version = "0.1.0"$' "$D/Cargo.toml" \
 D="$(new_fixture rc)"
 bump "$D" 0.1.0-rc.1
 [ "$RC" -eq 0 ] && ok "rc bump 0.0.0 -> 0.1.0-rc.1 succeeds" || bad "rc bump succeeds" "rc=$RC $OUT"
-[ "$(changed_files "$D")" = "Cargo.lock Cargo.toml " ] \
-  && ok "rc bump leaves CHANGELOG.md alone (touches Cargo.toml and Cargo.lock only)" \
+[ "$(changed_files "$D")" = "Cargo.lock Cargo.toml cli/README.md " ] \
+  && ok "rc bump leaves CHANGELOG.md alone (touches Cargo.toml, Cargo.lock and cli/README.md only)" \
   || bad "rc bump leaves CHANGELOG.md alone" "changed: $(changed_files "$D")"
 grep -q '^version = "0.1.0-rc.1"$' "$D/Cargo.toml" && grep -q '"=0.1.0-rc.1"' "$D/Cargo.toml" \
   && grep -q 'version = "0.1.0-rc.1"' "$D/Cargo.lock" \
@@ -413,9 +443,9 @@ bump "$D" 0.1.0 --date 2026-11-01
 D="$(new_fixture sdk)"
 bump "$D" 0.1.0 --sdk 0.2.0 --date 2026-11-01
 [ "$RC" -eq 0 ] && ok "bump with --sdk succeeds" || bad "bump with --sdk succeeds" "rc=$RC $OUT"
-exp="CHANGELOG.md Cargo.lock Cargo.toml examples/bytes-sdk/Cargo.lock examples/clock-probe-sdk/Cargo.lock examples/http-sdk/Cargo.lock examples/obj-probe-sdk/Cargo.lock examples/obj-probe-wscope-sdk/Cargo.lock examples/summarize-sdk/Cargo.lock examples/word-count-sdk/Cargo.lock sdk/rust/CHANGELOG.md sdk/rust/Cargo.lock sdk/rust/Cargo.toml "
+exp="CHANGELOG.md Cargo.lock Cargo.toml cli/README.md examples/bytes-sdk/Cargo.lock examples/clock-probe-sdk/Cargo.lock examples/http-sdk/Cargo.lock examples/obj-probe-sdk/Cargo.lock examples/obj-probe-wscope-sdk/Cargo.lock examples/summarize-sdk/Cargo.lock examples/word-count-sdk/Cargo.lock sdk/rust/CHANGELOG.md sdk/rust/Cargo.lock sdk/rust/Cargo.toml sdk/rust/README.md sdk/rust/src/lib.rs "
 [ "$(changed_files "$D")" = "$exp" ] \
-  && ok "--sdk touches exactly: the workspace files, sdk/rust/{Cargo.toml,Cargo.lock,CHANGELOG.md} and the seven example locks" \
+  && ok "--sdk touches exactly: the workspace files, sdk/rust/{Cargo.toml,Cargo.lock,CHANGELOG.md,README.md,src/lib.rs} and the seven example locks" \
   || bad "--sdk touches exactly the expected files" "changed: $(changed_files "$D")"
 for lk in sdk/rust examples/word-count-sdk examples/summarize-sdk examples/clock-probe-sdk examples/obj-probe-wscope-sdk examples/obj-probe-sdk examples/bytes-sdk examples/http-sdk; do
   n="$(n_changed "$D" "$lk/Cargo.lock")"
@@ -431,6 +461,10 @@ grep -q '^## \[0\.2\.0\] - 2026-11-01$' "$D/sdk/rust/CHANGELOG.md" \
   && grep -q '^## \[Unreleased\]$' "$D/sdk/rust/CHANGELOG.md" \
   && ok "sdk/rust/CHANGELOG.md: Unreleased renamed to the SDK version, fresh Unreleased above" \
   || bad "sdk/rust/CHANGELOG.md: Unreleased renamed, fresh Unreleased above" "$(cat "$D/sdk/rust/CHANGELOG.md")"
+[ "$(changed_lines "$D" sdk/rust/README.md | tr '\n' '|')" = '-restact-sdk = "0.1.0"|+restact-sdk = "0.2.0"|' ] \
+  && ok "sdk/rust/README.md: only the dependency line changes" || bad "sdk/rust/README.md: only the dependency line changes" "$(changed_lines "$D" sdk/rust/README.md)"
+[ "$(changed_lines "$D" sdk/rust/src/lib.rs | tr '\n' '|')" = '-//! restact-sdk = "0.1.0"        # add features to widen the world|+//! restact-sdk = "0.2.0"        # add features to widen the world|' ] \
+  && ok "sdk/rust/src/lib.rs: only the dependency line changes, its comment kept" || bad "sdk/rust/src/lib.rs: only the dependency line changes" "$(changed_lines "$D" sdk/rust/src/lib.rs)"
 grep -q '^version = "0.1.0"$' "$D/Cargo.toml" \
   && ok "the SDK version does not leak into the workspace version" || bad "the SDK version does not leak into the workspace version"
 
@@ -488,6 +522,38 @@ check_drift "--check fails when one SDK example lock disagrees with sdk/rust/Car
 D="$(new_fixture drift-sdkcore)"
 awk '/name = "restact-sdk"/ {print; getline; print "version = \"0.1.1\""; next} {print}' "$D/sdk/rust/Cargo.lock" > "$D/x" && mv "$D/x" "$D/sdk/rust/Cargo.lock"
 check_drift "--check fails when sdk/rust/Cargo.lock disagrees with sdk/rust/Cargo.toml" "$D" "sdk"
+
+# The docs that ship inside a crate name its version, and a published crate cannot be corrected.
+drift_doc() { # drift_doc NAME FILE SED DESC : apply SED to FILE, --check must fail and name FILE
+  D="$(new_fixture "$1")"
+  sed "$3" "$D/$2" > "$D/x" && mv "$D/x" "$D/$2"
+  check_drift "$4" "$D" "$2"
+}
+drift_doc doc-cli cli/README.md 's/^VERSION=.*/VERSION=0.0.9/' "--check fails when cli/README.md names another version"
+drift_doc doc-clinone cli/README.md '/^VERSION=/d' "--check fails when cli/README.md has no VERSION line"
+drift_doc doc-clidup cli/README.md 's/^VERSION=.*/&\
+VERSION=0.0.0/' "--check fails when cli/README.md has two VERSION lines"
+drift_doc doc-clitext cli/README.md 's/^# restact$/# restact 0.0.0-rc.1/' "--check fails when cli/README.md names another candidate in its text"
+drift_doc doc-sdk sdk/rust/README.md 's/^restact-sdk = .*/restact-sdk = "0.0.9"/' "--check fails when sdk/rust/README.md names another version"
+drift_doc doc-sdknone sdk/rust/README.md '/^restact-sdk = /d' "--check fails when sdk/rust/README.md has no dependency line"
+drift_doc doc-lib sdk/rust/src/lib.rs 's/restact-sdk = "[^"]*"/restact-sdk = "0.0.9"/' "--check fails when sdk/rust/src/lib.rs names another version"
+drift_doc doc-libnone sdk/rust/src/lib.rs '/restact-sdk = /d' "--check fails when sdk/rust/src/lib.rs has no dependency line"
+D="$(new_fixture doc-missing)"; rm "$D/cli/README.md"
+check_drift "--check fails when cli/README.md is missing" "$D" "cli/README.md"
+# A bump onto a stale doc is refused, like a stale lock.
+D="$(new_fixture doc-stale)"
+sed 's/^VERSION=.*/VERSION=0.0.9/' "$D/cli/README.md" > "$D/x" && mv "$D/x" "$D/cli/README.md"
+expect_fail_untouched "a bump onto a stale cli/README.md is refused" "$D" 0.1.0
+D="$(new_fixture doc-stalesdk)"
+sed 's/^restact-sdk = .*/restact-sdk = "0.0.9"/' "$D/sdk/rust/README.md" > "$D/x" && mv "$D/x" "$D/sdk/rust/README.md"
+expect_fail_untouched "a bump --sdk onto a stale sdk/rust/README.md is refused" "$D" 0.1.0 --sdk 0.2.0
+
+# A second mention that a bump would leave behind refuses the bump.
+D="$(new_fixture doc-mention 0.1.0-rc.1)"
+printf '\nCandidate 0.1.0-rc.1.\n' >> "$D/cli/README.md"
+bump "$D" --check
+[ "$RC" -eq 0 ] && ok "--check allows a second mention of the current candidate" || bad "--check allows a second mention of the current candidate" "$OUT"
+expect_fail_untouched "a bump that would leave an old candidate in cli/README.md is refused" "$D" 0.1.0-rc.2
 
 # --check is local: no network, no build. With no cargo on the PATH it must still pass.
 if PATH=/usr/bin:/bin command -v cargo >/dev/null 2>&1; then
