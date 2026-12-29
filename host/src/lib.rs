@@ -29,6 +29,7 @@
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
 pub use boot_error::BootError;
+pub use bootstrap::ScriptTier;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
 pub use page_token::PageTokenError;
 pub use policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
@@ -283,6 +284,7 @@ pub struct HostBuilder {
     // In registration order; `serve()` validates and freezes them (ADR-0221).
     site_checks: Vec<site_checks::Registration>,
     site_check_time_ms: u32,
+    required_script_tiers: Vec<ScriptTier>,
     // At most one; `serve()` refuses a second, and one beside the server's own secrets.
     secret_lookups: Vec<Arc<dyn SecretLookup>>,
 }
@@ -312,6 +314,14 @@ impl HostBuilder {
     /// fingerprint no longer matches.
     pub fn compile_child_exe(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.compile_child_exe = Some(path.into());
+        self
+    }
+
+    /// Refuse to start unless the runner of `tier` registers from its file, as naming the tier in
+    /// `RESTACT_REQUIRE_SCRIPT_TIERS` does; the host requires what either of them names. A runner kept from the store does
+    /// not count. Chainable; naming a tier twice is naming it once.
+    pub fn require_script_tier(mut self, tier: ScriptTier) -> Self {
+        self.required_script_tiers.push(tier);
         self
     }
 
