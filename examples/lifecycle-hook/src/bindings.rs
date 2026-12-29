@@ -2325,8 +2325,8 @@ pub mod rest_act {
             /// Authorized as a binary `PUT /act/<this>` by the runs-as-caller principal would
             /// be: the object-level write policy (`$policy.write`, first-writer-owns, the
             /// governed-creation gate), not a property ACL. Fails with `forbidden` on a
-            /// denial or without the `object` grant, `forbidden-side-effect` in a `function`,
-            /// and `invalid-input` on a secrets-mount path. When the object exists and the
+            /// denial or without the `object` grant, and `forbidden-side-effect` in a
+            /// `function`. When the object exists and the
             /// caller may not read it, the answer is the one the same call gets with nothing
             /// stored there (a creation refusal, else `not-found`), and nothing is written.
             /// Like `set`, the host persists the write only if the whole invocation
