@@ -282,7 +282,7 @@ a verb runs as the caller and when it runs as the owner.
 
 ## Call another verb
 
-`compose(verb, input)` runs another verb and returns its output as a string. Declare every verb you intend to call with `calls=` at deploy time:
+`compose(verb, input)` runs another verb and returns its output as a string. `composeLimited` does the same [within a limit you set for that call](composition.md#limit-one-call). Declare every verb you intend to call with `calls=` at deploy time:
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \

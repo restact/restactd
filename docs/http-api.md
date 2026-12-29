@@ -867,7 +867,7 @@ either parameter more than once is `400 invalid-input` (names compare after deco
 counts). A host that does not advertise the token refuses the parameters as unknown deploy parameters, so
 clients check `service.features` first.
 
-`fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
+`fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A verb that calls this one can [limit that call further](guides/composition.md#limit-one-call). A JavaScript or Python
 verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
 of JavaScript, depending on the source) can exhaust the default and answer `429` unless it is
 deployed with a higher `fuel`. A `POST /act/modules` of a JavaScript source over 163,840 bytes or a

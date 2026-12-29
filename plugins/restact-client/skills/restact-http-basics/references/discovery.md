@@ -59,6 +59,7 @@ owner-only, `403` for others).
 | `data-plane` | bare-object `GET`/`PUT`/`DELETE /act/<obj>` |
 | `code-management` | `:verb/code` and the verb-property plane (`POST /act/modules` is `verb-reference-deployment`, though older hosts offer it unadvertised) |
 | `composition` | verbs calling verbs (`?calls=` declarations) |
+| `composition-limits` | a verb can limit one call it makes by fuel, time or both (`compose.invoke-limited`) |
 | `source-languages` | non-wasm source uploads (with `acceptedSourceLanguages`) |
 | `conditional-requests` | `ETag` / `If-Match` / `If-None-Match` |
 | `async-operations` | `202` + `/operations/{id}` |

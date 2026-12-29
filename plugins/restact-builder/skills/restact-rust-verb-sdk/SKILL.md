@@ -80,7 +80,9 @@ export_verb!(WordCount);   // call EXACTLY once, at the crate root
   `Error::new(code, msg)` (unrecognized code → 422). **There is no `Error::forbidden`
   constructor** — use `Error::new("forbidden", msg)`.
 - Helpers by feature: `log(level, msg)` always; `compose(verb, input: &[u8]) ->
-  Result<Payload, Error>` (feature `compose`); `publish(topic, name, data) ->
+  Result<Payload, Error>` and `compose_limited(verb, input, CallLimits { fuel, wall_ms })`
+  (feature `compose`; at least one limit, none zero; set `wall_ms` as well as `fuel` for
+  a verb you do not trust; `call-limit`; host feature `composition-limits`); `publish(topic, name, data) ->
   Result<(), Error>` (feature `event`); the `object::{path,get,set,get_at,set_at,set_at_if,update_at,update_at_if,remove,remove_at,delete,delete_at,remove_bytes,remove_bytes_at,shape,
   shape_at,get_bytes,get_bytes_at,set_bytes,set_bytes_at,set_subject,set_subject_at,query,query_select}` and `caller::{subject,is_anonymous,roles,scopes,groups,claim,subject_kind}` (`subject` is pairwise by default, ADR-0173)
   modules (feature `object`).

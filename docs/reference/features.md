@@ -40,6 +40,7 @@ for the feature registry.
 |---|---|---|---|
 | `composition` | A verb can call other verbs through the `compose` capability under a declared call graph and one shared budget. | **default** | [Compose verbs](../guides/composition.md) |
 | `compose-patterns` | The call graph accepts `*:<verbName>` edges, which name a verb on any object. | **default** | [Compose verbs](../guides/composition.md) |
+| `composition-limits` | A verb can limit the compute, the time or both of one call it makes (`compose.invoke-limited`). | **default** | [Limit one call](../guides/composition.md#limit-one-call) |
 | `verb-not-deployed` | A route that resolves to no verb answers `404` with the code `verb-not-deployed`, and a verb that ran never passes that code on to its caller. | **default** | [HTTP API](../http-api.md) |
 | `runs-as-owner` | With `runs_as=owner`, the host checks the caller's execute permission first, then runs the verb with the owner's subject alone. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `query-input` | A function reads its input from `?input=` as well as the request body. A core rule rather than an optional feature: every function path takes `?input=`, and the token is advertised on every host. | **always** | [HTTP API](../http-api.md) |

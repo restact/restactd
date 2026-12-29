@@ -66,6 +66,7 @@ records each target’s kind when you save the verb.
 | Function | Meaning |
 |---|---|
 | `invoke(verb, input)` | Call another verb by route id, for example `docs:wordCount`. The callee runs as the same caller (or as its owner, when it was deployed with `runs_as=owner`) and draws from the same budget. |
+| `invoke-limited(verb, input, limits)` | `invoke` with a limit on this call: `fuel`, `wall-ms` or both, neither zero, else `invalid-input`. A call that passes one fails with `call-limit`, which only this verb sees; passed on it becomes `cpu-budget` or `timeout`. What the called verb committed stays. Set `wall-ms` as well as `fuel` for a verb you do not trust. Feature `composition-limits`. |
 
 See [Compose verbs](../guides/composition.md).
 

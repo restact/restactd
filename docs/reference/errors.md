@@ -162,6 +162,8 @@ A verb runs under three limits. Each has its own status so a client can tell whi
 
 Composed calls share one budget, so a callee can exhaust the caller's fuel. The defaults and the operator ceilings are in [Capabilities and budgets](../concepts/capabilities-and-budgets.md).
 
+A verb can [limit one call](../guides/composition.md#limit-one-call) by compute, time or both. It gives at least one limit and none as zero, or the call fails with `invalid-input`. A call that passes a limit fails with `call-limit`, which only the verb that set the limit sees. If that verb passes the error on, its caller gets `cpu-budget` or `timeout`, so no client receives `call-limit`. What the called verb already committed stays. For a verb you do not trust, set the time limit as well as the fuel limit.
+
 ## Errors from outbound calls
 
 For a mediated outbound call or an `llm` request, use the status to narrow

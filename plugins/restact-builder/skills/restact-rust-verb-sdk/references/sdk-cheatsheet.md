@@ -63,6 +63,13 @@ use restact_sdk::compose;
 let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Payload out
 // An undeployed target is Err(Error { code: "verb-not-deployed", .. }); only that code means
 // absent, any other failure (not-found included) is a refusal.
+
+// With limits for this call (feature composition-limits): at least one, none zero, else invalid-input.
+// Set wall_ms as well as fuel for a verb you do not trust.
+use restact_sdk::{compose_limited, CallLimits};
+let out = compose_limited("docs:wordCount", input_bytes, CallLimits { fuel: Some(10_000_000), wall_ms: Some(50) })?;
+// Err code "call-limit": only this verb sees it; passed on it becomes cpu-budget or timeout.
+// What the callee committed stays.
 ```
 
 `event` feature (a side effect → a `function` verb is refused with `forbidden-side-effect`):

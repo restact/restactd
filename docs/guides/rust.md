@@ -215,7 +215,9 @@ with `forbidden` if the caller can’t write the property.
 ## Compose another verb
 
 With the `compose` feature, `restact_sdk::compose(route, input)` runs another
-verb. The repository includes `examples/word-count-sdk` (a function) and
+verb, and `compose_limited` runs it
+[within a limit you set for that call](composition.md#limit-one-call). The
+repository includes `examples/word-count-sdk` (a function) and
 `examples/summarize-sdk` (the action below, which calls it). Run the shell
 commands from the root of the restactd checkout.
 

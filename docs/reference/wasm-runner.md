@@ -127,7 +127,7 @@ rest-act:plugin/response@0.1.0
 
 The component model has no optional imports, so a host provides `request` and `response` on every RUN. They are linked into the verb only in mode `0x03`, and a `0x01` RUN never reaches them. A host that serves no HTTP verbs may provide them as stubs that fail.
 
-In place of `rest-act:plugin/compose@0.1.0` it imports one interface of its own, `restactd:wasm-runner/fuel@0.1.0`. The verb still imports and calls the standard `compose`, and the runner answers that call through `fuel`:
+The runner calls no function of `rest-act:plugin/compose@0.1.0`. In its place it calls one interface of its own, `restactd:wasm-runner/fuel@0.1.0`. The verb still imports and calls the standard `compose`, and the runner answers that call through `fuel`:
 
 ```wit
 interface fuel {
@@ -251,17 +251,23 @@ The ledger holds a pool, `pool`, and for each frame F the fuel it holds, `held(F
    3. Run the child as a frame, from step 2 through its own settle.
    4. Let `back = min(pool, l)`. Subtract it from `pool`, set `held(F)` to it, and return `{reply, back}`.
 
-   A limited call has steps of its own, for a host that advertises `composition-limits`. `limits` must give `fuel`, `wall-ms` or both, and neither as 0, or the reply is `invalid-input` and nothing runs. The limits only tighten: the child and everything it calls also stay within their own limits and what is left of the tree's.
+   A limited call has steps of its own, for a host that advertises `composition-limits`. `limits` must give `fuel`, `wall-ms` or both, and neither as 0. That is one of step 3.2's checks: it comes after the grant, the deadline and the call graph, and before fan-out. A call that fails it answers `invalid-input` and runs nothing, and step 3.4 still returns the loan. The limits only tighten: the child and everything it calls also stay within their own limits and what is left of the tree's.
 
-   - **Fuel.** With `limits.fuel`, move at most that much from `pool` into a pool for this call. The child and every frame below it take their grants from the call's pool and settle into it. When the call ends, return what is left to `pool`, then do step 3.4. Limited calls nest.
-   - **Time.** With `limits.wall-ms`, the call gets a deadline of its own, never later than the caller's. Its clock starts when the child is ready to run, so loading and compiling are not counted. Every wait, store call and provider call below is bounded by it. A host call that has begun may finish.
-   - **Reply.** Answer `call-limit`, with a message naming the limit, when the call's own fuel pool or deadline ended it and the tree's did not. Otherwise the answer is `cpu-budget` or `timeout`. A call that got less than `limits.fuel` because `pool` held less ends in `cpu-budget`.
+   - **Fuel.** With `limits.fuel`, after step 3.2 move at most that much from `pool` into a pool for this call. Until the call ends, read `pool` in steps 2 to 4 as the call's pool, for the child and every frame below it. Grants, loans, `back` and settles all use it. When the call ends, return what is left to the pool it came from, then do step 3.4 there. A limited call below takes its fuel from the call's pool in the same way.
+   - **Time.** With `limits.wall-ms`, the call gets a deadline of its own, never later than the caller's. Its clock starts when the child is ready to run, so loading and compiling are not counted. Every wait, store call and provider call below is bounded by it. A host call that has begun may finish. A child that returns a result or an error after the deadline has met it. A lifecycle hook that a write below fires runs within the deadline, on its registrant's fuel.
+   - **A stopped child.** A child that the host stops at the deadline does not settle, so its whole grant stays charged (step 5). With `wall-ms` alone that grant can be all the fuel the caller lent, and the caller then ends in `cpu-budget` instead of going on. With `fuel` as well, the caller loses at most that amount.
+   - **A host that cannot preempt** (H6) sees the deadline only at its own imports and when the child returns. Between those only fuel bounds the child, so a call with `wall-ms` alone can run for as long as its grant lasts.
+   - **Reply.** Answer `call-limit`, with a message naming the limit, when the call's own fuel pool or deadline ended it and none around it did.
+     - For fuel, all of these hold: the child ended in `cpu-budget`, the call's pool is empty, and the call got all of `limits.fuel`.
+     - For time, all of these hold: the child ended in `timeout`, the call's deadline has passed, and it is earlier than every deadline around it.
+
+     Otherwise the answer stays `cpu-budget` or `timeout`, as when the child used up its own verb's fuel, or `pool` held less than `limits.fuel`.
 
 4. **`fuel.settle(left)` from frame F.** Add `min(left, held(F))` to `pool` and set `held(F)` to 0.
 5. **A frame that ends without settling** (the runner trapped outside the verb, the worker was killed, the deadline passed) keeps its fuel charged.
 6. **Tree end.** The tree consumed `B - pool`. A root that ends in `cpu-budget` answers `429`.
 
-Here `consumed` is the fuel Wasmtime charged to frames; a frame that never settles keeps what it held, which step 6 counts as spent. `pool + the sum of held + consumed` is B at every step, so the tree never consumes more than B, and no frame runs on more than its grant. The child's cap is `min(pool, its verb's fuel)`, and `pool` includes what its parent just lent, so a subtree draws on whatever is left of the tree's budget. This is the same accounting restactd applies to its own Wasm verbs.
+Here `consumed` is the fuel Wasmtime charged to frames; a frame that never settles keeps what it held, which step 6 counts as spent. `pool`, the pools of the limited calls that are running, the sum of `held` and `consumed` add up to B at every step, so the tree never consumes more than B, and no frame runs on more than its grant. The child's cap is `min(pool, its verb's fuel)`, and `pool` includes what its parent just lent, so a subtree draws on whatever is left of the tree's budget, or, below a limited call, of that call's pool. This is the same accounting restactd applies to its own Wasm verbs.
 
 For example, with B = 1000 and 1000 as both verbs' fuel:
 
@@ -286,7 +292,7 @@ If a verb passes a child's `cpu-budget` up as its own reply, the runner notes it
 
 ### Per-frame mode
 
-A host may answer `fuel.compose` by giving the child its verb's own fuel, returning `back` equal to `lent`, and ignoring `settle`. It answers `fuel.compose-limited` the same way, with the child's fuel capped at `limits.fuel` and the call held to its deadline. Each frame then runs on a fresh budget and a tree can spend more than its root's fuel. Such a host relies on the draft's per-invocation exception to composition rule 3, which still needs the frames to run one at a time and a running frame to stop when the tree's deadline passes (H6). It MUST NOT advertise `maxComputeUnits` (H19).
+A host may answer `fuel.compose` by giving the child its verb's own fuel, returning `back` equal to `lent`, and ignoring `settle`. It answers `fuel.compose-limited` the same way, with the call held to its deadline. `limits.fuel` covers the child and every frame below it, so the host runs those frames on a ledger of their own, by steps 2 to 5 with `limits.fuel` as the pool. The calling frame still gets `back` equal to `lent`. Every other frame runs on a fresh budget and a tree can spend more than its root's fuel. Such a host relies on the draft's per-invocation exception to composition rule 3, which still needs the frames to run one at a time and a running frame to stop when the tree's deadline passes (H6). It MUST NOT advertise `maxComputeUnits` (H19).
 
 ### Trees with frames in another unit
 

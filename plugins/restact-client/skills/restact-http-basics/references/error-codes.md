@@ -88,6 +88,11 @@ Any other host-reserved code it returns (`unauthorized`, `quota`, `cpu-budget`, 
 answers `422` `invalid-input` naming the attempted code, with no `WWW-Authenticate` or `Retry-After`;
 only a refusal the host itself raised in the same request keeps its status and headers.
 
+No client receives `call-limit`. A verb sees it when a call it made with limits (`composeLimited`,
+`compose_limited`; at least one limit, none zero, else `invalid-input`) passes one. Passed on, it becomes
+`cpu-budget` or `timeout`. What the called verb committed stays. Set the time limit as well as fuel for a
+verb you do not trust. Feature `composition-limits`.
+
 ## Decoding quickly
 
 On a server error, `restact` prints `restact: <restact_code, else title> (HTTP <status>): <detail>`; with `--json` the whole problem is in `error.problem`.

@@ -283,7 +283,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   Under `implicit` binding the delete leaves verbs as the data plane does. `delete()` is held until the verb returns, but is decided at
   the call too, so the verb can handle the refusal; a refusal at commit fails the invocation and commits none of its writes.
   `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,
-  `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at` and `query` read
+  `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at`, `query` and `query-select` read
   committed state), a write to it answers `conflict` (`409`), and an `update-at`, an `update-at-if`, a second delete or a removal answers `not-found`; the verb cannot
   re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
   an atomic write set that held a delete is discarded because the commit refused one of its writes, the call answers `409` `conflict` (a set of only
@@ -509,6 +509,8 @@ let counted = call_verb("docs:wordCount", text.as_bytes())
     .map_err(|e| InvocationError { code: e.code, message: e.message })?;
 ```
 
+The same interface has `invoke_limited`, which [limits one call](guides/composition.md#limit-one-call) by compute, time or both.
+
 ```sh
 # declare the call graph with ?calls=
 curl -X POST -H 'Content-Type: application/wasm' --data-binary @summarize.wasm \
@@ -581,6 +583,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `log(...)`, `console.log(...)`, `console.info`/`debug`/`warn`/`error` | `host.log` | structured logging at the method's level; any number of values of any type, joined with a space (an object as its JSON, an `Error` with its stack; a value that cannot be formatted, such as a cycle or a BigInt inside an object, throws and writes nothing); a line is cut at 64 KiB, and the host drops one over `RESTACT_GUEST_LOG_MAX_BYTES` (4096 bytes, prefix included) |
 | `apiRoot()` | `host.api-root` | the path of the API root, `/act` here, for the [links a verb writes](#link-to-an-object-or-a-verb) |
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
+| `composeLimited(verb, input, {fuel?, wallMs?})` | `compose.invoke-limited` | `compose` with a [limit on this call](guides/composition.md#limit-one-call): at least one, none zero, else `invalid-input`. Throws `call-limit` when the call passes one; passed on, it becomes `cpu-budget` or `timeout`, and what the callee committed stays. Set `wallMs` as well as `fuel` for a verb you do not trust. Feature `composition-limits` |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
@@ -768,6 +771,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `log(msg)` | `host.log` | structured logging |
 | `api_root()` | `host.api-root` | the path of the API root, `/act` here, for the [links a verb writes](#link-to-an-object-or-a-verb) |
 | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
+| `compose_limited(verb, input="", fuel=None, wall_ms=None)` | `compose.invoke-limited` | `compose` with a [limit on this call](guides/composition.md#limit-one-call): at least one, none zero, else `invalid-input`. Raises `call-limit` when the call passes one; passed on, it becomes `cpu-budget` or `timeout`, and what the callee committed stays. Set `wall_ms` as well as `fuel` for a verb you do not trust. Feature `composition-limits` |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
@@ -795,7 +799,7 @@ required (`None` included), an extra positional argument or an unknown keyword r
 `invalid-input`. Each argument may also be passed by its WIT name (`name`, `path`, `value`,
 `verb`, `input`, `topic`, `data`; `req` for `llm.complete`). The last argument of `compose`
 (`input`) and of `publish` (`data`) may be left out, and then reads as empty. If it is given
-it must be a string, and `None` is not a string: unlike the optional arguments of `set_at_if`, `update_at_if`, `query` and `query_select`,
+it must be a string, and `None` is not a string: unlike the optional arguments of `set_at_if`, `update_at_if`, `query`, `query_select` and `compose_limited`,
 where `None` reads as omitted, `compose("v", None)` raises `invalid-input`. A method belongs to its own
 object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
 also throws on a missing or non-string argument.

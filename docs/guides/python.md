@@ -317,7 +317,7 @@ a verb runs as the caller and when it runs as the owner.
 
 ## Call another verb
 
-`compose(verb, input)` runs another verb and returns its output as a string.
+`compose(verb, input)` runs another verb and returns its output as a string. `compose_limited` does the same [within a limit you set for that call](composition.md#limit-one-call).
 List every verb you call in `calls=` at deploy time. Before you try this example,
 deploy the shout function from the JavaScript guide linked below, then save
 this action as loud.py.

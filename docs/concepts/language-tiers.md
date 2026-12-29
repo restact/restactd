@@ -20,7 +20,7 @@ A JavaScript verb defines `function invoke(input)`. The host stores the source a
 
 The runner exposes host capabilities through global functions and objects.
 
-- Call `log`, `apiRoot`, `compose` and `publish` directly.
+- Call `log`, `apiRoot`, `compose` and `publish` directly. `composeLimited` is `compose` with [a limit on the call](../guides/composition.md#limit-one-call).
 - Use `obj` for object data (`get`, `getBytes`, `getBytesAt`, `set`, `getAt`, `setAt`, `setAtIf`, `updateAt`, `updateAtIf`, `remove`, `removeAt`, `delete`, `deleteAt`, `removeBytes`, `removeBytesAt`, `query`, `querySelect`, `path`, `shape`, `shapeAt`, `setSubject`, `setSubjectAt`). On a pairwise host, the last two methods need the caller's consent outside the owner's own chain. See [Authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller).
 - Use `llm` (`complete`) for text generation and `caller` for identity (`subject`, `isAnonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`, `subjectKind`).
 
@@ -32,7 +32,7 @@ The runner caps its heap at 24 MiB and its stack at 192 KiB, below the host limi
 
 A Python verb defines `def invoke(input)`. It is interpreted by monty, a Python interpreter written in Rust, embedded in a runner component. monty implements a subset of the language, and the runner narrows it further:
 
-- `log`, `api_root`, `compose` and `publish` are functions. `obj`, `llm` and `caller` are host-provided objects in snake_case: `obj.get`, `get_bytes`, `get_bytes_at`, `set`, `get_at`, `set_at`, `remove`, `remove_at`, `delete`, `delete_at`, `remove_bytes`, `remove_bytes_at`, `shape`, `shape_at`, `set_at_if`, `update_at`, `update_at_if`, `path`, `query`, `query_select`, `set_subject`, `set_subject_at`, `llm.complete` and `caller.subject`, `is_anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`, `subject_kind`. `obj.query` takes keyword arguments and returns a page object, with the same fields as the JavaScript page in snake_case.
+- `log`, `api_root`, `compose`, `compose_limited` and `publish` are functions. `obj`, `llm` and `caller` are host-provided objects in snake_case: `obj.get`, `get_bytes`, `get_bytes_at`, `set`, `get_at`, `set_at`, `remove`, `remove_at`, `delete`, `delete_at`, `remove_bytes`, `remove_bytes_at`, `shape`, `shape_at`, `set_at_if`, `update_at`, `update_at_if`, `path`, `query`, `query_select`, `set_subject`, `set_subject_at`, `llm.complete` and `caller.subject`, `is_anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`, `subject_kind`. `obj.query` takes keyword arguments and returns a page object, with the same fields as the JavaScript page in snake_case.
 - Input is a `str`. Return a string, or a dict or list that is serialised as JSON; `None` gives an empty body.
 
 The pinned runner supports the following subset.
