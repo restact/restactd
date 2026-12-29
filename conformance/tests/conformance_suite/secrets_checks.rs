@@ -595,8 +595,12 @@ impl World {
         let counted = bound && !self.has("ledger-without-the-call");
         if bound || !self.has("ledger-of-sent-calls") {
             let note = if bound && self.has("ledger-shows-value") { value.clone() } else { "verb-llm".into() };
-            let calls = if counted { "1" } else { "0" };
-            let data = Map::from_iter([("kind".to_string(), json!(note)), ("calls".to_string(), json!(calls))]);
+            let calls = if self.has("ledger-in-numbers") {
+                json!(i32::from(counted))
+            } else {
+                json!(if counted { "1" } else { "0" })
+            };
+            let data = Map::from_iter([("kind".to_string(), json!(note)), ("calls".to_string(), calls)]);
             self.objects.insert(row, Object { owner: o.owner, policy: Some(owner_only()), data, rev: 1 });
         }
         if !bound {
@@ -1450,7 +1454,8 @@ fn every_check_passes_a_server_that_keeps_the_rules_and_leaves_nothing() {
 }
 
 /// Answers that the drafts leave to the server: a verb's read of an `@` path refused, an id in the text of an error, an
-/// unknown `pageToken` read as the start of the listing, and no ledger row for a call refused before it was counted.
+/// unknown `pageToken` read as the start of the listing, no ledger row for a call refused before it was counted, and numbers
+/// in a ledger row.
 #[test]
 fn what_the_drafts_leave_open_passes_too() {
     for (check, choice) in [
@@ -1458,6 +1463,7 @@ fn what_the_drafts_leave_open_passes_too() {
         ("CODE", "ids-in-errors"),
         ("LIST", "token-garbage"),
         ("BIND-CONNECTOR", "ledger-of-sent-calls"),
+        ("BIND-CONNECTOR", "ledger-in-numbers"),
     ] {
         let id = full_id(check);
         let (srv, ..) = secrets_stub(choice, FEATURES.to_vec());

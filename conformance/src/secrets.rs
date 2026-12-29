@@ -1957,7 +1957,7 @@ fn bound_connector(v: &Vault, port: &str) -> Result<(), String> {
     for row in &rows {
         let r = v.object(v.ah, "GET", row, None)?;
         let body: Value = serde_json::from_str(&r.body).unwrap_or_default();
-        counted += usize::from(r.status == 200 && body["calls"] == "1");
+        counted += usize::from(r.status == 200 && (body["calls"] == "1" || body["calls"] == 1));
     }
     if counted == 0 {
         return Err("no ledger row counts the call that was sent".into());
