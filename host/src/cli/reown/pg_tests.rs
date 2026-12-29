@@ -30,7 +30,6 @@ fn a_postgres_reown_records_the_sequence_mark() {
         dry_run: false,
         yes: true,
         json: false,
-        no_secrets: true,
     };
     // execute opens its own connection, so it needs the opt-out held around it.
     let r = {

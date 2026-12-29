@@ -32,7 +32,7 @@ fn cfg(v: &EnvValues<'_>) -> HttpVerbsConfig {
     config_from_values(v).expect("parses").expect("the switch is on, so the config exists")
 }
 
-fn the_handlers_switch_defaults_on_and_webhook_needs_a_mount() {
+fn the_handlers_switch_defaults_on_and_webhook_needs_secrets() {
     assert!(config_from_values(&EnvValues::default()).expect("parses").is_some());
     let cfg =
         config_from_values(&EnvValues { secrets_in_service: true, ..Default::default() }).expect("parses").expect("on");
@@ -99,19 +99,23 @@ fn switched_on_alone_has_the_default_ceiling_and_no_origins_or_webhooks() {
 #[test]
 fn the_handlers_switch_reads_boolean_alone_cases() {
     crate::tests::test_support::run_cases!(
-        the_handlers_switch_defaults_on_and_webhook_needs_a_mount,
+        the_handlers_switch_defaults_on_and_webhook_needs_secrets,
         the_handlers_switch_reads_the_shared_boolean_forms,
         a_bad_boolean_refuses_boot_naming_the_variable,
         switched_on_alone_has_the_default_ceiling_and_no_origins_or_webhooks,
     );
 }
 
-fn webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured() {
-    let mk =
-        |handlers, webhook, mount| EnvValues { handlers, webhook, secrets_in_service: mount, ..Default::default() };
+fn webhooks_exist_only_when_both_switches_are_on_and_secrets_are_configured() {
+    let mk = |handlers, webhook, secrets_in_service| EnvValues {
+        handlers,
+        webhook,
+        secrets_in_service,
+        ..Default::default()
+    };
     let got = |v: EnvValues<'_>| config_from_values(&v).expect("parses");
     assert!(got(mk(Some("1"), Some("1"), true)).expect("on").webhooks.is_some());
-    // No mount is not an error: the token is just not advertised.
+    // Having no secrets is not an error: the token is just not advertised.
     assert!(got(mk(Some("1"), Some("1"), false)).expect("on").webhooks.is_none());
     assert!(got(mk(Some("1"), Some("0"), true)).expect("on").webhooks.is_none());
     // Unset is on.
@@ -151,7 +155,7 @@ fn a_ceiling_with_a_non_token_or_a_pattern_refuses_boot() {
 #[test]
 fn webhooks_exist_both_lowercased_name_token_cases() {
     crate::tests::test_support::run_cases!(
-        webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured,
+        webhooks_exist_only_when_both_switches_are_on_and_secrets_are_configured,
         the_ceiling_is_lowercased_exact_names_in_order,
         a_default_name_in_the_variable_changes_nothing,
         a_ceiling_with_a_non_token_or_a_pattern_refuses_boot,

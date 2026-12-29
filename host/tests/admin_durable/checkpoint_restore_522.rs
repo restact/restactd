@@ -557,6 +557,128 @@ fn offline_round_trip(env: &[(&str, &str)]) {
     assert_eq!(h.call("POST", "/act/extra/1:hello", "text/plain", b"x").0, 200, "and the extra verb");
 }
 
+const HOOK: &str = "hooks/acme:recv";
+const HOOK_SECRET: &str = "ws/hook";
+
+/// Every file below `dir` that holds one of `values`, as it is or as the secrets file codes it.
+fn files_holding(dir: &Path, values: &[&str]) -> Vec<String> {
+    use base64::Engine as _;
+    let coded = values.iter().map(|v| base64::engine::general_purpose::STANDARD.encode(v));
+    let wanted: Vec<String> = values.iter().map(|v| v.to_string()).chain(coded).collect();
+    let holds = |bytes: &[u8]| wanted.iter().any(|w| bytes.windows(w.len()).any(|at| at == w.as_bytes()));
+    tree(dir, false).into_iter().filter(|(_, bytes)| bytes.as_deref().is_some_and(holds)).map(|(k, _)| k).collect()
+}
+
+/// The status of a webhook delivery signed with `value`. Each has a body of its own, so none is a replay.
+fn deliver(h: &Host, value: &str) -> u16 {
+    static SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let body = format!("{{\"n\":{}}}", SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let signer = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, value.as_bytes());
+    let mac = ring::hmac::sign(&signer, body.as_bytes());
+    let hex: String = mac.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let r = ureq::http::Request::builder()
+        .method("POST")
+        .uri(format!("{}/act/{HOOK}", h.base))
+        .header("Content-Type", "application/json")
+        .header("X-GitHub-Event", "push")
+        .header("X-Hub-Signature-256", format!("sha256={hex}"))
+        .body(body)
+        .unwrap();
+    status_body(agent(Duration::from_secs(60)).run(r)).0
+}
+
+/// A snapshot holds the record of a secret and never its value. The record finds its value again in a backend copied at
+/// the same moment; beside one that has moved on, the secret has no value until somebody stores one.
+fn a_secret_through_checkpoint_and_restore(env: &[(&str, &str)]) {
+    if js_runner_path().is_none() {
+        return require_artifact::missing(require_artifact::Artifact::Js, "js_runner.wasm");
+    }
+    const ONE: &str = "first-hook-value-aaaaaaaaaaaa";
+    const TWO: &str = "second-hook-value-bbbbbbbbbbb";
+    const THREE: &str = "third-hook-value-cccccccccccc";
+    let d = private_tempdir::private_tempdir();
+    let kept = private_tempdir::private_tempdir();
+    // Beside the store, where a snapshot that copied too much would take it along.
+    let backend = d.path().join("secrets.json");
+    let url = format!("file:{}", backend.display());
+    let mut cfg = with_jwt(env);
+    cfg.extend([("RESTACT_ADMIN_CHECKPOINT", "sub:ops"), ("RESTACT_SECRETS_URL", url.as_str())]);
+    let start = || boot_as(d.path(), &cfg, Some(mint("alice")));
+    let at = format!("/secrets/{HOOK_SECRET}");
+    let store = |h: &Host, value: &str| {
+        let body = serde_json::json!({"value": value, "verifiers": [{"route": HOOK, "owner": "alice"}]}).to_string();
+        let (c, _) = h.call("PUT", &at, "application/json", body.as_bytes());
+        assert_eq!(c / 100, 2, "store the secret");
+    };
+
+    let h = start();
+    assert_eq!(h.put_json("/act/hooks/acme", "{}") / 100, 2, "create the hook's object");
+    store(&h, ONE);
+    let q = format!(
+        "/act/modules?verb={HOOK}&kind=action&exec=public&http=true&request_headers=x-github-event&verify=github\
+&verify_secret={HOOK_SECRET}&runs_as=owner&event=deny&llm=deny&lang=text/javascript&wall_ms=30000"
+    );
+    let (c, b) = h.call("POST", &q, "text/javascript", br#"function handle(i){ return {status: 200, body: "ran"}; }"#);
+    assert_eq!(c, 201, "deploy the receiver: {b}");
+    assert_eq!((deliver(&h, ONE), deliver(&h, TWO)), (200, 403), "control: the value is in use");
+    let (c, shown) = h.get(&at);
+    assert_eq!(c, 200, "{shown}");
+
+    let bind = h.bind();
+    let live = run(
+        &["checkpoint", "--token-stdin"],
+        Some(d.path()),
+        &[("RESTACT_BIND", &bind)],
+        Some(&format!("{}\n", mint("ops"))),
+    );
+    assert_eq!(live.code, 0, "live checkpoint: {}", live.dump());
+    h.stop();
+    let offline = run(&["checkpoint"], Some(d.path()), &[], None);
+    assert_eq!(offline.code, 0, "offline checkpoint: {}", offline.dump());
+    std::fs::copy(&backend, kept.path().join("secrets.json")).unwrap();
+    let everywhere = files_holding(d.path(), &[ONE, TWO, THREE]);
+    assert_eq!(everywhere, ["secrets.json"], "the value is in the backend's file, both snapshots included, alone");
+
+    let h = start();
+    store(&h, TWO);
+    assert_eq!((deliver(&h, TWO), deliver(&h, ONE)), (200, 403), "control: rotated");
+    assert_ne!(h.get(&at).1, shown, "control: the record names another version");
+    h.stop();
+
+    // The store alone goes back.
+    let rs = run(&["restore", "--from", live.path().to_str().unwrap()], Some(d.path()), &[], None);
+    assert_eq!(rs.code, 0, "restore: {}", rs.dump());
+    let h = start();
+    assert_eq!(h.get(&at), (200, shown.clone()), "the record is back");
+    assert_eq!(
+        (deliver(&h, ONE), deliver(&h, TWO)),
+        (503, 503),
+        "no value fits the record, the newer one least of all"
+    );
+    store(&h, THREE);
+    assert_eq!((deliver(&h, THREE), deliver(&h, TWO)), (200, 403), "a new value serves");
+    h.stop();
+
+    // Both go back.
+    let rs = run(&["restore", "--from", offline.path().to_str().unwrap()], Some(d.path()), &[], None);
+    assert_eq!(rs.code, 0, "restore: {}", rs.dump());
+    std::fs::copy(kept.path().join("secrets.json"), &backend).unwrap();
+    let h = start();
+    assert_eq!(h.get(&at), (200, shown), "the record is back");
+    assert_eq!((deliver(&h, ONE), deliver(&h, THREE)), (200, 403), "the record and its value fit");
+    h.stop();
+    let everywhere = files_holding(d.path(), &[ONE, TWO, THREE]);
+    assert_eq!(everywhere, ["secrets.json"], "nor is a value in what a restore put aside");
+}
+
+fn case9_a_secret_through_checkpoint_and_restore_in_process() {
+    a_secret_through_checkpoint_and_restore(INPROC);
+}
+
+fn case9_a_secret_through_checkpoint_and_restore_process_isolation() {
+    a_secret_through_checkpoint_and_restore(PROCESS);
+}
+
 fn case9_offline_round_trip_in_process() {
     offline_round_trip(INPROC);
 }
@@ -2414,6 +2536,14 @@ fn checkpoint_restore_522_batch_01() {
         case9_offline_round_trip_process_isolation,
         case10_live_checkpoint_in_process,
         case10_live_checkpoint_process_isolation,
+    );
+}
+
+#[test]
+fn a_secret_through_a_backup_and_back() {
+    batch!(
+        case9_a_secret_through_checkpoint_and_restore_in_process,
+        case9_a_secret_through_checkpoint_and_restore_process_isolation,
     );
 }
 

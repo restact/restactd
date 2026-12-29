@@ -17,4 +17,4 @@ Arrows point from the caller to the system it calls. Labels describe the protoco
 
 ## Reading it
 
-The server never calls out on its own initiative to an arbitrary address. Every outbound arrow is configured by the operator: the identity provider URL, the database URL, the secrets mount, the collector endpoint and the egress allowlist. See the [Security model](security-model.md) for how outbound calls are bounded.
+The server never calls out on its own initiative to an arbitrary address. Every outbound arrow is configured by the operator: the identity provider URL, the database URL, the secrets backend, the collector endpoint and the egress allowlist. See the [Security model](security-model.md) for how outbound calls are bounded.

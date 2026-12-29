@@ -5,7 +5,7 @@
 //! A refusal is a [`Refused`]: the wire answer and the one audit reason. Every step-5 refusal is
 //! byte-identical on the wire, so a sender cannot tell which check failed.
 
-use super::keys::{KeyCache, KeyId, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
+use super::keys::{KeyCache, KeyId, KeyRefusal, OwnerTag};
 use super::schemes::{self, Parsed, Reason, Scheme};
 use crate::quota::QuotaClock;
 use crate::secret_lookup::{self, Granted, SecretLookup, SecretRequest, SecretSource, SecretUse};
@@ -247,8 +247,8 @@ pub(crate) fn check_reference(
     Ok(KeyId { reference: decl.secret.clone(), version })
 }
 
-/// Step 5's key from an embedder's lookup. It is asked at every delivery, so a refusal or a new key counts at once and
-/// a mismatch needs no second look. Blocking.
+/// Step 5's key from an embedder's lookup. It is asked at every delivery, so a refusal or a new key counts at
+/// once. Blocking.
 pub(crate) fn ask_key(
     lookup: &dyn SecretLookup,
     decl: &crate::http_verb::VerifyDecl,
@@ -261,7 +261,7 @@ pub(crate) fn ask_key(
     let value = SecretSource::Embedder(lookup)
         .value(&delivery_request(decl, &route, owner, &principal), &Granted::default())
         .map_err(lookup_refused)?;
-    decode(scheme, &ResolvedKey { key: Arc::new(value), resolved_at: Instant::now() })
+    decode(scheme, &value)
 }
 
 fn delivery_request<'a>(
@@ -277,7 +277,7 @@ fn delivery_request<'a>(
 pub(crate) fn lookup_refused(r: secret_lookup::Refused) -> Refused {
     use secret_lookup::Refused as L;
     unavailable(match r {
-        L::NotMount | L::NotBound(_) => AuditReason::NotBound,
+        L::NotBound(_) => AuditReason::NotBound,
         L::Denied => AuditReason::SecretDenied,
         L::Fault(_) | L::NoValue | L::Failed => AuditReason::SecretUnavailable,
     })
@@ -292,15 +292,14 @@ pub(crate) fn owner_tag(owner: &str) -> OwnerTag {
     tag
 }
 
-/// A key and the instant it was resolved; the bytes wipe on drop.
+/// A decoded key; the bytes wipe on drop.
 pub(crate) struct Key {
     bytes: Zeroizing<Vec<u8>>,
-    resolved_at: Instant,
 }
 
-fn decode(scheme: Scheme, resolved: &ResolvedKey) -> Result<Key, Refused> {
-    match schemes::decode_key(scheme, resolved.key.expose_bytes()) {
-        Ok(bytes) => Ok(Key { bytes, resolved_at: resolved.resolved_at }),
+fn decode(scheme: Scheme, value: &crate::secrets::SecretValue) -> Result<Key, Refused> {
+    match schemes::decode_key(scheme, value.expose_bytes()) {
+        Ok(bytes) => Ok(Key { bytes }),
         Err(_) => Err(unavailable(AuditReason::KeyTooShort)),
     }
 }
@@ -308,7 +307,7 @@ fn decode(scheme: Scheme, resolved: &ResolvedKey) -> Result<Key, Refused> {
 /// Step 5's key: from the cache or one resolve, then the 16-byte floor.
 pub(crate) async fn resolve_key(cache: &KeyCache, owner: OwnerTag, id: &KeyId, scheme: Scheme) -> Result<Key, Refused> {
     let resolved = cache.lookup(owner, id).await.map_err(|r: KeyRefusal| unavailable(r.audit_reason()))?;
-    decode(scheme, &resolved)
+    decode(scheme, &resolved.key)
 }
 
 /// Calls of an embedder's lookup at once on this node, of which one owner may hold half: a delivery is not yet
@@ -416,14 +415,16 @@ impl MacGate {
     }
 }
 
-/// One MAC on a blocking thread, the permit moving into the closure so the thread count stays
-/// bounded after the request gives up.
-async fn mac_once(
+/// Step 6: the MAC over the scheme's signed content. A mismatch is final: the key was resolved for the version the
+/// secret's record names now, so a rotated key is never checked against its old value. It runs on a blocking
+/// thread, the permit moving into the closure so the thread count stays bounded after the request gives up. Returns the MAC the server
+/// computed.
+pub(crate) async fn check_signature(
     gate: &MacGate,
     owner: OwnerTag,
-    key: Key,
     parsed: &Arc<Parsed>,
     body: &Bytes,
+    key: Key,
 ) -> Result<[u8; 32], Refused> {
     let permit = gate.acquire(owner).await;
     let (parsed, body) = (parsed.clone(), body.clone());
@@ -436,32 +437,6 @@ async fn mac_once(
         Ok(Ok(mac)) => Ok(mac),
         Ok(Err(_)) => Err(signature_invalid("does not match", AuditReason::Mismatch)),
         Err(_) => Err(unavailable(AuditReason::SecretUnavailable)),
-    }
-}
-
-/// Step 6: the MAC over the scheme's signed content. A mismatch against a key older than five seconds
-/// re-resolves the key once and checks again, so a key rotated on another node verifies at once; no
-/// MAC permit is held across the re-resolve. Without a cache the key was fetched for this delivery, so a mismatch is
-/// final. Returns the MAC the server computed.
-pub(crate) async fn check_signature(
-    gate: &MacGate,
-    kept: Option<(&KeyCache, &KeyId)>,
-    owner: OwnerTag,
-    scheme: Scheme,
-    parsed: &Arc<Parsed>,
-    body: &Bytes,
-    key: Key,
-) -> Result<[u8; 32], Refused> {
-    let stale = key.resolved_at;
-    let first = mac_once(gate, owner, key, parsed, body).await;
-    let Some((cache, id)) = kept else { return first };
-    match first {
-        Err(first) if first.reason == AuditReason::Mismatch => match cache.refresh(owner, id, stale).await {
-            RefreshOutcome::Refreshed(newer) => mac_once(gate, owner, decode(scheme, &newer)?, parsed, body).await,
-            RefreshOutcome::RateLimited => Err(signature_invalid("does not match", AuditReason::RateLimited)),
-            RefreshOutcome::Mismatch => Err(first),
-        },
-        other => other,
     }
 }
 

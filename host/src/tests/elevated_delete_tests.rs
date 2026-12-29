@@ -7,7 +7,6 @@
 
 #![allow(clippy::await_holding_lock)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -24,34 +23,9 @@ use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{backends, create, token, uniq, Resp, SECRET};
 use crate::wasm_exec::{StoreRole, WasmtimeExecutor};
 
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
 const BLOCKING: &str = "restact_blocking_verbs";
 const RUNS_AS: &str = "&runs_as=owner";
 const INVOKER: &str = "&invoker=1";
-
-/// A secrets backend that only counts the purges it is asked for.
-struct CountingSecrets(Arc<AtomicUsize>);
-impl crate::secrets::SecretsBackend for CountingSecrets {
-    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        Ok(crate::secrets::SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
-    }
-    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> std::io::Result<()> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "counting (elevated_delete_tests)"
-    }
-}
 
 /// Two states over one executor and store: `st` binds strictly, `imp` implicitly, so a fixture can
 /// bind a verb to an object its author does not own.
@@ -60,7 +34,6 @@ struct Fx {
     imp: Arc<AppState>,
     exec: Arc<WasmtimeExecutor>,
     fault: Arc<FaultStore>,
-    purges: Arc<AtomicUsize>,
     root: String,
     alice_sub: String,
     bob_sub: String,
@@ -80,7 +53,6 @@ fn state(
     st.coordinator = coord.clone();
     st.policy_inheritance = true;
     st.events_enabled = true;
-    st.secrets_mount = Some(MOUNT.to_string());
     st.reown_policy = Some(crate::policy::parse_subjects(&["sub:op".to_string()]));
     Arc::new(st)
 }
@@ -124,16 +96,13 @@ impl Fx {
         exec.set_events_enabled(true);
         exec.set_policy_inheritance(true);
         exec.set_object_binding(ObjectBinding::Strict);
-        let purges = Arc::new(AtomicUsize::new(0));
-        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-        exec.set_secrets_backend(Arc::new(CountingSecrets(purges.clone())));
         let exec = Arc::new(exec);
         let st = state(&exec, &dynstore, &coord, ObjectBinding::Strict);
         let imp = state(&exec, &dynstore, &coord, ObjectBinding::Implicit);
         let tag: String = uniq("el").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
         let (alice_sub, bob_sub) = (uniq("alice"), uniq("bob"));
         let (alice, bob) = (token(&alice_sub), token(&bob_sub));
-        Fx { st, imp, exec, fault, purges, root: format!("el{tag}"), alice_sub, bob_sub, alice, bob }
+        Fx { st, imp, exec, fault, root: format!("el{tag}"), alice_sub, bob_sub, alice, bob }
     }
 
     fn p(&self, rest: &str) -> String {
@@ -372,26 +341,6 @@ async fn a_refused_delete_fires_no_hook() {
         let r = fx.delete(&fx.alice, &held).await;
         assert_refused(n, &r, &[v]);
         assert!(fx.get(&fx.alice, &hits).await.json.get(key(&held)).is_none(), "[{n}] the hook did not run");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_delete_on_a_secrets_mount_purges_no_value() {
-    for b in backends() {
-        let n = b.name;
-        let fx = Fx::new(b.store.clone());
-        // Control: a delete on the mount that goes through reaches the backend.
-        let free = format!("ws/{}/secrets/free", fx.root);
-        fx.put(&fx.alice, &free, json!({"k": "v"})).await;
-        assert_status(n, &fx.delete(&fx.alice, &free).await, StatusCode::NO_CONTENT);
-        assert_eq!(fx.purges.swap(0, Ordering::SeqCst), 1, "[{n}] control: the backend is purged");
-        let o = format!("ws/{}/secrets/held", fx.root);
-        fx.put(&fx.alice, &o, json!({"k": "v"})).await;
-        let v = fx.deploy(&fx.alice, &format!("{o}:purge"), RUNS_AS).await;
-        let r = fx.delete(&fx.alice, &o).await;
-        assert_refused(n, &r, &[v]);
-        assert_eq!(fx.purges.load(Ordering::SeqCst), 0, "[{n}] no backend value was purged");
-        assert!(fx.exists(&o), "[{n}] the reference stands");
     }
 }
 
@@ -1186,24 +1135,6 @@ async fn a_refusing_delete_comes_before_the_governing_anchor_refusal() {
         // With no verb left the anchor rule answers, parameter or not.
         assert!(fx.delete_verb(&fx.alice, &v).await.status.is_success(), "[{n}] delete the verb");
         fx.assert_same_refusal(n, &fx.alice, &o, &[], StatusCode::CONFLICT).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refusing_delete_on_a_secrets_mount_calls_no_backend() {
-    for b in backends() {
-        let n = b.name;
-        let fx = Fx::new(b.store.clone());
-        let free = format!("ws/{}/secrets/free", fx.root);
-        fx.put(&fx.alice, &free, json!({"k": "v"})).await;
-        assert_status(n, &fx.delete_refusing(&fx.alice, &free).await, StatusCode::NO_CONTENT);
-        assert_eq!(fx.purges.swap(0, Ordering::SeqCst), 1, "[{n}] control: the backend is purged");
-        let o = format!("ws/{}/secrets/held", fx.root);
-        fx.put(&fx.alice, &o, json!({"k": "v"})).await;
-        let v = fx.deploy(&fx.alice, &format!("{o}:count"), "").await;
-        assert_blocked(n, &fx.delete_refusing(&fx.alice, &o).await, &[v]);
-        assert_eq!(fx.purges.load(Ordering::SeqCst), 0, "[{n}] no backend value was purged");
-        assert!(fx.exists(&o), "[{n}] the reference stays");
     }
 }
 

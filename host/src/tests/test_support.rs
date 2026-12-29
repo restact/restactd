@@ -109,51 +109,34 @@ pub(crate) fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
     (out, events)
 }
 
-/// The request that writes a secrets-mount value. Tests whose subject is not the write door use this or [`seal`], so
-/// a change of door is one edit. `path` is the object path, with or without `/act/`; no token sends it anonymously.
-pub(crate) fn seal_request(token: Option<&str>, path: &str, value: &str) -> axum::http::Request<axum::body::Body> {
-    let path = path.strip_prefix("/act/").unwrap_or(path);
+/// A `PUT` of the secret `name`'s value, for a test whose subject is not that request. No token sends it anonymously.
+pub(crate) fn put_secret_request(
+    token: Option<&str>,
+    name: &str,
+    value: &str,
+) -> axum::http::Request<axum::body::Body> {
     let mut req = axum::http::Request::builder()
-        .method("POST")
-        .uri(format!("/act/{path}:seal"))
+        .method("PUT")
+        .uri(format!("/secrets/{name}"))
         .header(axum::http::header::CONTENT_TYPE, "application/json");
     if let Some(token) = token {
         req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
     }
-    req.body(axum::body::Body::from(serde_json::json!({ "value": value }).to_string())).expect("seal request")
+    req.body(axum::body::Body::from(serde_json::json!({ "value": value }).to_string())).expect("secret request")
 }
 
-/// Writes a secrets-mount value over HTTP. Assert only on success or the refusal status and on what the body must
-/// not contain: a success status, `ETag` and `Location` depend on the door.
-pub(crate) async fn seal(
+/// Sends [`put_secret_request`].
+pub(crate) async fn put_secret(
     app: &Arc<crate::AppState>,
     token: Option<&str>,
-    path: &str,
+    name: &str,
     value: &str,
 ) -> (axum::http::StatusCode, String) {
     let router = crate::build_router(app.clone(), Vec::new());
-    let resp = tower::ServiceExt::oneshot(router, seal_request(token, path, value)).await.expect("router");
+    let resp = tower::ServiceExt::oneshot(router, put_secret_request(token, name, value)).await.expect("router");
     let status = resp.status();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     (status, String::from_utf8_lossy(&body).into_owned())
-}
-
-/// Writes a secrets-mount value through the executor. The `Ok` flag says the slot was created.
-pub(crate) fn seal_core<E: crate::executors::Executor + ?Sized>(
-    exec: &E,
-    who: &crate::auth::Principal,
-    path: &str,
-    value: &[u8],
-) -> Result<bool, crate::wasm_exec::InvokeError> {
-    crate::executors::Executor::secret_seal(
-        exec,
-        path,
-        who,
-        zeroize::Zeroizing::new(value.to_vec()),
-        None,
-        crate::ancestry_guard::CreateOrigin::REQUEST,
-    )
-    .map(|sealed| sealed.created)
 }
 
 type IsolatedCase = (&'static str, fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>);
@@ -788,6 +771,44 @@ pub(crate) fn assert_pairwise_shape(seen: &str, real: &str, what: &str) {
         "{what}: base64url alphabet: {seen:?}"
     );
     assert_ne!(seen, real, "{what}: the real subject must not reach the verb");
+}
+
+/// A stored upload as the registry holds it, inserted past the deploy gate.
+pub(crate) fn uploaded(props: Vec<crate::policy::PropertyDef>) -> crate::registry::DeployedVerb {
+    use crate::registry::{CodeWriter, DeployedVerb};
+    DeployedVerb {
+        call_owners: Default::default(),
+        declared: Default::default(),
+        owner_authored: false,
+        code_writer: CodeWriter::NotOwner,
+        anonymous_code: false,
+        http: None,
+        sha256: "deadbeef".into(),
+        kind: crate::VerbKind::Action,
+        limits: crate::Limits::default(),
+        imports: vec![],
+        allowed_calls: Default::default(),
+        action_calls: Default::default(),
+        policy: crate::tests::secrets_rig::public_policy("mallory"),
+        granted_compose: false,
+        granted_data: false,
+        granted_event: false,
+        granted_llm: false,
+        source_media_type: "application/wasm".into(),
+        source_sha256: None,
+        produces: None,
+        description: None,
+        requires: Vec::new(),
+        schemas: Default::default(),
+        data_properties: props.into_iter().map(Into::into).collect(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        invoker_via: Vec::new(),
+        elevated: None,
+        paused: false,
+        code_fault: None,
+        native: None,
+    }
 }
 
 #[cfg(test)]

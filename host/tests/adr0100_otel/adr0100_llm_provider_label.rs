@@ -22,7 +22,7 @@ use crate::otlp_stub;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 
-use c8_support::{base_env, bearer, deploy_js_llm, send, start_js_host};
+use c8_support::{base_env, bearer, deploy_js_llm, put_secret, send, start_js_host};
 use c9_host::{named, stop_and_collect};
 use otlp_stub::{describe_points, needle_hits, OtlpStub};
 
@@ -58,11 +58,6 @@ fn put_json(base: &str, tok: &str, path: &str, body: &serde_json::Value) {
     assert!((200..300).contains(&r.status), "harness: PUT {path} refused ({}): {}", r.status, r.body);
 }
 
-fn seal_value(base: &str, tok: &str, path: &str, value: &str) {
-    let (status, body) = crate::seal::seal(base, path, value, &[("Authorization", &format!("Bearer {tok}"))]);
-    assert!((200..300).contains(&status), "harness: value write at {path} refused ({status}): {body}");
-}
-
 fn owner_only() -> serde_json::Value {
     serde_json::json!({"read": ["owner"], "write": ["owner"], "delete": ["owner"]})
 }
@@ -86,7 +81,6 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
     let mut env = base_env(&stub);
     for (k, v) in [
         ("RESTACT_SECRETS_URL", format!("file:{}", secrets.path().join("secrets.json").display())),
-        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}".to_string()),
         ("RESTACT_EGRESS_CONNECTOR_PREFIX", "ws/{ws}/connectors".to_string()),
         ("RESTACT_EGRESS_ALLOW_LOOPBACK", "1".to_string()),
         ("RESTACT_EGRESS_ALLOW", format!("localhost:{port}")),
@@ -120,16 +114,7 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
             "budget": "ws/1/budget",
         }),
     );
-    put_json(
-        &base,
-        &tok,
-        "ws/1/secrets/llmkey",
-        &serde_json::json!({
-            "$policy": owner_only(),
-            "connectors": serde_json::json!(["ws/1/connectors/llm"]).to_string(),
-        }),
-    );
-    seal_value(&base, &tok, "ws/1/secrets/llmkey", "sk-ant-llm222-credential-0123456789");
+    put_secret(&base, &tok, "ws/1/secrets/llmkey", "sk-ant-llm222-credential-0123456789", "ws/1/connectors/llm");
     assert_eq!(
         deploy_js_llm(
             &base,

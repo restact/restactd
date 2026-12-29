@@ -19,7 +19,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
   framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit/mark and site-check (checked request, judge, prepare) frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp filter on sockets, exec and new processes; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
-  **`server/seal.rs`** (the HTTP edge of the server's `seal` verb on the secrets mount: refusal order, body parse, answer; the write is `wasm_exec/data.rs` `secret_seal`),
+  **`server/secrets.rs`** (the HTTP edge of `/secrets`, ADR-0087: what the request alone refuses, body parse, answers and the audit line; the records at `@secrets/<name>`, their authority and the order of backend and store writes are `wasm_exec/data/secret_records.rs`),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
   **`tests.rs`** and live under **`tests/`** (`host/tests/static_guards/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
@@ -41,11 +41,11 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `registrant_principal` authority so quota/limits/isolation apply as for an HTTP request).
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
-  D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
+  D4 destination affinity (two-sided binding, the `read` gate on each secret)
   and the host-side splice. Its secrets come through **`secret_lookup.rs`**, the one question every use of a secret asks (this call,
   `llm.rs`, the deploy-time verify check in `http_verb/verify_deploy.rs` and a webhook delivery): an embedder's `SecretLookup`
   (`HostBuilder::secret_lookup`), asked at every use and never cached, or the server's own secrets, whose `BuiltIn` form and the webhook
-  key cache in `http_verb/webhook/keys.rs` are the two callers of `SecretsBackend::resolve()` (ADR-0087's reserved seam). The values live in a `SecretValue` newtype that zeroizes on drop and whose
+  key cache in `http_verb/webhook/keys.rs` are the two callers of `SecretsBackend::resolve()` (ADR-0087 D1). The values live in a `SecretValue` newtype that zeroizes on drop and whose
   `Debug` prints `[redacted:secret]`, never a value and never a length —
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
@@ -136,7 +136,6 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data`/`granted_event`/`granted_llm` effective grants plus the `declared` grants they derive from (the stored record's `granted_*` hold the declared ones; a code-only replacement and a policy write carry them forward, and a redeploy that omits a flag keeps them for each capability in the record's `grants_held`, ADR-0205: `write_rules::Grants::resolve`). A
   `native` handle (ADR-0052) marks a host-implemented verb. An upload at its exact key is refused, and one at a more specific
   route is refused unless the native opted in (`Shadow::Allow`; `Registry::native_conflict`, checked in `handle_act` before any store read).
-  `pin_seal` holds the server's `seal` at the mount's exact depth and reserves the name everywhere else: no trie entry of that name resolves while it is set, it survives a registry clear, and a stored upload stays dormant.
   `Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]` with the native first, so a record stored at a native's exact key is dormant until the native is not registered.
   `resolve_property` / `effective_properties` return a `PropertyRule` (`registry/property_rule.rs`): every declaration at
   the nearest level that declares the name, combined (ADR-0220). Its lists are private, so a caller asks the rule

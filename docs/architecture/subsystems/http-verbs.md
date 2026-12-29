@@ -43,8 +43,7 @@ Both `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICATION` default to 
 They accept strict boolean values (see docs/configuration.md). At startup, the host reads
 these switches and the lists below into `EnvValues`. The pure function `config_from_values`
 returns `AppState.http_verbs`, which is `Some` exactly when the first switch is on.
-Its `webhooks` member is `Some` when both switches are on and there is a source of secrets: the secrets
-mount, or an embedder's lookup (`HostBuilder::secret_lookup`).
+Its `webhooks` member is `Some` when both switches are on and a source of secrets is in service.
 This step does not inspect the store.
 
 For an in-memory store, `serve.rs` then clears `webhooks` and logs one `warning:` if the
@@ -106,7 +105,7 @@ record by `management::resolve_verify`, inside the verb's critical section:
   `wasm_exec/deploy.rs`, so every write of the record meets them, `PUT :verb/policy` included. It also
   refuses `http` with `object-cas` and `llm` on a verify-gated verb, keyed on the effective grant.
 - `http_verb::verify_deploy::check_secret` runs the secret checks in the draft's order over two
-  closures: the deployer's own read of the reference and the backend's resolve.
+  closures: the deployer's own read of the secret and the backend's resolve.
 - Each deploy refusal type carries the parameter that caused it, set where the rule knows it, and
   `http_util::problem_naming` renders `errors[0].source.parameter` for deploys and verb calls. A value kept
   from the stored verb is named only through a parameter the request sent, except the `exec` that `verify`
@@ -335,7 +334,7 @@ marker: a resend answers `409 conflict` and the verb does not run again. So does
   (`claim_limiter.rs`): `429` `quota` past the account's share, `503` `unavailable` with `Retry-After: 1` when the limiter
   stays full, both before anything is claimed. Its `Err` is the answer, so a refused delivery never reaches the executor. One
   read-limiter permit (ADR-0175) is taken after step 2 and held across the execute check (step 3) and the
-  secret-reference read (step 5), and released before the signature check; a full limiter answers `503` `unavailable`, a
+  read of the secret's record (step 5), and released before the signature check; a full limiter answers `503` `unavailable`, a
   full anonymous share `429` `quota`, before either read.
   `invoke_http_action` then swaps the principal for the anonymous sender and drops the actor and any
   `Idempotency-Key` (`dispatch.rs` skips parsing one on such a route), and sets the mark.
@@ -381,26 +380,22 @@ carries the element (Stripe `v1`, Standard Webhooks `v1`) never matches and ends
 
 ## The webhook key cache
 
-`host/src/http_verb/webhook/keys.rs` is the one place a verify key is resolved from the secrets mount
+`host/src/http_verb/webhook/keys.rs` is the one place a verify key is resolved from the secrets backend
 (ADR-0161 D17). `serve()` passes the configured backend through `keys::wrap_for_boot` once and hands the
-wrapped backend to both the engine and `AppState`; `AppState.webhook_keys` holds the cache (`None` with no
-secrets mount).
+wrapped backend to both the engine and `AppState`; `AppState.webhook_keys` holds the cache (`None` without a
+backend).
 
 - An embedder's lookup never goes through this cache: `secret_lookup.rs` asks it at each delivery.
-- An entry is kept by reference and by the `version` the reference names, so a rotated key counts at the next
-  delivery on every node.
-- A key serves for 30 seconds. A failed or empty resolve is remembered for 5 seconds, for every owner.
-- A signature mismatch on a key more than 5 seconds old may force one refresh. A refresh whose resolve fails
-  answers a mismatch and spends the same 5-second window as a failed lookup (one memory covers both), so a down
-  backend costs one call per reference per window; the cached key keeps serving until its 30 seconds run out.
-- Resolves are single-flight per reference, run on the blocking pool detached from the request (a dropped request
+- An entry is keyed by the secret's name and the `version` its record named at this delivery, so a rotated key and that of a
+  secret deleted and created again are never served. It serves for 30 seconds. A failed or empty resolve is remembered for 5 seconds, for every owner.
+- A signature mismatch is final: a second resolve of the same version could give no other key.
+- Resolves are single-flight per secret, run on the blocking pool detached from the request (a dropped request
   leaves its permit with the resolve and still fills the cache), take one of four host-wide permits, and at most
-  one is in flight per owner. A second reference of a busy owner, and a refresh whose owner already has a resolve
-  in flight or that finds no free permit, are refused at once as rate-limited; a lookup from another owner waits
+  one is in flight per owner. A second secret of a busy owner is refused at once as rate-limited; a lookup from another owner waits
   for a permit.
-- Invalidation: `secrets::InvalidatingBackend` drops the reference's entry (key and remembered failure) after
+- Invalidation: `secrets::InvalidatingBackend` drops the secret's entry (key and remembered failure) after
   every `put` and `delete` through the wrapped backend, and marks a resolve already in flight so its value is
-  neither cached nor served: its waiters, including a lookup or refresh that joined after the write, go round
-  once more on a fresh resolve. The mount's data-plane writes are the only writers in the server process. A write
-  made in another process is covered by the 30-second lifetime. An expired entry is dropped when a lookup meets
+  neither cached nor served: its waiters, including a lookup that joined after the write, go round
+  once more on a fresh resolve. The writes at `/secrets` are the only writers in the server process. One
+  made on another node changes the version, so the next delivery here asks for that. An expired entry is dropped when a lookup meets
   it, and a once-a-minute task sweeps the rest.

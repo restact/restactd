@@ -7,7 +7,7 @@
 //!   2. a property declaration named `@x` is refused wherever a `$x` one is, and a stored legacy
 //!      declaration is inert;
 //!   3. every read hides an `@` attribute as it hides a `$` one;
-//!   4. (the secrets-mount PUT is covered next to the `$` cell in `http_tests.rs`);
+//!   4. (`/secrets` takes a fixed set of members, so it needs no rule for the prefix);
 //!   5. the refusal text calls both prefixes a reserved namespace.
 //!
 //! Only the NAME PREFIX is reserved: `a@b` and `b@` stay ordinary.

@@ -81,15 +81,15 @@ it, so branch 3 refuses. This is intended: runtime content creation belongs unde
 The gate (`ExecCtx::creation_gate_anchor`; `check_creation_gate` is its form without the anchor) is asked on
 **every write path on which a principal can create an object**. At a path with nothing stored it is one rule of
 the ordered list `AUTHORITY` (`wasm_exec/creation.rs`), which the JSON core of the data plane and `set-at`, the
-mount's `seal` ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)), the binary write and a buffered `set-at`
+creation of a secret ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)), the binary write and a buffered `set-at`
 all walk, and which also gives the answer for an object the caller may not read. The same paths ask it directly
 for a stored object, where it concerns only one with neither `$owner` nor `$policy`. A bound `set` asks it at the call
 (`creation_gate_at_call`), as does a buffered `remove-at`, and the commit of a bound `set` and `persist_atomic`
 ask it again under the object's lock on the fresh record.
 
 Each passes whether the write carries its own `$policy`. Only the data-plane JSON write can take one from a
-client. Mediated creation (`budget::birth_row`, [ADR-0095](0095-typed-connectors-llm.md)) and a `seal` at an
-absent slot, or at one with neither `$owner` nor `$policy`, carry one the host wrote. A binary write and every other verb write pass `false`.
+client. Mediated creation (`budget::birth_row`, [ADR-0095](0095-typed-connectors-llm.md)) and the
+creation of a secret carry one the host wrote or checked. A binary write and every other verb write pass `false`.
 `?meta=access` ([ADR-0201](0201-caller-own-object-access.md)) asks the same gate through `creation_admits` to
 report `write` and `manage`, and writes nothing.
 

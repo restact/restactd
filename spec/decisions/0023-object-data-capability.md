@@ -178,8 +178,8 @@ ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under `strict`
 - **A4: the answer depends on nothing stored with the object.** Its status, problem body or error
   message, and headers are those of the absent answer it stands for (in the A3 case, the not-found
   answer for a path with no object). The authority over the object is decided before preconditions
-  (ADR-0061), a `set-at-if` expected value, `final`, the size caps and any backend call (the secrets
-  mount, ADR-0087). A refusal that never depends on stored state keeps its own answer and takes
+  (ADR-0061), a `set-at-if` expected value, `final`, the size caps and any backend call (a
+  secret, ADR-0087). A refusal that never depends on stored state keeps its own answer and takes
   precedence: a malformed body, a reserved or `shared`-scoped member, a reserved path, `405`/`415`,
   `forbidden-side-effect`, the anonymous `401`, a sub-token's or delegation's own refusal, and the
   root-scope operator gate.

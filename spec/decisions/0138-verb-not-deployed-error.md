@@ -106,7 +106,7 @@ guards its descendants. C5 applies only when none holds one.
 | A1 | Bare-path request, no candidate accessor resolves | the data plane; an absent or unreadable object is `404 not-found`. Never `verb-not-deployed`: the request named no verb |
 | A2 | A candidate accessor resolves | an ordinary invocation, H5 to H10 |
 | A3 | The accessor resolved at the dispatch pre-check and was undeployed before the call | `404 not-found`; the bare-path handler rewrites `verb-not-deployed` |
-| A4 | Dispatch skipped (sub-token, secrets-mount path, dispatch off) | the data plane |
+| A4 | Dispatch skipped (sub-token, dispatch off) | the data plane |
 | A5 | Explicit accessor route (`GET /act/pet/dog:get`) | a direct invocation: `verb-not-deployed` when no `get` resolves |
 | A6 | An accessor composing child accessors | C1 to C10 per child |
 | N1 | A native verb at the key the route resolves to | runs like an upload; an upload at the same key shadows it (ADR-0052) |
@@ -127,10 +127,6 @@ guards its descendants. C5 applies only when none holds one.
 H3 and C4 are never `verb-not-deployed` (C4 and the HTTP edge's remaining unaddressable routes answer `not-found`; an `@` segment over HTTP or at the facet is refused `400` before resolution): the shared resolution step checks addressability first. A composer that builds `<id>:accept` from an attacker's id (`../x`, `@host`, an empty
 segment) must never hear "nothing deployed there", or it skips the guard; `not-found` makes it
 refuse. A well-formed route from a hostile id is answered truthfully; the composer validates ids.
-
-A name the server reserves is not "absent" either. While a secrets mount is configured, `seal` on a path that is not a
-mount path answers `not-found` over HTTP, over MCP and in composition, whether or not a definition of that name is stored
-there (ADR-0087 D4; the Connectors draft sets the code). The answer is the same for every caller.
 
 ### D3. Only the route the caller named
 

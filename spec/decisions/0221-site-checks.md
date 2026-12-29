@@ -98,8 +98,8 @@ reserved. A covered target must be an uploaded function that runs as its caller 
 an HTTP verb; otherwise the call is refused and no hook runs. The type may carry one parameter, an unquoted
 `charset=utf-8` (restact/restact#390): callers receive the type, so any other could hold text the predicate never sees.
 A preparation may read one member of one object with the original caller's permissions. The expected owner, the object's
-read policy and the member's access are decided on one stored record. No inherited, default or shared value and nothing
-on the secrets mount is returned. A failed read decides the outcome whatever the hook does next. The predicate judges a
+read policy and the member's access are decided on one stored record. No inherited, default or shared value and no
+secret is returned. A failed read decides the outcome whatever the hook does next. The predicate judges a
 function's answer, not an error. A preparation on `:get` refuses a plain read of stored data, and a listing withholds that
 object's values, because no predicate runs on storage.
 

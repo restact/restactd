@@ -553,9 +553,9 @@ beside the `/act/{*path}` wildcard.
 ### D13 — Secret values stay the user's to type
 
 On a server that also advertises `secrets-management`
-([ADR-0087](0087-secrets-backend-and-mediated-mount.md)): a delegated `PUT` carrying a `value` member on a
-mount path is refused `403` `delegation-bound`. Creating the reference (metadata, no value) is allowed, and so
-is wiring a connector to it. Keys are always typed by the user; the agent may create the empty slot and wire it.
+([ADR-0087](0087-secrets-backend-and-mediated-mount.md)): a delegated `PUT /secrets/<name>` carrying a `value` member
+is refused `403` `delegation-bound`. Creating the secret without a value is allowed, and so
+is wiring a connector to it. Keys are always typed by the user; the agent may create the empty secret and wire it.
 
 ## Channel reach
 

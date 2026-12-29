@@ -24,6 +24,8 @@ mod checkpoint_restore_522;
 mod data_dir_lock_508;
 mod object_count_391;
 mod reown_offline_392;
+#[cfg(feature = "postgres")]
+mod secrets_two_nodes_pg;
 mod seed_dirs;
 #[cfg(feature = "postgres")]
 mod seed_dirs_pg;

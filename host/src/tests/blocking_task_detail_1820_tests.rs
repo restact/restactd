@@ -11,8 +11,10 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::app_state::AppState;
+use crate::telemetry::test_capture::CaptureLayer;
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::read_limiter_tests::built;
 
@@ -103,6 +105,24 @@ async fn meta_task_failure_carries_no_failure_text() {
     store.fail_get_attrs("doc");
     let o = send(&st, "GET", "/act/doc?meta=policy", None, None, "").await;
     assert_fixed("?meta", &o, &store, "the meta task failed");
+}
+
+/// The log keeps the path the caller sent, written so that a reader sees every character of it.
+async fn a_failed_task_event_shows_an_unseen_character_of_the_path() {
+    let (st, store) = host(false);
+    store.panic_on_faults();
+    store.fail_get_attrs("do\u{202e}c");
+    let logs = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    let o = send(&st, "GET", "/act/do%E2%80%AEc?meta=policy", None, None, "").await;
+    drop(guard);
+    assert_fixed("?meta", &o, &store, "the meta task failed");
+    let events = logs.events();
+    let event = events
+        .iter()
+        .find(|e| e.fields.get("message").is_some_and(|m| m.starts_with("meta task failed")))
+        .unwrap_or_else(|| panic!("no event for the failed task: {events:?}"));
+    assert_eq!(event.fields.get("route").map(String::as_str), Some("do\\u{202e}c"));
 }
 
 async fn data_plane_task_failure_carries_no_failure_text() {
@@ -533,6 +553,7 @@ async fn core_http_endpoints_task_failure_carries_no_failure_text() {
         openapi_task_failure_carries_no_failure_text,
         object_listing_task_failure_carries_no_failure_text,
         meta_task_failure_carries_no_failure_text,
+        a_failed_task_event_shows_an_unseen_character_of_the_path,
         data_plane_task_failure_carries_no_failure_text,
         management_task_failure_carries_no_failure_text,
         deploy_task_failure_carries_no_failure_text,

@@ -39,7 +39,7 @@ fn js_runner() -> Option<PathBuf> {
     .find(|p| p.exists())
 }
 
-fn database() -> Option<String> {
+pub(super) fn database() -> Option<String> {
     match std::env::var("RESTACT_DATABASE_URL") {
         Ok(u) if !u.is_empty() => Some(u),
         _ => {
@@ -72,11 +72,11 @@ fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
 }
 
-struct Node {
+pub(super) struct Node {
     child: KillOnDrop,
     stdout: Log,
     stderr: Log,
-    base: Option<String>,
+    pub(super) base: Option<String>,
 }
 
 impl Node {
@@ -84,7 +84,7 @@ impl Node {
         Node::spawn_with(url, dirs, &[])
     }
 
-    fn spawn_with(url: &str, dirs: Option<&str>, env: &[(&str, &str)]) -> Node {
+    pub(super) fn spawn_with(url: &str, dirs: Option<&str>, env: &[(&str, &str)]) -> Node {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
         for k in [
             "RESTACT_ISOLATION",
@@ -126,7 +126,7 @@ impl Node {
     }
 
     /// Wait for the boot line; panics with the node's output if it exits first.
-    fn wait_up(&mut self) {
+    pub(super) fn wait_up(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if let Some(line) = text(&self.stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -192,7 +192,7 @@ impl Drop for Node {
     }
 }
 
-fn mint(sub: &str) -> String {
+pub(super) fn mint(sub: &str) -> String {
     // no-first-compile-lock: an offline subcommand, which boots no runner.
     let o = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .args(["token", "mint", "--sub", sub, "--ttl", "10m"])
@@ -211,7 +211,7 @@ fn bundle(entries: Vec<Value>) -> tempfile::TempDir {
     d
 }
 
-fn suffix() -> String {
+pub(super) fn suffix() -> String {
     format!(
         "{}x{}",
         std::process::id(),

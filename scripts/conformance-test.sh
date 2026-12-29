@@ -11,10 +11,21 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 LEGS="$(printf '%s' "${RESTACT_CONFORMANCE_LEGS:-all}" | tr -d '[:space:]')"
 leg() { case ",$LEGS," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
-[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, strict, webhook, httpoff, identreal or all)"; exit 2; }
+[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, strict, webhook, httpoff, identreal, postgres or all)"; exit 2; }
 for l in $(echo "$LEGS" | tr ',' ' '); do
-  case "$l" in all|inproc|iso|objbind|strict|webhook|httpoff|identreal) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, strict, webhook, httpoff, identreal or all)"; exit 2 ;; esac
+  case "$l" in all|inproc|iso|objbind|strict|webhook|httpoff|identreal|postgres) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, strict, webhook, httpoff, identreal, postgres or all)"; exit 2 ;; esac
 done
+# The PostgreSQL leg runs only when it is named: `all` leaves it out, since it needs a server. RESTACT_DATABASE_URL is an
+# admin URL on it, and is taken out of the environment so that no other leg's host opens a database.
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_PREFIX=conf; unset RESTACT_DATABASE_URL
+. ./scripts/lib/pg-db.sh
+PG_LEG=; HOST_FEATURES=()
+case ",$LEGS," in *,postgres,*)
+  [ -n "$PG_ADMIN_URL" ] || { echo "the postgres leg needs RESTACT_DATABASE_URL (an admin URL on a PostgreSQL server)"; exit 2; }
+  command -v psql >/dev/null 2>&1 || command -v docker >/dev/null 2>&1 || { echo "the postgres leg needs psql or docker"; exit 2; }
+  PG_LEG=1; HOST_FEATURES=(--features restactd/postgres) ;;
+esac
+[ -z "$PG_ADMIN_URL" ] || [ -n "$PG_LEG" ] || echo "NOTE: RESTACT_DATABASE_URL is set, but the postgres leg runs only when RESTACT_CONFORMANCE_LEGS names it"
 # MIN-16: the active stable toolchain's bin (any host triple), not a hardcoded macOS-arm64 path.
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
@@ -33,6 +44,8 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
 # box where 8080 belongs to something else, set RESTACT_TEST_PORT (alias RESTACT_CONFORMANCE_PORT) to a free port.
 RESTACT_TEST_PORT="${RESTACT_CONFORMANCE_PORT:-${RESTACT_TEST_PORT:-8080}}"   # RESTACT_CONFORMANCE_PORT: alias, wins here
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+# A debug host can need more than the default 30 s of CPU to compile the Python runner into an empty cache, and then drops the tier.
+export RESTACT_COMPILE_CPU_SECONDS="${RESTACT_COMPILE_CPU_SECONDS:-300}"
 # The discovery-walking checks (CORE/DISC-03/04, OPT/OPENAPI-01) iterate the seeded verbs and pass vacuously on an empty host.
 test_host_seed_default   # a caller-set RESTACT_SEED_DIRS, even empty, wins
 test_host_preflight
@@ -40,7 +53,7 @@ PORT="$RESTACT_TEST_PORT"
 HOST=
 SECRET="conf-secret-$$-padding-to-32-bytes"
 
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; if [ "${RC:-0}" -eq 0 ]; then rm -f "$LOG"; fi; }
+cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; pg_drop_db; if [ "${RC:-0}" -eq 0 ]; then rm -f "$LOG"; fi; }
 trap cleanup EXIT
 
 # Mint HS256 test tokens (so the suite can exercise authorization). If openssl
@@ -91,7 +104,7 @@ if [ -n "$ALICE" ]; then JWT_SECRET_VAL="$SECRET"; else JWT_SECRET_VAL=""; fi
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 say "Build host, conformance runner, and fixtures"
-cargo build -p restactd -p restact-conformance >/dev/null 2>&1 || { echo "native build failed"; exit 2; }
+cargo build -p restactd -p restact-conformance ${HOST_FEATURES[@]+"${HOST_FEATURES[@]}"} >/dev/null 2>&1 || { echo "native build failed"; exit 2; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
 build_guest component word-count || { echo "word-count build failed"; exit 2; }
 build_guest component netizen --target wasm32-wasip2 || { echo "netizen build failed"; exit 2; }
@@ -310,7 +323,7 @@ core_minimal() {
 export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:-2}"
 
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
-# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|strict|webhook|httpoff|identreal, default all) picks the legs so scripts/ci/lanes.sh
+# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|strict|webhook|httpoff|identreal|postgres, default all, which leaves postgres out) picks the legs so scripts/ci/lanes.sh
 # can run them in different lanes (restact#872). Each leg is self-contained (own tokens, data dir, host).
 # Backend 1: in-process (default in-memory store), HS256 auth enabled. The suite runs twice on this host.
 if leg inproc; then
@@ -407,35 +420,48 @@ if [ -n "$ALICE" ] && leg strict; then
   strict_leg "process-isolation worker" 1 ""
 fi
 
-# Webhook verification (HTTP Verbs extension) and the secrets mount. The other legs boot no secrets mount, so these
-# checks cannot run there. This leg boots one, on each backend, runs only them and the discovery check that lists the schemes,
+# Webhook verification (HTTP Verbs extension) and the secrets at /secrets. The other legs boot no secrets backend, so these
+# checks cannot run there: those legs check that nothing is at /secrets (OPT/SECRETS-ABSENT). This leg boots one, on each
+# executor, runs only them and the discovery check that lists the schemes,
 # and REQUIRES the token: a host that does not advertise `webhook-verification` fails the leg instead of skipping,
-# and so does a check that skips for want of the mount. Needs the tokens (openssl) and the http-probe fixture.
+# and so does a check that skips for want of the backend. Needs the tokens (openssl) and the http-probe fixture.
 webhook_leg() {
-  local label="$1" iso="$2" out sec data
+  local label="$1" iso="$2" out sec data llm_port=$((PORT + 40))
   say "Webhook verification ($label)"
+  # The runner plays the model provider on this port of localhost, which the host may reach (OPT/SECRETS-BIND-CONNECTOR).
+  while test_host_port_in_use "$llm_port"; do llm_port=$((llm_port + 1)); done
   data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-wh.XXXXXX")"
   mkdir -p "$data/sec" "$data/store"; chmod 700 "$data/sec"; printf '{}' > "$data/sec/secrets.json"; chmod 600 "$data/sec/secrets.json"
   sec="$data/sec/secrets.json"
   start_host "webhook $label" \
     env RESTACT_MCP=1 RESTACT_VERB_HTTP_HANDLERS=on RESTACT_WEBHOOK_VERIFICATION=on RESTACT_OBJECT_BINDING=implicit \
     RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DATA_DIR="$data/store" ${iso:+RESTACT_ISOLATION=process} \
-    RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_SECRETS_URL="file:$sec" RESTACT_POLICY_INHERITANCE=1 \
+    RESTACT_EGRESS_ALLOW="localhost:$llm_port" RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
     ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
   RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS,AUTHZ/DELEG-SECRET' RESTACT_CONFORMANCE_NO_SETUP=1 \
-    RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH=ws/1/secrets RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
-    RESTACT_CONFORMANCE_SECRETS_PATH=ws/1/secrets/conf-birth \
-    CONF_REQUIRE=webhook-verification conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
+    RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice RESTACT_CONFORMANCE_LLM_PORT="$llm_port" \
+    CONF_REQUIRE=llm-connector,webhook-verification,secrets-management,object-policy-inheritance,ancestor-creation-guard,inherited-matcher conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
-  for id in OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-SEAL OPT/SECRETS-SEAL-IFVERSION OPT/SECRETS-SEAL-REFUSALS \
-      OPT/SECRETS-SEAL-DISCOVERY OPT/SECRETS-SEAL-OFF-MOUNT OPT/SECRETS-SEAL-DEPLOY OPT/SECRETS-PUT-VALUE \
-      OPT/SECRETS-SEAL-FACET OPT/SECRETS-SEAL-COMPOSE OPT/SECRETS-SEAL-QUERY OPT/SECRETS-SEAL-REGISTRATION \
-      OPT/SECRETS-LISTS-CONNECTORS OPT/SECRETS-LISTS-VERIFIERS \
-      AUTHZ/DELEG-SECRET-VALUE AUTHZ/DELEG-SECRET-FACET AUTHZ/DELEG-SECRET-COMPOSE; do
+  for id in OPT/SECRETS-CRUD OPT/SECRETS-MERGE OPT/SECRETS-REFUSED-BODY OPT/SECRETS-NAMES OPT/SECRETS-METHODS \
+      OPT/SECRETS-QUERY OPT/SECRETS-WSCOPE OPT/SECRETS-SYNC OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-POLICY-FORMS \
+      OPT/SECRETS-CREATE-AUTHORITY OPT/SECRETS-LATER-ANCHOR OPT/SECRETS-OBJECT-APART OPT/SECRETS-PRECONDITION \
+      OPT/SECRETS-PRECONDITION-NONREADER OPT/SECRETS-HIDDEN OPT/SECRETS-CREDENTIALS OPT/SECRETS-SUBTOKEN \
+      OPT/SECRETS-LIST OPT/SECRETS-UNLISTED OPT/SECRETS-FACET OPT/SECRETS-CODE OPT/SECRETS-NO-HOOK \
+      OPT/SECRETS-LISTS-CONNECTORS OPT/SECRETS-LISTS-VERIFIERS OPT/SECRETS-BIND-WEBHOOK OPT/SECRETS-INHERITED-USE \
+      OPT/SECRETS-VALUE-HIDDEN \
+      AUTHZ/DELEG-SECRET-VALUE; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
   done
+  # Under process isolation restactd refuses every completion, so there the check can only skip for that.
+  if [ -z "$iso" ]; then
+    grep -qE '^ +PASS OPT/SECRETS-BIND-CONNECTOR ' "$out" || { echo "FAIL ($label webhook): OPT/SECRETS-BIND-CONNECTOR must PASS"; RC=1; }
+  else
+    grep -qE '^ +SKIP OPT/SECRETS-BIND-CONNECTOR .*typed-call-unavailable-under-isolation' "$out" || { echo "FAIL ($label webhook): OPT/SECRETS-BIND-CONNECTOR must SKIP for typed-call-unavailable-under-isolation"; RC=1; }
+  fi
+  if grep -E '^ +PASS (OPT/SECRETS|AUTHZ/DELEG-SECRET)[^ ]* .*not advertised' "$out"; then echo "FAIL ($label webhook): a secrets check left a part out for want of a feature"; RC=1; fi
   if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 6 ]; then echo "FAIL ($label webhook): all six OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
   grep -E '^(fatal|error)' "$out" || true
   rm -f "$out"
@@ -497,6 +523,22 @@ identreal_leg() {
 if [ -n "$ALICE" ] && leg identreal; then
   identreal_leg "in-process executor" ""
   identreal_leg "process-isolation worker" 1
+fi
+
+# A host on PostgreSQL, on each executor backend, each on an empty database of its own. The suite runs once per host: that it
+# can run twice on one host is the inproc leg's to prove.
+if [ -n "$PG_LEG" ]; then
+  pg_fresh_db || exit 2
+  run_against "PostgreSQL, in-process executor" \
+    env $MCP_ON RESTACT_DATABASE_URL="$PG_URL" RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
+    RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
+  # The next host overwrites $LOG.
+  [ "$RC" -eq 0 ] || { cp "$LOG" "$LOG.inproc"; echo "in-process host log kept: $LOG.inproc"; }
+  pg_fresh_db || exit 2
+  run_against "PostgreSQL, process-isolation worker" \
+    env $MCP_ON RESTACT_DATABASE_URL="$PG_URL" RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process \
+    ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
+  pg_drop_db
 fi
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend (host log kept: $LOG)"
