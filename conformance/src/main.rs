@@ -5735,11 +5735,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
             let matching = serde_json::json!({"op":"if","name":"k","value":"swapped","expected":"new"});
             if no_cas {
-                let got = call(matching, "rec")?;
-                if got.status == 200 {
-                    return Err("updateAtIf must be refused by a server that does not advertise object-cas".to_string());
-                }
-                contains(&got.body, "unsupported-consistency")?;
+                refused(call(matching, "rec")?, 501, "unsupported-consistency")
+                    .map_err(|e| format!("updateAtIf on a server that does not advertise object-cas: {e}"))?;
                 return match read("rec")?["k"] == "new" {
                     true => Ok(()),
                     false => Err("a refused updateAtIf must write nothing".to_string()),
@@ -7594,6 +7591,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/FRESHKEY-OTHER-403",
                 "AUTHZ/FRESHKEY-WILDCARD-403",
                 "AUTHZ/WRITE-AUTHORITY-OWNER-403",
+                "AUTHZ/CAS-NONREADER",
+                "AUTHZ/UPDATE-NONREADER",
+                "AUTHZ/UPDATE-COMPARE-ACL",
                 "AUTHZ/CASCADE-FAILCLOSED",
                 "AUTHZ/CASCADE-PARITY",
                 "AUTHZ/CASCADE-REFUSE-PARITY",
@@ -7624,6 +7624,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
 /// `hostCode`, as the authoring guide documents it, and a composer: composes the route in its input and
 /// reports what happened, as `ok:<output>` or `caught:<hostCode>:<message text>`.
+/// An `updateAtIf` of `k` that answers `swapped`, or the host's own code taken from the error's tag.
+const UPDATE_IF_JS: &str = r#"function invoke(i){ var o=JSON.parse(i); try { obj.updateAtIf(o.path,"k",o.v,o.exp,o.cmp); return "swapped"; } catch(e) { var m=String((e&&e.message)||e); return m.indexOf("\x01restact-host-error\x01")===0 ? m.split("\x01")[2] : "untagged: "+m; } }"#;
 const VND_JS_COMPOSER: &str = r#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { return "ok:" + compose(String(i), "p"); } catch(e) { return "caught:" + hostCode(e) + ":" + String(e.message).split("\u0001").pop(); } }"#;
 
 const VND_PY_COMPOSER: &str = "def host_code(e):\n    m = str(e)\n    return m.split(\"\\u0001\")[2] if m.startswith(\"\\u0001restact-host-error\\u0001\") else None\n\ndef invoke(i):\n    try:\n        return \"ok:\" + str(compose(str(i), \"p\"))\n    except Exception as e:\n        return \"caught:\" + str(host_code(e)) + \":\" + str(e).split(\"\\u0001\")[-1]\n";
@@ -13658,14 +13660,15 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // `not-found`. Controls: the owner's stale and matching calls.
     if !r.features.contains("object-cas") {
         r.absent("AUTHZ/UPDATE-NONREADER", "object-cas");
-    } else if js_gate(r, has_js, "AUTHZ/UPDATE-NONREADER", "object-update") {
+    } else if js_gate(r, has_js, "AUTHZ/UPDATE-NONREADER", "object-update")
+        && gate(r, "AUTHZ/UPDATE-NONREADER", "object-policy")
+    {
         r.run("AUTHZ/UPDATE-NONREADER", Level::Optional("object-update"), |c| {
             let uid = run_uid();
             let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
             let a_js = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
-            let src = r#"function invoke(i){ var o=JSON.parse(i); try { obj.updateAtIf(o.path,"k",o.v,o.exp,o.cmp); return "swapped"; } catch(e) { var m=String((e&&e.message)||e); return ["precondition-failed","not-found"].filter(function(c){ return m.indexOf(c)>=0; })[0] || "other:"+m; } }"#;
             let path = format!("/act/confupdnr{uid}:swap");
-            let dep = c.send("POST", &format!("/act/modules?verb=confupdnr{uid}:swap&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), &a_js, Some(src.as_bytes()))?;
+            let dep = c.send("POST", &format!("/act/modules?verb=confupdnr{uid}:swap&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), &a_js, Some(UPDATE_IF_JS.as_bytes()))?;
             if !matches!(dep.status, 200 | 201) {
                 return Err(format!("deploying the swap verb: status {}; body={}", dep.status, truncate(&dep.body)));
             }
@@ -13674,7 +13677,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 args["path"] = target.into();
                 let got = c.send("POST", &path, &[("authorization", who)], Some(args.to_string().as_bytes()))?;
                 status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
-                contains(&got.body, want).map_err(|e| format!("{what}: {e}"))
+                if got.body != want {
+                    return Err(format!("{what}: wanted {want}, got {}", truncate(&got.body)));
+                }
+                Ok(())
             };
             stored(&c.send("PUT", &format!("/act/{boxp}"), &aj, Some(br#"{"k":"x","other":"o","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
             for (what, args) in [
@@ -13693,6 +13699,59 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             call(ah.as_str(), &boxp, serde_json::json!({"v":"alice","exp":"zzz"}), "precondition-failed", "control: the owner's stale expected")?;
             call(ah.as_str(), &boxp, serde_json::json!({"v":"alice","exp":"x"}), "swapped", "control: the owner's matching swap")?;
             call(ah.as_str(), &boxp, serde_json::json!({"v":"alice2","exp":"o","cmp":"other"}), "swapped", "control: the owner's matching compare")
+        });
+    }
+    // The property `compare` names has its own read rule: bob may read and write the object, and may not read `secret`.
+    // A server that asks whether he may read the property written, and not the one compared, tells him its value.
+    if !r.features.contains("object-cas") {
+        r.absent("AUTHZ/UPDATE-COMPARE-ACL", "object-cas");
+    } else if js_gate(r, has_js, "AUTHZ/UPDATE-COMPARE-ACL", "object-update")
+        && gate(r, "AUTHZ/UPDATE-COMPARE-ACL", "object-policy")
+        && gate(r, "AUTHZ/UPDATE-COMPARE-ACL", "data-properties")
+    {
+        r.run("AUTHZ/UPDATE-COMPARE-ACL", Level::Optional("object-update"), |c| {
+            let base = format!("confupdacl{}", run_uid());
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let a_js = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            stored(&c.send("PUT", &format!("/act/{base}"), &aj, Some(br#"{"seed":"0"}"#))?)?;
+            let dep = c.send("POST", &format!("/act/modules?verb={base}/%7Bid%7D:swap&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), &a_js, Some(UPDATE_IF_JS.as_bytes()))?;
+            if !matches!(dep.status, 200 | 201) {
+                return Err(format!("deploying the swap verb: status {}; body={}", dep.status, truncate(&dep.body)));
+            }
+            props_exposed_as(c, ah.as_str(), &format!("{base}/%7Bid%7D:swap"), &["PUT"])?;
+            succeeded(&c.send(
+                "PUT",
+                &format!("/act/{base}/%7Bid%7D:swap/props"),
+                &aj,
+                Some(br#"{"dataProperties":[{"name":"secret","acl":{"read":["owner"],"write":["owner"]}}]}"#),
+            )?)?;
+            let one = format!("{base}/1");
+            stored(&c.send("PUT", &format!("/act/{one}"), &aj, Some(br#"{"k":"x","open":"o","secret":"s","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            let seen = c.send("GET", &format!("/act/{one}"), &[("authorization", bh.as_str())], None)?;
+            status(&seen, 200).and_then(|_| contains(&seen.body, "\"k\":\"x\""))?;
+            if seen.body.contains("secret") {
+                return Err("control: the caller must not read the declared property".to_string());
+            }
+            let call = |who: &str, mut args: serde_json::Value, want: &str, what: &str| -> Result<(), String> {
+                args["path"] = one.as_str().into();
+                let got = c.send("POST", &format!("/act/{one}:swap"), &[("authorization", who)], Some(args.to_string().as_bytes()))?;
+                status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
+                if got.body != want {
+                    return Err(format!("{what}: wanted {want}, got {}", truncate(&got.body)));
+                }
+                Ok(())
+            };
+            for (what, args) in [
+                ("the stored value", serde_json::json!({"v":"bob","exp":"s","cmp":"secret"})),
+                ("a wrong value", serde_json::json!({"v":"bob","exp":"zzz","cmp":"secret"})),
+                ("none", serde_json::json!({"v":"bob","cmp":"secret"})),
+            ] {
+                call(bh.as_str(), args, "precondition-failed", &format!("expected = {what} of a property the caller may not read"))?;
+            }
+            contains(&c.send("GET", &format!("/act/{one}"), &[("authorization", ah.as_str())], None)?.body, "\"k\":\"x\"")
+                .map_err(|e| format!("the refused calls changed the stored value: {e}"))?;
+            call(bh.as_str(), serde_json::json!({"v":"bob","exp":"o","cmp":"open"}), "swapped", "control: a property the caller may read")?;
+            call(ah.as_str(), serde_json::json!({"v":"alice","exp":"s","cmp":"secret"}), "swapped", "control: the owner")
         });
     }
     // restact#284: a declared property's ACL may only NARROW the

@@ -159,6 +159,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/BORN-PRIVATE" Core "Verb declaration (deployment profile)";
     "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
     "AUTHZ/UPDATE-NONREADER" Objects "Object Data Access";
+    "AUTHZ/UPDATE-COMPARE-ACL" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
     "AUTHZ/CASCADE-PARITY" Objects "Object Binding";
     "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
