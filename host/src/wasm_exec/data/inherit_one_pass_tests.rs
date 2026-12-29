@@ -30,9 +30,9 @@ static SIGNING_KEY: LazyLock<Vec<u8>> =
 const SMALL_BOUND: usize = 10_000;
 const PART: usize = 4_000;
 const NAMES: [&str; 3] = ["p", "q", "r"];
-/// The wall of the verbs here. The cells judge values, and on a busy disk one commit can take longer than the
-/// default wall.
-const WALL_MS: u64 = 60_000;
+/// A day, so that the wall decides no cell here: they judge values, and one commit on a busy disk can take longer
+/// than the default wall.
+const WALL_MS: u64 = 86_400_000;
 
 fn who(sub: &str) -> Principal {
     Principal { subject: Some(sub.into()), ..Default::default() }
