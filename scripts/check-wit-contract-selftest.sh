@@ -12,7 +12,8 @@
 #   missing or placeholder lock         -> fails
 #   any byte change in any of the three world.wit copies -> fails, naming the file
 #   --freeze then the check             -> passes; the lock lists exactly the three paths
-#   an adoption date that is not a calendar date (2026-02-30, 2027-02-29) -> fails
+#   an adoption line that is not a final release (a candidate, a date, no backticks) -> fails
+#   no WIT digest on the line under it  -> fails
 #   --freeze over a real lock, with no lock, or with a missing copy -> refused, lock unchanged
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -30,17 +31,19 @@ bad() { echo "FAIL - $1"; fail=1; }
 
 mkdir "$tmp/wit"
 cp "$root"/wit/*.wit "$tmp/wit/"
-# The declaration cases below run with a dated ADR and a lock matching a pristine tree copy, so the
+# The declaration cases below run with an ADR that names the release and a lock matching a pristine tree copy, so the
 # freeze checks stay out of their way (a later byte edit to $tmp/wit does not touch the frozen root).
 three="wit/world.wit host/wit/world.wit sdk/rust/wit/world.wit"
 mkroot() { # mkroot DIR: a pristine copy of the three world.wit files
   for f in $three; do mkdir -p "$1/$(dirname "$f")"; cp "$root/$f" "$1/$f"; done
 }
 mkroot "$tmp/froot"
-printf '# ADR\n\nAdoption: 2026-11-09\n' > "$tmp/adr-dated.md"
+dg="$(printf '%064d' 7)" # any 64 hex digits
+goodadr() { printf '# ADR\n\nAdoption: `v0.1.0`.\nWIT digest: `%s`.\n' "$dg" > "$1"; }
+goodadr "$tmp/adr-good.md"
 printf '%s\n' "$ph" > "$tmp/lock"
-WIT_FREEZE_ROOT="$tmp/froot" WIT_FREEZE_LOCK="$tmp/lock" WIT_ADR="$tmp/adr-dated.md" "$chk" --freeze >/dev/null 2>&1
-run() { out="$(WIT_DIR="$tmp/wit" WIT_BASELINE="$tmp/baseline" WIT_FREEZE_ROOT="$tmp/froot" WIT_FREEZE_LOCK="$tmp/lock" WIT_ADR="$tmp/adr-dated.md" "$chk" "$@" 2>&1)"; rc=$?; }
+WIT_FREEZE_ROOT="$tmp/froot" WIT_FREEZE_LOCK="$tmp/lock" WIT_ADR="$tmp/adr-good.md" "$chk" --freeze >/dev/null 2>&1
+run() { out="$(WIT_DIR="$tmp/wit" WIT_BASELINE="$tmp/baseline" WIT_FREEZE_ROOT="$tmp/froot" WIT_FREEZE_LOCK="$tmp/lock" WIT_ADR="$tmp/adr-good.md" "$chk" "$@" 2>&1)"; rc=$?; }
 
 run --update;  [ $rc -eq 0 ] && ok "bless a baseline" || bad "bless a baseline: $out"
 run;           [ $rc -eq 0 ] && ok "unchanged wit/ passes" || bad "unchanged wit/ passes: $out"
@@ -74,28 +77,24 @@ run_missing;   [ $rc -ne 0 ] && ok "a missing baseline fails closed" || bad "mis
 # fr [args]: run the gate against a fresh frozen root ($tmp/fr), lock ($tmp/fr.lock) and ADR ($adr).
 adr="$tmp/adr.md"
 fr() { out="$(WIT_DIR="$tmp/wit" WIT_BASELINE="$tmp/baseline" WIT_FREEZE_ROOT="$tmp/fr" WIT_FREEZE_LOCK="$tmp/fr.lock" WIT_ADR="$adr" "$chk" "$@" 2>&1)"; rc=$?; }
-fresh() { rm -rf "$tmp/fr" "$tmp/fr.lock"; mkroot "$tmp/fr"; printf '# ADR\n\nAdoption: 2026-11-09\n' > "$adr"; printf '%s\n' "$ph" > "$tmp/fr.lock"; fr --freeze; }
+fresh() { rm -rf "$tmp/fr" "$tmp/fr.lock"; mkroot "$tmp/fr"; goodadr "$adr"; printf '%s\n' "$ph" > "$tmp/fr.lock"; fr --freeze; }
 # frd: like fr, but the declaration check reads the frozen root's own wit/ (one file feeds both checks).
 frd() { out="$(WIT_DIR="$tmp/fr/wit" WIT_BASELINE="$tmp/fr.base" WIT_FREEZE_ROOT="$tmp/fr" WIT_FREEZE_LOCK="$tmp/fr.lock" WIT_ADR="$adr" "$chk" "$@" 2>&1)"; rc=$?; }
-setadr() { printf '# ADR\n\nAdoption: %s\n' "$1" > "$adr"; }
+setadr() { printf '# ADR\n\nAdoption: %s\nWIT digest: `%s`.\n' "$1" "$dg" > "$adr"; }
 want() { # want DESC PATTERN: the last run failed and its text matches
   [ $rc -ne 0 ] && printf '%s' "$out" | grep -qiE "$2" && ok "$1" || bad "$1 (rc=$rc): $out"
 }
 
 fresh
-fr; [ $rc -eq 0 ] && ok "a dated adoption line with a matching lock passes" || bad "dated adoption + matching lock must pass: $out"
+fr; [ $rc -eq 0 ] && ok "an adoption line that names the release, with a matching lock, passes" || bad "adoption release + matching lock must pass: $out"
 [ "$(wc -l < "$tmp/fr.lock" | tr -d ' ')" = 3 ] && ok "--freeze writes exactly three lines" || bad "lock must have three lines: $(cat "$tmp/fr.lock")"
 for f in $three; do
   grep -qE "^[0-9a-f]{64}  $f\$" "$tmp/fr.lock" && ok "lock lists $f with its sha256" || bad "lock lacks $f: $(cat "$tmp/fr.lock")"
 done
 [ "$(cut -c1-64 "$tmp/fr.lock" | head -1)" = "$(sha < "$tmp/fr/wit/world.wit")" ] && ok "lock hash is the file's raw sha256" || bad "lock hash is not the raw sha256 of wit/world.wit"
 
-printf '# ADR\n\nAdoption: <date of the 0.1.0 tag>\n' > "$adr"; fr
-want "the placeholder adoption line fails, naming the freeze step" 'freeze step runs this gate fails on purpose'
 printf '# ADR\n\nAdoption: not yet. The date goes here when it happens.\n' > "$adr"; fr
 want "the old \"not yet\" adoption line fails, naming the freeze step" 'freeze step runs this gate fails on purpose'
-printf '# ADR\n\nAdoption: 2026-13-45\n' > "$adr"; fr
-[ $rc -ne 0 ] && ok "an impossible date fails" || bad "Adoption: 2026-13-45 must fail"
 printf '# ADR\n\nno adoption line at all\n' > "$adr"; fr
 [ $rc -ne 0 ] && ok "a missing adoption line fails" || bad "a missing Adoption line must fail"
 
@@ -118,10 +117,18 @@ want "an edit to only host/wit/world.wit fails, naming that copy" 'ERROR: host/w
 fresh; printf '// edit\n' >> "$tmp/fr/sdk/rust/wit/world.wit"; fr
 want "an edit to only sdk/rust/wit/world.wit fails, naming that copy" 'ERROR: sdk/rust/wit/world\.wit changed'
 
-# Calendar validation.
+# The adoption line names a final release, and the line under it holds the WIT digest.
 fresh
-for d in 2026-02-30 2026-04-31 2027-02-29 2026-00-10 2026-06-00; do setadr "$d"; fr; [ $rc -ne 0 ] && ok "adoption $d fails" || bad "adoption $d must fail"; done
-for d in 2028-02-29 2026-12-31; do setadr "$d"; fr; [ $rc -eq 0 ] && ok "adoption $d passes" || bad "adoption $d must pass: $out"; done
+for a in '2026-12-31' '`v0.1.0-rc.4`.' 'v0.1.0.' '`v0.1.0`' '`0.1.0`.' '`v0.1`.' '`v0.1.0`. 2026-12-31'; do
+  setadr "$a"; fr; want "adoption line '$a' fails, naming the release form" 'not .Adoption: .vX\.Y\.Z'
+done
+setadr '`v1.0.0`.'; fr; [ $rc -eq 0 ] && ok "another final release passes" || bad "Adoption: v1.0.0 must pass: $out"
+for l in 'WIT digest: <the digest at the v0.1.0 tag>.' 'WIT digest: `abc`.' ''; do
+  printf '# ADR\n\nAdoption: `v0.1.0`.\n%s\n' "$l" > "$adr"; fr
+  want "digest line '$l' fails, naming the line" 'WIT digest'
+done
+printf '# ADR\n\nAdoption: `v0.1.0`.\n\nWIT digest: `%s`.\n' "$dg" > "$adr"; fr
+want "a digest that is not on the next line fails" 'WIT digest'
 
 # --freeze is once-only, over the placeholder, and all-or-nothing.
 fresh; cp "$tmp/fr.lock" "$tmp/lock.keep"; fr --freeze

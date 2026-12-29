@@ -2,24 +2,24 @@
 status: accepted
 amends: [23]
 summary: >-
-  The WIT package rest-act:plugin@0.1.0 is not frozen until outside adoption: the first restactd
-  release without an -rc suffix, or earlier if a maintainer declares it. Until then each change needs
-  maintainer approval and a breaking one lands as one change set. After adoption, additions stay in
-  0.1.0 behind feature tokens, a breaking change needs a new package version, and world.wit is not
-  edited.
+  The WIT package rest-act:plugin@0.1.0 is frozen from the first restactd release without an -rc
+  suffix, v0.1.0. Additions stay in 0.1.0 behind feature tokens, a breaking change needs a new
+  package version, world.wit is not edited, and every change needs a maintainer's approval. Before
+  that release a breaking change could keep the version and landed as one change set.
 ---
 # ADR-0116 — The WIT package freezes at outside adoption
 
 Decided 2026-10-17 (restactd #351).
 
-Adoption: <date of the 0.1.0 tag>
+Adoption: `v0.1.0`.
+WIT digest: <the digest at the v0.1.0 tag>.
 
 ## Context
 
 [ADR-0023](0023-object-data-capability.md) made `rest-act:plugin@0.1.0` frozen and additive growth
-the rule. A freeze protects compiled components that other people hold. Today every component built
-against the package lives in this repository: the host bindings, the Rust SDK, the two runner
-components, and the examples. restactd has no public release and no deployments to protect.
+the rule. A freeze protects compiled components that other people hold. Before the first public
+release, every component built against the package lives in this repository: the host bindings, the
+Rust SDK, the runner components, and the examples.
 
 The package grows by adding functions to existing interfaces as well as by adding files: `set-at-if`
 ([ADR-0061](0061-atomic-conditional-writes-and-cas.md)), `query`
@@ -27,16 +27,16 @@ The package grows by adding functions to existing interfaces as well as by addin
 `object` interface. A freeze rule has to cover the whole package and say which changes are additive.
 
 A change to the package is still expensive, because it ripples through every consumer listed above
-and through the protocol draft. The rule below keeps changes rare and reviewed without pretending a
-freeze already protects someone.
+and through the protocol draft. The rule below keeps changes rare and reviewed, before the freeze
+and after it.
 
 ## Decision
 
 ### D1. Adoption starts the freeze
 
-The package is every file under `wit/`. It is not frozen until outside adoption, which starts at the
-first public release of restactd (the first tag with no `-rc` suffix), or earlier on the day the
-maintainer declares it. The adoption date is recorded in the line under this ADR's header when it happens.
+The package is every file under `wit/`. It is frozen from outside adoption, which starts at the first
+public release of restactd: `v0.1.0`, the first tag with no `-rc` suffix. The lines under this ADR's
+header record that release and the digest of the package at its tag.
 
 ### D2. Before adoption: discouraged, and approved one change at a time
 
@@ -140,15 +140,12 @@ This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Ot
 
 - A breaking change is possible before adoption, with approval, as one larger PR plus a
   restact-specs PR merged in step.
-- Text that calls the WIT frozen today (`CLAUDE.md`, `host/CLAUDE.md`, the agent files,
-  `docs/reference/wit.md`, the plugin cheat-sheets) is rewritten to this rule.
-- The freeze itself is [#798](https://github.com/restact/restactd/issues/798), a step of the
-  first-release runbook [#628](https://github.com/restact/restactd/issues/628). It records the
-  adoption date here, adds a byte gate on `world.wit` and its `sdk/rust/wit/` copy, switches the
-  docs to the post-adoption rule, and confirms that restact-specs' same-version rule binds.
-- A restact-specs clarification, which needs the maintainer's approval: the draft's "MUST NOT make a
-  breaking change under the same package version" binds from adoption, so that D3 does not
-  contradict it. #798 carries it.
+- Text that describes the WIT's stability (`CLAUDE.md`, the agent files, `wit/README.md`,
+  `docs/reference/wit.md`) states D5's rule.
+- A byte gate in `scripts/check-wit-contract.sh` locks `wit/world.wit` and its copies in `host/wit/`
+  and `sdk/rust/wit/` against `scripts/wit-freeze.lock`.
+- The draft's "MUST NOT make a breaking change under the same package version" binds from adoption.
+  D3's exception covers only changes made before it.
 
 ## Channel reach
 
@@ -161,20 +158,16 @@ call the WIT frozen. A breaking change made under D3 reaches every channel and s
 
 1. The contract gate (D2) catches a declaration change, but a re-bless of `wit/.contract-baseline`
    is one command, and the gate cannot tell whether the maintainer approved it; review has to. The gate
-   ignores comments. The byte gate locks the three `world.wit` copies against
-   `scripts/wit-freeze.lock`, written once at adoption, and `--freeze` refuses once the lock is
-   real. Resetting or hand-editing the lock is caught only in review. Other files under `wit/` are
-   covered only by the declaration gate and review.
-2. The draft's same-version rule and D3 disagree until #798 confirms the rule binds from adoption.
-3. How a host serves two package versions after adoption is not designed.
+   ignores comments. The byte gate covers only the three `world.wit` copies, and a reset or hand
+   edit of its lock is caught only in review, as is a comment edit in any other file under `wit/`.
+2. How a host serves two package versions after adoption is not designed.
 
 ## A release candidate does not trigger adoption (restactd#1795)
 
 A public release candidate does not start the freeze. "The first public release" in D1 and in the
-alternatives above means the first tag with no `-rc` suffix. A
-candidate's release notes say the package may still change, every release's notes record the
-protocol revision, the package name, a digest of the `wit/*.wit` files and the conformance version
-(`docs/project/releasing.md`), and the maintainer's earlier-declaration option is unchanged.
+alternatives above means the first tag with no `-rc` suffix. Every
+release's notes record the protocol revision, the package name, a digest of the `wit/*.wit` files,
+the conformance version and whether the package is frozen (`docs/project/releasing.md`).
 
 ## References
 

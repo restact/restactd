@@ -3,10 +3,10 @@
 #   1. Declarations: comment and blank-line edits pass this one, any declaration change, added or
 #      removed file fails until re-blessed on purpose with `scripts/check-wit-contract.sh --update`
 #      (the baseline holds one sha256 per file of the text with `//` comments and blank lines stripped).
-#   2. The ADR-0116 `Adoption: YYYY-MM-DD` line must hold a real calendar date.
+#   2. The ADR-0116 adoption line must name a final release ("Adoption: `vX.Y.Z`."), with the WIT digest on the line under it.
 #   3. The byte freeze: scripts/wit-freeze.lock holds the raw sha256 of wit/world.wit, host/wit/world.wit
 #      and sdk/rust/wit/world.wit; any byte change in any copy fails, comments and whitespace included.
-# The freeze step, at the 0.1.0 tag (the first tag without `-rc`), fills in the adoption date and runs `scripts/check-wit-contract.sh --freeze` to write the
+# The freeze step, at the 0.1.0 tag (the first tag without `-rc`), fills in the WIT digest and runs `scripts/check-wit-contract.sh --freeze` to write the
 # lock. Until then checks 2 and 3 fail on purpose, which is the merge guard for the freeze change.
 # Overrides: WIT_DIR, WIT_BASELINE, WIT_ADR (the ADR file), WIT_FREEZE_LOCK, WIT_FREEZE_ROOT (the root the
 # lock's repo-relative paths resolve against, default the repo root).
@@ -77,26 +77,18 @@ else
 fi
 
 # ---- adoption line ----
-freezemsg="Until the freeze step runs this gate fails on purpose (the merge guard), so the freeze change cannot merge before the 0.1.0 tag. The freeze step sets the ADR-0116 line to \`Adoption: YYYY-MM-DD\` and runs: scripts/check-wit-contract.sh --freeze"
-line="$(grep -E '^Adoption: ' "$adr" 2>/dev/null | head -1 || true)"
-[ -n "$line" ] || { echo "ERROR: $adr has no \`Adoption: YYYY-MM-DD\` line. $freezemsg"; exit 1; }
-d="${line#Adoption: }"
-valid_date() { # YYYY-MM-DD, a real calendar date (pure shell, no GNU date)
-  case "$1" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) return 1;; esac
-  y="${1%%-*}"; r="${1#*-}"; m="${r%%-*}"; dd="${r#*-}"
-  m=$((10#$m)); dd=$((10#$dd)); y=$((10#$y))
-  [ "$m" -ge 1 ] && [ "$m" -le 12 ] && [ "$dd" -ge 1 ] || return 1
-  case "$m" in
-    1|3|5|7|8|10|12) max=31;;
-    4|6|9|11) max=30;;
-    *) if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then max=29; else max=28; fi;;
-  esac
-  [ "$dd" -le "$max" ]
-}
-if ! valid_date "$d"; then
-  echo "ERROR: the adoption line in $adr is \"$line\", not a real \`Adoption: YYYY-MM-DD\` date. $freezemsg"
+freezemsg="Until the freeze step runs this gate fails on purpose (the merge guard), so the freeze change cannot merge before the 0.1.0 tag. The freeze step fills in the WIT digest under the ADR-0116 adoption line and runs: scripts/check-wit-contract.sh --freeze"
+two="$(grep -A1 -E '^Adoption: ' "$adr" 2>/dev/null | head -2 || true)"
+line="$(printf '%s\n' "$two" | sed -n 1p)"; next="$(printf '%s\n' "$two" | sed -n 2p)"
+if ! printf '%s\n' "$line" | grep -qE '^Adoption: `v[0-9]+\.[0-9]+\.[0-9]+`\.$'; then
+  echo "ERROR: the adoption line in $adr is \"$line\", not \"Adoption: \`vX.Y.Z\`.\" with a final release. $freezemsg"
   exit 1
 fi
+if ! printf '%s\n' "$next" | grep -qE '^WIT digest: `[0-9a-f]{64}`\.$'; then
+  echo "ERROR: the line under the adoption line in $adr is \"$next\", not \"WIT digest: \`<64 hex digits>\`.\". $freezemsg"
+  exit 1
+fi
+d="${line#Adoption: }"; d="${d%.}"
 
 # ---- byte freeze ----
 [ -f "$lock" ] || { echo "ERROR: the freeze lock $lock is missing. The lock is written once, at adoption, by --freeze over the PENDING placeholder; after that, restore it from git."; exit 1; }
