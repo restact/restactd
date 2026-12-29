@@ -109,12 +109,14 @@ docker run --rm -v restact-data:/data restactd:dev restore \
 docker start restactd
 ```
 
-If the volume holds data that has never had an identity key, create the key once before you start the host, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. If the key is missing, for example after a restore onto a new volume, put your backup of `identity.key` in the volume's root instead. Otherwise the host refuses to start.
+If the volume holds data that has never had an identity key, create the key once before you start the host, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. If the key is missing, for example after a restore onto a new volume, put your backup of `identity.key` in the volume's root instead, owned by uid 65532 with mode `0600`. Otherwise the host refuses to start.
 
-Run the key creation command in a one-off container or a Kubernetes Job. You can run it on every deploy because exit `3` means the key already exists. Back up `identity.key` from the volume's root separately. Checkpoints carry only its ID. See [The identity key](storage.md#the-identity-key).
+Run the key creation command in a one-off container or a Kubernetes Job, while the server's container is stopped. You can run it on every deploy because exit `3` means the key already exists. Back up `identity.key` from the volume's root separately. Checkpoints carry only its ID. See [The identity key](storage.md#the-identity-key).
 
 ```sh
+docker stop -t 75 restactd
 docker run --rm -v restact-data:/data restactd:dev identity-key create
+docker start restactd
 ```
 
 The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds. The command requests `/healthz` on the address in `RESTACT_PROBE_BIND` when it names one, else on `RESTACT_BIND` (`--ready` requests `/readyz` instead), prints nothing on success and exits 1 with one line on stderr otherwise. The image carries no `curl`.
