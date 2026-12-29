@@ -267,7 +267,9 @@ returns the same children in the same order.
 **Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
 which stops after the record that passes its byte limit and fails once the call's deadline has passed.
 The walk below a governing anchor loads the same way. `Store::query` returns whole rows and serves the replay
-floor's scan.
+floor's scan. A row carries a `Record`. `MemStore` hands out the record it holds, shared, so a listing copies only
+the readable values its projection keeps, and it copies them without the lock of all objects. A write puts a new
+record in the map and never edits one. The size estimate is kept with the record.
 
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing

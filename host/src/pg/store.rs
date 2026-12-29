@@ -13,9 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::store::{
-    deadline_check, page_from_sorted, prefix_upper_bound, row_parsed_size, sha256_hex, sort_value, Cursor,
-    DeclaredName, DeploymentRecord, GrantActor, GrantRecord, PageKey, Probe, Query, QueryRow, RegistrationRecord,
-    Store, StoredDeclarations, UnknownKind, ORDER_KEY_PREFIX_BYTES,
+    deadline_check, page_from_sorted, prefix_upper_bound, sha256_hex, sort_value, Attrs, Cursor, DeclaredName,
+    DeploymentRecord, GrantActor, GrantRecord, PageKey, Probe, Query, QueryRow, Record, RegistrationRecord, Store,
+    StoredDeclarations, UnknownKind, ORDER_KEY_PREFIX_BYTES,
 };
 use futures_util::TryStreamExt;
 use sqlx::Row;
@@ -1670,7 +1670,7 @@ impl Store for PgStore {
                     // ROUND 2 R2-m2: `map_stored_row_err` (kind "object"),
                     // never `map_deployment_row_err`.
                     serde_json::from_value(v)
-                        .map(|attrs| QueryRow { path, attrs })
+                        .map(|attrs: Attrs| QueryRow { path, attrs: attrs.into() })
                         .map_err(|e| map_stored_row_err(e, "object"))
                 })
                 .collect::<io::Result<_>>()?;
@@ -1756,10 +1756,11 @@ impl Store for PgStore {
                     let attrs = row
                         .try_get(1)
                         .map_err(to_io)
-                        .and_then(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object")));
+                        .and_then(|v| serde_json::from_value::<Attrs>(v).map_err(|e| map_stored_row_err(e, "object")))
+                        .map(Record::from);
                     match attrs {
                         Ok(attrs) => {
-                            held = held.saturating_add(row_parsed_size(&attrs));
+                            held = held.saturating_add(attrs.parsed_size());
                             got.push(QueryRow { path, attrs });
                         }
                         Err(e) => failed = Some((path, e)),

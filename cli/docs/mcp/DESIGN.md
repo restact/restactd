@@ -1880,7 +1880,13 @@ chain, else permissive. A declared half never consults the OpenAPI chain, even w
 MCP schema.
 
 - **Input.** A root whose `type` is exactly `"object"` is the tool's `inputSchema` verbatim (plus
-  the `__path` merge on a templated route). Anything else (`true`/`false`, another type, a `type`
+  the `__path` merge on a templated route and `__query` on an HTTP verb). When one of those is added and
+  the root has a `$ref`, the members of its definition move to the root first (the code D4 uses), since a
+  definition with `additionalProperties: false` would refuse the bridge's argument. A reference that a copy
+  would change stays, with one stderr line: a constraint beside it, a cycle, a reference to the root anywhere
+  in the schema, one that leads outside `$defs`, a definition that is not an object schema, or one that holds an identifier
+  such as `$id`, in data too. The tool then never
+  accepts more than the verb declares, and a closed definition still refuses the argument. Anything else (`true`/`false`, another type, a `type`
   array, no `type`) is wrapped as `{"type":"object","properties":{"input":S'},"required":["input"],
   "additionalProperties":false}`, because MCP tool arguments are always an object. `S'` is `S` with
   every `$ref` of the form `#...` prefixed by `/properties/input`. The host's profile (no `$id`, no

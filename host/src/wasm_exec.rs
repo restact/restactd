@@ -114,6 +114,8 @@ pub(crate) use data::BlobReadError;
 use data::BoundDecision;
 pub(crate) use data::CascadeMode;
 pub(crate) use data::MALFORMED_PRECONDITION;
+#[cfg(test)]
+pub(crate) use data::MEMBERS_COPIED;
 pub(crate) use data::{ancestor_paths, governs_descendants};
 pub(crate) use data::{check_object_size_stamped, WritePrecondition};
 pub(crate) use data::{withheld_for_log, Withheld};
