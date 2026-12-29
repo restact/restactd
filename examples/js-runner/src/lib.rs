@@ -2296,6 +2296,62 @@ mod tests {
         );
     }
 
+    /// The limited compose, the two updates and the selecting query are functions of a script.
+    #[test]
+    fn limited_compose_update_and_select_are_script_functions() {
+        let out = run(
+            b"function invoke(){ return [typeof globalThis.composeLimited, typeof obj.updateAt, typeof obj.updateAtIf, typeof obj.querySelect].join(); }",
+            b"",
+        )
+        .expect("the probe script runs");
+        assert_eq!(String::from_utf8(out).unwrap(), "function,function,function,function");
+    }
+
+    /// Each row is refused `invalid-input` before any host call: the imports are wasm-only, so a row
+    /// that reached one would abort this test binary.
+    #[test]
+    fn limited_compose_update_and_select_refuse_bad_arguments() {
+        let cases: &[&str] = &[
+            "composeLimited('v', 'i', {fuel: -1})",
+            "composeLimited('v', 'i', {fuel: 1.5})",
+            "composeLimited('v', 'i', {fuel: NaN})",
+            "composeLimited('v', 'i', {fuel: Infinity})",
+            "composeLimited('v', 'i', {fuel: '5'})",
+            "composeLimited('v', 'i', {fuel: {}})",
+            "composeLimited('v', 'i', {fuel: Number.MAX_SAFE_INTEGER + 1})",
+            "composeLimited('v', undefined, {wallMs: -1})",
+            "composeLimited('v', undefined, {wallMs: 1.5})",
+            "composeLimited('v', undefined, {wallMs: NaN})",
+            "composeLimited('v', undefined, {wallMs: '5'})",
+            "composeLimited('v', undefined, {wallMs: 4294967296})",
+            "composeLimited('v', 'i', {fuel: 5, wallMs: -1})",
+            "obj.updateAt('p', 'n', null)",
+            "obj.updateAt('p', 'n', undefined)",
+            "obj.updateAtIf('p', 'n', null, 'e')",
+            "obj.updateAtIf('p', 'n', undefined)",
+            "obj.querySelect()",
+            "obj.querySelect({})",
+            "obj.querySelect({prefix: 'a/'})",
+            "obj.querySelect({properties: null})",
+            "obj.querySelect({properties: 'x'})",
+            "obj.querySelect({properties: {0: 'x', length: 1}})",
+            "obj.querySelect({properties: ['x', 1]})",
+            "obj.querySelect({properties: [null]})",
+            "obj.querySelect({properties: ['x', , 'y']})",
+        ];
+        for src in cases {
+            let script = format!("function invoke(){{ {src}; return 'no-error'; }}");
+            let e = run(script.as_bytes(), b"").expect_err(src);
+            assert_eq!(e.code, "invalid-input", "{src}: {}", e.message);
+            let script = format!(
+                "function invoke(){{ try {{ {src}; return 'no-error'; }} catch (e) {{ return 'caught:' + e.message; }} }}"
+            );
+            let out = run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{src}: {e:?}"));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{src}: {out}");
+        }
+    }
+
     /// Parse a JSON array of plain strings (no escapes in global names) without a dependency.
     fn serde_json_lite(s: &str) -> Vec<String> {
         s.trim()
@@ -2373,6 +2429,7 @@ mod tests {
         "btoa",
         "caller",
         "compose",
+        "composeLimited",
         "console",
         "crypto",
         "decodeURI",

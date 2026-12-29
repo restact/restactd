@@ -1670,7 +1670,7 @@ mod tests {
         // `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
         let mut externals = EXTERNALS.to_vec();
         externals.sort_unstable();
-        assert_eq!(externals, ["api_root", "compose", "log", "publish"]);
+        assert_eq!(externals, ["api_root", "compose", "compose_limited", "log", "publish"]);
         // restact#558: `llm` resolves as a global, like `obj` and `caller`.
         assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
 
@@ -1842,6 +1842,7 @@ mod tests {
             "zip",
             "llm",
             "compose",
+            "compose_limited",
             "publish",
             "log",
             "api_root",
@@ -1942,6 +1943,7 @@ mod tests {
             "query",
             "query",
             "query_all",
+            "query_select",
             "remove",
             "remove_at",
             "remove_bytes",
@@ -1960,6 +1962,8 @@ mod tests {
             "shape_at",
             "subject",
             "subject_kind",
+            "update_at",
+            "update_at_if",
         ]
         .iter()
         .chain(EXTERNALS.iter())
@@ -1986,6 +1990,7 @@ mod tests {
             ("claim", "on(CALLER_INSTANCE)"),
             ("complete", "on(LLM_INSTANCE)"),
             ("compose", "bare"),
+            ("compose_limited", "bare"),
             ("delete", "on(OBJ_INSTANCE)"),
             ("delete_at", "on(OBJ_INSTANCE)"),
             ("get", "on(OBJ_INSTANCE)"),
@@ -2003,6 +2008,7 @@ mod tests {
             ("query", "on(OBJ_INSTANCE)"),
             ("query", "on(REQUEST_INSTANCE)"),
             ("query_all", "on(REQUEST_INSTANCE)"),
+            ("query_select", "on(OBJ_INSTANCE)"),
             ("remove", "on(OBJ_INSTANCE)"),
             ("remove_at", "on(OBJ_INSTANCE)"),
             ("remove_bytes", "on(OBJ_INSTANCE)"),
@@ -2021,6 +2027,8 @@ mod tests {
             ("shape_at", "on(OBJ_INSTANCE)"),
             ("subject", "on(CALLER_INSTANCE)"),
             ("subject_kind", "on(CALLER_INSTANCE)"),
+            ("update_at", "on(OBJ_INSTANCE)"),
+            ("update_at_if", "on(OBJ_INSTANCE)"),
         ]
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -2042,10 +2050,14 @@ mod tests {
             "def method",
             "\ndef api_root",
             "def header",
+            "def compose_limited",
+            "def update_at(",
+            "def update_at_if",
+            "def query_select",
         ] {
             assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
         }
-        for g in ["import api_root", "request", "response"] {
+        for g in ["import api_root", "compose_limited", "request", "response"] {
             assert!(BUILTINS.contains(g), "__builtins__.pyi lacks the global {g}");
         }
     }
@@ -2155,6 +2167,7 @@ mod tests {
         "log",
         "api_root",
         "compose",
+        "compose_limited",
         "publish",
         "request",
         "response",
@@ -2412,6 +2425,177 @@ mod tests {
         }
     }
 
+    /// `compose_limited`, `obj.update_at`, `obj.update_at_if` and `obj.query_select` hand each argument,
+    /// positional, by keyword or mixed, to its own import parameter.
+    #[test]
+    fn limited_compose_update_and_select_calls_map_their_arguments() {
+        let limited = |args: [&str; 4]| call("compose::invoke_limited", &args);
+        let update = |args: [&str; 3]| call("object::update_at", &args);
+        let update_if = |args: [&str; 5]| call("object::update_at_if", &args);
+        let select = |args: [&str; 7]| call("object::query_select", &args);
+        let cases: Vec<(&str, &str, Call)> = vec![
+            ("limited_verb_only", "compose_limited('v')", limited(["v", "", "<none>", "<none>"])),
+            ("limited_positional", "compose_limited('v', 'i', 5, 7)", limited(["v", "i", "5", "7"])),
+            ("limited_kwargs", "compose_limited(wall_ms=7, fuel=5, input='i', verb='v')", limited(["v", "i", "5", "7"])),
+            ("limited_mixed", "compose_limited('v', 'i', wall_ms=7)", limited(["v", "i", "<none>", "7"])),
+            ("limited_fuel_only", "compose_limited('v', fuel=5)", limited(["v", "", "5", "<none>"])),
+            ("limited_none_limits", "compose_limited('v', 'i', None, None)", limited(["v", "i", "<none>", "<none>"])),
+            ("limited_zero", "compose_limited('v', fuel=0, wall_ms=0)", limited(["v", "", "0", "0"])),
+            (
+                "limited_maxima",
+                "compose_limited('v', fuel=2**64-1, wall_ms=2**32-1)",
+                limited(["v", "", "18446744073709551615", "4294967295"]),
+            ),
+            ("update_positional", "obj.update_at('p', 'n', 'v')", update(["p", "n", "v"])),
+            ("update_kwargs", "obj.update_at(value={'a': 1}, name='n', path='p')", update(["p", "n", "json:{\"a\":1}"])),
+            ("update_mixed", "obj.update_at('p', 'n', value=5)", update(["p", "n", "json:5"])),
+            ("if_defaults", "obj.update_at_if('p', 'n', 'v')", update_if(["p", "n", "v", "<none>", "<none>"])),
+            ("if_positional", "obj.update_at_if('p', 'n', 'v', 'old', 'k')", update_if(["p", "n", "v", "old", "k"])),
+            (
+                "if_kwargs",
+                "obj.update_at_if(compare='k', expected=5, value='v', name='n', path='p')",
+                update_if(["p", "n", "v", "json:5", "k"]),
+            ),
+            ("if_mixed", "obj.update_at_if('p', 'n', 'v', compare='k')", update_if(["p", "n", "v", "<none>", "k"])),
+            ("if_none", "obj.update_at_if('p', 'n', 'v', None, None)", update_if(["p", "n", "v", "<none>", "<none>"])),
+            (
+                "select_defaults",
+                "obj.query_select('a/', ['x', 'y'])",
+                select(["a/", "<none>", "false", "<none>", "0", "<none>", r#"["x", "y"]"#]),
+            ),
+            ("select_empty", "obj.query_select('', [])", select(["", "<none>", "false", "<none>", "0", "<none>", "[]"])),
+            (
+                "select_positional",
+                "obj.query_select('a/', ['x'], 'n', True, {'key': 'k', 'value': 'v'}, 3, {'order_value': 'o', 'path': 'a/b'})",
+                select(["a/", "n", "true", "k=v", "3", "o|a/b", r#"["x"]"#]),
+            ),
+            (
+                "select_kwargs",
+                "obj.query_select(cursor={'order_value': 'o', 'path': 'a/b'}, limit=3, predicate={'key': 'k', 'value': 'v'}, descending=True, order_by='n', properties=['x'], prefix='a/')",
+                select(["a/", "n", "true", "k=v", "3", "o|a/b", r#"["x"]"#]),
+            ),
+            (
+                "select_mixed",
+                "obj.query_select('a/', ['x'], limit=2)",
+                select(["a/", "<none>", "false", "<none>", "2", "<none>", r#"["x"]"#]),
+            ),
+        ];
+        for (label, src, want) in cases {
+            assert_eq!(recorded(label, src), vec![want], "{label}");
+        }
+    }
+
+    /// A bad argument of the same four calls is a catchable `invalid-input` raised before any import.
+    #[test]
+    fn limited_compose_update_and_select_calls_refuse_bad_arguments() {
+        let cases: &[(&str, &str)] = &[
+            ("limited_no_args", "compose_limited()"),
+            ("limited_verb_none", "compose_limited(None)"),
+            ("limited_verb_int", "compose_limited(1)"),
+            ("limited_input_int", "compose_limited('v', 1)"),
+            ("limited_input_none", "compose_limited('v', None)"),
+            ("limited_fuel_negative", "compose_limited('v', fuel=-1)"),
+            ("limited_fuel_fraction", "compose_limited('v', fuel=1.5)"),
+            ("limited_fuel_nan", "compose_limited('v', fuel=float('nan'))"),
+            ("limited_fuel_str", "compose_limited('v', fuel='5')"),
+            ("limited_fuel_list", "compose_limited('v', fuel=[5])"),
+            ("limited_fuel_past_u64", "compose_limited('v', fuel=2**64)"),
+            ("limited_wall_negative", "compose_limited('v', wall_ms=-1)"),
+            ("limited_wall_fraction", "compose_limited('v', wall_ms=1.5)"),
+            ("limited_wall_str", "compose_limited('v', wall_ms='5')"),
+            ("limited_wall_past_u32", "compose_limited('v', wall_ms=2**32)"),
+            ("limited_wall_bad_beside_good_fuel", "compose_limited('v', 'i', 5, -1)"),
+            ("limited_five_positionals", "compose_limited('v', 'i', 1, 1, 1)"),
+            ("limited_unknown_kwarg", "compose_limited('v', wallMs=1)"),
+            ("limited_twice", "compose_limited('v', 'i', 5, fuel=5)"),
+            ("update_no_value", "obj.update_at('p', 'n')"),
+            ("update_value_none", "obj.update_at('p', 'n', None)"),
+            ("update_path_int", "obj.update_at(1, 'n', 'v')"),
+            ("update_name_none", "obj.update_at('p', None, 'v')"),
+            ("update_four", "obj.update_at('p', 'n', 'v', 'x')"),
+            ("update_unknown_kwarg", "obj.update_at('p', 'n', 'v', expected='x')"),
+            ("update_twice", "obj.update_at('p', 'n', 'v', path='q')"),
+            ("if_no_value", "obj.update_at_if('p', 'n')"),
+            ("if_value_none", "obj.update_at_if('p', 'n', None)"),
+            ("if_value_none_kwarg", "obj.update_at_if('p', 'n', value=None, expected='e')"),
+            ("if_expected_tuple", "obj.update_at_if('p', 'n', 'v', (1,))"),
+            ("if_path_int", "obj.update_at_if(1, 'n', 'v')"),
+            ("if_compare_int", "obj.update_at_if('p', 'n', 'v', 'e', 1)"),
+            ("if_six", "obj.update_at_if('p', 'n', 'v', 'e', 'k', 'x')"),
+            ("if_unknown_kwarg", "obj.update_at_if('p', 'n', 'v', bogus=1)"),
+            ("select_no_args", "obj.query_select()"),
+            ("select_no_properties", "obj.query_select('a/')"),
+            ("select_no_prefix", "obj.query_select(properties=['x'])"),
+            ("select_properties_none", "obj.query_select('a/', None)"),
+            ("select_properties_str", "obj.query_select('a/', 'x')"),
+            ("select_properties_int", "obj.query_select('a/', 1)"),
+            ("select_properties_dict", "obj.query_select('a/', {'x': 'y'})"),
+            ("select_properties_int_item", "obj.query_select('a/', ['x', 1])"),
+            ("select_properties_none_item", "obj.query_select('a/', [None])"),
+            ("select_prefix_int", "obj.query_select(5, ['x'])"),
+            ("select_order_by_int", "obj.query_select('a/', ['x'], order_by=7)"),
+            ("select_descending_int", "obj.query_select('a/', ['x'], descending=1)"),
+            ("select_predicate_str", "obj.query_select('a/', ['x'], predicate='k=v')"),
+            ("select_limit_negative", "obj.query_select('a/', ['x'], limit=-1)"),
+            ("select_cursor_int", "obj.query_select('a/', ['x'], cursor=5)"),
+            ("select_unknown_kwarg", "obj.query_select('a/', ['x'], orderBy='n')"),
+            ("select_eight", "obj.query_select('a/', ['x'], None, False, None, 1, None, 7)"),
+            ("select_twice", "obj.query_select('a/', ['x'], properties=['y'])"),
+        ];
+        for (label, src) in cases {
+            take_calls();
+            let caught = format!(
+                "def invoke(i):\n    try:\n        {src}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+            );
+            let out = run(caught.as_bytes(), b"").unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label}: {out}");
+            let uncaught = format!("def invoke(i):\n    {src}\n    return 'no-error'\n");
+            let e = run(uncaught.as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: an import was reached");
+        }
+    }
+
+    /// The host's error code reaches the script unchanged.
+    #[test]
+    fn limited_compose_and_update_calls_pass_the_host_error_code_through() {
+        use super::test_host::set_error;
+        let calls = [
+            ("compose::invoke_limited", "compose_limited('v', fuel=1)"),
+            ("object::update_at", "obj.update_at('p', 'n', 'v')"),
+            ("object::update_at_if", "obj.update_at_if('p', 'n', 'v', 'e')"),
+        ];
+        for code in ["not-found", "precondition-failed", "call-limit", "unsupported-feature"] {
+            set_error(code, "double says no");
+            for (func, src) in calls {
+                take_calls();
+                let uncaught = format!("def invoke(i):\n    {src}\n    return 'no-error'\n");
+                let e = run(uncaught.as_bytes(), b"").expect_err(src);
+                assert_eq!(e.code, code, "{src}: {e:?}");
+                let reached: Vec<&str> = take_calls().iter().map(|c| c.func).collect();
+                assert_eq!(reached, [func], "{src}");
+                let caught = format!(
+                    "def invoke(i):\n    try:\n        {src}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+                );
+                let out = String::from_utf8(run(caught.as_bytes(), b"").unwrap()).unwrap();
+                assert!(out.starts_with("caught:") && out.contains(code), "{src}: {out}");
+            }
+        }
+    }
+
+    /// `obj.query_select` returns the page shape of `obj.query`.
+    #[test]
+    fn query_select_returns_the_page_shape_of_query() {
+        super::test_host::set_row("a/1", "x", "val");
+        let out = run(
+            b"def invoke(i):\n    p = obj.query_select('a/', ['x'])\n    r = p.objects[0]\n    return [r.path, r.properties['x'], r.order_value, p.cursor.path, p.cursor.order_value]\n",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"["a/1","val","a/1","a/1","a/1"]"#);
+    }
+
     /// Host double canned values/errors and typed `json` property-value parsing/round-trip (#859).
     #[test]
     fn host_double_and_json_property_values() {
@@ -2527,6 +2711,10 @@ mod tests {
             ("caller_set", "caller.set('k', 'v')"),
             ("caller_set_at", "caller.set_at('p', 'n', 'v')"),
             ("caller_set_at_if", "caller.set_at_if('p', 'n', 'v')"),
+            ("caller_update_at", "caller.update_at('p', 'n', 'v')"),
+            ("caller_update_at_if", "caller.update_at_if('p', 'n', 'v')"),
+            ("llm_query_select", "llm.query_select('p', [])"),
+            ("obj_compose_limited", "obj.compose_limited('v')"),
             ("caller_get_bytes", "caller.get_bytes()"),
             ("caller_shape", "caller.shape()"),
             ("caller_path", "caller.path()"),
