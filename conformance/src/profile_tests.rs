@@ -736,9 +736,11 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJQUERY-ORDER-02",
     "OPT/OBJQUERY-PREFIX-01",
     "OPT/OBJQUERY-PREFIX-02",
+    "OPT/OBJQUERY-SELECT-01",
     "OPT/OBJREMOVE-01",
     "OPT/OBJREMOVEBYTES-01",
     "OPT/OBJSHAPE-COMMITTED-01",
+    "OPT/OBJUPDATE-01",
     "OPT/OBJWRITE-RESERVED-NAME",
     "OPT/OPENAPI-01",
     "OPT/OPS-LIST-01",
@@ -1324,7 +1326,7 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
 }
 
 /// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
-const HTTPV_GATED_OPS: [(&str, &str); 7] = [
+const HTTPV_GATED_OPS: [(&str, &str); 9] = [
     ("query", "verb-http-query"),
     ("query-all", "verb-http-query"),
     ("publish", "event-subscriptions"),
@@ -1332,6 +1334,8 @@ const HTTPV_GATED_OPS: [(&str, &str); 7] = [
     ("set-at-if", "object-cas"),
     ("remove", "object-remove"),
     ("remove-at", "object-remove"),
+    ("update-at", "object-update"),
+    ("update-at-if", "object-update"),
 ];
 
 /// The sites in `section` (the HTTP verbs checks) that send a gated op without keeping the `verb-http-handler` gate

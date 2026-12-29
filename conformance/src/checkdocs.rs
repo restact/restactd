@@ -644,9 +644,11 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJQUERY-ORDER-02" Objects "Object Data Access";
     "OPT/OBJQUERY-PREFIX-01" Objects "Object Data Access";
     "OPT/OBJQUERY-PREFIX-02" Objects "Object Data Access";
+    "OPT/OBJQUERY-SELECT-01" Objects "Object Data Access";
     "OPT/OBJREMOVE-01" Objects "Object Data Access";
     "OPT/OBJREMOVEBYTES-01" Objects "Object Data Access";
     "OPT/OBJSHAPE-COMMITTED-01" Objects "Object Data Access";
+    "OPT/OBJUPDATE-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";
     "OPT/OPS-LIST-01" Restactd "operations-listing";

@@ -297,6 +297,88 @@ query_matrix() {
   qbody "[$p] no grant: and no cursor" '"cursor":null' q:nogrant '{"prefix":"t/rows/","cursor":{"order_value":"garbage","path":"x"}}'
 }
 
+# obj.query_select() (verb-object-query-select): query's options and a list of names. Each page is held against
+# query's for the same options. QS passes every argument by position, QSK by keyword.
+QS="$QH"'
+def invoke(i):
+    o = json.loads(i)
+    return plain(obj.query_select(o.get("prefix"), o["properties"], o.get("order_by"), o.get("descending", False), o.get("predicate"), o.get("limit"), o.get("cursor")))'
+QSK="$QH"'
+def invoke(i):
+    o = json.loads(i)
+    return plain(obj.query_select(cursor=o.get("cursor"), limit=o.get("limit"), predicate=o.get("predicate"), descending=o.get("descending", False), order_by=o.get("order_by"), properties=o["properties"], prefix=o.get("prefix")))'
+QS_BAD='def t(f):
+    try:
+        f()
+        return "ok"
+    except Exception as e:
+        return "invalid-input" if "invalid-input" in str(e) else "other:" + str(e)[:60]
+def invoke(i):
+    return {
+        "no_properties": t(lambda: obj.query_select("sel/")),
+        "no_prefix": t(lambda: obj.query_select(properties=["name"])),
+        "none_properties": t(lambda: obj.query_select("sel/", None)),
+        "string_properties": t(lambda: obj.query_select("sel/", "name")),
+        "int_name": t(lambda: obj.query_select("sel/", ["name", 1])),
+        "too_many_names": t(lambda: obj.query_select("sel/", ["n" + str(n) for n in range(1025)])),
+        "unknown_kwarg": t(lambda: obj.query_select("sel/", [], orderBy="x")),
+        "too_many": t(lambda: obj.query_select("sel/", [], None, False, None, 1, None, 7)),
+        "twice": t(lambda: obj.query_select("sel/", [], properties=[])),
+    }'
+
+sel_page() { jq -cS '{objects, more: (.cursor != null)}'; }
+sel_keep() { jq -cS --argjson k "$1" '{objects: [.objects[] | .properties |= with_entries(select(.key as $n | $k | index($n)))], more: (.cursor != null)}'; }
+# sel_same DESC OPTIONS NAMES: both call forms of query_select are query with OPTIONS, cut down to NAMES.
+sel_same() {
+  local d="$1" opts="$2" names="$3" want got form
+  want="$(q q:one "$opts" | sel_keep "$names" 2>/dev/null)"
+  for form in qs:pos qs:kw; do
+    got="$(q "$form" "$(jq -c --argjson k "$names" '. + {properties: $k}' <<<"$opts")")"
+    if [ -n "$want" ] && [ "$(printf '%s' "$got" | sel_page 2>/dev/null)" = "$want" ]; then ok "$d ($form)"; else bad "$d ($form) — wanted '$want', got '$got'"; fi
+  done
+}
+select_matrix() {
+  local p="$1" i=0 row all got form cur qcur want k out
+  say "[$p] obj.query_select(): every option, by position and by keyword"
+  body "[$p] discovery advertises verb-object-query-select" '"verb-object-query-select"' "$B/.well-known/restact"
+  dep "[$p] deploy qs:pos" 'qs:pos' function "$QS"
+  dep "[$p] deploy qs:kw"  'qs:kw'  function "$QSK"
+  for row in 'c g' 'e h' 'a g' 'd g' 'b h'; do
+    i=$((i+1))
+    code "[$p] seed sel/$i" 201 -X PUT -H 'Content-Type: application/json' --data "{\"rk\":\"${row% *}\",\"grp\":\"${row#* }\",\"name\":\"n$i\",\"extra\":\"x$i\"}" "$B/act/sel/$i"
+  done
+  all='{"prefix":"sel/","limit":50}'
+  qbody "[$p] control: query carries every property" '"extra":"x1"' q:one "$all"
+  sel_same "[$p] query_select: prefix and one name" "$all" '["name"]'
+  sel_same "[$p] query_select: two names" "$all" '["name","extra"]'
+  sel_same "[$p] query_select: order_by a name not selected" '{"prefix":"sel/","order_by":"rk","limit":50}' '["name"]'
+  sel_same "[$p] query_select: descending" '{"prefix":"sel/","order_by":"rk","descending":true,"limit":50}' '["name"]'
+  sel_same "[$p] query_select: predicate on a name not selected" '{"prefix":"sel/","predicate":{"key":"grp","value":"g"},"limit":50}' '["name"]'
+  sel_same "[$p] query_select: limit" '{"prefix":"sel/","order_by":"rk","limit":2}' '["name"]'
+  sel_same "[$p] query_select: a name set nowhere is left out" "$all" '["name","nosuch"]'
+  sel_same "[$p] query_select: the empty list selects nothing" '{"prefix":"sel/","order_by":"rk","limit":50}' '[]'
+  for form in qs:pos qs:kw; do
+    got="$(q "$form" '{"prefix":"sel/","properties":["name"],"order_by":"rk","descending":true,"predicate":{"key":"grp","value":"g"},"limit":2}' | jq -r '[.objects[].path] | join(",")' 2>/dev/null)"
+    same "[$p] query_select: every option at once ($form)" "$got" 'sel/4,sel/1'
+    got="$(q "$form" '{"prefix":"sel/","properties":[],"limit":50}' | jq -c '[.objects[].properties] | unique' 2>/dev/null)"
+    same "[$p] query_select: each row of the empty list has no property ($form)" "$got" '[{}]'
+    cur="$(q "$form" '{"prefix":"sel/","properties":["name"],"order_by":"rk","limit":2}' | jq -c .cursor 2>/dev/null)"
+    qcur="$(q q:one '{"prefix":"sel/","order_by":"rk","limit":2}' | jq -c .cursor 2>/dev/null)"
+    want="$(q q:one "{\"prefix\":\"sel/\",\"order_by\":\"rk\",\"limit\":2,\"cursor\":${qcur:-null}}" | sel_keep '["grp"]' 2>/dev/null)"
+    got="$(q "$form" "{\"prefix\":\"sel/\",\"properties\":[\"grp\"],\"order_by\":\"rk\",\"limit\":2,\"cursor\":${cur:-null}}")"
+    if [ -n "$want" ] && [ "$cur" != null ] && [ "$(printf '%s' "$got" | sel_page 2>/dev/null)" = "$want" ]; then
+      ok "[$p] query_select: the cursor continues, with another selection ($form)"
+    else
+      bad "[$p] query_select: the next page ($form) — wanted '$want', got '$got'"
+    fi
+  done
+  dep "[$p] deploy qs:bad" 'qs:bad' action "$QS_BAD"
+  out="$(curl -gs -X POST --data x "$B/act/qs:bad")"
+  for k in no_properties no_prefix none_properties string_properties int_name too_many_names unknown_kwarg too_many twice; do
+    case "$out" in *"\"$k\":\"invalid-input\""*) ok "[$p] query_select $k is invalid-input";; *) bad "[$p] query_select $k — got '$out'";; esac
+  done
+}
+
 cap_leg() {
   say "[cap] seed $((CAP + 5)) objects (the cap is $CAP)"
   seq -f 'big/%04g' 0 $((CAP + 4)) | xargs -P 8 -I{} curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data '{"v":"x"}' "$B/act/{}"
@@ -767,6 +849,7 @@ cas_matrix "inproc"
 validation_matrix "inproc"
 path_matrix "inproc"
 query_matrix "inproc"
+select_matrix "inproc"
 typed_matrix "inproc"
 absent_matrix "inproc"
 cap_leg
@@ -852,6 +935,7 @@ cas_matrix "isolation"
 validation_matrix "isolation"
 path_matrix "isolation"
 query_matrix "isolation"
+select_matrix "isolation"
 typed_matrix "isolation"
 absent_matrix "isolation"
 identity_matrix "isolation"

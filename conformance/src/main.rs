@@ -393,6 +393,8 @@ const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
     ("object-delete", "object-data-access"),
     ("object-set-subject", "object-data-access"),
     ("object-binary-write", "object-data-access"),
+    ("object-update", "object-data-access"),
+    ("verb-object-query-select", "verb-object-query"),
 ];
 
 fn read_tier_implications(features: &HashSet<String>) -> Result<(), String> {
@@ -5679,6 +5681,194 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // A verb that writes only to an object that exists (feature object-update). The data plane reads back every case,
+    // so an answer that lies about what was stored fails. update-at-if is refused where set-at-if is.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJUPDATE-01", "object-update") {
+        let buffered = serde_json::from_str::<serde_json::Value>(&disc.body)
+            .is_ok_and(|v| matches!(v["service"]["consistency"].as_str(), Some("atomic-invocation" | "transactional")));
+        r.run("OPT/OBJUPDATE-01", Optional("object-update"), |c| {
+            let base = format!("confupd{}", run_uid());
+            // An absent `expected` or `compare` member reaches the call as undefined, which means "not set".
+            let src = br#"function invoke(i){ var o=JSON.parse(i);
+                if (o.op==="at") obj.updateAt(o.path,o.name,o.value); else obj.updateAtIf(o.path,o.name,o.value,o.expected,o.compare);
+                return "ok"; }"#;
+            dp_deploy(c, &format!("{base}/%7Bid%7D:up"), src)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{base}/host"), j, Some(br#"{"h":"1"}"#))?)?;
+            let call = |mut args: serde_json::Value, path: &str| -> Result<Resp, String> {
+                args["path"] = serde_json::Value::String(format!("{base}/{path}"));
+                c.send("POST", &format!("/act/{base}/host:up"), &[], Some(args.to_string().as_bytes()))
+            };
+            let refused = |got: Resp, want: u16, code: &str| -> Result<(), String> {
+                status(&got, want).and_then(|_| contains(&got.body, code))
+            };
+            let read = |path: &str| -> Result<serde_json::Value, String> {
+                let got = c.send("GET", &format!("/act/{base}/{path}"), &[], None)?;
+                status(&got, 200)?;
+                serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
+            };
+            let absent = |path: &str| -> Result<(), String> {
+                let got = c.send("GET", &format!("/act/{base}/{path}"), &[], None)?;
+                status(&got, 404).map_err(|e| format!("{path} must not have been created: {e}"))
+            };
+            stored(&c.send("PUT", &format!("/act/{base}/rec"), j, Some(br#"{"k":"old","owner":"ann"}"#))?)?;
+
+            status(&call(serde_json::json!({"op":"at","name":"k","value":"new"}), "rec")?, 200)?;
+            let v = read("rec")?;
+            if v["k"] != "new" || v["owner"] != "ann" {
+                return Err(format!("updateAt must write k and keep the rest: {v}"));
+            }
+            refused(call(serde_json::json!({"op":"at","name":"k","value":"x"}), "gone")?, 404, "not-found")?;
+            absent("gone")?;
+
+            let locked = br#"{"k":"old","$policy":{"read":["role:conf-nobody"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &format!("/act/{base}/hidden"), j, Some(locked))?)?;
+            let direct = c.send("GET", &format!("/act/{base}/hidden"), &[], None)?;
+            if direct.status == 200 {
+                return Err("control: the caller must not be able to read the locked object".to_string());
+            }
+            refused(call(serde_json::json!({"op":"at","name":"k","value":"x"}), "hidden")?, 404, "not-found")
+                .map_err(|e| format!("an object the caller may neither read nor write must look absent: {e}"))?;
+            let readable = br#"{"k":"old","$policy":{"read":["public"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &format!("/act/{base}/readonly"), j, Some(readable))?)?;
+            refused(call(serde_json::json!({"op":"at","name":"k","value":"x"}), "readonly")?, 403, "forbidden")?;
+            if read("readonly")?["k"] != "old" {
+                return Err("a refused updateAt must leave the value".to_string());
+            }
+
+            let matching = serde_json::json!({"op":"if","name":"k","value":"swapped","expected":"new"});
+            if buffered {
+                let got = call(matching, "rec")?;
+                if got.status == 200 {
+                    return Err("updateAtIf must be refused at this consistency level".to_string());
+                }
+                contains(&got.body, "unsupported-consistency")?;
+                return match read("rec")?["k"] == "new" {
+                    true => Ok(()),
+                    false => Err("a refused updateAtIf must write nothing".to_string()),
+                };
+            }
+            status(&call(matching.clone(), "rec")?, 200)?;
+            refused(call(matching, "rec")?, 412, "precondition-failed")?;
+            if read("rec")?["k"] != "swapped" {
+                return Err("updateAtIf must write on a match and only then".to_string());
+            }
+            let first = serde_json::json!({"op":"if","name":"added","value":"a1"});
+            status(&call(first.clone(), "rec")?, 200)?;
+            refused(call(first.clone(), "rec")?, 412, "precondition-failed")?;
+            if read("rec")?["added"] != "a1" {
+                return Err("updateAtIf with expected not set must set a new property once".to_string());
+            }
+            refused(call(first, "gone")?, 404, "not-found")?;
+            absent("gone")?;
+            refused(
+                call(serde_json::json!({"op":"if","name":"k","value":"x","expected":"bob","compare":"owner"}), "rec")?,
+                412,
+                "precondition-failed",
+            )?;
+            status(
+                &call(serde_json::json!({"op":"if","name":"k","value":"by-owner","expected":"ann","compare":"owner"}), "rec")?,
+                200,
+            )?;
+            let v = read("rec")?;
+            match v["k"] == "by-owner" && v["owner"] == "ann" {
+                true => Ok(()),
+                false => Err(format!("compare must name the property tested, not the one written: {v}")),
+            }
+        });
+    }
+
+    // `querySelect` is `query` with a list of property names (feature verb-object-query-select): each page is held
+    // against `query` with the same arguments, so only the carried properties may differ.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-SELECT-01", "verb-object-query-select") {
+        r.run("OPT/OBJQUERY-SELECT-01", Optional("verb-object-query-select"), |c| {
+            let base = format!("confqsel{}", run_uid());
+            let src = br#"function invoke(i){ var a=JSON.parse(i); return JSON.stringify(a.all ? obj.query(a) : obj.querySelect(a)); }"#;
+            deploy_replaced(&c.send(
+                "POST",
+                &format!("/act/modules?verb={base}tool:q&kind=function&exec=public&lang=text/javascript&wall_ms=30000"),
+                &[("content-type", "text/javascript")],
+                Some(src),
+            )?)?;
+            let j = &[("content-type", "application/json")];
+            for (id, rank, group) in [("1", "c", "g"), ("2", "a", "g"), ("3", "b", "g"), ("4", "d", "h")] {
+                let body = format!(r#"{{"name":"n{id}","rank":"{rank}","group":"{group}"}}"#);
+                stored(&c.send("PUT", &format!("/act/{base}/{id}"), j, Some(body.as_bytes()))?)?;
+            }
+            let ask = |args: &serde_json::Value| -> Result<Resp, String> {
+                c.send("GET", &qin(&format!("/act/{base}tool:q"), &args.to_string()), &[], None)
+            };
+            let page = |args: &serde_json::Value| -> Result<serde_json::Value, String> {
+                let got = ask(args)?;
+                status(&got, 200)?;
+                serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
+            };
+            // Path, order value and properties of each row.
+            type Row = (String, serde_json::Value, serde_json::Value);
+            let rows = |v: &serde_json::Value| -> Result<Vec<Row>, String> {
+                let a = v["objects"].as_array().ok_or_else(|| format!("`objects` must be an array: {v}"))?;
+                Ok(a.iter()
+                    .map(|o| {
+                        let path = o["path"].as_str().unwrap_or_default().to_string();
+                        (path, o["orderValue"].clone(), o["properties"].clone())
+                    })
+                    .collect())
+            };
+            let args = |extra: serde_json::Value| {
+                let mut a = serde_json::json!({"prefix": format!("{base}/"), "orderBy": "rank", "descending": true,
+                    "predicate": {"key": "group", "value": "g"}, "limit": 50});
+                for (k, v) in extra.as_object().into_iter().flatten() {
+                    a[k.as_str()] = v.clone();
+                }
+                a
+            };
+            let full = rows(&page(&args(serde_json::json!({"all": true})))?)?;
+            let order: Vec<&str> = full.iter().map(|r| r.0.rsplit('/').next().unwrap_or_default()).collect();
+            if order != ["1", "3", "2"] {
+                return Err(format!("control: query must filter on group and rank descending: {full:?}"));
+            }
+            let held = |got: &[Row], keep: &[&str]| -> Result<(), String> {
+                let want: Vec<Row> = full
+                    .iter()
+                    .map(|(path, value, props)| {
+                        let mut props = props.as_object().cloned().unwrap_or_default();
+                        props.retain(|k, _| keep.contains(&k.as_str()));
+                        (path.clone(), value.clone(), serde_json::Value::Object(props))
+                    })
+                    .collect();
+                match got == want.as_slice() {
+                    true => Ok(()),
+                    false => Err(format!("selecting {keep:?}: want {want:?}, got {got:?}")),
+                }
+            };
+            // The filter and the order name properties that are not selected, and one selected name is set nowhere.
+            for keep in [&["name"][..], &["name", "nosuch"], &["name", "group"], &[]] {
+                held(&rows(&page(&args(serde_json::json!({"properties": keep})))?)?, keep)?;
+            }
+            let none = ask(&args(serde_json::json!({})))?;
+            if none.status == 200 {
+                return Err(format!("querySelect without properties must fail: {}", truncate(&none.body)));
+            }
+            contains(&none.body, "invalid-input")?;
+
+            let first = page(&args(serde_json::json!({"properties": ["name"], "limit": 1})))?;
+            let got = rows(&first)?;
+            let want = (full[0].0.clone(), full[0].1.clone(), serde_json::json!({"name": "n1"}));
+            if got != [want] {
+                return Err(format!("a one-row page must hold the first row with its name only: {first}"));
+            }
+            if first["cursor"].is_null() {
+                return Err(format!("a one-row page of three must carry a cursor: {first}"));
+            }
+            let next = page(&args(serde_json::json!({"properties": ["rank"], "limit": 1, "cursor": first["cursor"]})))?;
+            let want = vec![(full[1].0.clone(), full[1].1.clone(), serde_json::json!({"rank": "b"}))];
+            match rows(&next)? == want {
+                true => Ok(()),
+                false => Err(format!("another selection must continue from the cursor: want {want:?}, got {next}")),
+            }
+        });
+    }
+
     // Verb-side delete (feature object-delete): a bound obj.delete and a cross-object obj.deleteAt, authored in the JS
     // tier. A bound delete is held until the verb returns, so a verb that deletes and then throws leaves the object.
     // The catching source reports a host refusal as "caught:<code>"; the plain one lets it surface as the HTTP answer.
@@ -7688,7 +7878,7 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 //
 // Every check deploys the `http-probe` fixture (`RESTACT_FIX_HTTP`) as an HTTP verb and drives it with a list
 // of ops (see examples/http-probe/src/ops.rs). The fixture holds no op that needs a token beyond the probe's own
-// imports (events, `object-cas`, `object-remove`, `object-binary-write`); a check that needs one first needs a second
+// imports (events, `object-cas`, `object-remove`, `object-binary-write`, `object-update`); a check that needs one first needs a second
 // fixture in the `RESTACT_FIX_*` table and a gate on that op's token. A function takes its ops as `?input=`, an action as the body.
 // The checks assert only what the draft fixes; a server's own choices (its ceiling, its redirect origins,
 // refusals the draft leaves open) are not asserted.
