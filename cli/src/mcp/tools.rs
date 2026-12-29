@@ -1965,6 +1965,8 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
                     | "application/sql"
                     | "application/graphql"
                     | "application/x-ndjson"
+                    | "application/ndjson"
+                    | "application/jsonl"
             )
     });
     let mime = declared.filter(|_| essence.is_some());
@@ -4205,6 +4207,8 @@ mod tests {
             "application/sql",
             "application/graphql",
             "application/x-ndjson",
+            "application/ndjson",
+            "application/jsonl",
         ] {
             let r = body_result(b"1", Some(ct), URI);
             assert!(r.content[0].as_text().is_some(), "{ct}: {r:?}");

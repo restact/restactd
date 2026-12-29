@@ -549,6 +549,8 @@ fn success_result(
                         | "application/sql"
                         | "application/graphql"
                         | "application/x-ndjson"
+                        | "application/ndjson"
+                        | "application/jsonl"
                 )
         }
     };
@@ -2158,6 +2160,8 @@ mod tests {
             Some("application/sql"),
             Some("application/graphql"),
             Some("application/x-ndjson"),
+            Some("application/ndjson"),
+            Some("application/jsonl"),
             Some("text/plain"),
             None,
         ] {
