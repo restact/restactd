@@ -1,5 +1,5 @@
 //! A running verb's own `get` reads the store again after each declaration change, and after three changes in a row
-//! refused `unavailable`: a native verb is told so, as for a store fault, and a script's call ends with it.
+//! it is refused `unavailable`: a native verb is told so, as for a store fault, and a script's call ends with it.
 
 use std::time::Duration;
 
