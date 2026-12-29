@@ -10,8 +10,8 @@
 //!   `401` on EVERY authentication path, unconditionally (not only while delegation is
 //!   live, unlike `client:`), because an absent `$owner` resolves to "anonymous" and
 //!   `Subject::Owner` would otherwise match it. Near-misses stay ordinary subjects.
-//! * #275 -- `secret_seal` must not record an owner on an existing ownerless
-//!   (legacy) mount slot (ADR-0111 D1: "No write records an owner on an existing
+//! * #275 -- a write of a secret's value must not record an owner on an existing
+//!   record without one (ADR-0111 D1: "No write records an owner on an existing
 //!   ownerless object").
 //!
 //! The `sp285_` tests need the JS runner (they deploy JS accessors) and skip

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::secret_lookup::{Refused, SecretParts, SecretRequest, SecretUse};
 use crate::store::{Attrs, AttrsExt, MemStore};
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, uniq};
+use crate::tests::grants_tests::{backends, backends_own_db, uniq};
 use crate::tests::secrets_rig::*;
 use crate::wasm_exec::secret_records::record_key;
 
@@ -254,8 +254,10 @@ async fn a_null_member_is_refused() {
 /// serves nobody after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reset_takes_the_values_with_the_records() {
-    for fails in [false, true] {
-        let r = rig();
+    // It wipes the store, so not the PostgreSQL database that other tests share.
+    let stores = backends_own_db().await;
+    for (b, fails) in stores.iter().flat_map(|b| [(b, false), (b, true)]) {
+        let r = rig_with(Opts { store: Some(b.store.clone()), ..Opts::default() }, |_| {});
         r.vault.fail("delete");
         stored(&r, NAME, "one").await;
         stored(&r, NAME, "two").await;
@@ -266,10 +268,13 @@ async fn a_reset_takes_the_values_with_the_records() {
             r.vault.heal();
         }
         r.exec.reset().expect("reset");
-        assert!(record(&r, NAME).is_empty(), "the record is gone");
+        assert!(record(&r, NAME).is_empty() && record(&r, "bob/key").is_empty(), "{}: a record is left", b.name);
+        assert_eq!(send(&r, get(NAME)).await.status, StatusCode::NOT_FOUND, "{}", b.name);
         assert_eq!(
             (r.vault.versions(NAME).len(), r.vault.versions("bob/key").len()),
-            if fails { (2, 1) } else { (0, 0) }
+            if fails { (2, 1) } else { (0, 0) },
+            "{}",
+            b.name
         );
         r.vault.heal();
         stored(&r, NAME, "four").await;

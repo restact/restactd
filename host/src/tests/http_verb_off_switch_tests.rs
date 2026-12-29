@@ -816,7 +816,7 @@ fn has_warning(lines: &[(String, String)], text: &str) -> bool {
     lines.iter().any(|(level, m)| level == "WARN" && m == text)
 }
 
-fn webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered() {
+fn webhook_verification_on_without_a_source_of_secrets_warns_that_it_is_not_offered() {
     let (cfg, lines) = logged(|| {
         config_from_values(&EnvValues {
             handlers: Some("1"),
@@ -867,14 +867,13 @@ fn a_default_ceiling_name_that_carries_identity_leaves_the_ceiling_with_the_exac
 /// The webhook switch's default is not an operator's setting, so nothing names it whatever the constant says.
 fn an_unset_webhook_switch_draws_no_warning_that_names_it() {
     for handlers in [None, Some("1")] {
-        for secrets_mount in [false, true] {
+        for secrets_in_service in [false, true] {
             let (_, lines) = logged(|| {
-                config_from_values(&EnvValues { handlers, secrets_in_service: secrets_mount, ..Default::default() })
-                    .expect("boots")
+                config_from_values(&EnvValues { handlers, secrets_in_service, ..Default::default() }).expect("boots")
             });
             assert!(
                 !lines.iter().any(|(_, m)| m.contains("RESTACT_WEBHOOK_VERIFICATION")),
-                "handlers={handlers:?} mount={secrets_mount}: {lines:?}"
+                "handlers={handlers:?} secrets={secrets_in_service}: {lines:?}"
             );
         }
     }
@@ -939,7 +938,7 @@ fn an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refu
 #[test]
 fn boot_warnings_and_inert_variables() {
     crate::tests::test_support::run_cases!(
-        webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered,
+        webhook_verification_on_without_a_source_of_secrets_warns_that_it_is_not_offered,
         a_default_ceiling_name_that_carries_identity_leaves_the_ceiling_with_the_exact_warning,
         an_unset_webhook_switch_draws_no_warning_that_names_it,
         an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refuses_boot_whatever_the_switch_says,
