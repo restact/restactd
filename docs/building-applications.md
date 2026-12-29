@@ -106,6 +106,7 @@ HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
     .register_route(method, path, handler)        // a custom non-/act HTTP route
     .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
+    .require_script_tier(ScriptTier::JavaScript)  // refuse to start without this script runner
     .register_site_check(scope, revision, hook)   // a rule on what leaves an address, see Site checks
     .register_site_prepare(route, revision, prepare)
 ```
@@ -192,6 +193,11 @@ With `cargo run` the executable is in `target/debug/`, so the same rule finds `t
 is no `share/restactd/` directory, the host looks under `examples/` in the working directory instead. To keep a runner
 anywhere else, set `RESTACT_JS_RUNNER_WASM` or `RESTACT_PY_RUNNER_WASM` to its full path. The value `off` turns that
 language off.
+
+**Require a language your program needs.** A runner that is missing or refused only turns its language off, and the
+server starts. If your program cannot work without it, call `.require_script_tier(ScriptTier::JavaScript)` or
+`.require_script_tier(ScriptTier::Python)`. The server then refuses to start when that runner does not load, and says why.
+`RESTACT_REQUIRE_SCRIPT_TIERS=js,python` does the same from the environment.
 
 **Pin the hashes.** The runners are trusted code: every script verb runs inside one. A build of your own has
 no runner hash built in, so it loads whatever file it finds. With `sha256sum` (`shasum -a 256` on macOS), take the

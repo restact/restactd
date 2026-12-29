@@ -24,6 +24,7 @@
 //!   python: off (RESTACT_PY_RUNNER_WASM=off)             javascript: off (no runner at <path>)
 
 use crate::bound_port;
+use crate::drained;
 use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::shared_compile_cache;
@@ -147,6 +148,7 @@ const SCRUBBED: &[&str] = &[
     "RESTACT_PY_RUNNER_WASM",
     "RESTACT_JS_RUNNER_SHA",
     "RESTACT_PY_RUNNER_SHA",
+    "RESTACT_REQUIRE_SCRIPT_TIERS",
     "RESTACT_SEED_DIRS",
     "RESTACT_DATA_DIR",
     "RESTACT_DATABASE_URL",
@@ -900,6 +902,218 @@ fn audit_installed_mode_never_takes_seeds_from_the_cwd() {
     let checkout = Prefix::new(false, None, None);
     let (code, out, err) = run_once(&checkout.exe(), cwd.path(), &["audit", "ancestry"], &env);
     assert_eq!(code, 3, "checkout mode seeds and recognises nothing from the cwd\n{out}\n{err}");
+}
+
+// ---- RESTACT_REQUIRE_SCRIPT_TIERS ----------------------------------------------------------------
+
+/// The one `fatal:` line of a boot that must end with exit status 1 before the server listens.
+fn refused(exe: &Path, cwd: &Path, env: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(cwd)
+        .env("RESTACT_BIND", "127.0.0.1:0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for k in SCRUBBED {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let _warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("wait for restactd") {
+            break Some(st);
+        }
+        if text(&out).contains("REST:ACT host on http://") || Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    drained::finish(&mut out_reader, &out, "stdout");
+    drained::finish(&mut err_reader, &err, "stderr");
+    let (o, e) = (text(&out), text(&err));
+    let st = status.unwrap_or_else(|| panic!("the host did not refuse to start; stdout:\n{o}\nstderr:\n{e}"));
+    assert_eq!(st.code(), Some(1), "stderr:\n{e}");
+    let fatal: Vec<&str> = e.lines().filter_map(|l| l.split_once("fatal: ").map(|(_, m)| m)).collect();
+    assert_eq!(fatal.len(), 1, "one fatal line; stderr:\n{e}");
+    fatal[0].to_string()
+}
+
+fn requires(tier: &str, name: &str, reason: &str) -> String {
+    format!(
+        "RESTACT_REQUIRE_SCRIPT_TIERS requires {tier}, but the {name} runner did not register: {reason}; refusing to start"
+    )
+}
+
+fn a_required_tier_without_a_runner_file_refuses_the_boot_in_both_layouts() {
+    let cwd = new_cwd();
+    let installed = Prefix::new(true, None, None);
+    for (tier, name, file) in [("js", "JavaScript", "js_runner.wasm"), ("python", "Python", "py_runner.wasm")] {
+        let path = installed.share().join("runners").join(file);
+        assert_eq!(
+            refused(&installed.exe(), cwd.path(), &[("RESTACT_REQUIRE_SCRIPT_TIERS", tier)]),
+            requires(tier, name, &format!("no runner at {}", path.display()))
+        );
+    }
+    let checkout = Prefix::new(false, None, None);
+    let line = refused(&checkout.exe(), cwd.path(), &[("RESTACT_REQUIRE_SCRIPT_TIERS", "js")]);
+    assert!(
+        line.starts_with(
+            "RESTACT_REQUIRE_SCRIPT_TIERS requires js, but the JavaScript runner did not register: no runner at "
+        ) && line.contains("js_runner.wasm"),
+        "{line}"
+    );
+}
+
+fn a_required_tier_that_is_turned_off_refuses_the_boot() {
+    let (prefix, cwd) = (Prefix::new(true, None, None), new_cwd());
+    for (tier, var) in [("js", "RESTACT_JS_RUNNER_WASM"), ("python", "RESTACT_PY_RUNNER_WASM")] {
+        assert_eq!(
+            refused(&prefix.exe(), cwd.path(), &[("RESTACT_REQUIRE_SCRIPT_TIERS", tier), (var, " Off ")]),
+            format!(
+                "RESTACT_REQUIRE_SCRIPT_TIERS requires {tier}, but {var}=off turns that tier off; refusing to start"
+            )
+        );
+    }
+}
+
+fn a_required_tier_whose_named_file_cannot_register_refuses_the_boot_with_the_reason() {
+    let (prefix, cwd) = (Prefix::new(true, None, None), new_cwd());
+    let missing = cwd.path().join("missing.wasm");
+    let line = refused(
+        &prefix.exe(),
+        cwd.path(),
+        &[("RESTACT_REQUIRE_SCRIPT_TIERS", "js"), ("RESTACT_JS_RUNNER_WASM", missing.to_str().unwrap())],
+    );
+    assert!(line.contains(&format!("did not register: cannot read {}: ", missing.display())), "{line}");
+
+    let junk = cwd.path().canonicalize().unwrap().join("junk.wasm");
+    std::fs::write(&junk, b"not a component").unwrap();
+    let env = [("RESTACT_REQUIRE_SCRIPT_TIERS", "js"), ("RESTACT_JS_RUNNER_WASM", junk.to_str().unwrap())];
+    let line = refused(&prefix.exe(), cwd.path(), &env);
+    let start = format!(
+        "RESTACT_REQUIRE_SCRIPT_TIERS requires js, but the JavaScript runner did not register: {}: ",
+        junk.display()
+    );
+    assert!(line.starts_with(&start) && line.len() > start.len() + "; refusing to start".len(), "{line}");
+
+    let pin = "0".repeat(64);
+    assert_eq!(
+        refused(&prefix.exe(), cwd.path(), &[env[0], env[1], ("RESTACT_JS_RUNNER_SHA", &pin)]),
+        requires(
+            "js",
+            "JavaScript",
+            &format!(
+                "sha256 of {} is {} but RESTACT_JS_RUNNER_SHA pins {pin}",
+                junk.display(),
+                sha256_bytes(b"not a component")
+            )
+        )
+    );
+}
+
+fn a_malformed_tier_list_refuses_the_boot() {
+    let (prefix, cwd) = (Prefix::new(true, None, None), new_cwd());
+    for value in ["js,ruby", "JS", "javascript", "js,", ","] {
+        assert_eq!(
+            refused(&prefix.exe(), cwd.path(), &[("RESTACT_REQUIRE_SCRIPT_TIERS", value)]),
+            format!(
+                "RESTACT_REQUIRE_SCRIPT_TIERS='{value}' is not a comma-separated list of js and python; refusing to start"
+            )
+        );
+    }
+}
+
+fn an_empty_tier_list_requires_nothing() {
+    let (prefix, cwd) = (Prefix::new(true, None, None), new_cwd());
+    let host = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_REQUIRE_SCRIPT_TIERS", " ")]);
+    assert!(host.line("javascript:").starts_with("javascript: off (no runner at "), "{}", host.stdout_text());
+}
+
+fn a_refused_tier_leaves_the_store_unseeded() {
+    let (prefix, cwd) = (Prefix::new(true, None, None), new_cwd());
+    let seeds = cwd.path().join("seeds");
+    std::fs::create_dir_all(&seeds).unwrap();
+    let manifest = br#"{"restact_seed":1,"entries":[{"object":"seeded/note","members":{"n":1}}]}"#;
+    std::fs::write(seeds.join("restact-seed.json"), manifest).unwrap();
+    let data = private_tempdir::private_tempdir();
+    let data_s = data.path().to_str().unwrap();
+    let env = [("RESTACT_SEED_DIRS", seeds.to_str().unwrap()), ("RESTACT_DATA_DIR", data_s)];
+    refused(&prefix.exe(), cwd.path(), &[env[0], env[1], ("RESTACT_REQUIRE_SCRIPT_TIERS", "js")]);
+    {
+        let host = Host::start(&prefix.exe(), cwd.path(), &[env[1]]);
+        assert_eq!(host.get("/act/seeded/note").0, 404);
+    }
+    let host = Host::start(&prefix.exe(), cwd.path(), &env);
+    assert_eq!(host.get("/act/seeded/note").0, 200, "the control: the same seeds apply when nothing is required");
+}
+
+fn required_tiers_that_register_boot() {
+    let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
+    let py = require_runner!(py_runner_path, "RESTACT_REQUIRE_PY", "Python");
+    let (prefix, cwd) = (Prefix::new(true, Some(&js), Some(&py)), new_cwd());
+    let host = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_REQUIRE_SCRIPT_TIERS", " js , python ,js")]);
+    let languages = host.languages();
+    assert!(languages.iter().any(|l| l == JS) && languages.iter().any(|l| l == PY), "{languages:?}");
+}
+
+fn a_stored_runner_does_not_satisfy_a_required_tier() {
+    let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
+    let (prefix, cwd) = (Prefix::new(false, None, None), new_cwd());
+    let data = private_tempdir::private_tempdir();
+    let data_s = data.path().to_str().unwrap();
+    {
+        let host = Host::start(
+            &prefix.exe(),
+            cwd.path(),
+            &[("RESTACT_DATA_DIR", data_s), ("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())],
+        );
+        assert_eq!(host.deploy_source("keep:js", "action", JS, JS_VERB), 201);
+    }
+    let line =
+        refused(&prefix.exe(), cwd.path(), &[("RESTACT_DATA_DIR", data_s), ("RESTACT_REQUIRE_SCRIPT_TIERS", "js")]);
+    assert!(line.contains("the JavaScript runner did not register: no runner at "), "{line}");
+}
+
+fn a_required_tier_that_a_reset_cannot_register_leaves_the_host_serving() {
+    let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
+    let (prefix, cwd) = (Prefix::new(true, Some(&js), None), new_cwd());
+    let env = [("RESTACT_REQUIRE_SCRIPT_TIERS", "js"), ("RESTACT_ADMIN_RESET", "public")];
+    let host = Host::start(&prefix.exe(), cwd.path(), &env);
+    std::fs::remove_file(prefix.share().join("runners/js_runner.wasm")).unwrap();
+    assert_eq!(host.post("/admin/reset", "").0, 200, "stderr:\n{}", host.stderr_text());
+    assert_eq!(host.get("/healthz").0, 200);
+    assert_eq!(host.get("/readyz").0, 200);
+}
+
+#[test]
+fn install_layout_boot_batch_07() {
+    batch!(
+        a_required_tier_without_a_runner_file_refuses_the_boot_in_both_layouts,
+        a_required_tier_that_is_turned_off_refuses_the_boot,
+        a_required_tier_whose_named_file_cannot_register_refuses_the_boot_with_the_reason,
+        a_malformed_tier_list_refuses_the_boot,
+        an_empty_tier_list_requires_nothing,
+    );
+}
+
+#[test]
+fn install_layout_boot_batch_08() {
+    batch!(
+        a_refused_tier_leaves_the_store_unseeded,
+        required_tiers_that_register_boot,
+        a_stored_runner_does_not_satisfy_a_required_tier,
+        a_required_tier_that_a_reset_cannot_register_leaves_the_host_serving,
+    );
 }
 
 #[test]

@@ -9712,6 +9712,7 @@ mod tests {
         "RESTACT_QUOTA_WINDOW_SECS",
         "RESTACT_REGISTRATION_ALLOW",
         "RESTACT_REQUEST_TIMEOUT_MS",
+        "RESTACT_REQUIRE_SCRIPT_TIERS",
         "RESTACT_RESERVED_SUBJECT_PREFIXES",
         "RESTACT_SCHEDULE_MIN_INTERVAL_SECS",
         // The secrets backend's location, mount and credential: the parent hands a worker the resolved mount

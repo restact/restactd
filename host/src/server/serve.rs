@@ -50,6 +50,15 @@ pub(crate) async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }
+    let required_tiers = match env_set(bootstrap::REQUIRE_SCRIPT_TIERS)
+        .and_then(|raw| bootstrap::RequiredTiers::parse(raw.as_deref(), &builder.required_script_tiers))
+    {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     // ADR-0117 D1/D2: the Host allowlist and the non-loopback bind interlock. Early
     // (before bootstrap and the runner compile) so a misconfigured host fails fast;
     // parent-only, like every fatal check here (a worker returns through `run_worker`
@@ -989,10 +998,9 @@ pub(crate) async fn serve(
         }
     }
 
-    // Startup wiring (the JS/Python runners, then the `RESTACT_SEED_DIRS` seeds): the
-    // whole sequence lives in `bootstrap_all` so the operator clean-reset
-    // (ADR-0047) re-runs exactly what startup ran.
-    if let Err(e) = bootstrap_all(&state, bootstrap::CompileTurn::Boot) {
+    // Startup wiring (the JS/Python runners, then the `RESTACT_SEED_DIRS` seeds). The operator clean-reset
+    // (ADR-0047) runs the same two steps, without the check on required tiers.
+    if let Err(e) = bootstrap_all(&state, &required_tiers) {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }
