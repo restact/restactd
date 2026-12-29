@@ -1880,7 +1880,13 @@ chain, else permissive. A declared half never consults the OpenAPI chain, even w
 MCP schema.
 
 - **Input.** A root whose `type` is exactly `"object"` is the tool's `inputSchema` verbatim (plus
-  the `__path` merge on a templated route). Anything else (`true`/`false`, another type, a `type`
+  the `__path` merge on a templated route and `__query` on an HTTP verb). When one of those is added and
+  the root has a `$ref`, the members of its definition move to the root first (the code D4 uses), since a
+  definition with `additionalProperties: false` would refuse the bridge's argument. A reference that a copy
+  would change stays, with one stderr line: a constraint beside it, a cycle, a reference to the root anywhere
+  in the schema, one that leads outside `$defs`, a definition that is not an object schema, or one that holds an identifier
+  such as `$id`, in data too. The tool then never
+  accepts more than the verb declares, and a closed definition still refuses the argument. Anything else (`true`/`false`, another type, a `type`
   array, no `type`) is wrapped as `{"type":"object","properties":{"input":S'},"required":["input"],
   "additionalProperties":false}`, because MCP tool arguments are always an object. `S'` is `S` with
   every `$ref` of the form `#...` prefixed by `/properties/input`. The host's profile (no `$id`, no
@@ -1943,8 +1949,8 @@ tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `reso
   one text block holding the body exactly as received plus `structuredContent` (the parsed value): any value for a
   2026-07-28 client, an object only for an older one (D29). A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
   disagree.
-- Text (`text/*`, XML, JavaScript, form-urlencoded) that is UTF-8: one text block, body unchanged, no
-  `structuredContent`.
+- Text (`text/*`, XML, YAML, TOML, SQL, GraphQL, newline-delimited JSON, JavaScript, form-urlencoded) that is
+  UTF-8: one text block, body unchanged, no `structuredContent`.
 - Everything else, and non-UTF-8 text: base64 of the exact bytes as an `image` block (`image/*`), an `audio`
   block (`audio/*`), or an embedded `resource` blob carrying the Content-Type verbatim and the request's URL.
 - An absent or `application/octet-stream` type is never JSON, even when the body parses: UTF-8 is text, and anything

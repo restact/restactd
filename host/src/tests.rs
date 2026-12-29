@@ -92,6 +92,12 @@ pub(crate) mod oidc_refresh_tests;
 pub(crate) mod page_store_tests;
 #[cfg(test)]
 pub(crate) mod page_token_tests;
+/// What a load that names its members builds, on every store.
+#[cfg(test)]
+mod partial_load_tests;
+/// Listings, `shape` and queries over loads that name their members.
+#[cfg(test)]
+mod partial_read_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
@@ -122,6 +128,8 @@ pub(crate) mod response_budget_socket_tests;
 pub(crate) mod response_budget_tests;
 #[cfg(test)]
 mod runner_compile_limit_tests;
+#[cfg(test)]
+mod shared_records_tests;
 #[cfg(test)]
 pub(crate) mod store_checkpoint_tests;
 #[cfg(test)]

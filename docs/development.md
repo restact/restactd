@@ -379,7 +379,8 @@ lowering one is a hand edit that shows in review. The counting lexer is `scripts
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
 suite's log is replayed in a collapsible group, cut to its first 200 and last 2,000 lines with a marker naming the
 elided count. The whole log stays in the lane directory, and goes in the `suite-lanes` artifact when the step fails.
-A failure adds an error annotation with its last `FAIL` lines. The step summary lists wall time per suite, with CPU
+A failure adds an error annotation with its last `FAIL` lines. In CI, a failed suite's log also has the backtrace of any `bash`
+that crashed up to then, in that suite, an earlier one or another lane (`scripts/ci/shell-core-trace.sh`). The step summary lists wall time per suite, with CPU
 steal time from `/proc/stat`, the contention figure a hosted VM offers. A `FAIL` line mentioning 408 or 504 adds a warning, a likely sign that the host was starved of CPU. A failed or timed-out suite's line also carries
 the runner's memory counters at that moment (the cgroup's `memory.max`, `memory.peak`, `oom` and `oom_kill`, and
 the node's pressure when readable), so a host the kernel killed shows as a rise in `oom_kill`; the job's start and

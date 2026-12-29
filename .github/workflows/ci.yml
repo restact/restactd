@@ -768,6 +768,18 @@ jobs:
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required
         run: bash scripts/build-py-runner.sh
+      # A shell that crashes in a suite leaves a core here, and lanes.sh prints its backtrace. The cores are never uploaded.
+      # The directory is handed on only when a crashed test shell really leaves a core in it.
+      - name: keep the core of a crashed shell for its backtrace
+        continue-on-error: true
+        run: |
+          cores="$RUNNER_TEMP/cores"
+          mkdir -p "$cores"
+          sudo sysctl -q -w "kernel.core_pattern=$cores/core.%E.%p"
+          { ( ulimit -S -c 65536; bash -c 'kill -SEGV $$' ) || true; } 2>/dev/null
+          ls "$cores"/core.*'!bash.'* >/dev/null
+          rm -f "$cores"/core.*
+          echo "RESTACT_CORE_DIR=$cores" >> "$GITHUB_ENV"
       # RESTACT_LANES=1 (the default) runs the suites serially in MANIFEST order (warmup, then lanes
       # A, B, C), streaming each suite's output live; 3 runs three concurrent lanes after a serial warm-up,
       # logs replayed at the end (restact#872). The repository variable RESTACT_CI_LANES is the switch
@@ -993,6 +1005,7 @@ jobs:
         # `pg::identity_key_tests` is the identity key and mode records, each test on its own scratch database. Run beside the `pg_fr_` cells it also covers the tests' connection budget (restactd#1644).
         # `path_depth_tests` runs the new-object depth limit's native-verb and data-plane cells on PostgreSQL too.
         # `page_store_tests`, `page_key_tests`, `page_limit_tests`, `page_end_tests` and `long_key_tests` run the paging cells (ADR-0071) on PostgreSQL too.
+        # `partial_load_tests` and `partial_read_tests` check that a load that names its members gives the answers of a whole one, whom a left-out value names included.
         # `hidden_size_cap_tests` runs the hidden object's size-cap cells on PostgreSQL too.
         # `a_failed_reset_cannot_succeeds` and `d7_embedder_custom_reset` run a reset that succeeds, each on a database of its own.
         # `below_slot` runs the refusal of writes below a secrets mount path on PostgreSQL too (restactd#2531).
@@ -1003,7 +1016,7 @@ jobs:
         # Until it is, only the nightly `postgres-lib` job runs it with a database.
         # The block scalar is for the colons.
         run: |
-          cargo test -p restactd --features postgres --lib -- pg:: pg_reset_ready_ accessor_advisory_ identity_key::pg_tests store_query_deadline_postgres a_postgres_reown_ w6_a_peer_delete grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests gap_669 nul_863_ nul_937_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests page_store_tests page_key_tests page_limit_tests page_end_tests long_key_tests hidden_size_cap_tests below_slot a_failed_reset_cannot_succeeds d7_embedder_custom_reset d7_admin_checkpoint_delegated_value_cases policy_list_tests member_list_tests foreign_policy_tests ownerless_policy_tests
+          cargo test -p restactd --features postgres --lib -- pg:: pg_reset_ready_ accessor_advisory_ identity_key::pg_tests store_query_deadline_postgres a_postgres_reown_ w6_a_peer_delete grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests gap_669 nul_863_ nul_937_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests page_store_tests page_key_tests page_limit_tests page_end_tests long_key_tests partial_load_tests partial_read_tests hidden_size_cap_tests below_slot a_failed_reset_cannot_succeeds d7_embedder_custom_reset d7_admin_checkpoint_delegated_value_cases policy_list_tests member_list_tests foreign_policy_tests ownerless_policy_tests
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:

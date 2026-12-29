@@ -219,7 +219,7 @@ impl VerbKind {
     }
 
     /// The lower-case token used on the wire and in persisted records.
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             VerbKind::Function => "function",
             VerbKind::Action => "action",

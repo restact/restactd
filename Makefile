@@ -892,6 +892,10 @@ plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end agains
 	./scripts/plugins-e2e.sh
 
 ##@ Docs
+.PHONY: metrics-list
+metrics-list: ## Rewrite docs/operate/metrics.json and the metrics table in docs/operate/observability.md from the code
+	cargo test -p restactd --lib telemetry::instruments_tests::write_the_metric_list -- --ignored --exact
+
 .PHONY: adr-index-test
 adr-index-test: ## Test the ADR index/lint generator against fixtures (scripts/adr-index.py)
 	./scripts/test-adr-index.sh

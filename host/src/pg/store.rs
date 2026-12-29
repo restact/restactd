@@ -13,9 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::store::{
-    deadline_check, page_from_sorted, prefix_upper_bound, row_parsed_size, sha256_hex, sort_value, Cursor,
-    DeclaredName, DeploymentRecord, GrantActor, GrantRecord, PageKey, Probe, Query, QueryRow, RegistrationRecord,
-    Store, StoredDeclarations, UnknownKind, ORDER_KEY_PREFIX_BYTES,
+    deadline_check, loaded_row_size, nameable, page_from_sorted, prefix_upper_bound, sha256_hex, sort_value, Attrs,
+    Cursor, DeclaredName, DeploymentRecord, GrantActor, GrantRecord, LeftOut, PageKey, Probe, Query, QueryRow,
+    RegistrationRecord, Store, StoredDeclarations, UnknownKind, Want, ORDER_KEY_PREFIX_BYTES,
 };
 use futures_util::TryStreamExt;
 use sqlx::Row;
@@ -211,6 +211,31 @@ pub(crate) fn take_statement_sizes() -> Vec<usize> {
 /// the order is fixed, so no sort carries it.
 const LOAD_SQL: &str = "SELECT k.object_path, o.attrs FROM unnest($1::text[]) WITH ORDINALITY AS k(object_path, n) \
     JOIN LATERAL (SELECT attrs FROM object_attrs a WHERE a.object_path = k.object_path OFFSET 0) o ON true ORDER BY k.n";
+
+/// [`LOAD_SQL`] for a load that names its members. Of each record: the `$` members and those in `$2` as one
+/// object, and each other name with whether its value is the subject `$3` or a list holding it. `@>` is asked of
+/// strings and lists only, and never `?`, which matches object keys too. A record that is no object comes back
+/// as it is, to fail its decode. `#> '{}'` unpacks the stored record once; without it each use unpacks it again.
+const LOAD_ONLY_SQL: &str = "SELECT k.object_path, \
+    (CASE WHEN jsonb_typeof(o.attrs) = 'object' THEN r.kept ELSE o.attrs END)::text, r.left_out::text \
+    FROM unnest($1::text[]) WITH ORDINALITY AS k(object_path, n) \
+    JOIN LATERAL (SELECT attrs #> '{}' AS attrs FROM object_attrs a WHERE a.object_path = k.object_path OFFSET 0) o ON true \
+    CROSS JOIN LATERAL (SELECT \
+    COALESCE(jsonb_object_agg(m.key, m.value) FILTER (WHERE m.asked), '{}') AS kept, \
+    COALESCE(jsonb_object_agg(m.key, COALESCE(jsonb_typeof(m.value) IN ('string', 'array') \
+    AND m.value @> to_jsonb($3::text), false)) FILTER (WHERE NOT m.asked), '{}') AS left_out \
+    FROM (SELECT e.key, e.value, starts_with(e.key, '$') OR e.key = ANY($2::text[]) AS asked \
+    FROM jsonb_each(CASE WHEN jsonb_typeof(o.attrs) = 'object' THEN o.attrs ELSE '{}' END) e) m) r \
+    ORDER BY k.n";
+
+/// One row of [`LOAD_ONLY_SQL`], its kept members decoded once.
+fn reduced_row(row: &sqlx::postgres::PgRow) -> io::Result<(Attrs, LeftOut)> {
+    let kept: &str = row.try_get(1).map_err(to_io)?;
+    let attrs = serde_json::from_str(kept).map_err(|e| map_stored_row_err(e, "object"))?;
+    let left_out: &str = row.try_get(2).map_err(to_io)?;
+    let left_out = serde_json::from_str(left_out).map_err(|e| map_stored_row_err(e, "object"))?;
+    Ok((attrs, LeftOut(left_out)))
+}
 
 /// One row of the property-order key statement. A string past the bound comes as its prefix and digest.
 fn page_key(row: &sqlx::postgres::PgRow) -> io::Result<PageKey> {
@@ -1618,7 +1643,7 @@ impl Store for PgStore {
                     // ROUND 2 R2-m2: `map_stored_row_err` (kind "object"),
                     // never `map_deployment_row_err`.
                     serde_json::from_value(v)
-                        .map(|attrs| QueryRow { path, attrs })
+                        .map(|attrs: Attrs| QueryRow { path, attrs: attrs.into(), left_out: LeftOut::default() })
                         .map_err(|e| map_stored_row_err(e, "object"))
                 })
                 .collect::<io::Result<_>>()?;
@@ -1675,9 +1700,15 @@ impl Store for PgStore {
     fn load_rows(
         &self,
         paths: &[String],
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
+        // The names and subject of `Want::Only`, owned for the statements' futures.
+        let only = match want {
+            Want::All => None,
+            Want::Only { names, subject } => Some(Arc::new((names.clone(), nameable(subject).map(str::to_string)))),
+        };
         let asked: Vec<String> = paths.iter().filter(|p| !has_nul(p)).cloned().collect();
         let mut rows: Vec<QueryRow> = Vec::new();
         let mut held = 0usize;
@@ -1691,8 +1722,18 @@ impl Store for PgStore {
             STATEMENT_SIZES.with_borrow_mut(|s| s.push(ask.len()));
             let ask = ask.to_vec();
             let pool = self.backend.pool();
+            let only = only.clone();
             let (got, total, failed) = self.backend.block(async move {
-                let mut stream = sqlx::query(LOAD_SQL).bind(ask).fetch(&pool);
+                let (want, query) = match &only {
+                    None => (Want::All, sqlx::query(LOAD_SQL).bind(ask)),
+                    Some(o) => {
+                        let (names, subject) = (&o.0, o.1.as_deref());
+                        let bound: Vec<String> = names.iter().filter(|n| !has_nul(n)).cloned().collect();
+                        let query = sqlx::query(LOAD_ONLY_SQL).bind(ask).bind(bound).bind(subject.map(str::to_string));
+                        (Want::Only { names, subject }, query)
+                    }
+                };
+                let mut stream = query.fetch(&pool);
                 let (mut got, mut held, mut failed) = (Vec::new(), held, None);
                 // The statement is read to its end, so the connection goes back clean; a row past the
                 // limit is neither decoded nor kept.
@@ -1701,14 +1742,21 @@ impl Store for PgStore {
                         continue;
                     }
                     let path: String = row.try_get(0).map_err(to_io)?;
-                    let attrs = row
-                        .try_get(1)
-                        .map_err(to_io)
-                        .and_then(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object")));
-                    match attrs {
-                        Ok(attrs) => {
-                            held = held.saturating_add(row_parsed_size(&attrs));
-                            got.push(QueryRow { path, attrs });
+                    let record = match want {
+                        Want::All => row
+                            .try_get(1)
+                            .map_err(to_io)
+                            .and_then(|v| {
+                                serde_json::from_value::<Attrs>(v).map_err(|e| map_stored_row_err(e, "object"))
+                            })
+                            .map(|attrs| (attrs, LeftOut::default())),
+                        Want::Only { .. } => reduced_row(&row),
+                    };
+                    match record {
+                        Ok((attrs, left_out)) => {
+                            let loaded = QueryRow { path, attrs: attrs.into(), left_out };
+                            held = held.saturating_add(loaded_row_size(want, &loaded));
+                            got.push(loaded);
                         }
                         Err(e) => failed = Some((path, e)),
                     }
