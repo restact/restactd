@@ -38,7 +38,9 @@ mkroot() { # mkroot DIR: a pristine copy of the three world.wit files
   for f in $three; do mkdir -p "$1/$(dirname "$f")"; cp "$root/$f" "$1/$f"; done
 }
 mkroot "$tmp/froot"
-dg="$(printf '%064d' 7)" # any 64 hex digits
+# The digest of the frozen root's package, as notes.sh prints it.
+digest_of() { (cd "$1/wit" && for f in *.wit; do printf '%s  %s\n' "$(sha < "$f")" "$f"; done) | sha; }
+dg="$(digest_of "$tmp/froot")"
 goodadr() { printf '# ADR\n\nAdoption: `v0.1.0`.\nWIT digest: `%s`.\n' "$dg" > "$1"; }
 goodadr "$tmp/adr-good.md"
 printf '%s\n' "$ph" > "$tmp/lock"
@@ -135,6 +137,9 @@ fresh; cp "$tmp/fr.lock" "$tmp/lock.keep"; fr --freeze
 [ $rc -ne 0 ] && cmp -s "$tmp/fr.lock" "$tmp/lock.keep" && ok "--freeze over a real lock is refused and leaves it unchanged" || bad "re-freeze must be refused (rc=$rc): $out"
 fresh; printf '// edit\n' >> "$tmp/fr/wit/world.wit"; fr --freeze
 [ $rc -ne 0 ] && ok "re-freezing an edited world.wit is refused" || bad "re-freeze after edit must fail"
+fresh; printf '%s\n' "$ph" > "$tmp/fr.lock"; good="$dg"; dg="$(printf '%064d' 0)"; setadr '`v0.1.0`.'; dg="$good"; fr --freeze
+want "--freeze with a digest that is not the package's is refused, naming the digest" "WIT digest.*$good"
+[ "$(cat "$tmp/fr.lock")" = "$ph" ] && ok "that refusal leaves the placeholder" || bad "a digest mismatch must not write the lock"
 fresh; rm "$tmp/fr.lock"; fr --freeze
 [ $rc -ne 0 ] && [ ! -e "$tmp/fr.lock" ] && ok "--freeze with no lock is refused" || bad "--freeze with no lock must be refused: $out"
 fresh; printf '%s\n' "$ph" > "$tmp/fr.lock"; rm "$tmp/fr/host/wit/world.wit"; fr --freeze

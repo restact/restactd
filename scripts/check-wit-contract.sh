@@ -44,6 +44,11 @@ if [ "${1:-}" = "--freeze" ]; then
     echo "ERROR: --freeze refused: $lock is not the PENDING placeholder, so world.wit is already frozen (ADR-0116). Restore the lock from git; never re-freeze an edited world.wit."
     exit 1
   fi
+  pkg="$(cd "$froot/wit" && export LC_ALL=C && for f in *.wit; do printf '%s  %s\n' "$(sha256 "$f")" "$f"; done | sha256stdin)"
+  if ! grep -qxF "WIT digest: \`$pkg\`." "$adr"; then
+    echo "ERROR: --freeze refused: $adr must say \"WIT digest: \`$pkg\`.\" under its adoption line; the lock was not written."
+    exit 1
+  fi
   out=""
   for f in $frozen; do
     h="$(sha256 "$froot/$f" 2>/dev/null)" && [ -n "$h" ] || { echo "ERROR: --freeze refused: cannot hash $froot/$f; the lock was not written."; exit 1; }

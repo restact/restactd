@@ -16,9 +16,9 @@ WIT digest: <the digest at the v0.1.0 tag>.
 ## Context
 
 [ADR-0023](0023-object-data-capability.md) made `rest-act:plugin@0.1.0` frozen and additive growth
-the rule. A freeze protects compiled components that other people hold. Before the first public
-release, every component built against the package lives in this repository: the host bindings, the
-Rust SDK, the runner components, and the examples.
+the rule. A freeze protects compiled components that other people hold. When this was decided,
+every component built against the package lived in this repository: the host bindings, the Rust SDK,
+the runner components, and the examples.
 
 The package grows by adding functions to existing interfaces as well as by adding files: `set-at-if`
 ([ADR-0061](0061-atomic-conditional-writes-and-cas.md)), `query`
