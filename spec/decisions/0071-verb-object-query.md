@@ -229,7 +229,7 @@ u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
 - `order_by` is the *effective* ordering. A column orders a page by its stored values only if the row
   filter could show it to this caller on every declaration of that name: instance scope and a read ACL
   that statically admits the caller. The listing's is always none.
-  Otherwise (a `shared`-scope declaration, or or a read ACL that needs the row or does not admit the
+  Otherwise (a `shared`-scope declaration, or a read ACL that needs the row or does not admit the
   caller) each row is placed by what this caller may read on it, on Mem and
   Fs: a row whose value the caller may read orders on its stored value (not an inherited one); any other
   row orders as one where the column is absent, with the order value `text("")`. Rows with equal keys
