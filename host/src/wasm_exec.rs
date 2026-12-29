@@ -2404,8 +2404,9 @@ fn refuse_gone_updates(
 ///
 /// Returns `Err` when a bound delete's checks refuse, when a declared property's rule, as read at this commit,
 /// refuses a buffered write (`PropertyForbidden`, `PropertyFinal`) or keeps its value in another record than the one
-/// it was buffered for (`Busy`), when a shared value the frame read has changed (`Refused`, `conflict`), when the
-/// ancestor-creation guard or the owner's object-count cap refused
+/// it was buffered for (`Busy`), when a value's declaration was removed since the frame loaded the object (`Busy`),
+/// when no definition declares a written shared value any more (`Busy`), when a shared value the frame read has
+/// changed (`Refused`, `conflict`), when the ancestor-creation guard or the owner's object-count cap refused
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
 /// `Unavailable`). A refusal discards the invocation's writes and the caller receives it. These drops stay
@@ -2471,9 +2472,6 @@ fn persist_object_data_checked(
             .map(|n| (n, ctx.registry.resolve_property(&d.object_path, n)))
             .collect();
         let rule = |name: &String| rules.get(name).and_then(Option::as_ref);
-        // A record the gates drop reports no gone declaration. ADR-0042: member lists are judged again on the
-        // fresh row, and drop a write as the object's `$policy` does.
-        let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
         // Every name of both records is decided before the first write.
         let mut moved = false;
         let row = (&fresh, &std::cell::OnceCell::new());
@@ -2489,7 +2487,11 @@ fn persist_object_data_checked(
             let (removal, named) = (!d.shared_attrs.contains_key(name), (name.as_str(), rule(name)));
             moved |= judge_at_commit(principal, &d.object_path, named, removal, &own.row, row, &records)?;
         }
-        // After the caller's refusals: a value whose declaration was removed is not stored under what applies now.
+        // ADR-0042: judged again on the fresh row, and dropped as the object's `$policy` drops a write. After the loops,
+        // so that it takes no refusal away.
+        let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
+        // After the caller's refusals: a value whose declaration was removed is not stored under what applies now. A
+        // record the gates drop reports none.
         if open.is_some() {
             let values = d.wrote_instance.iter().filter(|n| d.instance_attrs.contains_key(*n));
             moved |= gone_value(ctx, &d.object_path, values, &d.trail);
@@ -3500,13 +3502,13 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string().into());
                     born.push((op, anchor, missing));
                 }
+                // After the record's gates: a value whose declaration was removed refuses the set.
+                let values = written.iter().copied().filter(|n| p.src.contains_key(*n));
+                moved |= gone_value(ctx, op, values, p.since);
                 if let Err(e) = data::check_object_size(&merged) {
                     dropped.get_or_insert(atomic_over_caps(&p.key, &e));
                     continue;
                 }
-                // After the record's gates: a value whose declaration was removed refuses the set.
-                let values = written.iter().copied().filter(|n| p.src.contains_key(*n));
-                moved |= gone_value(ctx, op, values, p.since);
                 // ADR-0158 D11: a changed `prop:` read property moves the replay floor, in the same batch.
                 if read_props.changed_in(&merged) {
                     ctx.stamp_prop_replay_floor(op, &mut merged)?;

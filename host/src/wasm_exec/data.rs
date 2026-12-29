@@ -321,11 +321,9 @@ impl WasmtimeExecutor {
     /// exact writer shape (a verb-tier `set-at-if` retry loop on the single
     /// `totals` property) to prove it serializes against the host's own
     /// `object_put`+`If-Match` writes under the SAME per-object write lock.
-    /// `#[cfg(test)]`-gated (mirrors [`Self::ctx`]'s own gating): `budget.rs`'s
-    /// own PRODUCTION functions call `ExecCtx::object_set_at_if` directly (they
-    /// hold `&ExecCtx`, never a `WasmtimeExecutor`) — this wrapper exists only
-    /// for test setup convenience, so it stays test-only rather than shipping
-    /// as unreachable production surface.
+    /// `#[cfg(test)]`-gated (mirrors [`Self::ctx`]'s own gating): this wrapper
+    /// exists only for test setup convenience, so it stays test-only rather than
+    /// shipping as unreachable production surface.
     #[cfg(test)]
     pub(crate) fn object_set_at_if(
         &self,
@@ -5761,6 +5759,20 @@ impl ExecCtx {
             .map(|_| ())
     }
 
+    /// [`Self::object_set_at_if_since`] for a caller that holds no loaded copy.
+    #[cfg(test)]
+    pub(crate) fn object_set_at_if(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        expected: Option<serde_json::Value>,
+        principal: &Principal,
+        pending: u64,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        self.object_set_at_if_since(path, name, value, expected, principal, pending, None)
+    }
+
     /// `object.set-at-if` (ADR-0061, feature `object-cas`): a per-property
     /// compare-and-swap. Write `value` to property `name` on `path` ONLY IF the
     /// property's current committed value (exactly what `get-at` would return for
@@ -5774,20 +5786,8 @@ impl ExecCtx {
     /// against committed state is meaningless if buffered).
     /// `pending` is the invocation's other creations that the owner's count has not seen yet: the count
     /// check adds them.
-    pub(crate) fn object_set_at_if(
-        &self,
-        path: &str,
-        name: &str,
-        value: serde_json::Value,
-        expected: Option<serde_json::Value>,
-        principal: &Principal,
-        pending: u64,
-    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
-        self.object_set_at_if_since(path, name, value, expected, principal, pending, None)
-    }
-
-    /// [`object_set_at_if`](Self::object_set_at_if) for a frame's own object, whose copy was loaded at `since`: a
-    /// value whose declaration was removed since is not stored.
+    /// `since` is when a frame loaded its copy of its own object: a value whose declaration was removed since is not
+    /// stored.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn object_set_at_if_since(
         &self,
@@ -5805,8 +5805,8 @@ impl ExecCtx {
 
     /// `object.update-at-if` (ADR-0230): write `name` on a stored object only, while its property
     /// `compare` (default `name`) equals `expected`. `not-found` where nothing is stored, before any
-    /// comparison. Commits at the call, as [`Self::object_set_at_if`] does; `since` as in
-    /// [`Self::object_set_at_if_since`].
+    /// comparison. Commits at the call, as [`Self::object_set_at_if_since`] does, and with
+    /// its `since`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn object_update_at_if(
         &self,
@@ -5897,26 +5897,24 @@ impl ExecCtx {
                 let noted = self.registry.declaration_mark();
                 // A principal who may not read the property is told only that the swap did not
                 // apply, whatever `expected` is: a comparison would otherwise leak the value.
-                let readable =
-                    current.is_empty() || self.may_read_property(object_path, compare, principal, current)?;
-                let met = readable && {
-                    let observed = self.object_get_at_in(
-                        object_path,
-                        compare,
-                        principal,
-                        current,
-                        false,
-                        Held::NOTHING,
-                        &mut |_, _| (),
-                    )?;
-                    &observed == expected
-                };
+                if !current.is_empty() && !self.may_read_property(object_path, compare, principal, current)? {
+                    return Err(cas_unmet(called, compare, object_path));
+                }
+                let observed = self.object_get_at_in(
+                    object_path,
+                    compare,
+                    principal,
+                    current,
+                    false,
+                    Held::NOTHING,
+                    &mut |_, _| (),
+                )?;
                 // An unstored member is what the declarations give, so one of them changing during the look-up
                 // answers `unavailable`. A write lock is held, so the look-up is not repeated.
                 if !current.contains_key(compare) && self.registry.read_changed(object_path, compare, noted) {
                     return Err(super::redeclared());
                 }
-                if !met {
+                if &observed != expected {
                     return Err(cas_unmet(called, compare, object_path));
                 }
                 Ok(())
