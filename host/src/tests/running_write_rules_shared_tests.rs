@@ -380,9 +380,12 @@ impl Node {
     }
 }
 
+/// A store's name, the handles that keep its pools, and two nodes over it.
+type World = (&'static str, Vec<Box<dyn std::any::Any>>, Node, Node);
+
 /// Two nodes of a host that spans nodes, over memory and, where one is given, a PostgreSQL database. The handles
 /// keep the pools.
-pub(super) fn worlds(atomic: bool) -> Vec<(&'static str, Vec<Box<dyn std::any::Any>>, Node, Node)> {
+pub(super) fn worlds(atomic: bool) -> Vec<World> {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let coord: Arc<dyn Coordinator> =
         Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
