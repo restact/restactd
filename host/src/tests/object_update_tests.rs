@@ -388,13 +388,38 @@ async fn reserved_and_shared_names_and_bad_paths_are_refused() {
             assert_eq!(codes(&out), ["forbidden"; 2], "[{n}] {target}: a shared name is never compared: {out:?}");
         }
         assert_eq!(codes(&fx.run("alice", "run", &o, &format!("upd {far} cnt 1"))), ["forbidden"], "[{n}]");
-        for bad in ["../x", "//", "a/../b", &format!("{}/{}", fx.root, "a".repeat(1100))] {
+        for bad in ["../x", "//", "a/../b", "@secrets/x", &format!("{}/{}", fx.root, "a".repeat(1100))] {
             let out = fx.run("alice", "run", &o, &format!("setat {bad} a v\nupd {bad} a v\nupdif {bad} a v - -"));
             assert!(out[0].starts_with("ERR:"), "[{n}] control: set-at refuses {bad:?}: {out:?}");
             assert_eq!(codes(&out[1..]), [code(&out[0]); 2], "[{n}] {bad:?} is refused as set-at refuses it: {out:?}");
         }
         assert_eq!(fx.members(&far).await, json!({"a":"1"}), "[{n}]");
         assert_eq!(fx.stored(&o).expect("stored")["$owner"], "alice", "[{n}]");
+    }
+}
+
+/// Kills: an update, held or stored at the call, that reaches a record of `/secrets` (ADR-0087).
+async fn a_secrets_record_is_not_reached_by_an_update() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (o, name) = (fx.p("se-own"), fx.p("se-key"));
+            let record = format!("@secrets/{name}");
+            fx.seed(&o, json!({"a":"1"})).await;
+            // Open to everybody, so that only its path refuses the write.
+            fx.seed_raw_policy(&record, json!({"a":"1"}), OPEN);
+            fx.seed_raw_policy(&name, json!({"a":"1"}), OPEN);
+            let before = fx.stored(&record).expect("the record");
+            let ops = |p: &str| format!("upd {p} a 2\nupdif {p} a 3 {} -", if atomic { "1" } else { "2" });
+            let compared = if atomic { "unsupported-consistency" } else { "forbidden" };
+            let out = fx.run("alice", "run", &o, &ops(&record));
+            assert_eq!(codes(&out), ["forbidden", compared], "[{n}] {out:?}");
+            assert_eq!(fx.stored(&record).expect("the record"), before, "[{n}] the record is unchanged");
+            let out = fx.run("alice", "run", &o, &ops(&name));
+            assert_eq!(out[0], "ok", "[{n}] control: the same name without the prefix: {out:?}");
+            fx.st.store.delete_attrs(&record).expect("remove the record");
+        }
     }
 }
 
@@ -622,6 +647,7 @@ fn set_at_refusal_cases() {
         unpaused;
         a_function_and_a_verb_without_the_grant_are_refused,
         reserved_and_shared_names_and_bad_paths_are_refused,
+        a_secrets_record_is_not_reached_by_an_update,
         a_shared_name_of_the_own_path_is_written_without_an_object,
         a_declared_write_acl_final_and_the_size_cap_hold,
         a_write_scope_refuses_both_outside_it,
