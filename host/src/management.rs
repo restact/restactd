@@ -1293,7 +1293,7 @@ const LARGE_JS_SOURCE_BYTES: usize = 163_840;
 const LARGE_PY_SOURCE_BYTES: usize = 65_536;
 
 /// The deploy warning for a source big enough that its per-call parse may use up the default run fuel.
-/// Absent when the deploy names its own `fuel=` (zero included). `default_fuel` is what the verb gets without
+/// Absent when the deploy names its own `fuel=`. `default_fuel` is what the verb gets without
 /// one: the default, or the inherited verb's for an override, after the `RESTACT_MAX_VERB_FUEL` clamp. The size
 /// line scales with it.
 fn large_source_warning(media: Option<&str>, len: usize, fuel: Option<u64>, default_fuel: u64) -> Option<String> {
@@ -4882,6 +4882,6 @@ mod large_source_scale_tests {
         assert!(large_source_warning(JS, LARGE_JS_SOURCE_BYTES / 2, None, half).is_none());
         let w = large_source_warning(JS, LARGE_JS_SOURCE_BYTES / 2 + 1, None, half).expect("warns at half");
         assert!(w.contains(&format!("over {} bytes", LARGE_JS_SOURCE_BYTES / 2)) && w.contains("100000000"), "{w}");
-        assert!(large_source_warning(JS, usize::MAX, Some(0), half).is_none(), "an explicit fuel= (zero too) is quiet");
+        assert!(large_source_warning(JS, usize::MAX, Some(1), half).is_none(), "an explicit fuel= is quiet");
     }
 }

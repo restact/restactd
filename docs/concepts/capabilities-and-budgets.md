@@ -45,6 +45,7 @@ A nested call gets only the time left, or its own shorter limit. Each verb has
 a separate memory limit covering all its linear memories together.
 
 At deployment, request limits with `?fuel=`, `?wall_ms=` and `?mem_mb=`.
+Each is at least 1: a 0 is refused with `400`. Leave one out for the default.
 The server caps them at the operator's ceilings (`RESTACT_MAX_VERB_FUEL`,
 `RESTACT_MAX_VERB_WALL_MS`, `RESTACT_MAX_VERB_MEMORY_MB`, respectively
 100000000000, 30000 and 512 by default). The deadline bounds CPU time even
