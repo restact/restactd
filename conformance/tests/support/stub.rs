@@ -226,6 +226,7 @@ pub fn run_conformance_raw(base: &str, env: &[(&str, &str)], args: &[&str]) -> s
         "RESTACT_TOKEN_GROUPS",
         "RESTACT_TOKEN_CLIENT",
         "RESTACT_TOKEN_OPERATOR",
+        "RESTACT_CONFORMANCE_LLM_PORT",
         "NO_COLOR",
     ] {
         cmd.env_remove(k);

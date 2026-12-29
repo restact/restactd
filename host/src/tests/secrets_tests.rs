@@ -116,6 +116,42 @@ async fn a_secret_is_created_rotated_and_deleted_on_every_store() {
     }
 }
 
+/// The tag covers `$owner` and `$policy`, which a reader is not shown. It is keyed (ADR-0148), so a reader cannot
+/// confirm a guess at them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tag_of_a_secret_is_not_a_plain_hash() {
+    use crate::canonical_json::canonical_json_map;
+    let r = rig();
+    let policy = json!({"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]});
+    stored(&r, NAME, CANARY).await;
+    let shared = send(&r, secret_req(NAME, json!({"$policy": policy}))).await;
+    assert_eq!(shared.status, StatusCode::OK, "{}", shared.text);
+    let seen = send(&r, get(NAME).by("bob")).await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.text);
+    let tag = seen.header("etag");
+    assert_eq!(tag.len(), 66, "quoted, 64 hex digits: {tag}");
+
+    let shown: Attrs = serde_json::from_str(&seen.text).expect("the members");
+    assert!(!shown.contains_key("$owner") && !shown.contains_key("$policy"), "{}", seen.text);
+    let held = record(&r, NAME);
+    let (owner, text) = (held["$owner"].clone(), held["$policy"].clone());
+    for owner in [None, Some(owner)] {
+        for policy in [None, Some(text.clone()), Some(policy.clone())] {
+            let mut guess = shown.clone();
+            guess.extend(owner.clone().map(|o| ("$owner".to_string(), o)));
+            guess.extend(policy.map(|p| ("$policy".to_string(), p)));
+            let members = canonical_json_map(&guess);
+            // Alone, and bound to the path as the keyed tag is.
+            let path = record_key(NAME);
+            let bound = [&(path.len() as u32).to_be_bytes()[..], path.as_bytes(), &members[..]].concat();
+            for (what, bytes) in [("members", &members), ("path and members", &bound)] {
+                let plain = crate::store::sha256_hex(bytes);
+                assert_ne!(tag.trim_matches('"'), plain, "a plain hash of the {what}: {:?}", guess.keys());
+            }
+        }
+    }
+}
+
 /// B1: an anchor made above a secret after it gives the anchor's owner nothing of the secret.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_anchor_above_a_secret_gives_its_owner_nothing() {

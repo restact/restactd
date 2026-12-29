@@ -1581,11 +1581,45 @@ async fn d13_a_delegated_value_put_is_refused_but_a_secret_without_one_may_be_cr
     }
 }
 
+/// A read-only grant reads its subject's secret and neither changes, deletes nor creates one.
+async fn d7_a_read_only_grant_changes_no_secret() {
+    for b in backends() {
+        let n = b.name;
+        let sb = Arc::new(Vault::default());
+        let st = build(b.store.clone(), Cfg { secrets: Some(sb.clone()), ..Cfg::default() });
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
+        let (held, free) = (format!("ws/{}/held", uniq("w")), format!("ws/{}/free", uniq("w")));
+        let (status, text) = put_secret(&st, Some(&token(&alice)), &held, "typed-by-the-user").await;
+        assert!(status.is_success(), "[{n}] control: {status} {text}");
+        let record =
+            |name: &str| st.store.get_attrs(&crate::wasm_exec::secret_records::record_key(name)).expect("record");
+        let before = record(&held);
+
+        let r = call(&st, "GET", &format!("/secrets/{held}"), Some(&dt), None).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] control: it reads: {}", r.text);
+        for (method, name, body) in [
+            ("PUT", &held, Some(json!({"connectors": []}))),
+            ("PUT", &free, Some(json!({}))),
+            ("DELETE", &held, None),
+            ("DELETE", &free, None),
+        ] {
+            let r = call(&st, method, &format!("/secrets/{name}"), Some(&dt), body).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] {method} {name}: {}", r.text);
+            assert!(r.text.contains("\"delegation-bound\""), "[{n}] {method} {name}: {}", r.text);
+        }
+        assert_eq!(record(&held), before, "[{n}] the record is as it was");
+        assert!(record(&free).is_empty(), "[{n}] nothing was created");
+        assert_eq!((sb.calls("put"), sb.calls("delete")), (1, 0), "[{n}] the backend was not asked");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn d7_admin_checkpoint_delegated_value_cases() {
     crate::tests::test_support::run_async_cases!(
         d7_admin_checkpoint_is_refused,
         d13_a_delegated_value_put_is_refused_but_a_secret_without_one_may_be_created,
+        d7_a_read_only_grant_changes_no_secret,
     );
 }
 

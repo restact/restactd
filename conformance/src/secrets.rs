@@ -4,12 +4,17 @@
 //! Each check makes its names under a prefix of its own and deletes them. Every request goes through [`Vault::send`], which
 //! fails the check when a planted value, or an end of one, is in any header field or body. The checks need `RESTACT_TOKEN_ALICE` and
 //! `RESTACT_TOKEN_BOB`, for the subjects `alice` and `bob`; `OPT/SECRETS-ABSENT` needs neither. Not driven here, since the suite cannot
-//! set it up over HTTP: the binding of a connector, a backend that fails, and what an operator's reset or reown does.
+//! set it up over HTTP: a backend that fails, and what an operator's reset or reown does.
 
 use super::*;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 const TOKEN: &str = "secrets-management";
 const OPT: Level = Level::Optional(TOKEN);
@@ -45,6 +50,7 @@ const IDS: &[&str] = &[
     "OPT/SECRETS-LISTS-CONNECTORS",
     "OPT/SECRETS-LISTS-VERIFIERS",
     "OPT/SECRETS-BIND-WEBHOOK",
+    "OPT/SECRETS-BIND-CONNECTOR",
     "OPT/SECRETS-INHERITED-USE",
     "OPT/SECRETS-VALUE-HIDDEN",
     "AUTHZ/DELEG-SECRET-VALUE",
@@ -346,6 +352,7 @@ pub(crate) fn checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     listing_checks(r, ah, bh);
     code_checks(r, ah, bh, has_js);
     webhook_checks(r, ah, bh, has_js);
+    connector_check(r, ah, bh, has_js);
     value_hidden_check(r, ah, bh);
     delegated_check(r, ah, bh);
 }
@@ -1764,6 +1771,201 @@ fn inherited_use(v: &Vault) -> Result<(), String> {
     read_by("sub:bob")?;
     status(&deploy_webhook(v, v.bh, &route, &key)?, 201)
         .map_err(|e| format!("control: a use by a reader the secret names: {e}"))
+}
+
+// ---- connectors -------------------------------------------------------------------------------------------
+
+const LLM_PORT: &str = "RESTACT_CONFORMANCE_LLM_PORT";
+const LLM_ROUTE_SRC: &str = r#"function invoke(i){
+  var q = JSON.parse(i);
+  try {
+    return "text: " + llm.complete({connector: q.connector, messages: [{role: "user", content: "hi"}]}).text;
+  } catch (e) { return "refused: " + e + " " + JSON.stringify(e); }
+}"#;
+
+/// A model provider on loopback that keeps what it is sent and answers each request with [`Provider::REPLY`].
+struct Provider {
+    port: u16,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Provider {
+    const REPLY: &'static str = "a reply of the stub provider";
+
+    fn start(port: u16) -> std::io::Result<Self> {
+        // Binds the family `localhost` resolves to first, which is the one a server dials.
+        let listener = TcpListener::bind(("localhost", port))?;
+        listener.set_nonblocking(true)?;
+        let p = Provider { port: listener.local_addr()?.port(), seen: Arc::default(), stop: Arc::default() };
+        let (seen, stop) = (p.seen.clone(), p.stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((conn, _)) => Self::answer(conn, &seen),
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        Ok(p)
+    }
+
+    /// Reads one request, whose end is its `Content-Length` or its last chunk. A connection that carries nothing is not kept.
+    fn answer(mut conn: TcpStream, seen: &Mutex<Vec<String>>) {
+        let _ = conn.set_nonblocking(false);
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+        let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n @ 1..) = conn.read(&mut buf) {
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got);
+            let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+            let whole = match field(head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+                Some(len) => body.len() >= len,
+                None => field(head, "transfer-encoding").is_none() || body.ends_with("0\r\n\r\n"),
+            };
+            if whole {
+                break;
+            }
+        }
+        if got.is_empty() {
+            return;
+        }
+        seen.lock().unwrap_or_else(PoisonError::into_inner).push(String::from_utf8_lossy(&got).into_owned());
+        let body = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "stub-model", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": Self::REPLY}], "usage": {"input_tokens": 1, "output_tokens": 1},
+        })
+        .to_string();
+        let _ = write!(
+            conn,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    /// What has arrived, after a wait in which a request already on its way does.
+    fn received(&self) -> Vec<String> {
+        std::thread::sleep(Duration::from_millis(250));
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The value of a field in the head of an HTTP/1.1 request.
+fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().filter_map(|l| l.split_once(':')).find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+}
+
+fn connector_check(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    if !gate(r, "OPT/SECRETS-BIND-CONNECTOR", "data-plane")
+        || !js_gate(r, has_js, "OPT/SECRETS-BIND-CONNECTOR", "llm-connector")
+    {
+        return;
+    }
+    let Some(port) = std::env::var(LLM_PORT).ok().filter(|p| !p.is_empty()) else {
+        r.skip(
+            "OPT/SECRETS-BIND-CONNECTOR",
+            "needs a port on localhost that the server may reach (set RESTACT_CONFORMANCE_LLM_PORT)",
+        );
+        return;
+    };
+    r.run("OPT/SECRETS-BIND-CONNECTOR", OPT, |c| in_vault(c, ah, bh, |v| bound_connector(v, &port)));
+}
+
+/// A verb's completion is sent, with the value, only while the `connectors` of the connector's secret name the connector.
+fn bound_connector(v: &Vault, port: &str) -> Result<(), String> {
+    let port = port.parse().map_err(|_| format!("{LLM_PORT} is not a port number"))?;
+    let provider =
+        Provider::start(port).map_err(|e| format!("{UNAVAILABLE}cannot listen on port {port} of localhost: {e}"))?;
+    let (conn, budget, key) = (v.name("conn/llm"), v.name("budget"), v.name("key"));
+    let route = format!("{}:ask", v.name("probe"));
+    let owned = json!({"read": ["owner"], "write": ["owner"], "delete": ["owner"]});
+    // The server may write a ledger row for each of the four calls, a refused one included; the rows go with the rest.
+    let rows: Vec<String> = (1..=4).map(|n| format!("{budget}/ledger/{n}")).collect();
+    v.objects.borrow_mut().extend(rows.iter().map(|row| (v.ah.to_string(), row.clone())));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let state = json!({
+        "$policy": owned, "periodSeconds": "86400", "ceilingCalls": "10",
+        "totals": json!({"periodStart": now.to_string(), "nextLedgerSeq": "1"}).to_string(),
+    });
+    v.put_object(v.ah, &format!("{budget}/state"), &state.to_string())?;
+    let connector = json!({
+        "$policy": owned, "kind": "llm", "provider": "anthropic-messages/v1", "budget": budget,
+        "destination": json!({"host": "localhost", "port": provider.port.to_string(), "tls": "required"}).to_string(),
+        "secretRefs": json!([key]).to_string(),
+        "models": json!({"default": "stub-model", "allowed": ["stub-model"]}).to_string(),
+    });
+    v.put_object(v.ah, &conn, &connector.to_string())?;
+    let value = v.value();
+    v.made(&key, &json!({"value": value, "connectors": [v.name("conn/other")]}))?;
+    status(&v.deploy(v.ah, &route, "&llm=allow&object=deny&compose=deny", LLM_ROUTE_SRC)?, 201)
+        .map_err(|e| format!("control: deploying a verb with llm=allow: {e}"))?;
+
+    let ask = || -> Result<String, String> {
+        let input = json!({"connector": conn}).to_string();
+        let r = v.send(Some(v.ah), "POST", &format!("/act/{route}"), &[], Some(&input))?;
+        status(&r, 200).map_err(|e| format!("the verb that asks for a completion: {e}"))?;
+        Ok(r.body)
+    };
+    let refused = |what: &str, answer: String, sent: usize| -> Result<(), String> {
+        if !answer.contains("secret-not-bound") {
+            return Err(format!("{what}: wanted the refusal secret-not-bound, the verb got {answer:?}"));
+        }
+        match provider.received().len() {
+            n if n == sent => Ok(()),
+            _ => Err(format!("{what}: refused, but a request was sent to the provider")),
+        }
+    };
+    let bind = |connectors: Value| -> Result<(), String> {
+        status(&v.put(v.ah, &key, &json!({"connectors": connectors}))?, 200)
+            .map_err(|e| format!("writing connectors: {e}"))
+    };
+    let first = ask()?;
+    // A server that gives this refusal gives it to every completion, so only the first call may answer it.
+    if first.contains("typed-call-unavailable-under-isolation") {
+        return Err(format!(
+            "{UNAVAILABLE}the server refuses every completion (typed-call-unavailable-under-isolation)"
+        ));
+    }
+    refused("a secret whose connectors name another connector", first, 0)?;
+    bind(json!([]))?;
+    refused("a secret whose connectors are empty", ask()?, 0)?;
+    bind(json!([conn]))?;
+    let answer = ask()?;
+    if !answer.contains(Provider::REPLY) {
+        return Err(format!("a secret whose connectors name the connector: no completion, the verb got {answer:?}"));
+    }
+    let sent = provider.received();
+    let [request] = sent.as_slice() else {
+        return Err(format!("one completion sent {} requests to the provider", sent.len()));
+    };
+    if field(request, "x-api-key") != Some(value.as_str()) {
+        return Err("the request reached the provider without the secret's value in x-api-key".into());
+    }
+    bind(json!([v.name("conn/other")]))?;
+    refused("a secret whose connectors no longer name the connector", ask()?, 1)?;
+    // [`Vault::send`] judges what the calls left behind.
+    for path in [conn.clone(), format!("{budget}/state")] {
+        status(&v.object(v.ah, "GET", &path, None)?, 200)?;
+    }
+    let mut counted = 0;
+    for row in &rows {
+        let r = v.object(v.ah, "GET", row, None)?;
+        let body: Value = serde_json::from_str(&r.body).unwrap_or_default();
+        counted += usize::from(r.status == 200 && (body["calls"] == "1" || body["calls"] == 1));
+    }
+    if counted == 0 {
+        return Err("no ledger row counts the call that was sent".into());
+    }
+    match provider.received().len() {
+        1 => Ok(()),
+        _ => Err("a request was sent to the provider after the last refusal".into()),
+    }
 }
 
 /// Sends values in requests that succeed and in requests that are refused, then reads everything a caller can.
