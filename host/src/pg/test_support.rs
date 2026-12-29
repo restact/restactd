@@ -363,6 +363,32 @@ pub(crate) async fn scratch_database(url: &str, prefix: &str, drop_unit: Budget)
     (scratch_url, DropScratch { url: url.to_string(), name, unit: Some(drop_unit) })
 }
 
+/// A store per call over one fresh scratch database, dropped with the returned closure, or `None` (skip) when
+/// `RESTACT_DATABASE_URL` is unset. For a test that boots many executors: a boot loads every verb in its database,
+/// and other tests leave thousands in the shared one.
+pub(crate) fn scratch_stores(prefix: &str, what: &str) -> Option<impl Fn() -> Arc<dyn crate::store::Store>> {
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
+        eprintln!("SKIP postgres leg of {what}: RESTACT_DATABASE_URL unset");
+        return None;
+    };
+    let mut all = reserve(POOLS_WEIGHT + 2);
+    let (drop_unit, admin_unit) = (all.split(1), all.split(1));
+    let (own_url, own) = {
+        let _admin = scope(admin_unit);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(scratch_database(&url, prefix, drop_unit))
+    };
+    let backend = backend_in(all, &own_url).expect("connect the PostgreSQL test backend");
+    Some(move || {
+        let _own = &own;
+        Arc::new(super::PgStore::from_backend_with_object_cap(backend.clone(), None)) as Arc<dyn crate::store::Store>
+    })
+}
+
 /// Drops the scratch database when the test returns or panics, from its own thread and runtime so an
 /// unwinding test still cleans up.
 pub(crate) struct DropScratch {
