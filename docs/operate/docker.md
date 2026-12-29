@@ -255,6 +255,8 @@ Usually the host exits as soon as the running requests are answered. A slow clie
 
 The host also waits, for the same 65 seconds at most, for the [asynchronous operations](../http-api.md#async-operations) it has answered with `202`. It goes on starting the waiting ones until `RESTACT_MAX_VERB_WALL_MS` before the end of that wait, 35 seconds after the signal by default, so that one started last can still finish in time. After that, or at a second signal, an operation that has not started is not run. It ends as failed with `unavailable`, which another node on the same PostgreSQL database shows to a poll, and its `Idempotency-Key` is released, so a retry with the same key runs the action. The host logs how many there were. When operations are waiting at the first signal it also logs a warning with their number and the length of that wait. If your supervisor kills the host before it starts or settles them, that warning is their only sign. It does not count operations already running or accepted after the signal. An operation that has started always runs to its end, and it can outlast the wait: the time to compile a verb and load its data does not count against the wall-clock limit, and a verb built into the host has no such limit.
 
+The host does not wait for [schedule and subscription firings](../guides/schedules.md) that are due but still queued behind another firing. They can start while the stop goes on, and one that has not started when the host exits is lost. A warning at the first signal says how many are queued, and one at the exit how many were lost.
+
 Set the grace period above that wait. Docker kills a container 10 seconds after `docker stop`, and Kubernetes a pod after 30 seconds, unless you say otherwise:
 
 | Where | Setting |

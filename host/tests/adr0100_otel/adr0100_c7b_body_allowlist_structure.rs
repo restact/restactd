@@ -97,7 +97,7 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
                 target: "TARGET_LIFECYCLE",
                 args: "",
             },
-            // Counts the host keeps and the configured wait in seconds; no line names an operation, route or key.
+            // Counts the host keeps and the configured wait in seconds; no line names an operation, registration, route or key.
             SitePin {
                 file: "src/server/serve.rs",
                 fragment: "{waiting} accepted asynchronous operation(s) waiting to start at the stop; the host can need {wait_secs} s or more to run or settle them, and a host killed sooner can lose them",
@@ -108,6 +108,20 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
             SitePin {
                 file: "src/server/serve.rs",
                 fragment: "{unstarted} accepted asynchronous operation(s) had not started at the stop and will not run; the host settles each as failed and releases its Idempotency-Key",
+                level: "warn",
+                target: "TARGET_LIFECYCLE",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/serve.rs",
+                fragment: "{queued} schedule or subscription firing(s) claimed and waiting for their turn at the stop; a stop does not wait for them, and one that has not started when the host exits is lost",
+                level: "warn",
+                target: "TARGET_LIFECYCLE",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/serve.rs",
+                fragment: "{lost} claimed schedule or subscription firing(s) had not started at the exit and will not run",
                 level: "warn",
                 target: "TARGET_LIFECYCLE",
                 args: "",

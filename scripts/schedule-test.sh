@@ -736,6 +736,41 @@ say "restactd#1099: a verb subscription is delivered for a binary write (process
 start_host RESTACT_ISOLATION=process || exit 1
 binsub_check "binsub-isolation"
 
+# A firing claimed and still queued at a stop is lost (ADR-0045); the log says how many. With no authentication both
+# schedules share one lane, so the second waits behind the slow one.
+register_every_second() { curl -gs -X POST -H "$JA" -d "{\"target\":\"$1\",\"intervalSeconds\":1}" "$B/act/schedules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'; }
+claimed() { local i; for i in $(seq 1 100); do curl -gs "$B/act/schedules/$1" | grep -q lastFiredAt && return 0; sleep 0.1; done; return 1; }
+lost_firing_check() {
+  local p="$1" ID; shift
+  local QUEUED='schedule or subscription firing\(s\) claimed and waiting for their turn at the stop'
+  local LOST='claimed schedule or subscription firing\(s\) had not started at the exit and will not run'
+  code "[$p] deploy stopslow:run" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var t=Date.now(); while(Date.now()-t<10000){} return "s"; }' \
+    "$B/act/modules?verb=stopslow:run&kind=action&lang=text/javascript&fuel=100000000000000&$WALL"
+  code "[$p] deploy stopmark:run" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ obj.set("n","ran"); return "m"; }' \
+    "$B/act/modules?verb=stopmark:run&kind=action&lang=text/javascript&$WALL"
+  # One after the other: the second is registered once the first has taken the lane.
+  ID="$(register_every_second stopslow:run)"
+  claimed "$ID" && ok "[$p] the slow firing is claimed" || { bad "[$p] the slow schedule was never claimed"; return; }
+  ID="$(register_every_second stopmark:run)"
+  claimed "$ID" && ok "[$p] the second firing is claimed" || { bad "[$p] the second schedule was never claimed"; return; }
+  code "[$p] control: it has not run at the stop" 404 "$B/act/stopmark"
+  stop_host
+  [ "$(grep -cE "(^|[^0-9])1 $QUEUED" "$LOG")" = 1 ] && ok "[$p] one warning at the signal counts the queued firing" || bad "[$p] no single warning at the signal counts the queued firing"
+  [ "$(grep -cE "(^|[^0-9])1 $LOST" "$LOG")" = 1 ] && ok "[$p] one warning at the exit counts the lost firing" || bad "[$p] no single warning at the exit counts the lost firing"
+  start_host_same "$@" RESTACT_DISABLE_SCHEDULES=1 || return
+  code "[$p] the lost firing did not run" 404 "$B/act/stopmark"
+  stop_host
+  grep -qE "$QUEUED|$LOST" "$LOG" && bad "[$p] a stop with no queued firing warns about one" || ok "[$p] a stop with no queued firing logs neither line"
+}
+say "a stop counts the firings it loses (in-process)"
+start_host || exit 1
+lost_firing_check "lost-firing"
+say "a stop counts the firings it loses (process isolation)"
+start_host RESTACT_ISOLATION=process || exit 1
+lost_firing_check "lost-firing-isolation" RESTACT_ISOLATION=process
+
 # RESTACT_REGISTRATION_ALLOW is asked when a registration is created, never of one that already exists.
 if command -v openssl >/dev/null 2>&1; then
   say "RESTACT_REGISTRATION_ALLOW: a restart under a narrower list keeps the old registrations"

@@ -216,6 +216,8 @@ data, the host resumes each schedule from its last recorded run. If it missed
 several intervals while offline, it runs the action once to catch up and then
 resumes the normal interval.
 
+A run that was due but still waited behind another one when the host exited is lost, and so is such a subscription delivery. The log says how many: see [Stop a host](../operate/docker.md#stop-a-host).
+
 To check it, register the 10-second schedule above, stop the host for about 35 seconds, and start it again over the same data directory. The counter goes up by one after the restart, not by three.
 
 ## Who can see a registration

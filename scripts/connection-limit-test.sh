@@ -685,8 +685,8 @@ def cell_G(port, pid, pause, path):
 def cell_J(port, pid):
     """A respond-async action that is still running at the signal: the host exits once it ends."""
     # More than a second of work on a fast machine, and well under the verb's 30 s on a slow one.
-    loc = start_op(port, "J", "2", b"multi\ncall drainburn:run burn 4000000000\nset async done")
-    if not (loc and op_pending(port, "J", loc)): return
+    loc = start_op(port, "J", "2", b"multi\nsetat drainrun/2 started yes\ncall drainburn:run burn 4000000000\nset async done")
+    if not (loc and op_running(port, "J", "2") and op_pending(port, "J", loc)): return
     print(f"OPERATION {loc}", flush=True)
     t0 = sigterm(pid)
     exits("J with an operation running", pid, t0, 60)
@@ -699,6 +699,17 @@ def start_op(port, label, obj, body):
     if st.startswith("http/1.1 202") and loc: return loc[0]
     bad(f"{label} the asynchronous start on drainfx/{obj} failed: {st}")
 
+def op_running(port, label, obj, bound=60):
+    """Wait for the object the operation on drainfx/OBJ writes first: `done` is false while it waits to start as well.
+    A listing takes no permit, so it answers while the operation holds the only one."""
+    t0 = time.monotonic(); page = b""
+    while time.monotonic() - t0 < bound:
+        _, _, page = request(port, "GET", "/act?prefix=drainrun")
+        if f'"drainrun/{obj}"'.encode() in page: return True
+        time.sleep(0.05)
+    bad(f"{label} the operation on drainfx/{obj} did not start within {bound} s ({page[:200]!r})")
+    return False
+
 def op_pending(port, label, loc):
     st, _, op = request(port, "GET", loc)
     if b'"done":false' in op: return True
@@ -706,9 +717,9 @@ def op_pending(port, label, loc):
 
 def two_ops(port, label):
     """RESTACT_MAX_WASM_INFLIGHT=1: the first operation runs with the only permit, the second has not started."""
-    first = start_op(port, label, "3", b"multi\ncall drainburn:run burn 12000000000\nset first done")
-    time.sleep(0.5)
-    second = first and start_op(port, label, "4", b"set second done")
+    first = start_op(port, label, "3", b"multi\nsetat drainrun/3 started yes\ncall drainburn:run burn 12000000000\nset first done")
+    if not (first and op_running(port, label, "3")): return False
+    second = start_op(port, label, "4", b"set second done")
     return bool(second) and op_pending(port, label, first) and op_pending(port, label, second)
 
 def cell_K(port, pid):
@@ -723,10 +734,14 @@ def cell_M(port, pid):
     t0 = sigterm(pid)
     exits("M with no time left to start", pid, t0, 60)
 
-def cell_L(port, pid):
+def cell_L(port, pid, log):
     """A second signal: the waiting operation is not run, the running one completes."""
     if not two_ops(port, "L"): return
-    sigterm(pid); time.sleep(0.2)
+    t0 = sigterm(pid)
+    # Two signals close together can arrive as one, so the second waits for the line the first one logs.
+    while b"waiting to start at the stop" not in open(log, "rb").read():
+        if time.monotonic() - t0 > 20: bad("L no line in the log says that the first signal arrived"); return
+        time.sleep(0.05)
     if not alive(pid): bad("L the host exited on the first signal with an operation running"); return
     t0 = sigterm(pid)
     exits("L after a second signal", pid, t0, 60)
@@ -932,7 +947,7 @@ boot_d() {
     fi
   fi
   if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
-    cell L "$PORT" "$HOST"
+    cell L "$PORT" "$HOST" "$LOG"
     drained_exit L
     [ "$(unstarted_lines)" = 1 ] && grep -qE '(^|[^0-9])1 accepted asynchronous operation\(s\) had not started' "$LOG" \
       && ok "L one log line counts the operation that did not run" || bad "L wanted one line counting 1 operation, found $(unstarted_lines)"

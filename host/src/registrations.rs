@@ -273,6 +273,18 @@ impl RegState {
         !self.pool.is_idle()
     }
 
+    /// Firings claimed, or being claimed, that have not started.
+    pub(crate) fn firings_waiting(&self) -> usize {
+        self.pool.inner.lock_safe().waiting_total
+    }
+
+    /// The host is about to exit: start and claim no more firings. Returns how many that were claimed will not run.
+    pub(crate) fn close_firings(&self) -> usize {
+        let mut g = self.pool.inner.lock_safe();
+        g.closed = true;
+        g.waiting_total
+    }
+
     fn next_id(&self, kind: &str) -> String {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         // Monotonic counter for uniqueness + an unguessable suffix so ids can't
@@ -1427,11 +1439,15 @@ struct PoolInner {
     waiting_total: usize,
     /// Schedule ids with a firing reserved, queued or in flight.
     sched_active: HashSet<String>,
+    /// Set once by the stop: no firing is reserved or started after it.
+    closed: bool,
 }
 
 enum ReserveRefusal {
     /// The schedule already has a firing reserved, queued or in flight.
     Active,
+    /// The host is about to exit.
+    Closed,
     /// The owner's queue or the host-wide queue is full.
     Full,
 }
@@ -1494,6 +1510,9 @@ impl FiringPool {
     /// Reserve room for one firing of `owner` (and of schedule `sched`, if it is one).
     fn reserve(self: &Arc<Self>, owner: &str, sched: Option<&str>) -> Result<Reservation, ReserveRefusal> {
         let mut g = self.inner.lock_safe();
+        if g.closed {
+            return Err(ReserveRefusal::Closed);
+        }
         if sched.is_some_and(|id| g.sched_active.contains(id)) {
             return Err(ReserveRefusal::Active);
         }
@@ -1513,7 +1532,7 @@ impl FiringPool {
         loop {
             let (owner, firing) = {
                 let mut g = self.inner.lock_safe();
-                if g.running.len() >= self.slots {
+                if g.closed || g.running.len() >= self.slots {
                     return;
                 }
                 let Some(owner) = g.ready.pop_front() else { return };
@@ -1554,11 +1573,11 @@ impl FiringPool {
 
 /// Reserve room for a firing of `rec` under the registrant's fairness key, BEFORE its claim is
 /// taken. `None` when the registration is not to fire now: a schedule that already has a firing
-/// pending stays due (silently), and a full queue is logged.
+/// pending, or any at the host's exit, stays due (silently), and a full queue is logged.
 fn reserve_firing(state: &Arc<AppState>, rec: &RegistrationRecord) -> Option<Reservation> {
     match reserve_room(state, rec) {
         Ok(r) => Some(r),
-        Err(ReserveRefusal::Active) => None,
+        Err(ReserveRefusal::Active | ReserveRefusal::Closed) => None,
         Err(ReserveRefusal::Full) => {
             warn_queue_full(rec);
             None
@@ -1869,7 +1888,7 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             match reserve_room(state, &rec) {
                 Ok(slot) => pending.push((rec, Ok(slot))),
                 Err(ReserveRefusal::Full) => full.push(rec),
-                Err(ReserveRefusal::Active) => {}
+                Err(ReserveRefusal::Active | ReserveRefusal::Closed) => {}
             }
         }
         let reserved_any = pending.iter().any(|(_, d)| d.is_ok());
