@@ -287,7 +287,7 @@ pub fn put_secret(base: &str, bearer: &str, name: &str, value: &str, connector: 
         &[("Authorization", &format!("Bearer {bearer}")), ("Content-Type", "application/json")],
         Some(&serde_json::json!({ "value": value, "connectors": [connector] }).to_string()),
     );
-    assert_eq!(r.status, 201, "harness: PUT of the secret {name} refused: {}", r.body);
+    assert_eq!(r.status, 201, "harness: PUT of the secret {name} refused");
 }
 
 /// Deploy a JS verb as `bearer` (a non-anonymous caller is required on an

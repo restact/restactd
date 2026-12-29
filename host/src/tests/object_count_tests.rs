@@ -383,7 +383,7 @@ async fn h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret()
         assert_created(&put_blob(&st, &bob, &format!("{t}/bb")).await, &format!("[{n}] control blob"));
         let stored = format!("ws/{t}/s2");
         let r = put_secret(&st, &bob, &stored).await;
-        assert!(r.status.is_success(), "[{n}] control secret: {} {}", r.status, r.text);
+        assert!(r.status.is_success(), "[{n}] control secret: {}", r.status);
         assert!(exists(&st, &record_key(&stored)), "[{n}] control: its record is stored");
         assert_eq!(vault.calls("put"), 1, "[{n}] control: an in-cap secret write reaches the backend");
         assert_eq!(count(&st, &alice), 2, "[{n}] alice's count is unchanged by all of it");

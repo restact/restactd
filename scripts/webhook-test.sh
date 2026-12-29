@@ -102,7 +102,7 @@ verifiers() { printf '[{"route":"%s","owner":"%s"}]' "$1" "$2"; }   # the member
 put_secret() { # put_secret <name> <value> <verifiers, as JSON>
   local r
   r="$(api PUT "/secrets/ws/1/$1" -d "{\"value\":\"$2\",\"verifiers\":$3}")"
-  case "$(status_of "$r")" in 2??) return 0;; *) bad "setup: PUT secret $1: $r"; return 1;; esac
+  case "$(status_of "$r")" in 2??) return 0;; *) bad "setup: PUT secret $1: $(status_of "$r")"; return 1;; esac
 }
 # route <name> <scheme> <source> [extra deploy query]: the secret, then the verify-gated verb NAME:recv.
 route() {

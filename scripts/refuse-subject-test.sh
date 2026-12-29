@@ -473,7 +473,7 @@ c5_owner_run() {
   dep "$sh" "$p-oa/{id}:get" 'kind=function&runs_as=owner' "$(say_src got)"
   dep "$bh" "$p-op:run" "kind=action&calls=$p-ow:run" "$(pass_src "$p-ow:run")"
   req -H "$sh" -X PUT -H "$JA" -d "{\"value\":\"$HOOKKEY\",\"verifiers\":[{\"route\":\"$p-oh:recv\",\"owner\":\"$p-osam\"}]}" "$B/secrets/ws/$p/hook"
-  [ "$ST" = 201 ] || bad "setup: PUT /secrets/ws/$p/hook -> $ST ${BODY:0:200}"
+  [ "$ST" = 201 ] || bad "setup: PUT /secrets/ws/$p/hook -> $ST"
   dep "$sh" "$p-oh:recv" "kind=action&http=true&runs_as=owner&verify=github&verify_secret=ws/$p/hook&request_headers=x-github-event" \
     'function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
   printf '{"d":1,"run":"%s"}' "$$" >"$d.1"; printf '{"d":2,"run":"%s"}' "$$" >"$d.2"

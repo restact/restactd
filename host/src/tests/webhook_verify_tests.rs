@@ -438,7 +438,7 @@ async fn write_ref(st: &Arc<AppState>, who: &str, path: &str, value: &str, verif
     }
     let uri = format!("/secrets/{path}");
     let r = send(st, "PUT", &uri, Some(&token(who)), "application/json", json_bytes(&body), &[]).await;
-    assert!(r.status.is_success(), "setup: the secret is written: {} {}", r.status, r.text);
+    assert!(r.status.is_success(), "setup: the secret is written: {}", r.status);
 }
 
 /// Deploy `src` at a fresh `<ns>:recv` as a verify-gated action of `who`, with a bound, long-enough key.

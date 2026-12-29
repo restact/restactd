@@ -1712,7 +1712,7 @@ fn d5_a_secret_is_counted_and_never_moved() {
     let secret = "/secrets/ws/acme/keys/k";
     let (status, body) =
         h.call(Some(&mint("bob")), "PUT", secret, "application/json", br#"{"value":"reown-planted-value"}"#);
-    assert_eq!(status, 201, "bob's secret: {body}");
+    assert_eq!(status, 201, "bob's secret");
     let stored = h.json(&mint("bob"), secret);
     h.stop();
     let values = std::fs::read(kept.path().join("secrets.json")).expect("the secrets file");

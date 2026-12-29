@@ -513,7 +513,7 @@ async fn write_rules_char_put_secret() {
         }
         assert!(absent(&st, &m).await, "[{}] the refused writes created no secret", b.name);
         let (s, out) = put_secret(&st, Some(&token("alice")), &name, "s3cret").await;
-        assert!(s.is_success(), "[{}] {s} {out}", b.name);
+        assert!(s.is_success(), "[{}] {s}", b.name);
         let read = get_json(&st, &m).await;
         let stored = b.store.get_attrs(&record_key(&name)).expect("record");
         assert!(!stored.is_empty(), "[{}] the record is stored", b.name);

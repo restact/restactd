@@ -1555,28 +1555,27 @@ async fn d13_a_delegated_value_put_is_refused_but_a_secret_without_one_may_be_cr
 
         // Control first: the user's own bearer types the value; the backend is hit once.
         let own = format!("ws/{}/own-key", uniq("w"));
-        let (status, text) = put_secret(&st, Some(&token(&alice)), &own, "typed-by-the-user").await;
-        assert!(status.is_success(), "[{n}] control: {status} {text}");
+        let (status, _) = put_secret(&st, Some(&token(&alice)), &own, "typed-by-the-user").await;
+        assert!(status.is_success(), "[{n}] control: {status}");
         assert_eq!(sb.calls("put"), 1, "[{n}] control reached the backend");
         let meta_only = format!("/secrets/ws/{}/meta-only", uniq("w"));
         let r = call(&st, "PUT", &meta_only, Some(&token(&alice)), Some(json!({}))).await;
         assert_eq!(
             r.status,
             StatusCode::CREATED,
-            "[{n}] control: a create without a value is an ordinary write: {}",
-            r.text
+            "[{n}] control: a create without a value is an ordinary write"
         );
 
         let (status, text) = put_secret(&st, Some(&dt), &secret, "sk_live_PLANTED").await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "[{n}] delegated value write: {text}");
-        assert!(text.contains("\"delegation-bound\""), "[{n}] delegated value write: {text}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "[{n}] delegated value write");
+        assert!(text.contains("\"delegation-bound\""), "[{n}] delegated value write");
         assert!(!text.contains("sk_live_PLANTED"), "[{n}] the value is never echoed");
         assert_eq!(sb.calls("put"), 1, "[{n}] the backend never saw the value");
         let key = crate::wasm_exec::secret_records::record_key(&secret);
         assert!(st.store.get_attrs(&key).expect("record").is_empty(), "[{n}] the refused write stored a record");
 
         let r = call(&st, "PUT", &format!("/secrets/{secret}"), Some(&dt), Some(json!({}))).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] creating the secret without a value is allowed: {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] creating the secret without a value is allowed");
         assert_eq!(sb.calls("put"), 1, "[{n}]");
     }
 }
@@ -1590,14 +1589,14 @@ async fn d7_a_read_only_grant_changes_no_secret() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
         let (held, free) = (format!("ws/{}/held", uniq("w")), format!("ws/{}/free", uniq("w")));
-        let (status, text) = put_secret(&st, Some(&token(&alice)), &held, "typed-by-the-user").await;
-        assert!(status.is_success(), "[{n}] control: {status} {text}");
+        let (status, _) = put_secret(&st, Some(&token(&alice)), &held, "typed-by-the-user").await;
+        assert!(status.is_success(), "[{n}] control: {status}");
         let record =
             |name: &str| st.store.get_attrs(&crate::wasm_exec::secret_records::record_key(name)).expect("record");
         let before = record(&held);
 
         let r = call(&st, "GET", &format!("/secrets/{held}"), Some(&dt), None).await;
-        assert_eq!(r.status, StatusCode::OK, "[{n}] control: it reads: {}", r.text);
+        assert_eq!(r.status, StatusCode::OK, "[{n}] control: it reads");
         for (method, name, body) in [
             ("PUT", &held, Some(json!({"connectors": []}))),
             ("PUT", &free, Some(json!({}))),
@@ -1605,8 +1604,8 @@ async fn d7_a_read_only_grant_changes_no_secret() {
             ("DELETE", &free, None),
         ] {
             let r = call(&st, method, &format!("/secrets/{name}"), Some(&dt), body).await;
-            assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] {method} {name}: {}", r.text);
-            assert!(r.text.contains("\"delegation-bound\""), "[{n}] {method} {name}: {}", r.text);
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] {method} {name}");
+            assert!(r.text.contains("\"delegation-bound\""), "[{n}] {method} {name}");
         }
         assert_eq!(record(&held), before, "[{n}] the record is as it was");
         assert!(record(&free).is_empty(), "[{n}] nothing was created");

@@ -258,7 +258,7 @@ async fn a_secret_takes_no_inherit_list_with_folder_rules_on_or_off() {
             let r = rig_with(Opts { governed, ..Default::default() }, |_| {});
             if existing {
                 let res = send(&r, secret_req(NAME, json!({ "value": "seed" }))).await;
-                assert_eq!(res.status, StatusCode::CREATED, "seed: {}", res.text);
+                assert_eq!(res.status, StatusCode::CREATED, "seed");
             }
             let before = record(&r, NAME);
             let puts = r.vault.calls("put");
@@ -271,7 +271,7 @@ async fn a_secret_takes_no_inherit_list_with_folder_rules_on_or_off() {
                     || res.code() != "invalid-input"
                     || !res.detail().contains("inherit")
                 {
-                    failed.push(format!("{at}: {} {}", res.status, res.text));
+                    failed.push(format!("{at}: {}", res.status));
                 }
                 if record(&r, NAME) != before || r.vault.calls("put") != puts {
                     failed.push(format!("{at}: the refused write left something behind"));
@@ -279,7 +279,7 @@ async fn a_secret_takes_no_inherit_list_with_folder_rules_on_or_off() {
             }
             for body in [json!({ "$policy": lists }), with(json!(false))] {
                 let res = send(&r, secret_req(NAME, body)).await;
-                assert!(res.status.is_success(), "control: {}", res.text);
+                assert!(res.status.is_success(), "control");
             }
         }
     }

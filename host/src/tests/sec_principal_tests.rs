@@ -794,16 +794,16 @@ async fn sp275_a_value_write_does_not_claim_an_ownerless_secret() {
         seed(&st, &record_key(&legacy), None, Some(PUBLIC_WRITE));
         assert_eq!(owner_of(&st, &record_key(&legacy)), None, "[{n}] the fixture is ownerless");
 
-        let (status, text) = put_secret(&st, Some(&token("carol")), &owned, "s3cret").await;
-        assert!(status.is_success(), "[{n}] control: a policy-admitted rotation of an owned secret: {}", text);
+        let (status, _) = put_secret(&st, Some(&token("carol")), &owned, "s3cret").await;
+        assert!(status.is_success(), "[{n}] control: a policy-admitted rotation of an owned secret: {status}");
         assert_eq!(
             owner_of(&st, &record_key(&owned)).as_deref(),
             Some("alice"),
             "[{n}] control: the owner is unchanged"
         );
 
-        let (status, text) = put_secret(&st, Some(&token("carol")), &legacy, "s3cret").await;
-        assert_eq!(status, StatusCode::OK, "[{n}] {text}");
+        let (status, _) = put_secret(&st, Some(&token("carol")), &legacy, "s3cret").await;
+        assert_eq!(status, StatusCode::OK, "[{n}]");
         assert_eq!(owner_of(&st, &record_key(&legacy)), None, "[{n}] carol's value write claimed the ownerless secret");
     }
 }
@@ -825,12 +825,12 @@ async fn sp275_a_policy_less_ownerless_secret_is_not_claimed_either() {
         let legacy = format!("ws/{ws}/bare");
         seed(&st, &record_key(&legacy), None, None);
         let before = st.store.get_attrs(&record_key(&legacy)).expect("record");
-        let (status, text) = put_secret(&st, Some(&token("carol")), &legacy, "s3cret").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "[{n}] {}", text);
+        let (status, _) = put_secret(&st, Some(&token("carol")), &legacy, "s3cret").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "[{n}]");
         let after = st.store.get_attrs(&record_key(&legacy)).expect("record");
         assert_eq!(after, before, "[{n}] carol's refused write changed the record");
-        let (status, text) = put_secret(&st, Some(&token("carol")), &format!("ws/{ws}/free"), "s3cret").await;
-        assert_eq!(status, StatusCode::CREATED, "[{n}] control: carol may create beside it: {text}");
+        let (status, _) = put_secret(&st, Some(&token("carol")), &format!("ws/{ws}/free"), "s3cret").await;
+        assert_eq!(status, StatusCode::CREATED, "[{n}] control: carol may create beside it");
     }
 }
 
@@ -840,8 +840,8 @@ async fn sp275_a_fresh_secret_is_still_born_owned() {
         let n = b.name;
         let st = secrets_state(b.store.clone());
         let fresh = format!("ws/{}/fresh", uniq("w"));
-        let (status, text) = put_secret(&st, Some(&token("carol")), &fresh, "s3cret").await;
-        assert_eq!(status, StatusCode::CREATED, "[{n}] {text}");
+        let (status, _) = put_secret(&st, Some(&token("carol")), &fresh, "s3cret").await;
+        assert_eq!(status, StatusCode::CREATED, "[{n}]");
         assert_eq!(owner_of(&st, &record_key(&fresh)).as_deref(), Some("carol"), "[{n}] a secret records its creator");
     }
 }

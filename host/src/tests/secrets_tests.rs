@@ -35,7 +35,7 @@ fn delete(name: &str) -> Req {
 
 async fn stored(r: &Rig, name: &str, value: &str) -> R {
     let res = send(r, secret_req(name, json!({ "value": value }))).await;
-    assert!(res.status.is_success(), "store {name}: {} {}", res.status, res.text);
+    assert!(res.status.is_success(), "store {name}: {}", res.status);
     res
 }
 
@@ -127,14 +127,14 @@ async fn the_tag_of_a_secret_is_not_a_plain_hash() {
     let policy = json!({"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]});
     stored(&r, NAME, CANARY).await;
     let shared = send(&r, secret_req(NAME, json!({"$policy": policy}))).await;
-    assert_eq!(shared.status, StatusCode::OK, "{}", shared.text);
+    assert_eq!(shared.status, StatusCode::OK);
     let seen = send(&r, get(NAME).by("bob")).await;
-    assert_eq!(seen.status, StatusCode::OK, "{}", seen.text);
+    assert_eq!(seen.status, StatusCode::OK);
     let tag = seen.header("etag");
     assert_eq!(tag.len(), 66, "quoted, 64 hex digits: {tag}");
 
     let shown: Attrs = serde_json::from_str(&seen.text).expect("the members");
-    assert!(!shown.contains_key("$owner") && !shown.contains_key("$policy"), "{}", seen.text);
+    assert!(!shown.contains_key("$owner") && !shown.contains_key("$policy"));
     let held = record(&r, NAME);
     let (owner, text) = (held["$owner"].clone(), held["$policy"].clone());
     for owner in [None, Some(owner)] {
@@ -179,12 +179,12 @@ async fn a_later_anchor_above_a_secret_gives_its_owner_nothing() {
         let mut read_policy = get(&name);
         read_policy.query = "?meta=policy";
         let res = send(&r, as_mallory(read_policy)).await;
-        assert_eq!(res.status, StatusCode::NOT_FOUND, "{} ?meta=policy: {}", b.name, res.text);
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{} ?meta=policy", b.name);
         let open = json!({"$policy": {"read": ["sub:mallory"], "write": ["sub:mallory"], "delete": ["owner"]}});
         let bind = json!({"connectors": ["mallory/conn"]});
         for (what, body) in [("$policy", open), ("connectors", bind), ("value", json!({"value": "x"}))] {
             let res = send(&r, as_mallory(secret_req(&name, body))).await;
-            assert!(res.status.is_client_error(), "{} {what}: {} {}", b.name, res.status, res.text);
+            assert!(res.status.is_client_error(), "{} {what}: {}", b.name, res.status);
             assert!(!res.text.contains(CANARY));
             assert_eq!(record(&r, &name), before, "{} {what} changed the record", b.name);
         }
@@ -250,8 +250,8 @@ async fn a_connectors_entry_that_names_a_verb_is_refused() {
     let r = rig();
     for entry in ["a/b:c", "a:c", "/a/b:c", "a/b:", ":c"] {
         let res = send(&r, secret_req(NAME, json!({"value": CANARY, "connectors": ["ok/conn", entry]}))).await;
-        assert_eq!((res.status, res.code()), (StatusCode::BAD_REQUEST, "invalid-input"), "{entry}: {}", res.text);
-        assert!(!res.text.contains(CANARY) && !res.text.contains(entry), "{entry}: {}", res.text);
+        assert_eq!((res.status, res.code()), (StatusCode::BAD_REQUEST, "invalid-input"), "{entry}");
+        assert!(!res.text.contains(CANARY) && !res.text.contains(entry), "{entry}");
     }
     assert!(record(&r, NAME).is_empty() && r.vault.calls("put") == 0, "nothing is stored");
 }
@@ -282,8 +282,8 @@ async fn a_null_member_is_refused() {
         let mut body = json!({"value": CANARY});
         body[member] = Value::Null;
         let res = send(&r, secret_req(NAME, body)).await;
-        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{member}: {}", res.text);
-        assert!(!res.text.contains(CANARY), "{member}: {}", res.text);
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{member}");
+        assert!(!res.text.contains(CANARY), "{member}");
     }
     assert!(record(&r, NAME).is_empty() && r.vault.calls("put") == 0, "nothing is stored");
 }
@@ -330,8 +330,8 @@ async fn a_put_the_backend_refuses_leaves_the_secret_as_it_was() {
         let created = secret_req(NAME, json!({"value": CANARY}));
         r.vault.on(move |op, _, _| if op == "put" { act } else { Act::Go });
         let res = send(&r, created.clone()).await;
-        assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{}", res.text);
-        assert!(!res.text.contains(CANARY), "{}", res.text);
+        assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
+        assert!(!res.text.contains(CANARY));
         assert!(record(&r, NAME).is_empty() && r.vault.versions(NAME).is_empty(), "no half-made secret");
 
         r.vault.heal();
@@ -378,7 +378,7 @@ async fn a_record_write_that_landed_keeps_its_value_and_one_that_did_not_leaves_
 
     store.lose_next_put_attrs(&key);
     let res = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
-    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.text);
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(store.injected(), 1);
     assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two", "the landed version resolves");
 
@@ -394,7 +394,7 @@ async fn a_record_write_that_lands_after_its_error_finds_its_value() {
     send(&r, secret_req(NAME, json!({"value": "one", "connectors": ["alice/conn"]}))).await;
     store.delay_next_put_attrs(&record_key(NAME));
     let res = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
-    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.text);
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"one", "until it lands the secret is as it was");
     assert!(store.land_late_put_attrs());
     assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two");
@@ -413,7 +413,7 @@ async fn a_late_record_write_never_wins_over_a_newer_one() {
             }
             store.delay_next_put_attrs(&record_key(NAME));
             let late = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
-            assert_eq!(late.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", late.text);
+            assert_eq!(late.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
             if !(creates && deletes) {
                 stored(&r, NAME, "three").await;
             }
@@ -448,7 +448,7 @@ async fn a_write_that_finds_another_record_than_it_read_stores_nothing() {
         });
         let request = if op == "put" { secret_req(NAME, json!({"value": "two"})) } else { delete(NAME) };
         let res = send(&r, request).await;
-        assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{op}: {}", res.text);
+        assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{op}");
         assert_eq!(record(&r, NAME), other, "{op}: the other write stays");
         let kept = r.vault.versions(NAME);
         assert_eq!(kept.len(), usize::from(op == "put"), "{op}: {kept:?}");
@@ -564,7 +564,7 @@ async fn a_record_write_the_store_refuses_leaves_no_value() {
     for held in [false, true] {
         store.refuse_next_put_attrs(&record_key(NAME));
         let res = send(&r, secret_req(NAME, json!({"value": "two"}))).await;
-        assert!(res.status.is_client_error(), "held {held}: {} {}", res.status, res.text);
+        assert!(res.status.is_client_error(), "held {held}: {}", res.status);
         assert_agree(&r, NAME, "after a refused record write");
         stored(&r, NAME, "one").await;
     }
@@ -621,18 +621,18 @@ async fn a_value_over_the_limit_is_refused_alike_for_every_name() {
     let r = rig();
     let most = "é".repeat(crate::secrets::MAX_VALUE_BYTES / 2);
     let res = send(&r, secret_req(NAME, json!({"value": most, "connectors": ["alice/conn"]}))).await;
-    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text);
+    assert_eq!(res.status, StatusCode::CREATED);
     assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), most.as_bytes());
     let (before, puts) = (record(&r, NAME), r.vault.calls("put"));
     let body = json!({"value": format!("{most}x")});
     let mut said = Vec::new();
     for (name, who) in [(NAME, "alice"), (NAME, "bob"), ("ws/absent", "bob")] {
         let res = send(&r, secret_req(name, body.clone()).by(who).header("if-match", "\"stale\"")).await;
-        assert_eq!((res.status, res.code()), (StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large"), "{}", res.text);
+        assert_eq!((res.status, res.code()), (StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large"));
         assert!(!res.text.contains('é'), "the answer quotes the value");
         said.push(res.text);
     }
-    assert!(said.iter().all(|text| *text == said[0]), "{said:?}");
+    assert!(said.iter().all(|text| *text == said[0]), "the answers differ");
     assert_eq!((record(&r, NAME), r.vault.calls("put")), (before, puts), "nothing was stored");
 }
 
@@ -646,8 +646,8 @@ async fn a_delete_the_backend_fails_for_an_earlier_version_changes_nothing_and_a
     let (before, stays) = (record(&r, NAME), old.clone());
     r.vault.on(move |op, _, v| if op == "delete" && v == stays { Act::Fail } else { Act::Go });
     let res = send(&r, delete(NAME)).await;
-    assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{}", res.text);
-    assert!(!res.text.contains(CANARY), "the backend's own text stays out: {}", res.text);
+    assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
+    assert!(!res.text.contains(CANARY), "the backend's own text stays out");
     assert_eq!(record(&r, NAME), before, "the record is unchanged");
     assert_eq!(used(&r, NAME, "alice", "alice/conn").unwrap(), b"two", "and the secret still works");
     r.vault.heal();
@@ -669,7 +669,7 @@ async fn a_delete_the_backend_fails_for_the_value_in_service_leaves_a_record_a_r
             assert_eq!(matches!(used(&r, NAME, "alice", "alice/conn"), Err(Refused::NoValue)), gone);
             // A write without a value is still answered, and gives the secret no value back.
             let res = send(&r, secret_req(NAME, json!({"verifiers": []}))).await;
-            assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+            assert_eq!(res.status, StatusCode::OK);
             assert_eq!(matches!(used(&r, NAME, "alice", "alice/conn"), Err(Refused::NoValue)), gone);
             if retry {
                 assert_eq!(send(&r, delete(NAME)).await.status, StatusCode::NO_CONTENT);
@@ -782,7 +782,7 @@ async fn a_refused_write_or_delete_never_calls_the_backend() {
         ("a stale DELETE", delete(NAME).header("if-match", "\"stale\""), StatusCode::PRECONDITION_FAILED),
     ] {
         let res = send(&r, request).await;
-        assert_eq!(res.status, want, "{what}: {}", res.text);
+        assert_eq!(res.status, want, "{what}");
         assert_eq!(calls(&r), asked, "{what} called the backend");
         assert_eq!(record(&r, NAME), before, "{what} changed the record");
     }
@@ -813,7 +813,7 @@ async fn a_policy_that_does_not_parse_is_unavailable_and_never_a_decision() {
         ("?meta=access", access),
     ] {
         let res = send(&r, request).await;
-        assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{what}: {}", res.text);
+        assert_eq!((res.status, res.code()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{what}");
         assert_eq!(record(&r, NAME), broken, "{what} changed the record");
     }
     assert_eq!(r.vault.calls("put") + r.vault.calls("delete"), asked, "the backend was asked");
@@ -892,6 +892,17 @@ fn captured<T>(f: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
     (out, seen)
 }
 
+/// Two names that look alike differ in the log.
+#[test]
+fn a_name_with_an_unseen_character_is_escaped_in_the_audit_line() {
+    let r = rig();
+    for (sent, shown) in [("ws/a%E3%85%A4b", r"ws/a\u{3164}b"), ("ws/a%E2%80%8Bb", r"ws/a\u{200b}b")] {
+        let (res, events) = captured(send(&r, get(sent)));
+        let line = events.iter().find(|e| e.contains("secrets-audit:")).expect("an audit line").replace("\\\\", "\\");
+        assert!(line.contains(&format!("path={shown} ")), "{}: {line}", res.status);
+    }
+}
+
 #[test]
 fn every_request_writes_one_audit_line_with_its_operation_and_outcome() {
     let r = rig();
@@ -948,8 +959,8 @@ fn a_fault_has_an_audit_line_of_its_own() {
             _ => r.vault.on(|_, _, _| panic!("{CANARY}")),
         }
         let (res, events) = captured(send(&r, request));
-        assert_eq!(res.status, status, "{backend}: {}", res.text);
-        assert!(!holds_a_trace(&res.text), "{backend}: {}", res.text);
+        assert_eq!(res.status, status, "{backend}");
+        assert!(!holds_a_trace(&res.text), "{backend}");
         let lines: Vec<&String> = events.iter().filter(|e| e.contains("secrets-audit:")).collect();
         assert_eq!(lines.len(), 1, "{backend}: {events:#?}");
         assert!(lines[0].contains("op=put") && lines[0].contains(outcome), "{backend}: {}", lines[0]);
@@ -1045,7 +1056,7 @@ fn a_planted_value_is_in_no_answer_log_event_or_record() {
             for (i, request) in requests.iter().cloned().enumerate() {
                 let (res, events) = captured(send(&r, request));
                 let what = format!("{} request {i} (failing backend: {failing}): {}", b.name, res.status);
-                assert!(!holds_a_trace(&res.text), "{what}: the answer has it: {}", res.text);
+                assert!(!holds_a_trace(&res.text), "{what}: the answer has it");
                 assert!(!holds_a_trace(&format!("{:?}", res.headers)), "{what}: a header has it");
                 assert!(!events.iter().any(|e| holds_a_trace(e)), "{what}: a log event or a span has it: {events:#?}");
             }
@@ -1084,12 +1095,12 @@ async fn a_record_is_no_object() {
     for path in [NAME.to_string(), record_key(NAME), format!("%40secrets/{NAME}")] {
         for method in ["GET", "DELETE"] {
             let res = send(&r, Req::new(method, &format!("/act/{path}")).by("alice")).await;
-            assert!(res.status.is_client_error(), "{method} /act/{path}: {} {}", res.status, res.text);
+            assert!(res.status.is_client_error(), "{method} /act/{path}: {}", res.status);
         }
     }
     let listed = send(&r, Req::new("GET", "/act").by("alice")).await;
     assert_eq!(listed.status, StatusCode::OK);
-    assert!(!listed.text.contains("stripe"), "{}", listed.text);
+    assert!(!listed.text.contains("stripe"));
     assert!(!record(&r, NAME).is_empty(), "and the DELETEs removed nothing");
 }
 
@@ -1164,13 +1175,13 @@ async fn a_listing_of_secrets_loads_whole_records() {
             (json!(["ws/connectors/pay"]), json!([{"route": "hooks/pay:recv", "owner": "alice"}]));
         let lists = json!({"value": CANARY, "connectors": connectors, "verifiers": verifiers});
         let res = send(&r, secret_req(NAME, lists)).await;
-        assert!(res.status.is_success(), "{}: {} {}", b.name, res.status, res.text);
+        assert!(res.status.is_success(), "{}: {}", b.name, res.status);
         store.take_loads();
         let listed = send(&r, Req::new("GET", "/secrets").by("alice")).await;
         let want = json!([{
             "name": NAME, "version": version(&r, NAME), "connectors": connectors, "verifiers": verifiers,
         }]);
-        assert_eq!(listed.json["secrets"], want, "{}: {}", b.name, listed.text);
+        assert_eq!(listed.json["secrets"], want, "{}", b.name);
         let loads = store.take_loads();
         assert!(!loads.is_empty() && loads.iter().all(|l| l.names.is_none()), "{}: a load named its members", b.name);
     }
@@ -1181,7 +1192,7 @@ async fn a_host_without_a_backend_has_no_secrets() {
     let r = rig_with(Opts { no_secrets: true, ..Opts::default() }, |_| {});
     for request in [get(NAME), delete(NAME), secret_req(NAME, json!({"value": CANARY})), Req::new("GET", "/secrets")] {
         let res = send(&r, request).await;
-        assert_eq!((res.status, res.code()), (StatusCode::NOT_FOUND, "not-found"), "{}", res.text);
+        assert_eq!((res.status, res.code()), (StatusCode::NOT_FOUND, "not-found"));
         assert!(!res.text.contains(CANARY));
     }
 }

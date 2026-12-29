@@ -318,7 +318,7 @@ async fn deploy_verify_gated(st: &Arc<AppState>, owner: &str, route: &str) {
     let path = format!("ws/1/secrets/{}", ns());
     let body = json!({"value": KEY, "verifiers": [{"route": route, "owner": owner}]});
     let r = stock(st, "PUT", &format!("/secrets/{path}"), Some(&token(owner)), &[], Some(body)).await;
-    assert!(r.status.is_success(), "setup: the secret is written: {} {}", r.status, r.text);
+    assert!(r.status.is_success(), "setup: the secret is written: {}", r.status);
     let extra = format!("&http=true&request_headers=x-github-event&verify=github&verify_secret={path}&llm=deny");
     deploy_js(st, &token(owner), route, &extra, "function handle(i){ return {status: 200}; }").await;
     let info = st.exec.verb_info(route).expect("deployed");

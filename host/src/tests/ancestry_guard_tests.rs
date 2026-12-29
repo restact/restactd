@@ -440,7 +440,7 @@ async fn updating_an_existing_ownerless_object_is_not_a_creation() {
             let r = put_blob(&st, "bob", &format!("{t}/k")).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] blob update of an ownerless object: {}", r.text);
             let r = put_secret(&st, "bob", &format!("{t}/s")).await;
-            assert_eq!(r.status, StatusCode::OK, "[{n}] secret update of an ownerless record: {}", r.text);
+            assert_eq!(r.status, StatusCode::OK, "[{n}] secret update of an ownerless record");
         }
     }
     // The verb tier: a bound set and a foreign set-at on an existing ownerless object.

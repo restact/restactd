@@ -205,7 +205,7 @@ async fn put_ref(st: &Arc<AppState>, who: Option<&str>, value: &str, verifiers: 
 async fn write_ref(st: &Arc<AppState>, who: Option<&str>, path: &str, body: Value) {
     let (uri, tok) = (format!("/secrets/{path}"), who.map(token));
     let r = send(st, "PUT", &uri, tok.as_deref(), "application/json", body.to_string().into_bytes()).await;
-    assert!(r.status.is_success(), "setup: the secret is written: {} {}", r.status, r.text);
+    assert!(r.status.is_success(), "setup: the secret is written: {}", r.status);
 }
 
 /// A reference bound to `route` and `owner` with a key long enough to verify with.

@@ -1110,7 +1110,7 @@ S((info[4][0], port), H).serve_forever()
     # Both connectors use alice's one secret: a secret another owner cannot read would refuse the call before the scope gate is reached.
     if [ "$n" = 1 ]; then
       req -H "$ah" -X PUT -H "$JA" -d '{"value":"sk-test-0123456789-abcdef","connectors":["ws/1/connectors/llm","ws/2/connectors/llm"]}' "$B/secrets/ws/1/key"
-      [ "$ST" = 201 ] || bad "[$p] setup: PUT /secrets/ws/1/key: $ST $BODY"
+      [ "$ST" = 201 ] || bad "[$p] setup: PUT /secrets/ws/1/key: $ST"
     fi
     req -H "$ah" -X PUT -H "$JA" -d "{\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]},\"kind\":\"llm\",\"provider\":\"anthropic-messages/v1\",\"destination\":\"{\\\"host\\\":\\\"localhost\\\",\\\"port\\\":\\\"$port\\\",\\\"tls\\\":\\\"required\\\"}\",\"secretRefs\":\"[\\\"ws/1/key\\\"]\",\"models\":\"{\\\"default\\\":\\\"m\\\",\\\"allowed\\\":[\\\"m\\\"]}\",\"budget\":\"ws/$n/budget\"}" "$B/act/ws/$n/connectors/llm"
     case "$ST" in 20?) ok "[$p] the connector ws/$n/connectors/llm exists" ;; *) bad "[$p] connector ws/$n/connectors/llm: $ST $BODY" ;; esac
@@ -1368,7 +1368,12 @@ PY
 
 # ---- secrets over HTTP (ADR-0087) -------------------------------------------------------------------
 # secret_put <auth-header> <name> <JSON body> [curl args...]
-secret_put() { local ah="$1" name="$2" input="$3"; shift 3; req -H "$ah" "$@" -X PUT -H "$JA" -d "$input" "$B/secrets/$name"; }
+secret_put() {
+  local ah="$1" name="$2" input="$3"; shift 3
+  req -H "$ah" "$@" -X PUT -H "$JA" -d "$input" "$B/secrets/$name"
+  # Failure messages print the body, so an answer that holds a value is not kept.
+  case "$BODY" in *sk-test-canary*) BODY="(not shown)"; bad "the answer to a PUT of $name holds the value" ;; esac
+}
 version_of() { printf '%s' "$BODY" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'; }
 etag_of() { tr -d '\r' <"$HDR" | sed -n 's/^[Ee][Tt][Aa][Gg]: *//p'; }
 want_412() {
@@ -1411,7 +1416,7 @@ secret_cells() { # <label> [KEY=VAL...]
   secret_put "$AH" "$name" "{\"value\":\"$k-8\"}" -H 'Idempotency-Key: put-1' -H 'Prefer: respond-async'; want_status "[$p] ...and another with the same key" 200; v2="$(version_of)"
   [ -n "$v2" ] && [ "$v1" != "$v2" ] && ok "[$p] ...ran as well" || bad "[$p] the second PUT did not run: '$v1' then '$v2'"
   req -H "$AH" "$B/secrets/$name"; want_status "[$p] a GET" 200
-  case "$BODY" in *"$k"*|*'"value"'*) bad "[$p] the GET shows a value: $BODY" ;; *) ok "[$p] the GET shows no value" ;; esac
+  case "$BODY" in *"$k"*|*'"value"'*) bad "[$p] the GET shows a value" ;; *) ok "[$p] the GET shows no value" ;; esac
   [ "$(audits create "$name" ok)" = 1 ] && [ "$(audits rotate "$name" ok)" = 4 ] && [ "$(audits update "$name" ok)" = 1 ] && [ "$(audits get "$name" ok)" = 1 ] \
     && ok "[$p] each request wrote one audit line" || bad "[$p] audit lines: $(grep '^secrets-audit:' "$LOG")"
 

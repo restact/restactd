@@ -2130,9 +2130,9 @@ mod openbao {
         let stub = healthy_then(403, r#"{"errors":["SENTINEL-BODY permission denied"]}"#);
         let (host, _t) = boot_healthy(&format!("http://127.0.0.1:{}/secret", stub.port));
         let (status, body) = crate::secret::put_secret(&host.base, "ws/w1/secrets/k1", "v", &[]);
-        assert_eq!(status, 503, "the write must fail: {body}");
-        assert!(body.contains("the secrets backend did not store the value"), "not the backend's 503: {body}");
-        assert!(!body.contains("SENTINEL-BODY"), "the upstream body must never reach the caller: {body}");
+        assert_eq!(status, 503, "the write must fail");
+        assert!(body.contains("the secrets backend did not store the value"), "not the backend's 503");
+        assert!(!body.contains("SENTINEL-BODY"), "the upstream body must never reach the caller");
         let stderr = host.stderr_when(|s| s.contains("secrets backend: storing a value failed"));
         assert!(stderr.contains("secrets backend: storing a value failed"), "the failure is not logged:\n{stderr}");
         assert!(!stderr.contains("SENTINEL-BODY"), "the upstream body reached a log:\n{stderr}");

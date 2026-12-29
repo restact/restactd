@@ -839,11 +839,11 @@ fn b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_s
 
     // An unrelated, anonymous caller PUTs a DIFFERENT key.
     let (status, body) = host.put_secret("ws/bob/secrets/k", "bob-value");
-    assert_eq!(status, 503, "expected the backend-unreachable 503; body:\n{body}");
+    assert_eq!(status, 503, "expected the backend-unreachable 503");
     assert!(
         !body.contains(C7A_S1_SENTINEL),
         "another principal's secret value {C7A_S1_SENTINEL:?} must never reach an HTTP \
-         `detail`; body:\n{body}"
+         `detail`"
     );
     host.settle();
     let stderr = host.stderr_text();
@@ -1420,7 +1420,7 @@ fn sec_openbao_runtime_transport_error_keeps_the_address_out_of_the_503_detail()
     stub.stop_and_join();
     let (status, body) = host.put_secret("ws/w1/secrets/k1", "x");
     assert_eq!(status, 503, "expected the backend-unreachable 503");
-    assert!(body.contains("the secrets backend did not store the value"), "the 503 is not the backend's: {body}");
+    assert!(body.contains("the secrets backend did not store the value"), "the 503 is not the backend's");
     let dialed = format!("127.0.0.1:{port}");
     for (what, address) in [("host and port", dialed.as_str()), ("request path", "/v1/"), ("scheme", "http://")] {
         assert!(!body.contains(address), "the 503 detail names the backend's {what}");
@@ -1449,10 +1449,10 @@ fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_de
     let secrets_path = dir.path().join("secrets.json");
     let host = HostProc::start(&[("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display()))]);
 
-    let (status, body) = host.put_secret("ws/w1/secrets/c7a-stripe-key", "sekrit-1");
-    assert!((200..300).contains(&status), "create: {status} {body}");
-    let (status, body) = host.put_secret("ws/w1/secrets/c7a-stripe-key", "sekrit-2");
-    assert!((200..300).contains(&status), "rotate: {status} {body}");
+    let (status, _) = host.put_secret("ws/w1/secrets/c7a-stripe-key", "sekrit-1");
+    assert!((200..300).contains(&status), "create: {status}");
+    let (status, _) = host.put_secret("ws/w1/secrets/c7a-stripe-key", "sekrit-2");
+    assert!((200..300).contains(&status), "rotate: {status}");
     assert_eq!(host.delete("ws/w1/secrets/c7a-never-created"), 404, "delete of an absent key");
     assert_eq!(host.delete("ws/w1/secrets/c7a-stripe-key"), 204, "delete of the existing key");
     host.settle();
@@ -1517,8 +1517,8 @@ fn b6c7a_secrets_audit_line_survives_the_request_timeout_and_a_lost_client() {
     // Held as another server that shares the file holds it, so every write of this one waits.
     let lock = std::fs::File::create(dir.path().join("secrets.json.lock")).expect("the lock file");
     lock.lock().expect("lock");
-    let (status, body) = host.put_secret("ws/w1/c7a-timeout", "sekrit-1");
-    assert_eq!(status, 504, "{body}");
+    let (status, _) = host.put_secret("ws/w1/c7a-timeout", "sekrit-1");
+    assert_eq!(status, 504);
     let address = host.base.trim_start_matches("http://");
     let mut client = TcpStream::connect(address).expect("connect");
     let sent = r#"{"value":"sekrit-2"}"#;
@@ -1557,8 +1557,8 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audi
         ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let (status, body) = host.put_secret("ws/w1/secrets/c7a-json-key", "sekrit");
-    assert!((200..300).contains(&status), "{status} {body}");
+    let (status, _) = host.put_secret("ws/w1/secrets/c7a-json-key", "sekrit");
+    assert!((200..300).contains(&status), "{status}");
     host.settle();
     let stderr = host.stderr_text();
     let prefix = "secrets-audit: op=create path=ws/w1/secrets/c7a-json-key principal=anonymous outcome=ok ts=";
