@@ -292,7 +292,7 @@ If a verb passes a child's `cpu-budget` up as its own reply, the runner notes it
 
 ### Per-frame mode
 
-A host may answer `fuel.compose` by giving the child its verb's own fuel, returning `back` equal to `lent`, and ignoring `settle`. It answers `fuel.compose-limited` the same way, with the call held to its deadline. `limits.fuel` covers the child and every frame below it, so the host runs those frames on a ledger of their own, by steps 2 to 5 with `limits.fuel` as the pool. The calling frame still gets `back` equal to `lent`. Every other frame runs on a fresh budget and a tree can spend more than its root's fuel. Such a host relies on the draft's per-invocation exception to composition rule 3, which still needs the frames to run one at a time and a running frame to stop when the tree's deadline passes (H6). It MUST NOT advertise `maxComputeUnits` (H19).
+A host may answer `fuel.compose` by giving the child its verb's own fuel, returning `back` equal to `lent`, and ignoring `settle`. It answers `fuel.compose-limited` the same way when only `limits.wall-ms` is set, with the call held to its deadline. It keeps no compute budget for the tree, so it MUST refuse `limits.fuel` with `unsupported-feature` before the child runs, with `back` equal to `lent`. Every frame runs on a fresh budget and a tree can spend more than its root's fuel. Such a host relies on the draft's per-invocation exception to composition rule 3, which still needs the frames to run one at a time and a running frame to stop when the tree's deadline passes (H6). It MUST NOT advertise `maxComputeUnits` (H19).
 
 ### Trees with frames in another unit
 
