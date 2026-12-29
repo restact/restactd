@@ -64,7 +64,9 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
 - The key is shared by sync and `Prefer: respond-async` requests. A repeat of an
   async start replays the original `202` (same `Location`) and starts no second
   operation, even if that operation failed: use a new key to retry a failed
-  operation.
+  operation. An operation the host could not start before it stopped is the
+  exception: it ends as failed with `503` `unavailable` and frees the key, so a
+  repeat with the same key runs the action.
 
 ## Recommended retry pattern
 

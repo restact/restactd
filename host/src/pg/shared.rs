@@ -374,6 +374,28 @@ impl SharedState for PgSharedState {
         }
     }
 
+    fn idem_forget(&self, ck: &str, result: &[u8]) {
+        let pool = self.backend.pool();
+        let ck_s = ck_key(ck);
+        let (q, result) = (ck_s.clone(), result.to_vec());
+        let r = self.backend.block(async move {
+            sqlx::query("DELETE FROM idempotency WHERE ck = $1 AND state = 'done' AND result = $2")
+                .bind(&q)
+                .bind(&result)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "{} forget_failed ck={ck_s} err={e}",
+                crate::telemetry::facade::LOG_PG_IDEMPOTENCY
+            );
+        }
+    }
+
     fn op_create(&self, owner: &str) -> OpCreate {
         let id = format!("op-{}-{}", self.op_counter.fetch_add(1, Ordering::Relaxed), random_op_suffix());
         let pool = self.backend.pool();
@@ -1021,6 +1043,23 @@ mod tests {
             OpCreate::Created(id) => id,
             OpCreate::Saturated => panic!("op_create({owner}) saturated"),
         }
+    }
+
+    /// An operation that never ran takes back exactly the `202` its start stored (ADR-0166).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_forget_takes_back_only_the_outcome_it_names() {
+        let Some(url) = op_url("pg_idem_forget_takes_back_only_the_outcome_it_names") else { return };
+        let s = PgSharedState::new(op_backend(&url));
+        let ck = format!("forget-{}\0r\0k", random_op_suffix());
+        assert!(matches!(s.idem_claim(&ck), IdemOutcome::Claimed));
+        s.idem_forget(&ck, b"one");
+        assert!(matches!(s.idem_claim(&ck), IdemOutcome::InProgress), "a pending claim is left");
+        s.idem_commit(&ck, b"one".to_vec());
+        s.idem_forget(&ck, b"two");
+        assert!(matches!(s.idem_claim(&ck), IdemOutcome::Replay(_)), "another outcome is left");
+        s.idem_forget(&ck, b"one");
+        assert!(matches!(s.idem_claim(&ck), IdemOutcome::Claimed), "the key is new again");
+        s.idem_release(&ck);
     }
 
     /// #1097: a store failure while listing is an `Err` (the handler answers 503), not an

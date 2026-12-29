@@ -1728,6 +1728,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/server/serve.rs",
+        fragment: "{unstarted} accepted asynchronous operation(s) had not started when the host stopped and did not run; each is settled as failed and its Idempotency-Key is released",
+        level: "warn",
+        target: "TARGET_LIFECYCLE",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/server/serve.rs",
         fragment: "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own; unset it to use the default strict. Under implicit binding the ancestor-creation guard does not check verb definitions",
         level: "warn",
         target: "TARGET_BOOT",
@@ -1752,8 +1759,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c6_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        20,
-        "(The second shutdown signal's line added one, 19 to 20.) (The stripe-seed fatal pair added two, 17 to 19.) (restact#415: the three OIDC error/warning sites became one `fatal: OIDC configuration: \
+        21,
+        "(The unstarted operations' line added one, 20 to 21.) (The second shutdown signal's line added one, 19 to 20.) (The stripe-seed fatal pair added two, 17 to 19.) (restact#415: the three OIDC error/warning sites became one `fatal: OIDC configuration: \
          {{e}}` refusal, so 19 became 17.) The \
          pin file's own header table names 16 converted sites for cluster 6 (19 raw \
          `eprintln!` occurrences minus the P allowlist line minus the two pre-init-reachable \

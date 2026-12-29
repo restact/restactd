@@ -1653,7 +1653,7 @@ first request recorded no outcome and may still be running, and the action is no
 the key is removed, once it is older than both `RESTACT_PG_RETENTION_SECS` and that limit. The key is then new again. If the store cannot be asked about a key (PostgreSQL), the answer is `503` `unavailable` with `Retry-After: 1` and nothing runs. The key is scoped to the caller and the route, so the same key on another route
 runs normally. With `Prefer: respond-async` the first request's `202` (its `Location` and body) is the stored
 result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
-a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
+a failed operation. The exception is an operation the host accepted and could not start before it [stopped](operate/docker.md#stop-a-host): it ends as failed with `unavailable` and releases the key, so a repeat runs the action. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
 A synchronous run that ended in an error normally releases the key, so a repeat runs the action again. The exception is a
 write refused by a declared property's `acl` or `final`, which
 [ends the call](authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call): that `403` or `409` is the stored

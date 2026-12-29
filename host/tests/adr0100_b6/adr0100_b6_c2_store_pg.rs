@@ -778,6 +778,11 @@ const PG_SITES: &[(&str, &str, &str)] = &[
     ),
     (
         "src/pg/shared.rs",
+        "forget_failed ck={ck_s} err={e}",
+        "ERROR (a retry under that key replays the 202 of an operation that never ran)",
+    ),
+    (
+        "src/pg/shared.rs",
         "warning: async-op create failed ({e})",
         "WARN (explicit `warning:`; degrades to `Saturated`, a graceful caller-visible response)",
     ),
@@ -887,9 +892,9 @@ fn b6c2_pg_sites_table_has_the_expected_count_per_file() {
         });
     assert_eq!(counts.get("src/pg/coordinator.rs").copied().unwrap_or(0), 3);
     assert_eq!(counts.get("src/pg/events.rs").copied().unwrap_or(0), 13);
-    assert_eq!(counts.get("src/pg/shared.rs").copied().unwrap_or(0), 13);
+    assert_eq!(counts.get("src/pg/shared.rs").copied().unwrap_or(0), 14);
     assert_eq!(counts.get("src/pg/mod.rs").copied().unwrap_or(0), 5);
-    assert_eq!(PG_SITES.len(), 34);
+    assert_eq!(PG_SITES.len(), 35);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -1076,6 +1081,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/pg/shared.rs",
+        fragment: "{} forget_failed ck={ck_s} err={e}",
+        level: "error",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG_IDEMPOTENCY",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
         fragment: "warning: async-op create failed ({e})",
         level: "warn",
         target: "TARGET_STORE_PG",
@@ -1183,7 +1195,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 ];
 
 fn b6c2_every_converted_site_has_pinned_level_target_and_args() {
-    assert_eq!(SITE_TABLE.len(), 37, "cluster 2 has 37 sites (3 + 34)");
+    assert_eq!(SITE_TABLE.len(), 38, "cluster 2 has 38 sites (3 + 35)");
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),

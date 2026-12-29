@@ -182,6 +182,7 @@ pub(crate) fn mk_state_bound(
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
+        accepted_ops: crate::accepted_ops::AcceptedOps::new(),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(
@@ -596,6 +597,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
+        accepted_ops: crate::accepted_ops::AcceptedOps::new(),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(
@@ -11676,6 +11678,7 @@ fn oidc_state() -> Arc<AppState> {
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
+        accepted_ops: crate::accepted_ops::AcceptedOps::new(),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(
@@ -14188,6 +14191,9 @@ impl crate::shared_state::SharedState for ListFailsShared {
     }
     fn idem_release(&self, ck: &str) {
         self.0.idem_release(ck)
+    }
+    fn idem_forget(&self, ck: &str, result: &[u8]) {
+        self.0.idem_forget(ck, result)
     }
     fn op_create(&self, owner: &str) -> crate::shared_state::OpCreate {
         self.0.op_create(owner)

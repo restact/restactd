@@ -203,6 +203,10 @@ impl SharedState for RecShared {
         self.0.note("idem_release");
         self.0.inner.idem_release(ck)
     }
+    fn idem_forget(&self, ck: &str, result: &[u8]) {
+        self.0.note("idem_forget");
+        self.0.inner.idem_forget(ck, result)
+    }
     fn op_create(&self, owner: &str) -> OpCreate {
         let r = &self.0;
         r.note("op_create");
@@ -1144,6 +1148,92 @@ fn keyed_action_and_claim_limiter_off_runtime_thread_cases() {
         a_keyed_call_aborted_mid_claim_leaves_its_key_free,
         the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503,
         a_principal_past_its_claim_share_gets_429_and_others_are_unaffected,
+    );
+}
+
+fn op_name(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("a 202 body is JSON: {body}"));
+    v["name"].as_str().unwrap_or_else(|| panic!("the 202 body names its operation: {body}")).to_string()
+}
+
+/// The stop's wait as the server runs it, with the last start `window` after the signal.
+fn stop(st: &Arc<AppState>, window: Duration) -> tokio::task::JoinHandle<usize> {
+    let ops = st.accepted_ops.clone();
+    let until = tokio::time::Instant::now() + window;
+    tokio::spawn(async move { ops.drain(until, std::future::pending(), std::future::ready(())).await })
+}
+
+/// ADR-0166: an operation the stop came before never runs, ends as failed, and its key is new again.
+async fn an_operation_the_stop_came_before_is_settled_and_its_key_is_new_again() {
+    let rt = std::thread::current().id();
+    for leg in LEGS {
+        let fx = host(leg, None, 1);
+        let held = fx.st.wasm_limiter.clone().try_acquire_owned().expect("the only permit");
+        let (s, _, b) = async_post(&fx.st, "alice", Some("k-stop")).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] {b}");
+        let (s, _, replay) = async_post(&fx.st, "alice", Some("k-stop")).await;
+        assert_eq!((s, &replay), (StatusCode::ACCEPTED, &b), "[{leg}] the key replays while the operation waits");
+
+        let unstarted = tokio::time::timeout(WAIT, stop(&fx.st, Duration::ZERO)).await.expect("the stop ends").unwrap();
+        assert_eq!(unstarted, 1, "[{leg}]");
+        // Settled by the time the wait returns: nothing after it keeps the process alive.
+        let (s, op) = send(&fx.st, request_as("alice", "GET", &format!("/{}", op_name(&b)), None, false)).await;
+        assert_eq!(s, StatusCode::OK, "[{leg}] {op}");
+        assert!(op.contains("\"done\":true") && op.contains("\"unavailable\"") && op.contains("503"), "[{leg}] {op}");
+        assert_off_runtime(&fx.rec, rt, leg, &["idem_commit", "idem_forget", "op_settle"]);
+
+        drop(held);
+        // Another node on the same shared state, so a retry there runs.
+        let mut next = host(leg, None, 1);
+        Arc::get_mut(&mut next.st).expect("sole owner").shared = Arc::new(RecShared(fx.rec.clone()));
+        let (s, _, again) = async_post(&next.st, "alice", Some("k-stop")).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] {again}");
+        assert_ne!(op_name(&again), op_name(&b), "[{leg}] the retry replayed a 202 for a run that never happened");
+        wait_op_done(&next.st, "alice", &again, "the retry").await;
+        let runs = (fx.runs.load(Ordering::SeqCst), next.runs.load(Ordering::SeqCst));
+        assert_eq!(runs, (0, 1), "[{leg}] only the retry ran");
+    }
+}
+
+/// An operation that has not started at the signal still gets its turn, and the stop waits for it.
+async fn an_operation_waiting_at_the_signal_runs_before_the_stop_ends() {
+    for leg in LEGS {
+        let fx = host(leg, None, 1);
+        let held = fx.st.wasm_limiter.clone().try_acquire_owned().expect("the only permit");
+        let (s, _, b) = async_post(&fx.st, "alice", None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] {b}");
+        let stopping = stop(&fx.st, Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!stopping.is_finished(), "[{leg}] the stop ended with an accepted operation waiting");
+        drop(held);
+        assert_eq!(tokio::time::timeout(WAIT, stopping).await.expect("the stop ends").unwrap(), 0, "[{leg}]");
+        assert_eq!(fx.runs.load(Ordering::SeqCst), 1, "[{leg}]");
+        let (_, op) = send(&fx.st, request_as("alice", "GET", &format!("/{}", op_name(&b)), None, false)).await;
+        assert!(op.contains("\"done\":true") && op.contains("run-0"), "[{leg}] {op}");
+    }
+}
+
+/// Once the stop has closed the door a start is refused before an operation exists, and its key is free.
+async fn a_start_after_the_door_closed_is_refused_and_creates_nothing() {
+    for leg in LEGS {
+        let fx = host(leg, None, 256);
+        assert_eq!(stop(&fx.st, Duration::ZERO).await.unwrap(), 0);
+        let (s, h, b) = async_post(&fx.st, "alice", Some("k-late")).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "[{leg}] {b}");
+        assert!(b.contains("\"unavailable\"") && h.contains_key("retry-after"), "[{leg}] {b}");
+        assert!(!fx.rec.has("op_create"), "[{leg}] an operation was created");
+        assert!(fx.rec.has("idem_release"), "[{leg}] the key stayed claimed");
+        assert_eq!(fx.runs.load(Ordering::SeqCst), 0, "[{leg}]");
+    }
+}
+
+#[test]
+fn accepted_operations_at_a_stop_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        an_operation_the_stop_came_before_is_settled_and_its_key_is_new_again,
+        an_operation_waiting_at_the_signal_runs_before_the_stop_ends,
+        a_start_after_the_door_closed_is_refused_and_creates_nothing,
     );
 }
 
