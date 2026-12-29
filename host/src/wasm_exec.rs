@@ -2497,6 +2497,7 @@ fn persist_object_data_checked(
         if moved {
             return Err(redeclared());
         }
+        refuse_undeclared_shared(ctx, d)?;
         d.refuse_changed_shared(records.get(own.row.as_str()))?;
         if let Some(checked) = delete {
             // Every name is judged and no shared value is stored yet, so a refusal above commits none of them.
@@ -2622,6 +2623,38 @@ fn gone_value<'a>(
         "warning: object-data commit refused: the declaration of '{name}' on '{path}' was removed during the call"
     );
     true
+}
+
+/// A shared value is stored only while a definition at the frame's `def_path` declares its name `shared`. Asked
+/// under the shared lock, which an object delete holds too. A removal needs no definition.
+fn refuse_undeclared_shared(ctx: &ExecCtx, d: &ObjData) -> std::result::Result<(), InvokeError> {
+    let values = d.wrote_shared.iter().filter(|n| d.shared_attrs.contains_key(*n));
+    let written: std::collections::BTreeSet<&str> = values.map(String::as_str).collect();
+    if written.is_empty() {
+        return Ok(());
+    }
+    let store = ctx.coordinator.spans_nodes().then_some(&*ctx.store);
+    // ADR-0100 D10: both are chosen by a caller or a deployer.
+    let def = || crate::egress::escape_field(&d.def_path);
+    match ctx.registry.undeclared_shared(store, &d.def_path, written) {
+        Ok(None) => Ok(()),
+        Ok(Some(name)) => {
+            let (name, def) = (crate::egress::escape_field(name), def());
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "warning: object-data commit refused: no definition at '{def}' declares '{name}' shared"
+            );
+            Err(redeclared())
+        }
+        Err(e) => {
+            let def = def();
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "warning: object-data commit failed: the declarations at '{def}' could not be read: {e}"
+            );
+            Err(commit_fault("read", &e))
+        }
+    }
 }
 
 /// One buffered set or removal of `name` on `path`, judged by `rule`, as read for it at this commit. `row`
@@ -3501,11 +3534,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             }
             staged.push(Staged { merged, created, effective: true, announce, blob_removed });
         }
-        // A property refusal has returned by now; then a redeclaration or a removal, the changed shared value, the
-        // silent drop.
+        // A property refusal has returned by now; then a redeclaration or a removal, a shared value without a
+        // definition, the changed shared value, the silent drop.
         if moved {
             return Err(redeclared());
         }
+        refuse_undeclared_shared(ctx, d)?;
         d.refuse_changed_shared(records.get(own.row.as_str()))?;
         if let Some(e) = dropped.take() {
             return Err(e);

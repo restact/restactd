@@ -7,7 +7,7 @@
 //! path segment may be a wildcard (`{id}`) that matches any single concrete
 //! segment, giving bound-verb pattern matching.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use crate::policy::{Policy, PropScope, PropertyDef};
@@ -603,12 +603,16 @@ impl Pin {
 impl Entries {
     /// Whether a definition at exactly `path`, in one of `slots`, declares a `shared` property.
     fn shares_at(&self, path: &[Seg], slots: &[usize]) -> bool {
-        let shares = |e: &Entry| e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+        self.entries_at(path, slots).any(|e| e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared))
+    }
+
+    /// The entries at exactly `path`, of any verb name, in one of `slots`.
+    fn entries_at<'a>(&'a self, path: &'a [Seg], slots: &'a [usize]) -> impl Iterator<Item = &'a Entry> {
         self.roots
             .values()
             .filter_map(|root| root.at(path))
             .flat_map(|node| slots.iter().filter_map(|s| node.slots[*s]))
-            .any(|stamp| self.by_stamp.get(&stamp).is_some_and(shares))
+            .filter_map(|stamp| self.by_stamp.get(&stamp))
     }
 
     /// Every live entry in write order (a dormant upload is skipped). Each step is counted in tests, so an
@@ -1130,6 +1134,36 @@ impl Registry {
     /// verb name.
     pub(crate) fn native_shares_at(&self, def_path: &str) -> bool {
         self.inner.read_safe().shares_at(&parse_pattern(def_path), &[1])
+    }
+
+    /// The first of the `missing` names that no definition at exactly `def_path` declares `shared`. With a `store`
+    /// (a host that spans nodes) uploads are asked of it, and only natives are read here.
+    pub(crate) fn undeclared_shared<'n>(
+        &self,
+        store: Option<&dyn crate::store::Store>,
+        def_path: &str,
+        mut missing: BTreeSet<&'n str>,
+    ) -> std::io::Result<Option<&'n str>> {
+        let at = parse_pattern(def_path);
+        // An upload dormant under a native still declares its properties, so both slots count.
+        let slots: &[usize] = if store.is_some() { &[1] } else { &[0, 1] };
+        {
+            let inner = self.inner.read_safe();
+            let declared = inner.entries_at(&at, slots).flat_map(|e| &e.dv.data_properties);
+            for p in declared.filter(|p| p.scope == PropScope::Shared) {
+                missing.remove(p.name.as_str());
+            }
+        }
+        if let Some(store) = store.filter(|_| !missing.is_empty()) {
+            let keep = |route: &str| parse_pattern(crate::wasm_exec::split_route(route).0) == at;
+            // Stored routes are canonical, so the pattern's own records share this prefix.
+            store.visit_declarations(&[format!("{}:", render_path(&at))], &keep, &mut |rec| {
+                for p in rec.declared.iter().filter(|p| PropScope::from_str(&p.scope) == PropScope::Shared) {
+                    missing.remove(p.name.as_str());
+                }
+            })?;
+        }
+        Ok(missing.first().copied())
     }
 
     /// The rules in effect on `object_path` when a definition at exactly `def_path` declares a `shared` property,
