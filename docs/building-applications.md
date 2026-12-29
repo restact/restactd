@@ -290,7 +290,8 @@ an uploaded verb. The host applies the same routing, composition, accessor
 dispatch, caller permissions, policy checks and tenant quotas to both.
 
 Native code consumes no WebAssembly fuel and has no guest memory or compute
-limit. In discovery, `:verb/meta` and `/openapi.json`, its descriptor includes
+limit. Its name follows the same rule as an uploaded verb's (camelCase,
+`[a-z][a-zA-Z0-9]*`); with any other name the server does not start. In discovery, `:verb/meta` and `/openapi.json`, its descriptor includes
 `maxDurationSeconds` and omits `maxComputeUnits` and `maxMemoryBytes`.
 
 The deadline in `limits.wall_clock_ms` defaults to 2 seconds. When the native
