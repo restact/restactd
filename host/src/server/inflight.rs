@@ -114,6 +114,9 @@ async fn admit(shared: &Shared, req: &mut Request) -> Result<Held, Response> {
     // The probes carry no credential and must answer while a share is full; they take no permit
     // either, so a probe flood cannot hold the authenticated half's.
     if matches!(req.uri().path(), "/healthz" | "/readyz") {
+        if *shared.state.draining.borrow() {
+            return Err(crate::http_util::draining_problem());
+        }
         return Ok(Held { _slot: None, _permit: None });
     }
     let class = crate::with_delegation_recognised(

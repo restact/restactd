@@ -844,6 +844,8 @@ async fn the_stop_refuses_waiting_requests_behind_the_anonymous_share_too() {
     assert_stopping(&at_once(bob, "bob once the stop begins").await, "bob");
     let late = at_once(spawn(&app, get_req("/d", Some(&token("carol")))), "an authenticated latecomer").await;
     assert_stopping(&late, "an authenticated latecomer");
+    let probe = at_once(spawn(&app, get_req("/healthz", None)), "a probe after the stop").await;
+    assert_stopping(&probe, "a probe after the stop, as without a share");
     gate.release_all();
     finish(vec![anon, alice], "the requests that held permits").await;
     assert_eq!(gate.reached.load(Ordering::SeqCst), 2, "no refused request ran");

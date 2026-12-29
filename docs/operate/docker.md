@@ -249,7 +249,7 @@ docker compose up -d --build
 
 On the first `SIGTERM` or `SIGINT` the host accepts no new connection, ends every event stream, so that a client reconnects with `Last-Event-ID`, and finishes the requests in progress. A request that has not started, because it waits for a `RESTACT_MAX_INFLIGHT` permit or its head is still arriving, gets `503` `unavailable` with `Retry-After: 1` and does nothing.
 
-Usually the host exits as soon as the running requests are answered. A slow client can hold it for `RESTACT_REQUEST_TIMEOUT_MS` plus 5 seconds, 65 seconds by default. The host then closes the connections still open and logs how many. A second signal closes them at once. A checkpoint or a reset that is running still completes before the exit, and so does a verb that is already executing.
+Usually the host exits as soon as the running requests are answered. A slow client can hold it for `RESTACT_REQUEST_TIMEOUT_MS` plus 5 seconds, 65 seconds by default. The host then closes the connections still open and logs how many. A second signal is the hard stop: it closes every connection at once, so a caller whose request is still running gets no answer and must check whether it took effect. A checkpoint or a reset that is running still completes before the exit, and so does a verb that is already executing.
 
 Set the grace period above that wait. Docker kills a container 10 seconds after `docker stop`, and Kubernetes a pod after 30 seconds, unless you say otherwise:
 

@@ -1448,40 +1448,63 @@ pub(crate) fn drain_deadline(request_timeout_ms: u64) -> std::time::Duration {
 }
 
 /// Two watches, set on the first and on the second SIGINT (Ctrl-C) or SIGTERM (container stop, k8s rollout): the first
-/// starts the drain, the second ends it. The handlers live in one task, so a signal between the two is not lost.
+/// starts the drain, the second ends it. The handlers are in place on return and live in one task, so a signal between the
+/// two is not lost.
 fn shutdown_signals() -> (tokio::sync::watch::Receiver<bool>, tokio::sync::watch::Receiver<bool>) {
     let (first_tx, first) = tokio::sync::watch::channel(false);
     let (second_tx, second) = tokio::sync::watch::channel(false);
+    let mut signals = StopSignals::install();
     tokio::spawn(async move {
-        #[cfg(unix)]
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        #[cfg(unix)]
-        let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-        for (tx, line) in [
-            (first_tx, "shutdown signal received; draining in-flight requests"),
-            (second_tx, "second shutdown signal received; closing the connections still open"),
-        ] {
-            #[cfg(unix)]
-            tokio::select! {
-                () = next_signal(&mut term) => {}
-                () = next_signal(&mut int) => {}
-            }
-            #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!(target: telemetry::facade::TARGET_LIFECYCLE, "{line}");
-            let _ = tx.send(true);
-        }
+        signals.next().await;
+        tracing::info!(target: telemetry::facade::TARGET_LIFECYCLE, "shutdown signal received; draining in-flight requests");
+        let _ = first_tx.send(true);
+        signals.next().await;
+        tracing::info!(target: telemetry::facade::TARGET_LIFECYCLE, "second shutdown signal received; closing the connections still open");
+        let _ = second_tx.send(true);
     });
     (first, second)
 }
 
 #[cfg(unix)]
-async fn next_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
-    match signal {
-        Some(s) => {
-            s.recv().await;
+struct StopSignals {
+    term: Option<tokio::signal::unix::Signal>,
+    int: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl StopSignals {
+    fn install() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        Self { term: signal(SignalKind::terminate()).ok(), int: signal(SignalKind::interrupt()).ok() }
+    }
+
+    async fn next(&mut self) {
+        async fn one(signal: &mut Option<tokio::signal::unix::Signal>) {
+            match signal {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending().await,
+            }
         }
-        None => std::future::pending().await,
+        tokio::select! {
+            () = one(&mut self.term) => {}
+            () = one(&mut self.int) => {}
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct StopSignals;
+
+#[cfg(not(unix))]
+impl StopSignals {
+    fn install() -> Self {
+        Self
+    }
+
+    async fn next(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

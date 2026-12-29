@@ -1687,19 +1687,15 @@ pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// (escaped), so the body is NOT in [`EXPORT_BODY_TARGETS`]: it reaches stderr and no exporter.
 /// Under the default filter (`restact.` at info) these lines print.
 pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
-/// ADR-0100 B.6 cluster 6: `server/serve.rs`'s process-lifecycle notices — today,
-/// only the shutdown-signal-received drain notice (`shutdown_signal`).
-/// Fully static text; never guest- or caller-authored.
+/// `server/serve.rs`'s process-lifecycle notices: one line for the first shutdown signal and one for the second
+/// (`shutdown_signals`). Fully static text; never guest- or caller-authored.
 ///
-/// **body exported: path-free** (ADR-0100 D6;
-/// re-audited 2026-09-25 at 3b78013): ONE production site,
-/// `host/src/server/serve.rs`, `tracing::info!(target: TARGET_LIFECYCLE,
-/// "shutdown signal received; draining in-flight requests")` — a
-/// compile-time string literal, no interpolation, INFO level. Listed in
-/// [`EXPORT_BODY_TARGETS`] below.
+/// **body exported: path-free** (ADR-0100 D6; TWO production sites in `host/src/server/serve.rs`, each an INFO
+/// string literal with no interpolation). Listed in [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// `server/listen.rs`'s connection events: the throttled warnings (connection cap reached, per-source
-/// share reached, send buffer not set) and the debug line for a connection that ended on an error.
+/// share reached, send buffer not set), the warning that counts what a bounded stop closed, and the debug line
+/// for a connection that ended on an error.
 /// Each message carries variable names, host-computed numbers and an io or hyper error text only; no
 /// peer address, path or caller value.
 ///

@@ -579,7 +579,7 @@ def cell_D2(port, pid):
     s = partial_head(port)
     t0 = sigterm(pid)
     # The 2 s request timeout plus 5 s, with slack for a loaded machine.
-    exits("D2 a partial request head", pid, t0, 15, least=2.0)
+    exits("D2 a partial request head", pid, t0, 15, least=6.5)
 
 def cell_D3(port, pid):
     st = put(port, "/act/conn/big", b"x" * (8 * 1024 * 1024), "application/octet-stream")
@@ -588,7 +588,7 @@ def cell_D3(port, pid):
     r, _, _ = wait_readable(s, 10)
     if not (r and s.recv(12) == b"HTTP/1.1 200"): bad("D3 the large read did not start"); return
     t0 = sigterm(pid)
-    exits("D3 a client that stopped reading", pid, t0, 15, least=2.0)
+    exits("D3 a client that stopped reading", pid, t0, 15, least=6.5)
 
 def cell_D4(port, pid, log):
     s = partial_head(port); source = s.getsockname()[1]
@@ -683,7 +683,7 @@ def cell_G(port, pid, pause, path):
     admin_paused(port, pid, pause, path, "G")
 
 def cell_J(port, pid):
-    """A respond-async action that is still running at the signal. Records today's outcome."""
+    """A respond-async action that is still running at the signal: the host exits once it ends."""
     body = b"multi\ncall drainburn:run burn 300000000\nset async done"
     st, hd, _ = request(port, "POST", "/act/drainfx/2:probe", body, "Prefer: respond-async\r\n")
     loc = [l.split(":", 1)[1].strip() for l in hd.split("\r\n") if l.startswith("location:")]
@@ -836,6 +836,11 @@ boot_d() {
     cell "$c" "$PORT" "$HOST"
     drained_exit "$c"
   done
+  # The same refusal with the request cap off, where no permit is waited for.
+  if start_host "${short[@]}" RESTACT_MAX_INFLIGHT=0 "$@"; then
+    cell D6 "$PORT" "$HOST"
+    drained_exit "D6 with the cap off"
+  fi
   if start_host RESTACT_HEADER_READ_TIMEOUT_MS=off "$@"; then
     cell D4 "$PORT" "$HOST" "$LOG"
     drained_exit D4

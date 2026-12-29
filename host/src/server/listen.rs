@@ -790,10 +790,10 @@ pub(crate) async fn serve_with_limits(
         () = hurry => Some("a second shutdown signal arrived"),
     };
     if let Some(why) = cut_by {
+        let open = stats.open();
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_CONNECTIONS,
-            "warning: {why}: closing {} connection(s) still open",
-            stats.open()
+            "warning: {why}: closing {open} connection(s) still open"
         );
         let _ = cut_tx.send(true);
         drained.await;
