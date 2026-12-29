@@ -354,6 +354,7 @@ fn b6c34_egress_fatal_no_secrets_mount_stderr_byte_identical_and_exits_1() {
     let expected = "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a \
                      destination allowlist with nothing to splice is a misconfiguration. \
                          Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, \
+                    register HostBuilder::secret_lookup in a program that embeds the server, \
                     or unset RESTACT_EGRESS_ALLOW.";
     assert!(
         stderr.lines().any(|l| l == expected),
@@ -427,6 +428,7 @@ fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str,
 const FATAL_MSG: &str = "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — \
                           a destination allowlist with nothing to splice is a misconfiguration. \
                          Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, \
+                         register HostBuilder::secret_lookup in a program that embeds the server, \
                          or unset RESTACT_EGRESS_ALLOW.";
 const WARN_MSG: &str = "warning: RESTACT_EGRESS_ALLOW_LOOPBACK is set — the host will reach the \
                          loopback destination(s) [127.0.0.1] in plain http, with the \

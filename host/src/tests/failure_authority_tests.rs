@@ -364,7 +364,7 @@ fn bound_state(
         st.http_verbs = crate::http_verb::config_from_values(&crate::http_verb::EnvValues {
             handlers: Some("1"),
             webhook: Some("1"),
-            secrets_mount: true,
+            secrets_in_service: true,
             ..Default::default()
         })
         .expect("the switches parse");

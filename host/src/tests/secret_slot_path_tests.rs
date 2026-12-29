@@ -76,7 +76,7 @@ impl crate::secrets::SecretsBackend for RefusingBackend {
     fn delete(&self, _k: &str) -> std::io::Result<()> {
         Ok(())
     }
-    fn resolve(&self, _k: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, _k: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
         Ok(None)
     }
     fn ping(&self) -> std::io::Result<()> {

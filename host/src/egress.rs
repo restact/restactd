@@ -52,9 +52,9 @@ use base64::Engine as _;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
+use crate::secret_lookup::{NotBound, Refused, SecretRequest, SecretSource, SecretUse};
 use crate::secrets::SecretValue;
 use crate::store::ObjectPolicyRecord;
-use crate::wasm_exec::InvokeError;
 
 // ---------------------------------------------------------------------------
 // D9 — the stable `restact_code` taxonomy.
@@ -204,7 +204,9 @@ impl MediatedRequest {
             body: Vec::new(),
         }
     }
-    /// Add a caller-supplied request header (builder style).
+    /// Add a caller-supplied request header (builder style). A call that carries a header this server
+    /// reads the caller's identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its roles, scopes and
+    /// groups forms) is refused, so a route that passes its caller's headers on leaves those out.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into().to_ascii_lowercase(), value.into()));
         self
@@ -804,7 +806,7 @@ pub(crate) enum EgressBoot {
 /// rows can be unit-tested without spawning a process:
 ///
 /// - `allow` unset/empty → [`EgressBoot::Absent`], whatever else is set.
-/// - `allow` set without the secrets mount in service → FATAL (an allowlist
+/// - `allow` set with no secrets in service, neither the mount nor an embedder's lookup → FATAL (an allowlist
 ///   with nothing to splice is a misconfiguration; ADR-0087 D3's never-half-on
 ///   posture applied to this feature's own two halves).
 /// - `allow` set without `RESTACT_EGRESS_CONNECTOR_PREFIX` → FATAL (OQ5: the
@@ -816,7 +818,7 @@ pub(crate) fn decide_egress_boot(
     allow: Option<&str>,
     connector_prefix: Option<&str>,
     allow_loopback: bool,
-    mount_in_service: bool,
+    secrets_in_service: bool,
     ceilings: EgressCeilings,
 ) -> EgressBoot {
     // Unset (or whitespace) → the feature does not exist, whatever else is
@@ -825,11 +827,12 @@ pub(crate) fn decide_egress_boot(
     let Some(raw) = allow.map(str::trim).filter(|s| !s.is_empty()) else {
         return EgressBoot::Absent;
     };
-    if !mount_in_service {
+    if !secrets_in_service {
         return EgressBoot::Fatal(
             "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a \
              destination allowlist with nothing to splice is a misconfiguration. \
-             Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset \
+             Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, register \
+             HostBuilder::secret_lookup in a program that embeds the server, or unset \
              RESTACT_EGRESS_ALLOW."
                 .to_string(),
         );
@@ -1029,16 +1032,15 @@ pub(crate) fn connector_prefix_from_env() -> Option<String> {
 }
 
 /// Read the egress configuration from the environment and apply D8's interlock,
-/// exactly once, at boot. `mount_in_service` is whether the ADR-0087 secrets
-/// mount was actually opened (`open_secrets_backend_from_env` returned a
-/// boot-verified backend) — the SAME source discovery's `secrets-management`
-/// token reads, so the two halves of this interlock can't disagree.
+/// exactly once, at boot. `secrets_in_service` is whether a call could get a
+/// credential at all: the ADR-0087 backend was opened and boot-verified, or the
+/// embedder registered a lookup.
 ///
 /// FATAL outcomes print one `error:` line to **stderr** and return a `BootError`, matching the
 /// `open_backends` / governed-creation / secrets-backend precedents. Called from
 /// `serve()` only — never on the `RESTACT_WORKER` re-exec path, which returns
 /// through `run_worker` before `serve` is ever reached.
-pub(crate) fn egress_from_env(mount_in_service: bool) -> Result<Option<Arc<EgressConfig>>, crate::BootError> {
+pub(crate) fn egress_from_env(secrets_in_service: bool) -> Result<Option<Arc<EgressConfig>>, crate::BootError> {
     let allow = std::env::var("RESTACT_EGRESS_ALLOW").ok();
     let prefix = std::env::var("RESTACT_EGRESS_CONNECTOR_PREFIX").ok();
     let ceilings = EgressCeilings {
@@ -1070,7 +1072,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Result<Option<Arc<Egres
             return Err(crate::BootError::refused(e));
         }
     };
-    match decide_egress_boot(allow.as_deref(), prefix.as_deref(), allow_loopback, mount_in_service, ceilings) {
+    match decide_egress_boot(allow.as_deref(), prefix.as_deref(), allow_loopback, secrets_in_service, ceilings) {
         EgressBoot::Absent => {
             // D8: no token, no warning, no quota dimension, `mediated_call` →
             // `None`. A host with the mount in service and no allowlist boots
@@ -1326,7 +1328,10 @@ fn dispatch(
     // refusal above and inside the in-flight slot, so a resolved value's
     // lifetime is exactly the request being built.
     let (result, scrubber) = splice_request(state, &prepared, req);
-    let outcome = result.and_then(|spliced| send(cfg, &prepared, &spliced));
+    let outcome = result.and_then(|spliced| {
+        still_wanted(crate::wasm_exec::request_deadline())?;
+        send(cfg, &prepared, &spliced)
+    });
     // D7.1's backstop, applied to EVERY plane the caller can see: an
     // upstream that echoes the credential (an error page quoting the header
     // it received, a `Location` built from the request) cannot launder it
@@ -1631,115 +1636,41 @@ fn splice_request(
     (result, scrubber)
 }
 
-/// D4.1-D4.3, D4.6, D7.1: resolve every declared `secretRefs` reference for a
-/// connector — the two-sided binding + mount residency + read gate per
-/// reference (declaration order, all-or-nothing: every check that can refuse
-/// runs for EVERY reference before any value is resolved), then every value
-/// through `SecretsBackend::resolve()`, the D7.1 minimum-length and UTF-8
-/// gates, and `scrubber.learn()` on each as it resolves (so a refusal AFTER
-/// this point still leaves it protected — C1, fix round 2).
+/// A slow secret lookup can outlast the request, whose caller then has a `504`: the credential is not sent for them.
+pub(crate) fn still_wanted(deadline: Option<std::time::Instant>) -> Result<(), EgressError> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(EgressError::new(
+            "unavailable",
+            "the request's time ran out before the call was sent; rule deadline",
+        ));
+    }
+    Ok(())
+}
+
+/// D4.1-D4.3, D4.6, D7.1: the value of every reference in `secretRefs`, in declaration order, or a refusal of the
+/// whole call. Every check that can refuse runs for every reference before any value exists, then each value is
+/// fetched, checked for length and UTF-8 and learned by `scrubber` at once, so a refusal after that point still leaves
+/// it protected. An embedder's lookup answers both questions in one, so it is asked in the second pass.
 ///
-/// Extracted so the untyped connector's own template splice
-/// ([`splice_request_inner`]) and ADR-0095's typed `llm` splice
-/// (`host::llm::complete`) share the IDENTICAL implementation — the ONE
-/// place a mediated credential is EVER resolved, so both inherit the same
-/// refusal order and the same scrub timing by construction, not by two
-/// authors independently matching each other. Parametrized over
-/// `secrets_mount`/`secrets_backend`/`object_read` rather than
-/// `state: &AppState`: the untyped path passes `state`'s own fields; the
-/// typed path (which runs inside a wasm invocation, holding an `ExecCtx`
-/// rather than an `AppState`) passes ITS equivalents
-/// (`ExecCtx::secrets_mount_pattern`/`secrets_backend`/`read_object`).
+/// The untyped connector's splice ([`splice_request_inner`]) and the typed `llm` one (`host::llm::complete`) share
+/// it: the one place a mediated credential is resolved, with one refusal order and one scrub timing.
 pub(crate) fn resolve_secret_refs<'a>(
-    secrets_mount: Option<&str>,
-    secrets_backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
-    object_read: impl Fn(&str, &Principal) -> Result<Option<crate::store::Attrs>, InvokeError>,
+    source: &SecretSource<'_>,
     connector: &str,
     secret_refs: &'a [String],
     principal: &Principal,
     scrubber: &mut Scrubber,
 ) -> Result<std::collections::BTreeMap<&'a str, SecretValue>, EgressError> {
-    for reference in secret_refs {
-        // D4.2: mount-resident only. A placeholder naming an ordinary object is
-        // refused — its members are already readable through the data plane, and
-        // the splice must never become a second way to read one.
-        let on_mount = secrets_mount.map(|pattern| crate::secrets::mount_matches(pattern, reference)).unwrap_or(false);
-        if !on_mount {
-            return Err(EgressError::new(
-                SECRET_NOT_MOUNT,
-                format!(
-                    "{reference:?} is not under the configured secrets mount; rule \
-                     secret-not-mount"
-                ),
-            ));
-        }
-        // D4.3: `read` on the reference, under the CALLING principal, through the
-        // host's ordinary object read path — the use-grant's second half (D3).
-        // Absent and denied are one refusal, as everywhere else.
-        let record = object_read(reference, principal)
-            .map_err(|_| {
-                EgressError::new(
-                    "unavailable",
-                    "the secret reference's record could not be read from the object store".to_string(),
-                )
-            })?
-            .ok_or_else(|| {
-                EgressError::new(
-                    SECRET_DENIED,
-                    format!(
-                        "no secret reference readable at {reference:?} for this principal; rule \
-                     secret-denied"
-                    ),
-                )
-            })?;
-        // D4.1: the secret's own side of the binding. The reference lists the
-        // connectors it may ride; a grantee who creates their own connector and
-        // names this reference gets nothing, because the reference does not name
-        // theirs. Byte-for-byte, with no normalization on either side.
-        let bound = match record.get("connectors") {
-            None => Ok(false),
-            Some(serde_json::Value::String(raw)) => match serde_json::from_str::<serde_json::Value>(raw) {
-                Ok(serde_json::Value::Array(a)) if a.iter().all(|c| c.is_string()) => {
-                    Ok(a.iter().any(|c| c.as_str() == Some(connector)))
-                }
-                Ok(_) => Err("`connectors` is not a JSON array of strings"),
-                Err(_) => Err("`connectors` is not JSON"),
-            },
-            Some(_) => Err("`connectors` is not a string"),
-        }
-        // A malformed member fails closed with its own reason, not "not bound".
-        .map_err(|why| {
-            EgressError::new(
-                SECRET_NOT_BOUND,
-                format!("the secret reference {reference:?}: {why}; rule secret-not-bound"),
-            )
-        })?;
-        if !bound {
-            return Err(EgressError::new(
-                SECRET_NOT_BOUND,
-                format!(
-                    "the secret reference {reference:?} does not list connector {connector:?} \
-                     in its `connectors` member — a secret travels only where BOTH its owners \
-                     point; rule secret-not-bound"
-                ),
-            ));
-        }
-    }
-    // D4.6: resolve every declared reference, or send nothing. One of the three callers of
-    // `SecretsBackend::resolve()` (the others are the deploy-time verify check, ADR-0161 D22, and the webhook key cache, D17).
-    let backend = secrets_backend.ok_or_else(|| {
-        EgressError::new(
-            SECRET_UNRESOLVABLE,
-            "no secrets backend is in service on this host; rule secret-unresolvable".to_string(),
-        )
-    })?;
+    let request = |name: &'a str| SecretRequest { name, principal, usage: SecretUse::Connector { path: connector } };
+    let granted = secret_refs
+        .iter()
+        .map(|reference| source.check(&request(reference)).map_err(|r| secret_refused(reference, connector, r)))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut values: std::collections::BTreeMap<&str, SecretValue> = std::collections::BTreeMap::new();
-    for reference in secret_refs {
-        // The backend key is the reference's own concrete path (ADR-0087 R7) —
-        // the same derivation `secret_seal` writes under.
-        match backend.resolve(reference) {
-            Ok(Some(bytes)) => {
-                let value = SecretValue::new(bytes);
+    for (reference, granted) in secret_refs.iter().zip(&granted) {
+        // D4.6: every declared reference, or nothing is sent.
+        match source.value(&request(reference), granted) {
+            Ok(value) => {
                 // C1 (fix round 2): a value under the scrub floor can never be
                 // protected by D7.1's backstop — redacting a run that short
                 // would also redact ordinary text of the same length. Checked
@@ -1781,22 +1712,54 @@ pub(crate) fn resolve_secret_refs<'a>(
                 }
                 values.insert(reference.as_str(), value);
             }
-            // Absent key or backend failure: the WHOLE call refuses. There is
-            // never a partial send with an empty credential. The detail names
-            // the reference PATH and nothing else — never the error's own text,
-            // which a backend could echo material into.
-            Ok(None) | Err(_) => {
-                return Err(EgressError::new(
-                    SECRET_UNRESOLVABLE,
-                    format!(
-                        "the secret reference {reference:?} did not resolve; the call is refused \
-                         rather than sent without it; rule secret-unresolvable"
-                    ),
-                ))
-            }
+            Err(r) => return Err(secret_refused(reference, connector, r)),
         }
     }
     Ok(values)
+}
+
+/// A refused lookup in this surface's words. A detail names the reference and never the source's own error text.
+pub(crate) fn secret_refused(reference: &str, connector: &str, refused: Refused) -> EgressError {
+    let (code, detail) = match refused {
+        // D4.2: a splice must never become a second way to read an ordinary object's members.
+        Refused::NotMount => (
+            SECRET_NOT_MOUNT,
+            format!("{reference:?} is not under the configured secrets mount; rule secret-not-mount"),
+        ),
+        Refused::Fault(_) => {
+            ("unavailable", "the secret reference's record could not be read from the object store".to_string())
+        }
+        // D4.3: absent and denied are one refusal, as everywhere else.
+        Refused::Denied => (
+            SECRET_DENIED,
+            format!("no secret reference readable at {reference:?} for this principal; rule secret-denied"),
+        ),
+        // D4.1: the secret's own side of the binding. A malformed list fails closed with its own reason.
+        Refused::NotBound(NotBound::Malformed(why)) => {
+            (SECRET_NOT_BOUND, format!("the secret reference {reference:?}: {why}; rule secret-not-bound"))
+        }
+        Refused::NotBound(NotBound::Unlisted) => (
+            SECRET_NOT_BOUND,
+            format!(
+                "the secret reference {reference:?} does not list connector {connector:?} in its `connectors` member — \
+                 a secret travels only where BOTH its owners point; rule secret-not-bound"
+            ),
+        ),
+        Refused::NotBound(NotBound::ByLookup) => (
+            SECRET_NOT_BOUND,
+            format!(
+                "the secret reference {reference:?} may not be used by connector {connector:?}; rule secret-not-bound"
+            ),
+        ),
+        Refused::NoValue | Refused::Failed => (
+            SECRET_UNRESOLVABLE,
+            format!(
+                "the secret reference {reference:?} did not resolve; the call is refused rather than sent without \
+                 it; rule secret-unresolvable"
+            ),
+        ),
+    };
+    EgressError::new(code, detail)
 }
 
 fn splice_request_inner(
@@ -1876,10 +1839,10 @@ fn splice_request_inner(
     // extracted to [`resolve_secret_refs`] so ADR-0095's typed `llm` splice
     // (`host::llm::complete`) shares the IDENTICAL logic.
     let principal = &prepared.principal;
+    let read =
+        |path: &str, princ: &Principal| Ok(state.exec.object_get_for_use(path, princ)?.map(|(record, _)| record));
     let values = resolve_secret_refs(
-        state.secrets_mount.as_deref(),
-        state.secrets_backend.as_ref(),
-        |path, princ| Ok(state.exec.object_get_for_use(path, princ)?.map(|(record, _)| record)),
+        &state.secret_source(&read),
         &prepared.connector,
         &prepared.secret_refs,
         principal,
@@ -2042,6 +2005,12 @@ fn validate(
             format!("request target {:?} is refused — {why}; rule request-target", req.path_and_query),
         )
     })?;
+    if req.headers.iter().any(|(name, _)| is_identity_header(state, name)) {
+        return Err(EgressError::new(
+            "invalid-input",
+            "a request header is one this server reads the caller's identity from; rule identity-header",
+        ));
+    }
     // A2: caller headers and body are never scanned FOR SUBSTITUTION — no
     // placeholder in caller data is ever honored, expanded, or resolved. They
     // are examined exactly once for the literal `${secret:`, and that
@@ -2088,6 +2057,16 @@ fn validate(
     }
     refuse_withheld(&req.connector, &withheld, HOST_READ_MEMBERS)?;
     let parsed = validate_record(cfg, &req.connector, &record, path)?;
+    if parsed.splice.headers.iter().any(|(name, _)| is_identity_header(state, name)) {
+        return Err(EgressError::new(
+            EGRESS_CONNECTOR_INVALID,
+            format!(
+                "connector {:?}: `splice.headers` names a header this server reads the caller's identity \
+                 from; rule splice-identity-header",
+                req.connector
+            ),
+        ));
+    }
     Ok(Prepared {
         connector: req.connector.clone(),
         destination: parsed.destination,
@@ -3013,6 +2992,15 @@ const RESPONSE_HEADER_ALLOWLIST: [&str; 5] =
 /// Headers the HOST sets (D6): a caller may not frame the request.
 fn is_host_owned_header(name: &str) -> bool {
     matches!(name, "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade")
+}
+
+/// Whether this server reads the caller's identity from the header `name`, unsigned. A call may reach
+/// this server itself, from an address it trusts, and would then arrive as whoever the header names.
+/// The OIDC header is not one of them: its token is verified.
+fn is_identity_header(state: &AppState, name: &str) -> bool {
+    crate::http_verb::identity_headers(&state.trusted_headers, None)
+        .iter()
+        .any(|h| h.name.trim().eq_ignore_ascii_case(name.trim()))
 }
 
 /// The composition-budget fields the protocol reserves for an extension that defines calls between
@@ -4244,12 +4232,13 @@ mod tests {
         fn delete(&self, _key: &str) -> std::io::Result<()> {
             Ok(())
         }
-        fn resolve(&self, key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        fn resolve(&self, key: &str, version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
             self.resolves.fetch_add(1, Ordering::SeqCst);
             if self.fail.load(Ordering::SeqCst) {
                 return Err(std::io::Error::other("backend unreachable"));
             }
-            Ok(self.values.lock().unwrap().get(key).map(|v| zeroize::Zeroizing::new(v.clone())))
+            let value = self.values.lock().unwrap().get(key).filter(|_| version == "1").cloned();
+            Ok(value.map(zeroize::Zeroizing::new))
         }
         fn ping(&self) -> std::io::Result<()> {
             Ok(())
@@ -4679,6 +4668,15 @@ mod tests {
                 assert!(!e.detail.contains(SENTINEL), "a refusal detail never carries material: {e}");
             }
         }
+        fn only_the_value_of_the_version_the_record_names_is_spliced() {
+            // What a reset or a failed write left in the backend serves no later record of the name.
+            for (version, resolves) in [("2", 1), ("", 0)] {
+                let (st, backend) = credentialed(&[], &[("version", version)], &[(SECRET, SENTINEL)]);
+                let e = refused(&st, &alice(), &req(), SECRET_UNRESOLVABLE);
+                assert_rule(&e, "secret-unresolvable");
+                assert_eq!(backend.resolves(), resolves, "version {version:?}");
+            }
+        }
         fn a_caller_header_colliding_with_a_splice_slot_is_refused() {
             // D4.4: the caller chose a name the owner reserved.
             let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
@@ -4686,6 +4684,38 @@ mod tests {
             let e = refused(&st, &alice(), &r, SPLICE_SLOT_CONFLICT);
             assert_rule(&e, "splice-slot-conflict");
             assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
+        }
+        /// A host that takes its callers' identity from four headers.
+        fn trusting(mut st: Arc<AppState>) -> Arc<AppState> {
+            Arc::get_mut(&mut st).expect("sole owner").trusted_headers = crate::auth::TrustedHeaders {
+                subject_header: Some("X-Forwarded-User".into()),
+                roles_header: Some("X-Forwarded-Roles".into()),
+                scopes_header: Some("X-Forwarded-Scopes".into()),
+                groups_header: Some("X-Forwarded-Groups".into()),
+            };
+            st
+        }
+        fn a_caller_header_the_server_reads_an_identity_from_is_refused() {
+            let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+            let st = trusting(st);
+            for name in ["x-forwarded-user", "X-Forwarded-Roles", "X-FORWARDED-SCOPES", "x-Forwarded-groups"] {
+                let mut r = req();
+                // Pushed as written: `with_header` would put the name in lower case.
+                r.headers.push((name.to_string(), "mallory".to_string()));
+                let e = refused(&st, &alice(), &r, "invalid-input");
+                assert_rule(&e, "identity-header");
+                assert!(!e.detail.contains("mallory"), "the refusal repeats the header's value");
+            }
+            assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
+        }
+        fn a_splice_header_the_server_reads_an_identity_from_is_refused() {
+            for name in ["x-forwarded-user", "x-forwarded-roles", "x-forwarded-scopes", "x-forwarded-groups"] {
+                let splice = format!(r#"{{"headers":{{"{name}":"${{secret:{SECRET}}}"}}}}"#);
+                let (st, backend) = credentialed(&[("splice", &splice)], &[], &[(SECRET, SENTINEL)]);
+                let e = refused(&trusting(st), &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+                assert_rule(&e, "splice-identity-header");
+                assert_eq!(backend.resolves(), 0, "an invalid connector never resolves");
+            }
         }
         fn a_non_json_body_with_body_slots_is_refused() {
             // D4.4: the caller sent the wrong shape.
@@ -4704,7 +4734,10 @@ mod tests {
         crate::tests::test_support::run_cases!(
             a_reference_the_caller_cannot_read_is_refused,
             an_unresolvable_reference_refuses_the_whole_call,
+            only_the_value_of_the_version_the_record_names_is_spliced,
             a_caller_header_colliding_with_a_splice_slot_is_refused,
+            a_caller_header_the_server_reads_an_identity_from_is_refused,
+            a_splice_header_the_server_reads_an_identity_from_is_refused,
             a_non_json_body_with_body_slots_is_refused,
         );
     }
@@ -5070,6 +5103,19 @@ mod tests {
         (st, cfg, exec)
     }
 
+    /// A lookup that outlasts the request leaves a caller who already has a `504`: no credential is sent for them.
+    #[test]
+    fn a_call_whose_request_is_over_is_not_sent() {
+        let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let over = Some(std::time::Instant::now());
+        let err = crate::wasm_exec::with_request_deadline(over, || dispatch(&st, &cfg, &alice(), &req()))
+            .expect_err("the request is over");
+        assert_eq!(err.code, "unavailable");
+        assert!(err.detail.contains("rule deadline"), "another rule refused the call");
+        assert!(listener.requests().is_empty(), "nothing was sent");
+    }
+
     #[test]
     fn a_call_cases() {
         fn a_call_to_an_acknowledged_loopback_destination_is_performed() {
@@ -5403,6 +5449,16 @@ mod tests {
                 assert!(!head.contains(n), "{n} was sent: {head}");
             }
         }
+        /// Only the names this host is set up to trust are refused; any other name is an ordinary one.
+        fn an_identity_header_name_this_host_does_not_trust_is_sent() {
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (mut st, cfg) = loopback_call(listener.port);
+            Arc::get_mut(&mut st).expect("sole owner").trusted_headers.subject_header = Some("X-Auth-Email".into());
+            let r = req().with_header("X-Forwarded-User", "bob");
+            dispatch(&st, &cfg, &alice(), &r).expect("performed");
+            let head = listener.requests()[0].to_ascii_lowercase();
+            assert!(head.contains("x-forwarded-user: bob"), "an ordinary header travels");
+        }
         fn a_bodyless_request_carries_no_framing_headers() {
             // RFC 9110 8.6: a GET/DELETE with no content sends no `content-length: 0`.
             for method in ["GET", "DELETE"] {
@@ -5456,6 +5512,7 @@ mod tests {
         }
         crate::tests::test_support::run_cases!(
             a_handler_set_reserved_restact_budget_field_is_not_sent,
+            an_identity_header_name_this_host_does_not_trust_is_sent,
             a_bodyless_request_carries_no_framing_headers,
             caller_headers_keep_ureq2_value_and_append_semantics,
             an_empty_connection_does_not_consume_the_listeners_serve,
