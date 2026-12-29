@@ -27,6 +27,29 @@ fn opt<T>(v: Option<T>, f: impl Fn(&T) -> String) -> String {
     v.as_ref().map(f).unwrap_or_else(|| "none".into())
 }
 
+/// `json:<text>` is a JSON value, anything else is text.
+fn value(s: &str) -> PropertyValue {
+    s.strip_prefix("json:").map_or_else(|| PropertyValue::Text(s.into()), |j| PropertyValue::Json(j.into()))
+}
+
+/// `<fuel>,<wall-ms>`, `-` for a member that is not given.
+fn limits(s: &str) -> compose::CallLimits {
+    let (fuel, wall) = s.split_once(',').unwrap_or((s, "-"));
+    compose::CallLimits { fuel: fuel.parse().ok(), wall_ms: wall.parse().ok() }
+}
+
+fn page(p: object::QueryPage) -> String {
+    let objs: Vec<String> = p
+        .objects
+        .iter()
+        .map(|o| {
+            let props: Vec<String> = o.properties.iter().map(|(k, v)| format!("{k}={}", pv(v))).collect();
+            format!("{}[{}]@{}", o.path, props.join(","), pv(&o.order_value))
+        })
+        .collect();
+    format!("{}|{}", objs.join(";"), opt(p.cursor, |c| format!("{}:{}", c.order_value, c.path)))
+}
+
 fn unit(r: Result<(), InvocationError>) -> Result<Payload, InvocationError> {
     r.map(|()| b"ok".to_vec())
 }
@@ -70,6 +93,19 @@ impl Guest for Probe {
             }
             "api-root" => host::api_root(),
             "compose" => return compose::invoke(a, bc.as_bytes()),
+            // `compose-limited <verb> <fuel>,<wall-ms> [input]`
+            "compose-limited" => return compose::invoke_limited(a, c.as_bytes(), limits(b)),
+            // `compose-limited-burn <verb> <fuel>,<wall-ms> <n>`: answers the call, then works for `n` turns.
+            "compose-limited-burn" => {
+                let answer = match compose::invoke_limited(a, b"x", limits(b)) {
+                    Ok(out) => format!("ok:{}", String::from_utf8_lossy(&out)),
+                    Err(e) => format!("err:{}:{}", e.code, e.message),
+                };
+                for i in 0..c.parse().unwrap_or(0u64) {
+                    core::hint::black_box(i);
+                }
+                format!("{answer}|done")
+            }
             "publish" => return unit(event::publish(a, b, c)),
             "obj-path" => opt(object::path(), |s| s.clone()),
             "obj-get" => opt(object::get(a), pv),
@@ -81,6 +117,15 @@ impl Guest for Probe {
                 let (exp, val) = c.split_once(' ').unwrap_or((c, ""));
                 let expected = (exp != "-").then(|| PropertyValue::Text(exp.into()));
                 return unit(object::set_at_if(a, b, &PropertyValue::Text(val.into()), expected.as_ref()));
+            }
+            "obj-update-at" => return unit(object::update_at(a, b, &value(c))),
+            // `obj-update-at-if <path> <name> <expected|-> <compare|-> <value>`
+            "obj-update-at-if" => {
+                let mut rest = c.splitn(3, ' ');
+                let (exp, cmp, val) = (rest.next().unwrap_or("-"), rest.next().unwrap_or("-"), rest.next().unwrap_or(""));
+                let expected = (exp != "-").then(|| value(exp));
+                let compare = (cmp != "-").then_some(cmp);
+                return unit(object::update_at_if(a, b, &value(val), expected.as_ref(), compare));
             }
             "obj-remove" => return unit(object::remove(a)),
             "obj-remove-at" => return unit(object::remove_at(a, b)),
@@ -99,16 +144,19 @@ impl Guest for Probe {
             // `obj-query <prefix> <limit> [<cursor-order> <cursor-path>]`
             "obj-query" => {
                 let cursor = c.split_once(' ').map(|(o, p)| QueryCursor { order_value: o.into(), path: p.into() });
-                let page = object::query(a, Some("rank"), true, Some(("kind", "doc")), b.parse().unwrap_or(10), cursor.as_ref());
-                let objs: Vec<String> = page
-                    .objects
-                    .iter()
-                    .map(|o| {
-                        let props: Vec<String> = o.properties.iter().map(|(k, v)| format!("{k}={}", pv(v))).collect();
-                        format!("{}[{}]@{}", o.path, props.join(","), pv(&o.order_value))
-                    })
-                    .collect();
-                format!("{}|{}", objs.join(";"), opt(page.cursor, |c| format!("{}:{}", c.order_value, c.path)))
+                page(object::query(a, Some("rank"), true, Some(("kind", "doc")), b.parse().unwrap_or(10), cursor.as_ref()))
+            }
+            // `obj-query-select <prefix> <limit> <name,name|-> [<cursor-order> <cursor-path>]`, `-` selects nothing.
+            "obj-query-select" => {
+                let (names, rest) = c.split_once(' ').unwrap_or((c, ""));
+                let names: Vec<String> = names.split(',').filter(|n| *n != "-").map(String::from).collect();
+                let cursor = rest.split_once(' ').map(|(o, p)| QueryCursor { order_value: o.into(), path: p.into() });
+                let limit = b.parse().unwrap_or(10);
+                page(object::query_select(a, Some("rank"), true, Some(("kind", "doc")), limit, cursor.as_ref(), &names))
+            }
+            // The same call with every optional argument absent.
+            "obj-query-select-bare" => {
+                page(object::query_select(a, None, false, None, b.parse().unwrap_or(10), None, &[c.to_string()]))
             }
             "subject" => opt(identity::subject(), |s| s.clone()),
             "anonymous" => identity::is_anonymous().to_string(),

@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use wasm_runner_harness::fixtures::{self, FUEL};
 use wasm_runner_harness::frame;
 use wasm_runner_harness::tree::{DirectTree, Event, Ledger, Mode, Restactd, Tree};
-use wasm_runner_harness::Pair;
+use wasm_runner_harness::doubles::Failure;
+use wasm_runner_harness::{Doubles, Pair, Reply};
 
 const N: u64 = 1_000_000;
 const FUEL_IMPORT: &str = "restactd:wasm-runner/fuel@0.1.0";
@@ -57,7 +58,11 @@ fn assert_settled_once(events: &[Event], what: &str) {
 fn runtime_imports_pin_fuel_and_verbs_cannot_import_fuel() {
     let imports = Pair::get().runner_imports();
     assert!(imports.iter().any(|i| i == FUEL_IMPORT), "{imports:?}");
-    assert!(!imports.iter().any(|i| i.starts_with("rest-act:plugin/compose")), "{imports:?}");
+    // `fuel` takes `call-limits` from `compose`, so that instance is named for the type alone: the runner
+    // must still import none of its functions.
+    for name in imports.iter().filter(|i| i.starts_with("rest-act:plugin/compose")) {
+        assert_eq!(Pair::get().runner_imported_functions(name), Vec::<String>::new(), "{name}");
+    }
     // The verb-facing world minus compose, plus `fuel` and the WASI interfaces the runtime build's own
     // code pulls in: nothing else may appear or go missing, or a verb's world would stop being linkable.
     let want = [
@@ -81,7 +86,7 @@ fn runtime_imports_pin_fuel_and_verbs_cannot_import_fuel() {
     let wasi: Vec<&str> = wasi.iter().map(String::as_str).collect();
     let mut want: Vec<&str> = want.into_iter().chain(wasi).collect();
     want.sort_unstable();
-    let mut got: Vec<&str> = imports.iter().map(String::as_str).collect();
+    let mut got: Vec<&str> = imports.iter().map(String::as_str).filter(|i| *i != "rest-act:plugin/compose@0.1.0").collect();
     got.sort_unstable();
     assert_eq!(got, want);
 
@@ -195,6 +200,71 @@ fn settle_invariants_handed_cpu_budget_and_withheld_compose() {
     assert_eq!(back, 400);
     let l = tree.ledger();
     assert_eq!((l.pool(), l.held(frame)), (1000 - grant, 400));
+}
+
+/// Run the probe through the runtime build under `fuel`, with `metered` answering its limited compose.
+/// The answer, and each loan the runner made.
+fn limited(
+    fuel: u64,
+    input: &str,
+    metered: impl Fn(u64) -> (Result<Vec<u8>, Failure>, u64) + Send + 'static,
+) -> (Reply, Vec<u64>) {
+    let env = fixtures::compiled(&fixtures::probe());
+    let loans = Arc::new(Mutex::new(Vec::new()));
+    let seen = loans.clone();
+    let doubles = Doubles::default().with_metered(move |_, _, lent| {
+        seen.lock().expect("loans").push(lent);
+        metered(lent)
+    });
+    let reply = Pair::get().run_envelope(&env, fuel, fixtures::MEMORY, input.as_bytes(), doubles);
+    assert_eq!(reply.trace.of("compose.invoke-limited(").len(), 1, "{input}: {:?}", reply.trace);
+    let loans = loans.lock().expect("loans").clone();
+    (reply, loans)
+}
+
+#[test]
+fn limited_compose_lends_the_whole_store_and_takes_back_at_most_the_loan() {
+    const F: u64 = 20_000_000;
+    // More work than F pays for, and far less than F.
+    let (big, small) = (100_000_000u64, 1_000u64);
+    let ok = |back: fn(u64) -> u64| move |lent: u64| (Ok(b"child".to_vec()), back(lent));
+    let burn = |limits: &str, n: u64| format!("compose-limited-burn v {limits} {n}");
+
+    let (r, loans) = limited(F, &burn("5,-", small), ok(|lent| lent));
+    assert_eq!(r.ok(), b"ok:child|done");
+    assert!(loans[0] > F / 2 && loans[0] < F, "the whole of the frame's remaining fuel is lent: {loans:?}");
+
+    // A limit, however small, tightens the child only: it is not what the frame lends.
+    let (_, one) = limited(F, &burn("0000000001,-", small), ok(|lent| lent));
+    let (_, many) = limited(F, &burn("9999999999,-", small), ok(|lent| lent));
+    assert_eq!(one, many);
+    assert!(one[0] > F / 2, "{one:?}");
+
+    // A host that hands back more than was lent mints no fuel.
+    let (r, _) = limited(F, &burn("5,-", big), ok(|_| u64::MAX));
+    assert_eq!(r.err().code, "cpu-budget");
+    // Nothing handed back leaves nothing to run on.
+    let (r, _) = limited(F, &burn("5,-", small), ok(|_| 0));
+    assert_eq!(r.err().code, "cpu-budget");
+
+    // A passed call limit is the verb's to handle: it goes on with what was handed back.
+    let (r, loans) = limited(F, &burn("5,-", 100_000), |lent| {
+        (Err(("call-limit".into(), "the call passed its fuel limit".into())), lent)
+    });
+    assert_eq!(r.ok(), b"err:call-limit:the call passed its fuel limit|done");
+    assert_eq!(loans.len(), 1);
+}
+
+#[test]
+fn limited_compose_draws_on_the_tree_like_compose() {
+    let probe = fixtures::probe();
+    let tree = Tree::new(FUEL, Mode::Tree).route("probe:a", &probe, FUEL).route("burn:b", &fixtures::demo(), FUEL);
+    let out = tree.run("probe:a", &format!("compose-limited burn:b 5,7 burn {N}"));
+    assert_eq!(out.ok(), format!("burned {N}").as_bytes());
+    assert_eq!((out.grants().len(), out.lends().len(), out.backs().len()), (2, 1, 1), "{:?}", out.events);
+    assert!(out.backs()[0].1 < out.lends()[0].1, "the child's fuel is charged: {:?}", out.events);
+    assert_settled_once(&out.events, "limited compose");
+    conserved(&tree.ledger());
 }
 
 #[test]

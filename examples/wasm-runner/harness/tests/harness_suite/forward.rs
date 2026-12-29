@@ -35,8 +35,11 @@ fn plain() -> Doubles {
 }
 
 /// Every probe command that reaches a function which can fail, with the call it must leave.
-const FALLIBLE: [(&str, &str); 16] = [
+const FALLIBLE: [(&str, &str); 19] = [
     ("compose other:verb x", "compose.invoke("),
+    ("compose-limited other:verb 5,7 x", "compose.invoke-limited("),
+    ("obj-update-at /p k v", "object.update-at("),
+    ("obj-update-at-if /p k - - v", "object.update-at-if("),
     ("publish t n d", "event.publish("),
     ("obj-set k v", "object.set("),
     ("obj-set-at /p k v", "object.set-at("),
@@ -177,6 +180,77 @@ fn forwarded_object_interface_functions() {
     same("obj-query /q/ 5 3 /q/a", "object.query(", plain);
     // No match: an empty page and no cursor.
     same("obj-query /nothing/ 10", "object.query(", plain);
+}
+
+#[test]
+fn forwarded_limited_compose_keeps_verb_input_and_limits() {
+    let comp = || plain().with_compose(|v, i| Ok([v.as_bytes(), b"|", i].concat()));
+    let r = same("compose-limited other:verb 5,7 some input", "compose.invoke-limited(", comp);
+    assert_eq!(r.ok(), b"other:verb|some input");
+    assert_eq!(r.trace.lines(), [r#"compose.invoke-limited("other:verb", "some input", fuel=Some(5), wall-ms=Some(7))"#]);
+
+    // Both extremes, each member alone, and the two shapes the host has to refuse (none, zero).
+    for limits in ["18446744073709551615,4294967295", "5,-", "-,7", "-,-", "0,0"] {
+        same(&format!("compose-limited other:verb {limits}"), "compose.invoke-limited(", comp);
+    }
+
+    let r = same("compose-limited other:verb 5,7", "compose.invoke-limited(", || {
+        plain().with_compose(|_, _| Err(("call-limit".into(), "the call passed its fuel limit".into())))
+    });
+    let e = r.err();
+    assert_eq!((e.code.as_str(), e.message.as_str()), ("call-limit", "the call passed its fuel limit"));
+}
+
+#[test]
+fn forwarded_update_at_and_update_at_if() {
+    use PropertyValue::Text;
+    let seeded = || {
+        let mut d = plain();
+        d.objects.insert("/p#n".into(), Text("old".into()));
+        d.objects.insert("/p#rev".into(), PropertyValue::Json("3".into()));
+        d
+    };
+    same("obj-update-at /p n new value", "object.update-at(", seeded);
+    let r = same("obj-update-at /p n json:{\"a\":1}", "object.update-at(", seeded);
+    assert!(r.trace.lines()[0].ends_with(r#"json:{"a":1})"#), "{:?}", r.trace);
+    let r = same("obj-update-at /gone n v", "object.update-at(", seeded);
+    assert_eq!(r.err().code, "not-found");
+
+    // Every argument, with expected and compare each given and absent.
+    let r = same("obj-update-at-if /p n json:3 rev new value", "object.update-at-if(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.update-at-if("/p", "n", text:new value, Some("json:3"), Some("rev"))"#]);
+    let r = same("obj-update-at-if /p n old - new", "object.update-at-if(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.update-at-if("/p", "n", text:new, Some("text:old"), None)"#]);
+    let r = same("obj-update-at-if /p fresh - - json:1", "object.update-at-if(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.update-at-if("/p", "fresh", json:1, None, None)"#]);
+    let r = same("obj-update-at-if /p n stale - new", "object.update-at-if(", seeded);
+    assert_eq!(r.err().code, "precondition-failed");
+    let r = same("obj-update-at-if /gone n - - new", "object.update-at-if(", seeded);
+    assert_eq!(r.err().code, "not-found");
+}
+
+#[test]
+fn forwarded_query_select() {
+    let rows = || {
+        let mut d = plain();
+        for (_, properties, _) in &mut d.query_objects {
+            properties.push(("title".into(), PropertyValue::Text("t".into())));
+            properties.push(("meta".into(), PropertyValue::Json("[1]".into())));
+        }
+        d
+    };
+    let r = same("obj-query-select /q/ 5 meta,title 3 /q/a", "object.query-select(", rows);
+    assert_eq!(
+        r.trace.lines(),
+        [r#"object.query-select("/q/", Some("rank"), true, Some(("kind", "doc")), 5, Some(QueryCursor { order-value: "3", path: "/q/a" }), ["meta", "title"])"#]
+    );
+    assert!(String::from_utf8_lossy(r.ok()).contains("/q/a[title=text:t,meta=json:[1]]"), "{:?}", String::from_utf8_lossy(r.ok()));
+    // An empty list is passed on as empty.
+    let r = same("obj-query-select /q/ 1 -", "object.query-select(", rows);
+    assert!(r.trace.lines()[0].ends_with(", [])"), "{:?}", r.trace);
+    assert!(String::from_utf8_lossy(r.ok()).starts_with("/q/a[]@json:3|"), "{:?}", String::from_utf8_lossy(r.ok()));
+    same("obj-query-select-bare /q/ 0 title", "object.query-select(", rows);
+    same("obj-query-select /nothing/ 10 title", "object.query-select(", rows);
 }
 
 #[test]

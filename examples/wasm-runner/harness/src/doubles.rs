@@ -188,6 +188,15 @@ impl compose::Host for Doubles {
         self.denied()?;
         (self.compose)(&verb, &input).map_err(err)
     }
+    fn invoke_limited(&mut self, verb: String, input: Vec<u8>, limits: compose::CallLimits) -> Result<Vec<u8>, types::InvocationError> {
+        self.note(limited_line(&verb, &input, &limits));
+        self.denied()?;
+        (self.compose)(&verb, &input).map_err(err)
+    }
+}
+
+fn limited_line(verb: &str, input: &[u8], limits: &compose::CallLimits) -> String {
+    format!("compose.invoke-limited({verb:?}, {:?}, fuel={:?}, wall-ms={:?})", lossy(input), limits.fuel, limits.wall_ms)
 }
 
 /// The runtime build's compose. It leaves the same trace line as `compose.invoke`, so a verb's
@@ -195,16 +204,52 @@ impl compose::Host for Doubles {
 impl fuel::Host for Doubles {
     fn compose(&mut self, verb: String, input: Vec<u8>, lent: u64) -> fuel::Metered {
         self.note(format!("compose.invoke({verb:?}, {:?})", lossy(&input)));
-        let (reply, back) = match self.metered.as_mut() {
-            Some(f) => f(&verb, &input, lent),
-            None => (self.denied().map_err(|e| (e.code, e.message)).and_then(|()| (self.compose)(&verb, &input)), lent),
-        };
-        fuel::Metered { reply: reply.map_err(err), back }
+        self.answer_metered(&verb, &input, lent)
+    }
+    fn compose_limited(&mut self, verb: String, input: Vec<u8>, limits: compose::CallLimits, lent: u64) -> fuel::Metered {
+        self.note(limited_line(&verb, &input, &limits));
+        self.answer_metered(&verb, &input, lent)
     }
     fn settle(&mut self, left: u64) {
         if let Some(f) = self.settle.as_mut() {
             f(left);
         }
+    }
+}
+
+impl Doubles {
+    fn answer_metered(&mut self, verb: &str, input: &[u8], lent: u64) -> fuel::Metered {
+        let (reply, back) = match self.metered.as_mut() {
+            Some(f) => f(verb, input, lent),
+            None => (self.denied().map_err(|e| (e.code, e.message)).and_then(|()| (self.compose)(verb, input)), lent),
+        };
+        fuel::Metered { reply: reply.map_err(err), back }
+    }
+
+    /// The object at `path` is stored when the double holds any property of it.
+    fn stored(&self, path: &str) -> Result<(), types::InvocationError> {
+        let prefix = format!("{path}#");
+        if self.objects.keys().any(|k| k.starts_with(&prefix)) {
+            Ok(())
+        } else {
+            Err(err(("not-found".into(), "no object is stored at the path".into())))
+        }
+    }
+
+    fn query_page(&self, prefix: &str, limit: u32, selected: Option<&[String]>) -> object::QueryPage {
+        let objects: Vec<object::QueryObject> = self
+            .query_objects
+            .iter()
+            .filter(|(p, _, _)| p.starts_with(prefix))
+            .take(limit as usize)
+            .map(|(path, properties, order)| object::QueryObject {
+                path: path.clone(),
+                properties: properties.iter().filter(|(n, _)| selected.is_none_or(|s| s.contains(n))).cloned().collect(),
+                order_value: order.clone(),
+            })
+            .collect();
+        let cursor = objects.last().map(|o| object::QueryCursor { order_value: pv_text(&o.order_value), path: o.path.clone() });
+        object::QueryPage { objects, cursor }
     }
 }
 
@@ -321,6 +366,35 @@ impl object::Host for Doubles {
         self.objects.insert(key, value);
         Ok(())
     }
+    fn update_at(&mut self, path: String, name: String, value: object::PropertyValue) -> Result<(), types::InvocationError> {
+        self.note(format!("object.update-at({path:?}, {name:?}, {})", pv_text(&value)));
+        self.denied()?;
+        self.stored(&path)?;
+        self.objects.insert(format!("{path}#{name}"), value);
+        Ok(())
+    }
+    fn update_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        value: object::PropertyValue,
+        expected: Option<object::PropertyValue>,
+        compare: Option<String>,
+    ) -> Result<(), types::InvocationError> {
+        self.note(format!(
+            "object.update-at-if({path:?}, {name:?}, {}, {:?}, {compare:?})",
+            pv_text(&value),
+            expected.as_ref().map(pv_text)
+        ));
+        self.denied()?;
+        self.stored(&path)?;
+        let cur = self.objects.get(&format!("{path}#{}", compare.as_ref().unwrap_or(&name))).map(pv_text);
+        if cur != expected.as_ref().map(pv_text) {
+            return Err(err(("precondition-failed".into(), "expected value differs".into())));
+        }
+        self.objects.insert(format!("{path}#{name}"), value);
+        Ok(())
+    }
     fn remove(&mut self, name: String) -> Result<(), types::InvocationError> {
         self.note(format!("object.remove({name:?})"));
         self.denied()?;
@@ -408,19 +482,22 @@ impl object::Host for Doubles {
         self.note(format!(
             "object.query({prefix:?}, {order_by:?}, {descending}, {predicate:?}, {limit}, {cursor:?})"
         ));
-        let objects: Vec<object::QueryObject> = self
-            .query_objects
-            .iter()
-            .filter(|(p, _, _)| p.starts_with(&prefix))
-            .take(limit as usize)
-            .map(|(path, properties, order)| object::QueryObject {
-                path: path.clone(),
-                properties: properties.clone(),
-                order_value: order.clone(),
-            })
-            .collect();
-        let cursor = objects.last().map(|o| object::QueryCursor { order_value: pv_text(&o.order_value), path: o.path.clone() });
-        object::QueryPage { objects, cursor }
+        self.query_page(&prefix, limit, None)
+    }
+    fn query_select(
+        &mut self,
+        prefix: String,
+        order_by: Option<String>,
+        descending: bool,
+        predicate: Option<(String, String)>,
+        limit: u32,
+        cursor: Option<object::QueryCursor>,
+        properties: Vec<String>,
+    ) -> object::QueryPage {
+        self.note(format!(
+            "object.query-select({prefix:?}, {order_by:?}, {descending}, {predicate:?}, {limit}, {cursor:?}, {properties:?})"
+        ));
+        self.query_page(&prefix, limit, Some(&properties))
     }
 }
 
