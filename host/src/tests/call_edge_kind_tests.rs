@@ -273,6 +273,77 @@ async fn a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeh
     assert_eq!(allowed(&st, &route), strs(&[&format!("{ns}/{{x}}:go")]));
 }
 
+/// An entry no call can match is refused whole, naming the entry. That no call can match it is shown beside each row:
+/// its object path does not resolve whatever is deployed, or its verb name is one no definition may have.
+async fn an_entry_no_call_can_match_is_400_invalid_input_and_deploys_nothing() {
+    let registry = crate::registry::Registry::new();
+    let st = open(Arc::new(crate::store::MemStore::new()), None);
+    let tok = token("alice");
+    let ns = ns();
+    for (i, entry) in [
+        format!("{ns}/../b:x"),
+        format!("{ns}/./b:x"),
+        format!("{ns}/@shared:x"),
+        format!("@shared/{ns}:x"),
+        format!("{ns}:Bad-name"),
+        format!("{ns}:"),
+        format!("{ns}:a:B"),
+        format!("{ns}/b"),
+        "!!".to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (path, verb) = crate::wasm_exec::split_route(&entry);
+        let unresolvable = !path.is_empty()
+            && matches!(
+                crate::wasm_exec::resolve_route_def(&registry, path, "x"),
+                Err(crate::wasm_exec::InvokeError::NotFound)
+            );
+        assert!(unresolvable || !crate::wasm_exec::is_verb_name(verb), "{entry}: a call could match it");
+        let route = format!("{ns}n{i}:a");
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=action&calls={ns}:ok,{entry}")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "calls={entry}: {}", r.text);
+        assert_eq!(r.json["restact_code"], "invalid-input", "calls={entry}: {}", r.text);
+        assert!(r.json["detail"].as_str().is_some_and(|d| d.contains(&format!("'{entry}'"))), "{}", r.text);
+        assert!(st.store.deployments().expect("deployments").iter().all(|d| d.route != route), "{entry} deployed");
+    }
+    // Guards: an unbound verb in both spellings, and a name outside the usual characters.
+    for (i, entry) in
+        [":x".to_string(), "x".to_string(), format!("{ns}%20b/..c:x"), format!("{ns}/a@b:x")].into_iter().enumerate()
+    {
+        let r = deploy(&st, &tok, &format!("verb={ns}g{i}:a&kind=action&calls={entry}")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "calls={entry}: {}", r.text);
+        assert_eq!(r.json["warnings"].to_string().matches("names one object").count(), 0, "{entry}: {}", r.text);
+    }
+}
+
+/// A `{…}` segment in an entry names the object called that, so the deploy says it is no pattern.
+async fn an_entry_with_a_placeholder_segment_warns_that_it_names_one_object() {
+    let st = open(Arc::new(crate::store::MemStore::new()), None);
+    let tok = token("alice");
+    let ns = ns();
+    let warned = |r: &R| -> Vec<String> {
+        let all = r.json["warnings"].as_array().expect("warnings");
+        all.iter().filter_map(|w| w.as_str()).filter(|w| w.contains("names one object")).map(String::from).collect()
+    };
+    for (i, kind) in ["action", "function"].into_iter().enumerate() {
+        let q =
+            format!("verb={ns}w{i}:a&kind={kind}&calls={ns}/%7Bid%7D:go,{ns}/%7Bid%7D/:go,{ns}/1:go,{ns}/a%7Bb%7D:go");
+        let r = deploy(&st, &tok, &q).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        let w = warned(&r);
+        assert_eq!(w.len(), 1, "one for the one placeholder entry: {}", r.text);
+        assert!(w[0].contains(&format!("'{ns}/{{id}}:go'")) && w[0].contains("'*:go'"), "{}", w[0]);
+    }
+    // Many of them: the first eight are named, the rest counted.
+    let many = (0..20).map(|i| format!("{ns}/%7Bp{i}%7D:go")).collect::<Vec<_>>().join(",");
+    let r = deploy(&st, &tok, &format!("verb={ns}m:a&kind=action&calls={many}")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert_eq!(warned(&r).len(), 8, "{}", r.text);
+    assert!(r.text.contains("12 more calls entries"), "{}", r.text);
+}
+
 /// A pattern in the alias spelling `*/:x` is the pattern `*:x`: a function declaring it is refused, and an
 /// action records and keeps it as `*:x`.
 async fn a_pattern_in_the_alias_spelling_is_the_pattern() {
@@ -295,6 +366,8 @@ async fn an_entry_utf8_apply_declaring_alias_cases() {
         an_entry_that_is_not_utf8_is_400_invalid_input,
         the_bounds_apply_to_decoded_entries,
         a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeholder_entry_is_kept,
+        an_entry_no_call_can_match_is_400_invalid_input_and_deploys_nothing,
+        an_entry_with_a_placeholder_segment_warns_that_it_names_one_object,
         a_pattern_in_the_alias_spelling_is_the_pattern,
     );
 }
