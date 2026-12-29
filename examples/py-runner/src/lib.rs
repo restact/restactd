@@ -22,18 +22,24 @@
 //! to the host for, resolved by name in `run`'s dispatch loop:
 //!   * `log(msg)`               → host.log
 //!   * `compose(verb, input)`   → compose.invoke   (str in / str out)
+//!   * `compose_limited(verb, input="", fuel=None, wall_ms=None)` → compose.invoke-limited
 //!   * `publish(topic, name, data)` → event.publish (ADR-0030; gated by the event grant)
 //!   * `obj` is a host-provided dataclass; `obj.get(k)` / `obj.set(k, v)` /
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
 //!   * `obj.path()` → the concrete path of the bound object (or None);
 //!     `obj.set_at_if(path, name, value, expected=None)` → compare-and-swap write;
+//!     `obj.update_at(path, name, value)` /
+//!     `obj.update_at_if(path, name, value, expected=None, compare=None)` → the same writes,
+//!     never creating the object;
 //!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
 //!     `obj.delete()` / `obj.delete_at(path)` → delete an object, `obj.remove_bytes()` /
 //!     `obj.remove_bytes_at(path)` → remove its binary value;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
 //!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
-//!     back as `cursor=`).
+//!     back as `cursor=`);
+//!     `obj.query_select(prefix, properties, order_by=None, ...)` → the same page with only the
+//!     named properties of each row.
 //!   * `caller` is likewise a host dataclass for the ambient caller identity
 //!     (ADR-0027); `caller.subject()` / `caller.is_anonymous()` / `caller.roles()`
 //!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` /
@@ -751,13 +757,26 @@ fn invalid_input(detail: impl AsRef<str>) -> ExtFunctionResult {
     ExtFunctionResult::Error(host_exc("invalid-input", detail.as_ref()))
 }
 
-/// The argument `name`, given positionally at `index` or by keyword. A Python `None`
-/// reads as absent. Both forms at once is an error, as in Python.
-fn arg_or_kw<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<ObjectRef<'a>>, String> {
+/// The argument `name` as given, positionally at `index` or by keyword. Both forms at once is an
+/// error, as in Python.
+fn raw_arg<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<ObjectRef<'a>>, String> {
     match (args.arg(index), args.kwarg(name)) {
         (Some(_), Some(_)) => Err(format!("`{name}` was given twice")),
-        (a, k) => Ok(a.or(k).filter(|v| !is_none(*v))),
+        (a, k) => Ok(a.or(k)),
     }
+}
+
+/// `raw_arg` with a Python `None` read as absent.
+fn arg_or_kw<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<ObjectRef<'a>>, String> {
+    Ok(raw_arg(args, index, name)?.filter(|v| !is_none(*v)))
+}
+
+/// Refuse an extra positional or a keyword outside `names`.
+fn check_names(method: &str, args: &CallArgs, names: &[&str]) -> Result<(), String> {
+    if args.args().len() > names.len() || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
+        return Err(format!("`{method}` takes {}", names.join(", ")));
+    }
+    Ok(())
 }
 
 /// The value of the string-keyed attribute or dict entry `name` of a dataclass or dict.
@@ -777,41 +796,46 @@ fn str_member(o: ObjectRef<'_>, name: &str, what: &str) -> Result<String, String
 /// error (`script-error`). Both reach the caller as 422.
 type QueryArgs = (String, Option<String>, bool, Option<(String, String)>, u32, Option<object::QueryCursor>);
 
-fn read_query_args(args: &CallArgs) -> Result<QueryArgs, String> {
-    const NAMES: [&str; 6] = ["prefix", "order_by", "descending", "predicate", "limit", "cursor"];
-    if args.args().len() > NAMES.len() {
-        return Err("query takes at most 6 arguments".to_string());
+const QUERY_NAMES: [&str; 6] = ["prefix", "order_by", "descending", "predicate", "limit", "cursor"];
+const QUERY_SELECT_NAMES: [&str; 7] =
+    ["prefix", "properties", "order_by", "descending", "predicate", "limit", "cursor"];
+
+fn read_query_args(method: &str, args: &CallArgs, names: &[&str]) -> Result<QueryArgs, String> {
+    if args.args().len() > names.len() {
+        return Err(format!("{method} takes at most {} arguments", names.len()));
     }
     for (k, _) in args.kwargs() {
-        if !k.as_str().is_some_and(|n| NAMES.contains(&n)) {
-            return Err("query got an unexpected keyword argument".to_string());
+        if !k.as_str().is_some_and(|n| names.contains(&n)) {
+            return Err(format!("{method} got an unexpected keyword argument"));
         }
     }
-    let text = |i: usize| -> Result<Option<String>, String> {
-        match arg_or_kw(args, i, NAMES[i])? {
+    let arg = |name: &str| match names.iter().position(|n| *n == name) {
+        Some(i) => arg_or_kw(args, i, name),
+        None => Ok(None),
+    };
+    let text = |name: &str| -> Result<Option<String>, String> {
+        match arg(name)? {
             None => Ok(None),
-            Some(v) => {
-                v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{}` must be a string", NAMES[i]))
-            }
+            Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{name}` must be a string")),
         }
     };
-    let prefix = text(0)?.unwrap_or_default();
-    let order_by = text(1)?;
-    let descending = match arg_or_kw(args, 2, "descending")? {
+    let prefix = text("prefix")?.unwrap_or_default();
+    let order_by = text("order_by")?;
+    let descending = match arg("descending")? {
         None => false,
         Some(v) => v.as_bool().ok_or("`descending` must be a bool")?,
     };
-    let predicate = match arg_or_kw(args, 3, "predicate")? {
+    let predicate = match arg("predicate")? {
         None => None,
         Some(p) => Some((str_member(p, "key", "`predicate`")?, str_member(p, "value", "`predicate`")?)),
     };
-    let limit = match arg_or_kw(args, 4, "limit")? {
+    let limit = match arg("limit")? {
         None => 0,
         Some(v) => v.as_int().and_then(|n| u32::try_from(n).ok()).ok_or("`limit` must be a non-negative integer")?,
     };
     // The cursor is OPAQUE by contract: a verb threads back what it was handed. The host seals
     // it; one it did not issue for this exact query and caller fails with `invalid-input`.
-    let cursor = match arg_or_kw(args, 5, "cursor")? {
+    let cursor = match arg("cursor")? {
         None => None,
         Some(c) => Some(object::QueryCursor {
             order_value: str_member(c, "order_value", "`cursor`")?,
@@ -822,7 +846,7 @@ fn read_query_args(args: &CallArgs) -> Result<QueryArgs, String> {
 }
 
 fn query_call(args: &CallArgs) -> ExtFunctionResult {
-    match read_query_args(args) {
+    match read_query_args("query", args, &QUERY_NAMES) {
         Ok((prefix, order_by, descending, predicate, limit, cursor)) => {
             let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
             let page = object::query(&prefix, order_by.as_deref(), descending, predicate, limit, cursor.as_ref());
@@ -832,24 +856,85 @@ fn query_call(args: &CallArgs) -> ExtFunctionResult {
     }
 }
 
-/// The arguments of `obj.set(name, value)` / `set_at(path, name, value)` /
-/// `set_at_if(path, name, value, expected=None)`, each given positionally or by keyword. The
-/// string parameters are strict; `value` is any non-None Python value; `expected` None or left
-/// out means "iff absent". A bad one is `invalid-input` (the host is never called).
+/// `query_select`'s `properties`: a list or tuple of str, which may be empty.
+fn property_names(v: ObjectRef<'_>) -> Result<Vec<String>, String> {
+    let bad = || "`properties` must be a list or tuple of str".to_string();
+    if !matches!(unstable::node(v), MontyNode::List(_) | MontyNode::Tuple(_)) {
+        return Err(bad());
+    }
+    let items = v.items().ok_or_else(bad)?;
+    items.into_iter().map(|i| i.as_str().map(str::to_string).ok_or_else(bad)).collect()
+}
+
+/// `query`'s arguments with `prefix` and `properties` required.
+fn read_query_select_args(args: &CallArgs) -> Result<(QueryArgs, Vec<String>), String> {
+    let query = read_query_args("query_select", args, &QUERY_SELECT_NAMES)?;
+    arg_or_kw(args, 0, "prefix")?.ok_or("`prefix` is required")?;
+    let properties = arg_or_kw(args, 1, "properties")?.ok_or("`properties` is required")?;
+    Ok((query, property_names(properties)?))
+}
+
+fn query_select_call(args: &CallArgs) -> ExtFunctionResult {
+    match read_query_select_args(args) {
+        Ok(((prefix, order_by, descending, predicate, limit, cursor), properties)) => {
+            let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
+            let order_by = order_by.as_deref();
+            let page =
+                object::query_select(&prefix, order_by, descending, predicate, limit, cursor.as_ref(), &properties);
+            conv_result(query_page_to_monty(page))
+        }
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// An optional limit of `compose_limited`: a non-negative int no larger than `max`. A bool or a
+/// float is not one.
+fn limit_arg(args: &CallArgs, index: usize, name: &str, max: u64) -> Result<Option<u64>, String> {
+    let Some(v) = arg_or_kw(args, index, name)? else {
+        return Ok(None);
+    };
+    let n = match unstable::node(v) {
+        MontyNode::Int(i) => u64::try_from(*i).ok(),
+        // Bounded first: the decimal conversion is quadratic in the digit count.
+        MontyNode::BigInt(i) if i.bits() <= 64 => i.to_string().parse().ok(),
+        _ => None,
+    };
+    n.filter(|n| *n <= max).map(Some).ok_or_else(|| format!("`{name}` must be an integer from 0 to {max}"))
+}
+
+/// `compose_limited(verb, input="", fuel=None, wall_ms=None)`. No limit, or a zero, is the host's
+/// to refuse.
+fn read_compose_limited(args: &CallArgs) -> Result<(String, String, compose::CallLimits), String> {
+    check_names("compose_limited", args, &["verb", "input", "fuel", "wall_ms"])?;
+    let verb = arg_or_kw(args, 0, "verb")?.ok_or("`verb` is required")?;
+    let verb = verb.as_str().ok_or("`verb` must be a string")?.to_string();
+    let input = match raw_arg(args, 1, "input")? {
+        None => String::new(),
+        Some(v) => v.as_str().ok_or("`input` must be a string")?.to_string(),
+    };
+    let fuel = limit_arg(args, 2, "fuel", u64::MAX)?;
+    let wall_ms = limit_arg(args, 3, "wall_ms", u64::from(u32::MAX))?.map(|n| n as u32);
+    Ok((verb, input, compose::CallLimits { fuel, wall_ms }))
+}
+
+fn compose_limited_call(args: &CallArgs) -> ExtFunctionResult {
+    match read_compose_limited(args) {
+        Ok((verb, input, limits)) => compose_result(compose::invoke_limited(&verb, input.as_bytes(), limits)),
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// The arguments of `obj.set`, `set_at`, `set_at_if`, `update_at` and `update_at_if`, each given
+/// positionally or by keyword. The string parameters are strict; `value` is any non-None Python
+/// value; `expected` None or left out means the property is absent. A bad one is `invalid-input`
+/// (the host is never called).
 fn write_args(
     method: &str,
     args: &CallArgs,
     names: &[&str],
 ) -> Result<(Vec<String>, object::PropertyValue, Option<object::PropertyValue>), String> {
-    if args.args().len() > names.len() || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
-        return Err(format!("`{method}` takes {}", names.join(", ")));
-    }
-    let get = |i: usize| -> Result<Option<ObjectRef<'_>>, String> {
-        match (args.arg(i), args.kwarg(names[i])) {
-            (Some(_), Some(_)) => Err(format!("`{}` was given twice", names[i])),
-            (a, k) => Ok(a.or(k)),
-        }
-    };
+    check_names(method, args, names)?;
+    let get = |i: usize| raw_arg(args, i, names[i]);
     let n_str = names.iter().position(|n| *n == "value").unwrap_or(0);
     let mut strs = Vec::with_capacity(n_str);
     for (i, n) in names.iter().enumerate().take(n_str) {
@@ -864,17 +949,27 @@ fn write_args(
     Ok((strs, value, expected))
 }
 
+/// `update_at_if`'s `compare`: a str, or None or left out for `name` itself.
+fn compare_arg(args: &CallArgs) -> Result<Option<String>, String> {
+    let v = arg_or_kw(args, 4, "compare")?;
+    v.map(|v| v.as_str().map(str::to_string).ok_or_else(|| "`compare` must be a string".to_string())).transpose()
+}
+
 fn set_call(method: &str, args: &CallArgs) -> ExtFunctionResult {
     let names: &[&str] = match method {
         "set" => &["name", "value"],
-        "set_at" => &["path", "name", "value"],
-        _ => &["path", "name", "value", "expected"],
+        "set_at" | "update_at" => &["path", "name", "value"],
+        "set_at_if" => &["path", "name", "value", "expected"],
+        _ => &["path", "name", "value", "expected", "compare"],
     };
-    match write_args(method, args, names) {
-        Ok((s, v, e)) => unit_result(match method {
+    // `compare` is refused above for every method that does not name it.
+    match write_args(method, args, names).and_then(|w| Ok((w, compare_arg(args)?))) {
+        Ok(((s, v, e), compare)) => unit_result(match method {
             "set" => object::set(&s[0], &v),
             "set_at" => object::set_at(&s[0], &s[1], &v),
-            _ => object::set_at_if(&s[0], &s[1], &v, e.as_ref()),
+            "set_at_if" => object::set_at_if(&s[0], &s[1], &v, e.as_ref()),
+            "update_at" => object::update_at(&s[0], &s[1], &v),
+            _ => object::update_at_if(&s[0], &s[1], &v, e.as_ref(), compare.as_deref()),
         }),
         Err(m) => invalid_input(m),
     }
@@ -972,7 +1067,7 @@ fn ret(v: MontyObject) -> ExtFunctionResult {
 }
 
 /// Top-level external function names the host resolves as callables.
-const EXTERNALS: &[&str] = &["log", "api_root", "compose", "publish"];
+const EXTERNALS: &[&str] = &["log", "api_root", "compose", "compose_limited", "publish"];
 
 /// Resolve one external/method call to its `ExtFunctionResult`. `receiver` is the instance id
 /// of a method call's receiver, `None` for a bare function call. An `obj.*` method states
@@ -994,6 +1089,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "compose" if bare => with_strs_opt(function_name, args, ["verb", "input"], 1, |[v, i]| {
             compose_result(compose::invoke(&v, i.as_bytes()))
         }),
+        // compose_limited(verb, input?, fuel?, wall_ms?) → compose.invoke-limited (feature composition-limits).
+        "compose_limited" if bare => compose_limited_call(args),
         // publish(topic, name, data?) → event.publish (ADR-0030); gated by the
         // event grant. Throws on a denied/invalid publish.
         "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| {
@@ -1041,6 +1138,10 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "path" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(object::path()))),
         "query" if on(OBJ_INSTANCE) => query_call(args),
         "set_at_if" if on(OBJ_INSTANCE) => set_call(function_name, args),
+        // obj.update_at / obj.update_at_if: writes that never create (feature object-update).
+        "update_at" if on(OBJ_INSTANCE) => set_call(function_name, args),
+        "update_at_if" if on(OBJ_INSTANCE) => set_call(function_name, args),
+        "query_select" if on(OBJ_INSTANCE) => query_select_call(args),
         "shape" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(shape_to_monty(object::shape()))),
         "shape_at" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p))))

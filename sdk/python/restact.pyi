@@ -1,7 +1,7 @@
 """Types for the names the REST:ACT Python runner provides to a verb script.
 
 The runner is monty, a small Python interpreter, so these names need no import: the verb file uses
-`log`, `api_root`, `compose`, `publish`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
+`log`, `api_root`, `compose`, `compose_limited`, `publish`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
 `__builtins__.pyi` re-exports them as builtins for Pyright and Pylance.
 
 Property values are typed (`PropertyValue`): a `str` reads back as the same `str`, so the string "5" is not
@@ -46,6 +46,15 @@ def api_root() -> str:
 
 def compose(verb: str, input: str = "") -> str:
     """Call another verb by path and name, such as "docs/a:summarize", and return its output text."""
+    ...
+
+def compose_limited(
+    verb: str, input: str = "", fuel: Optional[int] = None, wall_ms: Optional[int] = None
+) -> str:
+    """`compose` with limits for this one call, over the called verb and everything it calls. Give at least one
+    limit, above zero: `fuel` in the host's compute unit, `wall_ms` in milliseconds from the moment the called
+    verb starts to run. A call that passes one raises, with `call-limit` in the message, and the script goes on.
+    Needs the `composition-limits` feature."""
     ...
 
 def publish(topic: str, name: str, data: str = "") -> None:
@@ -147,6 +156,24 @@ class Obj:
         """Write a property of another object. Raises if the caller may not write it."""
         ...
 
+    def update_at(self, path: str, name: str, value: PropertyValue) -> None:
+        """`set_at` that never creates: raises, with `not-found` in the message, when no object is stored at
+        `path`. Needs the `object-update` feature."""
+        ...
+
+    def update_at_if(
+        self,
+        path: str,
+        name: str,
+        value: PropertyValue,
+        expected: Optional[PropertyValue] = None,
+        compare: Optional[str] = None,
+    ) -> None:
+        """`set_at_if` on a stored object only: raises `not-found` when there is none, `precondition-failed` when
+        the value differs. `compare` names the property `expected` is compared with, by default `name`.
+        Needs the `object-update` feature."""
+        ...
+
     def set_subject(self, name: str) -> None:
         """Write the caller's real subject (not the value `subject()` returns) to a property of the bound object, without returning it."""
         ...
@@ -177,6 +204,20 @@ class Obj:
         """Read one page of the objects under a path prefix that the caller can read.
 
         A non-empty `prefix` must end in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`. `predicate` is `{"key": name, "value": text}`. Pass the previous page's `cursor` (or a dict holding both of its members exactly as received) to continue."""
+        ...
+
+    def query_select(
+        self,
+        prefix: str,
+        properties: Union[list[str], tuple[str, ...]],
+        order_by: Optional[str] = None,
+        descending: bool = False,
+        predicate: Optional[dict[str, str]] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[Union[QueryCursor, dict[str, str]]] = None,
+    ) -> QueryPage:
+        """`query`, returning only the named properties of each row, at most 1024 names; an empty list selects
+        none. A name that is not set or not readable is left out. Needs the `verb-object-query-select` feature."""
         ...
 
     def shape(self) -> ObjShape:

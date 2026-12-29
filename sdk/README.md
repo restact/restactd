@@ -131,7 +131,7 @@ Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (functi
 ## Editor types for JavaScript and Python verbs
 
 The runners make `obj`, `caller`, `log`, `apiRoot` (Python `api_root`), `compose`,
-`publish` and `llm` available without an import. If your editor flags them as undefined,
+`composeLimited` (Python `compose_limited`), `publish` and `llm` available without an import. If your editor flags them as undefined,
 add the type files below. Run `make check-verb-types` to check the runners, WIT and type
 files against [`bindings.json`](bindings.json).
 
@@ -179,11 +179,14 @@ Pyright, which otherwise warns that the stub has no source module:
 ```python
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from restact import obj, caller, log, api_root, compose, publish, llm  # pyright: ignore[reportMissingModuleSource]
+    from restact import obj, caller, log, api_root, compose, compose_limited, publish, llm  # pyright: ignore[reportMissingModuleSource]
 ```
 
 The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,
+`obj.update_at(path, name, value)`, `obj.update_at_if(path, name, value, expected=None, compare=None)`,
 `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)`,
+`obj.query_select(prefix, properties, order_by=None, ...)`,
+`compose_limited(verb, input="", fuel=None, wall_ms=None)`,
 `caller.actor()` and `caller.invoker()`, and the stubs declare them. Every call except `log` takes
 its arguments by keyword as well as by position (`llm.complete`'s keyword is `req`, which the stub
 leaves undeclared).

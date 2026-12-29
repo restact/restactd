@@ -21,8 +21,10 @@
 //! The user writes `function invoke(input) { ... }`; in an HTTP verb (mode 0x03) a script may define
 //! `function handle(input)` instead and return `{status, headers, body}`. The runner exposes the host
 //! capabilities as JS globals — `log` and `console.{log,info,debug,warn,error}`, `compose(verb, input)`,
+//! `composeLimited(verb, input, {fuel, wallMs})`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
-//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
+//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, `obj.updateAt(path, k, v)`/`obj.updateAtIf(…)`,
+//! `obj.query(opts)`/`obj.querySelect(opts)`,
 //! `obj.remove(k)`/`obj.removeAt(path, k)`, `obj.delete()`/`obj.deleteAt(path)`,
 //! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
@@ -584,6 +586,45 @@ fn js_to_expected<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<Option
     js_to_pv(ctx, v).map(Some)
 }
 
+/// The largest integer a JS number holds exactly.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// One member of `composeLimited`'s limits; `null` and `undefined` are "none".
+fn js_limit<'js>(ctx: &Ctx<'js>, limits: &Object<'js>, name: &str, max: u64) -> rquickjs::Result<Option<u64>> {
+    let v: Value = limits.get(name)?;
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    match v.as_number() {
+        Some(n) if n >= 0.0 && n.fract() == 0.0 && n <= max as f64 => Ok(Some(n as u64)),
+        _ => Err(throw(ctx, "invalid-input", &format!("`{name}` must be an integer from 0 to {max}"))),
+    }
+}
+
+/// `composeLimited`'s limits argument. No member, or a zero, is the host's to refuse.
+fn js_call_limits<'js>(ctx: &Ctx<'js>, limits: Option<Value<'js>>) -> rquickjs::Result<compose::CallLimits> {
+    let Some(limits) = limits.as_ref().and_then(Value::as_object) else {
+        return Err(throw(ctx, "invalid-input", "`limits` must be an object {fuel?, wallMs?}"));
+    };
+    let fuel = js_limit(ctx, limits, "fuel", MAX_SAFE_INTEGER)?;
+    let wall_ms = js_limit(ctx, limits, "wallMs", u64::from(u32::MAX))?.map(|n| n as u32);
+    Ok(compose::CallLimits { fuel, wall_ms })
+}
+
+/// `querySelect`'s `properties`: required, an array of strings, which may be empty.
+fn js_property_names<'js>(ctx: &Ctx<'js>, opts: &Object<'js>) -> rquickjs::Result<Vec<String>> {
+    let bad = || throw(ctx, "invalid-input", "`properties` must be an array of strings");
+    let v: Value = opts.get("properties")?;
+    let Some(array) = v.as_array() else {
+        return Err(bad());
+    };
+    let mut names = Vec::new();
+    for item in array.iter::<Value>() {
+        names.push(item?.as_string().ok_or_else(bad)?.to_string()?);
+    }
+    Ok(names)
+}
+
 /// An object-shape (ADR-0033) crossing into JS as a plain object
 /// `{ properties, children, verbs }` (each a string array). A local newtype so we
 /// can `impl IntoJs` (rquickjs threads the `Ctx`, avoiding lifetime-bound returns
@@ -892,6 +933,28 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         })?;
     g.set("compose", compose_fn)?;
 
+    // composeLimited(verb, input?, {fuel?, wallMs?}) → compose with limits for this one call
+    // (feature `composition-limits`).
+    let compose_limited_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, verb: String, input: Opt<Value<'js>>, limits: Opt<Value<'js>>| -> rquickjs::Result<String> {
+            let body = match input.0 {
+                Some(v) if !v.is_undefined() => v
+                    .as_string()
+                    .ok_or_else(|| throw(&ctx, "invalid-input", "`input` must be a string when present"))?
+                    .to_string()?,
+                _ => String::new(),
+            };
+            let limits = js_call_limits(&ctx, limits.0)?;
+            live(&ctx)?;
+            match compose::invoke_limited(&verb, body.as_bytes(), limits) {
+                Ok(out) => Ok(String::from_utf8_lossy(&out).into_owned()),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        },
+    )?;
+    g.set("composeLimited", compose_limited_fn)?;
+
     // publish(topic, name, data?) → event.publish (ADR-0030); throws if the verb
     // is not granted the event capability or the topic is invalid.
     let publish_fn = Function::new(
@@ -1072,6 +1135,49 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             },
         )?,
     )?;
+    // obj.updateAt / obj.updateAtIf → feature `object-update`: setAt and setAtIf that never create.
+    // `compare` names the property `expected` is compared with; `null` or left out is `name`.
+    obj.set(
+        "updateAt",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, path: String, key: String, val: Value<'js>| -> rquickjs::Result<()> {
+                let val = js_to_pv(&ctx, val)?;
+                live(&ctx)?;
+                object::update_at(&path, &key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
+            },
+        )?,
+    )?;
+    obj.set(
+        "updateAtIf",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             path: String,
+             key: String,
+             val: Value<'js>,
+             expected: Opt<Value<'js>>,
+             compare: Opt<Value<'js>>|
+             -> rquickjs::Result<()> {
+                let val = js_to_pv(&ctx, val)?;
+                let expected = match expected.0 {
+                    Some(v) => js_to_expected(&ctx, v)?,
+                    None => None,
+                };
+                let compare = match compare.0 {
+                    Some(v) if !v.is_undefined() && !v.is_null() => Some(
+                        v.as_string()
+                            .ok_or_else(|| throw(&ctx, "invalid-input", "`compare` must be a string or null"))?
+                            .to_string()?,
+                    ),
+                    _ => None,
+                };
+                live(&ctx)?;
+                object::update_at_if(&path, &key, &val, expected.as_ref(), compare.as_deref())
+                    .map_err(|e| throw(&ctx, &e.code, &e.message))
+            },
+        )?,
+    )?;
     // obj.query(opts) → the ADR-0071 verb-tier object query (feature
     // `verb-object-query`): one crossing returns a whole PAGE of objects' readable
     // property maps under a path prefix, optionally ordered and equality-filtered by
@@ -1095,6 +1201,23 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             live(&ctx)?;
             let pred = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
             Ok(JsQueryPage(object::query(&prefix, order_by.as_deref(), descending, pred, limit, cursor.as_ref())))
+        })?,
+    )?;
+    // obj.querySelect(opts) → obj.query returning only `opts.properties` of each row (feature
+    // `verb-object-query-select`).
+    obj.set(
+        "querySelect",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> rquickjs::Result<JsQueryPage> {
+            let Some(opts) = opts.0.and_then(Value::into_object) else {
+                return Err(throw(&ctx, "invalid-input", "querySelect takes an object with `properties`"));
+            };
+            let properties = js_property_names(&ctx, &opts)?;
+            let (prefix, order_by, descending, predicate, limit, cursor) = query_opts(Opt(Some(opts)))?;
+            live(&ctx)?;
+            let pred = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
+            let order_by = order_by.as_deref();
+            let page = object::query_select(&prefix, order_by, descending, pred, limit, cursor.as_ref(), &properties);
+            Ok(JsQueryPage(page))
         })?,
     )?;
     obj.set("shape", Function::new(ctx.clone(), || JsShape(object::shape()))?)?;
