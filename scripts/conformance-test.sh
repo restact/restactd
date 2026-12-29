@@ -341,7 +341,7 @@ fi
 # require the `object-binding` token so a leg that stops advertising it fails instead of skipping.
 # strict runs once per executor backend: in-process and under process isolation.
 if [ -n "$ALICE" ] && leg objbind; then
-  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,OPT/DELETE-REFUSE,AUTHZ/FRESHKEY,AUTHZ/WRITE-AUTHORITY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM,AUTHZ/ROOT-SCOPE' RESTACT_CONFORMANCE_NO_SETUP=1
+  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,OPT/DELETE-REFUSE,AUTHZ/FRESHKEY,AUTHZ/REDEPLOY-NONREADER,AUTHZ/WRITE-AUTHORITY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM,AUTHZ/ROOT-SCOPE' RESTACT_CONFORMANCE_NO_SETUP=1
   CONF_REQUIRE=object-binding,ancestor-creation-guard HV_REQ=
   run_against "strict binding, in-process executor" \
     env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
@@ -374,7 +374,7 @@ strict_leg() {
       atomic-again) RESTACT_CONFORMANCE_ONLY=CONS/ATOMIC-DISCARD conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       http-verbs) RESTACT_CONFORMANCE_ONLY=OPT/HTTPV conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       read-tier) RESTACT_CONFORMANCE_ONLY='OBJ/READ-TIER-GET' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
-      coupled-authz) RESTACT_CONFORMANCE_ONLY='AUTHZ/HOOK-CODE-OWNER-ONLY,AUTHZ/DELEG-ROLLBACK-RESTAMP,AUTHZ/REDEPLOY-GRANTEE,AUTHZ/REDEPLOY-MANAGE-403,OPT/VERB-OWNED-04' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      coupled-authz) RESTACT_CONFORMANCE_ONLY='AUTHZ/HOOK-CODE-OWNER-ONLY,AUTHZ/DELEG-ROLLBACK-RESTAMP,AUTHZ/REDEPLOY-NONGRANTEE-403,AUTHZ/REDEPLOY-NONREADER-409,AUTHZ/REDEPLOY-GRANTEE,AUTHZ/REDEPLOY-MANAGE-403,OPT/VERB-OWNED-04' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       # A strict host advertises object-delete, so its OPT/OBJDELETE-* checks must PASS, not skip.
       object-delete) RESTACT_CONFORMANCE_ONLY='OPT/OBJDELETE,OPT/OBJREMOVEBYTES' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
     esac
@@ -392,7 +392,7 @@ strict_leg() {
           grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (object-delete and object-binary-write are advertised)"; RC=1; }
         done ;;
       coupled-authz)
-        for id in AUTHZ/HOOK-CODE-OWNER-ONLY AUTHZ/DELEG-ROLLBACK-RESTAMP AUTHZ/REDEPLOY-GRANTEE AUTHZ/REDEPLOY-MANAGE-403 OPT/VERB-OWNED-04; do
+        for id in AUTHZ/HOOK-CODE-OWNER-ONLY AUTHZ/DELEG-ROLLBACK-RESTAMP AUTHZ/REDEPLOY-NONGRANTEE-403 AUTHZ/REDEPLOY-NONREADER-409 AUTHZ/REDEPLOY-GRANTEE AUTHZ/REDEPLOY-MANAGE-403 OPT/VERB-OWNED-04; do
           grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (a SKIP means its coupled variant did not run)"; RC=1; }
         done ;;
     esac
