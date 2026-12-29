@@ -1210,7 +1210,8 @@ pub mod rest_act {
             /// names that property; with none it is `name` itself. `expected = none` means that
             /// the property is not set, so on an existing object it sets the first value of a
             /// new property. Returns `not-found` for an absent object and `precondition-failed`
-            /// for a value that differs, so a verb can tell the two apart.
+            /// for a value that differs, so a verb can tell the two apart. Existence is judged on
+            /// committed state, except that an object this invocation deleted is absent.
             ///
             /// It compares and commits as `set-at-if` does: by stored form, against committed
             /// state, in one step with the write, and always at the call. For a property the
