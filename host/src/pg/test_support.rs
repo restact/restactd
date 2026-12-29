@@ -363,6 +363,32 @@ pub(crate) async fn scratch_database(url: &str, prefix: &str, drop_unit: Budget)
     (scratch_url, DropScratch { url: url.to_string(), name, unit: Some(drop_unit) })
 }
 
+/// A store per call over one fresh scratch database, dropped with the returned closure, or `None` (skip) when
+/// `RESTACT_DATABASE_URL` is unset. For a test that boots many executors: a boot loads every verb in its database,
+/// and other tests leave thousands in the shared one.
+pub(crate) fn scratch_stores(prefix: &str, what: &str) -> Option<impl Fn() -> Arc<dyn crate::store::Store>> {
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
+        eprintln!("SKIP postgres leg of {what}: RESTACT_DATABASE_URL unset");
+        return None;
+    };
+    let mut all = reserve(POOLS_WEIGHT + 2);
+    let (drop_unit, admin_unit) = (all.split(1), all.split(1));
+    let (own_url, own) = {
+        let _admin = scope(admin_unit);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(scratch_database(&url, prefix, drop_unit))
+    };
+    let backend = backend_in(all, &own_url).expect("connect the PostgreSQL test backend");
+    Some(move || {
+        let _own = &own;
+        Arc::new(super::PgStore::from_backend_with_object_cap(backend.clone(), None)) as Arc<dyn crate::store::Store>
+    })
+}
+
 /// Drops the scratch database when the test returns or panics, from its own thread and runtime so an
 /// unwinding test still cleans up.
 pub(crate) struct DropScratch {
@@ -438,24 +464,37 @@ pub(crate) async fn waited_on_held_rows<T>(
     mut held: sqlx::Transaction<'_, sqlx::Postgres>,
     work: tokio::task::JoinHandle<T>,
 ) -> (bool, T) {
+    let waited = waits_on_held_rows(&mut held, || work.is_finished()).await;
+    held.rollback().await.expect("release the held rows");
+    let waited = waited.expect("the work neither finished nor waited for a held row in 60 s");
+    (waited, work.await.expect("the work held against the rows"))
+}
+
+/// `Some(true)` once a statement waits for a row `held` locks, `Some(false)` when `finished` comes first, `None`
+/// when neither does in 60 s.
+pub(crate) async fn waits_on_held_rows(
+    held: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    finished: impl Fn() -> bool,
+) -> Option<bool> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut waited = false;
-    while !waited && !work.is_finished() && std::time::Instant::now() < deadline {
+    while std::time::Instant::now() < deadline {
         // A wait for a held row is one for its holder's transaction. Another test's wait for the table is not.
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' \
              AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
         )
-        .fetch_one(&mut *held)
+        .fetch_one(&mut **held)
         .await
         .expect("read the lock waits");
-        waited = waiting > 0;
+        if waiting > 0 {
+            return Some(true);
+        }
+        if finished() {
+            return Some(false);
+        }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let stuck = !waited && !work.is_finished();
-    held.rollback().await.expect("release the held rows");
-    assert!(!stuck, "the work neither finished nor waited for a held row in 60 s");
-    (waited, work.await.expect("the work held against the rows"))
+    None
 }
 
 /// Reserve, and make the thread's scope, `nodes` backends plus `lockers` raw connections.
