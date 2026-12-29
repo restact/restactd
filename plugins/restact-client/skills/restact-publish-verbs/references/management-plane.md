@@ -157,4 +157,4 @@ deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at i
 
 **Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /act/modules` redeploy on a
 lifecycle hook (`onCreate`, `onChange`, `onDelete`) are owner-only for every caller: a non-owner
-gets `403` whatever the verb's `policy` grants, and the hook's code is left unchanged.
+gets `403` whatever the verb's `policy` grants (under `strict` object binding `409` `object-binding` if they may not read the object), and the hook's code is left unchanged.

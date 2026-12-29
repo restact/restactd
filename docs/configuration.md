@@ -795,7 +795,8 @@ owner's `manage` authority. The operator exception for root routes is described 
 Strict binding also checks object ownership and write permission on changes to a verb's
 policy or property declarations and on deletion. A rollback to the route's own history
 skips just these two object checks. The object must still exist and the same verb permissions
-apply as for replacing code. If the host cannot read a required record or resolve a required
+apply as for replacing code; a caller they refuse who may not read the object gets the
+`409` `object-binding` of an absent object. If the host cannot read a required record or resolve a required
 policy, it returns `503`.
 
 **Wildcard routes are covered too.** Under strict binding, the host checks the deepest **concrete

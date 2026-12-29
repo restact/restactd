@@ -898,43 +898,53 @@ async fn pg_vcr_strict_create_only_races_a_delete_of_the_anchor() {
 }
 
 /// Under strict, a writer revoked on A cannot roll back from a stale B: rollback skips the
-/// ancestor-ownership check, so only the stored policy can refuse it.
+/// ancestor-ownership check, so only the stored policy can refuse it. A writer who may not read the
+/// object is told it is absent.
 async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
     let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
-    let (alice, bob, tag) = (token("alice"), token("bob"), obj());
-    let route = format!("{tag}:go");
-    put_json(&a, &tag, "alice").await;
-    let (s, body) = deploy(&a, &route, &alice, false, v1()).await;
-    assert_eq!(s, StatusCode::CREATED, "{body}");
-    let first = sha_of(&body);
-    assert!(deploy(&a, &route, &alice, false, v2()).await.0.is_success());
-    assert_ne!(stored(&a, &route).sha256, first, "the code changed");
-    assert_eq!(
-        policy_put(&a, &route, &alice, None, json!({"write": ["owner", "sub:bob"]})).await,
-        StatusCode::NO_CONTENT
-    );
-    b.st.exec.reload_route(&route);
-    assert_eq!(
-        policy_put(&a, &route, &alice, None, json!({"write": ["owner"]})).await,
-        StatusCode::NO_CONTENT,
-        "revoke on A"
-    );
-    let (_, _, stale) = send(&b, "GET", &format!("/act/{route}/policy"), &alice, None, &[], vec![]).await;
-    assert!(stale.contains("sub:bob"), "B still lists bob: {stale}");
-    let before = serde_json::to_value(stored(&a, &route)).unwrap();
+    let (alice, bob) = (token("alice"), token("bob"));
+    let cases = [
+        ("bob reads the object", json!(["owner", "sub:bob"]), StatusCode::FORBIDDEN, "forbidden"),
+        ("bob does not read it", json!(["owner"]), StatusCode::CONFLICT, "object-binding"),
+    ];
+    for (case, read, want, want_code) in cases {
+        let tag = obj();
+        let route = format!("{tag}:go");
+        let object = json!({"k": "v", "$policy": {"read": read, "write": ["owner"], "delete": ["owner"]}});
+        let json_type = Some("application/json");
+        let (s, _, body) =
+            send(&a, "PUT", &format!("/act/{tag}"), &alice, json_type, &[], object.to_string().into_bytes()).await;
+        assert_eq!(s, StatusCode::CREATED, "[{case}] {body}");
+        let (s, body) = deploy(&a, &route, &alice, false, v1()).await;
+        assert_eq!(s, StatusCode::CREATED, "[{case}] {body}");
+        let first = sha_of(&body);
+        assert!(deploy(&a, &route, &alice, false, v2()).await.0.is_success());
+        assert_ne!(stored(&a, &route).sha256, first, "[{case}] the code changed");
+        assert_eq!(
+            policy_put(&a, &route, &alice, None, json!({"write": ["owner", "sub:bob"]})).await,
+            StatusCode::NO_CONTENT
+        );
+        b.st.exec.reload_route(&route);
+        assert_eq!(
+            policy_put(&a, &route, &alice, None, json!({"write": ["owner"]})).await,
+            StatusCode::NO_CONTENT,
+            "[{case}] revoke on A"
+        );
+        let (_, _, stale) = send(&b, "GET", &format!("/act/{route}/policy"), &alice, None, &[], vec![]).await;
+        assert!(stale.contains("sub:bob"), "[{case}] B still lists bob: {stale}");
+        let before = serde_json::to_value(stored(&a, &route)).unwrap();
 
-    let (s, _, body) = send(
-        &b,
-        "POST",
-        &format!("/act/{route}/rollback"),
-        &bob,
-        Some("application/json"),
-        &[],
-        json!({"sha256": first}).to_string().into_bytes(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "bob's rollback after the revocation, strict: {body}");
-    assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "a refused rollback changed the row");
+        let target = json!({"sha256": first}).to_string().into_bytes();
+        let (s, _, body) = send(&b, "POST", &format!("/act/{route}/rollback"), &bob, json_type, &[], target).await;
+        assert_eq!(s, want, "[{case}] bob's rollback after the revocation, strict: {body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("a problem document");
+        assert_eq!(problem["restact_code"], want_code, "[{case}] {body}");
+        assert_eq!(
+            serde_json::to_value(stored(&a, &route)).unwrap(),
+            before,
+            "[{case}] a refused rollback changed the row"
+        );
+    }
 }
 
 // ---- a verb whose stored code is gone (ADR-0016) ----------------------------------------------------
