@@ -2661,7 +2661,7 @@ impl ExecCtx {
         limits: &ReadLimits,
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
-        mut reads_at_start: usize,
+        reads_at_start: usize,
         project: Projection<'_>,
     ) -> Result<(Vec<PageRow>, Option<String>), PageTokenError> {
         let after: Option<RowPlace> = match token {
@@ -2738,10 +2738,8 @@ impl ExecCtx {
                     if !is_addressable_object_path(&row.path) {
                         continue;
                     }
-                    // A row loaded again spends no scan, and no ancestor read is charged for it.
-                    let mut repeated_from = None;
+                    // A row loaded again spends no scan. An ancestor already counted for it is not counted again.
                     let again = || {
-                        repeated_from.get_or_insert_with(ancestor_memo_misses);
                         let one = std::slice::from_ref(key);
                         let bytes = limits.path_batch;
                         let loaded =
@@ -2760,9 +2758,6 @@ impl ExecCtx {
                         let read = self.read_members(&row.path, stored, principal, keep, project, turn);
                         Ok(Some((row.path, has_col, owner_is_caller, read)))
                     })?;
-                    if let Some(from) = repeated_from {
-                        reads_at_start += ancestor_memo_misses() - from;
-                    }
                     let Some((path, has_col, owner_is_caller, read)) = judged else { continue };
                     let (readable, holders, count, listed) = match read {
                         Ok(Members::Readable { attrs, holders, count, listed, .. }) => (attrs, holders, count, listed),
