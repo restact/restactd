@@ -1136,6 +1136,15 @@ mod tests {
     }
 
     #[test]
+    fn disallowed_import_display_drops_characters_drawn_as_nothing() {
+        let name = "im\u{3164}po\u{34f}rt\u{2800}\u{fe0f}\u{2065} \u{2764}\u{fe0f}";
+        assert_eq!(
+            DeployError::DisallowedImport(name.to_string()).to_string(),
+            "disallowed import: import \u{2764}\u{fe0f}"
+        );
+    }
+
+    #[test]
     fn disallowed_import_display_is_capped_like_invalid_component() {
         let long = format!("Q{}Z", "x".repeat(5000));
         let shown = DeployError::DisallowedImport(long).to_string();

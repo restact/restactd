@@ -272,6 +272,7 @@ mod tests {
     fn a_field_holds_no_tab_line_break_or_direction_control() {
         assert_eq!(visible("a\tb\u{202e}c d"), "a\\u{9}b\\u{202e}c d");
         assert!(!visible("x\u{2028}y\nz").contains(['\n', '\u{2028}']));
+        assert_eq!(visible("al\u{3164}ice\u{fe0f} \u{2764}\u{fe0f}"), "al\\u{3164}ice\\u{fe0f} \u{2764}\u{fe0f}");
     }
 
     #[test]

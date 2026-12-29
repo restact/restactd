@@ -6828,7 +6828,61 @@ mod tests {
             // Ordinary non-ASCII, including a combining mark and an emoji, stays byte-identical.
             assert_eq!(escape_field("caf\u{e9} \u{1f600}\u{301}").as_ref(), "caf\u{e9}\\x20\u{1f600}\u{301}");
         }
+        /// Both escapers: a character drawn as nothing or as a blank is shown, so two values that look alike differ.
+        fn both_escapers_show_characters_that_are_drawn_as_nothing() {
+            for c in [
+                '\u{34f}',
+                '\u{115f}',
+                '\u{1160}',
+                '\u{17b4}',
+                '\u{2065}',
+                '\u{2800}',
+                '\u{3164}',
+                '\u{ffa0}',
+                '\u{fff0}',
+                '\u{e0000}',
+                '\u{e0080}',
+                '\u{e01f0}',
+            ] {
+                let want = format!("\u{e9}\\u{{{:04x}}}b", c as u32);
+                assert_eq!(escape_field(&format!("\u{e9}{c}b")), want);
+                assert_eq!(escape_for_audit(&format!("\u{e9}{c}b")), want);
+            }
+        }
+        /// A variation selector stays where text is written with one, and is shown everywhere else.
+        fn both_escapers_keep_a_variation_selector_only_where_it_selects() {
+            // An emoji, an ideograph, a Mongolian letter and a keycap.
+            for s in [
+                "\u{2764}\u{fe0f}!",
+                "\u{845b}\u{e0100}x",
+                "\u{1820}\u{180b}",
+                "1\u{fe0f}\u{20e3}",
+                "#\u{fe0f}\u{20e3}",
+            ] {
+                assert!(matches!(escape_field(s), std::borrow::Cow::Borrowed(_)), "{s:?}");
+                assert!(matches!(escape_for_audit(s), std::borrow::Cow::Borrowed(_)), "{s:?}");
+            }
+            for (s, want) in [
+                ("doc\u{fe0f}", "doc\\u{fe0f}"),
+                ("\u{fe0f}doc", "\\u{fe0f}doc"),
+                ("doc\u{e0100}", "doc\\u{e0100}"),
+                ("1\u{fe0f}", "1\\u{fe0f}"),
+                ("1\u{fe0e}\u{20e3}", "1\\u{fe0e}\u{20e3}"),
+                ("a\u{fe0f}\u{20e3}", "a\\u{fe0f}\u{20e3}"),
+                // A second selector selects nothing, nor does one after a blank or an escaped character.
+                ("\u{2764}\u{fe0f}\u{fe0f}", "\u{2764}\u{fe0f}\\u{fe0f}"),
+                ("\u{2764}\u{fe0f}\u{e0101}\u{e0102}", "\u{2764}\u{fe0f}\\u{e0101}\\u{e0102}"),
+                ("\u{3000}\u{fe0f}", "\u{3000}\\u{fe0f}"),
+                ("\u{3164}\u{fe0f}", "\\u{3164}\\u{fe0f}"),
+                ("\u{85}\u{fe0f}", "\\x85\\u{fe0f}"),
+            ] {
+                assert_eq!(escape_field(s), want, "{s:?}");
+                assert_eq!(escape_for_audit(s), want, "{s:?}");
+            }
+        }
         crate::tests::test_support::run_cases!(
+            both_escapers_show_characters_that_are_drawn_as_nothing,
+            both_escapers_keep_a_variation_selector_only_where_it_selects,
             escape_field_escapes_backslash_tab_space_and_del_and_preserves_utf8,
             escape_field_escapes_nel_and_line_and_paragraph_separators,
             escape_field_escapes_the_full_c1_range_matching_escape_for_audit,

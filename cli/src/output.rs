@@ -90,6 +90,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_line_shows_where_a_server_put_a_character_that_is_not_seen() {
+        for c in [
+            '\u{ad}',
+            '\u{200d}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{feff}',
+            '\u{e0041}',
+            '\u{34f}',
+            '\u{115f}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\n',
+            '\t',
+            '\u{2028}',
+        ] {
+            assert_eq!(sanitize_line(&format!("doc{c}s")), "doc\u{fffd}s", "U+{:04X}", c as u32);
+        }
+        let shown = "caf\u{e9} \u{2764}\u{fe0f} 1\u{fe0f}\u{20e3} \u{845b}\u{e0100}";
+        assert_eq!(sanitize_line(shown), shown);
+    }
+
+    #[test]
     fn json_text_escapes_c1_and_round_trips() {
         let v = serde_json::json!({"a": "x\u{9b}y\u{7f}z\u{1b}"});
         let t = json_text(&v, false);
