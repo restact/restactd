@@ -607,7 +607,8 @@ async fn a_root_verbs_shared_name_read_after_a_change_is_compared_at_commit() {
                 if ended != want_end || stored.get(&shared) != Some(&Value::from(want_value)) {
                     wrong.push(format!("{case}: the commit"));
                 }
-                assert!(matches!(fx.exec.remove(&keep), Some(Ok(()))), "[{}] cleanup", b.name);
+                // The host keeps a closed declaration while a value is stored under it.
+                fx.st.store.delete_deployment(&crate::registry::canonical_route(&keep)).expect("cleanup");
             }
         }
     }
