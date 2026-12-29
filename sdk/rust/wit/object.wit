@@ -146,6 +146,42 @@ interface object {
     set-at-if: func(path: string, name: string, value: property-value,
                     expected: option<property-value>) -> result<_, invocation-error>;
 
+    /// Write a data property of an object by path ONLY IF an object is stored there
+    /// (feature `object-update`): a `set-at` that never creates. Returns `not-found`
+    /// when no object is stored at `path`, and when one is that the runs-as-caller may
+    /// neither write nor read. Existence is judged as this invocation sees the object,
+    /// with its own held writes applied: an object it created exists, one it deleted
+    /// does not. The property itself need not be set.
+    ///
+    /// In all else it is `set-at`: the same authority, refusals and size caps. A write
+    /// that commits at the call makes the check and the write in one step under the
+    /// object's write lock. A held write, which includes every `update-at` whose `path`
+    /// is the verb's OWN bound object, is checked again at the commit: if the object is
+    /// gone by then, the invocation fails with `conflict` and none of its held writes is
+    /// stored. The check is on existence, not identity: an object that was deleted and
+    /// created again exists. A `shared`-scoped name, admitted only for the own path, is
+    /// written without the check, since shared state is not an object.
+    update-at: func(path: string, name: string, value: property-value) -> result<_, invocation-error>;
+
+    /// `update-at` with a comparison (feature `object-update`): write `name` ONLY IF an
+    /// object is stored at `path` AND one of its properties equals `expected`. `compare`
+    /// names that property; with none it is `name` itself. `expected = none` means that
+    /// the property is not set, so on an existing object it sets the first value of a
+    /// new property. Returns `not-found` for an absent object and `precondition-failed`
+    /// for a value that differs, so a verb can tell the two apart. Existence is judged on
+    /// committed state, except that an object this invocation deleted is absent.
+    ///
+    /// It compares and commits as `set-at-if` does: by stored form, against committed
+    /// state, in one step with the write, and always at the call. For a property the
+    /// runs-as-caller may not read on an object that exists, `expected` is not compared
+    /// and the call fails with `precondition-failed`. A reserved or `shared`-scoped name
+    /// in `name` or `compare` is `forbidden`. At the `atomic-invocation` level, and in
+    /// the call tree of a verb deployed with `http=true`, it is refused with
+    /// `unsupported-consistency`, as `set-at-if` is.
+    update-at-if: func(path: string, name: string, value: property-value,
+                       expected: option<property-value>, compare: option<string>)
+        -> result<_, invocation-error>;
+
     /// Remove a data property of `this` (feature `object-remove`).
     /// Afterwards it reads as a property that was never set: none, or, for an
     /// `inherit` property, the inherited value or its default. Authorized
@@ -334,9 +370,10 @@ interface object {
 
     /// One page of `query` results plus its continuation cursor.
     record query-page {
-        /// The page, in the requested order. May be SHORT of `limit` even when more
-        /// rows remain (the host's candidate-scan cap) — always drive pagination off
-        /// `cursor`, never off a short page.
+        /// The page, in the requested order. May be SHORT of `limit`, or hold NO row,
+        /// even when more rows remain: the host bounds the objects it examines for one
+        /// page and the size of the page. A page that its size ended holds at least one
+        /// row. Drive pagination off `cursor`, never off a short or empty page.
         objects: list<query-object>,
         /// The continuation cursor, present only when more rows remain. `none` = the
         /// result set is exhausted.
@@ -386,6 +423,19 @@ interface object {
                 predicate: option<tuple<string, string>>,
                 limit: u32,
                 cursor: option<query-cursor>) -> query-page;
+
+    /// `query` that returns only the properties named in `properties` (feature
+    /// `verb-object-query-select`). The rows, their order, the bounds and the refusals
+    /// are those of `query` with the same arguments: the selection never decides whether
+    /// an object is in the result, and `order-by` and `predicate` may name a property
+    /// that is not selected. A name that is not set, that the runs-as-caller may not read
+    /// or that is reserved is left out of the row, without an error. An EMPTY list selects
+    /// nothing: each row has its path, its order value and no properties. A cursor is not
+    /// bound to the selection, so a verb may select other names for the next page. More
+    /// than 1024 names fail the invocation with `invalid-input`.
+    query-select: func(prefix: string, order-by: option<string>, descending: bool,
+                       predicate: option<tuple<string, string>>, limit: u32,
+                       cursor: option<query-cursor>, properties: list<string>) -> query-page;
 }
 
 /// The minimal `plugin` world plus object-data access. A leaf verb that acts on
