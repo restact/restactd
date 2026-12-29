@@ -320,7 +320,6 @@ def invoke(i):
         "none_properties": t(lambda: obj.query_select("sel/", None)),
         "string_properties": t(lambda: obj.query_select("sel/", "name")),
         "int_name": t(lambda: obj.query_select("sel/", ["name", 1])),
-        "too_many_names": t(lambda: obj.query_select("sel/", ["n" + str(n) for n in range(1025)])),
         "unknown_kwarg": t(lambda: obj.query_select("sel/", [], orderBy="x")),
         "too_many": t(lambda: obj.query_select("sel/", [], None, False, None, 1, None, 7)),
         "twice": t(lambda: obj.query_select("sel/", [], properties=[])),
@@ -374,9 +373,11 @@ select_matrix() {
   done
   dep "[$p] deploy qs:bad" 'qs:bad' action "$QS_BAD"
   out="$(curl -gs -X POST --data x "$B/act/qs:bad")"
-  for k in no_properties no_prefix none_properties string_properties int_name too_many_names unknown_kwarg too_many twice; do
+  for k in no_properties no_prefix none_properties string_properties int_name unknown_kwarg too_many twice; do
     case "$out" in *"\"$k\":\"invalid-input\""*) ok "[$p] query_select $k is invalid-input";; *) bad "[$p] query_select $k — got '$out'";; esac
   done
+  # The host ends the invocation for this one, so the verb cannot catch it.
+  qbody "[$p] query_select with more than 1024 names is invalid-input" '"restact_code":"invalid-input"' qs:pos "$(jq -cn '{prefix:"sel/",properties:[range(1025)|"n\(.)"]}')"
 }
 
 cap_leg() {

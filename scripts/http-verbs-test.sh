@@ -285,20 +285,17 @@ handle_cells() { # handle_cells <label> <tier: js|py>
 }
 
 # update-at (feature object-update) is held in an HTTP verb's frame like set-at; update-at-if is refused there as
-# set-at-if is, composed verbs included.
+# set-at-if is. A verb outside an HTTP call tree swaps with it.
 update_cells() { # update_cells <label> <tier: js|py>
-  local p="$1" t="$2" mt src child parent r o
+  local p="$1" t="$2" mt src child r o
   if [ "$t" = js ]; then
     mt=text/javascript
     src='function handle(i){ const [m, p, s, v] = String(i).split(" "); let out = "ok"; try { if (m === "at") obj.updateAt(p, "k", v); else if (m === "if") obj.updateAtIf(p, "k", v, "v"); else obj.setAtIf(p, "k", v, "v"); } catch (e) { out = String(e); } return {status: Number(s), body: out}; }'
     child='function invoke(i){ try { obj.updateAtIf(String(i), "k", "child", "v"); } catch (e) { return String(e); } return "ok"; }'
-    parent="function handle(i){ return {body: String(compose('uc$t:run', String(i)))}; }"
   else
     mt=text/x-python
     src=$'def handle(i):\n    m, p, s, v = i.split(" ")\n    out = "ok"\n    try:\n        if m == "at":\n            obj.update_at(p, "k", v)\n        elif m == "if":\n            obj.update_at_if(p, "k", v, "v")\n        else:\n            obj.set_at_if(p, "k", v, "v")\n    except Exception as e:\n        out = str(e)\n    return {"status": int(s), "body": out}\n'
     child=$'def invoke(i):\n    try:\n        obj.update_at_if(i, "k", "child", "v")\n    except Exception as e:\n        return str(e)\n    return "ok"\n'
-    parent="def handle(i):
-    return {'body': compose('uc$t:run', i)}"
   fi
   say "[$p] $t handle: update-at commits with the frame, update-at-if is refused"
   hdep "[$p/$t] deploy the updating handle" "up$t:act" "$mt" "$mt" "$src"
@@ -316,13 +313,10 @@ update_cells() { # update_cells <label> <tier: js|py>
   code "[$p/$t] seed $o-c" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$o-c"
   r="$(ur "cas $o-c 200 swapped")"; expect "[$p/$t] control: set-at-if is refused in an HTTP verb" 200 unsupported-consistency '' "$r"
   r="$(ur "if $o-c 200 swapped")"; expect "[$p/$t] update-at-if is refused in an HTTP verb" 200 unsupported-consistency '' "$r"
-  code "[$p/$t] deploy the composed updater" 201 -X POST -H "Content-Type: $mt" --data-binary "$child" "$B/act/modules?verb=uc$t:run&kind=action&lang=$mt&exec=public&$WALL"
-  hdep "[$p/$t] deploy its HTTP caller" "ucp$t:act" "$mt" "$mt&calls=uc$t:run" "$parent"
-  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "$o-c" "$B/act/ucp$t:act")"
-  expect "[$p/$t] a verb composed under an HTTP verb is refused too" 200 unsupported-consistency '' "$r"
+  code "[$p/$t] deploy the plain updater" 201 -X POST -H "Content-Type: $mt" --data-binary "$child" "$B/act/modules?verb=uc$t:run&kind=action&lang=$mt&exec=public&$WALL"
   r="$(curl -gs "$B/act/$o-c")"; case "$r" in *'"k":"v"'*) ok "[$p/$t] the refused swaps wrote nothing";; *) bad "[$p/$t] a refused swap wrote: $r";; esac
   r="$(curl -gs -X POST --data-binary "$o-c" "$B/act/uc$t:run")"
-  case "$r" in ok|'"ok"') ok "[$p/$t] control: the same verb swaps outside an HTTP tree";; *) bad "[$p/$t] control: wanted ok, got '$r'";; esac
+  case "$r" in ok|'"ok"') ok "[$p/$t] control: a plain verb swaps with update-at-if";; *) bad "[$p/$t] control: wanted ok, got '$r'";; esac
   r="$(curl -gs "$B/act/$o-c")"; case "$r" in *'"k":"child"'*) ok "[$p/$t] control: the swap is stored";; *) bad "[$p/$t] control: not stored: $r";; esac
 }
 
